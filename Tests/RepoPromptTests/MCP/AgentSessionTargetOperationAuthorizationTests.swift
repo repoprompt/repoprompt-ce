@@ -2035,8 +2035,9 @@ final class DelegationMembershipCensusTests: XCTestCase {
         XCTAssertEqual(scopes.usageIncludingReservations(usage), usage)
         installCarrierIndex([creator: entry], workspace: workspace, on: replica)
 
-        // Inject legacy corruption only after proving that ordinary admission refused it.
-        contender.testInstallPersistentSessionBinding(sessionID: creator)
+        // Inject a second writer at the same carrier after ordinary admission rejects it.
+        _ = contender.beginPersistentBindingTransition()
+        contender.installPersistentSessionBinding(.init(tabID: contender.tabID, sessionID: creator, workspaceID: workspace.id))
         contender.hasLoadedPersistedState = true
         replica.agentModeViewModel.test_installLiveSession(contender)
         guard case .conflicting = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: creator) else {

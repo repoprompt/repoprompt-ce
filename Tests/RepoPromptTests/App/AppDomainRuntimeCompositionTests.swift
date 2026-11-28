@@ -529,9 +529,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let initialInput = try await activation.captureInput(command: command, rootIDs: rootIDs, route: host.route)
         XCTAssertEqual(initialInput.workspace.workspacePaths, [canonicalRoot])
 
-        let worktreeAdmission = try await activation.captureWorktreeAdmission(
-            command: command, rootIDs: rootIDs, route: host.route
-        )
+        let worktreeAdmission = try await activation.captureWorktreeAdmission(command: command, route: host.route)
         XCTAssertEqual(worktreeAdmission.resources.fallbackWorkspacePath, canonicalRoot)
         XCTAssertEqual(worktreeAdmission.resources.declaredRepoPaths, [canonicalRoot])
 

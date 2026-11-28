@@ -508,7 +508,7 @@ final class AgentTabSession: ObservableObject {
 
     /// Runtime-only: an execution-worktree change this session requested for itself from its own
     /// live turn, applied at that turn's completed terminal boundary and then continued
-    /// automatically. Owned by `AgentModeViewModel+SelfWorktreeRelocation`.
+    /// automatically. Owned by `AgentSessionWorktreeRuntime`.
     var pendingSelfWorktreeRelocation: AgentSelfWorktreeRelocation? {
         didSet {
             if oldValue != pendingSelfWorktreeRelocation {
@@ -1240,6 +1240,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     var providerCleanupHandle: ProviderConversationCleanupHandle?
+    var subscriptionAccountBinding: AgentSessionSubscriptionBinding = .legacy
     var providerTokenUsageByTurn: [AgentTokenUsagePersist] = []
     var automationTurnAudit: [AgentAutomationTurnAudit] = []
 
@@ -1677,7 +1678,7 @@ final class AgentTabSession: ObservableObject {
     // In-memory authority for this chat, never written to AgentSession persistence. Runtime
     // reconnects and ownership transitions may reuse it; session shutdown and explicit off revoke it.
     var codexComputerUseArmingRequestID: UUID?
-    var pendingCodexComputerUseActivation: AgentModeViewModel.CodexComputerUseActivation?
+    var pendingCodexComputerUseActivation: CodexComputerUseActivation?
     var codexControllerFeatureState: CodexControllerFeatureState?
     var isCodexComputerUseArmed: Bool {
         pendingCodexComputerUseActivation != nil
@@ -1731,9 +1732,11 @@ final class AgentTabSession: ObservableObject {
         runLifecycle.lastTerminalPublicationResult
     }
 
-    var runAttemptTerminalResources: AgentRunAttemptTerminalResources? {
-        runLifecycle.terminalResources
-    }
+    #if DEBUG
+        var runAttemptTerminalResources: AgentRunAttemptTerminalResources? {
+            runLifecycle.test_terminalResources
+        }
+    #endif
 
     /// Handoff payload (injected into provider-facing text on first user send).
     /// Cleared only after the provider accepts the turn.
@@ -1756,7 +1759,7 @@ final class AgentTabSession: ObservableObject {
     /// Session-owned self-compaction state. No restored attempt is executable.
     var selfCompactState = AgentSelfCompactState() {
         didSet {
-            if oldValue != selfCompactState { isDirty = true }
+            if oldValue != selfCompactState, !subscriptionAccountBinding.blocksProviderOperations { isDirty = true }
             // Only correlated native/ACP completion enters the verified note boundary.
             if let active = selfCompactState.active, active.phase == .awaitingNoteBoundary,
                active.compactTurnSucceeded == true, active.acpCompletionUnverified != true
@@ -2138,11 +2141,19 @@ final class AgentTabSession: ObservableObject {
     /// Persisted handoff recovery remains its own blocker after payload restoration succeeds.
     var operationAdmissionFailureMessage: String? {
         if isAwaitingWorkspaceAdoption { return Self.loadingAdmissionFailureMessage }
+        if subscriptionAccountBinding.blocksProviderOperations { return AgentSessionSubscriptionBinding.notRunnableMessage }
         return restorationAdmissionFailureMessage ?? pendingHandoff.executionLocationFailure
     }
 
     var creationState: AgentSessionRestorationReadiness.CreationState? {
         qualifiedRestorationReadiness.creationState
+    }
+
+    @Published var activeCreationSaveOwnerID: UUID?
+
+    var isSavingInitialConfiguration: Bool {
+        guard let activeCreationSaveOwnerID else { return false }
+        return creationState?.ownerID == activeCreationSaveOwnerID
     }
 
     var creationConfigurationStamp: Data? {
