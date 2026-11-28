@@ -3714,23 +3714,28 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
     func testInitiallyUnboundTabExplicitSavedBindingAfterDiscoverySettlesWithoutStranding() async throws {
         let indexGate = PrepareGate()
         try await withSavedSelectedTab(bound: false, beforeSwitch: installGatedIndex(indexGate)) { fixture in
-            let viewModel = fixture.viewModel
-            let join = try XCTUnwrap(viewModel.test_ownerValidatedSidebarRestoreJoin)
-            XCTAssertNil(join.initialBindingID, "precondition: unbound at install")
-            XCTAssertFalse(join.selected.isSettled, "precondition: inactive at install does not settle")
-            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID])
-            XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: fixture.sessionID, on: session))
+            do {
+                let viewModel = fixture.viewModel
+                let join = try XCTUnwrap(viewModel.test_ownerValidatedSidebarRestoreJoin)
+                XCTAssertNil(join.initialBindingID, "precondition: unbound at install")
+                XCTAssertFalse(join.selected.isSettled, "precondition: inactive at install does not settle")
+                let session = viewModel.session(for: fixture.tabID)
+                XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: fixture.sessionID, on: session))
 
-            viewModel.setAgentModeActive(true)
-            viewModel.syncTranscriptUIState()
-            XCTAssertNil(session.persistedLoadTask, "precondition: no attempt starts for the installed binding")
-            XCTAssertEqual(viewModel.test_ownerValidatedSidebarRestoreJoin?.selected, .settled(.bindingChanged))
-            XCTAssertNotNil(viewModel.test_ownerValidatedSidebarRestoreBaseline, "index side still pending")
+                viewModel.setAgentModeActive(true)
+                viewModel.syncTranscriptUIState()
+                XCTAssertNil(session.persistedLoadTask, "precondition: no attempt starts for the installed binding")
+                XCTAssertEqual(viewModel.test_ownerValidatedSidebarRestoreJoin?.selected, .settled(.bindingChanged))
+                XCTAssertNotNil(viewModel.test_ownerValidatedSidebarRestoreBaseline, "index side still pending")
 
-            await indexGate.open()
-            await viewModel.test_waitForSessionListCacheRefresh()
-            XCTAssertNil(viewModel.test_ownerValidatedSidebarRestoreBaseline, "released, never stranded")
-            XCTAssertTrue(viewModel.test_ownerValidatedSessionListCacheReady)
+                await indexGate.open()
+                await viewModel.test_waitForSessionListCacheRefresh()
+                XCTAssertNil(viewModel.test_ownerValidatedSidebarRestoreBaseline, "released, never stranded")
+                XCTAssertTrue(viewModel.test_ownerValidatedSessionListCacheReady)
+            } catch {
+                await indexGate.open()
+                throw error
+            }
         }
         await indexGate.open()
     }
