@@ -455,6 +455,9 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let treeNoVisibleText = try XCTUnwrap(treeNoVisibleValue.objectValue?["tree"]?.stringValue)
         XCTAssertTrue(treeNoVisibleText.contains(canonicalRootPath), treeNoVisibleText)
         XCTAssertFalse(treeNoVisibleText.contains("No workspace is currently loaded in this window"), treeNoVisibleText)
+        XCTAssertFalse(treeNoVisibleText.contains("in this window"), treeNoVisibleText)
+        XCTAssertFalse(treeNoVisibleText.contains("manage_workspaces"), treeNoVisibleText)
+        XCTAssertTrue(treeNoVisibleText.contains("for this bound workspace"), treeNoVisibleText)
 
         let readNoVisibleInvocation = ToolInvocationContext.trustedLocal(
             toolName: MCPWindowToolName.readFile,
@@ -469,6 +472,9 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let text = try XCTUnwrap(message)
             XCTAssertTrue(text.contains(canonicalRootPath), text)
             XCTAssertFalse(text.contains("No workspace is currently loaded in this window"), text)
+            XCTAssertFalse(text.contains("in this window"), text)
+            XCTAssertFalse(text.contains("manage_workspaces"), text)
+            XCTAssertTrue(text.contains("for this bound workspace"), text)
         }
 
         // Load an unrelated visible Workspace B root into the same store and verify neither
@@ -485,6 +491,9 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let treeWithVisibleBText = try XCTUnwrap(treeWithVisibleBValue.objectValue?["tree"]?.stringValue)
         XCTAssertTrue(treeWithVisibleBText.contains(canonicalRootPath), treeWithVisibleBText)
         XCTAssertFalse(treeWithVisibleBText.contains(rootBPath), treeWithVisibleBText)
+        XCTAssertFalse(treeWithVisibleBText.contains("in this window"), treeWithVisibleBText)
+        XCTAssertFalse(treeWithVisibleBText.contains("manage_workspaces"), treeWithVisibleBText)
+        XCTAssertTrue(treeWithVisibleBText.contains("for this bound workspace"), treeWithVisibleBText)
 
         do {
             _ = try await MCPInvocationContextBridge.withInvocation(readNoVisibleInvocation) {
@@ -495,6 +504,9 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let text = try XCTUnwrap(message)
             XCTAssertTrue(text.contains(canonicalRootPath), text)
             XCTAssertFalse(text.contains(rootBPath), text)
+            XCTAssertFalse(text.contains("in this window"), text)
+            XCTAssertFalse(text.contains("manage_workspaces"), text)
+            XCTAssertTrue(text.contains("for this bound workspace"), text)
         }
 
         await retireVisibleHost(host)

@@ -366,9 +366,14 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ resolvedContext: MCPResolvedTabContextSnapshot?,
         _ cfg: PromptContextResolved,
         _ selectionOverride: StoredSelection?,
-        _ display: FilePathDisplay
+        _ display: FilePathDisplay,
+        _ lookupContextOverride: WorkspaceLookupContext?
     ) async throws -> [ToolResultDTOs.SelectedFileInfo]
-    typealias BuildTabClipboardContent = @MainActor @Sendable (_ cfg: PromptContextResolved, _ context: MCPTabContextSnapshot) async -> String
+    typealias BuildTabClipboardContent = @MainActor @Sendable (
+        _ cfg: PromptContextResolved,
+        _ context: MCPTabContextSnapshot,
+        _ lookupContextOverride: WorkspaceLookupContext?
+    ) async throws -> String
     typealias WritePromptExportFile = @MainActor @Sendable (
         _ path: String,
         _ content: String,

@@ -1,8 +1,10 @@
 import Foundation
 import MCP
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 #if DEBUG
@@ -504,6 +506,178 @@ import XCTest
                 ),
                 "visible-export.md"
             )
+
+            // Valid non-.visibleWorkspace session-bound scope export succeeds when paired with matching physical mappings.
+            let visibleRootRef = try XCTUnwrap(refreshedVisibleRoots.first)
+            let visibleCanonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(visibleRootRef.fullPath))
+            let sessionExportURL = visibleRootURL.appendingPathComponent("session-scoped-export.md")
+            let sessionScope: WorkspaceLookupRootScope = .validatedSessionBoundWorkspace(
+                canonicalRoots: [visibleRootRef],
+                physicalRoots: []
+            )
+            let sessionMappings = [
+                DomainMutationPhysicalRootMapping(
+                    canonicalRoot: visibleCanonicalPath,
+                    physicalRoot: visibleCanonicalPath
+                )
+            ]
+            let sessionWrittenPath = try await mcpServer.writePromptExportFile(
+                path: sessionExportURL.path,
+                content: "session-exported",
+                lookupRootScope: sessionScope,
+                mutationRootMappings: sessionMappings
+            )
+            XCTAssertEqual(sessionWrittenPath, sessionExportURL.standardizedFileURL.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sessionExportURL.path))
+        }
+
+        @MainActor
+        func testBuildTabClipboardContentPropagatesCancellationError() async throws {
+            let rootURL = try makeTemporaryRoot(name: "ClipboardCancel")
+            let workspace = WorkspaceModel(
+                name: "Clipboard Cancel",
+                repoPaths: [rootURL.path],
+                composeTabs: [ComposeTabState(id: UUID(), name: "Tab")],
+                activeComposeTabID: nil
+            )
+            let manager = makeManager(workspaces: [workspace], active: workspace)
+            let promptVM = manager.promptViewModel
+            let keyManager = KeyManager(
+                secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
+            )
+            let service = MCPService(
+                hostBootstrapOperation: {},
+                controllerStartOperation: {},
+                controllerFullShutdownOperation: {}
+            )
+            let oracle = OracleViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                promptViewModel: promptVM,
+                workspaceManager: manager,
+                chatData: ChatDataService()
+            )
+            let mcpServer = MCPServerViewModel(
+                service: service,
+                promptVM: promptVM,
+                oracleVM: oracle,
+                workspaceManager: manager,
+                windowID: -1,
+                workspaceSearch: { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in
+                    throw MCPError.internalError("unused")
+                },
+                ensureGitDataRootLoaded: { _, _ in
+                    throw MCPError.internalError("unused")
+                }
+            )
+            let cancelledTask = Task { @MainActor in
+                withUnsafeCurrentTask { $0?.cancel() }
+                let cfg = PromptContextResolved(
+                    includeFiles: false,
+                    includeUserPrompt: true,
+                    includeMetaPrompts: false,
+                    includeFileTree: false,
+                    fileTreeMode: .none,
+                    codeMapUsage: .none,
+                    gitInclusion: .none,
+                    storedPromptIds: nil
+                )
+                let snapshot = MCPTabContextSnapshot(
+                    tabID: workspace.composeTabs.first?.id ?? UUID(),
+                    windowID: -1,
+                    workspaceID: workspace.id,
+                    promptText: "Export",
+                    selection: StoredSelection(),
+                    selectedMetaPromptIDs: [],
+                    tabName: "Tab",
+                    runID: nil,
+                    activeAgentSessionID: nil,
+                    explicitlyBound: true
+                )
+                return try await mcpServer.buildTabClipboardContent(cfg: cfg, context: snapshot)
+            }
+            do {
+                _ = try await cancelledTask.value
+                XCTFail("Expected cancelled buildTabClipboardContent to throw CancellationError")
+            } catch is CancellationError {}
+        }
+
+        @MainActor
+        func testInactiveContextBuilderProjectionNormalizesWhitespaceEmptyEntriesAndSystemWorkspaces() async throws {
+            let rootURL = try makeTemporaryRoot(name: "InactiveContextBuilder")
+            let visibleRootURL = try makeTemporaryRoot(name: "ActiveContextBuilder")
+            let fileURL = rootURL.appendingPathComponent("File.txt")
+            let visibleFileURL = visibleRootURL.appendingPathComponent("Other.txt")
+            try "inactive\n".write(to: fileURL, atomically: true, encoding: .utf8)
+            try "active\n".write(to: visibleFileURL, atomically: true, encoding: .utf8)
+
+            let source = WorkspaceModel(name: "Source", repoPaths: [])
+            let inactiveTabID = UUID()
+            let loadedInactive = WorkspaceModel(
+                name: "Inactive Loaded",
+                repoPaths: [rootURL.path],
+                composeTabs: [ComposeTabState(id: inactiveTabID, name: "Inactive")],
+                activeComposeTabID: inactiveTabID
+            )
+            let activeTabID = UUID()
+            let active = WorkspaceModel(
+                name: "Active",
+                repoPaths: [visibleRootURL.path],
+                composeTabs: [ComposeTabState(id: activeTabID, name: "Active")],
+                activeComposeTabID: activeTabID
+            )
+            let manager = makeManager(workspaces: [source, loadedInactive, active], active: source)
+            let store = manager.promptViewModel.workspaceFileContextStore
+
+            let switchToInactive = await manager.switchWorkspace(to: loadedInactive, saveState: false, reason: "load-a")
+            XCTAssertTrue(switchToInactive.didSwitch)
+            let initialRoots = await store.rootRefs(scope: .visibleWorkspace)
+            let retainedRoot = try XCTUnwrap(initialRoots.first)
+            let retention = try await store.retainRoots(ids: [retainedRoot.id])
+            addTeardownBlock { await store.releaseRootRetention(retention) }
+
+            let switchToActive = await manager.switchWorkspace(to: active, saveState: false, reason: "switch-b")
+            XCTAssertTrue(switchToActive.didSwitch)
+
+            let allRoots = await store.rootRefs(scope: .allLoaded)
+            let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(rootURL.path))
+            let lookupContext = WorkspaceLookupContext(
+                rootScope: .sessionBoundWorkspace(canonicalRootPaths: [canonicalPath], physicalRootPaths: []),
+                bindingProjection: nil
+            )
+            var inactive = loadedInactive
+            inactive.repoPaths = ["   ", "  \(rootURL.path)  ", "file:///ignored/root", rootURL.path]
+            try MCPContextBuilderToolProvider.validateInactiveWorkspaceProjection(
+                workspace: inactive,
+                scopedRoots: allRoots,
+                lookupContext: lookupContext
+            )
+
+            var unloadedWorkspace = inactive
+            let missingURL = try makeTemporaryRoot(name: "MissingContextBuilderRoot")
+            unloadedWorkspace.repoPaths = ["  \(missingURL.path)  "]
+            do {
+                try MCPContextBuilderToolProvider.validateInactiveWorkspaceProjection(
+                    workspace: unloadedWorkspace,
+                    scopedRoots: allRoots,
+                    lookupContext: lookupContext
+                )
+                XCTFail("Expected unloaded inactive workspace root to fail validation")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertTrue(message?.contains("projection is unavailable") == true)
+            }
+
+            var systemWorkspace = inactive
+            systemWorkspace.isSystemWorkspace = true
+            do {
+                try MCPContextBuilderToolProvider.validateInactiveWorkspaceProjection(
+                    workspace: systemWorkspace,
+                    scopedRoots: allRoots,
+                    lookupContext: lookupContext
+                )
+                XCTFail("Expected system workspace to fail inactive Context Builder projection validation")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertTrue(message?.contains("projection is unavailable") == true)
+            }
         }
 
         @MainActor

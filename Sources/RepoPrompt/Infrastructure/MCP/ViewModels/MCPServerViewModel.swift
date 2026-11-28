@@ -2051,13 +2051,26 @@ final class MCPServerViewModel: ObservableObject {
                 guard let self else { return ToolResultDTOs.CopyPresetDescriptorDTO(id: preset.id.uuidString, name: preset.name, kind: preset.builtInKind?.rawValue, isBuiltIn: preset.isBuiltIn) }
                 return toDescriptorDTO(preset)
             },
-            buildExportSelectedFileInfos: { [weak self] resolvedContext, cfg, selectionOverride, display in
+            buildExportSelectedFileInfos: { [weak self] resolvedContext, cfg, selectionOverride, display, lookupContextOverride in
                 guard let self else { throw MCPError.internalError("Window deallocated while building export file info") }
-                return try await buildExportSelectedFileInfos(route: routeResources, resolvedContext: resolvedContext, cfg: cfg, selectionOverride: selectionOverride, display: display)
+                return try await buildExportSelectedFileInfos(
+                    route: routeResources,
+                    resolvedContext: resolvedContext,
+                    cfg: cfg,
+                    selectionOverride: selectionOverride,
+                    display: display,
+                    lookupContextOverride: lookupContextOverride
+                )
             },
-            buildTabClipboardContent: { [weak self] cfg, context in
-                guard let self else { return "" }
-                return await buildTabClipboardContent(cfg: cfg, context: context)
+            buildTabClipboardContent: { [weak self] cfg, context, lookupContextOverride in
+                guard let self else {
+                    throw MCPError.internalError("Window deallocated while assembling prompt export content")
+                }
+                return try await buildTabClipboardContent(
+                    cfg: cfg,
+                    context: context,
+                    lookupContextOverride: lookupContextOverride
+                )
             },
             writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings in
                 guard let self else { throw MCPError.internalError("Window deallocated while exporting prompt") }

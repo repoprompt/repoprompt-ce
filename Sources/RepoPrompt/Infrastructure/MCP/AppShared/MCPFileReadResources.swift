@@ -348,7 +348,10 @@ struct MCPFileReadResources {
             let standardized = StandardizedPath.absolute((path as NSString).expandingTildeInPath)
             let underRoot = roots.contains { standardized == $0.standardizedFullPath || StandardizedPath.isDescendant(standardized, of: $0.standardizedFullPath) }
             guard path.hasPrefix("/"), !underRoot else { return "Loaded roots: \(rootsList)" }
-            return "The requested path '\(path)' is not inside any loaded folder in this window. Loaded roots: \(rootsList). Use the 'manage_workspaces' tool to switch to a workspace containing this path, or add the folder to the current workspace."
+            if case .visibleWorkspace = rootScope {
+                return "The requested path '\(path)' is not inside any loaded folder in this window. Loaded roots: \(rootsList). Use the 'manage_workspaces' tool to switch to a workspace containing this path, or add the folder to the current workspace."
+            }
+            return "The requested path '\(path)' is not inside any loaded folder for this bound workspace. Loaded roots: \(rootsList)."
         }
         return "Loaded roots: \(rootsList)"
     }
