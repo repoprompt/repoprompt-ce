@@ -3778,6 +3778,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func setupObservers() {
+        if let secureStore = providerBindingService.preferences.securePermissions {
+            NotificationCenter.default.publisher(for: .agentPermissionPresentationDidChange, object: secureStore)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    guard let self, let session = activeSession else { return }
+                    let controlsChanged = updatePermissionBindingState(from: session, syncUI: false)
+                    let guidanceChanged = refreshAutoEditPermissionGuidanceForActiveSession(syncUI: false)
+                    if controlsChanged {
+                        syncComposerUIState(tabID: session.tabID)
+                    }
+                    if controlsChanged || guidanceChanged {
+                        ui.statusPills.update(makeStatusPillsSnapshot())
+                    }
+                }
+                .store(in: &cancellables)
+        }
         OracleBackgroundInvocationRegistry.shared.availabilityChanges
             .sink { [weak self] owner in self?.refreshOracleBackgroundCancelTarget(owner: owner) }
             .store(in: &cancellables)
@@ -18489,6 +18505,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let session = try requireCurrentAgentSessionLifecycleTarget(target, intent: .setStatus)
+        if session?.subscriptionAccountBinding.blocksProviderOperations == true {
+            throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
+        }
         guard let identitySessionID = target.identity?.sessionID else {
             promptManager?.renameComposeTab(target.tabID, to: validatedName)
             return
@@ -18515,6 +18534,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func renameSession(tabID: UUID, to newName: String) {
+        guard sessions[tabID]?.subscriptionAccountBinding.blocksProviderOperations != true else { return }
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
 
@@ -18584,6 +18604,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     @discardableResult
     func cleanupProviderConversationForDeletedAgentSession(_ session: TabSession) async -> ProviderConversationCleanupOutcome? {
+        guard !session.subscriptionAccountBinding.blocksProviderOperations else { return nil }
         let action = GlobalSettingsStore.shared.providerConversationCleanupAction()
         let handle = providerCleanupHandle(
             provider: session.selectedAgent.rawValue,

@@ -10852,7 +10852,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 fixture.indexEntries = [c: carrierEntry(c, tabID: x.id)]
                 try fixture.installCarriers()
                 let live = AgentModeViewModel.TabSession(tabID: y.id)
-                live.testInstallPersistentSessionBinding(sessionID: c)
+                live.installPersistentSessionBinding(.init(tabID: y.id, sessionID: c, workspaceID: workspace.id))
                 live.runState = .running
                 fixture.window.agentModeViewModel.test_installLiveSession(live)
                 let source = LiveAgentSessionInventorySource(scanner: Scanner(), windows: { [fixture.window] }, links: { ([], []) })
@@ -10982,7 +10982,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         vm.test_installSessionIndexSnapshot(entries, owner: owner, latestOwner: owner, activeWorkspace: workspace)
         if let live {
             let session = AgentModeViewModel.TabSession(tabID: live.tabID)
-            session.testInstallPersistentSessionBinding(sessionID: live.sessionID)
+            session.installPersistentSessionBinding(.init(tabID: live.tabID, sessionID: live.sessionID, workspaceID: workspace.id))
             session.runState = live.state
             vm.test_installLiveSession(session)
         }

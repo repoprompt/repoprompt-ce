@@ -52,6 +52,7 @@ final class AgentSessionHandoffRuntime {
     ) -> ProviderSwitchMutation? {
         guard providerSwitchMutation == nil, command.writer.scope === scope, command.isCurrent else { return nil }
         let session = command.writer.session
+        guard !session.subscriptionAccountBinding.blocksProviderOperations else { return nil }
         let mutation = ProviderSwitchMutation(
             id: UUID(), tabID: session.tabID, writer: command.identity,
             previewID: previewID, saveGenerationAtEntry: session.saveRequestGeneration
@@ -510,7 +511,7 @@ final class AgentSessionHandoffRuntime {
                 break
             case .providerSwitchUnconfirmed, .providerHandoverNeedsReview,
                  .endpointInvalidated, .targetLoading, .targetRestoreUnavailable,
-                 .targetCreationIncomplete:
+                 .targetCreationIncomplete, .targetSubscriptionReadOnly:
                 return .hard(AgentSessionLinkSendFailure(reason).message)
             }
         }

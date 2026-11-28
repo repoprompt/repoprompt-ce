@@ -489,9 +489,9 @@ extension AgentSessionLinkExecutionRuntime {
                     && session.codexController.map(ObjectIdentifier.init) == controllerID
             }
             var ownsDispatchClaim = false
-            @MainActor func reject() {
+            @MainActor func reject(_ message: String = "The waiting request changed before the provider received this reply.") {
                 if ownsDispatchClaim { agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID) }
-                rejectInput("The waiting request changed before the provider received this reply.")
+                rejectInput(message)
             }
             guard isCurrent() else { reject()
                 return
@@ -520,14 +520,27 @@ extension AgentSessionLinkExecutionRuntime {
                 return
             }
             let readiness = await qualifyProviderInputRoute(for: session)
-            guard readiness.allowsDispatch, isCurrent(),
-                  agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness)
-            else { reject()
+            guard readiness.allowsDispatch else {
+                let message = switch readiness {
+                case .unavailable: "RepoPrompt MCP route qualification was unavailable. Your instruction was restored."
+                case .superseded: "RepoPrompt MCP route qualification changed before dispatch. Your instruction was restored."
+                case .cancelled: "The instruction was cancelled before provider dispatch and was restored."
+                case .notRequired, .ready: "The instruction was not sent and was restored."
+                }
+                reject(message)
+                return
+            }
+            guard isCurrent() else { reject()
+                return
+            }
+            guard agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness) else {
+                reject("RepoPrompt MCP routing changed before provider dispatch. Your instruction was restored.")
                 return
             }
             let monitoring = agentSessionLinkDecoratedProviderText(augmented, session: session, dispatchID: dispatchID)
             ownsDispatchClaim = monitoring.claim != nil
-            guard !monitoring.mustAbortDispatch else { reject()
+            guard !monitoring.mustAbortDispatch else {
+                reject("RepoPrompt MCP catalog input was unavailable. Your instruction was restored.")
                 return
             }
             guard await capturedWorkspace?.validate() ?? true, isCurrent() else { reject()

@@ -32,6 +32,7 @@ extension AgentSessionHandoffRuntime {
         retirementOverride: (@MainActor (AgentTabSession) async -> Void)?
     ) -> (@MainActor () async -> Void)? {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID),
+              !command.writer.session.subscriptionAccountBinding.blocksProviderOperations,
               providerSwitchMutation?.phase == .preparing, let host = claim.scope.executableHost,
               updateProviderSwitchMutation(mutationID, phase: .detached)
         else { return nil }
@@ -48,7 +49,8 @@ extension AgentSessionHandoffRuntime {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID) else { return .refused }
         let session = command.writer.session
         let owner = command.writer.scope
-        guard session.pendingHandoff == rollback.handoff else { return .refused }
+        guard !session.subscriptionAccountBinding.blocksProviderOperations,
+              session.pendingHandoff == rollback.handoff else { return .refused }
         let outcome: String
         switch change {
         case let .replace(destination):

@@ -698,6 +698,35 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertNil(session.pendingHandoff.payload)
     }
 
+    func testDetachedSubscriptionRefusesProviderSwitchBeforePublishingSummary() async throws {
+        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
+        )
+        let session = fixture.session
+        let command = try host.scope.admit(session: session)
+        session.subscriptionAccountBinding = .detached
+        let handoff = host.scope.handoff
+        let originalItems = session.items
+        let originalHandoff = session.pendingHandoff
+
+        XCTAssertEqual(
+            handoff.providerSwitchTransitionAdmission(session),
+            .hard(AgentSessionSubscriptionBinding.notRunnableMessage)
+        )
+        XCTAssertNil(handoff.beginProviderSwitchMutation(command: command, previewID: UUID()))
+        let summary = await handoff.generateProviderSwitchSummary(
+            .init(
+                rowID: UUID(), destination: .codexExec, model: "destination-model", wordLimit: 100,
+                stopFence: AgentRunStartStopFence(session: session), context: nil
+            ), command: command
+        )
+        guard case .refused = summary else { return XCTFail("A detached subscription must refuse Summary") }
+        XCTAssertEqual(session.items, originalItems)
+        XCTAssertEqual(session.pendingHandoff, originalHandoff)
+        XCTAssertNil(handoff.providerSwitchSummary(for: session))
+        XCTAssertTrue(provider.promptedMessages.isEmpty)
+    }
+
     func testCanonicalComposerPublicationRefusalUsesPrepublicationCleanupOnly() async throws {
         for change in ["claim", "claim-existing-draft", "membership", "draft", "workflow", "reused-row"] {
             let (host, f, _, provider, _, _, _) = try await hostStartupFixture(
@@ -3232,13 +3261,24 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let current = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID)
         let snapshot = try XCTUnwrap(current)
         var changed = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        var overlayWorkspace = changed
+        overlayWorkspace.customStoragePath = snapshot.document.fileURL.deletingLastPathComponent()
+            .appendingPathComponent("routing-only-storage")
+        let overlayDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(overlayWorkspace), fileURL: snapshot.document.fileURL
+        )
+        _ = await authority.store.registerReadDocument(overlayDocument)
+        let overlayAdmission = try await captured.resolve()
+        XCTAssertEqual(overlayAdmission.resources.storageDirectory, changed.customStoragePath)
+        let validatePlacement = try XCTUnwrap(admission.resources.validatePlacement)
+        try await validatePlacement()
+
         let index = try XCTUnwrap(changed.composeTabs.firstIndex(where: { $0.id == f.session.tabID }))
         changed.composeTabs[index].promptText = "Unrelated to execution placement"
         let result = try await authority.replaceWorkingFailClosed(
             changed, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
         )
         XCTAssertEqual(result.disposition, .applied)
-        let validatePlacement = try XCTUnwrap(admission.resources.validatePlacement)
         try await validatePlacement()
         let afterPromptEdit = try await captured.resolve()
         XCTAssertEqual(afterPromptEdit.command.identity, command.identity)
