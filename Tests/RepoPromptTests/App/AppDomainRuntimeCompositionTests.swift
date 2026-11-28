@@ -201,6 +201,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
         let savedSessionID = UUID()
         var canonicalWorkspace = fixture.workspace
+        canonicalWorkspace.repoPaths = ["   ", "file:///ignored/repo", "  \(fixture.root.path)  ", fixture.root.path]
         var canonicalTab = try XCTUnwrap(canonicalWorkspace.composeTabs.first)
         canonicalTab.activeAgentSessionID = savedSessionID
         canonicalWorkspace.composeTabs = [canonicalTab]
@@ -220,7 +221,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
         var overlayWorkspace = canonicalWorkspace
         overlayWorkspace.name = "Transient Read Overlay With Divergent Root"
-        overlayWorkspace.repoPaths = [overlayRoot.path]
+        overlayWorkspace.repoPaths = ["   ", "file:///ignored/overlay", "  \(overlayRoot.path)  ", overlayRoot.path]
         let overlayDocument = try DomainWorkspaceDocument.decode(
             documentBytes: JSONEncoder().encode(overlayWorkspace),
             fileURL: fixture.workspaceURL
@@ -312,6 +313,43 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
                 )
                 XCTFail("Canonical run security context must not authorize divergent overlay root")
             } catch DomainMutationPolicyError.grantMissing {}
+
+            // 1b. Lease-managed canonical provider admission commits via providerBindingIsPublished(.canonicalRunScoped).
+            let canonicalSession = host.scope.makeSession(tabID: canonicalTab.id)
+            canonicalSession.installPersistentSessionBinding(.init(
+                tabID: canonicalTab.id, sessionID: savedSessionID, workspaceID: canonicalWorkspace.id
+            ))
+            canonicalSession.hasLoadedPersistedState = true
+            canonicalSession.recordRestorationAuthoritative(.persistedPayloadApplied)
+            let providerPolicyRunID = UUID()
+            canonicalSession.installRunID(providerPolicyRunID)
+            let providerAttempt = canonicalSession.beginRunAttempt(source: "canonical.provider.policy")
+            host.scope.replaceSessions([canonicalTab.id: canonicalSession])
+            let providerClient = "canonical-provider-commit-\(UUID())"
+            let providerPolicy = await network.installClientConnectionPolicy(
+                for: providerClient, windowID: host.routeID, restrictedTools: [],
+                runID: providerPolicyRunID, purpose: .agentModeRun,
+                routingOwner: host.route, originatingContextSource: host.originatingContextSource
+            )
+            let providerReceipt = try XCTUnwrap(providerPolicy)
+            addTeardownBlock { await network.cleanupRunRoutingState(ownedBy: providerReceipt) }
+            let providerConnID = UUID()
+            let providerInstallation = await host.route.installPendingPolicy(
+                providerReceipt, connectionID: providerConnID, clientName: providerClient, tabID: nil
+            )
+            let providerInstalled = try XCTUnwrap(providerInstallation)
+            let providerCanCommit = await host.route.canCommitPendingPolicy(
+                providerReceipt, token: providerInstalled.token
+            )
+            XCTAssertTrue(providerCanCommit)
+            let providerReg = try await fixture.runtime.routingCoordinator.currentRegistration(connectionID: providerConnID)
+            let providerResolved = try await fixture.runtime.routingCoordinator.resolveReadContextWithWorkspace(
+                connection: providerReg
+            )
+            XCTAssertEqual(providerResolved.handle.bindingKind, .canonicalRunScoped(runID: providerPolicyRunID))
+            _ = canonicalSession.endRunAttempt(ifCurrent: providerAttempt, source: "canonical.provider.policy")
+            host.scope.replaceSessions([:])
+            await network.cleanupRunRoutingState(ownedBy: providerReceipt)
 
             // 2. .savedRunScoped resolves canonical snapshot and canonical authorized roots across overlay.
             let savedRunID = UUID()
