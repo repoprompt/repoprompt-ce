@@ -233,7 +233,7 @@ final class MCPPromptContextToolProvider {
         let codeMapFiles: [String]? = try await {
             guard includesCodemaps else { return nil }
             let collections = try await dependencies.prompt.selectionCollectionsForCurrentTabContext()
-            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .allLoaded)
+            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
             let display = try (dependencies.context.requirePromptVM()).filePathDisplayOption
             return collections.codemap.map { entry in
                 if display == .full {
@@ -300,7 +300,6 @@ final class MCPPromptContextToolProvider {
 
         let exportMetadata = try await withPromptExportPhase(.promptExportMetadataAssembly) {
             let pathDisplay = try (dependencies.context.requirePromptVM()).filePathDisplayOption
-            let rootRefs = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .allLoaded)
             let effectiveContext = tabContext.map { MCPResolvedTabContextSnapshot(snapshot: $0) } ?? resolvedContext
             let files = try await dependencies.prompt.buildExportSelectedFileInfos(
                 effectiveContext,
@@ -310,7 +309,6 @@ final class MCPPromptContextToolProvider {
             )
             return (
                 pathDisplay: pathDisplay,
-                rootRefs: rootRefs,
                 files: files,
                 tokens: TokenCalculationService.estimateTokens(for: text),
                 bytes: text.lengthOfBytes(using: .utf8)
@@ -325,6 +323,7 @@ final class MCPPromptContextToolProvider {
             )
             return (
                 physicalPath: lookupContext.translateInputPath(rawPath),
+                lookupRootScope: lookupContext.rootScope,
                 mutationRootMappings: mutationRootMappings
             )
         }
@@ -335,6 +334,7 @@ final class MCPPromptContextToolProvider {
             let path = try await dependencies.prompt.writePromptExportFile(
                 destination.physicalPath,
                 text,
+                destination.lookupRootScope,
                 destination.mutationRootMappings
             )
             await dependencies.prompt.reachExportPhaseHook(.afterDurableWrite)
@@ -344,17 +344,23 @@ final class MCPPromptContextToolProvider {
         try await withPromptExportPhase(.promptExportIngressWait) {
             _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngressForExplicitRequest(
                 userPath: resolvedPath,
-                fallbackScope: .allLoaded
+                fallbackScope: destination.lookupRootScope
             )
         }
 
         return try await withPromptExportPhase(.promptExportReplyAssembly) {
-            let exportPath = exportMetadata.pathDisplay == .full
-                ? resolvedPath
-                : MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
-                    forPath: resolvedPath,
-                    rootRefs: exportMetadata.rootRefs
+            let exportPath: String
+            if exportMetadata.pathDisplay == .full {
+                exportPath = resolvedPath
+            } else {
+                let rootRefs = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
+                    scope: destination.lookupRootScope
                 )
+                exportPath = MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
+                    forPath: resolvedPath,
+                    rootRefs: rootRefs
+                )
+            }
             let envelope = ToolResultDTOs.PromptToolEnvelope.forExport(ToolResultDTOs.PromptExportReply(
                 path: exportPath,
                 tokens: exportMetadata.tokens,

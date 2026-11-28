@@ -366,6 +366,141 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testDetachedHostReadAndTreeOutOfScopeErrorsReportBoundRootsNotVisibleWindowRoots() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let rootB = fixture.directory.appendingPathComponent("visible-workspace-B", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootB, withIntermediateDirectories: true)
+
+        let sessionID = UUID()
+        var canonicalWorkspace = fixture.workspace
+        var canonicalTab = try XCTUnwrap(canonicalWorkspace.composeTabs.first)
+        canonicalTab.activeAgentSessionID = sessionID
+        canonicalWorkspace.composeTabs = [canonicalTab]
+        canonicalWorkspace.activeComposeTabID = canonicalTab.id
+
+        let beforeSaveValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let beforeSave = try XCTUnwrap(beforeSaveValue)
+        let saved = try await fixture.authority.save(
+            canonicalWorkspace,
+            fileURL: fixture.workspaceURL,
+            expectedWorkspaceRevision: beforeSave.revisions.workingRevision,
+            expectedContentDigest: beforeSave.document.contentDigest
+        )
+        XCTAssertEqual(saved.disposition, .applied)
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: canonicalWorkspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let catalogLease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+        let session = host.scope.makeSession(tabID: canonicalTab.id)
+        session.installPersistentSessionBinding(.init(
+            tabID: canonicalTab.id, sessionID: sessionID, workspaceID: canonicalWorkspace.id
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        let hostRunID = UUID()
+        session.installRunID(hostRunID)
+        host.scope.replaceSessions([canonicalTab.id: session])
+        let command = try host.scope.admit(session: session, expectedWorkspaceID: canonicalWorkspace.id)
+
+        let hostConnectionID = UUID()
+        var hostTabContext = MCPTabContextSnapshot(
+            tabID: canonicalTab.id,
+            windowID: host.routeID,
+            workspaceID: canonicalWorkspace.id,
+            promptText: "",
+            selection: canonicalTab.selection,
+            selectedMetaPromptIDs: [],
+            tabName: canonicalTab.name,
+            runID: hostRunID,
+            activeAgentSessionID: sessionID,
+            explicitlyBound: false
+        )
+        hostTabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+        hostTabContext.modelWriterAtBinding = .captured(command.identity)
+        host.route.runRouteBindings.tabContextByConnectionID[hostConnectionID] = hostTabContext
+        host.route.publishBinding(connectionID: hostConnectionID, context: hostTabContext)
+        await host.route.settleRoutingPublications()
+
+        // Detach Workspace A's primary root so the visible window initially has no loaded roots.
+        await fixture.files.detachRootPresentations(ids: catalogLease.roots.map(\.id))
+
+        let hostFileReads = host.makeHostFileReadResources(catalogLease)
+        let hostTreeBinding = try XCTUnwrap(hostFileReads.binding(named: MCPWindowToolName.getFileTree, route: host.route))
+        let hostReadBinding = try XCTUnwrap(hostFileReads.binding(named: MCPWindowToolName.readFile, route: host.route))
+
+        let canonicalRootPath = fixture.root.standardizedFileURL.path
+        let rootBPath = rootB.standardizedFileURL.path
+        let outsidePath = "/nonexistent-outside-\(UUID().uuidString)"
+
+        let treeNoVisibleInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.getFileTree,
+            metadata: .init(connectionID: hostConnectionID, clientName: nil, windowID: host.routeID)
+        )
+        let treeNoVisibleValue = try await MCPInvocationContextBridge.withInvocation(treeNoVisibleInvocation) {
+            try await hostTreeBinding(["mode": .string("full"), "path": .string(outsidePath)])
+        }
+        let treeNoVisibleText = try XCTUnwrap(treeNoVisibleValue.objectValue?["tree"]?.stringValue)
+        XCTAssertTrue(treeNoVisibleText.contains(canonicalRootPath), treeNoVisibleText)
+        XCTAssertFalse(treeNoVisibleText.contains("No workspace is currently loaded in this window"), treeNoVisibleText)
+
+        let readNoVisibleInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.readFile,
+            metadata: .init(connectionID: hostConnectionID, clientName: nil, windowID: host.routeID)
+        )
+        do {
+            _ = try await MCPInvocationContextBridge.withInvocation(readNoVisibleInvocation) {
+                try await hostReadBinding(["path": .string("\(outsidePath)/file.txt")])
+            }
+            XCTFail("Expected out-of-scope read_file to fail with bound roots message")
+        } catch let MCPError.invalidParams(message) {
+            let text = try XCTUnwrap(message)
+            XCTAssertTrue(text.contains(canonicalRootPath), text)
+            XCTAssertFalse(text.contains("No workspace is currently loaded in this window"), text)
+        }
+
+        // Load an unrelated visible Workspace B root into the same store and verify neither
+        // get_file_tree nor read_file on the detached host reports Workspace B's visible root.
+        let visibleB = try await fixture.files.loadRoot(
+            path: rootB.path,
+            fileSystemSettings: fixture.settingsStore.fileSystemSettingsSnapshot()
+        )
+        addTeardownBlock { await fixture.files.unloadRoot(id: visibleB.id) }
+
+        let treeWithVisibleBValue = try await MCPInvocationContextBridge.withInvocation(treeNoVisibleInvocation) {
+            try await hostTreeBinding(["mode": .string("full"), "path": .string(outsidePath)])
+        }
+        let treeWithVisibleBText = try XCTUnwrap(treeWithVisibleBValue.objectValue?["tree"]?.stringValue)
+        XCTAssertTrue(treeWithVisibleBText.contains(canonicalRootPath), treeWithVisibleBText)
+        XCTAssertFalse(treeWithVisibleBText.contains(rootBPath), treeWithVisibleBText)
+
+        do {
+            _ = try await MCPInvocationContextBridge.withInvocation(readNoVisibleInvocation) {
+                try await hostReadBinding(["path": .string("\(outsidePath)/file.txt")])
+            }
+            XCTFail("Expected out-of-scope read_file to report bound root instead of visible Workspace B root")
+        } catch let MCPError.invalidParams(message) {
+            let text = try XCTUnwrap(message)
+            XCTAssertTrue(text.contains(canonicalRootPath), text)
+            XCTAssertFalse(text.contains(rootBPath), text)
+        }
+
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
     func testPrepareVisibleAgentHostSucceedsAcrossConcurrentLastUsedAndSaveDuringRootRetention() async throws {
         let fixture = try await makeVisibleHostPreparationFixture()
         let beforeValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)

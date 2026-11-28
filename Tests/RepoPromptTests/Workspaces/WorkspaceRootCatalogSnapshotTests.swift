@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 @testable import RepoPromptWorkspaceContext
@@ -379,6 +380,130 @@ import XCTest
             if case .workspace = detachedReadOnRootless {
                 XCTFail("Detached retained root file must not resolve in a rootless visible workspace")
             }
+        }
+
+        @MainActor
+        func testDetachedRetainedCollidingRootDoesNotLeakIntoVisibleDisplayPathsOrPromptExport() async throws {
+            let containerA = try makeTemporaryRoot(name: "DetachedContainerA")
+            let containerB = try makeTemporaryRoot(name: "VisibleContainerB")
+            let detachedRootURL = containerA.appendingPathComponent("Project", isDirectory: true)
+            let visibleRootURL = containerB.appendingPathComponent("Project", isDirectory: true)
+            try FileManager.default.createDirectory(at: detachedRootURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: visibleRootURL, withIntermediateDirectories: true)
+            let visibleFileURL = visibleRootURL.appendingPathComponent("VisibleFile.txt")
+            try Data("visible".utf8).write(to: visibleFileURL)
+
+            let source = WorkspaceModel(name: "Source", repoPaths: [])
+            let workspaceA = WorkspaceModel(name: "WorkspaceA", repoPaths: [detachedRootURL.path])
+            let workspaceB = WorkspaceModel(name: "WorkspaceB", repoPaths: [visibleRootURL.path])
+
+            let filesVM = WorkspaceFilesViewModel()
+            let keyManager = KeyManager(
+                secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
+            )
+            let apiSettings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false
+            )
+            let settingsManager = WindowSettingsManager(windowID: -1)
+            let promptVM = PromptViewModel(
+                fileManager: filesVM,
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                apiSettingsViewModel: apiSettings,
+                windowID: -1,
+                settingsManager: settingsManager
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: filesVM,
+                promptViewModel: promptVM,
+                performInitialWorkspaceActivation: false
+            )
+            manager.workspaces = [source, workspaceA, workspaceB]
+            manager.activeWorkspace = source
+
+            let initialSwitch = await manager.switchWorkspace(to: workspaceA, saveState: false, reason: "load-detached-a")
+            XCTAssertTrue(initialSwitch.didSwitch)
+
+            let store = filesVM.workspaceFileContextStore
+            let initialVisibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            let loadedA = try XCTUnwrap(initialVisibleRoots.first)
+            let retention = try await store.retainRoots(ids: [loadedA.id])
+            addTeardownBlock { await store.releaseRootRetention(retention) }
+
+            let switchToB = await manager.switchWorkspace(to: workspaceB, saveState: false, reason: "switch-to-visible-b")
+            XCTAssertTrue(switchToB.didSwitch)
+
+            // Wait for Workspace B's file record to be indexed under the visible root.
+            let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(visibleRoots.map(\.standardizedFullPath), [visibleRootURL.standardizedFileURL.path])
+            let allRoots = await store.rootRefs(scope: .allLoaded)
+            XCTAssertEqual(allRoots.count, 2)
+
+            let service = MCPService(
+                hostBootstrapOperation: {},
+                controllerStartOperation: {},
+                controllerFullShutdownOperation: {}
+            )
+            let oracle = OracleViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                promptViewModel: promptVM,
+                workspaceManager: manager,
+                chatData: ChatDataService()
+            )
+            let mcpServer = MCPServerViewModel(
+                service: service,
+                promptVM: promptVM,
+                oracleVM: oracle,
+                workspaceManager: manager,
+                windowID: -1,
+                workspaceSearch: { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in
+                    throw MCPError.internalError("unused")
+                },
+                ensureGitDataRootLoaded: { _, _ in
+                    throw MCPError.internalError("unused")
+                }
+            )
+
+            let reader = WorkspaceReadableFileService(store: store)
+            let visibleResolution = try await reader.resolveReadFileRequest("VisibleFile.txt", rootScope: .visibleWorkspace)
+            guard case let .workspace(visibleMatch) = visibleResolution else {
+                return XCTFail("Expected visible file-read resolution for VisibleFile.txt, got \(visibleResolution)")
+            }
+            let displayPath = await mcpServer.prefixedRelativePath(for: visibleMatch.file, rootScope: .visibleWorkspace)
+            XCTAssertEqual(displayPath, "VisibleFile.txt")
+
+            let blockedExportURL = detachedRootURL.appendingPathComponent("detached-export.md")
+            do {
+                _ = try await mcpServer.writePromptExportFile(
+                    path: blockedExportURL.path,
+                    content: "blocked",
+                    lookupRootScope: .visibleWorkspace,
+                    mutationRootMappings: []
+                )
+                XCTFail("Visible prompt export must reject paths under an unrelated detached retained root")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, "Protected prompt export outside a loaded workspace root is unsupported.")
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: blockedExportURL.path))
+
+            let allowedExportURL = visibleRootURL.appendingPathComponent("visible-export.md")
+            let writtenPath = try await mcpServer.writePromptExportFile(
+                path: allowedExportURL.path,
+                content: "exported",
+                lookupRootScope: .visibleWorkspace,
+                mutationRootMappings: []
+            )
+            XCTAssertEqual(writtenPath, allowedExportURL.standardizedFileURL.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: allowedExportURL.path))
+            let refreshedVisibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(
+                MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
+                    forPath: writtenPath,
+                    rootRefs: refreshedVisibleRoots
+                ),
+                "visible-export.md"
+            )
         }
 
         @MainActor
