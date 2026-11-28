@@ -967,12 +967,13 @@ struct AgentComposerView: View, Equatable {
                         inputText: localInputText,
                         hasMessages: false, // Disable resend in agent mode - just show greyed send button
                         sendWhenEmpty: hasPendingAttachments,
-                        sendTooltip: disabledSendTooltip ?? (actions.sendTitle ?? (repromptPresentation == nil ? "Send Message (Return)" : "Send Current Text (Return)")),
+                        isDisabled: !canSubmitToRenderedTarget,
+                        sendTooltip: actions.sendTitle ?? (repromptPresentation == nil ? "Send Message (Return)" : "Send Current Text (Return)"),
+                        disabledTooltip: disabledSendTooltip,
                         foregroundColor: .accentColor,
                         sendAction: sendMessage,
                         resendAction: {}
                     )
-                    .disabled(!canSubmitToRenderedTarget)
                     .transaction { transaction in
                         transaction.animation = nil
                     }

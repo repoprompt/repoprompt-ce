@@ -4,6 +4,7 @@ import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 extension CodeMapArtifactRuntime {
     static let processWideProvider: CodeMapArtifactRuntimeProvider = {
@@ -109,7 +110,11 @@ enum WindowStateCompositionFactory {
             store: runtime.workspaceStore, windowID: route.identity.routeID,
             metadataPathPolicy: runtime.configuration.metadataPathPolicy
         )
-        let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders { workspace.repoPaths.first }
+        let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
+            StandardizedPath.canonicalWorkspaceRootPaths(
+                workspace.isSystemWorkspace ? [] : workspace.repoPaths
+            ).first
+        }
         let host = AgentSessionRuntimeHost(
             route: route, executionRouteLease: executionLease,
             workspacePath: paths.sessionWorkspacePath, runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,

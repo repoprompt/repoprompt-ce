@@ -417,7 +417,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     @MainActor
     func testCanonicalCarrierAdmissionAndWorktreePreparationNormalizeWhitespaceAndDuplicateRepoPaths() async throws {
         let fixture = try await makeVisibleHostPreparationFixture { root in
-            ["  \(root.path)  ", root.path]
+            ["   ", "file:///ignored/repo", "  \(root.path)  ", root.path]
         }
         let sessionID = UUID()
         var canonicalWorkspace = fixture.workspace
@@ -517,6 +517,36 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             requireTarget: {}
         )
         XCTAssertEqual(preparedRoot, canonicalRoot)
+
+        let activation = try XCTUnwrap(host.workspaceActivation)
+        let rootIDs = try await activation.loadedRootIDs(for: command, route: host.route)
+        let startupResources = try await host.captureStartupResources(for: command, rootIDs: rootIDs)
+        XCTAssertEqual(startupResources.workspacePaths, [canonicalRoot])
+        let launchInput = try await startupResources.captureProviderLaunchInput(for: command)
+        XCTAssertEqual(try launchInput.claudeWorkspacePath(for: session), canonicalRoot)
+        XCTAssertEqual(try launchInput.codexWorkspacePaths(for: session), .uniform(canonicalRoot))
+
+        let initialInput = try await activation.captureInput(command: command, rootIDs: rootIDs, route: host.route)
+        XCTAssertEqual(initialInput.workspace.workspacePaths, [canonicalRoot])
+
+        let worktreeAdmission = try await activation.captureWorktreeAdmission(
+            command: command, rootIDs: rootIDs, route: host.route
+        )
+        XCTAssertEqual(worktreeAdmission.resources.fallbackWorkspacePath, canonicalRoot)
+        XCTAssertEqual(worktreeAdmission.resources.declaredRepoPaths, [canonicalRoot])
+
+        var systemWorkspace = canonicalWorkspace
+        systemWorkspace.isSystemWorkspace = true
+        let systemDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(systemWorkspace),
+            fileURL: fixture.workspaceURL
+        )
+        XCTAssertEqual(systemDocument.metadata.canonicalLoadableRepoPaths, [])
+        XCTAssertNil(
+            StandardizedPath.canonicalWorkspaceRootPaths(
+                systemWorkspace.isSystemWorkspace ? [] : systemWorkspace.repoPaths
+            ).first
+        )
 
         await retireVisibleHost(host)
     }

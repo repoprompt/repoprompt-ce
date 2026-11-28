@@ -82,7 +82,7 @@ final class AgentSessionHostStartupResources {
         selection = tab.selection
         worktreeBindings = session.worktreeBindings
         promptText = tab.promptText
-        workspacePaths = lease.snapshot.document.metadata.repoPaths
+        workspacePaths = lease.snapshot.document.metadata.canonicalLoadableRepoPaths
         workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePaths.first)
     }
 

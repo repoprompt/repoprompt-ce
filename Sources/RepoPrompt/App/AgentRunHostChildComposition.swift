@@ -284,7 +284,9 @@ extension AgentRunHostStartTransaction {
         else { throw MCPFileToolAuthorityFailure.superseded }
         let writer = command.writer
         let session = writer.session
-        let fallbackPath = StandardizedPath.canonicalWorkspaceRootPaths(workspace.repoPaths).first
+        let fallbackPath = StandardizedPath.canonicalWorkspaceRootPaths(
+            workspace.isSystemWorkspace ? [] : workspace.repoPaths
+        ).first
         func requireCurrent() async throws {
             try expiry?.throwIfExpired()
             let snapshot = try await source.canonicalSnapshot()
