@@ -454,8 +454,9 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                     sessionID: fixture.sessionID, on: peer
                 ))
                 XCTAssertNil(peer.persistentSessionBindingIdentity)
-                // This refusal scenario requires legacy corruption, not an admitted second writer.
-                peer.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+                // Inject the competing claim at the same carrier after ordinary admission rejects it.
+                _ = peer.beginPersistentBindingTransition()
+                peer.installPersistentSessionBinding(.init(tabID: peer.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspaceID))
                 if peerReady { peer.recordRestorationAuthoritative(.persistedPayloadApplied) }
                 XCTAssertEqual(peer.permitsBoundOperationAndSave, peerReady)
                 XCTAssertTrue(try fixture.replica.agentModeViewModel.authoritativeLiveSession(for: fixture.sessionID) === peer)
