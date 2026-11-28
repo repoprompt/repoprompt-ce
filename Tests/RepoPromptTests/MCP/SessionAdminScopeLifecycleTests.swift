@@ -10852,7 +10852,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 fixture.indexEntries = [c: carrierEntry(c, tabID: x.id)]
                 try fixture.installCarriers()
                 let live = AgentModeViewModel.TabSession(tabID: y.id)
-                live.testInstallPersistentSessionBinding(sessionID: c)
+                live.installPersistentSessionBinding(.init(tabID: y.id, sessionID: c, workspaceID: workspace.id))
                 live.runState = .running
                 fixture.window.agentModeViewModel.test_installLiveSession(live)
                 let source = LiveAgentSessionInventorySource(scanner: Scanner(), windows: { [fixture.window] }, links: { ([], []) })
@@ -10982,7 +10982,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         vm.test_installSessionIndexSnapshot(entries, owner: owner, latestOwner: owner, activeWorkspace: workspace)
         if let live {
             let session = AgentModeViewModel.TabSession(tabID: live.tabID)
-            session.testInstallPersistentSessionBinding(sessionID: live.sessionID)
+            session.installPersistentSessionBinding(.init(tabID: live.tabID, sessionID: live.sessionID, workspaceID: workspace.id))
             session.runState = live.state
             vm.test_installLiveSession(session)
         }
@@ -11114,7 +11114,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         }
     }
 
-    func testReplicaMetadataMismatchOmitsOnlyConflictingSession() async throws {
+    func testReplicaSaveDateDriftRetainsSessionAndUsesLatestActivity() async throws {
         try await MCPSharedServerTestLease.shared.withLease { _ in
             try await withCarrierWindows(count: 2) { windows in
                 let target = UUID(), healthy = UUID()
@@ -11130,9 +11130,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 for ordered in [windows, Array(windows.reversed())] {
                     let source = LiveAgentSessionInventorySource(scanner: Scanner(), windows: { ordered }, links: { ([], []) })
                     let snapshot = try await source.snapshot(read: .init(loadedOnly: true))
-                    XCTAssertEqual(Set(snapshot.records.keys), [healthy])
-                    XCTAssertEqual(snapshot.unresolvedSessions, [target: "replica_mismatch"])
-                    XCTAssertFalse(snapshot.recordsComplete)
+                    XCTAssertEqual(Set(snapshot.records.keys), [healthy, target])
+                    XCTAssertEqual(snapshot.records[target]?.lastActivityAt, Date(timeIntervalSince1970: 21))
+                    XCTAssertTrue(snapshot.unresolvedSessions.isEmpty)
+                    XCTAssertTrue(snapshot.recordsComplete)
                 }
             }
         }

@@ -479,7 +479,8 @@ final class AgentModeRunService {
                 providerControlCommand: providerControlCommand,
                 makeLease: makeLease,
                 stopFence: stopFence,
-                localComposerCandidate: localComposerCandidate
+                localComposerCandidate: localComposerCandidate,
+                initialUserItemID: initialUserItemID
             )
             if let resources {
                 return .resources(resources)
@@ -1778,7 +1779,7 @@ final class AgentModeRunService {
         let expectedRunID = session.runID
         let provider = session.provider
         let acpController = session.acpController
-        let hasAttemptTerminalResources = session.runAttemptTerminalResources?.ownership == ownership
+        let hasAttemptTerminalResources = session.runLifecycle.hasTerminalResources(for: ownership)
         let codexCancellationTarget = session.selectedAgent == .codexExec
             ? dependencies.codexCoordinator.captureCodexCancellationTarget(
                 session,

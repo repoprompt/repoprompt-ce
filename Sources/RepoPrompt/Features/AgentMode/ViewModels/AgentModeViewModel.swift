@@ -309,7 +309,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private static let lastUsedModelsByAgentKey = "agentMode.lastUsedModelsByAgent"
 
     @Published var providerSwitchPreview: ProviderSwitchPreview?
-    @Published var providerSwitchMutation: ProviderSwitchMutation?
+    var providerSwitchMutation: AgentSessionHandoffRuntime.ProviderSwitchMutation? {
+        runtimeSessionStore.handoff.providerSwitchMutation
+    }
+
     @Published var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
     #if DEBUG
         var test_providerSwitchRetirement: (@MainActor (TabSession) async -> Void)?
@@ -1207,7 +1210,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     nonisolated static let transcriptVisibleItemLimit = 50
     private nonisolated static let detachedTranscriptVisibleItemBuffer = 5
     private nonisolated static let detachedTranscriptEvictionChunkSize = 5
-    nonisolated static let staleComposerSubmitTargetMessage = "This composer changed before the message could be sent. Please try again."
+    nonisolated static let staleComposerSubmitTargetMessage = AgentSessionComposerSubmitRuntime.staleTargetMessage
 
     #if DEBUG
         var test_afterRebindOwnershipChecks: (@MainActor () async -> Void)?
@@ -2229,6 +2232,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 permissions: { [weak self] session in
                     guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
                     refreshAutoEditPermissionGuidanceForActiveSession()
+                },
+                providerSwitchSummary: { [weak self] tabID in
+                    guard let self, let session = sessions[tabID] else { return }
+                    providerSwitchGenerationSettled(session)
                 },
                 worktreeOperations: { [weak self] session in
                     guard let self, sessions[session.tabID] === session else { return }
@@ -3616,20 +3623,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             sessionTitle: { [weak manager = workspaceManager] session in
                 AgentSessionRestoreSupport.normalizedSessionTitle(manager?.composeTabName(with: session.tabID))
             },
-            providerSwitchGenerationSettled: { [weak self] session in self?.providerSwitchGenerationSettled(session) },
             prepareLaunch: { [weak self] in self?.makeFollowUpLaunch() },
             perfRecorder: perfRecorder
-        )
-    }
-
-    private func scheduleTypedACPFollowUpRun(
-        session: TabSession,
-        instruction: TabSession.PendingInstruction,
-        capturedStopFence: AgentRunStartStopFence? = nil
-    ) {
-        runtimeSessionStore.continuation.scheduleTypedACPFollowUp(
-            session: session, instruction: instruction, capturedStopFence: capturedStopFence,
-            launch: makeFollowUpLaunch()
         )
     }
 
@@ -8658,14 +8653,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         admission: AgentSessionWorktreeRuntime.Admission? = nil
     ) async throws -> ExecutionLocationContext {
         let primaryRoot: String
-        let store: WorkspaceFileContextStore
+        let visibleRoots: [WorkspaceRootRef]
         if let admission {
             try admission.requireCurrent()
-            guard let root = admission.resources.declaredRepoPaths.first, let capturedStore = admission.resources.store else {
+            guard let root = admission.resources.declaredRepoPaths.first else {
                 throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")
             }
             primaryRoot = root
-            store = capturedStore
+            visibleRoots = try await admission.resources.logicalRoots()
         } else {
             guard let workspace = workspaceManager?.activeWorkspace, !workspace.isSystemWorkspace,
                   let root = workspace.repoPaths.first, let promptManager
@@ -8673,10 +8668,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 throw ExecutionLocationTransitionError.unavailable("Execution location requires an active project workspace.")
             }
             primaryRoot = root
-            store = promptManager.workspaceFileContextStore
+            visibleRoots = await promptManager.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
         }
         let primaryPath = AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath((primaryRoot as NSString).expandingTildeInPath) ?? primaryRoot
-        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
         try admission?.requireCurrent()
         guard let logicalRoot = visibleRoots.first(where: {
             (AgentWorktreeRuntimeWorkspaceResolver.standardizedWorkspacePath($0.standardizedFullPath) ?? $0.standardizedFullPath) == primaryPath
@@ -8764,55 +8758,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             throw error
         }
-    }
-
-    /// Transfers runtime ownership without suspension. The returned cleanup touches only captured
-    /// instances, so a deadline may stop waiting without retiring a same-tab successor.
-    func detachProviderContextForProviderSwitch(_ session: TabSession) -> (@MainActor () async -> Void) {
-        let provider = session.provider
-        session.provider = nil
-        let acp = session.acpController
-        session.acpController = nil
-        let codex = codexCoordinator.detachForWorkspaceSwitchFinalizeSync(session, runIDs: [])
-        let claude = claudeCoordinator.detachForWorkspaceSwitchFinalizeSync(session)
-        let codexCoordinator = codexCoordinator
-        let claudeCoordinator = claudeCoordinator
-        #if DEBUG
-            let hook = test_providerSwitchRetirement
-        #endif
-        return {
-            #if DEBUG
-                if let hook {
-                    await hook(session)
-                    return
-                }
-            #endif
-            if let provider {
-                await provider.dispose()
-            }
-            if let acp {
-                await acp.cancelPrompt()
-                await acp.shutdown()
-            }
-            if let codex {
-                await codexCoordinator.retireDetachedControllerForWorkspaceSwitch(codex)
-            }
-            if let claude {
-                await claudeCoordinator.retireDetachedControllerForWorkspaceSwitch(claude, discardedSession: session)
-            }
-        }
-    }
-
-    func clearProviderContextForProviderSwitch(_ session: TabSession) {
-        codexCoordinator.clearCodexSessionState(session)
-        claudeCoordinator.rotateClaudeRuntimeEpoch(for: session)
-        session.providerSessionID = nil
-        session.providerCleanupHandle = nil
-        session.contextUsageSnapshot = nil
-        session.contextCompactedAt = nil
-        session.pendingNonCodexUserInputTokenQueue.removeAll()
-        session.activeNonCodexTurnTokenAccumulator = nil
-        AgentModeProcessRunIdentity.clearProcessRunID(for: session)
     }
 
     func updateWorktreeBindingSummariesInIndex(for session: TabSession) {
@@ -14844,13 +14789,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             isSuppressed: { [weak self] in self?.suppressesAgentSessionPersistence ?? false },
             bypassesSuppression: { [weak self] in self?.bypassesAgentSessionPersistenceSuppressionForTesting ?? false },
             isPreparedSavedHost: { [weak self] in self?.workspaceManager?.isSessionRuntimeProjection == true },
-            saveAdmission: { [weak self] session in
-                guard let self else { return "The session owner is unavailable." }
-                if let mutation = providerSwitchMutation, mutation.session === session, !mutation.allowsSave {
-                    return AgentSessionLinkSendFailure.targetBusy.rawValue
-                }
-                return nil
-            },
             creationIsCurrent: { [weak self] handle in self?.freshSessionCreationIsCurrent(handle) == true },
             admitBinding: { [weak self] session in
                 guard let self else { return nil }
@@ -15957,216 +15895,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         persistenceRuntime.scheduleSave(for: tabID)
     }
 
-    private func waitingInstructionReadinessErrorMessage(
-        _ readiness: ProviderInputRouteReadiness
-    ) -> String {
-        switch readiness {
-        case .unavailable:
-            "RepoPrompt MCP route qualification was unavailable. Your instruction was restored."
-        case .superseded:
-            "RepoPrompt MCP route qualification changed before dispatch. Your instruction was restored."
-        case .cancelled:
-            "The instruction was cancelled before provider dispatch and was restored."
-        case .notRequired, .ready:
-            "The instruction was not sent and was restored."
-        }
-    }
-
-    private func rollbackWaitingInstructionSubmission(
-        repromptedText: String? = nil,
-        tabID: UUID,
-        session: TabSession,
-        userItemID: UUID,
-        turnRuntimeAnchorRollback: AgentTurnUserAnchorRollbackState,
-        draftText: String,
-        attachments: [AgentFileAttachment],
-        taggedFiles: [AgentTaggedFileAttachment],
-        selectedWorkflow: AgentWorkflowDefinition?,
-        selectedWorkflowMutationGeneration: UInt64?,
-        managedTurn: AgentNoncomposerTurn? = nil,
-        message: String
-    ) {
-        guard sessions[tabID] === session else {
-            managedTurn?.sink.resolve(.unconfirmed(message: message))
-            return
-        }
-        removeUnconfirmedOptimisticCodexUserItem(
-            session: session,
-            tabID: tabID,
-            itemID: userItemID,
-            reason: "waiting instruction was not accepted by the provider"
-        )
-        rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
-        // A managed steer reports the withdrawal to its overseer and leaves the target user's
-        // composer exactly as it was.
-        if let managedTurn {
-            managedTurn.sink.resolve(.notAccepted(message: message))
-            return
-        }
-        restoreRejectedManualSubmissionComposerState(
-            repromptedText: repromptedText,
-            tabID: tabID,
-            session: session,
-            draftText: draftText,
-            attachments: attachments,
-            taggedFiles: taggedFiles,
-            selectedWorkflow: selectedWorkflow,
-            selectedWorkflowMutationGeneration: selectedWorkflowMutationGeneration,
-            message: message
-        )
-    }
-
-    private func dispatchWaitingInstructionSubmission(
-        repromptedText: String? = nil,
-        tabID: UUID,
-        session: TabSession,
-        text: String,
-        attachments: [AgentFileAttachment],
-        taggedFiles: [AgentTaggedFileAttachment],
-        userItemID: UUID,
-        turnRuntimeAnchorRollback: AgentTurnUserAnchorRollbackState,
-        draftText: String,
-        selectedWorkflow: AgentWorkflowDefinition?,
-        selectedWorkflowMutationGeneration: UInt64?,
-        managedTurn: AgentNoncomposerTurn? = nil,
-        localComposerCandidate: UUID? = nil,
-        skipsSlashExpansion: Bool = false,
-        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil
-    ) {
-        let expectedOwnership = session.activeRunOwnership
-        let expectedWaitID = session.instructionWaitID
-        let instructionCommand = linkExecutionRuntime.instructionCommand(for: session)
-        let expectedControllerID = session.codexController.map(ObjectIdentifier.init)
-        let dispatchID = AgentSessionLinkPromptDispatchID.waitingContinuation(
-            waitID: expectedWaitID ?? session.tabID
-        )
-        let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
-        Task { @MainActor [weak self, weak session] in
-            guard let self, let session else {
-                session?.codexDispatchSerialGate.cancel(dispatchTicket)
-                managedTurn?.sink.resolve(.unconfirmed(
-                    message: "The overseen session closed before its waiting instruction was delivered."
-                ))
-                return
-            }
-            defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
-            guard await session.codexDispatchSerialGate.awaitTurn(dispatchTicket) else {
-                managedTurn?.sink.resolve(.unconfirmed(
-                    message: "The overseen session stopped dispatching before its waiting instruction was delivered."
-                ))
-                return
-            }
-            defer {
-                session.codexDispatchSerialGate.finish(dispatchTicket)
-            }
-
-            @MainActor func rollback(message: String) {
-                rollbackWaitingInstructionSubmission(
-                    repromptedText: repromptedText,
-                    tabID: tabID,
-                    session: session,
-                    userItemID: userItemID,
-                    turnRuntimeAnchorRollback: turnRuntimeAnchorRollback,
-                    draftText: draftText,
-                    attachments: attachments,
-                    taggedFiles: taggedFiles,
-                    selectedWorkflow: selectedWorkflow,
-                    selectedWorkflowMutationGeneration: selectedWorkflowMutationGeneration,
-                    managedTurn: managedTurn,
-                    message: message
-                )
-            }
-            @MainActor func rollbackUndispatched(message: String) {
-                linkExecutionRuntime.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: dispatchID)
-                rollback(message: message)
-            }
-
-            let stillOwnsContinuation = {
-                guard let instructionCommand, let expectedWaitID,
-                      self.linkExecutionRuntime.ownsInstructionWait(command: instructionCommand, waitID: expectedWaitID)
-                else { return false }
-                return self.sessions[tabID] === session
-                    && (
-                        expectedOwnership.map { session.isCurrentRunAttemptForCurrentBinding($0) && session.quietLedger.isOpen(owner: $0) }
-                            ?? (session.activeRunOwnership == nil)
-                    )
-                    && session.instructionContinuation != nil
-                    && session.instructionWaitID == expectedWaitID
-                    && session.codexController.map(ObjectIdentifier.init) == expectedControllerID
-            }
-            guard stillOwnsContinuation() else {
-                rollback(message: "The waiting request changed before dispatch. Your instruction was restored.")
-                return
-            }
-
-            var taggedFileFailures: [AgentSessionProviderInputRuntime.ExplicitFileFailure] = []
-            let augmentedText = await augmentUserMessageForProviderSend(
-                text,
-                attachments: attachments,
-                taggedFileAttachments: providerTaggedFiles ?? taggedFiles,
-                agent: session.selectedAgent,
-                session: session,
-                skipsSlashExpansion: skipsSlashExpansion,
-                onTaggedFileFailures: { taggedFileFailures = $0 },
-                shouldPublishCatalog: stillOwnsContinuation
-            )
-            guard stillOwnsContinuation() else {
-                rollback(message: "The waiting request changed before dispatch. Your instruction was restored.")
-                return
-            }
-
-            let readiness = await linkExecutionRuntime.qualifyProviderInputRoute(for: session)
-            guard readiness.allowsDispatch else {
-                rollbackUndispatched(message: waitingInstructionReadinessErrorMessage(readiness))
-                return
-            }
-            guard linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness) else {
-                rollbackUndispatched(message: "RepoPrompt MCP routing changed before provider dispatch. Your instruction was restored.")
-                return
-            }
-            guard stillOwnsContinuation() else {
-                rollbackUndispatched(message: "The waiting request changed before dispatch. Your instruction was restored.")
-                return
-            }
-
-            let monitoring = linkExecutionRuntime.agentSessionLinkDecoratedProviderText(
-                augmentedText,
-                session: session,
-                dispatchID: dispatchID
-            )
-            guard !monitoring.mustAbortDispatch else {
-                rollbackUndispatched(message: "RepoPrompt MCP catalog input was unavailable. Your instruction was restored.")
-                return
-            }
-            let inputProof = await linkExecutionRuntime.agentSessionLinkProveProviderInput(for: session, claim: monitoring.claim)
-            guard monitoring.claim?.localInput == nil || (
-                stillOwnsContinuation() && !Task.isCancelled &&
-                    linkExecutionRuntime.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: readiness)
-            )
-            else {
-                rollback(message: "The waiting request changed before dispatch. Your instruction was restored.")
-                return
-            }
-            guard stillOwnsContinuation(), let instructionCommand, let expectedWaitID,
-                  linkExecutionRuntime.resumeWaitingInstructionContinuation(
-                      command: instructionCommand, waitID: expectedWaitID,
-                      providerText: monitoring.text,
-                      claim: monitoring.claim,
-                      origin: .user,
-                      inputProof: inputProof,
-                      undecoratedProviderText: augmentedText
-                  )
-            else {
-                // (A managed steer's rollback below settles its sink and skips the composer.)
-                rollbackUndispatched(message: "The waiting request changed before dispatch. Your instruction was restored.")
-                return
-            }
-            AgentSessionProviderInputRuntime.recordTaggedFileFailures(taggedFileFailures, session: session, scope: runtimeSessionStore)
-            session.deferredActiveAgentRunTimerRollback = nil
-            managedTurn?.sink.resolve(.delivered(.deliveredToWaitingInstruction))
-        }
-    }
-
     // MARK: - Managed cross-session steer
 
     private var runtimeInputEnvironmentSource: @MainActor () -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
@@ -16621,13 +16349,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // provider-facing list is consumed: prepared bytes must not be read a second time.
         let providerTaggedFiles = preparedTaggedInput == nil ? taggedFilesToSend : []
         let providerSkipsSlashExpansion = preparedTaggedInput != nil || repromptedText != nil
-        if let providerSwitchPreparation {
+        if !canonicalLocalDispatch, let providerSwitchPreparation {
             guard linkExecutionRuntime.providerSwitchPreparationIsCurrent(providerSwitchPreparation, session: session)
             else {
                 return .blocked(message: AgentSessionLinkSendFailure.providerHandoverNeedsReview.message)
             }
         }
-        if providerSwitchPreparation != nil || preparedTaggedInput != nil {
+        if !canonicalLocalDispatch, providerSwitchPreparation != nil || preparedTaggedInput != nil {
             if isLocalComposerInput {
                 if session.userWorkflowSelectionMutationGeneration == restorationSelectedWorkflowMutationGeneration {
                     session.selectedWorkflow = nil
@@ -16654,15 +16382,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
 
-        if session.runState.isActive,
-           session.runState != .waitingForUser
-        {
-            streamRuntime.flushPendingAssistantDelta(session)
-        }
-
-        // An accepted local or managed steer owns the boundary before its user row is published.
-        agentSelfCompactCancelForAcceptedLocalInput(session)
-        session.noteAcceptedTaskInput()
         var userItem = AgentChatItem.user(
             bubbleText,
             attachments: attachmentsToSend,
@@ -16673,48 +16392,33 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             dispatchedProviderText: managedTurn != nil || repromptedText != nil ? unexpandedWrappedText : nil
         )
         userItem.delegationDecisionBatch = delegationDecisionBatch
-        let canonicalPublication: AgentSessionComposerSubmitRuntime.CanonicalPublication?
-        if canonicalLocalDispatch {
-            guard let originalHost = canonicalHost, let claim = providerSwitchClaim,
-                  let publication = originalHost.scope.submissions.captureCanonicalPublication(
-                      claim: claim, host: originalHost, session: session, item: userItem
-                  ) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-            canonicalPublication = publication
-        } else { canonicalPublication = nil }
-        let acceptedSwitchPreparation = providerSwitchPreparation?.accepting(userItem.id, session: session)
-        let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
-        session.appendItem(userItem)
-        if isLocalComposerInput, managedTurn == nil, codexAttemptID == nil {
-            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session)
-        }
-        // Only the validated composer ingress supplies this positive token. Shared MCP/API
-        // defaults and attachment-only synthetic bubble labels never qualify.
-        let publishedIndex = canonicalLocalDispatch ? canonicalPublication?.acceptedInputIndex : session.items.indices.last
-        let localComposerCandidate: UUID? = if composerOrigin == .localComposer, isLocalComposerInput, managedTurn == nil, codexAttemptID == nil,
-                                               !trimmedText.isEmpty, let publishedIndex
-        {
-            session.registerLocalComposerCandidate(itemID: userItem.id, at: publishedIndex)
-        } else {
-            nil
-        }
-        func dispatchCanonicalPreparedTurn() -> UserTurnSubmissionResult {
-            guard let claim = providerSwitchClaim, let originalHost = canonicalHost,
-                  let publication = canonicalPublication else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
-            let options = AgentDirectRunStartOptions(
-                skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: stopFence,
-                localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id,
-                restorationDraftText: restorationDraftText
-            )
-            let turn = AgentSessionComposerSubmitRuntime.PreparedTurn(
-                publication: publication, message: wrappedText, attachments: attachmentsToSend,
-                taggedFiles: taggedFilesToSend, providerTaggedFiles: providerTaggedFiles,
-                userItemID: userItem.id, draftText: restorationDraftText, workflow: restorationSelectedWorkflow,
-                workflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                anchorRollback: turnRuntimeAnchorRollback, autoEffortSelection: autoEffortSelection,
-                options: options, providerSwitchPreparation: acceptedSwitchPreparation
-            )
-            let producer = originalHost.scope.submissions.submitCanonicalTurn(
-                turn, claim: claim, host: originalHost,
+        let registersLocalComposerOrigin = composerOrigin == .localComposer && isLocalComposerInput
+            && managedTurn == nil && codexAttemptID == nil && !trimmedText.isEmpty
+        let steeringMessage = trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
+        if canonicalLocalDispatch, let originalHost = canonicalHost, let claim = providerSwitchClaim {
+            let afterRestartStop: (@MainActor () async -> Void)?
+            let attachmentRestartFinished: (@MainActor () -> Void)?
+            #if DEBUG
+                afterRestartStop = test_afterClaudeAttachmentSelfCancel
+                attachmentRestartFinished = test_claudeAttachmentRestartFinished
+            #else
+                afterRestartStop = nil
+                attachmentRestartFinished = nil
+            #endif
+            let result = originalHost.scope.submissions.acceptCanonicalInput(
+                .init(
+                    row: userItem, message: wrappedText, providerTaggedFiles: providerTaggedFiles,
+                    restorationDraftText: restorationDraftText,
+                    followUpDraftText: preparedTaggedInput == nil && repromptedText == nil ? wrappedText : restorationDraftText,
+                    steeringDraftText: repromptedText == nil ? trimmedText : restorationDraftText,
+                    workflow: restorationSelectedWorkflow, workflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
+                    autoEffortSelection: autoEffortSelection, routerAudit: routerAudit, autoEffortAudit: autoEffortAudit,
+                    repromptAudit: repromptAudit, steeringMessage: steeringMessage, skipsSlashExpansion: providerSkipsSlashExpansion,
+                    registersLocalComposerOrigin: registersLocalComposerOrigin,
+                    consumesPreparedAttachments: providerSwitchPreparation != nil || preparedTaggedInput != nil,
+                    stopFence: stopFence, providerSwitchPreparation: providerSwitchPreparation
+                ),
+                claim: claim, host: originalHost,
                 rejectedPresentation: { [weak self] message in
                     guard let self, runtimeHost === originalHost, sessions[tabID] === session else { return }
                     if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
@@ -16724,27 +16428,30 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             draftAtInvalidation: originalHost.scope.drafts.text(for: tabID)
                         )
                     }
-                }
+                },
+                afterAttachmentRestartStop: afterRestartStop, attachmentRestartFinished: attachmentRestartFinished
             )
-            switch producer {
-            case .queued:
-                return .submitted
-            case let .refused(recovered):
-                session.settleLocalComposerOrigin(localComposerCandidate, disposition: recovered ? .rolledBack : .retained)
-                return .blocked(
-                    message: recovered ? Self.staleComposerSubmitTargetMessage
-                        : "The input was not dispatched. Its changed transcript or composer state was retained without rollback."
-                )
+            switch result {
+            case .queued: return .submitted
+            case let .refused(message): return .blocked(message: message)
             }
         }
-        if let publication = canonicalPublication, let originalHost = canonicalHost, let claim = providerSwitchClaim,
-           publishedIndex == nil || !originalHost.scope.submissions.isCurrent(claim)
-           || originalHost.workspaceActivation?.isCurrent != true || !publication.command.isCurrent
-        {
-            // Synchronous publication may revoke admission. Handle its original receipt before
-            // any subsequent acceptance notifications; no provider is dispatched on this path.
-            return dispatchCanonicalPreparedTurn()
+
+        if session.runState.isActive, session.runState != .waitingForUser {
+            streamRuntime.flushPendingAssistantDelta(session)
         }
+        agentSelfCompactCancelForAcceptedLocalInput(session)
+        session.noteAcceptedTaskInput()
+        userItem.sequenceIndex = session.nextSequenceIndex
+        let acceptedSwitchPreparation = providerSwitchPreparation?.accepting(userItem.id, session: session)
+        let turnRuntimeAnchorRollback = recordAgentTurnUserAnchor(for: session, userItem: userItem)
+        session.appendItem(userItem)
+        if isLocalComposerInput, managedTurn == nil, codexAttemptID == nil {
+            session.composerStartCancellation?.recordOptimisticInput(userItem.id, on: session)
+        }
+        let localComposerCandidate: UUID? = if registersLocalComposerOrigin, let index = session.items.indices.last {
+            session.registerLocalComposerCandidate(itemID: userItem.id, at: index)
+        } else { nil }
         if managedTurn == nil, isLocalComposerInput,
            let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
         {
@@ -16793,7 +16500,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: session)
 
-        let steeringMessage = trimmedText.isEmpty ? nil : (repromptedText == nil ? trimmedText : unexpandedWrappedText)
         if session.runState == .running,
            !session.isMCPInstructionDispatchInProgress
         {
@@ -16837,35 +16543,32 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         @MainActor func dispatchWaitingInstruction() {
-            dispatchWaitingInstructionSubmission(
-                repromptedText: repromptedText,
-                tabID: tabID,
-                session: session,
-                text: wrappedText,
-                attachments: attachmentsToSend,
-                taggedFiles: taggedFilesToSend,
-                userItemID: userItem.id,
-                turnRuntimeAnchorRollback: turnRuntimeAnchorRollback,
-                draftText: restorationDraftText,
-                selectedWorkflow: restorationSelectedWorkflow,
-                selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                managedTurn: managedTurn,
-                localComposerCandidate: localComposerCandidate,
-                skipsSlashExpansion: providerSkipsSlashExpansion,
-                providerTaggedFiles: providerTaggedFiles
+            let originalLinks = linkExecutionRuntime
+            originalLinks.dispatchLocalWaitingInstruction(
+                session: session, text: wrappedText, row: userItem, providerTaggedFiles: providerTaggedFiles ?? taggedFilesToSend,
+                rollback: turnRuntimeAnchorRollback, draftText: restorationDraftText,
+                workflow: restorationSelectedWorkflow, workflowGeneration: restorationSelectedWorkflowMutationGeneration, localComposerCandidate: localComposerCandidate,
+                skipsSlashExpansion: providerSkipsSlashExpansion, managedTurn: managedTurn,
+                rejectedPresentation: { [weak self] message in
+                    guard let self, linkExecutionRuntime === originalLinks else { return }
+                    if currentTabID == tabID { selectedWorkflow = session.selectedWorkflow }
+                    if let repromptedText {
+                        repromptUIStore.recoveries[tabID] = .init(
+                            text: repromptedText, originalDraft: restorationDraftText, reason: message,
+                            draftAtInvalidation: draftRuntime.text(for: tabID)
+                        )
+                    }
+                }
             )
         }
 
-        if session.selectedAgent == .codexExec,
-           session.runState == .waitingForUser,
-           session.instructionContinuation != nil
-        {
+        let route = linkExecutionRuntime.inputRouting(for: session, hasImages: !attachmentsToSend.isEmpty).composer
+        if route == .waitingInstruction, session.selectedAgent == .codexExec {
             dispatchWaitingInstruction()
-            return UserTurnSubmissionResult.submitted
+            return .submitted
         }
 
-        if canonicalLocalDispatch, session.selectedAgent == .codexExec { return dispatchCanonicalPreparedTurn() }
-        if session.selectedAgent == .codexExec {
+        if route == .codex {
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
@@ -17033,96 +16736,83 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .enqueueUserTurnEstimate(messageForProvider: providerPreviewText, session: session)
             ?? AgentSessionUsageRuntime.estimateRuntimeTokens(for: providerPreviewText)
 
-        // If agent is waiting for instruction, resume it.
-        // Claude image attachments must go through a resumed turn (not wait-tool continuation),
-        // otherwise attachment references are not forwarded reliably.
-        if session.runState == .waitingForUser {
-            if session.selectedAgent.usesClaudeNativeRuntime, !attachmentsToSend.isEmpty {
-                let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
-                    ?? AgentRunStartStopFence(session: session)
-                Task { [weak self, weak session] in
-                    guard let self, let session else { return }
-                    defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
-                    #if DEBUG
-                        defer { test_claudeAttachmentRestartFinished?() }
-                    #endif
-                    @MainActor func restoreIfStopped() {
-                        guard sessions[tabID] === session,
-                              session.persistentSessionBindingIdentity == producerStopFence.binding
-                        else { return }
-                        if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
-                            _ = session.removeItem(at: index)
-                        }
-                        restoreRejectedManualSubmissionComposerState(
-                            repromptedText: repromptedText,
-                            tabID: tabID,
-                            session: session,
-                            draftText: restorationDraftText,
-                            attachments: attachmentsToSend,
-                            taggedFiles: taggedFilesToSend,
-                            selectedWorkflow: restorationSelectedWorkflow,
-                            selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                            message: "This scheduled run was cancelled by Stop."
-                        )
-                    }
-                    guard sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
-                        restoreIfStopped()
-                        return
-                    }
-                    await cancelAgentRun(tabID: tabID, origin: .internalLifecycle)
-                    #if DEBUG
-                        await test_afterClaudeAttachmentSelfCancel?()
-                    #endif
-                    // This submission itself issued one Stop; any additional Stop invalidates it.
+        if route == .restartClaudeForImages {
+            let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
+                ?? AgentRunStartStopFence(session: session)
+            Task { [weak self, weak session] in
+                guard let self, let session else { return }
+                defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
+                #if DEBUG
+                    defer { test_claudeAttachmentRestartFinished?() }
+                #endif
+                @MainActor func restoreIfStopped() {
                     guard sessions[tabID] === session,
-                          session.persistentSessionBindingIdentity == producerStopFence.binding,
-                          session.stopState.cancellationCount == producerStopFence.cancellationCount + 1
-                    else {
-                        restoreIfStopped()
-                        return
+                          session.persistentSessionBindingIdentity == producerStopFence.binding
+                    else { return }
+                    if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
+                        _ = session.removeItem(at: index)
                     }
-                    let resumedFence = AgentRunStartStopFence(session: session)
-                    await startAgentRun(
+                    restoreRejectedManualSubmissionComposerState(
+                        repromptedText: repromptedText,
                         tabID: tabID,
-                        initialMessage: wrappedText,
+                        session: session,
+                        draftText: restorationDraftText,
                         attachments: attachmentsToSend,
-                        taggedFileAttachments: providerTaggedFiles,
-                        appliedWorkflow: activeWorkflow,
-                        autoEffortSelection: autoEffortSelection,
-                        directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
-                        providerSwitchPreparation: acceptedSwitchPreparation
+                        taggedFiles: taggedFilesToSend,
+                        selectedWorkflow: restorationSelectedWorkflow,
+                        selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
+                        message: "This scheduled run was cancelled by Stop."
                     )
                 }
-                return UserTurnSubmissionResult.submitted
-            }
-            if session.instructionContinuation != nil {
-                _ = usageRuntime.dequeuePendingNonCodexUserTokens(for: session) ?? userInputTokenEstimate
-                dispatchWaitingInstruction()
-                return UserTurnSubmissionResult.submitted
-            }
-        }
-
-        // Managed steers use only the classified live route; a drift to idle or to the
-        // unqualified follow-up path withdraws the attributed row instead.
-        if let managedTurn {
-            let steeringRoute = session.runState.isActive
-                ? activeProviderSteeringRoute(for: session, attachments: attachmentsToSend)
-                : nil
-            guard steeringRoute == .claudeNativeInterrupt || steeringRoute == .acpPrompt else {
-                withdrawAgentSessionLinkManagedTurn(
-                    managedTurn,
-                    userItemID: userItem.id,
-                    session: session,
+                guard sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
+                    restoreIfStopped()
+                    return
+                }
+                await cancelAgentRun(tabID: tabID, origin: .internalLifecycle)
+                #if DEBUG
+                    await test_afterClaudeAttachmentSelfCancel?()
+                #endif
+                // This submission itself issued one Stop; any additional Stop invalidates it.
+                guard sessions[tabID] === session,
+                      session.persistentSessionBindingIdentity == producerStopFence.binding,
+                      session.stopState.cancellationCount == producerStopFence.cancellationCount + 1
+                else {
+                    restoreIfStopped()
+                    return
+                }
+                let resumedFence = AgentRunStartStopFence(session: session)
+                await startAgentRun(
                     tabID: tabID,
-                    anchorRollback: turnRuntimeAnchorRollback
+                    initialMessage: wrappedText,
+                    attachments: attachmentsToSend,
+                    taggedFileAttachments: providerTaggedFiles,
+                    appliedWorkflow: activeWorkflow,
+                    autoEffortSelection: autoEffortSelection,
+                    directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: resumedFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                    providerSwitchPreparation: acceptedSwitchPreparation
                 )
-                return UserTurnSubmissionResult.submitted
             }
+            return UserTurnSubmissionResult.submitted
+        }
+        if route == .waitingInstruction {
+            _ = usageRuntime.dequeuePendingNonCodexUserTokens(for: session) ?? userInputTokenEstimate
+            dispatchWaitingInstruction()
+            return .submitted
         }
 
-        // If agent is not running, start it
-        if !session.runState.isActive {
-            if canonicalLocalDispatch { return dispatchCanonicalPreparedTurn() }
+        // Managed steering must remain tied to its original live provider path.
+        if let managedTurn, route != .steer(.claudeNativeInterrupt), route != .steer(.acpPrompt) {
+            withdrawAgentSessionLinkManagedTurn(
+                managedTurn,
+                userItemID: userItem.id,
+                session: session,
+                tabID: tabID,
+                anchorRollback: turnRuntimeAnchorRollback
+            )
+            return .submitted
+        }
+
+        if route == .start {
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
             let composerStart = isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
@@ -17141,16 +16831,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     providerSwitchPreparation: acceptedSwitchPreparation
                 )
             }
-        } else if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
-            let accepted = submitActiveProviderSteering(
-                route,
+        } else if case let .steer(steering) = route {
+            if runtimeHost.workspaceActivation == nil { _ = runService }
+            let accepted = linkExecutionRuntime.submitActiveProviderSteering(
+                steering,
                 session: session,
                 wrappedText: wrappedText,
                 attachmentsToSend: attachmentsToSend,
                 taggedFilesToSend: taggedFilesToSend,
                 trimmedText: repromptedText == nil ? trimmedText : restorationDraftText,
                 userItem: userItem,
-                userInputTokenEstimate: userInputTokenEstimate,
                 managedTurn: managedTurn,
                 localComposerCandidate: localComposerCandidate,
                 skipsSlashExpansion: providerSkipsSlashExpansion,
@@ -17179,174 +16869,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return UserTurnSubmissionResult.submitted
     }
 
-    func interruptedACPProviderText(for session: TabSession, before steeringUserItem: AgentChatItem) -> String? {
-        guard let interruptedUserItem = session.items.last(where: {
-            $0.kind == .user && $0.sequenceIndex < steeringUserItem.sequenceIndex
-        }) else {
-            return nil
-        }
-        // New attributed rows retain the exact payload passed to the provider. Legacy attributed
-        // rows lack a provable envelope and must still be omitted rather than impersonated.
-        if let dispatched = interruptedUserItem.dispatchedProviderText {
-            return dispatched
-        }
-        guard interruptedUserItem.crossSessionAttribution == nil else { return nil }
-        let rendered = AgentSessionProviderInputRuntime.renderProviderMessage(
-            text: interruptedUserItem.text,
-            attachments: interruptedUserItem.attachments,
-            agent: session.selectedAgent
-        )
-        let trimmed = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
     private func activeProviderSteeringRoute(
         for session: TabSession,
         attachments: [AgentFileAttachment] = []
     ) -> ActiveProviderSteeringRoute? {
-        guard session.runState == .running,
-              session.pendingApproval == nil else { return nil }
-        if activeACPPromptIsAvailable(for: session, attachments: attachments) {
-            return .acpPrompt
-        }
-        if session.selectedAgent.usesClaudeNativeRuntime {
-            return .claudeNativeInterrupt
-        }
-        return nil
-    }
-
-    private func activeACPPromptIsAvailable(
-        for session: TabSession,
-        attachments: [AgentFileAttachment]
-    ) -> Bool {
-        guard session.selectedAgent.acpProviderID != nil,
-              session.runState == .running,
-              session.pendingApproval == nil,
-              session.pendingAskUser == nil,
-              session.pendingUserInputRequest == nil,
-              session.pendingPermissionsRequest == nil,
-              attachments.isEmpty,
-              session.runID != nil,
-              session.activeRunAttemptID != nil,
-              session.acpController != nil
-        else {
-            return false
-        }
-        // ACP live steering is safe only through the serialized queue. The queue
-        // waits for RepoPrompt MCP tools to go idle, then the runner sends
-        // session/cancel and waits for the cancelled prompt to settle before the
-        // steering session/prompt. Never send prompt-only steering while a turn is
-        // already running.
-        return true
-    }
-
-    private func settleRejectedACPSteeringSubmission(
-        id: UUID,
-        session: TabSession,
-        stopFence: AgentRunStartStopFence
-    ) {
-        guard stopFence.permitsStart(of: session),
-              let queuedIndex = session.pendingACPSteeringInstructions.firstIndex(where: { $0.id == id })
-        else { return }
-        let queued = session.pendingACPSteeringInstructions.remove(at: queuedIndex)
-        let instruction = TabSession.PendingInstruction(
-            providerText: queued.providerText,
-            localDraftText: queued.managed == nil ? queued.draftText : nil,
-            stopFence: stopFence,
-            skipsSlashExpansion: queued.skipsSlashExpansion
-        )
-        if session.runState.isActive {
-            session.pendingInstructions.insert(instruction, at: 0)
-            queued.managed?.sink.resolve(.delivered(.queuedFollowUp))
-        } else if session.runState == .completed, session.acpController != nil {
-            queued.managed?.sink.resolve(.delivered(.queuedFollowUp))
-            scheduleTypedACPFollowUpRun(
-                session: session, instruction: instruction, capturedStopFence: instruction.stopFence
-            )
-        } else {
-            // A rejected ACP steer remains a provider follow-up, never a composer draft.
-            session.pendingInstructions.insert(instruction, at: 0)
-            queued.managed?.sink.resolve(.delivered(.queuedFollowUp))
-            session.isDirty = true
-            updateBindingsFromSession(session)
-            persistenceRuntime.scheduleSave(for: session.tabID)
-        }
-    }
-
-    private func submitActiveProviderSteering(
-        _ route: ActiveProviderSteeringRoute,
-        session: TabSession,
-        wrappedText: String,
-        attachmentsToSend: [AgentFileAttachment],
-        taggedFilesToSend: [AgentTaggedFileAttachment],
-        trimmedText: String,
-        userItem: AgentChatItem,
-        userInputTokenEstimate: Int,
-        managedTurn: AgentNoncomposerTurn? = nil,
-        localComposerCandidate: UUID? = nil,
-        skipsSlashExpansion: Bool = false,
-        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil
-    ) -> Bool {
-        // Steering recovery restores a queued instruction's draft into the composer. A managed
-        // steer carries none, so a withdrawn one can never reappear as the target user's draft.
-        let restorableDraftText = managedTurn == nil ? trimmedText : ""
-        switch route {
-        case .acpPrompt:
-            // ACP live steering uses the same serialized queued-flush shape as
-            // Claude native steering. The run service waits for MCP tools to go idle,
-            // sends session/cancel, waits for the active ACP prompt to settle, then
-            // submits the steering session/prompt. Do not prompt directly here.
-            let interruptedPromptProviderText = interruptedACPProviderText(for: session, before: userItem)
-            let steering = TabSession.ACPSteeringInstruction(
-                id: UUID(),
-                targetRunID: session.runID,
-                targetRunAttemptID: session.activeRunAttemptID,
-                providerText: wrappedText,
-                interruptedPromptProviderText: interruptedPromptProviderText,
-                attachments: attachmentsToSend,
-                taggedFileAttachments: taggedFilesToSend,
-                draftText: restorableDraftText,
-                optimisticUserItemID: userItem.id,
-                createdAt: Date(),
-                managed: managedTurn.map {
-                    TabSession.ACPSteeringManagedContext(
-                        sink: $0.sink,
-                        attributedItemID: userItem.id,
-                        endpoint: $0.endpoint,
-                        attribution: $0.attribution
-                    )
-                },
-                skipsSlashExpansion: skipsSlashExpansion,
-                providerTaggedFileAttachments: providerTaggedFiles
-            )
-            session.pendingACPSteeringInstructions.append(steering)
-            session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
-            Self.steeringDebugLog("[AgentRunSteeringWake] ACP steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingACPSteeringInstructions.count) mcpDispatch=\(session.isMCPInstructionDispatchInProgress)")
-            guard !session.isMCPInstructionDispatchInProgress else {
-                Self.steeringDebugLog("[AgentRunSteeringWake] ACP steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingACPSteeringInstructions.count)")
-                return true
-            }
-            let producerStopFence = AgentRunStartStopFence(session: session)
-            Task { [weak self, weak session] in
-                guard let self, let session, producerStopFence.permitsStart(of: session) else { return }
-                let accepted = await runService.submitQueuedACPSteeringIfSupported(session: session)
-                guard producerStopFence.permitsStart(of: session) else { return }
-                guard !accepted else { return }
-                settleRejectedACPSteeringSubmission(
-                    id: steering.id, session: session, stopFence: producerStopFence
-                )
-            }
-            return true
-        case .claudeNativeInterrupt:
-            return runtimeSessionStore.startup.queueClaudeSteering(
-                session: session, service: runService, wrappedText: wrappedText,
-                attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
-                draftText: restorableDraftText, userItem: userItem,
-                localComposerCandidate: localComposerCandidate, skipsSlashExpansion: skipsSlashExpansion,
-                providerTaggedFiles: providerTaggedFiles,
-                accepted: { managedTurn?.sink.resolve(.delivered(.queuedInterrupt)) }
-            )
-        }
+        linkExecutionRuntime.inputRouting(for: session, hasImages: !attachments.isEmpty).activeSteering
     }
 
     private struct NativeControlProgressRestoreState {
@@ -18707,7 +18234,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         func test_settleRejectedACPSteeringSubmission(
             id: UUID, session: TabSession, stopFence: AgentRunStartStopFence
         ) {
-            settleRejectedACPSteeringSubmission(id: id, session: session, stopFence: stopFence)
+            runService.settleRejectedACPSteeringSubmission(id: id, session: session, stopFence: stopFence)
         }
 
         func test_submitWaitingClaudeAttachment(
