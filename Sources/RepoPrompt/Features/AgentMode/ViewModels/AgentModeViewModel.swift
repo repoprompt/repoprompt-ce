@@ -6332,6 +6332,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.activePersistedLoadID = loadOperationID
         let persistedLoadTask = Task { [weak self, loadAttempt] in
             guard let self else { return }
+            #if DEBUG
+                if hydration != nil { await test_beforeRestorationHydrationAdmission?() }
+            #endif
             await performPersistedSessionLoad(
                 for: session,
                 hydrationToken: hydrationToken,
@@ -6732,7 +6735,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               !session.qualifiedRestorationReadiness.isAuthoritative
         else { return }
 
-        if let hydration, hydration.ownsBinding {
+        let scope = hydration?.writer.scope ?? runtimeSessionStore
+        guard !scope.isRetiring else { return }
+        let ownsBinding = hydration?.ownsBinding == true
+        // A removed and reacquired session has a different writer incarnation.
+        if let hydration, !ownsBinding {
+            guard scope.holdsPresentationIncarnation(of: hydration.writer.identity, session: session) else { return }
+        }
+        if Task.isCancelled {
+            if sessions[session.tabID] === session, session.sourceItemsRevision != startRevision {
+                synchronizeCancelledLocalProjection(session, attempt: attempt)
+            } else {
+                session.recordRestorationInterrupted()
+                settlePersistedLoadAttempt(attempt, exit: .cancelled)
+            }
+            return
+        }
+        if let hydration, ownsBinding {
             if session.sourceItemsRevision != startRevision {
                 completeSourceSupersededLoad(session, attempt: attempt, hydration: hydration)
             } else if AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) {
@@ -6741,18 +6760,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return
         }
 
-        // Preserve pending readiness when the same session object reacquired a fresh writer
-        // incarnation in this scope so an obsolete read cannot publish over the successor.
-        if let hydration {
-            guard hydration.writer.scope.holdsPresentationIncarnation(of: hydration.writer.identity, session: session) else {
-                return
-            }
-        }
         settleTerminalWithoutHydrationAttempt(
             for: session,
             attempt: attempt,
             startRevision: startRevision,
-            scope: hydration?.writer.scope
+            scope: scope
         )
     }
 

@@ -2829,7 +2829,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
     func testDetachedRetainedHostSettlesHydrationOutOfPending() async throws {
         enum Outcome: CaseIterable {
-            case missing, cancelled, payload, sourceSuperseded
+            case missing, cancelled, cancelledBeforeRead, payload, sourceSuperseded
         }
         for outcome in Outcome.allCases {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DetachedHydration-\(UUID())")
@@ -2886,11 +2886,20 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )
                 _ = try await dataService.saveAgentSession(saved, for: originWorkspace)
             }
-            await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
-                guard preparedSessionID == sessionID else { return }
+            let holdHydration: @Sendable () async -> Void = {
                 hookEntered.continuation.yield()
                 for await _ in gate.stream {
                     break
+                }
+            }
+            let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+            let agent = window.agentModeViewModel
+            if outcome == .cancelledBeforeRead {
+                agent.test_beforeRestorationHydrationAdmission = holdHydration
+            } else {
+                await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
+                    guard preparedSessionID == sessionID else { return }
+                    await holdHydration()
                 }
             }
             addTeardownBlock {
@@ -2898,8 +2907,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 await dataService.test_setAfterHydrationPrepareHook(nil)
             }
 
-            let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
-            let agent = window.agentModeViewModel
             try await activateVisibleLifetimeWorkspace(originWorkspace, in: window)
             let outgoing = agent.runtimeHost
             addVisibleLifetimeHostCleanup(outgoing)
@@ -2921,8 +2928,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertFalse(outgoing.scope.isRetiring)
             XCTAssertTrue(outgoing.scope.sessions[tab.id] === detachedSession)
 
-            if outcome == .cancelled {
-                loadTask.cancel()
+            if outcome == .cancelled || outcome == .cancelledBeforeRead {
+                agent.cancelPersistedLoad(for: detachedSession)
             }
             if outcome == .sourceSuperseded {
                 detachedSession.appendItem(.init(kind: .user, text: "Local transcript"))
@@ -2934,7 +2941,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             switch outcome {
             case .missing:
                 XCTAssertEqual(detachedSession.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
-            case .cancelled, .payload:
+            case .cancelled, .cancelledBeforeRead, .payload:
                 XCTAssertTrue(detachedSession.qualifiedRestorationReadiness.isInterrupted, "Expected interrupted for \(outcome)")
                 XCTAssertFalse(detachedSession.hasLoadedPersistedState)
                 XCTAssertTrue(detachedSession.items.isEmpty)
