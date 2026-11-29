@@ -2225,7 +2225,20 @@ extension MCPServerViewModel {
             return WorkspaceLookupContext(rootScope: baseScope, bindingProjection: nil)
         }
         if let frozenAuthority = resolved.snapshot.frozenFileToolAuthority {
-            return frozenAuthority.lookupContext
+            guard let workspaceManager else {
+                return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
+            }
+            do {
+                try await frozenAuthority.validate(
+                    workspaceManager: workspaceManager,
+                    store: promptVM.workspaceFileContextStore
+                )
+                return frozenAuthority.lookupContext
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
+            }
         }
 
         let source = AgentWorkspaceLookupContextSource(

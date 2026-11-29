@@ -4501,6 +4501,144 @@ import XCTest
             }
         }
 
+        func testExportFailsClosedForStaleBoundRootAndDetachedCollidingRootViaPublicProviders() async throws {
+            for toolName in [MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext] {
+                try await MCPSharedServerTestLease.shared.withLease { lease in
+                    let fixture = try await PersistentMCPTestFixture.make(
+                        lease: lease,
+                        domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                    )
+                    let endpoint = try fixture.endpointA()
+                    let manager = fixture.networkManager
+                    let window = fixture.contextA.window
+                    let store = window.workspaceFileContextStore
+                    let collidingBaseName = fixture.contextA.rootURL.lastPathComponent
+                    let collidingRootB = fixture.rootURL
+                        .appendingPathComponent("visible-collision", isDirectory: true)
+                        .appendingPathComponent(collidingBaseName, isDirectory: true)
+                    let detachedExportURL = fixture.contextA.rootURL.appendingPathComponent("stale-detached-\(toolName).md")
+                    let visibleExportURL = collidingRootB.appendingPathComponent("visible-export-\(toolName).md")
+                    var retention: WorkspaceFileContextStore.RootRetention?
+                    do {
+                        try FileManager.default.createDirectory(at: collidingRootB, withIntermediateDirectories: true)
+                        try "visible b\n".write(
+                            to: collidingRootB.appendingPathComponent("VisibleB.txt"),
+                            atomically: true,
+                            encoding: .utf8
+                        )
+                        try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                        let setResponse = try await endpoint.callTool(
+                            name: MCPWindowToolName.prompt,
+                            arguments: ["op": "set", "text": "RPCE_PUBLIC_EXPORT_\(toolName)"]
+                        )
+                        XCTAssertFalse(setResponse.rawJSON.contains("\"isError\":true"), setResponse.rawJSON)
+
+                        retention = try await store.retainRoots(ids: [fixture.contextA.rootID])
+
+                        let tabB = UUID()
+                        var workspaceB = WorkspaceModel(
+                            name: "Visible Colliding B",
+                            repoPaths: [collidingRootB.path]
+                        )
+                        workspaceB.isEphemeral = true
+                        workspaceB.composeTabs = [
+                            ComposeTabState(id: tabB, name: "Visible Colliding B", promptText: "RPCE_VISIBLE_EXPORT_\(toolName)")
+                        ]
+                        workspaceB.activeComposeTabID = tabB
+                        window.workspaceManager.workspaces.append(workspaceB)
+
+                        let client = DomainWorkspaceAuthorityClient(
+                            store: AppDomainRuntimeComposition.shared.runtime.workspaceStore,
+                            windowID: window.windowID
+                        )
+                        _ = try await client.registerForRead(
+                            workspaceB,
+                            fileURL: collidingRootB.appendingPathComponent("fixture-b.repoprompt-workspace")
+                        )
+                        let switched = await window.workspaceManager.switchWorkspace(
+                            to: workspaceB,
+                            saveState: false,
+                            reason: "detach-a-while-retained-export-test"
+                        )
+                        XCTAssertTrue(switched.didSwitch)
+                        window.promptManager.loadComposeTabsFromWorkspace(workspaceB, syncPromptText: true)
+
+                        // 1. Endpoint still explicitly bound to detached Workspace A (stale frozenFileToolAuthority)
+                        // must fail closed without writing stripped content into detached retained root A.
+                        let staleResponse = try await endpoint.callTool(
+                            name: toolName,
+                            arguments: [
+                                "op": "export",
+                                "path": detachedExportURL.path,
+                                "operation_id": "stale-bound-\(toolName)-\(UUID().uuidString)",
+                                "_rawJSON": true
+                            ]
+                        )
+                        let stalePayload = try Self.toolResultObject(staleResponse)
+                        XCTAssertEqual(stalePayload["is_error"] as? Bool, true, staleResponse.rawJSON)
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: detachedExportURL.path))
+
+                        // 2. Rebind to visible Workspace B (same root basename as retained-detached root A):
+                        // export targeting detached A must still fail, while export targeting B succeeds
+                        // with non-colliding display path.
+                        let rebindResponse = try await endpoint.callTool(
+                            name: "bind_context",
+                            arguments: ["op": "bind", "context_id": tabB.uuidString]
+                        )
+                        let rebindText = try Self.toolResultText(rebindResponse)
+                        XCTAssertFalse(rebindText.contains("Error:"), rebindText)
+                        await window.mcpServer.routeResources.settleRoutingPublications()
+                        window.promptManager.filePathDisplayOption = .relative
+
+                        let detachedTargetResponse = try await endpoint.callTool(
+                            name: toolName,
+                            arguments: [
+                                "op": "export",
+                                "path": detachedExportURL.path,
+                                "operation_id": "detached-target-\(toolName)-\(UUID().uuidString)",
+                                "_rawJSON": true
+                            ]
+                        )
+                        let detachedTargetPayload = try Self.toolResultObject(detachedTargetResponse)
+                        XCTAssertEqual(detachedTargetPayload["is_error"] as? Bool, true, detachedTargetResponse.rawJSON)
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: detachedExportURL.path))
+
+                        let visibleTargetResponse = try await endpoint.callTool(
+                            name: toolName,
+                            arguments: [
+                                "op": "export",
+                                "path": visibleExportURL.path,
+                                "operation_id": "visible-target-\(toolName)-\(UUID().uuidString)",
+                                "_rawJSON": true
+                            ]
+                        )
+                        let visibleTargetPayload = try Self.toolResultObject(visibleTargetResponse)
+                        XCTAssertNotEqual(visibleTargetPayload["is_error"] as? Bool, true, visibleTargetResponse.rawJSON)
+                        XCTAssertTrue(FileManager.default.fileExists(atPath: visibleExportURL.path))
+                        let visibleWritten = try String(contentsOf: visibleExportURL, encoding: .utf8)
+                        XCTAssertTrue(visibleWritten.contains("RPCE_VISIBLE_EXPORT_\(toolName)"), visibleWritten)
+                        let visibleResultText = try Self.toolResultText(visibleTargetResponse)
+                        XCTAssertTrue(visibleResultText.contains("visible-export-\(toolName).md"), visibleResultText)
+                        XCTAssertFalse(visibleResultText.contains("\(collidingBaseName)/visible-export-\(toolName).md"), visibleResultText)
+
+                        if let retention {
+                            await store.releaseRootRetention(retention)
+                        }
+                        await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
+                        await fixture.cleanup()
+                        try await fixture.assertCleanedUp()
+                    } catch {
+                        if let retention {
+                            await store.releaseRootRetention(retention)
+                        }
+                        await manager.debugSetDomainPeerIdentityForTesting(connectionID: endpoint.connectionID, identity: nil)
+                        await fixture.cleanup()
+                        throw error
+                    }
+                }
+            }
+        }
+
         private static let expectedExportPhaseTrace = [
             "prompt_export.selection_drain:started",
             "prompt_export.selection_drain:completed",
