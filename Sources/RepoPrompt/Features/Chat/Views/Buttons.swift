@@ -72,7 +72,9 @@ struct SendOrResendButton: View {
     let inputText: String
     let hasMessages: Bool
     let sendWhenEmpty: Bool
+    let isDisabled: Bool
     let sendTooltip: String
+    let disabledTooltip: String?
     let foregroundColor: Color
     let sendAction: () -> Void
     let resendAction: () -> Void
@@ -81,7 +83,9 @@ struct SendOrResendButton: View {
         inputText: String,
         hasMessages: Bool,
         sendWhenEmpty: Bool = false,
+        isDisabled: Bool = false,
         sendTooltip: String = "Send Message",
+        disabledTooltip: String? = nil,
         foregroundColor: Color = .accentColor,
         sendAction: @escaping () -> Void,
         resendAction: @escaping () -> Void
@@ -89,7 +93,9 @@ struct SendOrResendButton: View {
         self.inputText = inputText
         self.hasMessages = hasMessages
         self.sendWhenEmpty = sendWhenEmpty
+        self.isDisabled = isDisabled
         self.sendTooltip = sendTooltip
+        self.disabledTooltip = disabledTooltip
         self.foregroundColor = foregroundColor
         self.sendAction = sendAction
         self.resendAction = resendAction
@@ -124,11 +130,15 @@ struct SendOrResendButton: View {
                 isHovered = hovering && isEnabled
             }
         }
-        .hoverTooltip(inputText.isEmpty && hasMessages ? "Resend Last Message" : sendTooltip)
+        .hoverTooltip(
+            isDisabled
+                ? (disabledTooltip ?? sendTooltip)
+                : (inputText.isEmpty && hasMessages ? "Resend Last Message" : sendTooltip)
+        )
     }
 
     private var isEnabled: Bool {
-        !inputText.isEmpty || hasMessages || sendWhenEmpty
+        !isDisabled && (!inputText.isEmpty || hasMessages || sendWhenEmpty)
     }
 }
 

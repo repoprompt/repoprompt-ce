@@ -166,9 +166,158 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 _ = try await store.loadOrJoinPrimaryRoot(path: existing.fullPath, fileSystemSettings: settings)
                 XCTFail("loadOrJoinPrimaryRoot must refuse non-primary root kind \(existing.kind)")
             } catch let error as WorkspaceFileContextStoreError {
-                XCTAssertEqual(error, .rootAlreadyLoadedWithDifferentConfiguration(existing.standardizedFullPath))
+                XCTAssertEqual(
+                    error,
+                    .rootAlreadyLoadedWithDifferentKind(
+                        path: existing.standardizedFullPath,
+                        existingKind: existing.kind,
+                        requestedKind: .primaryWorkspace
+                    )
+                )
             }
         }
+    }
+
+    func testLoadRootAndLoadOrJoinPrimaryRootDistinguishKindConflictsFromConfigurationMismatches() async throws {
+        let loadedPath = try directory()
+        let inFlightKindPath = try directory()
+        let inFlightConfigPath = try directory()
+        let inFlightKindCanonical = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(inFlightKindPath.path))
+        let inFlightConfigCanonical = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(inFlightConfigPath.path))
+
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let nonDefault = FileSystemSettingsSnapshot(
+            respectRepoIgnore: false,
+            respectCursorignore: false,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: false,
+            skipSymlinks: false,
+            showEmptyFolders: false
+        )
+        let defaults = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+
+        // 1. Loaded root with different kind (and different settings): kind mismatch wins over config mismatch.
+        let loadedWorktree = try await store.loadRoot(
+            path: loadedPath.path,
+            kind: .sessionWorktree,
+            fileSystemSettings: nonDefault
+        )
+        addTeardownBlock { await store.unloadRoot(id: loadedWorktree.id) }
+
+        do {
+            _ = try await store.loadRoot(
+                path: loadedPath.path,
+                kind: .primaryWorkspace,
+                fileSystemSettings: defaults
+            )
+            XCTFail("loadRoot must report a kind conflict before checking file system settings")
+        } catch let error as WorkspaceFileContextStoreError {
+            XCTAssertEqual(
+                error,
+                .rootAlreadyLoadedWithDifferentKind(
+                    path: loadedWorktree.standardizedFullPath,
+                    existingKind: .sessionWorktree,
+                    requestedKind: .primaryWorkspace
+                )
+            )
+            XCTAssertNotNil(error.errorDescription)
+        }
+
+        // 2. In-flight root with different kind across both loadOrJoinPrimaryRoot and loadRoot.
+        let kindGate = InFlightRootLoadGate()
+        let configGate = InFlightRootLoadGate()
+        await store.setRootLoadWillStartHandler { startedPath in
+            if startedPath == inFlightKindCanonical {
+                await kindGate.hold()
+            } else if startedPath == inFlightConfigCanonical {
+                await configGate.hold()
+            }
+        }
+        addTeardownBlock {
+            await store.setRootLoadWillStartHandler(nil)
+            await kindGate.release()
+            await configGate.release()
+        }
+
+        let inFlightKindOwner = Task {
+            try await store.loadRoot(
+                path: inFlightKindCanonical,
+                kind: .sessionWorktree,
+                fileSystemSettings: nonDefault
+            )
+        }
+        await kindGate.waitUntilEntered()
+
+        do {
+            _ = try await store.loadOrJoinPrimaryRoot(
+                path: inFlightKindPath.path,
+                fileSystemSettings: defaults
+            )
+            XCTFail("loadOrJoinPrimaryRoot must reject in-flight non-primary root with kind conflict")
+        } catch let error as WorkspaceFileContextStoreError {
+            XCTAssertEqual(
+                error,
+                .rootLoadInFlightWithDifferentKind(
+                    path: inFlightKindCanonical,
+                    existingKind: .sessionWorktree,
+                    requestedKind: .primaryWorkspace
+                )
+            )
+        }
+
+        do {
+            _ = try await store.loadRoot(
+                path: inFlightKindCanonical,
+                kind: .primaryWorkspace,
+                fileSystemSettings: defaults
+            )
+            XCTFail("loadRoot must reject in-flight root with mismatched kind before settings")
+        } catch let error as WorkspaceFileContextStoreError {
+            XCTAssertEqual(
+                error,
+                .rootLoadInFlightWithDifferentKind(
+                    path: inFlightKindCanonical,
+                    existingKind: .sessionWorktree,
+                    requestedKind: .primaryWorkspace
+                )
+            )
+        }
+
+        await kindGate.release()
+        let settledKindRoot = try await inFlightKindOwner.value
+        addTeardownBlock { await store.unloadRoot(id: settledKindRoot.id) }
+
+        // 3. In-flight root with matching kind but different FS settings keeps configuration conflict.
+        let inFlightConfigOwner = Task {
+            try await store.loadRoot(
+                path: inFlightConfigCanonical,
+                kind: .primaryWorkspace,
+                fileSystemSettings: nonDefault
+            )
+        }
+        await configGate.waitUntilEntered()
+
+        do {
+            _ = try await store.loadRoot(
+                path: inFlightConfigCanonical,
+                kind: .primaryWorkspace,
+                fileSystemSettings: defaults
+            )
+            XCTFail("loadRoot must report configuration conflict when kind matches and settings differ")
+        } catch let error as WorkspaceFileContextStoreError {
+            XCTAssertEqual(error, .rootLoadInFlightWithDifferentConfiguration(inFlightConfigCanonical))
+        }
+
+        await configGate.release()
+        let settledConfigRoot = try await inFlightConfigOwner.value
+        addTeardownBlock { await store.unloadRoot(id: settledConfigRoot.id) }
     }
 
     func testLoadOrJoinPrimaryRootPreservesDeferredUnloadOnDetachedRetainedRoot() async throws {
@@ -202,34 +351,6 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     }
 
     func testLoadOrJoinPrimaryRootNonOwningCancellationDoesNotCancelSharedInFlightLoad() async throws {
-        actor InFlightRootLoadGate {
-            private var entered = false
-            private var released = false
-            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
-            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
-
-            func hold() async {
-                entered = true
-                let waiters = enteredWaiters
-                enteredWaiters.removeAll()
-                waiters.forEach { $0.resume() }
-                guard !released else { return }
-                await withCheckedContinuation { releaseWaiters.append($0) }
-            }
-
-            func waitUntilEntered() async {
-                guard !entered else { return }
-                await withCheckedContinuation { enteredWaiters.append($0) }
-            }
-
-            func release() {
-                released = true
-                let waiters = releaseWaiters
-                releaseWaiters.removeAll()
-                waiters.forEach { $0.resume() }
-            }
-        }
-
         let path = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path.path))
         let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
@@ -1007,7 +1128,154 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         XCTAssertTrue(cancelledAfterAllOwnersLeft)
     }
 
-    func testDepartedPresentationOwnerDefersVisibilityAndAutoUnloadsAfterSurvivorRetentionRelease() async throws {
+    func testLateFlightCleanupKeepsSuccessfulCoOwnerVisible() async throws {
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
+
+        let cancelled = Task { try await store.loadRoot(path: path, cancelUnderlyingLoadOnCallerCancellation: true) }
+        await flight.load.waitUntilEntered()
+        let survivor = Task { try await store.loadRoot(path: path, cancelUnderlyingLoadOnCallerCancellation: true) }
+        await flight.waiters.waitUntil(owning: 2, shared: 0)
+
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            XCTFail("Cancelled co-owner must leave the shared flight")
+        } catch is CancellationError {}
+
+        await flight.load.release()
+        await flight.settlement.waitUntilEntered()
+        let root = try await survivor.value
+        var cleanupTasks = flight.cleanupTasks.makeAsyncIterator()
+        let cleanup = await cleanupTasks.next()
+        await flight.settlement.release()
+        await cleanup?.value
+
+        let visible = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertEqual(visible.map(\.id), [root.id], "Late cleanup must preserve a delivered live presentation")
+    }
+
+    func testSharedWaiterCancelledBeforeDeliveryPrunesAlreadySettledRoot() async throws {
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let flight = await holdRootFlight(store, path: path, at: .sharedDelivery)
+
+        let owner = Task { try await store.loadRoot(path: path, cancelUnderlyingLoadOnCallerCancellation: true) }
+        await flight.load.waitUntilEntered()
+        let shared = Task { try await store.loadRoot(path: path) }
+        await flight.waiters.waitUntil(owning: 1, shared: 1)
+
+        owner.cancel()
+        do {
+            _ = try await owner.value
+            XCTFail("Cancelled owner must leave the shared flight")
+        } catch is CancellationError {}
+
+        await flight.load.release()
+        await flight.settlement.waitUntilEntered()
+        var cleanupTasks = flight.cleanupTasks.makeAsyncIterator()
+        let cleanup = await cleanupTasks.next()
+        await cleanup?.value
+        let rootsBeforeCancellation = await store.rootRefs()
+        XCTAssertEqual(rootsBeforeCancellation.count, 1, "Cleanup must leave the committed root for the live waiter")
+
+        shared.cancel()
+        do {
+            _ = try await shared.value
+            XCTFail("Cancelled shared waiter must leave before delivery")
+        } catch is CancellationError {}
+        await flight.settlement.release()
+
+        let rootsAfterCancellation = await store.rootRefs()
+        XCTAssertTrue(rootsAfterCancellation.isEmpty, "A cancelled final waiter must prune its undelivered deferred root")
+    }
+
+    func testPresentationAbandonmentPreservesPendingSharedDelivery() async throws {
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let flight = await holdRootFlight(store, path: path, at: .sharedDelivery)
+        let owner = Task {
+            try await store.loadRootForPresentation(
+                path: path,
+                respectRepoIgnore: true,
+                respectCursorignore: true,
+                skipSymlinks: true,
+                enableHierarchicalIgnores: true
+            )
+        }
+        await flight.load.waitUntilEntered()
+        let shared = Task {
+            try await store.loadOrJoinAndRetainPrimaryRoot(path: path, fileSystemSettings: settings)
+        }
+        await flight.waiters.waitUntil(owning: 1, shared: 1)
+
+        await flight.load.release()
+        await flight.settlement.waitUntilEntered()
+        let presentation = try await owner.value
+        var cleanupTasks = flight.cleanupTasks.makeAsyncIterator()
+        let cleanup = await cleanupTasks.next()
+        await cleanup?.value
+        await store.settleRootPresentation(presentation, attached: false, detachIfUnowned: true)
+
+        let hidden = await store.rootRefs(scope: .visibleWorkspace)
+        let remaining = await store.rootRefs()
+        XCTAssertTrue(hidden.isEmpty, "The abandoned presentation must become hidden")
+        XCTAssertEqual(remaining.map(\.id), [presentation.root.id], "The pending waiter still owns the exact delivery")
+
+        await flight.settlement.release()
+        let retained = try await shared.value
+        XCTAssertEqual(retained.root.id, presentation.root.id)
+        await store.releaseRootRetention(retained.retention)
+        let removed = await store.rootRefs()
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    private func holdRootFlight(
+        _ store: WorkspaceFileContextStore,
+        path: String,
+        at phase: WorkspaceFileContextStore.RootLoadSettlementPhase
+    ) async -> (
+        load: InFlightRootLoadGate,
+        settlement: InFlightRootLoadGate,
+        waiters: RootLoadWaiterBarrier,
+        cleanupTasks: AsyncStream<Task<Void, Never>>
+    ) {
+        let load = InFlightRootLoadGate()
+        let settlement = InFlightRootLoadGate()
+        let waiters = RootLoadWaiterBarrier()
+        let (tasks, cleanup) = AsyncStream<Task<Void, Never>>.makeStream()
+        await store.setRootLoadWillStartHandler { startedPath in
+            if startedPath == path { await load.hold() }
+        }
+        await store.setRootLoadSettlementHandlerForTesting { settledPath, currentPhase in
+            if settledPath == path, currentPhase == phase { await settlement.hold() }
+        }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            if enteredPath == path { waiters.record(isOwning: isOwning) }
+        }
+        await store.setRootLoadCleanupTaskDidLaunchHandlerForTesting { cleanup.yield($0) }
+        addTeardownBlock {
+            cleanup.finish()
+            await store.setRootLoadCleanupTaskDidLaunchHandlerForTesting(nil)
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+            await store.setRootLoadSettlementHandlerForTesting(nil)
+            await store.setRootLoadWillStartHandler(nil)
+            await load.release()
+            await settlement.release()
+        }
+        return (load, settlement, waiters, tasks)
+    }
+
+    func testDepartedPresentationOwnerDefersVisibilityUntilBothReservedConsumersRelease() async throws {
         let dir = try directory()
         let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
         let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
@@ -1045,14 +1313,13 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         }
         await gate.waitUntilEntered()
 
-        let sharedTask = Task {
-            try await store.loadOrJoinPrimaryRoot(
-                path: canonicalPath,
-                fileSystemSettings: settings,
-                cancelUnderlyingLoadOnCallerCancellation: false
-            )
+        let firstConsumer = Task {
+            try await store.loadOrJoinAndRetainPrimaryRoot(path: canonicalPath, fileSystemSettings: settings)
         }
-        await waiterBarrier.waitUntil(owning: 1, shared: 1)
+        let secondConsumer = Task {
+            try await store.loadOrJoinAndRetainPrimaryRoot(path: canonicalPath, fileSystemSettings: settings)
+        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 2)
 
         ownerTask.cancel()
         do {
@@ -1063,19 +1330,21 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         }
 
         await gate.release()
-        let sharedRoot = try await sharedTask.value
-
-        // No visible presentation exists because the owning presentation caller departed before commit.
+        let first = try await firstConsumer.value
+        let second = try await secondConsumer.value
+        XCTAssertEqual(first.root.id, second.root.id)
         let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
         XCTAssertTrue(visibleRoots.isEmpty, "Departed presentation owner must not leak a visible root")
-        let allRootsBeforeRetention = await store.rootRefs()
-        XCTAssertEqual(allRootsBeforeRetention.map(\.id), [sharedRoot.id])
 
-        // Surviving Agent host can retain and release; release must auto-unload without manual teardown.
-        let lease = try await store.retainRoots(ids: [sharedRoot.id])
-        await store.releaseRootRetention(lease)
+        await store.releaseRootRetention(first.retention)
+        let remainsCurrent = await store.isRootRetentionCurrent(second.retention)
+        XCTAssertTrue(remainsCurrent, "An abandoning activation must not revoke another activation's reservation")
+        let remainingRoots = await store.rootRefs()
+        XCTAssertEqual(remainingRoots.map(\.id), [second.root.id])
+
+        await store.releaseRootRetention(second.retention)
         let finalRoots = await store.rootRefs()
-        XCTAssertTrue(finalRoots.isEmpty, "Deferred unload from departed presentation must auto-unload after last retention release")
+        XCTAssertTrue(finalRoots.isEmpty, "The final reservation must release the deferred root")
     }
 
     func testPruneUnretainedDeferredRootsUnloadsOnlyUnretainedDeferredRoots() async throws {
@@ -1653,6 +1922,176 @@ private final class ProvisionalRootIDBox: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return rootID
+    }
+}
+
+final class WorkspaceRootAvailabilityErrorTaxonomyTests: XCTestCase {
+    func testMissingDirectoryThrowsTypedAvailabilityErrorsInsteadOfAmbiguousGitTopology() async throws {
+        let dir = try makeTempDir()
+        let missingURL = dir.appendingPathComponent("does-not-exist", isDirectory: true)
+        let resolvedMissingPath = missingURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(missingURL)
+            XCTFail("Missing directory must fail with missingRootDirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .missingRootDirectory(resolvedMissingPath))
+            XCTAssertNotNil(error.errorDescription)
+        }
+
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        do {
+            _ = try await store.loadRoot(path: missingURL.path)
+            XCTFail("store.loadRoot must propagate missingRootDirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .missingRootDirectory(resolvedMissingPath))
+        }
+
+        do {
+            _ = try FileSystemService.listDirectoryWithIgnoreDetection(missingURL.path)
+            XCTFail("listDirectoryWithIgnoreDetection must fail with missingDirectory")
+        } catch let error as DirectoryListingError {
+            XCTAssertEqual(error, .missingDirectory(missingURL.path))
+            XCTAssertNotNil(error.errorDescription)
+        }
+    }
+
+    func testRegularFileAndNonDirectoryAncestorThrowNotADirectory() throws {
+        let dir = try makeTempDir()
+        let fileURL = dir.appendingPathComponent("regular-file.txt", isDirectory: false)
+        try Data("hello".utf8).write(to: fileURL)
+        let resolvedFilePath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(fileURL)
+            XCTFail("Regular file must fail with notADirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .notADirectory(resolvedFilePath))
+        }
+
+        let childThroughFile = fileURL.appendingPathComponent("nested", isDirectory: true)
+        let resolvedChildPath = childThroughFile.resolvingSymlinksInPath().standardizedFileURL.path
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(childThroughFile)
+            XCTFail("Path with non-directory component must fail with notADirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .notADirectory(resolvedChildPath))
+        }
+
+        do {
+            _ = try FileSystemService.listDirectoryWithIgnoreDetection(fileURL.path)
+            XCTFail("listDirectoryWithIgnoreDetection on a file must fail with notADirectory")
+        } catch let error as DirectoryListingError {
+            XCTAssertEqual(error, .notADirectory(fileURL.path))
+        }
+    }
+
+    func testBrokenSymlinkThrowsMissingRootAndListingErrors() throws {
+        let dir = try makeTempDir()
+        let missingTarget = dir.appendingPathComponent("missing-target", isDirectory: true)
+        let symlinkURL = dir.appendingPathComponent("broken-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: missingTarget)
+        let resolvedSymlinkPath = symlinkURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(symlinkURL)
+            XCTFail("Broken symlink must fail with missingRootDirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .missingRootDirectory(resolvedSymlinkPath))
+        }
+
+        do {
+            _ = try FileSystemService.listDirectoryWithIgnoreDetection(symlinkURL.path)
+            XCTFail("listDirectoryWithIgnoreDetection on a broken symlink must fail with missingDirectory")
+        } catch let error as DirectoryListingError {
+            XCTAssertEqual(error, .missingDirectory(symlinkURL.path))
+        }
+    }
+
+    func testUnreadableDirectoryThrowsUnreadableRootAndAccessDeniedErrors() async throws {
+        let dir = try makeTempDir()
+        let unreadableURL = dir.appendingPathComponent("unreadable", isDirectory: true)
+        try FileManager.default.createDirectory(at: unreadableURL, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unreadableURL.path)
+        }
+        let resolvedUnreadablePath = unreadableURL.resolvingSymlinksInPath().standardizedFileURL.path
+
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(unreadableURL)
+            XCTFail("Unreadable directory must fail with unreadableRootDirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .unreadableRootDirectory(resolvedUnreadablePath, posixCode: EACCES))
+            XCTAssertNotNil(error.errorDescription)
+        }
+
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        do {
+            _ = try await store.loadRoot(path: unreadableURL.path)
+            XCTFail("store.loadRoot must propagate unreadableRootDirectory")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .unreadableRootDirectory(resolvedUnreadablePath, posixCode: EACCES))
+        }
+
+        do {
+            _ = try FileSystemService.listDirectoryWithIgnoreDetection(unreadableURL.path)
+            XCTFail("listDirectoryWithIgnoreDetection on chmod 000 dir must fail with accessDenied")
+        } catch let error as DirectoryListingError {
+            XCTAssertEqual(error, .accessDenied(unreadableURL.path))
+            XCTAssertNotNil(error.errorDescription)
+        }
+    }
+
+    func testMalformedGitDirectoryContinuesToThrowAmbiguousGitTopology() throws {
+        let dir = try makeTempDir()
+        let malformedGitURL = dir.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: malformedGitURL, withIntermediateDirectories: false)
+
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(dir)
+            XCTFail("Malformed .git directory must continue to throw ambiguousGitTopology")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .ambiguousGitTopology)
+        }
+
+        let fileGitDir = try makeTempDir()
+        let malformedGitFileURL = fileGitDir.appendingPathComponent(".git", isDirectory: false)
+        try Data("not-a-gitdir-pointer\n".utf8).write(to: malformedGitFileURL)
+
+        do {
+            _ = try IgnoreRulePolicy.resolvingLoadedRoot(fileGitDir)
+            XCTFail("Malformed .git file must continue to throw ambiguousGitTopology")
+        } catch let error as IgnoreRulePolicyResolutionError {
+            XCTAssertEqual(error, .ambiguousGitTopology)
+        }
+    }
+
+    func testRootAvailabilityErrorClassifiesPosixFailureCodes() {
+        let samplePath = "/tmp/sample-root"
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: ENOENT),
+            .missingRootDirectory(samplePath)
+        )
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: ENOTDIR),
+            .notADirectory(samplePath)
+        )
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: EACCES),
+            .unreadableRootDirectory(samplePath, posixCode: EACCES)
+        )
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: EPERM),
+            .unreadableRootDirectory(samplePath, posixCode: EPERM)
+        )
+    }
+
+    private func makeTempDir() throws -> URL {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("root-availability-\(UUID())")
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: path) }
+        return path
     }
 }
 

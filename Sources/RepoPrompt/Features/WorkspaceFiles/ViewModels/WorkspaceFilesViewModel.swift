@@ -3025,6 +3025,19 @@ class WorkspaceFilesViewModel: ObservableObject {
         await workspaceFileContextStore.detachRootPresentations(ids: unownedIDs)
     }
 
+    @MainActor
+    func settleRootPresentation(
+        _ presentation: WorkspaceFileContextStore.RootPresentationHandoff,
+        attached: Bool,
+        mayDetach: Bool = true
+    ) async {
+        await workspaceFileContextStore.settleRootPresentation(
+            presentation,
+            attached: attached,
+            detachIfUnowned: mayDetach && !ownsActiveVisibleRootShell(rootID: presentation.root.id)
+        )
+    }
+
     /// Detaches only the root shell/projection state. Store unloading is optional so later workspace
     /// switch code can separate UI shell lifecycle from catalog ownership.
     @MainActor
@@ -3158,7 +3171,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         let loadTask = Task {
             let rootPath = url.path
             let stdRootPath = (rootPath as NSString).standardizingPath
-            var loadedWorkspaceRootRecord: WorkspaceRootRecord?
+            var pendingPresentation: WorkspaceFileContextStore.RootPresentationHandoff?
             var appendedRootFolder: FolderViewModel?
             var attachedRootFolder: FolderViewModel?
             do {
@@ -3170,7 +3183,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 #if DEBUG
                     let storeLoadStartMS = restorePerfRecorder.timestampMSIfEnabled()
                 #endif
-                let workspaceRootRecord = try await workspaceFileContextStore.loadRoot(
+                let presentation = try await workspaceFileContextStore.loadRootForPresentation(
                     path: rootPath,
                     isSystemRoot: rootKind == .supplementalSystem,
                     kind: workspaceRootKind(for: rootKind, url: url),
@@ -3178,9 +3191,10 @@ class WorkspaceFilesViewModel: ObservableObject {
                     respectCursorignore: self.respectCursorignore,
                     skipSymlinks: self.skipSymlinks,
                     enableHierarchicalIgnores: self.enableHierarchicalIgnores,
-                    cancelUnderlyingLoadOnCallerCancellation: true,
                     cancellationOwnerID: loadTaskID
                 )
+                pendingPresentation = presentation
+                let workspaceRootRecord = presentation.root
                 #if DEBUG
                     restorePerfRecorder.event(
                         "folderLoad.storeLoad",
@@ -3195,7 +3209,6 @@ class WorkspaceFilesViewModel: ObservableObject {
                         ]
                     )
                 #endif
-                loadedWorkspaceRootRecord = workspaceRootRecord
                 try validateRootLoadToken(loadToken)
 
                 #if DEBUG
@@ -3253,6 +3266,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 isLoading = false
                 folderBeingAdded = nil
                 folderDidFinishLoadingPublisher.send(rootFolderVM)
+                await settleRootPresentation(presentation, attached: true)
                 #if DEBUG
                     restorePerfRecorder.event(
                         "folderLoad.total",
@@ -3267,8 +3281,8 @@ class WorkspaceFilesViewModel: ObservableObject {
                 #endif
             } catch {
                 let tokenIsCurrent = isRootLoadTokenCurrent(loadToken)
-                let loadedRootIsCurrent = loadedWorkspaceRootRecord.map {
-                    workspaceFileContextRootsByRootKey[rootKey]?.id == $0.id
+                let loadedRootIsCurrent = pendingPresentation.map {
+                    workspaceFileContextRootsByRootKey[rootKey]?.id == $0.root.id
                 } ?? false
                 let shouldRetainLoadedRoot = error is FileSystemWatcherActivationError
                     && tokenIsCurrent
@@ -3295,6 +3309,9 @@ class WorkspaceFilesViewModel: ObservableObject {
                     #endif
                     print("Loaded folder without active watcher: \(error)")
                     self.error = .failedToLoadFolder(error)
+                    if let pendingPresentation {
+                        await settleRootPresentation(pendingPresentation, attached: true)
+                    }
                     throw error
                 }
 
@@ -3314,21 +3331,26 @@ class WorkspaceFilesViewModel: ObservableObject {
                     await workspaceFileContextStore.cancelRootLoad(path: rootPath, ownerID: loadTaskID)
                 }
                 let lifecycleStillMatchesAfterCancel = rootLoadLifecycleGeneration == loadToken.lifecycleGeneration
-                if let loadedWorkspaceRootRecord {
+                if let pendingPresentation {
+                    let rootID = pendingPresentation.root.id
                     if canCleanSharedRootState, loadOwnsRootShell {
                         if lifecycleStillMatchesAfterCancel,
-                           workspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id
+                           workspaceFileContextRootsByRootKey[rootKey]?.id == rootID
                         {
                             workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
                             rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
                         }
                         if lifecycleStillMatchesAfterCancel,
-                           preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id
+                           preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == rootID
                         {
                             preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
                         }
-                        await detachRootPresentationsIfUnowned(ids: [loadedWorkspaceRootRecord.id])
                     }
+                    await settleRootPresentation(
+                        pendingPresentation,
+                        attached: false,
+                        mayDetach: canCleanSharedRootState && loadOwnsRootShell
+                    )
                 } else if canCleanSharedRootState,
                           loadOwnsRootShell,
                           lifecycleStillMatchesAfterCancel,

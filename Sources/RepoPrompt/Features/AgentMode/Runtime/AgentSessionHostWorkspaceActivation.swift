@@ -197,33 +197,35 @@ final class AgentSessionHostWorkspaceActivation {
         let loadablePaths = original.document.metadata.canonicalLoadableRepoPaths
         var rootIDs: [UUID] = []
         rootIDs.reserveCapacity(loadablePaths.count)
-        var didAcquireRetentionLease = false
+        var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
+        pendingRetentions.reserveCapacity(loadablePaths.count)
+        let admission: Result<AgentHostWorkspaceResources.Lease, Error>
         do {
             for path in loadablePaths {
                 try Task.checkCancellation()
                 guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-                // Join the file store's existing primary root without mutating presentation detach
-                // state. Abandoning this candidate must not cancel a shared visible root load.
-                let root = try await resources.files.loadOrJoinPrimaryRoot(
+                let loaded = try await resources.files.loadOrJoinAndRetainPrimaryRoot(
                     path: path,
-                    fileSystemSettings: fileSystemSettings,
-                    cancelUnderlyingLoadOnCallerCancellation: false
+                    fileSystemSettings: fileSystemSettings
                 )
-                rootIDs.append(root.id)
+                rootIDs.append(loaded.root.id)
+                pendingRetentions.append(loaded.retention)
             }
             guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            let lease = try await retainHostFileResources(rootIDs: rootIDs)
-            didAcquireRetentionLease = true
-            guard lease.snapshot.document.metadata.canonicalLoadableRepoPaths == loadablePaths,
-                  isPresenterCurrent, lease.rootsAreCurrent, !Task.isCancelled
-            else { throw AgentHostWorkspaceResources.Failure.contextChanged }
-            return lease
+            admission = try await .success(retainHostFileResources(rootIDs: rootIDs))
         } catch {
-            if !didAcquireRetentionLease, !rootIDs.isEmpty {
-                await resources.files.pruneUnretainedDeferredRoots(ids: rootIDs)
-            }
-            throw error
+            admission = .failure(error)
         }
+        // A successful activation already owns its full lease. Releasing the temporary leases
+        // can prune a departed presentation only when no other activation or consumer needs it.
+        for retention in pendingRetentions {
+            await resources.files.releaseRootRetention(retention)
+        }
+        let lease = try admission.get()
+        guard lease.snapshot.document.metadata.canonicalLoadableRepoPaths == loadablePaths,
+              isPresenterCurrent, lease.rootsAreCurrent, !Task.isCancelled
+        else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+        return lease
     }
 
     /// Lease the exact activation's workspace roots, before any tab or writer is selected.
@@ -360,7 +362,8 @@ final class AgentSessionHostWorkspaceActivation {
         return .init(workspace: .init(
             store: resources.files,
             lookupSource: .init(activeAgentSessionID: command.identity.sessionID, worktreeBindings: bindings),
-            workspacePaths: lease.snapshot.document.metadata.repoPaths, retainedRoots: lease, isCurrent: current,
+            workspacePaths: lease.snapshot.document.metadata.canonicalLoadableRepoPaths,
+            retainedRoots: lease, isCurrent: current,
             validate: {
                 guard current(), await self.validateExecutionInput(lease: lease, command: command) else { return false }
                 return current()
@@ -407,6 +410,7 @@ final class AgentSessionHostWorkspaceActivation {
         let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: lease.snapshot.document.documentBytes)
         guard !workspace.isSystemWorkspace, executionTab(in: lease.snapshot, command: command) != nil
         else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
+        let canonicalRepoPaths = lease.snapshot.document.metadata.canonicalLoadableRepoPaths
         let current: @MainActor () -> Bool = {
             self.isCurrent && !route.isClosing && lease.rootsAreCurrent
         }
@@ -423,16 +427,17 @@ final class AgentSessionHostWorkspaceActivation {
                 throw AgentSessionWorktreeRuntime.TransitionError.stale
             }
             let document = try JSONDecoder().decode(WorkspaceModel.self, from: refreshed.snapshot.document.documentBytes)
+            let documentCanonicalRepoPaths = refreshed.snapshot.document.metadata.canonicalLoadableRepoPaths
             guard current(), self.executionTab(in: refreshed.snapshot, command: command) != nil,
                   document.id == workspace.id, !document.isSystemWorkspace,
-                  document.repoPaths == workspace.repoPaths, document.customStoragePath == workspace.customStoragePath
+                  documentCanonicalRepoPaths == canonicalRepoPaths, document.customStoragePath == workspace.customStoragePath
             else { throw AgentSessionWorktreeRuntime.TransitionError.stale }
             try command.requireCurrent()
         }
         try await validatePlacement()
         let admission = AgentSessionWorktreeRuntime.Admission(command: command, resources: .init(
-            store: resources.files, fallbackWorkspacePath: workspace.repoPaths.first,
-            declaredRepoPaths: workspace.repoPaths, storageDirectory: workspace.customStoragePath,
+            store: resources.files, fallbackWorkspacePath: canonicalRepoPaths.first,
+            declaredRepoPaths: canonicalRepoPaths, storageDirectory: workspace.customStoragePath,
             retainedRoots: lease, awaitRootReadiness: validatePlacement, validatePlacement: validatePlacement, isCurrent: current
         ), bindings: bindings)
         try admission.requireCurrent()
