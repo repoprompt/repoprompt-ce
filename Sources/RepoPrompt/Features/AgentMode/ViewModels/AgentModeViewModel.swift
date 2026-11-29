@@ -1216,6 +1216,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterRebindOwnershipChecks: (@MainActor () async -> Void)?
         var test_afterRebindWorktreeRelease: (@MainActor () async -> Void)?
         var test_beforeRestorationHydrationAdmission: (@MainActor () async -> Void)?
+        var test_beforePersistedHydrationExecution: (@MainActor () async -> Void)?
         var test_restorationHydrationTaskDidFinish: (@MainActor () -> Void)?
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)? {
             get { mcpRuntime.test_afterMCPControlRegistration }
@@ -6333,7 +6334,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let persistedLoadTask = Task { [weak self, loadAttempt] in
             guard let self else { return }
             #if DEBUG
-                if hydration != nil { await test_beforeRestorationHydrationAdmission?() }
+                if hydration != nil { await test_beforePersistedHydrationExecution?() }
             #endif
             await performPersistedSessionLoad(
                 for: session,

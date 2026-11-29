@@ -2895,7 +2895,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
             let agent = window.agentModeViewModel
             if outcome == .cancelledBeforeRead {
-                agent.test_beforeRestorationHydrationAdmission = holdHydration
+                agent.test_beforePersistedHydrationExecution = holdHydration
             } else {
                 await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
                     guard preparedSessionID == sessionID else { return }
