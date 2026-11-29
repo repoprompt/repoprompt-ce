@@ -1143,6 +1143,113 @@ import XCTest
             })
         }
 
+        func testFallbackSwitchWaitsForDefaultPublicationBeforeVisibleAgentAdoption() async throws {
+            let runtime = try await makeRuntime(profileIdentifier: "fallback-agent-adoption")
+            addTeardownBlock { _ = await runtime.shutdown() }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -764)
+            let manager = makeManager(windowID: client.windowID, domainWorkspaceAuthorityClient: client)
+            let previous = manager.createEphemeralWorkspace(name: "Closing workspace", repoPaths: [])
+            let initialSwitch = await manager.switchWorkspace(to: previous, saveState: false)
+            XCTAssertEqual(initialSwitch, .switched)
+            let started = expectation(description: "creating Default")
+            let gate = WorkspaceDeleteSuspensionGate()
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { _ in
+                started.fulfill()
+                await gate.wait()
+            }
+            let loading = expectation(description: "switch loading Default")
+            manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting { phase in
+                if phase == .loadingTargetWorkspace { loading.fulfill() }
+            }
+            let prematurePublication = expectation(description: "active Default before creation")
+            prematurePublication.isInverted = true
+            manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { _ in
+                prematurePublication.fulfill()
+            }
+            let close = Task { await manager.closeForConfirmedWorkspaceDeletion(workspaceID: previous.id) }
+            await fulfillment(of: [started, loading], timeout: 2)
+            let fallback = manager.getOrCreateSystemWorkspace()
+            let snapshot = await client.snapshot()
+            XCTAssertTrue(manager.applyDomainWorkspaceProjection(
+                [], fileURLsByWorkspaceID: [:], revisionsByWorkspaceID: [:], digestsByWorkspaceID: [:],
+                healthByWorkspaceID: [:], catalogRevision: snapshot.catalogRevision,
+                preferredActiveWorkspaceID: fallback.id, publicationSequence: snapshot.publicationSequence
+            ))
+            XCTAssertEqual(manager.getOrCreateSystemWorkspace().id, fallback.id)
+            XCTAssertEqual(manager.activeWorkspaceID, previous.id)
+            await fulfillment(of: [prematurePublication], timeout: 0.1)
+            manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+            await gate.open()
+
+            let closeFailure = await close.value
+            XCTAssertNil(closeFailure)
+            let active = try XCTUnwrap(manager.activeWorkspace)
+            XCTAssertEqual(active.id, fallback.id)
+            let activations = AgentWorkspaceSessionIndexStore()
+            activations.receiveWorkspaceSwitchNotification(active)
+            let settings = try XCTUnwrap(manager.promptViewModel.apiSettingsViewModel)
+            let host = try AgentSessionHostWorkspaceActivation(
+                windowID: client.windowID, authority: client, activations: activations,
+                resources: .init(files: WorkspaceFileContextStore(), contexts: runtime.contextStore),
+                settings: XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
+            )
+            addTeardownBlock { await host.release() }
+            let lease = try await host.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
+            XCTAssertEqual(lease.snapshot.document.workspaceID, fallback.id)
+        }
+
+        func testFailedDefaultCreationDropsPlaceholderAndPermitsRetry() async throws {
+            let runtime = try await makeRuntime(profileIdentifier: "failed-default-create")
+            addTeardownBlock { _ = await runtime.shutdown() }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -766)
+            let manager = makeManager(windowID: client.windowID, domainWorkspaceAuthorityClient: client, performInitialWorkspaceActivation: true)
+            var failedID: UUID?
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { id in
+                await MainActor.run {
+                    failedID = id
+                    guard let workspace = manager.workspace(withID: id) else { return XCTFail("Missing provisional Default") }
+                    // A regular file at the directory path prevents this create from writing its document.
+                    let directory = manager.workspaceFileURL(for: workspace).deletingLastPathComponent()
+                    XCTAssertTrue(FileManager.default.createFile(atPath: directory.path, contents: nil))
+                }
+            }
+            await manager.awaitInitialized()
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting(nil)
+            let rejected = try XCTUnwrap(failedID)
+            let canonical = await client.canonicalWorkspaceSnapshot(rejected)
+            XCTAssertNil(canonical)
+            XCTAssertNil(manager.workspace(withID: rejected))
+            XCTAssertNil(manager.activeWorkspaceID)
+
+            let retry = manager.getOrCreateSystemWorkspace()
+            XCTAssertNotEqual(retry.id, rejected)
+            let result = await manager.switchWorkspace(to: retry, saveState: false)
+            XCTAssertEqual(result, .switched)
+            XCTAssertEqual(manager.activeWorkspaceID, retry.id)
+        }
+
+        func testInitialPersistedDefaultCanActivateBeforeCatalogBootstrap() async throws {
+            var system = WorkspaceModel(name: "Default", repoPaths: [])
+            system.isSystemWorkspace = true
+            try writeWorkspace(system)
+            try writeLegacyIndex([system])
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "cold-default-\(UUID())",
+                storageDirectory: storageRoot.appendingPathComponent("runtime-state"),
+                workspaceStorageDirectory: storageRoot, eventDirectory: storageRoot.appendingPathComponent("events"),
+                temporaryDirectory: storageRoot.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            addTeardownBlock { _ = await runtime.shutdown() }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -765)
+            let manager = makeManager(windowID: client.windowID, domainWorkspaceAuthorityClient: client, performInitialWorkspaceActivation: true)
+            manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
+                let bootstrappedRecord = await client.canonicalWorkspaceSnapshot(id)
+                XCTAssertNil(bootstrappedRecord, "Reading the persisted welcome workspace must not bootstrap the catalog")
+            }
+            await manager.awaitInitialized()
+            XCTAssertEqual(manager.activeWorkspaceID, system.id)
+        }
+
         func testConfirmedDeleteTimeoutCannotPublishALateFallbackWorkspace() async throws {
             let target = WorkspaceModel(
                 name: "Late fallback target",
@@ -3507,7 +3614,8 @@ import XCTest
         private func makeManager(
             windowID: Int,
             domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient? = nil,
-            workspaceActivityCoordinator: WorkspaceActivityCoordinator? = nil
+            workspaceActivityCoordinator: WorkspaceActivityCoordinator? = nil,
+            performInitialWorkspaceActivation: Bool = false
         ) -> WorkspaceManagerViewModel {
             let keyManager = KeyManager(
                 secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
@@ -3531,7 +3639,7 @@ import XCTest
                 domainWorkspaceAuthorityClient: domainWorkspaceAuthorityClient,
                 workspaceActivityCoordinator: workspaceActivityCoordinator
                     ?? WindowStatesManager.shared.workspaceActivityCoordinator,
-                performInitialWorkspaceActivation: false
+                performInitialWorkspaceActivation: performInitialWorkspaceActivation
             )
             managers.append(manager)
             return manager

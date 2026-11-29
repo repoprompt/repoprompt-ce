@@ -6296,7 +6296,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .cancelled("Workspace switch recovery was cancelled because deletion teardown timed out.")
         }
 
-        let fallback = workspaces.first(where: { $0.isSystemWorkspace }) ?? getOrCreateSystemWorkspace()
+        let fallback = getOrCreateSystemWorkspace()
         var recoveryTargets: [WorkspaceModel] = []
         if !explicitlyReturnToSystem,
            let previousWorkspaceID = originalActivity.previousWorkspaceID,
@@ -7887,7 +7887,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 await workspaceSwitchRecoveryWillBeginHandlerForTesting()
             }
         #endif
-        let fallback = workspaces.first(where: { $0.isSystemWorkspace }) ?? getOrCreateSystemWorkspace()
+        let fallback = getOrCreateSystemWorkspace()
         guard activeWorkspaceID != fallback.id else { return }
         _ = await switchWorkspace(to: fallback, saveState: false)
     }
@@ -7920,7 +7920,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         guard deletionToken?.isActive ?? true else { return nil }
         guard activeWorkspaceID == workspaceID else { return nil }
-        let fallback = workspaces.first(where: { $0.isSystemWorkspace }) ?? getOrCreateSystemWorkspace()
+        let fallback = getOrCreateSystemWorkspace()
         guard deletionToken?.isActive ?? true else { return nil }
         let result = await switchWorkspace(
             to: fallback,
@@ -9353,7 +9353,16 @@ class WorkspaceManagerViewModel: ObservableObject {
            target.consolidatedIntoWorkspaceID == nil,
            !pendingConsolidatedRestoreIDs.contains(workspaceID)
         {
-            return true
+            guard let client = domainWorkspaceAuthorityClient else { return true }
+            let snapshot = await systemWorkspaceActivationSnapshot(for: target, using: client)
+            guard let metadata = snapshot.workspace?.document.metadata,
+                  metadata.isSystemWorkspace, metadata.repoPaths.isEmpty, metadata.consolidatedIntoWorkspaceID == nil,
+                  let current = workspace(withID: workspaceID)
+            else { return false }
+            return current.isSystemWorkspace && current.repoPaths.isEmpty
+                && current.consolidatedIntoWorkspaceID == nil
+                && !pendingConsolidatedRestoreIDs.contains(workspaceID)
+                && !isPreparingForWindowClose
         }
         if domainWorkspaceAuthorityClient != nil, !target.isEphemeral {
             switch await refreshAuthorityConsolidatedRestoreClassification(workspaceID: workspaceID) {
@@ -10041,7 +10050,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             if !unavailableWorkspaceIDs.contains(workspace.id),
                revisionsByWorkspaceID[workspace.id] == nil, digestsByWorkspaceID[workspace.id] == nil,
                workspaceCreationTasksByID[workspace.id] == nil,
-               pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil
+               pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil,
+               pendingSystemWorkspaceCreationTasks[workspace.id] == nil
             {
                 repairBaselines[workspace.id] = .absent
             }
@@ -10076,6 +10086,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 && (
                     workspaceCreationTasksByID[workspace.id] != nil
                         || pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] != nil
+                        || pendingSystemWorkspaceCreationTasks[workspace.id] != nil
                 )
         })
         if domainWorkspaceAuthorityClient != nil {
@@ -10200,7 +10211,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         let previousActiveWorkspaceID = activeWorkspaceID
         if hasEstablishedWorkspaceSelection {
             reconcileEstablishedProjectedWorkspaceSelection(
-                preferredActiveWorkspaceID: preferredActiveWorkspaceID
+                preferredActiveWorkspaceID: preferredActiveWorkspaceID,
+                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
             )
         } else {
             reconcileFirstProjectedWorkspaceSelection(
@@ -10217,37 +10229,24 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    /// Existing preferred → current → fallback policy, unchanged.
-    private func reconcileEstablishedProjectedWorkspaceSelection(preferredActiveWorkspaceID: UUID?) {
-        let preferredWorkspace = preferredActiveWorkspaceID.flatMap { preferredID in
-            workspaces.first { $0.id == preferredID }
-        }
-        let canPreservePreferred = preferredWorkspace.map { workspace in
+    private func reconcileEstablishedProjectedWorkspaceSelection(
+        preferredActiveWorkspaceID: UUID?, canonicalSystemWorkspaceIDs: Set<UUID>
+    ) {
+        func isEligible(_ workspace: WorkspaceModel) -> Bool {
             workspace.consolidatedIntoWorkspaceID == nil
                 && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && (
-                    workspace.id == activeWorkspaceID
-                        || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil
-                )
-        } ?? false
-        if canPreservePreferred {
-            adoptProjectedActiveWorkspaceID(preferredActiveWorkspaceID)
+                && (pendingSystemWorkspaceCreationTasks[workspace.id] == nil || canonicalSystemWorkspaceIDs.contains(workspace.id))
+        }
+
+        if let preferred = workspace(withID: preferredActiveWorkspaceID), isEligible(preferred),
+           preferred.id == activeWorkspaceID || domainWorkspaceRevisionsByID[preferred.id]?.dirtyRevision == nil
+        {
+            adoptProjectedActiveWorkspaceID(preferred.id)
             return
         }
-        let activeWorkspaceIsEligible = activeWorkspaceID.flatMap { activeID in
-            workspaces.first { $0.id == activeID }
-        }.map { workspace in
-            workspace.consolidatedIntoWorkspaceID == nil
-                && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-        } ?? false
-        guard !activeWorkspaceIsEligible else { return }
+        if let activeWorkspace, isEligible(activeWorkspace) { return }
         let fallback = workspaces.first { workspace in
-            workspace.consolidatedIntoWorkspaceID == nil
-                && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && (
-                    workspace.isEphemeral
-                        || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil
-                )
+            isEligible(workspace) && (workspace.isEphemeral || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil)
         }
         adoptProjectedActiveWorkspaceID(fallback?.id)
     }
@@ -18968,22 +18967,15 @@ class WorkspaceManagerViewModel: ObservableObject {
         return attempt
     }
 
-    @MainActor
-    func getOrCreateSystemWorkspace() -> WorkspaceModel {
-        if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
-            return existing
-        }
-        if let fallback = findOrCreateDefaultWorkspace() {
-            return fallback
-        }
-        var ws = WorkspaceModel(name: "Default", repoPaths: [])
-        ws.isSystemWorkspace = true
-        workspaces.append(ws)
-        return ws
+    private func systemWorkspaceActivationSnapshot(
+        for workspace: WorkspaceModel, using client: DomainWorkspaceAuthorityClient
+    ) async -> DomainWorkspaceActivationSnapshot {
+        await pendingSystemWorkspaceCreationTasks[workspace.id]?.value
+        return await client.activationSnapshot(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspace))
     }
 
     private func findOrCreatePublishedDefaultWorkspace() async -> WorkspaceModel? {
-        guard let fallback = findOrCreateDefaultWorkspace() else { return nil }
+        let fallback = getOrCreateSystemWorkspace()
         guard let domainWorkspaceAuthorityClient else { return fallback }
         let authorityWaitSpan = StartupPhaseLog.begin(
             .authorityBootstrapWait,
@@ -18991,15 +18983,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         )
         defer { authorityWaitSpan.end() }
 
-        if let creationTask = pendingSystemWorkspaceCreationTasks[fallback.id] {
-            await creationTask.value
-        }
-        let catalog = await domainWorkspaceAuthorityClient.snapshot()
-        guard catalog.isBootstrapped,
-              let authoritative = await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(fallback.id)
-        else {
-            return nil
-        }
+        let snapshot = await systemWorkspaceActivationSnapshot(for: fallback, using: domainWorkspaceAuthorityClient)
+        guard let authoritative = snapshot.workspace,
+              workspace(withID: fallback.id)?.isSystemWorkspace == true
+        else { return nil }
         let canonical: WorkspaceModel
         do {
             canonical = try Self.decodeDomainWorkspaceProjection(
@@ -19015,14 +19002,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             revisions: authoritative.revisions,
             digest: authoritative.document.contentDigest,
             health: authoritative.health,
-            catalogRevision: catalog.catalogRevision
+            catalogRevision: snapshot.catalogRevision
         )
+        guard let index = workspaceIndex(for: canonical.id) else { return nil }
         domainWorkspaceFileURLsByID[canonical.id] = authoritative.document.fileURL
-        if let index = workspaceIndex(for: canonical.id) {
-            workspaces[index] = canonical
-        } else {
-            workspaces.append(canonical)
-        }
+        workspaces[index] = canonical
         invalidateFullDocumentAdoption(workspaceID: canonical.id)
         adoptFullDocumentBaseline(
             workspaceID: canonical.id,
@@ -19033,7 +19017,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         return canonical
     }
 
-    private func findOrCreateDefaultWorkspace() -> WorkspaceModel? {
+    @MainActor
+    func getOrCreateSystemWorkspace() -> WorkspaceModel {
         if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
             return existing
         }
@@ -19056,15 +19041,18 @@ class WorkspaceManagerViewModel: ObservableObject {
                         operationID: operationID
                     )
                     applyDomainAuthorityOutcome(outcome, workspaceID: ws.id)
-                    if !Self.isSuccessfulDomainOutcome(outcome) {
-                        reportDomainAuthorityIssue(outcome, operation: "create_default")
-                    }
+                    if Self.isSuccessfulDomainOutcome(outcome) { return }
+                    reportDomainAuthorityIssue(outcome, operation: "create_default")
                 } catch {
                     reportDomainAuthorityFailure(
                         error,
                         workspaceID: ws.id,
                         operation: "create_default"
                     )
+                }
+                // A failed command may still have a canonical record from the presentation bridge.
+                if await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(ws.id) == nil {
+                    workspaces.removeAll { $0.id == ws.id }
                 }
             }
             pendingSystemWorkspaceCreationTasks[ws.id] = creationTask
