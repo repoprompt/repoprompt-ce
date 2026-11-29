@@ -6273,7 +6273,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard let captured = AgentSessionHydrationRuntime.Attempt.capture(
                 session, in: runtimeSessionStore, transition: commitToken.transition
             ) else {
-                settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                if !runtimeSessionStore.isRetiring {
+                    settleCancelledSavedLoadAttempt(for: session, attempt: admittedAttempt)
+                }
                 return
             }
             hydration = captured
@@ -6309,6 +6311,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         let expectedSessionID = hydrationToken?.requestedSessionID
+        let loadOperationID = UUID()
+        session.activePersistedLoadID = loadOperationID
         let persistedLoadTask = Task { [weak self, loadAttempt] in
             guard let self else { return }
             await performPersistedSessionLoad(
@@ -6316,7 +6320,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 hydrationToken: hydrationToken,
                 hydration: hydration,
                 startRevision: startRevision,
-                attempt: loadAttempt
+                attempt: loadAttempt,
+                loadOperationID: loadOperationID
             )
         }
         session.persistedLoadTask = persistedLoadTask
@@ -6329,6 +6334,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         defer {
             // Attempt-owned cleanup: never clear a successor's task or producer entry (§4.3).
+            if session.activePersistedLoadID == loadOperationID {
+                session.activePersistedLoadID = nil
+            }
             if session.persistedLoadTask == persistedLoadTask {
                 session.persistedLoadTask = nil
             }
@@ -6471,7 +6479,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         hydration: AgentSessionHydrationRuntime.Attempt
     ) {
         guard AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .sourceRevisionSuperseded) else { return }
-        if session.tabID == currentTabID {
+        if sessions[session.tabID] === session, session.tabID == currentTabID {
             applySessionToBindings(session)
         }
         settlePersistedLoadAttempt(attempt, exit: .sourceRevisionSuperseded)
@@ -6508,8 +6516,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         default:
             return .stale
         }
-        // Reset only the compatibility completion latch this admitted load needs.
+        // Reset only the compatibility completion latch and interrupted readiness this admitted
+        // load needs; terminal proof retention stays untouched.
         session.hasLoadedPersistedState = false
+        session.resetInterruptedRestorationToPending()
         let commitToken = PersistedHydrationCommitToken(
             transition: session.persistentBindingTransitionToken(),
             requestedSessionID: binding.sessionID
@@ -6627,13 +6637,34 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return persistedLoadAttemptByTabID[session.tabID] == nil
     }
 
+    /// Authorizes runtime readiness settlement independently of presenter currency when the
+    /// session has detached onto a retained host, while still respecting replaced presentation
+    /// attempts when the presenter continues to hold `session`.
+    private func canSettleRuntimeRestoration(
+        hydration: AgentSessionHydrationRuntime.Attempt,
+        for session: TabSession,
+        attempt: AgentPersistedLoadAttempt?,
+        loadOperationID: UUID?
+    ) -> Bool {
+        guard hydration.isCurrent,
+              let loadOperationID,
+              session.activePersistedLoadID == loadOperationID,
+              !session.bindingTransitionInProgress
+        else { return false }
+        if sessions[session.tabID] === session {
+            return isPersistedLoadAttemptCurrent(attempt, for: session)
+        }
+        return true
+    }
+
     /// Settles an interrupted saved load only while it remains the active attempt for the
     /// unchanged pending binding, keeping presentation and readiness aligned.
     private func settleCancelledSavedLoadAttempt(
         for session: TabSession,
         attempt: AgentPersistedLoadAttempt?
     ) {
-        guard isPersistedLoadAttemptCurrent(attempt, for: session),
+        guard !runtimeSessionStore.isRetiring,
+              isPersistedLoadAttemptCurrent(attempt, for: session),
               !session.bindingTransitionInProgress
         else { return }
         session.recordRestorationInterrupted()
@@ -6646,13 +6677,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func settleTerminalWithoutHydrationAttempt(
         for session: TabSession,
         attempt: AgentPersistedLoadAttempt?,
-        startRevision: Int
+        startRevision: Int,
+        scope: AgentSessionRuntimeStore.Scope? = nil
     ) {
-        guard !runtimeSessionStore.isRetiring else { return }
+        guard !(scope ?? runtimeSessionStore).isRetiring else { return }
         if session.sourceItemsRevision != startRevision {
             session.recordRestorationTerminal(.sourceRevisionSuperseded)
             session.hasLoadedPersistedState = true
-            if session.tabID == currentTabID {
+            if sessions[session.tabID] === session, session.tabID == currentTabID {
                 applySessionToBindings(session)
             }
             settlePersistedLoadAttempt(attempt, exit: .sourceRevisionSuperseded)
@@ -6696,11 +6728,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         hydrationToken: PersistedHydrationCommitToken?,
         hydration: AgentSessionHydrationRuntime.Attempt?,
         attempt: AgentPersistedLoadAttempt?,
-        startRevision: Int
+        startRevision: Int,
+        loadOperationID: UUID? = nil
     ) {
-        guard isPersistedLoadAttemptCurrent(attempt, for: session),
-              !session.bindingTransitionInProgress
-        else { return }
+        if sessions[session.tabID] === session {
+            guard isPersistedLoadAttemptCurrent(attempt, for: session) else { return }
+        } else {
+            guard hydration != nil,
+                  let loadOperationID,
+                  session.activePersistedLoadID == loadOperationID
+            else { return }
+        }
+        guard !session.bindingTransitionInProgress else { return }
         if let hydrationToken {
             guard session.persistentSessionBindingIdentity == hydrationToken.transition.binding,
                   session.bindingTransitionGeneration == hydrationToken.transition.transitionGeneration
@@ -6711,9 +6750,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else { return }
 
         if let hydration, hydration.ownsBinding {
+            let allowsSourceSupersession = if sessions[session.tabID] === session {
+                hydrationToken.map { isSourceRevisionOnlyDrift($0.transition, session: session, attempt: attempt) } ?? false
+            } else {
+                true
+            }
             if !hydration.isCurrent,
-               let hydrationToken,
-               isSourceRevisionOnlyDrift(hydrationToken.transition, session: session, attempt: attempt)
+               session.sourceItemsRevision != startRevision,
+               allowsSourceSupersession
             {
                 completeSourceSupersededLoad(session, attempt: attempt, hydration: hydration)
             } else if AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) {
@@ -6724,16 +6768,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         // Preserve pending readiness when the same session object reacquired a fresh writer
         // incarnation in this scope so an obsolete read cannot publish over the successor.
-        if hydrationToken != nil,
-           AgentSessionHydrationRuntime.Attempt.capture(
-               session,
-               in: runtimeSessionStore,
-               transition: session.persistentBindingTransitionToken()
-           ) != nil
-        {
-            return
+        if let hydration {
+            guard hydration.writer.scope.holdsPresentationIncarnation(of: hydration.writer.identity, session: session) else {
+                return
+            }
         }
-        settleTerminalWithoutHydrationAttempt(for: session, attempt: attempt, startRevision: startRevision)
+        settleTerminalWithoutHydrationAttempt(
+            for: session,
+            attempt: attempt,
+            startRevision: startRevision,
+            scope: hydration?.writer.scope
+        )
     }
 
     /// Records a terminal exit for `attempt` only while it is still the tab's current attempt and its
@@ -7172,7 +7217,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         hydrationToken: PersistedHydrationCommitToken?,
         hydration: AgentSessionHydrationRuntime.Attempt?,
         startRevision: Int,
-        attempt: AgentPersistedLoadAttempt? = nil
+        attempt: AgentPersistedLoadAttempt? = nil,
+        loadOperationID: UUID? = nil
     ) async {
         let expectedSessionID = hydrationToken?.requestedSessionID
         #if DEBUG
@@ -7203,7 +7249,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 hydrationToken: hydrationToken,
                 hydration: hydration,
                 attempt: attempt,
-                startRevision: startRevision
+                startRevision: startRevision,
+                loadOperationID: loadOperationID
             )
             return
         }
@@ -7224,7 +7271,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     hydrationToken: hydrationToken,
                     hydration: hydration,
                     attempt: attempt,
-                    startRevision: startRevision
+                    startRevision: startRevision,
+                    loadOperationID: loadOperationID
                 )
             }
             #if DEBUG
@@ -7248,7 +7296,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 hydrationToken: hydrationToken,
                 hydration: hydration,
                 attempt: attempt,
-                startRevision: startRevision
+                startRevision: startRevision,
+                loadOperationID: loadOperationID
             )
             return
         }
@@ -7281,7 +7330,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 hydrationToken: hydrationToken,
                 hydration: hydration,
                 attempt: attempt,
-                startRevision: startRevision
+                startRevision: startRevision,
+                loadOperationID: loadOperationID
             )
             return
         case .sourceSuperseded:
@@ -7296,33 +7346,56 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 logPerform(outcome: "revisionSuperseded", currentRevision: session.sourceItemsRevision)
             #endif
         case let .localProjection(error):
-            guard hydration.ownsBinding,
-                  isSourceRevisionOnlyDrift(hydrationToken.transition, session: session, attempt: attempt) else { return }
-            synchronizeCancelledLocalProjection(session, attempt: attempt)
+            if sessions[session.tabID] === session {
+                guard hydration.ownsBinding,
+                      isSourceRevisionOnlyDrift(hydrationToken.transition, session: session, attempt: attempt) else { return }
+                synchronizeCancelledLocalProjection(session, attempt: attempt)
+            } else {
+                guard hydration.ownsBinding,
+                      let loadOperationID,
+                      session.activePersistedLoadID == loadOperationID,
+                      !session.bindingTransitionInProgress,
+                      session.sourceItemsRevision != startRevision else { return }
+                session.recordRestorationInterrupted()
+            }
             #if DEBUG
                 let label = error == nil ? "cancelledWithSourceDrift"
                     : (error is CancellationError || Task.isCancelled ? "cancelledDuringPrepare" : "error")
                 logPerform(outcome: label, currentRevision: session.sourceItemsRevision, error: error)
             #endif
         case let .cancelled(error):
-            guard hydration.isCurrent else { return }
+            guard canSettleRuntimeRestoration(
+                hydration: hydration,
+                for: session,
+                attempt: attempt,
+                loadOperationID: loadOperationID
+            ) else { return }
             if error == nil {
                 Self.logCodexDebug("[AgentModeVM][PersistedLoad] cancelled before hydrate tab=\(session.tabID)")
             }
-            settleCancelledSavedLoadAttempt(for: session, attempt: attempt)
+            session.recordRestorationInterrupted()
+            settlePersistedLoadAttempt(attempt, exit: .cancelled)
             #if DEBUG
                 logPerform(outcome: error == nil ? "cancelledBeforeHydrate" : "cancelledDuringPrepare", error: error)
             #endif
         case .missing:
-            guard isPersistedLoadAttemptCurrent(attempt, for: session),
-                  AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .missingPayload) else { return }
+            guard canSettleRuntimeRestoration(
+                hydration: hydration,
+                for: session,
+                attempt: attempt,
+                loadOperationID: loadOperationID
+            ), AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .missingPayload) else { return }
             settlePersistedLoadAttempt(attempt, exit: .missingPayload)
             #if DEBUG
                 logPerform(outcome: "noPayload")
             #endif
         case let .failed(error):
-            guard isPersistedLoadAttemptCurrent(attempt, for: session),
-                  AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return }
+            guard canSettleRuntimeRestoration(
+                hydration: hydration,
+                for: session,
+                attempt: attempt,
+                loadOperationID: loadOperationID
+            ), AgentSessionHydrationRuntime.settleTerminal(hydration, reason: .loadFailed) else { return }
             settlePersistedLoadAttempt(attempt, exit: .loadFailed)
             #if DEBUG
                 logPerform(outcome: "error", error: error)
@@ -7374,7 +7447,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     hydrationToken: hydrationToken,
                     hydration: hydration,
                     attempt: attempt,
-                    startRevision: startRevision
+                    startRevision: startRevision,
+                    loadOperationID: loadOperationID
                 )
                 #if DEBUG
                     logPerform(outcome: "staleBeforeApply")
@@ -19270,7 +19344,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @discardableResult
     func retrySessionRestoration(tabID: UUID, expectedSession: TabSession? = nil) async -> Bool {
         guard let session = sessions[tabID], expectedSession == nil || expectedSession === session,
-              session.qualifiedRestorationReadiness.terminalFailure != nil,
+              session.qualifiedRestorationReadiness.terminalFailure != nil || session.qualifiedRestorationReadiness.isInterrupted,
               !session.runState.isActive else { return false }
         cancelPersistedLoad(for: session)
         let generation = session.beginPersistentBindingTransition()

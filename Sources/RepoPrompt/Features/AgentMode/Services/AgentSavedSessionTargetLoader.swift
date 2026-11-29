@@ -8,6 +8,7 @@ import RepoPromptWorkspaceContext
 enum AgentSavedSessionTargetLoader {
     enum Failure: Error, Equatable {
         case missing, ambiguous, changed, unreadable, providerSettingsUnavailable
+        case restorationInterrupted(String)
         case rootsUnavailable(WorkspaceRootReadinessFailure.Availability)
 
         var rawValue: String {
@@ -17,8 +18,16 @@ enum AgentSavedSessionTargetLoader {
             case .changed: "target_binding_changed"
             case .unreadable: "target_saved_state_unreadable"
             case .providerSettingsUnavailable: "provider_settings_unavailable"
+            case .restorationInterrupted: "target_restoration_interrupted"
             case .rootsUnavailable: "workspace_not_ready"
             }
+        }
+
+        var userFacingMessage: String? {
+            if case let .restorationInterrupted(message) = self {
+                return message
+            }
+            return nil
         }
     }
 

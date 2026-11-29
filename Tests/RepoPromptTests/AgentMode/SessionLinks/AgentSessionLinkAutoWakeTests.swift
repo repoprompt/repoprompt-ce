@@ -2827,6 +2827,111 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    func testDetachedRetainedHostSettlesMissingAndCancelledLoadOutOfPending() async throws {
+        for cancelLoad in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DetachedHydration-\(UUID())")
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "detached-hydration-\(UUID())", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            addTeardownBlock {
+                _ = await runtime.shutdown()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+            let transport = MCPService(controller: ServerController(), hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {})
+            addTeardownBlock { await transport.fullShutdown() }
+            let providerResources = AgentRunProviderComposition(
+                headless: { _, _ in preconditionFailure("Detached load settle must not start a provider") },
+                acp: { _, _ in
+                    XCTFail("Detached load settle must not start a provider")
+                    return nil
+                },
+                controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+            )
+            let sessionID = UUID()
+            let tab = ComposeTabState(activeAgentSessionID: sessionID)
+            var originWorkspace = WorkspaceModel(name: "Origin", repoPaths: [], customStoragePath: directory.appendingPathComponent("sessions-origin"))
+            originWorkspace.composeTabs = [tab]
+            originWorkspace.activeComposeTabID = tab.id
+
+            let nextTab = ComposeTabState(activeAgentSessionID: nil)
+            var nextWorkspace = WorkspaceModel(name: "Next", repoPaths: [], customStoragePath: directory.appendingPathComponent("sessions-next"))
+            nextWorkspace.composeTabs = [nextTab]
+            nextWorkspace.activeComposeTabID = nextTab.id
+
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+            _ = try await authority.create(
+                originWorkspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(originWorkspace.id.uuidString).json")
+            )
+            _ = try await authority.create(
+                nextWorkspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(nextWorkspace.id.uuidString).json")
+            )
+
+            let hookEntered = AsyncStream<Void>.makeStream()
+            let gate = AsyncStream<Void>.makeStream()
+            let dataService = AgentSessionDataService.shared
+            await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
+                guard preparedSessionID == sessionID else { return }
+                hookEntered.continuation.yield()
+                for await _ in gate.stream {
+                    break
+                }
+            }
+            addTeardownBlock {
+                gate.continuation.finish()
+                await dataService.test_setAfterHydrationPrepareHook(nil)
+            }
+
+            let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+            let agent = window.agentModeViewModel
+            try await activateVisibleLifetimeWorkspace(originWorkspace, in: window)
+            let outgoing = agent.runtimeHost
+            addVisibleLifetimeHostCleanup(outgoing)
+
+            agent.setAgentModeActive(true)
+            for await _ in hookEntered.stream {
+                break
+            }
+
+            let detachedSession = try XCTUnwrap(outgoing.scope.sessions[tab.id])
+            let loadTask = try XCTUnwrap(detachedSession.persistedLoadTask)
+            if case .pending = detachedSession.qualifiedRestorationReadiness {} else {
+                return XCTFail("precondition: expected pending before workspace switch, got \(detachedSession.qualifiedRestorationReadiness)")
+            }
+
+            // Switch the presenter to another workspace while leaving the origin host retained and non-retiring.
+            try await activateVisibleLifetimeWorkspace(nextWorkspace, in: window)
+            XCTAssertTrue(agent.runtimeHost !== outgoing)
+            XCTAssertFalse(outgoing.scope.isRetiring)
+            XCTAssertTrue(outgoing.scope.sessions[tab.id] === detachedSession)
+
+            if cancelLoad {
+                loadTask.cancel()
+            }
+            gate.continuation.finish()
+            await loadTask.value
+            await dataService.test_setAfterHydrationPrepareHook(nil)
+
+            if cancelLoad {
+                XCTAssertTrue(
+                    detachedSession.qualifiedRestorationReadiness.isInterrupted,
+                    "detached retained host must settle cancelled load to interrupted, got \(detachedSession.qualifiedRestorationReadiness)"
+                )
+            } else {
+                guard case .terminal(_, .missingPayload) = detachedSession.qualifiedRestorationReadiness else {
+                    return XCTFail("detached retained host must settle missing load out of pending, got \(detachedSession.qualifiedRestorationReadiness)")
+                }
+            }
+            XCTAssertNotEqual(detachedSession.operationAdmissionFailureMessage, AgentTabSession.loadingAdmissionFailureMessage)
+        }
+    }
+
     func testHostRetirementJoinsClosedControllerBeforeReleasingResources() async throws {
         let (host, f, resources, provider, _, _, _) = try await hostStartupFixture()
         let original = try host.scope.admit(session: f.session)

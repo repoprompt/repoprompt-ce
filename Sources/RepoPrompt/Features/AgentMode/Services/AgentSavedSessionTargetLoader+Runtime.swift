@@ -45,11 +45,19 @@ extension AgentSavedSessionTargetLoader {
         let effects: Effects
     }
 
+    static func interruptedFailure(for session: AgentTabSession) -> Failure? {
+        guard case let .interrupted(token) = session.qualifiedRestorationReadiness else { return nil }
+        let message = AgentSessionRestorationReadiness.interrupted(token).operationAdmissionFailureMessage
+            ?? "This session's restoration was interrupted. Retry loading it or create a new session; its saved data has not been replaced."
+        return .restorationInterrupted(message)
+    }
+
     static func canHydrateOriginalColdWriter(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
         guard case .failure(.restorationUnavailable) = writer.admitCommand(),
               !writer.scope.isRetiring, !writer.scope.hasReleasedWriterClaims else { return false }
         let session = writer.session
-        return session.creationState == nil && !session.hasLoadedPersistedState && !session.isDirty
+        return !session.qualifiedRestorationReadiness.isInterrupted
+            && session.creationState == nil && !session.hasLoadedPersistedState && !session.isDirty
             && !session.runState.isActive && session.activeRunOwnership == nil
             && session.activeComposerSubmitAttempt == nil && !session.terminalCommitInProgress
     }
@@ -93,9 +101,16 @@ extension AgentSavedSessionTargetLoader {
                         return failed(.lookup(.changed))
                     }
                     if canHydrateOriginalColdWriter(writer) { return nil }
+                    if let interrupted = interruptedFailure(for: writer.session) {
+                        return failed(.lookup(interrupted))
+                    }
                 }
                 switch writer.admitCommand() {
-                case let .failure(reason): return failed(.commandRejected(reason))
+                case let .failure(reason):
+                    if let interrupted = interruptedFailure(for: writer.session) {
+                        return failed(.lookup(interrupted))
+                    }
+                    return failed(.commandRejected(reason))
                 case .success:
                     return .success(.init(writer: writer, source: .existingWriter, requiresSave: writer.session.isDirty))
                 }
@@ -134,8 +149,11 @@ extension AgentSavedSessionTargetLoader {
         let session: AgentTabSession
         if let originalColdWriter {
             guard originalColdWriter.session.tabID == target.tab.id,
-                  scope.sessions[target.tab.id] === originalColdWriter.session,
-                  canHydrateOriginalColdWriter(originalColdWriter) else { return failed(.lookup(.changed)) }
+                  scope.sessions[target.tab.id] === originalColdWriter.session else { return failed(.lookup(.changed)) }
+            if let interrupted = interruptedFailure(for: originalColdWriter.session) {
+                return failed(.lookup(interrupted))
+            }
+            guard canHydrateOriginalColdWriter(originalColdWriter) else { return failed(.lookup(.changed)) }
             session = originalColdWriter.session
         } else {
             guard scope.sessions[target.tab.id] == nil else { return failed(.occupiedTab) }
@@ -190,9 +208,14 @@ extension AgentSavedSessionTargetLoader {
         }
         guard !Task.isCancelled, isStillAuthorized(), available(), !storage.isSuppressed(),
               catalog.isCurrent(target), let current = storage.workspace, sameStorage(current, workspace),
-              scope.sessions[session.tabID] === session, transition.matches(session),
-              originalColdWriter.map(canHydrateOriginalColdWriter) ?? true
+              scope.sessions[session.tabID] === session, transition.matches(session)
         else { return failLoading(.lookup(.changed)) }
+        if let originalColdWriter, !canHydrateOriginalColdWriter(originalColdWriter) {
+            if let interrupted = interruptedFailure(for: originalColdWriter.session) {
+                return failLoading(.lookup(interrupted))
+            }
+            return failLoading(.lookup(.changed))
+        }
         guard hydration.isCurrent else {
             // Diagnose only. Never adopt a freshly resolved writer after the read.
             switch scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace.id) {

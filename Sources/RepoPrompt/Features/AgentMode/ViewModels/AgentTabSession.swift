@@ -1885,6 +1885,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     var persistedLoadTask: Task<Void, Never>?
+    var activePersistedLoadID: UUID?
     var lastActivityAt: Date = .init()
     var lastUserMessageAt: Date?
     var lastCommandOutputSaveAt: Date?
@@ -2284,6 +2285,14 @@ final class AgentTabSession: ObservableObject {
               !qualifiedRestorationReadiness.isAuthoritative,
               let current = currentRestorationBindingToken else { return }
         restorationReadiness = .interrupted(current)
+    }
+
+    func resetInterruptedRestorationToPending() {
+        guard !bindingTransitionInProgress,
+              case let .interrupted(token) = qualifiedRestorationReadiness,
+              let current = currentRestorationBindingToken,
+              current == token else { return }
+        restorationReadiness = .pending(current)
     }
 
     func finishPersistentBindingTransition(generation: UInt64) {

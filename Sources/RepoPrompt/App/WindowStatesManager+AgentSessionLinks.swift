@@ -205,6 +205,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         switch agentRuntimeStore.resolveWriter(sessionID: sessionID) {
         case let .unique(writer):
             if (try? writer.admitCommand().get()) != nil { return nil }
+            if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: writer.session) {
+                return interrupted
+            }
             guard AgentSavedSessionTargetLoader.canHydrateOriginalColdWriter(writer) else { return .changed }
         case .conflicting: return .ambiguous
         case .unavailable(.absent): break
@@ -238,6 +241,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             guard let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil,
                   host.route.identity.kind != .independent || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             if (try? writer.admitCommand().get()) != nil { return .success(writer) }
+            if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: writer.session) {
+                return .failure(interrupted)
+            }
             guard AgentSavedSessionTargetLoader.canHydrateOriginalColdWriter(writer) else { return .failure(.changed) }
             originalColdWriter = writer
         case .conflicting: return .failure(.ambiguous)
@@ -249,6 +255,9 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             let lookup = try await AppSavedAgentSessionExecution.resolve(target, domain: domain, isStillAuthorized: authorized)
             if let originalColdWriter {
                 let loaded = try await AppSavedAgentSessionExecution.hydrateOriginal(originalColdWriter, lookup: lookup, isStillAuthorized: authorized)
+                if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: loaded.writer.session) {
+                    return .failure(interrupted)
+                }
                 guard authorized(), (try? loaded.writer.admitCommand().get()) != nil else { return .failure(.changed) }
                 notifyAgentSessionLinkTopologyChanged()
                 return .success(loaded.writer)
