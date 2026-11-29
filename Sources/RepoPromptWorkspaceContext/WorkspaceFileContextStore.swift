@@ -12083,18 +12083,29 @@ package actor WorkspaceFileContextStore {
         if let existingID = rootIDsByStandardizedPath[standardizedPath],
            let existing = rootStatesByID[existingID]?.root
         {
-            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath],
-                  existingConfiguration.kind == .primaryWorkspace
-            else {
+            let existingKind = rootLoadConfigurationsByPath[standardizedPath]?.kind ?? existing.kind
+            guard existingKind == .primaryWorkspace else {
+                throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentKind(
+                    path: standardizedPath,
+                    existingKind: existingKind,
+                    requestedKind: .primaryWorkspace
+                )
+            }
+            guard rootLoadConfigurationsByPath[standardizedPath] != nil else {
                 throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
             }
             return existing
         }
         if let inFlight = rootLoadFlightsByPath[standardizedPath] {
-            guard let inFlightConfiguration = rootLoadConfigurationsByPath[standardizedPath],
-                  inFlightConfiguration.kind == .primaryWorkspace
-            else {
+            guard let inFlightConfiguration = rootLoadConfigurationsByPath[standardizedPath] else {
                 throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentConfiguration(standardizedPath)
+            }
+            guard inFlightConfiguration.kind == .primaryWorkspace else {
+                throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentKind(
+                    path: standardizedPath,
+                    existingKind: inFlightConfiguration.kind,
+                    requestedKind: .primaryWorkspace
+                )
             }
             return try await awaitRootLoadTask(
                 inFlight.task,
@@ -12179,7 +12190,17 @@ package actor WorkspaceFileContextStore {
         if let existingID = rootIDsByStandardizedPath[standardizedPath],
            let existing = rootStatesByID[existingID]?.root
         {
-            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath], existingConfiguration == loadConfiguration else {
+            let existingKind = rootLoadConfigurationsByPath[standardizedPath]?.kind ?? existing.kind
+            guard existingKind == loadConfiguration.kind else {
+                throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentKind(
+                    path: standardizedPath,
+                    existingKind: existingKind,
+                    requestedKind: loadConfiguration.kind
+                )
+            }
+            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath],
+                  existingConfiguration == loadConfiguration
+            else {
                 throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
             }
             if let state = rootStatesByID[existingID] {
@@ -12199,7 +12220,17 @@ package actor WorkspaceFileContextStore {
             return existing
         }
         if let inFlight = rootLoadFlightsByPath[standardizedPath] {
-            guard rootLoadConfigurationsByPath[standardizedPath] == loadConfiguration else {
+            guard let inFlightConfiguration = rootLoadConfigurationsByPath[standardizedPath] else {
+                throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentConfiguration(standardizedPath)
+            }
+            guard inFlightConfiguration.kind == loadConfiguration.kind else {
+                throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentKind(
+                    path: standardizedPath,
+                    existingKind: inFlightConfiguration.kind,
+                    requestedKind: loadConfiguration.kind
+                )
+            }
+            guard inFlightConfiguration == loadConfiguration else {
                 throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentConfiguration(standardizedPath)
             }
             if let sessionWorktreeReservationToken {
@@ -24301,6 +24332,16 @@ enum WorkspaceFileContextStoreError: Error, Equatable {
     case exactFileNamespaceMissingRoot(UUID)
     case exactFileNamespaceMissingAlias(UUID)
     case storeDeallocated
+    case rootAlreadyLoadedWithDifferentKind(
+        path: String,
+        existingKind: WorkspaceRootKind,
+        requestedKind: WorkspaceRootKind
+    )
+    case rootLoadInFlightWithDifferentKind(
+        path: String,
+        existingKind: WorkspaceRootKind,
+        requestedKind: WorkspaceRootKind
+    )
     case rootAlreadyLoadedWithDifferentConfiguration(String)
     case rootLoadInFlightWithDifferentConfiguration(String)
     case catalogMaterializationFailed(String)
@@ -24317,6 +24358,10 @@ extension WorkspaceFileContextStoreError: LocalizedError {
             "Exact file namespace does not contain a canonical alias for client root: \(id)."
         case .storeDeallocated:
             "Workspace file context store was deallocated."
+        case let .rootAlreadyLoadedWithDifferentKind(path, existingKind, requestedKind):
+            "Workspace root is already loaded with kind \(existingKind) (requested \(requestedKind)): \(path)."
+        case let .rootLoadInFlightWithDifferentKind(path, existingKind, requestedKind):
+            "Workspace root load is already in flight with kind \(existingKind) (requested \(requestedKind)): \(path)."
         case let .rootAlreadyLoadedWithDifferentConfiguration(path):
             "Workspace root is already loaded with a different configuration: \(path)."
         case let .rootLoadInFlightWithDifferentConfiguration(path):

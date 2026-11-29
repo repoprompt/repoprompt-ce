@@ -61,10 +61,7 @@ extension IgnoreSettingsDefaults {
 extension IgnoreRulePolicy {
     static func resolvingLoadedRoot(_ rawRoot: URL) throws -> IgnoreRulePolicy {
         let loadedRoot = rawRoot.resolvingSymlinksInPath().standardizedFileURL
-        var loadedStatus = stat()
-        guard lstat(loadedRoot.path, &loadedStatus) == 0,
-              loadedStatus.st_mode & S_IFMT == S_IFDIR
-        else { throw IgnoreRulePolicyResolutionError.ambiguousGitTopology }
+        try validateLoadedRootDirectory(at: loadedRoot)
 
         var candidate = loadedRoot
         while true {
@@ -90,13 +87,53 @@ extension IgnoreRulePolicy {
                 }
                 return .gitRoot(repositoryRelativeRootPrefix: prefix)
             }
-            guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let code = errno
+            if candidate == loadedRoot, code == EACCES || code == EPERM {
+                throw IgnoreRulePolicyResolutionError.unreadableRootDirectory(loadedRoot.path, posixCode: code)
+            }
+            guard code == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
             guard candidate.path != "/" else { break }
             let parent = candidate.deletingLastPathComponent()
             guard parent.path != candidate.path else { break }
             candidate = parent
         }
         return .nonGitRoot
+    }
+
+    private static func validateLoadedRootDirectory(at loadedRoot: URL) throws {
+        var loadedStatus = stat()
+        guard lstat(loadedRoot.path, &loadedStatus) == 0 else {
+            throw rootAvailabilityError(for: loadedRoot.path, posixCode: errno)
+        }
+
+        var fileType = loadedStatus.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            // `resolvingSymlinksInPath()` leaves unresolved symlinks (broken targets, loops,
+            // or inaccessible targets) as `S_IFLNK`; `stat` classifies why resolution failed.
+            guard stat(loadedRoot.path, &loadedStatus) == 0 else {
+                throw rootAvailabilityError(for: loadedRoot.path, posixCode: errno)
+            }
+            fileType = loadedStatus.st_mode & S_IFMT
+        }
+
+        guard fileType == S_IFDIR else {
+            throw IgnoreRulePolicyResolutionError.notADirectory(loadedRoot.path)
+        }
+
+        if faccessat(AT_FDCWD, loadedRoot.path, R_OK | X_OK, AT_EACCESS) != 0 {
+            throw IgnoreRulePolicyResolutionError.unreadableRootDirectory(loadedRoot.path, posixCode: errno)
+        }
+    }
+
+    private static func rootAvailabilityError(for path: String, posixCode: Int32) -> IgnoreRulePolicyResolutionError {
+        switch posixCode {
+        case ENOENT:
+            .missingRootDirectory(path)
+        case ENOTDIR:
+            .notADirectory(path)
+        default:
+            .unreadableRootDirectory(path, posixCode: posixCode)
+        }
     }
 
     private static func validatedContainingGitLayout(_ layout: GitRepositoryLayout) -> Bool {
