@@ -74,6 +74,8 @@ package enum AgentSessionRestorationReadiness: Equatable {
     /// No durable binding to prove anything about.
     case unbound
     case pending(AgentSessionRestorationBindingToken)
+    /// Saved load was cancelled/interrupted; automatic loaders skip it until explicit retry.
+    case interrupted(AgentSessionRestorationBindingToken)
     case creating(AgentSessionRestorationBindingToken, CreationState)
     case authoritative(AgentSessionRestorationBindingToken, Source)
     case terminal(AgentSessionRestorationBindingToken, Failure)
@@ -81,7 +83,7 @@ package enum AgentSessionRestorationReadiness: Equatable {
     package var bindingToken: AgentSessionRestorationBindingToken? {
         switch self {
         case .unbound: nil
-        case let .pending(token), let .creating(token, _), let .authoritative(token, _), let .terminal(token, _): token
+        case let .pending(token), let .interrupted(token), let .creating(token, _), let .authoritative(token, _), let .terminal(token, _): token
         }
     }
 
@@ -106,6 +108,8 @@ package enum AgentSessionRestorationReadiness: Equatable {
             nil
         case .pending:
             "Wait for this session to finish loading."
+        case .interrupted:
+            "This session's restoration was interrupted. Retry loading it or create a new session; its saved data has not been replaced."
         case .terminal:
             "This session could not be restored. Retry loading it or create a new session; its saved data has not been replaced."
         case let .creating(_, state):
@@ -122,6 +126,11 @@ package enum AgentSessionRestorationReadiness: Equatable {
 
     package var isAuthoritative: Bool {
         if case .authoritative = self { return true }
+        return false
+    }
+
+    package var isInterrupted: Bool {
+        if case .interrupted = self { return true }
         return false
     }
 

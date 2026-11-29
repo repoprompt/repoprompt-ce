@@ -279,7 +279,7 @@ enum AgentSessionLinkDeliveryReadiness {
         case .authoritative: nil
         case .unbound, .pending: .targetLoading
         case .creating: .targetCreationIncomplete
-        case .terminal: .targetRestoreUnavailable
+        case .interrupted, .terminal: .targetRestoreUnavailable
         }
     }
 

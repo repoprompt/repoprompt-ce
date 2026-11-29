@@ -49,6 +49,9 @@ enum AgentTranscriptPanePresentation: Equatable {
         /// The persisted-load attempt the owner currently considers live or latest for this scope.
         let currentAttemptID: UUID?
         let record: AgentSessionPresentationRecord?
+        /// A returned presenter can display recovery from the exact runtime binding even
+        /// before it has a presentation-local load receipt.
+        var runtimeUnavailable: UnavailableReason?
     }
 
     /// Pure classifier: no I/O, tasks, clocks or mutable authority.
@@ -80,7 +83,12 @@ enum AgentTranscriptPanePresentation: Equatable {
         if case .settledUnowned(_, hasSelectedSavedBinding: true) = input.target.owner {
             return .unavailable(.workspaceUnavailable, retry: nil)
         }
-        guard let record = input.record else { return scope?.binding == nil ? .welcome : nil }
+        let runtimeRecovery: Self? = if scope?.binding != nil, let reason = input.runtimeUnavailable {
+            .unavailable(reason, retry: nil)
+        } else {
+            nil
+        }
+        guard let record = input.record else { return runtimeRecovery ?? (scope?.binding == nil ? .welcome : nil) }
         guard record.scope == scope else { return nil }
         guard record.origin == .saved else { return .welcome }
         /// Load evidence is the full qualified attempt for this scope, not only its UUID.
@@ -89,7 +97,7 @@ enum AgentTranscriptPanePresentation: Equatable {
         }
         switch record.phase {
         case .notStarted:
-            return .restoring
+            return runtimeRecovery ?? .restoring
         case .settledLocal:
             return input.content?.scope == scope ? .welcome : .restoring
         case let .loading(attempt):

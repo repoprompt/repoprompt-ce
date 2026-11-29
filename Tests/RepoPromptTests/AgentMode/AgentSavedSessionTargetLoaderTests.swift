@@ -1381,6 +1381,62 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         XCTAssertNil(configuration.location(session)?.retainedRoot)
     }
 
+    func testInterruptedColdWriterIsRejectedWithoutPayloadReadAndSurfacedExplicitly() async throws {
+        let f = Fixture()
+        defer { f.cleanUp() }
+        try await f.save()
+        let session = f.scope.makeSession(tabID: f.tab.id)
+        let binding = AgentPersistentSessionBindingIdentity(tabID: f.tab.id, sessionID: f.sessionID, workspaceID: f.placement.workspace.id)
+        session.installPersistentSessionBinding(binding)
+        session.recordRestorationInterrupted()
+        f.scope.replaceSessions([f.tab.id: session])
+        guard case let .unique(writer) = f.scope.resolveWriter(sessionID: f.sessionID) else {
+            return XCTFail("Must start with one unique writer")
+        }
+
+        XCTAssertFalse(AgentSavedSessionTargetLoader.canHydrateOriginalColdWriter(writer))
+        let expected = try XCTUnwrap(AgentSavedSessionTargetLoader.interruptedFailure(for: session))
+        await assertFailure(f.load(originalColdWriter: writer), reason: .lookup(expected), effects: .none)
+        XCTAssertEqual(f.payloadReads, 0, "interrupted cold writer must not fall back to disk reload")
+        XCTAssertTrue(f.scope.sessions[f.tab.id] === session)
+        XCTAssertTrue(session.qualifiedRestorationReadiness.isInterrupted)
+    }
+
+    func testInterruptedColdWriterFailurePropagatesThroughOversightAndForkPreparation() async throws {
+        let f = Fixture()
+        defer { f.cleanUp() }
+        try await CanonicalSavedWorkspaceFixture.run(f.placement.workspace) { workspace in
+            try await f.save()
+            let manager = WindowStatesManager.shared
+            manager.beginPreparedOversightPreparation(f.sessionID)
+            defer { manager.endPreparedOversightPreparation(f.sessionID) }
+            let initialWriter = try await manager.prepareSavedOversightTarget(f.sessionID) { true }.get()
+            let scope = initialWriter.scope
+            let coldSession = scope.makeSession(tabID: f.tab.id)
+            coldSession.installPersistentSessionBinding(.init(tabID: f.tab.id, sessionID: f.sessionID, workspaceID: workspace.id))
+            coldSession.recordRestorationInterrupted()
+            scope.replaceSessions([f.tab.id: coldSession])
+
+            let expected = try XCTUnwrap(AgentSavedSessionTargetLoader.interruptedFailure(for: coldSession))
+            let check = await manager.checkSavedOversightTarget(f.sessionID)
+            XCTAssertEqual(check, expected)
+
+            let prepared = await manager.prepareSavedOversightTarget(f.sessionID) { true }
+            guard case let .failure(preparedFailure) = prepared else {
+                return XCTFail("expected interrupted preparation failure, got \(prepared)")
+            }
+            XCTAssertEqual(preparedFailure, expected)
+
+            let forkOutcome = await SessionAdminWindowsStructureHost.savedTargetPreparation(f.sessionID) { true }
+            let refusal = SessionAdminWindowsStructureHost.preparationRefusal(forkOutcome)
+            XCTAssertEqual(refusal, .refused(
+                code: "target_restoration_interrupted",
+                detail: expected.userFacingMessage ?? "",
+                nextCall: nil
+            ))
+        }
+    }
+
     private func assertFailure(
         _ result: Result<AgentSavedSessionTargetLoader.RuntimeLoad, AgentSavedSessionTargetLoader.RuntimeLoadFailure>,
         reason: AgentSavedSessionTargetLoader.RuntimeLoadFailure.Reason,

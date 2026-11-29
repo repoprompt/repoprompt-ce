@@ -7,8 +7,24 @@ import RepoPromptFoundation
     import Glibc
 #endif
 
-package enum IgnoreRulePolicyResolutionError: Error {
+package enum IgnoreRulePolicyResolutionError: Error, Equatable, LocalizedError {
+    case missingRootDirectory(String)
+    case notADirectory(String)
+    case unreadableRootDirectory(String, posixCode: Int32)
     case ambiguousGitTopology
+
+    package var errorDescription: String? {
+        switch self {
+        case let .missingRootDirectory(path):
+            "Workspace root directory does not exist: \(path)."
+        case let .notADirectory(path):
+            "Workspace root path is not a directory: \(path)."
+        case let .unreadableRootDirectory(path, posixCode):
+            "Workspace root directory is unreadable (\(String(cString: strerror(posixCode)))): \(path)."
+        case .ambiguousGitTopology:
+            "Workspace root has an ambiguous or malformed Git repository layout."
+        }
+    }
 }
 
 package enum MandatoryGitIgnoreControlError: Error {

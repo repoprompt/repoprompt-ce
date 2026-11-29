@@ -197,20 +197,31 @@ final class AgentSessionHostWorkspaceActivation {
         let loadablePaths = original.document.metadata.canonicalLoadableRepoPaths
         var rootIDs: [UUID] = []
         rootIDs.reserveCapacity(loadablePaths.count)
-        for path in loadablePaths {
-            try Task.checkCancellation()
+        var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
+        pendingRetentions.reserveCapacity(loadablePaths.count)
+        let admission: Result<AgentHostWorkspaceResources.Lease, Error>
+        do {
+            for path in loadablePaths {
+                try Task.checkCancellation()
+                guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+                let loaded = try await resources.files.loadOrJoinAndRetainPrimaryRoot(
+                    path: path,
+                    fileSystemSettings: fileSystemSettings
+                )
+                rootIDs.append(loaded.root.id)
+                pendingRetentions.append(loaded.retention)
+            }
             guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            // Join the file store's existing primary root without mutating presentation detach
-            // state. Abandoning this candidate must not cancel a shared visible root load.
-            let root = try await resources.files.loadOrJoinPrimaryRoot(
-                path: path,
-                fileSystemSettings: fileSystemSettings,
-                cancelUnderlyingLoadOnCallerCancellation: false
-            )
-            rootIDs.append(root.id)
+            admission = try await .success(retainHostFileResources(rootIDs: rootIDs))
+        } catch {
+            admission = .failure(error)
         }
-        guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let lease = try await retainHostFileResources(rootIDs: rootIDs)
+        // A successful activation already owns its full lease. Releasing the temporary leases
+        // can prune a departed presentation only when no other activation or consumer needs it.
+        for retention in pendingRetentions {
+            await resources.files.releaseRootRetention(retention)
+        }
+        let lease = try admission.get()
         guard lease.snapshot.document.metadata.canonicalLoadableRepoPaths == loadablePaths,
               isPresenterCurrent, lease.rootsAreCurrent, !Task.isCancelled
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
