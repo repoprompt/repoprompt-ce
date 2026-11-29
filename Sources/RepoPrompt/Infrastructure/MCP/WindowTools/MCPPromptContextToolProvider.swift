@@ -150,11 +150,17 @@ final class MCPPromptContextToolProvider {
         return try await executeTabScopedPrompt(
             operation: operation,
             args: args,
+            metadata: metadata,
             resolvedContext: resolvedContext
         )
     }
 
-    private func executeTabScopedPrompt(operation: MCPPromptContextOperation, args: [String: Value], resolvedContext: MCPResolvedTabContextSnapshot) async throws -> Value {
+    private func executeTabScopedPrompt(
+        operation: MCPPromptContextOperation,
+        args: [String: Value],
+        metadata: MCPRequestMetadata,
+        resolvedContext: MCPResolvedTabContextSnapshot
+    ) async throws -> Value {
         let tabContext = resolvedContext.snapshot
         switch operation {
         case .get:
@@ -174,7 +180,12 @@ final class MCPPromptContextToolProvider {
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 = "" }
             return try Value(simplePromptReply(prompt, op: operation.rawValue))
         case .export:
-            return try await exportPrompt(args: args, resolvedContext: resolvedContext, tabContext: tabContext)
+            return try await exportPrompt(
+                args: args,
+                metadata: metadata,
+                resolvedContext: resolvedContext,
+                tabContext: tabContext
+            )
         case .selectPreset:
             guard tabContext.explicitlyBound, tabContext.runID == nil else {
                 throw MCPError.invalidParams("select_preset requires an explicitly bound tab (bind_context or _tabID). It is disabled for run-based bindings; use copy_preset override in workspace_context or export instead.")
@@ -233,7 +244,7 @@ final class MCPPromptContextToolProvider {
         let codeMapFiles: [String]? = try await {
             guard includesCodemaps else { return nil }
             let collections = try await dependencies.prompt.selectionCollectionsForCurrentTabContext()
-            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .allLoaded)
+            let roots = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
             let display = try (dependencies.context.requirePromptVM()).filePathDisplayOption
             return collections.codemap.map { entry in
                 if display == .full {
@@ -268,14 +279,26 @@ final class MCPPromptContextToolProvider {
         return try Value(envelope)
     }
 
+    private func validateExportAuthority(_ authority: MCPFrozenFileToolAuthority) async throws {
+        guard let workspaceManager = dependencies.context.workspaceManager else {
+            throw MCPFileToolAuthorityFailure.unavailable
+        }
+        let store = try (dependencies.context.requirePromptVM()).workspaceFileContextStore
+        try await authority.validate(workspaceManager: workspaceManager, store: store)
+    }
+
     private func exportPrompt(
         args: [String: Value],
+        metadata: MCPRequestMetadata,
         resolvedContext: MCPResolvedTabContextSnapshot,
         tabContext: MCPTabContextSnapshot?
     ) async throws -> Value {
         guard let rawPath = args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty else {
             throw MCPError.invalidParams("path required for export")
         }
+
+        let exportAuthority = try await dependencies.selection.requiredFileToolLookupContext(metadata)
+        let exportLookupContext = exportAuthority.lookupContext
 
         let preset = try await withPromptExportPhase(.promptExportPresetResolution) {
             let overridePreset = try await resolveCopyPresetOverride(args["copy_preset"])
@@ -290,27 +313,28 @@ final class MCPPromptContextToolProvider {
 
         let text = try await withPromptExportPhase(.promptExportContentAssembly) {
             if let tabContext {
-                await dependencies.prompt.buildTabClipboardContent(preset.cfg, tabContext)
+                try await dependencies.prompt.buildTabClipboardContent(
+                    preset.cfg,
+                    tabContext,
+                    exportLookupContext
+                )
             } else {
                 try await (dependencies.context.requirePromptVM()).buildClipboard(for: preset.cfg)
             }
-            // Clipboard assembly is nonthrowing and app-adapter loss can yield an empty
-            // compatibility result, so cancellation is revalidated before authorization.
         }
 
         let exportMetadata = try await withPromptExportPhase(.promptExportMetadataAssembly) {
             let pathDisplay = try (dependencies.context.requirePromptVM()).filePathDisplayOption
-            let rootRefs = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(scope: .allLoaded)
             let effectiveContext = tabContext.map { MCPResolvedTabContextSnapshot(snapshot: $0) } ?? resolvedContext
             let files = try await dependencies.prompt.buildExportSelectedFileInfos(
                 effectiveContext,
                 preset.cfg,
                 tabContext?.selection,
-                pathDisplay
+                pathDisplay,
+                exportLookupContext
             )
             return (
                 pathDisplay: pathDisplay,
-                rootRefs: rootRefs,
                 files: files,
                 tokens: TokenCalculationService.estimateTokens(for: text),
                 bytes: text.lengthOfBytes(using: .utf8)
@@ -318,13 +342,13 @@ final class MCPPromptContextToolProvider {
         }
 
         let destination = try await withPromptExportPhase(.promptExportDestinationAuthorization) {
-            let metadata = await dependencies.context.captureRequestMetadata()
-            let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
-            let mutationRootMappings = try await lookupContext.domainMutationPhysicalRootMappings(
+            try await validateExportAuthority(exportAuthority)
+            let mutationRootMappings = try await exportLookupContext.domainMutationPhysicalRootMappings(
                 store: (dependencies.context.requirePromptVM()).workspaceFileContextStore
             )
             return (
-                physicalPath: lookupContext.translateInputPath(rawPath),
+                physicalPath: exportLookupContext.translateInputPath(rawPath),
+                lookupRootScope: exportLookupContext.rootScope,
                 mutationRootMappings: mutationRootMappings
             )
         }
@@ -332,9 +356,11 @@ final class MCPPromptContextToolProvider {
         let resolvedPath = try await withPromptExportPhase(.promptExportDurableWrite) {
             await dependencies.prompt.reachExportPhaseHook(.beforeDurableWrite)
             try Task.checkCancellation()
+            try await validateExportAuthority(exportAuthority)
             let path = try await dependencies.prompt.writePromptExportFile(
                 destination.physicalPath,
                 text,
+                destination.lookupRootScope,
                 destination.mutationRootMappings
             )
             await dependencies.prompt.reachExportPhaseHook(.afterDurableWrite)
@@ -344,17 +370,23 @@ final class MCPPromptContextToolProvider {
         try await withPromptExportPhase(.promptExportIngressWait) {
             _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngressForExplicitRequest(
                 userPath: resolvedPath,
-                fallbackScope: .allLoaded
+                fallbackScope: destination.lookupRootScope
             )
         }
 
         return try await withPromptExportPhase(.promptExportReplyAssembly) {
-            let exportPath = exportMetadata.pathDisplay == .full
-                ? resolvedPath
-                : MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
-                    forPath: resolvedPath,
-                    rootRefs: exportMetadata.rootRefs
+            let exportPath: String
+            if exportMetadata.pathDisplay == .full {
+                exportPath = resolvedPath
+            } else {
+                let rootRefs = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
+                    scope: destination.lookupRootScope
                 )
+                exportPath = MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
+                    forPath: resolvedPath,
+                    rootRefs: rootRefs
+                )
+            }
             let envelope = ToolResultDTOs.PromptToolEnvelope.forExport(ToolResultDTOs.PromptExportReply(
                 path: exportPath,
                 tokens: exportMetadata.tokens,

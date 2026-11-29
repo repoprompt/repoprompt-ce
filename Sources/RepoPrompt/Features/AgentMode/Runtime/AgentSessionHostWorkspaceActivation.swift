@@ -351,7 +351,8 @@ final class AgentSessionHostWorkspaceActivation {
         return .init(workspace: .init(
             store: resources.files,
             lookupSource: .init(activeAgentSessionID: command.identity.sessionID, worktreeBindings: bindings),
-            workspacePaths: lease.snapshot.document.metadata.repoPaths, retainedRoots: lease, isCurrent: current,
+            workspacePaths: lease.snapshot.document.metadata.canonicalLoadableRepoPaths,
+            retainedRoots: lease, isCurrent: current,
             validate: {
                 guard current(), await self.validateExecutionInput(lease: lease, command: command) else { return false }
                 return current()
@@ -398,6 +399,7 @@ final class AgentSessionHostWorkspaceActivation {
         let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: lease.snapshot.document.documentBytes)
         guard !workspace.isSystemWorkspace, executionTab(in: lease.snapshot, command: command) != nil
         else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
+        let canonicalRepoPaths = lease.snapshot.document.metadata.canonicalLoadableRepoPaths
         let current: @MainActor () -> Bool = {
             self.isCurrent && !route.isClosing && lease.rootsAreCurrent
         }
@@ -414,16 +416,17 @@ final class AgentSessionHostWorkspaceActivation {
                 throw AgentSessionWorktreeRuntime.TransitionError.stale
             }
             let document = try JSONDecoder().decode(WorkspaceModel.self, from: refreshed.snapshot.document.documentBytes)
+            let documentCanonicalRepoPaths = refreshed.snapshot.document.metadata.canonicalLoadableRepoPaths
             guard current(), self.executionTab(in: refreshed.snapshot, command: command) != nil,
                   document.id == workspace.id, !document.isSystemWorkspace,
-                  document.repoPaths == workspace.repoPaths, document.customStoragePath == workspace.customStoragePath
+                  documentCanonicalRepoPaths == canonicalRepoPaths, document.customStoragePath == workspace.customStoragePath
             else { throw AgentSessionWorktreeRuntime.TransitionError.stale }
             try command.requireCurrent()
         }
         try await validatePlacement()
         let admission = AgentSessionWorktreeRuntime.Admission(command: command, resources: .init(
-            store: resources.files, fallbackWorkspacePath: workspace.repoPaths.first,
-            declaredRepoPaths: workspace.repoPaths, storageDirectory: workspace.customStoragePath,
+            store: resources.files, fallbackWorkspacePath: canonicalRepoPaths.first,
+            declaredRepoPaths: canonicalRepoPaths, storageDirectory: workspace.customStoragePath,
             retainedRoots: lease, awaitRootReadiness: validatePlacement, validatePlacement: validatePlacement, isCurrent: current
         ), bindings: bindings)
         try admission.requireCurrent()

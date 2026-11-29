@@ -390,6 +390,7 @@ private enum DomainWorkspaceDocumentDecoder {
     static let maximumSupportedSchemaVersion = 1
 
     private static let workspacePresentationOnlyKeys: Set<String> = [
+        "color",
         "dateModified",
         "lastUsed",
         "activeComposeTabID"
