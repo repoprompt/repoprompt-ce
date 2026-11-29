@@ -2170,7 +2170,7 @@ final class AgentTabSession: ObservableObject {
         switch qualifiedRestorationReadiness {
         case .unbound: unboundConversationOrigin
         case .creating, .authoritative(_, .freshBindingDurablyCreated): .createdBinding
-        case .pending, .authoritative, .terminal: nil
+        case .pending, .interrupted, .authoritative, .terminal: nil
         }
     }
 

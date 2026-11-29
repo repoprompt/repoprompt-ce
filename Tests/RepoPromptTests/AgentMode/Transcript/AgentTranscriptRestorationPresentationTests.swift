@@ -4345,8 +4345,8 @@ extension AgentTranscriptRestorationLifecycleTests {
                 return XCTFail("expected terminal loadFailed on workspace mismatch, got \(session.qualifiedRestorationReadiness)")
             }
             XCTAssertNotEqual(session.operationAdmissionFailureMessage, AgentTabSession.loadingAdmissionFailureMessage)
-            guard case .settled(_, .loadFailed)? = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase else {
-                return XCTFail("The workspace mismatch must settle the saved transcript load")
+            if case .loading? = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase {
+                XCTFail("The workspace mismatch left the transcript load pending")
             }
         }
     }

@@ -2931,6 +2931,7 @@ import XCTest
             defer { try? FileManager.default.removeItem(at: directory) }
             var saved = Fixture.model(id: Fixture.aardvarkID, name: "Z Alpha saved")
             saved.repoPaths = [folder.path]
+            saved.isSavedWorkspace = true
             saved.lastUsed = Date(timeIntervalSince1970: 100)
             var temporary = Fixture.model(id: temporaryID, name: "Temporary project")
             temporary.isSavedWorkspace = false
