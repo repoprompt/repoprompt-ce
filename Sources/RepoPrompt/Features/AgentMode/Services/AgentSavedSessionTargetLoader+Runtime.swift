@@ -210,12 +210,6 @@ extension AgentSavedSessionTargetLoader {
               catalog.isCurrent(target), let current = storage.workspace, sameStorage(current, workspace),
               scope.sessions[session.tabID] === session, transition.matches(session)
         else { return failLoading(.lookup(.changed)) }
-        if let originalColdWriter, !canHydrateOriginalColdWriter(originalColdWriter) {
-            if let interrupted = interruptedFailure(for: originalColdWriter.session) {
-                return failLoading(.lookup(interrupted))
-            }
-            return failLoading(.lookup(.changed))
-        }
         guard hydration.isCurrent else {
             // Diagnose only. Never adopt a freshly resolved writer after the read.
             switch scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace.id) {
@@ -223,6 +217,12 @@ extension AgentSavedSessionTargetLoader {
             case let .unavailable(reason): return failLoading(.writerUnavailable(reason))
             case .unique: return failLoading(.lookup(.changed))
             }
+        }
+        if let originalColdWriter, !canHydrateOriginalColdWriter(originalColdWriter) {
+            if let interrupted = interruptedFailure(for: originalColdWriter.session) {
+                return failLoading(.lookup(interrupted))
+            }
+            return failLoading(.lookup(.changed))
         }
         guard let payload else { return failLoading(.lookup(.missing)) }
         // The earlier disk metadata is not a newer placement authority than this payload. Only

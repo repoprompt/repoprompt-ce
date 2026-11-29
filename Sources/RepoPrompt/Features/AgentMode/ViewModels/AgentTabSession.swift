@@ -2281,9 +2281,7 @@ final class AgentTabSession: ObservableObject {
 
     func recordRestorationInterrupted() {
         guard !bindingTransitionInProgress,
-              !qualifiedRestorationReadiness.isCreating,
-              !qualifiedRestorationReadiness.isAuthoritative,
-              let current = currentRestorationBindingToken else { return }
+              case let .pending(current) = qualifiedRestorationReadiness else { return }
         restorationReadiness = .interrupted(current)
     }
 

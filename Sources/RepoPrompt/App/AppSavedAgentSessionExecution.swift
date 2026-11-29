@@ -199,7 +199,11 @@ enum AppSavedAgentSessionExecution {
         let settings = providerEnvironment?.modelRouterSettings ?? GlobalSettingsStore.shared
         let diagnostics = AppAgentSessionLinkCatalogEventSink()
         let perf = AppAgentModePerfRecorder()
-        let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders { workspace.repoPaths.first }
+        let paths = AgentSessionRuntimeHost.makeSessionWorkspaceProviders {
+            StandardizedPath.canonicalWorkspaceRootPaths(
+                workspace.isSystemWorkspace ? [] : workspace.repoPaths
+            ).first
+        }
         let host = AgentSessionRuntimeHost(
             route: route, executionRouteLease: routeLease,
             workspacePath: paths.sessionWorkspacePath, runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,

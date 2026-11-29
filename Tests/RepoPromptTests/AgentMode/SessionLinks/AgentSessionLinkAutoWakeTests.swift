@@ -2827,8 +2827,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
-    func testDetachedRetainedHostSettlesMissingAndCancelledLoadOutOfPending() async throws {
-        for cancelLoad in [false, true] {
+    func testDetachedRetainedHostSettlesHydrationOutOfPending() async throws {
+        enum Outcome: CaseIterable {
+            case missing, cancelled, payload, sourceSuperseded
+        }
+        for outcome in Outcome.allCases {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("DetachedHydration-\(UUID())")
             let runtime = MCPDomainRuntime(configuration: .init(
                 mode: .app, profileIdentifier: "detached-hydration-\(UUID())", storageDirectory: directory,
@@ -2876,6 +2879,13 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let hookEntered = AsyncStream<Void>.makeStream()
             let gate = AsyncStream<Void>.makeStream()
             let dataService = AgentSessionDataService.shared
+            if outcome == .payload || outcome == .sourceSuperseded {
+                let saved = AgentSession(
+                    id: sessionID, name: "Saved", savedAt: Date(),
+                    items: [AgentChatItemPersist(from: AgentChatItem(kind: .user, text: "Saved transcript"))]
+                )
+                _ = try await dataService.saveAgentSession(saved, for: originWorkspace)
+            }
             await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
                 guard preparedSessionID == sessionID else { return }
                 hookEntered.continuation.yield()
@@ -2911,24 +2921,45 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertFalse(outgoing.scope.isRetiring)
             XCTAssertTrue(outgoing.scope.sessions[tab.id] === detachedSession)
 
-            if cancelLoad {
+            if outcome == .cancelled {
                 loadTask.cancel()
+            }
+            if outcome == .sourceSuperseded {
+                detachedSession.appendItem(.init(kind: .user, text: "Local transcript"))
             }
             gate.continuation.finish()
             await loadTask.value
             await dataService.test_setAfterHydrationPrepareHook(nil)
 
-            if cancelLoad {
-                XCTAssertTrue(
-                    detachedSession.qualifiedRestorationReadiness.isInterrupted,
-                    "detached retained host must settle cancelled load to interrupted, got \(detachedSession.qualifiedRestorationReadiness)"
-                )
-            } else {
-                guard case .terminal(_, .missingPayload) = detachedSession.qualifiedRestorationReadiness else {
-                    return XCTFail("detached retained host must settle missing load out of pending, got \(detachedSession.qualifiedRestorationReadiness)")
-                }
+            switch outcome {
+            case .missing:
+                XCTAssertEqual(detachedSession.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+            case .cancelled, .payload:
+                XCTAssertTrue(detachedSession.qualifiedRestorationReadiness.isInterrupted, "Expected interrupted for \(outcome)")
+                XCTAssertFalse(detachedSession.hasLoadedPersistedState)
+                XCTAssertTrue(detachedSession.items.isEmpty)
+            case .sourceSuperseded:
+                XCTAssertEqual(detachedSession.qualifiedRestorationReadiness.terminalFailure, .sourceRevisionSuperseded)
+                XCTAssertEqual(detachedSession.items.map(\.text), ["Local transcript"])
             }
             XCTAssertNotEqual(detachedSession.operationAdmissionFailureMessage, AgentTabSession.loadingAdmissionFailureMessage)
+
+            if outcome == .payload {
+                try await activateVisibleLifetimeWorkspace(originWorkspace, in: window)
+                XCTAssertTrue(agent.runtimeHost === outgoing)
+                XCTAssertTrue(agent.sessions[tab.id] === detachedSession)
+                try await AsyncTestWait.waitUntil("present the interrupted exact origin") {
+                    agent.ui.transcript.snapshot.panePresentation == .unavailable(.interrupted, retry: nil)
+                }
+                XCTAssertTrue(detachedSession.qualifiedRestorationReadiness.isInterrupted)
+                XCTAssertFalse(detachedSession.permitsBoundOperationAndSave)
+
+                let restored = await agent.retrySessionRestoration(tabID: tab.id, expectedSession: detachedSession)
+                XCTAssertTrue(restored)
+                XCTAssertTrue(detachedSession.qualifiedRestorationReadiness.isAuthoritative)
+                XCTAssertTrue(detachedSession.permitsBoundOperationAndSave)
+                XCTAssertEqual(detachedSession.items.map(\.text), ["Saved transcript"])
+            }
         }
     }
 

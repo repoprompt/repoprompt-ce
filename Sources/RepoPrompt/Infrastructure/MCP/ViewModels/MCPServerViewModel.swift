@@ -2051,19 +2051,33 @@ final class MCPServerViewModel: ObservableObject {
                 guard let self else { return ToolResultDTOs.CopyPresetDescriptorDTO(id: preset.id.uuidString, name: preset.name, kind: preset.builtInKind?.rawValue, isBuiltIn: preset.isBuiltIn) }
                 return toDescriptorDTO(preset)
             },
-            buildExportSelectedFileInfos: { [weak self] resolvedContext, cfg, selectionOverride, display in
+            buildExportSelectedFileInfos: { [weak self] resolvedContext, cfg, selectionOverride, display, lookupContextOverride in
                 guard let self else { throw MCPError.internalError("Window deallocated while building export file info") }
-                return try await buildExportSelectedFileInfos(route: routeResources, resolvedContext: resolvedContext, cfg: cfg, selectionOverride: selectionOverride, display: display)
+                return try await buildExportSelectedFileInfos(
+                    route: routeResources,
+                    resolvedContext: resolvedContext,
+                    cfg: cfg,
+                    selectionOverride: selectionOverride,
+                    display: display,
+                    lookupContextOverride: lookupContextOverride
+                )
             },
-            buildTabClipboardContent: { [weak self] cfg, context in
-                guard let self else { return "" }
-                return await buildTabClipboardContent(cfg: cfg, context: context)
+            buildTabClipboardContent: { [weak self] cfg, context, lookupContextOverride in
+                guard let self else {
+                    throw MCPError.internalError("Window deallocated while assembling prompt export content")
+                }
+                return try await buildTabClipboardContent(
+                    cfg: cfg,
+                    context: context,
+                    lookupContextOverride: lookupContextOverride
+                )
             },
-            writePromptExportFile: { [weak self] path, content, mutationRootMappings in
+            writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings in
                 guard let self else { throw MCPError.internalError("Window deallocated while exporting prompt") }
                 return try await writePromptExportFile(
                     path: path,
                     content: content,
+                    lookupRootScope: lookupRootScope,
                     mutationRootMappings: mutationRootMappings
                 )
             },
@@ -4139,10 +4153,12 @@ final class MCPServerViewModel: ObservableObject {
                 guard let workspace = targetWindow.workspaceManager.workspaces.first(where: { $0.id == workspaceID }) else {
                     throw MCPError.invalidParams("The inactive Context Builder workspace is no longer available.")
                 }
-                let canonicalPaths = Set(workspace.repoPaths.map(StandardizedPath.absolute))
+                let canonicalPaths = Set(StandardizedPath.canonicalWorkspaceRootPaths(
+                    workspace.isSystemWorkspace ? [] : workspace.repoPaths
+                ))
                 let loadedPaths = await Set(
                     targetWindow.promptManager.workspaceFileContextStore.rootRefs(scope: .allLoaded)
-                        .map(\.standardizedFullPath)
+                        .compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) }
                 )
                 guard !canonicalPaths.isEmpty, canonicalPaths.isSubset(of: loadedPaths) else {
                     throw MCPError.invalidParams(
@@ -5335,7 +5351,7 @@ final class MCPServerViewModel: ObservableObject {
         var fullPaths: [String] = []
         for path in selectedPaths {
             guard !slicedPaths.contains(path), let file = resolved[path] else { continue }
-            await fullPaths.append(prefixedRelativePath(for: file))
+            await fullPaths.append(prefixedRelativePath(for: file, rootScope: lookupRootScope))
         }
         return fullPaths
     }
@@ -5548,8 +5564,11 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     /// Root-aware path helpers (useful for multi-root disambiguation)
-    func prefixedRelativePath(for file: WorkspaceFileRecord) async -> String {
-        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: .allLoaded)
+    func prefixedRelativePath(
+        for file: WorkspaceFileRecord,
+        rootScope: WorkspaceLookupRootScope = .visibleWorkspace
+    ) async -> String {
+        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: rootScope)
         guard let root = roots.first(where: { $0.id == file.rootID }) else { return file.standardizedFullPath }
         return ClientPathFormatter.displayPath(root: root, relativePath: file.standardizedRelativePath, visibleRoots: roots)
     }
@@ -6191,9 +6210,10 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     /// Writes prompt export content inside an admitted workspace root; external destinations fail closed.
-    private func writePromptExportFile(
+    func writePromptExportFile(
         path rawPath: String,
         content: String,
+        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         mutationRootMappings: [DomainMutationPhysicalRootMapping]
     ) async throws -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6208,12 +6228,13 @@ final class MCPServerViewModel: ObservableObject {
                 content: content,
                 overwrite: false,
                 addToSelection: false,
+                lookupRootScope: lookupRootScope,
                 mutationRootMappings: mutationRootMappings
             )
             return resolvedPath
         }
 
-        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: .allLoaded)
+        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: lookupRootScope)
         let isUnderRoot = roots.contains { root in
             resolvedPath == root.standardizedFullPath || StandardizedPath.isDescendant(resolvedPath, of: root.standardizedFullPath)
         }
@@ -6224,6 +6245,7 @@ final class MCPServerViewModel: ObservableObject {
                 content: content,
                 overwrite: false,
                 addToSelection: false,
+                lookupRootScope: lookupRootScope,
                 mutationRootMappings: mutationRootMappings
             )
             return resolvedPath

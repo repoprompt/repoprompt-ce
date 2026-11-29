@@ -255,10 +255,11 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             let lookup = try await AppSavedAgentSessionExecution.resolve(target, domain: domain, isStillAuthorized: authorized)
             if let originalColdWriter {
                 let loaded = try await AppSavedAgentSessionExecution.hydrateOriginal(originalColdWriter, lookup: lookup, isStillAuthorized: authorized)
+                guard authorized(), loaded.writer.isCurrent else { return .failure(.changed) }
                 if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: loaded.writer.session) {
                     return .failure(interrupted)
                 }
-                guard authorized(), (try? loaded.writer.admitCommand().get()) != nil else { return .failure(.changed) }
+                guard (try? loaded.writer.admitCommand().get()) != nil else { return .failure(.changed) }
                 notifyAgentSessionLinkTopologyChanged()
                 return .success(loaded.writer)
             }
