@@ -1473,7 +1473,7 @@ package actor WorkspaceFileContextStore {
         private var rootLoadWaiterDidEnterHandlerForTesting: (@Sendable (String, Bool) -> Void)?
         private var observeRepositoryExcludesWillBeginHandlerForTesting: (@Sendable (UUID, String) async -> Void)?
         private var rootLoadCleanupTaskDidLaunchHandlerForTesting: (@Sendable (Task<Void, Never>) -> Void)?
-        enum RootLoadSettlementPhase: Equatable, Sendable {
+        enum RootLoadSettlementPhase: Equatable {
             case flightCleanup
             case sharedDelivery
         }
@@ -12267,7 +12267,7 @@ package actor WorkspaceFileContextStore {
             fileSystemSettings: fileSystemSettings,
             cancelUnderlyingLoadOnCallerCancellation: false
         ) { root in
-            (root, try retainRoots(ids: [root.id]))
+            try (root, retainRoots(ids: [root.id]))
         }
     }
 
