@@ -2945,6 +2945,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertNotEqual(detachedSession.operationAdmissionFailureMessage, AgentTabSession.loadingAdmissionFailureMessage)
 
             if outcome == .payload {
+                addVisibleLifetimeHostCleanup(agent.runtimeHost)
                 try await activateVisibleLifetimeWorkspace(originWorkspace, in: window)
                 XCTAssertTrue(agent.runtimeHost === outgoing)
                 XCTAssertTrue(agent.sessions[tab.id] === detachedSession)
