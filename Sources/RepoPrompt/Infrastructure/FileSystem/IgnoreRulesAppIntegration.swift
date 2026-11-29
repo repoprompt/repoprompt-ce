@@ -101,28 +101,31 @@ extension IgnoreRulePolicy {
     }
 
     private static func validateLoadedRootDirectory(at loadedRoot: URL) throws {
+        let path = loadedRoot.path
         var loadedStatus = stat()
-        guard lstat(loadedRoot.path, &loadedStatus) == 0 else {
-            throw rootAvailabilityError(for: loadedRoot.path, posixCode: errno)
+        guard lstat(path, &loadedStatus) == 0 else {
+            let code = errno
+            throw rootAvailabilityError(for: path, posixCode: code)
         }
 
         var fileType = loadedStatus.st_mode & S_IFMT
         if fileType == S_IFLNK {
             // `resolvingSymlinksInPath()` leaves unresolved symlinks (broken targets, loops,
             // or inaccessible targets) as `S_IFLNK`; `stat` classifies why resolution failed.
-            guard stat(loadedRoot.path, &loadedStatus) == 0 else {
-                throw rootAvailabilityError(for: loadedRoot.path, posixCode: errno)
+            guard stat(path, &loadedStatus) == 0 else {
+                let code = errno
+                throw rootAvailabilityError(for: path, posixCode: code)
             }
             fileType = loadedStatus.st_mode & S_IFMT
         }
 
         guard fileType == S_IFDIR else {
-            throw IgnoreRulePolicyResolutionError.notADirectory(loadedRoot.path)
+            throw IgnoreRulePolicyResolutionError.notADirectory(path)
         }
 
-        if faccessat(AT_FDCWD, loadedRoot.path, R_OK | X_OK, AT_EACCESS) != 0 {
-            let accessErrno = errno
-            throw rootAvailabilityError(for: loadedRoot.path, posixCode: accessErrno)
+        if faccessat(AT_FDCWD, path, R_OK | X_OK, AT_EACCESS) != 0 {
+            let code = errno
+            throw rootAvailabilityError(for: path, posixCode: code)
         }
     }
 
