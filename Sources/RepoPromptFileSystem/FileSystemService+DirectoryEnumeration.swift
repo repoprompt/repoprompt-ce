@@ -102,24 +102,33 @@ extension FileSystemService {
         let originalVisitedInventory = visitedInventory.captureState()
         let originalPathComponentsCache = pathCompsCache
 
-        var missingFolderDeltas: [FileSystemDelta] = []
+        // Classify every target before mutating state: an ambiguous precheck failure on a later
+        // folder must not leave earlier folders' subtree removals applied.
+        var missingFolders: [String] = []
         var existingFolders: [String] = []
         existingFolders.reserveCapacity(cappedFolders.count)
         for folder in cappedFolders {
-            if let deltas = removeSubtreeIfFolderMissing(folder) {
-                missingFolderDeltas.append(contentsOf: deltas)
-            } else {
+            switch try scanFolderPresence(folder) {
+            case .directory:
                 existingFolders.append(folder)
+            case .absent:
+                missingFolders.append(folder)
             }
+        }
+
+        var missingFolderDeltas: [FileSystemDelta] = []
+        for folder in missingFolders {
+            missingFolderDeltas.append(contentsOf: removeSubtree(for: folder))
         }
 
         guard !existingFolders.isEmpty else {
             return FolderScanBatchResult(deltas: missingFolderDeltas, scannedFolders: scannedFolders)
         }
 
-        // In test mode, use the same cap but scan serially to avoid SpyFS thread-safety issues.
+        // In test mode or with an injected virtual filesystem, use the same cap but scan serially
+        // so virtual FileSystemProviding doubles are never bypassed or accessed off-actor.
         #if DEBUG
-            if isTestMode {
+            if isTestMode || !(fm is FileManager) {
                 return try await withScanStateRestore(
                     inventory: originalVisitedInventory,
                     pathCompsCache: originalPathComponentsCache
@@ -291,11 +300,23 @@ extension FileSystemService {
 
     // MARK: - Single-level scanning & removal
 
-    private func removeSubtreeIfFolderMissing(_ folderRelPath: String) -> [FileSystemDelta]? {
+    /// Only definitive absence (missing, non-directory ancestor, or replaced by a non-directory)
+    /// may remove tracked state. Other `stat` failures throw so the target stays dirty for recovery.
+    private func scanFolderPresence(_ folderRelPath: String) throws -> DirectoryPresence {
         let absFolder = fullPath(forRelativePath: folderRelPath)
-        var isDir: ObjCBool = false
-        let folderExists = fm.fileExists(atPath: absFolder, isDirectory: &isDir)
-        guard !folderExists || !isDir.boolValue else { return nil }
+        #if DEBUG
+            // Injected virtual file systems expose only boolean existence; keep their semantics.
+            if !(fm is FileManager) {
+                var isDir: ObjCBool = false
+                let folderExists = fm.fileExists(atPath: absFolder, isDirectory: &isDir)
+                return folderExists && isDir.boolValue ? .directory : .absent
+            }
+        #endif
+        return try Self.directoryPresence(atPath: absFolder)
+    }
+
+    private func removeSubtreeIfFolderMissing(_ folderRelPath: String) throws -> [FileSystemDelta]? {
+        guard try scanFolderPresence(folderRelPath) == .absent else { return nil }
         return removeSubtree(for: folderRelPath)
     }
 
@@ -317,7 +338,7 @@ extension FileSystemService {
         let absFolder = fullPath(forRelativePath: folderRelPath)
 
         // 1) If missing or not a directory => remove entire subtree
-        if let missingDeltas = removeSubtreeIfFolderMissing(folderRelPath) {
+        if let missingDeltas = try removeSubtreeIfFolderMissing(folderRelPath) {
             return missingDeltas
         }
 
