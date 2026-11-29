@@ -8934,13 +8934,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         admission: AgentSessionWorktreeRuntime.Admission,
         source: String
     ) async throws -> (bindings: [AgentSessionWorktreeBinding], created: GitWorktreeDescriptor?) {
+        func validateOrigin() async throws {
+            try admission.requireCurrent()
+            try await admission.resources.validatePlacement?()
+            try admission.requireCurrent()
+        }
         try admission.requireCurrent()
         let session = admission.session
         let sessionID = admission.command.identity.sessionID
         let previousBindings = admission.bindings
         let context = try await executionLocationContext(admission: admission)
         let existingWorktrees = try await VCSService.shared.listGitWorktrees(at: context.repo.rootURL)
-        try admission.requireCurrent()
+        try await validateOrigin()
         var createdWorktree: GitWorktreeDescriptor?
         let worktree: GitWorktreeDescriptor
         switch choice {
@@ -8950,7 +8955,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let plan = try GitWorktreeDefaultPathPlanner.planAgentStart(repoRoot: context.repo.rootPath, worktrees: existingWorktrees, sessionID: sessionID)
             worktree = try await VCSService.shared.createGitWorktree(
                 request: plan.createRequest, at: context.repo.rootURL,
-                beforeCommit: { try await admission.requireCurrent() }
+                beforeCommit: { @MainActor in try await validateOrigin() }
             )
             createdWorktree = worktree
         case let .existingWorktree(selection):
