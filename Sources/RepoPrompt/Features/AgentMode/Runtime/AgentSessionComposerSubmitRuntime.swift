@@ -161,6 +161,14 @@ final class AgentSessionComposerSubmitRuntime {
         return claim.cancellation.destinationWriterIdentity == nil || firstSendWriter(for: claim) != nil
     }
 
+    /// Capture the editor's submitted input even if the draft store has yet to receive that text.
+    /// A matching stored draft can then be cleared without consuming newer typing.
+    func captureSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) {
+        guard isCurrent(claim) else { return }
+        claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
+        clearSubmittedDraft(claim)
+    }
+
     /// Record this claim's own draft consumption before publishing the empty composer. Later
     /// rejection can distinguish that mutation from unrelated user typing without a new ledger.
     @discardableResult

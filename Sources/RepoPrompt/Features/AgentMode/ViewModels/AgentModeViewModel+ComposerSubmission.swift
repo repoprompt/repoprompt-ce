@@ -26,7 +26,7 @@ extension AgentModeViewModel {
         // Move recovery ownership into the pending send, rather than discarding it.
         repromptUIStore.clearSubmittedDraft(submittedRepromptDraft)
         // claim captured the exact original before this clear. Any later typing is a new draft.
-        claim.scope.submissions.clearSubmittedDraft(claim)
+        claim.scope.submissions.captureSubmittedDraft(claim)
         return result
     }
 
