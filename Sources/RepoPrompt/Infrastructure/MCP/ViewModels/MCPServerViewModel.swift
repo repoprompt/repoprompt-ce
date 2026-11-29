@@ -3677,7 +3677,7 @@ final class MCPServerViewModel: ObservableObject {
         return try await routeResources.toolExecutionRuntime.execute(
             .init(toolName: name, windowID: routeResources.identity.routeID, context: invocationContext),
             ownerIdentity: routeResources.identity.kind == .independent ? ObjectIdentifier(routeResources) : ObjectIdentifier(self),
-            indexedRunID: indexedRunID,
+            indexedRunID: indexedRunID, owningRunID: executionRunID,
             waitCallOrigin: waitCallOrigin, selfCallOrigin: selfCallOrigin,
             lifecycleCorrelation: lifecycleCorrelation, validateInvocation: validateInvocation,
             presentation: .init(
