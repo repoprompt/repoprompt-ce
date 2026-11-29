@@ -333,6 +333,7 @@ extension AgentSessionLinkExecutionRuntime {
             reason: "providerSwitch", outcome: "sent", text: text
         )))
         session.isDirty = true
+        updateBindingsFromSession(session)
         let effectID = UUID()
         let task = Task { @MainActor [self, session, writer] in
             defer {
