@@ -219,7 +219,7 @@ struct AgentHostWorkspaceResources {
             fileAccess.permitsWorkspaceFiles ? snapshot.document.metadata.canonicalLoadableRepoPaths : []
         }
 
-        func executionDirectory(for bindings: [AgentSessionWorktreeBinding]) throws -> String? {
+        func executionDirectory(for bindings: [RepoPromptDomainRuntime.AgentSessionWorktreeBinding]) throws -> String? {
             guard fileAccess.permitsWorkspaceFiles || bindings.isEmpty else { throw Failure.workspaceFilesUnavailable }
             return fileAccess.workingDirectory(primaryWorkspacePath: projectPaths.first)
         }

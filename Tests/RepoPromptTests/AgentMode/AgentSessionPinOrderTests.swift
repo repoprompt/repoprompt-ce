@@ -916,17 +916,19 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         let activations = AgentWorkspaceSessionIndexStore()
         activations.receiveWorkspaceSwitchNotification(workspace)
         authority.commandWillExecuteForTesting = commandWillExecute
+        let activation = try AgentSessionHostWorkspaceActivation(
+            windowID: host.routeID,
+            authority: authority,
+            activations: activations,
+            resources: .init(files: files, contexts: domain.contextStore),
+            settings: settingsLease
+        )
         try await host.installWorkspaceActivation(
-            .init(
-                windowID: host.routeID,
-                authority: authority,
-                activations: activations,
-                resources: .init(files: files, contexts: domain.contextStore),
-                settings: settingsLease
-            ),
+            activation,
             attachmentWorkspaceDirectory: directory,
             suppressesAttachmentPersistence: false
         )
+        _ = try await activation.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
 
         let links = try host.installCanonicalLinkExecution(
             skillCatalog: AgentSkillCatalog(),
