@@ -27,7 +27,10 @@ extension AgentModeViewModel {
         else {
             return nil
         }
-        if session.qualifiedRestorationReadiness.terminalFailure != nil || session.qualifiedRestorationReadiness.isCreating {
+        if session.qualifiedRestorationReadiness.terminalFailure != nil
+            || session.qualifiedRestorationReadiness.isCreating
+            || session.qualifiedRestorationReadiness.isInterrupted
+        {
             throw MCPError.invalidParams(session.restorationAdmissionFailureMessage ?? Self.mcpResidentTargetError)
         }
         if requiringLoadedState, !session.permitsBoundOperationAndSave { return nil }

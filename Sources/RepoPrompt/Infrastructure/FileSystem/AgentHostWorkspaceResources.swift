@@ -61,6 +61,30 @@ struct AgentHostWorkspaceResources {
     ) async throws -> Lease {
         try await WorkspaceOpeningAvailability.requireAvailable(original)
         guard isCurrent() else { throw Failure.authorityUnavailable }
+        var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
+        let result: Result<Lease, Error>
+        do {
+            result = try await .success(prepareVisibleWorkspaceLease(
+                original, fileSystemSettings: fileSystemSettings, isCurrent: isCurrent,
+                pendingRetentions: &pendingRetentions
+            ))
+        } catch {
+            result = .failure(error)
+        }
+        // The completed lease retains the exact roots. A cancelled candidate can
+        // release its temporary holds without pruning roots needed by another owner.
+        for retention in pendingRetentions {
+            await files.releaseRootRetention(retention)
+        }
+        return try result.get()
+    }
+
+    private func prepareVisibleWorkspaceLease(
+        _ original: DomainWorkspaceSnapshot,
+        fileSystemSettings: FileSystemSettingsSnapshot,
+        isCurrent: () -> Bool,
+        pendingRetentions: inout [WorkspaceFileContextStore.RootRetention]
+    ) async throws -> Lease {
         let paths = original.document.metadata.canonicalLoadableRepoPaths
         let rootIDs: [UUID]
         let access: AgentWorkspaceFileAccess
@@ -75,8 +99,11 @@ struct AgentHostWorkspaceResources {
             for path in paths {
                 try Task.checkCancellation()
                 guard isCurrent() else { throw CancellationError() }
-                let root = try await files.loadOrJoinPrimaryRoot(path: path, fileSystemSettings: fileSystemSettings)
-                loaded.append(root.id)
+                let retained = try await files.loadOrJoinAndRetainPrimaryRoot(
+                    path: path, fileSystemSettings: fileSystemSettings
+                )
+                loaded.append(retained.root.id)
+                pendingRetentions.append(retained.retention)
             }
             rootIDs = loaded
             access = .workspace

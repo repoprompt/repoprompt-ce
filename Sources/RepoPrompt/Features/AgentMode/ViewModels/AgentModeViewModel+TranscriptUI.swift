@@ -117,6 +117,16 @@ extension AgentModeViewModel {
                 hasArchivedHistory: !(session?.archivedTranscriptSnapshot.blocks.isEmpty ?? true)
             )
         }
+        let runtimeUnavailable: AgentTranscriptPanePresentation.UnavailableReason? = if scope?.binding != nil, let session {
+            switch session.qualifiedRestorationReadiness {
+            case .interrupted: .interrupted
+            case .terminal(_, .missingPayload): .missing
+            case .terminal: .loadFailed
+            default: nil
+            }
+        } else {
+            nil
+        }
         return AgentTranscriptPanePresentation.Input(
             target: AgentTranscriptPaneTarget(
                 owner: paneOwner,
@@ -135,7 +145,8 @@ extension AgentModeViewModel {
             },
             liveRunScope: session.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
             isDiscoveryPending: isDiscoveryPending,
-            record: scope.flatMap { transcriptRestoration.record(for: $0.tabID) }
+            record: scope.flatMap { transcriptRestoration.record(for: $0.tabID) },
+            runtimeUnavailable: runtimeUnavailable
         )
     }
 

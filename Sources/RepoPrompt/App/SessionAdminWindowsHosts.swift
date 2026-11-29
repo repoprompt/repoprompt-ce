@@ -88,6 +88,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     enum ForkPreparation {
         case loaded(AgentSessionRuntimeStore.Writer)
         case ready, missing, ambiguous, changed, unreadable, providerSettingsUnavailable
+        case restorationInterrupted(String)
         case rootsUnavailable(WorkspaceRootReadinessFailure.Availability)
     }
 
@@ -105,6 +106,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .failure(.changed): .changed
         case .failure(.unreadable): .unreadable
         case .failure(.providerSettingsUnavailable): .providerSettingsUnavailable
+        case let .failure(.restorationInterrupted(message)): .restorationInterrupted(message)
         case let .failure(.rootsUnavailable(reason)): .rootsUnavailable(reason)
         }
     }
@@ -153,6 +155,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .ambiguous: "target_ambiguous"
         case .unreadable: "target_unreadable"
         case .providerSettingsUnavailable: "provider_settings_unavailable"
+        case .restorationInterrupted: "target_restoration_interrupted"
         case .rootsUnavailable: "workspace_not_ready"
         }
         let next: Value? = if case .missing = reason {
@@ -169,6 +172,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .changed: "The source session moved or changed while being prepared. Retry fork."
         case .unreadable: "The source session's saved transcript could not be read."
         case .providerSettingsUnavailable: "The target's provider settings did not become ready. Retry after confirming that the provider is connected."
+        case let .restorationInterrupted(message): message
         case let .rootsUnavailable(reason): "The target session's workspace roots are not ready (\(reason.rawValue)). Reconcile the workspace roots and retry."
         }
     }

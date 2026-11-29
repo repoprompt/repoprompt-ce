@@ -28,6 +28,16 @@ enum AgentTranscriptPanePresentation: Equatable {
             case .workspaceUnavailable: "This conversation\u{2019}s workspace is unavailable."
             }
         }
+
+        fileprivate var settlementReason: AgentSelectedRestorationSettlement.Reason {
+            switch self {
+            case .missing: .missing
+            case .loadFailed: .loadFailed
+            case .interrupted: .interrupted
+            case .persistenceSuppressed: .persistenceSuppressed
+            case .workspaceUnavailable: .workspaceUnavailable
+            }
+        }
     }
 
     /// Fallback copy for `.runningOrWaiting` when no existing run status or interaction card is visible
@@ -50,6 +60,9 @@ enum AgentTranscriptPanePresentation: Equatable {
         /// Current activation's workspace/binding discovery has not completed.
         let isDiscoveryPending: Bool
         let record: AgentSessionPresentationRecord?
+        /// A returned presenter can display recovery from the exact runtime binding even
+        /// before it has a presentation-local load receipt.
+        var runtimeUnavailable: UnavailableReason?
     }
 
     struct LocalConversation: Equatable {
@@ -119,9 +132,18 @@ enum AgentTranscriptPanePresentation: Equatable {
         }
         let record = input.record.flatMap { $0.scope == scope ? $0 : nil }
         guard !input.isDiscoveryPending else { return .init(.resolving) }
+        let runtimeRecovery = scope.binding.flatMap { _ in
+            input.runtimeUnavailable.map { reason in
+                Restoration(.unavailable(reason, retry: nil), .settled(reason.settlementReason))
+            }
+        }
         guard let record else {
+            if input.record == nil, let runtimeRecovery { return runtimeRecovery }
             if input.record == nil, scope.binding == nil { return .init(.welcome, .settled(.unbound)) }
             return .init(.resolving)
+        }
+        if case .notStarted = record.phase, let runtimeRecovery {
+            return runtimeRecovery
         }
         return savedHistory(record.phase, scope: scope, input: input)
     }

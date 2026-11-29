@@ -5773,14 +5773,18 @@ private struct AgentSessionRestorationRecoveryView: View {
     let viewModel: AgentModeViewModel
 
     var body: some View {
-        if let failure = session.qualifiedRestorationReadiness.terminalFailure {
+        let terminalFailure = session.qualifiedRestorationReadiness.terminalFailure
+        if terminalFailure != nil || session.qualifiedRestorationReadiness.isInterrupted {
+            let recoveryMessage = if terminalFailure == .missingPayload {
+                "This session's saved conversation is unavailable. Its identity has been preserved."
+            } else if terminalFailure != nil {
+                "This session could not be restored. Its saved data has not been replaced."
+            } else {
+                "This session's restoration was interrupted. Its saved data has not been replaced."
+            }
             HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(
-                    failure == .missingPayload
-                        ? "This session's saved conversation is unavailable. Its identity has been preserved."
-                        : "This session could not be restored. Its saved data has not been replaced."
-                )
-                .font(.callout)
+                Text(recoveryMessage)
+                    .font(.callout)
                 Spacer(minLength: 8)
                 Button("Retry Loading") {
                     let expectedSession = session

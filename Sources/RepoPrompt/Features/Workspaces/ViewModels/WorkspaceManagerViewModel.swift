@@ -3971,7 +3971,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private struct WorkspaceRootHydrationResult {
         let request: WorkspaceRootLoadRequest
-        let rootRecord: WorkspaceRootRecord?
+        let presentation: WorkspaceFileContextStore.RootPresentationHandoff?
         let failure: WorkspaceRootLoadFailure?
         let wasCancelled: Bool
     }
@@ -6883,6 +6883,15 @@ class WorkspaceManagerViewModel: ObservableObject {
                 indexedGeneration: indexedGeneration,
                 diagnostics: diagnostics
             )
+        }
+
+        var workspaceRootHydrationDidReceiveRootForTesting: (@MainActor (UUID, UUID) async -> Void)?
+
+        func hydrateWorkspaceFoldersForTesting(for workspace: WorkspaceModel) async {
+            activeWorkspace = workspace
+            invalidateRootReconciliation(workspaceID: nil, reason: .staleInvocation)
+            let generation = advanceWorkspaceHydrationGeneration()
+            await loadWorkspaceFolders(for: workspace, hydrationGeneration: generation)
         }
     #endif
 
@@ -16075,8 +16084,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !Task.isCancelled,
               isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id)
         else {
-            for rootRecord in hydrationResults.compactMap(\.rootRecord) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+            for presentation in hydrationResults.compactMap(\.presentation) {
+                await fileManager.settleRootPresentation(presentation, attached: false)
             }
             return
         }
@@ -16091,16 +16100,16 @@ class WorkspaceManagerViewModel: ObservableObject {
                 if result.wasCancelled {
                     continue
                 }
-                guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
-                    if let rootRecord = result.rootRecord {
-                        await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                guard !Task.isCancelled, isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
+                    if let presentation = result.presentation {
+                        await fileManager.settleRootPresentation(presentation, attached: false)
                     }
                     continue
                 }
                 if let failure = result.failure {
                     failures.append(failure)
                 }
-                guard let rootRecord = result.rootRecord else {
+                guard let presentation = result.presentation else {
                     workspaceSearchReadinessState = .loadingCatalog(
                         workspaceID: workspace.id,
                         generation: hydrationGeneration,
@@ -16110,6 +16119,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     )
                     continue
                 }
+                let rootRecord = presentation.root
                 do {
                     #if DEBUG
                         let rootAttachStartMS = restorePerfRecorder.timestampMSIfEnabled()
@@ -16135,13 +16145,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                         failures: failures
                     )
                     schedulePostCatalogRootWork(for: rootRecord, workspace: workspace, generation: hydrationGeneration)
+                    await fileManager.settleRootPresentation(presentation, attached: true)
                 } catch {
                     failures.append(WorkspaceRootLoadFailure(
                         rootPath: result.request.canonicalPath,
                         kind: .primaryWorkspace,
                         errorDescription: String(describing: error)
                     ))
-                    await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                    await fileManager.settleRootPresentation(presentation, attached: false)
                     #if DEBUG
                         debugRecordRootShellAttach(
                             workspace: workspace,
@@ -16488,11 +16499,17 @@ class WorkspaceManagerViewModel: ObservableObject {
 
             while let result = await group.next() {
                 results.append(result)
-                guard !Task.isCancelled else {
+                #if DEBUG
+                    if let presentation = result.presentation, let workspaceRootHydrationDidReceiveRootForTesting {
+                        await workspaceRootHydrationDidReceiveRootForTesting(workspace.id, presentation.root.id)
+                    }
+                #endif
+                // Drain completed child receipts even after cancellation so the caller can abandon them.
+                if Task.isCancelled {
                     group.cancelAll()
-                    break
+                } else {
+                    enqueueNext()
                 }
-                enqueueNext()
             }
         }
         return results
@@ -16519,37 +16536,36 @@ class WorkspaceManagerViewModel: ObservableObject {
                     hydrationGeneration: hydrationGeneration,
                     request: request
                 )
-                let rootRecord = try await WorkspaceRootLoadDiagnostics.withContext(
+                let presentation = try await WorkspaceRootLoadDiagnostics.withContext(
                     rootLoadDebugContext,
                     path: request.canonicalPath
                 ) {
-                    try await fileManager.workspaceFileContextStore.loadRoot(
+                    try await fileManager.workspaceFileContextStore.loadRootForPresentation(
                         path: request.canonicalPath,
                         isSystemRoot: false,
                         kind: .primaryWorkspace,
                         respectRepoIgnore: fileManager.respectRepoIgnore,
                         respectCursorignore: fileManager.respectCursorignore,
                         skipSymlinks: fileManager.skipSymlinks,
-                        enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores,
-                        cancelUnderlyingLoadOnCallerCancellation: true
+                        enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores
                     )
                 }
             #else
-                let rootRecord = try await fileManager.workspaceFileContextStore.loadRoot(
+                let presentation = try await fileManager.workspaceFileContextStore.loadRootForPresentation(
                     path: request.canonicalPath,
                     isSystemRoot: false,
                     kind: .primaryWorkspace,
                     respectRepoIgnore: fileManager.respectRepoIgnore,
                     respectCursorignore: fileManager.respectCursorignore,
                     skipSymlinks: fileManager.skipSymlinks,
-                    enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                    enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores
                 )
             #endif
             if Task.isCancelled || !isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                await fileManager.settleRootPresentation(presentation, attached: false)
                 throw CancellationError()
             }
+            let rootRecord = presentation.root
             #if DEBUG
                 debugRecordRootShellPossible(
                     workspace: workspace,
@@ -16575,7 +16591,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: rootRecord,
+                presentation: presentation,
                 failure: nil,
                 wasCancelled: false
             )
@@ -16596,7 +16612,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: nil,
+                presentation: nil,
                 failure: nil,
                 wasCancelled: true
             )
@@ -16617,7 +16633,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: nil,
+                presentation: nil,
                 failure: WorkspaceRootLoadFailure(
                     rootPath: request.canonicalPath,
                     kind: .primaryWorkspace,

@@ -14,6 +14,26 @@ package func safeDeviceID(_ dev: Int32) -> UInt64 {
     UInt64(bitPattern: Int64(dev))
 }
 
+package enum DirectoryListingError: Error, Equatable, LocalizedError {
+    case missingDirectory(String)
+    case notADirectory(String)
+    case accessDenied(String)
+    case openFailed(String, posixCode: Int32)
+
+    package var errorDescription: String? {
+        switch self {
+        case let .missingDirectory(path):
+            "Directory does not exist: \(path)."
+        case let .notADirectory(path):
+            "Path is not a directory: \(path)."
+        case let .accessDenied(path):
+            "Permission denied opening directory: \(path)."
+        case let .openFailed(path, posixCode):
+            "Failed to open directory (\(String(cString: strerror(posixCode)))): \(path)."
+        }
+    }
+}
+
 package extension FileSystemService {
     struct DirEntry {
         package let name: String
@@ -342,11 +362,17 @@ package extension FileSystemService {
     static func listDirectoryWithIgnoreDetection(_ path: String) throws -> DirectoryScanResult {
         // Open the directory
         guard let dir = opendir(path) else {
-            throw NSError(
-                domain: "listDirectory",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Failed to open directory: \(path)"]
-            )
+            let code = errno
+            switch code {
+            case ENOENT:
+                throw DirectoryListingError.missingDirectory(path)
+            case ENOTDIR:
+                throw DirectoryListingError.notADirectory(path)
+            case EACCES, EPERM:
+                throw DirectoryListingError.accessDenied(path)
+            default:
+                throw DirectoryListingError.openFailed(path, posixCode: code)
+            }
         }
         defer {
             closedir(dir) // Ensure the directory is closed when done
