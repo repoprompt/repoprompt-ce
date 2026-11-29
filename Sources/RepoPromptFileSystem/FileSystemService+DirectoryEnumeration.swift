@@ -300,6 +300,18 @@ extension FileSystemService {
             deltas.append(contentsOf: removeSubtree(for: folder))
         }
 
+        let missingSet = Set(missingFolders)
+        let rootIsMissing = missingSet.contains("")
+        let missingPrefixes = missingFolders.compactMap { folder -> String? in
+            folder.isEmpty ? nil : folder + "/"
+        }
+        func isConfirmedAbsent(_ path: String) -> Bool {
+            if rootIsMissing || missingSet.contains(path) {
+                return true
+            }
+            return missingPrefixes.contains { path.hasPrefix($0) }
+        }
+
         // 2) Commit each prepared folder diff idempotently against current inventory.
         for scan in preparedScans {
             if !scan.ignoreCacheDelta.isEmpty {
@@ -308,6 +320,11 @@ extension FileSystemService {
             pathCompsCache.merge(scan.pathComponentsCacheDelta)
 
             for newItem in scan.newItems {
+                // Skip staged additions whose path or ancestor was confirmed absent later in the
+                // same batch (e.g. serial-scan TOCTOU deletion between folder preparations).
+                if isConfirmedAbsent(newItem.relativePath) {
+                    continue
+                }
                 if !visitedPaths.contains(newItem.relativePath) {
                     visitedPaths.insert(newItem.relativePath)
                     visitedItems[newItem.relativePath] = newItem.isDirectory
@@ -321,7 +338,8 @@ extension FileSystemService {
                 if newItem.isDirectory, !newItem.subtreeItems.isEmpty {
                     deltas.append(contentsOf: applyGatheredSubtreeItems(
                         newItem.subtreeItems,
-                        under: newItem.relativePath
+                        under: newItem.relativePath,
+                        shouldSkipPath: isConfirmedAbsent
                     ))
                 }
             }
@@ -605,7 +623,8 @@ extension FileSystemService {
 
     private func applyGatheredSubtreeItems(
         _ subtreeItems: [String: Bool],
-        under folderRelPath: String
+        under folderRelPath: String,
+        shouldSkipPath: (String) -> Bool = { _ in false }
     ) -> [FileSystemDelta] {
         var subDeltas: [FileSystemDelta] = []
 
@@ -614,7 +633,7 @@ extension FileSystemService {
                 ? subRelPath
                 : (folderRelPath + "/" + subRelPath)
 
-            if visitedPaths.contains(fullRel) {
+            if shouldSkipPath(fullRel) || visitedPaths.contains(fullRel) {
                 continue
             }
             visitedPaths.insert(fullRel)

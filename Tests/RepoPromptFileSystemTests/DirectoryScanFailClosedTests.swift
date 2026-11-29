@@ -474,6 +474,162 @@ final class DirectoryScanFailClosedTests: XCTestCase {
         }
     }
 
+    func testSerialBatchSkipsConfirmedAbsentStagedAdditionsOnMidBatchDeletion() async throws {
+        // Case 1: untracked child "A/B" deleted after "A" is prepared and before "A/B"'s iteration.
+        do {
+            let subRoot = root.appendingPathComponent("case1-\(UUID())")
+            try FileManager.default.createDirectory(at: subRoot.appendingPathComponent("A"), withIntermediateDirectories: true)
+            try Data("keep\n".utf8).write(to: subRoot.appendingPathComponent("A/keep.txt"))
+
+            let manager = IgnoreRulesManager(
+                globalIgnoreProvider: { "" },
+                ignorePolicyResolver: { _ in .nonGitRoot },
+                repositoryRootValidator: { _ in false }
+            )
+            let service = try await FileSystemService(path: subRoot.path, ignoreRulesManager: manager)
+            _ = try await service.scanOneLevelAndDiff("")
+
+            // Create untracked "A/B" (also in the batch) and an untracked sibling "A/trigger"
+            // containing "A/trigger/gone" (also in the batch — Wait: 3 folders would enter the
+            // parallel path, so test direct child "A/B" in this 2-folder serial batch and nested
+            // "A/sub/gone" in a separate 2-folder serial batch below).
+            let bURL = subRoot.appendingPathComponent("A/B")
+            let triggerURL = subRoot.appendingPathComponent("A/trigger")
+            try FileManager.default.createDirectory(at: bURL, withIntermediateDirectories: true)
+            try Data("ghost\n".utf8).write(to: bURL.appendingPathComponent("file.txt"))
+            try FileManager.default.createDirectory(at: triggerURL, withIntermediateDirectories: true)
+            try Data("t\n".utf8).write(to: triggerURL.appendingPathComponent("t.txt"))
+
+            let deletedChild = OSAllocatedUnfairLock(initialState: false)
+            let result = try await FileSystemService.$readdirFaultForTesting.withValue({ path, callIndex in
+                if path.hasSuffix("/A/trigger"), callIndex == 3 {
+                    let shouldDelete = deletedChild.withLock { alreadyDeleted -> Bool in
+                        guard !alreadyDeleted else { return false }
+                        alreadyDeleted = true
+                        return true
+                    }
+                    if shouldDelete {
+                        try? FileManager.default.removeItem(at: bURL)
+                    }
+                }
+                return nil
+            }) {
+                try await service.scanFoldersInParallel(["A", "A/B"])
+            }
+
+            XCTAssertTrue(deletedChild.withLock { $0 })
+            let state = await service.getTestState()
+            XCTAssertFalse(state.visitedPaths.contains("A/B"))
+            XCTAssertFalse(state.visitedPaths.contains { $0.hasPrefix("A/B/") })
+            XCTAssertNil(state.visitedItems["A/B"])
+            XCTAssertTrue(state.visitedPaths.contains("A/trigger"))
+            XCTAssertTrue(state.visitedPaths.contains("A/trigger/t.txt"))
+            let added = Self.addedPaths(result.deltas)
+            XCTAssertFalse(added.contains("A/B"))
+            XCTAssertFalse(added.contains { $0.hasPrefix("A/B/") })
+        }
+
+        // Case 1b: nested untracked "A/sub/gone" gathered under "A/sub", then deleted before "A/sub/gone"'s iteration.
+        do {
+            let subRoot = root.appendingPathComponent("case1b-\(UUID())")
+            try FileManager.default.createDirectory(at: subRoot.appendingPathComponent("A"), withIntermediateDirectories: true)
+            try Data("keep\n".utf8).write(to: subRoot.appendingPathComponent("A/keep.txt"))
+
+            let manager = IgnoreRulesManager(
+                globalIgnoreProvider: { "" },
+                ignorePolicyResolver: { _ in .nonGitRoot },
+                repositoryRootValidator: { _ in false }
+            )
+            let service = try await FileSystemService(path: subRoot.path, ignoreRulesManager: manager)
+            _ = try await service.scanOneLevelAndDiff("")
+
+            let subURL = subRoot.appendingPathComponent("A/sub")
+            let goneURL = subURL.appendingPathComponent("gone")
+            try FileManager.default.createDirectory(at: goneURL, withIntermediateDirectories: true)
+            try Data("stay\n".utf8).write(to: subURL.appendingPathComponent("stay.txt"))
+            try Data("ghost\n".utf8).write(to: goneURL.appendingPathComponent("ghost.txt"))
+
+            let deletedNested = OSAllocatedUnfairLock(initialState: false)
+            let result = try await FileSystemService.$readdirFaultForTesting.withValue({ path, callIndex in
+                if path.hasSuffix("/A/sub/gone"), callIndex == 3 {
+                    let shouldDelete = deletedNested.withLock { alreadyDeleted -> Bool in
+                        guard !alreadyDeleted else { return false }
+                        alreadyDeleted = true
+                        return true
+                    }
+                    if shouldDelete {
+                        try? FileManager.default.removeItem(at: goneURL)
+                    }
+                }
+                return nil
+            }) {
+                try await service.scanFoldersInParallel(["A", "A/sub/gone"])
+            }
+
+            XCTAssertTrue(deletedNested.withLock { $0 })
+            let state = await service.getTestState()
+            XCTAssertTrue(state.visitedPaths.contains("A/sub"))
+            XCTAssertTrue(state.visitedPaths.contains("A/sub/stay.txt"))
+            XCTAssertFalse(state.visitedPaths.contains("A/sub/gone"))
+            XCTAssertFalse(state.visitedPaths.contains { $0.hasPrefix("A/sub/gone/") })
+            let added = Self.addedPaths(result.deltas)
+            XCTAssertTrue(added.contains("A/sub"))
+            XCTAssertTrue(added.contains("A/sub/stay.txt"))
+            XCTAssertFalse(added.contains("A/sub/gone"))
+            XCTAssertFalse(added.contains { $0.hasPrefix("A/sub/gone/") })
+        }
+
+        // Case 2: "A/B" prepared first with untracked additions, then ancestor "A" deleted before "A"'s iteration.
+        do {
+            let subRoot = root.appendingPathComponent("case2-\(UUID())")
+            let aURL = subRoot.appendingPathComponent("A")
+            let bURL = aURL.appendingPathComponent("B")
+            try FileManager.default.createDirectory(at: bURL, withIntermediateDirectories: true)
+            try Data("old\n".utf8).write(to: bURL.appendingPathComponent("old.txt"))
+
+            let manager = IgnoreRulesManager(
+                globalIgnoreProvider: { "" },
+                ignorePolicyResolver: { _ in .nonGitRoot },
+                repositoryRootValidator: { _ in false }
+            )
+            let service = try await FileSystemService(path: subRoot.path, ignoreRulesManager: manager)
+            _ = try await service.scanOneLevelAndDiff("")
+
+            // Add untracked file and untracked subdir inside "A/B"; delete "A" right after
+            // "A/B/trigger" finishes reading its entries and before "A"'s serial iteration runs.
+            try Data("ghost\n".utf8).write(to: bURL.appendingPathComponent("ghost.txt"))
+            let triggerURL = bURL.appendingPathComponent("trigger")
+            try FileManager.default.createDirectory(at: triggerURL, withIntermediateDirectories: true)
+            try Data("t\n".utf8).write(to: triggerURL.appendingPathComponent("t.txt"))
+
+            let deletedAncestor = OSAllocatedUnfairLock(initialState: false)
+            let result = try await FileSystemService.$readdirFaultForTesting.withValue({ path, callIndex in
+                if path.hasSuffix("/A/B/trigger"), callIndex == 3 {
+                    let shouldDelete = deletedAncestor.withLock { alreadyDeleted -> Bool in
+                        guard !alreadyDeleted else { return false }
+                        alreadyDeleted = true
+                        return true
+                    }
+                    if shouldDelete {
+                        try? FileManager.default.removeItem(at: aURL)
+                    }
+                }
+                return nil
+            }) {
+                try await service.scanFoldersInParallel(["A/B", "A"])
+            }
+
+            XCTAssertTrue(deletedAncestor.withLock { $0 })
+            let state = await service.getTestState()
+            XCTAssertFalse(state.visitedPaths.contains("A"))
+            XCTAssertFalse(state.visitedPaths.contains { $0.hasPrefix("A/") })
+            XCTAssertFalse(state.visitedItems.keys.contains { $0 == "A" || $0.hasPrefix("A/") })
+            let added = Self.addedPaths(result.deltas)
+            XCTAssertFalse(added.contains { $0 == "A" || $0.hasPrefix("A/") })
+            XCTAssertEqual(Self.removedPaths(result.deltas), ["A", "A/B", "A/B/old.txt"])
+        }
+    }
+
     func testDeletedAndReplacedFoldersStillEmitRemovalDeltas() async throws {
         try writeFiles([
             "gone/a.txt", "gone/nested/b.txt", "replaced/c.txt", "stay/d.txt", "solo/e.txt"
@@ -663,6 +819,15 @@ final class DirectoryScanFailClosedTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTFail("Timed out waiting for: \(description)")
+    }
+
+    private static func addedPaths(_ deltas: [FileSystemDelta]) -> Set<String> {
+        Set(deltas.compactMap { delta in
+            switch delta {
+            case let .fileAdded(path), let .folderAdded(path): path
+            default: nil
+            }
+        })
     }
 
     private static func removedPaths(_ deltas: [FileSystemDelta]) -> Set<String> {
