@@ -3015,6 +3015,7 @@ class WorkspaceFilesViewModel: ObservableObject {
     @MainActor
     func ownsActiveVisibleRootShell(rootID: UUID) -> Bool {
         workspaceFileContextRootsByRootKey.values.contains { $0.id == rootID }
+            || preloadedWorkspaceFileContextRootsByRootKey.values.contains { $0.id == rootID }
     }
 
     @MainActor

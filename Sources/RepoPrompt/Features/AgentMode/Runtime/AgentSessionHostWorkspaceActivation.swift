@@ -197,24 +197,33 @@ final class AgentSessionHostWorkspaceActivation {
         let loadablePaths = original.document.metadata.canonicalLoadableRepoPaths
         var rootIDs: [UUID] = []
         rootIDs.reserveCapacity(loadablePaths.count)
-        for path in loadablePaths {
-            try Task.checkCancellation()
+        var didAcquireRetentionLease = false
+        do {
+            for path in loadablePaths {
+                try Task.checkCancellation()
+                guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+                // Join the file store's existing primary root without mutating presentation detach
+                // state. Abandoning this candidate must not cancel a shared visible root load.
+                let root = try await resources.files.loadOrJoinPrimaryRoot(
+                    path: path,
+                    fileSystemSettings: fileSystemSettings,
+                    cancelUnderlyingLoadOnCallerCancellation: false
+                )
+                rootIDs.append(root.id)
+            }
             guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            // Join the file store's existing primary root without mutating presentation detach
-            // state. Abandoning this candidate must not cancel a shared visible root load.
-            let root = try await resources.files.loadOrJoinPrimaryRoot(
-                path: path,
-                fileSystemSettings: fileSystemSettings,
-                cancelUnderlyingLoadOnCallerCancellation: false
-            )
-            rootIDs.append(root.id)
+            let lease = try await retainHostFileResources(rootIDs: rootIDs)
+            didAcquireRetentionLease = true
+            guard lease.snapshot.document.metadata.canonicalLoadableRepoPaths == loadablePaths,
+                  isPresenterCurrent, lease.rootsAreCurrent, !Task.isCancelled
+            else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+            return lease
+        } catch {
+            if !didAcquireRetentionLease, !rootIDs.isEmpty {
+                await resources.files.pruneUnretainedDeferredRoots(ids: rootIDs)
+            }
+            throw error
         }
-        guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let lease = try await retainHostFileResources(rootIDs: rootIDs)
-        guard lease.snapshot.document.metadata.canonicalLoadableRepoPaths == loadablePaths,
-              isPresenterCurrent, lease.rootsAreCurrent, !Task.isCancelled
-        else { throw AgentHostWorkspaceResources.Failure.contextChanged }
-        return lease
     }
 
     /// Lease the exact activation's workspace roots, before any tab or writer is selected.

@@ -885,13 +885,16 @@ package actor WorkspaceFileContextStore {
         private var sharedWaiterIDs = Set<UUID>()
         private var ownerIDByWaiterID: [UUID: UUID] = [:]
         private var cancellationOwnerCounts: [UUID: Int] = [:]
+        private var hadOwningWaiter = false
         private var deferredCancelRequested = false
+        private var hasDeliveredRootToCaller = false
 
         func enter(kind: WaiterKind, cancellationOwnerID: UUID? = nil) -> UUID {
             let waiterID = UUID()
             lock.lock()
             switch kind {
             case .owning:
+                hadOwningWaiter = true
                 owningWaiterIDs.insert(waiterID)
             case .shared:
                 sharedWaiterIDs.insert(waiterID)
@@ -971,6 +974,30 @@ package actor WorkspaceFileContextStore {
             }
             deferredCancelRequested = true
             return false
+        }
+
+        func hasDepartedOwningPresentation() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return hadOwningWaiter && owningWaiterIDs.isEmpty && deferredCancelRequested
+        }
+
+        func hasActiveWaiters() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !owningWaiterIDs.isEmpty || !sharedWaiterIDs.isEmpty
+        }
+
+        func markDeliveredRoot() {
+            lock.lock()
+            hasDeliveredRootToCaller = true
+            lock.unlock()
+        }
+
+        func hasDeliveredRoot() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return hasDeliveredRootToCaller
         }
     }
 
@@ -1441,6 +1468,8 @@ package actor WorkspaceFileContextStore {
     #if DEBUG
         private var rootLoadWillStartHandler: (@Sendable (String) async -> Void)?
         private var rootLoadWillReturnHandlerForTesting: (@Sendable (String, UUID) async -> Void)?
+        private var rootLoadWaiterDidEnterHandlerForTesting: (@Sendable (String, Bool) -> Void)?
+        private var observeRepositoryExcludesWillBeginHandlerForTesting: (@Sendable (UUID, String) async -> Void)?
         private var rootLoadCleanupTaskDidLaunchHandlerForTesting: (@Sendable (Task<Void, Never>) -> Void)?
         private var sessionWorktreeDrainDidEnterLoadFlightWaitHandler: (@Sendable () -> Void)?
         private var sessionWorktreeDrainLoadFlightWaiterCount = 0
@@ -2183,6 +2212,16 @@ package actor WorkspaceFileContextStore {
 
         func setRootLoadWillReturnHandlerForTesting(_ handler: (@Sendable (String, UUID) async -> Void)?) {
             rootLoadWillReturnHandlerForTesting = handler
+        }
+
+        func setRootLoadWaiterDidEnterHandlerForTesting(_ handler: (@Sendable (String, Bool) -> Void)?) {
+            rootLoadWaiterDidEnterHandlerForTesting = handler
+        }
+
+        func setObserveRepositoryExcludesWillBeginHandlerForTesting(
+            _ handler: (@Sendable (UUID, String) async -> Void)?
+        ) {
+            observeRepositoryExcludesWillBeginHandlerForTesting = handler
         }
 
         /// Lifetime fixtures must join this task before dropping the store's final owner.
@@ -3254,6 +3293,7 @@ package actor WorkspaceFileContextStore {
     private var unloadWaitersByRootPath: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
     private var rootLoadFlightsByPath: [String: RootLoadFlight] = [:]
     private var rootLoadConfigurationsByPath: [String: RootLoadConfiguration] = [:]
+    private var unfinalizedLoadedRootIDs = Set<UUID>()
     private var catalogGenerationsByScope: [WorkspaceLookupRootScope: UInt64] = [
         .visibleWorkspace: 0,
         .visibleWorkspacePlusGitData: 0,
@@ -12186,16 +12226,6 @@ package actor WorkspaceFileContextStore {
             bypassToken: nil
         )
         try Task.checkCancellation()
-        if let existingID = rootIDsByStandardizedPath[standardizedPath],
-           let existing = rootStatesByID[existingID]?.root
-        {
-            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath],
-                  existingConfiguration.kind == .primaryWorkspace
-            else {
-                throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
-            }
-            return existing
-        }
         if let inFlight = rootLoadFlightsByPath[standardizedPath] {
             guard let inFlightConfiguration = rootLoadConfigurationsByPath[standardizedPath],
                   inFlightConfiguration.kind == .primaryWorkspace
@@ -12207,6 +12237,16 @@ package actor WorkspaceFileContextStore {
                 standardizedPath: standardizedPath,
                 cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation
             )
+        }
+        if let existingID = rootIDsByStandardizedPath[standardizedPath],
+           let existing = rootStatesByID[existingID]?.root
+        {
+            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath],
+                  existingConfiguration.kind == .primaryWorkspace
+            else {
+                throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
+            }
+            return existing
         }
         return try await loadRoot(
             path: standardizedPath,
@@ -12285,28 +12325,6 @@ package actor WorkspaceFileContextStore {
             skipSymlinks: skipSymlinks,
             enableHierarchicalIgnores: enableHierarchicalIgnores
         )
-        if let existingID = rootIDsByStandardizedPath[standardizedPath],
-           let existing = rootStatesByID[existingID]?.root
-        {
-            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath], existingConfiguration == loadConfiguration else {
-                throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
-            }
-            if let state = rootStatesByID[existingID] {
-                deferredRootUnloads.remove(.init(rootID: existingID, lifetimeID: state.lifetimeID))
-            }
-            #if DEBUG
-                restorePerfRecorder.event(
-                    "store.rootLoad.existing",
-                    fields: [
-                        "rootName": rootLoadName,
-                        "rootID": restorePerfRecorder.shortID(existing.id),
-                        "kind": "\(loadConfiguration.kind)",
-                        "duration": rootLoadRouteStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
-                    ]
-                )
-            #endif
-            return existing
-        }
         if let inFlight = rootLoadFlightsByPath[standardizedPath] {
             guard rootLoadConfigurationsByPath[standardizedPath] == loadConfiguration else {
                 throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentConfiguration(standardizedPath)
@@ -12330,12 +12348,41 @@ package actor WorkspaceFileContextStore {
                     await rootLoadDidJoinInFlightHandler(standardizedPath)
                 }
             #endif
-            return try await awaitRootLoadTask(
+            let root = try await awaitRootLoadTask(
                 inFlight,
                 standardizedPath: standardizedPath,
                 cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
                 cancellationOwnerID: cancellationOwnerID
             )
+            if cancelUnderlyingLoadOnCallerCancellation,
+               !Task.isCancelled,
+               let state = rootStatesByID[root.id]
+            {
+                deferredRootUnloads.remove(.init(rootID: root.id, lifetimeID: state.lifetimeID))
+            }
+            return root
+        }
+        if let existingID = rootIDsByStandardizedPath[standardizedPath],
+           let existing = rootStatesByID[existingID]?.root
+        {
+            guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath], existingConfiguration == loadConfiguration else {
+                throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
+            }
+            if let state = rootStatesByID[existingID] {
+                deferredRootUnloads.remove(.init(rootID: existingID, lifetimeID: state.lifetimeID))
+            }
+            #if DEBUG
+                restorePerfRecorder.event(
+                    "store.rootLoad.existing",
+                    fields: [
+                        "rootName": rootLoadName,
+                        "rootID": restorePerfRecorder.shortID(existing.id),
+                        "kind": "\(loadConfiguration.kind)",
+                        "duration": rootLoadRouteStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
+                    ]
+                )
+            #endif
+            return existing
         }
 
         #if DEBUG
@@ -12348,6 +12395,7 @@ package actor WorkspaceFileContextStore {
             )
         #endif
         let completion = RootLoadFlightCompletion()
+        let waiterTracker = RootLoadFlightWaiterTracker()
         let task = Task { [weak self] in
             guard let self else { throw WorkspaceFileContextStoreError.storeDeallocated }
             return try await FileSystemService.withContentReadForegroundActivity(kind: .rootLoad) {
@@ -12359,7 +12407,8 @@ package actor WorkspaceFileContextStore {
                     respectCursorignore: respectCursorignore,
                     skipSymlinks: skipSymlinks,
                     enableHierarchicalIgnores: enableHierarchicalIgnores,
-                    completion: completion
+                    completion: completion,
+                    waiterTracker: waiterTracker
                 )
             }
         }
@@ -12368,7 +12417,7 @@ package actor WorkspaceFileContextStore {
             id: flightID,
             task: task,
             completion: completion,
-            waiterTracker: RootLoadFlightWaiterTracker()
+            waiterTracker: waiterTracker
         )
         rootLoadFlightsByPath[standardizedPath] = flight
         rootLoadConfigurationsByPath[standardizedPath] = loadConfiguration
@@ -12380,22 +12429,31 @@ package actor WorkspaceFileContextStore {
             )
         }
         let cleanupTask = Task<Void, Never> { [weak self] in
-            _ = try? await task.value
+            let loadedRoot = try? await task.value
             await self?.clearCompletedRootLoadTask(
                 standardizedPath: standardizedPath,
-                expectedFlightID: flightID
+                expectedFlightID: flightID,
+                waiterTracker: waiterTracker,
+                loadedRoot: loadedRoot
             )
         }
         #if DEBUG
             rootLoadCleanupTaskDidLaunchHandlerForTesting?(cleanupTask)
         #endif
         _ = cleanupTask
-        return try await awaitRootLoadTask(
+        let root = try await awaitRootLoadTask(
             flight,
             standardizedPath: standardizedPath,
             cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
             cancellationOwnerID: cancellationOwnerID
         )
+        if cancelUnderlyingLoadOnCallerCancellation,
+           !Task.isCancelled,
+           let state = rootStatesByID[root.id]
+        {
+            deferredRootUnloads.remove(.init(rootID: root.id, lifetimeID: state.lifetimeID))
+        }
+        return root
     }
 
     private func awaitRootLoadTask(
@@ -12411,6 +12469,9 @@ package actor WorkspaceFileContextStore {
             kind: waiterKind,
             cancellationOwnerID: cancellationOwnerID
         )
+        #if DEBUG
+            rootLoadWaiterDidEnterHandlerForTesting?(standardizedPath, cancelUnderlyingLoadOnCallerCancellation)
+        #endif
         defer {
             if flight.waiterTracker.exit(waiterID, kind: waiterKind) {
                 flight.task.cancel()
@@ -12442,11 +12503,31 @@ package actor WorkspaceFileContextStore {
                     await rootLoadWillReturnHandlerForTesting(standardizedPath, root.id)
                 }
             #endif
+            flight.waiterTracker.markDeliveredRoot()
             // The caller must receive a committed root before checking cancellation when it
             // owns cancellation. Throwing here would abandon an unretained store-only root.
             return root
         }
-        try Task.checkCancellation()
+        do {
+            try Task.checkCancellation()
+        } catch {
+            _ = flight.waiterTracker.exit(waiterID, kind: waiterKind)
+            if let state = rootStatesByID[root.id],
+               flight.waiterTracker.hasDepartedOwningPresentation()
+            {
+                await handleDepartedOwningPresentationOnCommit(
+                    root: root,
+                    state: state,
+                    waiterTracker: flight.waiterTracker
+                )
+            } else if !flight.waiterTracker.hasActiveWaiters(),
+                      !flight.waiterTracker.hasDeliveredRoot()
+            {
+                await pruneUnretainedDeferredRoots(ids: [root.id])
+            }
+            throw error
+        }
+        flight.waiterTracker.markDeliveredRoot()
         return root
     }
 
@@ -12483,12 +12564,38 @@ package actor WorkspaceFileContextStore {
 
     private func clearCompletedRootLoadTask(
         standardizedPath: String,
-        expectedFlightID: UUID
-    ) {
+        expectedFlightID: UUID,
+        waiterTracker: RootLoadFlightWaiterTracker,
+        loadedRoot: WorkspaceRootRecord?
+    ) async {
         removeRootLoadFlight(
             standardizedPath: standardizedPath,
             expectedFlightID: expectedFlightID
         )
+        if let loadedRoot, let state = rootStatesByID[loadedRoot.id] {
+            await handleDepartedOwningPresentationOnCommit(
+                root: loadedRoot,
+                state: state,
+                waiterTracker: waiterTracker
+            )
+        }
+    }
+
+    private func handleDepartedOwningPresentationOnCommit(
+        root: WorkspaceRootRecord,
+        state: RootState,
+        waiterTracker: RootLoadFlightWaiterTracker
+    ) async {
+        guard waiterTracker.hasDepartedOwningPresentation() else { return }
+        guard rootStatesByID[root.id]?.lifetimeID == state.lifetimeID else { return }
+        let lifetime = RetainedRootLifetime(rootID: root.id, lifetimeID: state.lifetimeID)
+        deferredRootUnloads.insert(lifetime)
+        if !waiterTracker.hasActiveWaiters(),
+           !waiterTracker.hasDeliveredRoot(),
+           rootRetentionCounts[lifetime, default: 0] == 0
+        {
+            await pruneUnretainedDeferredRoots(ids: [root.id])
+        }
     }
 
     private func removeRootLoadFlight(
@@ -12510,7 +12617,8 @@ package actor WorkspaceFileContextStore {
         respectCursorignore: Bool,
         skipSymlinks: Bool,
         enableHierarchicalIgnores: Bool,
-        completion: RootLoadFlightCompletion
+        completion: RootLoadFlightCompletion,
+        waiterTracker: RootLoadFlightWaiterTracker
     ) async throws -> WorkspaceRootRecord {
         #if DEBUG
             let benchmarkMetricTag = WorkspaceContextStartupInstrumentation.currentBenchmarkMetricTag
@@ -12679,6 +12787,7 @@ package actor WorkspaceFileContextStore {
         }
         rootIDsByStandardizedPath[root.standardizedFullPath] = root.id
         rootStatesByID[root.id] = state
+        unfinalizedLoadedRootIDs.insert(root.id)
         rootLifetimeTokensByID.updateValue(WorkspaceContextRootLifetimeToken(), forKey: root.id)?.revoke()
         completion.record(rootID: root.id, lifetimeID: state.lifetimeID)
         rootLoadOrder.append(root.id)
@@ -12700,13 +12809,25 @@ package actor WorkspaceFileContextStore {
             kind: .rootLoaded
         ))
         do {
+            #if DEBUG
+                if let observeRepositoryExcludesWillBeginHandlerForTesting {
+                    await observeRepositoryExcludesWillBeginHandlerForTesting(root.id, root.standardizedFullPath)
+                }
+            #endif
             try await observeRepositoryExcludes(rootID: root.id)
         } catch {
             await unloadRoot(id: root.id)
             throw error
         }
+        unfinalizedLoadedRootIDs.remove(root.id)
+        await handleDepartedOwningPresentationOnCommit(
+            root: root,
+            state: state,
+            waiterTracker: waiterTracker
+        )
         if root.kind == .sessionWorktree,
-           startupFeatureFlags.observeDiffSeededWorktreeStartup
+           startupFeatureFlags.observeDiffSeededWorktreeStartup,
+           rootStatesByID[root.id]?.lifetimeID == state.lifetimeID
         {
             let observation = try? await admitReusableSnapshotForLoadedRoot(
                 rootID: root.id,
@@ -12716,13 +12837,15 @@ package actor WorkspaceFileContextStore {
                 automaticReusableSnapshotAdmissionResultsByRootIDForTesting[root.id] = observation
             #endif
         }
-        let rootEpoch = WorkspaceCodemapRootEpoch(
-            rootID: root.id,
-            rootLifetimeID: state.lifetimeID
-        )
-        recordCodemapRootReadyForGraphIndexBuild(rootEpoch: rootEpoch)
-        publishCodemapRootStatusesIfChanged()
-        scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
+        if rootStatesByID[root.id]?.lifetimeID == state.lifetimeID {
+            let rootEpoch = WorkspaceCodemapRootEpoch(
+                rootID: root.id,
+                rootLifetimeID: state.lifetimeID
+            )
+            recordCodemapRootReadyForGraphIndexBuild(rootEpoch: rootEpoch)
+            publishCodemapRootStatusesIfChanged()
+            scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
+        }
         #if DEBUG
             restorePerfRecorder.event(
                 "store.rootLoad.end",
@@ -12887,7 +13010,10 @@ package actor WorkspaceFileContextStore {
         var lifetimes: Set<RetainedRootLifetime> = []
         var lifetimeTokens: [WorkspaceContextRootLifetimeToken] = []
         for id in Set(ids) {
-            guard let state = rootStatesByID[id], let lifetimeToken = rootLifetimeTokensByID[id] else {
+            guard !unfinalizedLoadedRootIDs.contains(id),
+                  let state = rootStatesByID[id],
+                  let lifetimeToken = rootLifetimeTokensByID[id]
+            else {
                 throw WorkspaceFileContextStoreError.rootNotLoaded(id)
             }
             lifetimes.insert(.init(rootID: id, lifetimeID: state.lifetimeID))
@@ -12948,6 +13074,22 @@ package actor WorkspaceFileContextStore {
         await unloadRoots(ids: rootIDs, preservingRetainedLifetimes: true)
     }
 
+    /// Prune only deferred-unload roots that currently have zero active retentions.
+    package func pruneUnretainedDeferredRoots(ids rootIDs: [UUID]) async {
+        var seen = Set<UUID>()
+        var pruneIDs: [UUID] = []
+        for rootID in rootIDs where seen.insert(rootID).inserted {
+            guard let state = rootStatesByID[rootID] else { continue }
+            let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
+            guard deferredRootUnloads.contains(lifetime),
+                  rootRetentionCounts[lifetime, default: 0] == 0
+            else { continue }
+            pruneIDs.append(rootID)
+        }
+        guard !pruneIDs.isEmpty else { return }
+        await unloadRoots(ids: pruneIDs)
+    }
+
     private func unloadRoots(ids rootIDs: [UUID], preservingRetainedLifetimes: Bool) async {
         var seenRootIDs = Set<UUID>()
         let orderedRootIDs = rootIDs.filter { rootID in
@@ -12971,6 +13113,7 @@ package actor WorkspaceFileContextStore {
         var ownershipResourcesReleasedByUnload = SessionWorktreeOwnershipRemoval()
         var invalidatedOwnershipTokens = Set<WorkspaceSessionWorktreeOwnershipToken>()
         for rootID in orderedRootIDs {
+            unfinalizedLoadedRootIDs.remove(rootID)
             repositoryExcludeReconciliationTasks.removeValue(forKey: rootID)?.cancel()
             repositoryExcludeDirtyRoots.remove(rootID)
             if let observation = repositoryExcludeObservations.removeValue(forKey: rootID) {

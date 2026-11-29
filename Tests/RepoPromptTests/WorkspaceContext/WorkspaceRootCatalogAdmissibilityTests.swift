@@ -3,6 +3,7 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -249,11 +250,17 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             showEmptyFolders: false
         )
         let gate = InFlightRootLoadGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
         await store.setRootLoadWillStartHandler { startedPath in
             guard startedPath == canonicalPath else { return }
             await gate.hold()
         }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
         addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
             await store.setRootLoadWillStartHandler(nil)
             await gate.release()
         }
@@ -275,11 +282,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 cancelUnderlyingLoadOnCallerCancellation: false
             )
         }
-        // Let the joining waiter enter the store actor and attach to the in-flight load.
-        for _ in 0 ..< 4 {
-            await Task.yield()
-            _ = await store.rootRefs()
-        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
 
         joiningTask.cancel()
         do {
@@ -378,6 +381,14 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             nonGitCodeMapsEnabled: false,
             codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
         )
+        let waiterBarrier = RootLoadWaiterBarrier()
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+        }
         let settings = FileSystemSettingsSnapshot(
             respectRepoIgnore: true,
             respectCursorignore: true,
@@ -411,10 +422,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 cancelUnderlyingLoadOnCallerCancellation: false
             )
         }
-        for _ in 0 ..< 4 {
-            await Task.yield()
-            _ = await store.rootRefs()
-        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 2)
 
         let variantPath = if canonicalPath.hasPrefix("/var/") || canonicalPath.hasPrefix("/tmp/") {
             "  /private\(canonicalPath)/  "
@@ -504,11 +512,17 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             showEmptyFolders: false
         )
         let gate = SharedFlightGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
         await store.setRootLoadWillStartHandler { startedPath in
             guard startedPath == canonicalPath else { return }
             await gate.hold()
         }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
         addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
             await store.setRootLoadWillStartHandler(nil)
             await gate.release()
         }
@@ -530,10 +544,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 cancelUnderlyingLoadOnCallerCancellation: false
             )
         }
-        for _ in 0 ..< 4 {
-            await Task.yield()
-            _ = await store.rootRefs()
-        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
 
         ownerTask.cancel()
         do {
@@ -817,11 +828,17 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             showEmptyFolders: false
         )
         let gate = GateProbe()
+        let waiterBarrier1 = RootLoadWaiterBarrier()
         await store1.setRootLoadWillStartHandler { startedPath in
             guard startedPath == canonicalPath1 else { return }
             await gate.hold()
         }
+        await store1.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath1 else { return }
+            waiterBarrier1.record(isOwning: isOwning)
+        }
         addTeardownBlock {
+            await store1.setRootLoadWaiterDidEnterHandlerForTesting(nil)
             await store1.setRootLoadWillStartHandler(nil)
             await gate.release()
         }
@@ -848,10 +865,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 cancellationOwnerID: ownerBID
             )
         }
-        for _ in 0 ..< 4 {
-            await Task.yield()
-            _ = await store1.rootRefs()
-        }
+        await waiterBarrier1.waitUntil(owning: 2, shared: 0)
 
         await store1.cancelRootLoad(path: canonicalPath1, ownerID: ownerAID)
         ownerATask.cancel()
@@ -939,6 +953,14 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             nonGitCodeMapsEnabled: false,
             codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
         )
+        let waiterBarrier2 = RootLoadWaiterBarrier()
+        await store2.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath2 else { return }
+            waiterBarrier2.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store2.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+        }
 
         let cancelOwnerID = UUID()
         let firstOwner = Task {
@@ -960,10 +982,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
                 cancelUnderlyingLoadOnCallerCancellation: true
             )
         }
-        for _ in 0 ..< 4 {
-            await Task.yield()
-            _ = await store2.rootRefs()
-        }
+        await waiterBarrier2.waitUntil(owning: 2, shared: 0)
 
         await store2.cancelRootLoad(path: canonicalPath2, ownerID: cancelOwnerID)
         firstOwner.cancel()
@@ -986,6 +1005,455 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         await probe.waitUntilCancelled()
         let cancelledAfterAllOwnersLeft = await probe.isUnderlyingCancelled
         XCTAssertTrue(cancelledAfterAllOwnersLeft)
+    }
+
+    func testDepartedPresentationOwnerDefersVisibilityAndAutoUnloadsAfterSurvivorRetentionRelease() async throws {
+        let dir = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let gate = InFlightRootLoadGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
+        await store.setRootLoadWillStartHandler { startedPath in
+            guard startedPath == canonicalPath else { return }
+            await gate.hold()
+        }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+            await store.setRootLoadWillStartHandler(nil)
+            await gate.release()
+        }
+
+        let ownerTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await gate.waitUntilEntered()
+
+        let sharedTask = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
+
+        ownerTask.cancel()
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Cancelled owning caller must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.release()
+        let sharedRoot = try await sharedTask.value
+
+        // No visible presentation exists because the owning presentation caller departed before commit.
+        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertTrue(visibleRoots.isEmpty, "Departed presentation owner must not leak a visible root")
+        let allRootsBeforeRetention = await store.rootRefs()
+        XCTAssertEqual(allRootsBeforeRetention.map(\.id), [sharedRoot.id])
+
+        // Surviving Agent host can retain and release; release must auto-unload without manual teardown.
+        let lease = try await store.retainRoots(ids: [sharedRoot.id])
+        await store.releaseRootRetention(lease)
+        let finalRoots = await store.rootRefs()
+        XCTAssertTrue(finalRoots.isEmpty, "Deferred unload from departed presentation must auto-unload after last retention release")
+    }
+
+    func testPruneUnretainedDeferredRootsUnloadsOnlyUnretainedDeferredRoots() async throws {
+        let visiblePath = try directory()
+        let retainedPath = try directory()
+        let unretainedPath = try directory()
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+
+        let visibleRoot = try await store.loadRoot(path: visiblePath.path)
+        let retainedRoot = try await store.loadRoot(path: retainedPath.path)
+        let unretainedRoot = try await store.loadRoot(path: unretainedPath.path)
+        addTeardownBlock {
+            await store.unloadRoots(ids: [visibleRoot.id, retainedRoot.id, unretainedRoot.id])
+        }
+
+        let retention = try await store.retainRoots(ids: [retainedRoot.id])
+        await store.detachRootPresentations(ids: [retainedRoot.id])
+
+        // Prune must leave visible and retained roots intact.
+        await store.pruneUnretainedDeferredRoots(ids: [visibleRoot.id, retainedRoot.id])
+        let survivingAfterPrune = await store.rootRefs()
+        let survivingIDs = Set(survivingAfterPrune.map(\.id))
+        XCTAssertEqual(survivingIDs, Set([visibleRoot.id, retainedRoot.id, unretainedRoot.id]))
+
+        await store.releaseRootRetention(retention)
+        let survivingAfterRelease = await store.rootRefs()
+        let afterRetentionReleaseIDs = Set(survivingAfterRelease.map(\.id))
+        XCTAssertEqual(afterRetentionReleaseIDs, Set([visibleRoot.id, unretainedRoot.id]))
+    }
+
+    func testSharedWaiterCancellationAtDeliveryPrunesUnretainedDeferredRoot() async throws {
+        let dir = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let excludesGate = InFlightRootLoadGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
+        await store.setObserveRepositoryExcludesWillBeginHandlerForTesting { _, startedPath in
+            guard startedPath == canonicalPath else { return }
+            await excludesGate.hold()
+        }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+            await store.setObserveRepositoryExcludesWillBeginHandlerForTesting(nil)
+            await excludesGate.release()
+        }
+
+        let ownerTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await excludesGate.waitUntilEntered()
+
+        let sharedTask = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
+
+        // Presentation owner departs while observeRepositoryExcludes hold is active.
+        ownerTask.cancel()
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Cancelled owner must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        // Now cancel the shared waiter as well before releasing the excludes gate (double-cancel commit boundary).
+        sharedTask.cancel()
+        do {
+            _ = try await sharedTask.value
+            XCTFail("Cancelled shared waiter must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        await excludesGate.release()
+
+        // Ensure cleanup task settles on the store actor, then verify no unretained root remains.
+        let sentinelPath = try directory()
+        let sentinel = try await store.loadRoot(path: sentinelPath.path)
+        addTeardownBlock { await store.unloadRoot(id: sentinel.id) }
+        let remaining = await store.rootRefs()
+        XCTAssertEqual(remaining.map(\.id), [sentinel.id], "Double-cancelled flight must not leave an unretained root loaded")
+    }
+
+    func testRetainVisibleFileResourcesFailurePrunesUnretainedDeferredRoots() async throws {
+        let storageRoot = try directory()
+        let rootA = try directory()
+        let invalidRootB = storageRoot.appendingPathComponent("not-a-directory.txt")
+        try "file".write(to: invalidRootB, atomically: true, encoding: .utf8)
+        let canonicalA = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(rootA.path))
+
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app,
+            profileIdentifier: "retain-visible-prune-\(UUID().uuidString)",
+            storageDirectory: storageRoot.appendingPathComponent("runtime-state", isDirectory: true),
+            workspaceStorageDirectory: storageRoot,
+            eventDirectory: storageRoot.appendingPathComponent("events", isDirectory: true),
+            temporaryDirectory: storageRoot.appendingPathComponent("tmp", isDirectory: true),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock { _ = await runtime.shutdown() }
+
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -910)
+        let workspace = WorkspaceModel(
+            name: "AbandonedAdoption",
+            repoPaths: [rootA.path, invalidRootB.path]
+        )
+        let workspaceURL = storageRoot.appendingPathComponent("workspace.json")
+        let created = try await authority.create(workspace, fileURL: workspaceURL)
+        XCTAssertTrue(
+            created.disposition == .applied
+                || created.disposition == .unchanged
+                || created.disposition == .deduplicated
+        )
+
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settingsStore = GlobalSettingsStore.shared
+        let keyManager = KeyManager(
+            secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
+        )
+        let apiSettings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false
+        )
+        let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: apiSettings))
+        addTeardownBlock {
+            await MainActor.run { settingsLease.release() }
+        }
+        let activations = AgentWorkspaceSessionIndexStore()
+        activations.receiveWorkspaceSwitchNotification(workspace)
+        let activation = try AgentSessionHostWorkspaceActivation(
+            windowID: -910,
+            authority: authority,
+            activations: activations,
+            resources: .init(files: store, contexts: runtime.contextStore),
+            settings: settingsLease
+        )
+
+        // Have a presentation load start for rootA and depart before rootA commits, while activation joins rootA.
+        let gate = InFlightRootLoadGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
+        await store.setRootLoadWillStartHandler { startedPath in
+            guard startedPath == canonicalA else { return }
+            await gate.hold()
+        }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalA else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+            await store.setRootLoadWillStartHandler(nil)
+            await gate.release()
+        }
+
+        let snapshot = settingsStore.fileSystemSettingsSnapshot()
+        let presentationTask = Task {
+            try await store.loadRoot(
+                path: canonicalA,
+                kind: .primaryWorkspace,
+                fileSystemSettings: snapshot,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await gate.waitUntilEntered()
+
+        let retainTask = Task { @MainActor in
+            try await activation.retainVisibleFileResources(fileSystemSettings: snapshot)
+        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
+
+        presentationTask.cancel()
+        do {
+            _ = try await presentationTask.value
+            XCTFail("Cancelled presentation load must throw")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.release()
+        do {
+            _ = try await retainTask.value
+            XCTFail("retainVisibleFileResources must fail when second root is not a directory")
+        } catch {
+            // Expected: invalidRootB fails after rootA was loaded as a deferred presentation root.
+        }
+
+        let remainingRoots = await store.rootRefs()
+        XCTAssertTrue(remainingRoots.isEmpty, "Failed retainVisibleFileResources must prune unretained deferred rootA")
+    }
+
+    func testProvisionalPublicationBeforeObserveRepositoryExcludesRejectsPrematureRetentionAndJoinsActiveFlight() async throws {
+        let dir = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let excludesGate = InFlightRootLoadGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
+        let provisionalRootID = ProvisionalRootIDBox()
+        await store.setObserveRepositoryExcludesWillBeginHandlerForTesting { rootID, startedPath in
+            guard startedPath == canonicalPath else { return }
+            provisionalRootID.set(rootID)
+            await excludesGate.hold()
+        }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+            await store.setObserveRepositoryExcludesWillBeginHandlerForTesting(nil)
+            await excludesGate.release()
+        }
+
+        let ownerTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await excludesGate.waitUntilEntered()
+        let rootID = try XCTUnwrap(provisionalRootID.get())
+
+        // Premature retainRoots must reject while root is unfinalized (before observeRepositoryExcludes completes).
+        do {
+            _ = try await store.retainRoots(ids: [rootID])
+            XCTFail("retainRoots must reject unfinalized root before observeRepositoryExcludes completes")
+        } catch let error as WorkspaceFileContextStoreError {
+            XCTAssertEqual(error, .rootNotLoaded(rootID))
+        }
+
+        // Late joiner must join the active flight rather than taking the existingID shortcut.
+        let lateJoinTask = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
+
+        // Presentation owner cancel must not abort the flight while the late joiner awaits it.
+        ownerTask.cancel()
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Cancelled owner must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await excludesGate.release()
+        let joinedRoot = try await lateJoinTask.value
+        XCTAssertEqual(joinedRoot.id, rootID)
+
+        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertTrue(visibleRoots.isEmpty, "Departed presentation owner must leave joined root detached")
+
+        let lease = try await store.retainRoots(ids: [joinedRoot.id])
+        await store.releaseRootRetention(lease)
+        let finalRoots = await store.rootRefs()
+        XCTAssertTrue(finalRoots.isEmpty)
+    }
+
+    func testPreloadedRootIsProtectedFromPresentationDetach() async throws {
+        let dir = try directory()
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
+        let preloadedRecord = try await store.loadRoot(path: dir.path)
+        addTeardownBlock { await store.unloadRoot(id: preloadedRecord.id) }
+
+        filesVM.registerPreloadedWorkspaceRoot(preloadedRecord)
+        XCTAssertTrue(filesVM.ownsActiveVisibleRootShell(rootID: preloadedRecord.id))
+
+        await filesVM.detachRootPresentationsIfUnowned(ids: [preloadedRecord.id])
+        let visibleAfterDetach = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertEqual(visibleAfterDetach.map(\.id), [preloadedRecord.id])
+    }
+
+    func testSharedFlightStartedBeforeDepartingPresentationOwnerPreservesDeferredVisibilityAndAutoUnloads() async throws {
+        let dir = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let gate = InFlightRootLoadGate()
+        let waiterBarrier = RootLoadWaiterBarrier()
+        await store.setRootLoadWillStartHandler { startedPath in
+            guard startedPath == canonicalPath else { return }
+            await gate.hold()
+        }
+        await store.setRootLoadWaiterDidEnterHandlerForTesting { enteredPath, isOwning in
+            guard enteredPath == canonicalPath else { return }
+            waiterBarrier.record(isOwning: isOwning)
+        }
+        addTeardownBlock {
+            await store.setRootLoadWaiterDidEnterHandlerForTesting(nil)
+            await store.setRootLoadWillStartHandler(nil)
+            await gate.release()
+        }
+
+        let sharedTask = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        await gate.waitUntilEntered()
+        await waiterBarrier.waitUntil(owning: 0, shared: 1)
+
+        let ownerTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await waiterBarrier.waitUntil(owning: 1, shared: 1)
+
+        ownerTask.cancel()
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Cancelled presentation owner must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.release()
+        let joinedRoot = try await sharedTask.value
+
+        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertTrue(
+            visibleRoots.isEmpty,
+            "Non-owning loadRoot must not clear deferredRootUnloads after presentation owner departs"
+        )
+
+        let lease = try await store.retainRoots(ids: [joinedRoot.id])
+        await store.releaseRootRetention(lease)
+        let finalRoots = await store.rootRefs()
+        XCTAssertTrue(finalRoots.isEmpty, "Root must auto-unload after last retention lease ends")
     }
 
     func testCanonicalWorkspaceRootPathsAndLoadableMetadataNormalizeWhitespaceTildeSystemAndProbe() async throws {
@@ -1097,6 +1565,94 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: path) }
         return path
+    }
+}
+
+private actor InFlightRootLoadGate {
+    private var entered = false
+    private var released = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func hold() async {
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private final class RootLoadWaiterBarrier: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owningCount = 0
+    private var sharedCount = 0
+    private var waiters: [(owning: Int, shared: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func record(isOwning: Bool) {
+        let ready: [CheckedContinuation<Void, Never>]
+        lock.lock()
+        if isOwning {
+            owningCount += 1
+        } else {
+            sharedCount += 1
+        }
+        var remaining: [(owning: Int, shared: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        var resumed: [CheckedContinuation<Void, Never>] = []
+        for entry in waiters {
+            if owningCount >= entry.owning, sharedCount >= entry.shared {
+                resumed.append(entry.continuation)
+            } else {
+                remaining.append(entry)
+            }
+        }
+        waiters = remaining
+        ready = resumed
+        lock.unlock()
+        ready.forEach { $0.resume() }
+    }
+
+    func waitUntil(owning: Int, shared: Int) async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if owningCount >= owning, sharedCount >= shared {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                waiters.append((owning: owning, shared: shared, continuation: continuation))
+                lock.unlock()
+            }
+        }
+    }
+}
+
+private final class ProvisionalRootIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rootID: UUID?
+
+    func set(_ id: UUID) {
+        lock.lock()
+        rootID = id
+        lock.unlock()
+    }
+
+    func get() -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return rootID
     }
 }
 
