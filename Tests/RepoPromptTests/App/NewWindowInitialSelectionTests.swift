@@ -2925,8 +2925,12 @@ import XCTest
         func testActualResultsQueriesPreserveIncompleteWarningEvenWithNoVisibleRows() async throws {
             let temporaryID = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000005"))
             let hiddenID = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000006"))
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Chooser-results-\(UUID())")
+            let folder = directory.appendingPathComponent("Folder-Path")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
             var saved = Fixture.model(id: Fixture.aardvarkID, name: "Z Alpha saved")
-            saved.repoPaths = ["/isolated/Folder-Path"]
+            saved.repoPaths = [folder.path]
             saved.lastUsed = Date(timeIntervalSince1970: 100)
             var temporary = Fixture.model(id: temporaryID, name: "Temporary project")
             temporary.isSavedWorkspace = false
@@ -2942,6 +2946,7 @@ import XCTest
                 let receipt = try XCTUnwrap(try manager.applyDomainWorkspaceCatalog(
                     snapshot, projection: .full(f.decoded(snapshot)), preferredActiveWorkspaceID: nil, rootMapPolicy: .decodedModels
                 ).receipt)
+                await manager.awaitWorkspaceOpeningAvailabilityForTesting()
                 let failure = try XCTUnwrap(receipt.completeness.failure)
                 let cases: [(WorkspaceChooserQuery, [UUID], String)] = [
                     (.compact(maxRecent: 1), [Fixture.aardvarkID], ""),
