@@ -2278,6 +2278,14 @@ final class AgentTabSession: ObservableObject {
         restorationReadiness = .terminal(current, failure)
     }
 
+    func recordRestorationInterrupted() {
+        guard !bindingTransitionInProgress,
+              !qualifiedRestorationReadiness.isCreating,
+              !qualifiedRestorationReadiness.isAuthoritative,
+              let current = currentRestorationBindingToken else { return }
+        restorationReadiness = .interrupted(current)
+    }
+
     func finishPersistentBindingTransition(generation: UInt64) {
         guard bindingTransitionGeneration == generation else { return }
         bindingTransitionInProgress = false
