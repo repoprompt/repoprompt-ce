@@ -41,6 +41,7 @@ struct WorkspaceLandingView: View {
         .frame(maxWidth: maxWidth, maxHeight: .infinity, alignment: layoutStyle == .expanded ? .center : .top)
         .padding(.top, topPadding)
         .padding(.horizontal, horizontalPadding)
+        .onAppear { workspaceManager.refreshWorkspaceOpeningAvailability() }
     }
 
     // MARK: - Compact Layout

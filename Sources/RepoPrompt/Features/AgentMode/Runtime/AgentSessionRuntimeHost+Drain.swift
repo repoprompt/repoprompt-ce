@@ -148,7 +148,7 @@ extension AgentSessionRuntimeHost {
         let claudeCoordinator = claudeCoordinator
         let tools = route.toolExecutionRuntime
         return .init(
-            managedInput: links.map { .managedInput($0) },
+            managedInput: .messageInput(scope),
             selfCompact: links.map { .selfCompact($0) },
             captureProvider: { session in
                 guard let execution, let terminal = execution.captureTerminalTeardown(for: session) else {

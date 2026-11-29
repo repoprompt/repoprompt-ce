@@ -15,7 +15,6 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
     private let savedSessionID = UUID(uuidString: "00000000-0000-0000-0000-0000000000C1")!
     private let bindingGeneration = UUID(uuidString: "00000000-0000-0000-0000-0000000000D1")!
     private let attemptID = UUID(uuidString: "00000000-0000-0000-0000-0000000000E1")!
-    private let replacementAttemptID = UUID(uuidString: "00000000-0000-0000-0000-0000000000E2")!
     private let otherTabID = UUID(uuidString: "00000000-0000-0000-0000-0000000000B2")!
     private let incomingWorkspaceID = UUID(uuidString: "00000000-0000-0000-0000-0000000000A2")!
     private let session = SessionObject()
@@ -52,31 +51,31 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
     }
 
     private func savedLoadingRecord(_ scope: AgentSessionPresentationScope) -> AgentSessionPresentationRecord {
-        AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .loading(attempt(scope)))
+        AgentSessionPresentationRecord(scope: scope, phase: .loading(attempt(scope)))
     }
 
     private func savedSettledRecord(
         _ scope: AgentSessionPresentationScope,
         _ exit: AgentPersistedLoadExit
     ) -> AgentSessionPresentationRecord {
-        AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .settled(attempt(scope), exit))
+        AgentSessionPresentationRecord(scope: scope, phase: .settled(attempt(scope), exit))
     }
 
     private func resolve(
         target: AgentTranscriptPaneTarget,
         content: AgentTranscriptPaneContentFacts? = nil,
         liveRunScope: AgentSessionPresentationScope? = nil,
+        localConversation: AgentTranscriptPanePresentation.LocalConversation? = nil,
         isDiscoveryPending: Bool = false,
-        currentAttemptID: UUID? = UUID(uuidString: "00000000-0000-0000-0000-0000000000E1")!,
         record: AgentSessionPresentationRecord? = nil
-    ) -> AgentTranscriptPanePresentation? {
+    ) -> AgentTranscriptPanePresentation {
         AgentTranscriptPanePresentation.resolve(
             .init(
                 target: target,
                 content: content,
+                localConversation: localConversation,
                 liveRunScope: liveRunScope,
                 isDiscoveryPending: isDiscoveryPending,
-                currentAttemptID: currentAttemptID,
                 record: record
             )
         )
@@ -128,8 +127,8 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
     }
 
     /// §4.4 row 4: an unmaterialized tab whose binding discovery is unresolved is not fresh.
-    func testPendingDiscoveryForUnmaterializedTabRestoresInsteadOfWelcome() {
-        XCTAssertEqual(resolve(target: target(scope: nil), isDiscoveryPending: true), .restoring)
+    func testPendingDiscoveryForUnmaterializedTabHasNoRestorationStatus() {
+        XCTAssertEqual(resolve(target: target(scope: nil), isDiscoveryPending: true), .resolving)
     }
 
     /// §4.4 row 8: a saved payload that settled missing, with no content, is explicit and retryable.
@@ -195,7 +194,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             record: savedSettledRecord(savedScope, .missingPayload)
         )
 
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.2: empty rows on a bound target with no lifecycle record never authorize welcome.
@@ -206,7 +205,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false)
         )
 
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.4 row 6: an applied payload is not welcome until this scope's projection has committed.
@@ -234,7 +233,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
     }
 
     /// §4.5: a switch target whose owner is not installed yet restores instead of showing welcome.
-    func testAwaitingOwnerDuringSwitchRestoresInsteadOfWelcome() {
+    func testAwaitingOwnerDuringSwitchHasNoRestorationStatus() {
         let awaiting = AgentTranscriptPaneTarget(
             owner: .awaitingOwner(workspaceID: workspaceID),
             tabID: tabID,
@@ -242,7 +241,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             scope: nil
         )
 
-        XCTAssertEqual(resolve(target: awaiting), .restoring)
+        XCTAssertEqual(resolve(target: awaiting), .resolving)
     }
 
     /// §4.4 row 1: a target carrying an outgoing owner's scope is inconsistent; its rows are not shown.
@@ -261,7 +260,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             record: savedLoadingRecord(outgoing)
         )
 
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.4 row 1: a target whose scope belongs to another tab (outgoing selection) is rejected.
@@ -280,35 +279,10 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             record: savedLoadingRecord(outgoingTabScope)
         )
 
-        XCTAssertNil(presentation)
-    }
-
-    /// §4.4 row 1: a failure recorded by a replaced attempt is not shown for the current attempt.
-    func testFailureFromReplacedAttemptIsRejected() {
-        let scope = savedScope
-        let presentation = resolve(
-            target: target(scope: scope),
-            content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            currentAttemptID: replacementAttemptID,
-            record: savedSettledRecord(scope, .loadFailed)
-        )
-
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.4 row 1: loading evidence from a replaced attempt is discarded, not treated as current work.
-    func testLoadingPhaseFromReplacedAttemptIsRejected() {
-        let scope = savedScope
-        let presentation = resolve(
-            target: target(scope: scope),
-            content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            currentAttemptID: replacementAttemptID,
-            record: savedLoadingRecord(scope)
-        )
-
-        XCTAssertNil(presentation)
-    }
-
     /// §4.4 row 2: archived-only history is usable content and is not hidden behind a failure.
     func testArchivedOnlyHistoryDuringFailureIsPresentedAsTranscript() {
         let scope = savedScope
@@ -327,39 +301,13 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
         let presentation = resolve(
             target: target(scope: scope),
             content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            currentAttemptID: nil,
-            record: AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .notStarted)
+            record: AgentSessionPresentationRecord(scope: scope, phase: .notStarted)
         )
 
         XCTAssertEqual(presentation, .restoring)
-    }
-
-    /// §4.3 alreadyLoaded: a saved scope settled by local state with a committed empty projection is welcome.
-    func testSavedScopeSettledLocallyWithCommittedEmptyProjectionIsWelcome() {
-        let scope = savedScope
-        let presentation = resolve(
-            target: target(scope: scope),
-            content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            currentAttemptID: nil,
-            record: AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .settledLocal)
-        )
-
-        XCTAssertEqual(presentation, .welcome)
     }
 
     /// §4.3 alreadyLoaded: local settlement is not welcome until this scope's projection is current.
-    func testSavedScopeSettledLocallyAwaitingCurrentProjectionKeepsRestoring() {
-        let scope = savedScope
-        let presentation = resolve(
-            target: target(scope: scope),
-            content: AgentTranscriptPaneContentFacts(scope: reboundSavedScope, hasUsableContent: false),
-            currentAttemptID: nil,
-            record: AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .settledLocal)
-        )
-
-        XCTAssertEqual(presentation, .restoring)
-    }
-
     /// §4.4 row 1/§4.5: while awaiting workspace B's owner, workspace A's outgoing rows are not shown.
     func testAwaitingOwnerRejectsOutgoingWorkspaceScope() {
         let outgoing = savedScope
@@ -375,7 +323,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             record: savedLoadingRecord(outgoing)
         )
 
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.5: same-workspace owner replacement; the old owner's scope is not authorized before installation.
@@ -393,7 +341,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             record: savedLoadingRecord(previousOwnerScope)
         )
 
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.4 row 1: load evidence must be the full qualified attempt for this scope, not just its UUID.
@@ -409,14 +357,13 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
         let loading = resolve(
             target: target(scope: scope),
             content: emptyContent,
-            record: AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .loading(foreignAttempt))
+            record: AgentSessionPresentationRecord(scope: scope, phase: .loading(foreignAttempt))
         )
         let settled = resolve(
             target: target(scope: scope),
             content: emptyContent,
             record: AgentSessionPresentationRecord(
                 scope: scope,
-                origin: .saved,
                 phase: .settled(foreignAttempt, .loadFailed)
             )
         )
@@ -425,13 +372,12 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: true),
             record: AgentSessionPresentationRecord(
                 scope: scope,
-                origin: .saved,
                 phase: .settled(foreignAttempt, .loadFailed)
             )
         )
 
-        XCTAssertNil(loading, "loading")
-        XCTAssertNil(settled, "settled")
+        XCTAssertEqual(loading, .resolving, "loading")
+        XCTAssertEqual(settled, .resolving, "settled")
         XCTAssertEqual(withCurrentContent, .transcript, "current content wins over stale load evidence")
     }
 
@@ -450,7 +396,7 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
             record: savedLoadingRecord(outgoing)
         )
 
-        XCTAssertNil(presentation)
+        XCTAssertEqual(presentation, .resolving)
     }
 
     /// §4.5 mandated unavailable copy, independent of any error description.
@@ -506,13 +452,12 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
 
     // MARK: - Preservation controls (already-correct precedence; green on first run)
 
-    /// §4.1: a new attempt within the same binding scope does not invalidate current content.
-    func testCurrentContentSurvivesAttemptReplacementWithinSameScope() {
+    /// §4.1: a load failure within the same binding scope does not invalidate current content.
+    func testCurrentContentSurvivesSavedLoadFailureWithinSameScope() {
         let scope = savedScope
         let presentation = resolve(
             target: target(scope: scope),
             content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: true),
-            currentAttemptID: replacementAttemptID,
             record: savedSettledRecord(scope, .loadFailed)
         )
 
@@ -621,29 +566,37 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
     }
 
     /// §4.4 row 5: a fresh chat that allocated a binding but is not durable yet is welcome.
+    func testLocalFirstSendUsesCurrentBindingAcrossStaleHistoryAndDiscovery() {
+        let scope = reboundSavedScope
+        let local = AgentTranscriptPanePresentation.LocalConversation(scope: scope, origin: .createdBinding, isSendingFirstMessage: true)
+        XCTAssertEqual(resolve(
+            target: target(scope: scope), localConversation: local,
+            isDiscoveryPending: true, record: savedLoadingRecord(savedScope)
+        ), .sendingFirstMessage)
+        XCTAssertEqual(resolve(
+            target: target(scope: savedScope), localConversation: local, record: savedLoadingRecord(savedScope)
+        ), .restoring)
+    }
+
     func testFreshBoundUndurableChatIsWelcome() {
         let scope = savedScope
         let presentation = resolve(
             target: target(scope: scope),
             content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            currentAttemptID: nil,
-            record: AgentSessionPresentationRecord(scope: scope, origin: .fresh, phase: .settledLocal)
+            localConversation: .init(scope: scope, origin: .createdBinding, isSendingFirstMessage: false)
         )
 
         XCTAssertEqual(presentation, .welcome)
     }
 
     /// §4.4 row 5: a fresh chat's cold-load missing outcome is not a saved failure.
-    func testFreshColdLoadMissingIsWelcome() {
+    func testCurrentCreationProofWinsOverSavedFailure() {
         let scope = savedScope
         let presentation = resolve(
             target: target(scope: scope),
             content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            record: AgentSessionPresentationRecord(
-                scope: scope,
-                origin: .fresh,
-                phase: .settled(attempt(scope), .missingPayload)
-            )
+            localConversation: .init(scope: scope, origin: .createdBinding, isSendingFirstMessage: false),
+            record: savedSettledRecord(scope, .missingPayload)
         )
 
         XCTAssertEqual(presentation, .welcome)
@@ -660,24 +613,6 @@ final class AgentTranscriptPanePresentationTests: XCTestCase {
         )
         XCTAssertEqual(resolve(target: target(scope: unbound)), .welcome)
         XCTAssertEqual(resolve(target: target(scope: nil)), .welcome)
-    }
-
-    /// §4.3: a cancelled attempt that transferred to its successor keeps restoring for the successor.
-    func testCancelledAttemptWithSuccessorKeepsRestoring() {
-        let scope = savedScope
-        let successor = AgentPersistedLoadAttempt(
-            scope: scope,
-            attemptID: replacementAttemptID,
-            sourceItemsRevision: 7
-        )
-        let presentation = resolve(
-            target: target(scope: scope),
-            content: AgentTranscriptPaneContentFacts(scope: scope, hasUsableContent: false),
-            currentAttemptID: successor.attemptID,
-            record: AgentSessionPresentationRecord(scope: scope, origin: .saved, phase: .loading(successor))
-        )
-
-        XCTAssertEqual(presentation, .restoring)
     }
 
     /// §4.4 row 11: settled no-workspace and no-selection targets are ordinary welcome.
@@ -1324,7 +1259,7 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
                 guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
                     workspaceID: workspace.id, sessionID: fixture.sessionID
                 ) else { return XCTFail("Fixture must own its writer") }
-                let original = try XCTUnwrap(fixture.viewModel.persistedLoadAttemptByTabID[session.tabID])
+                let original = try XCTUnwrap(fixture.viewModel.transcriptRestoration.record(for: session.tabID)?.attempt)
                 if outcome != .payload {
                     session.setItemsSilently([.init(kind: .user, text: "Local replacement", sequenceIndex: 0)], reason: .persistedSessionHydration)
                 }
@@ -1341,7 +1276,7 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
                 XCTAssertFalse(session.hasLoadedPersistedState)
                 guard case .pending = session.qualifiedRestorationReadiness else { return XCTFail("Obsolete presentation cannot publish a proof") }
                 XCTAssertEqual(session.items.map(\.text), outcome == .payload ? [] : ["Local replacement"])
-                guard case let .loading(current)? = fixture.viewModel.transcriptPresentationRecordsByTabID[session.tabID]?.phase else {
+                guard case let .loading(current)? = fixture.viewModel.transcriptRestoration.record(for: session.tabID)?.phase else {
                     return XCTFail("Old producer settled the replacement presentation")
                 }
                 XCTAssertEqual(current, replacement)
@@ -1436,7 +1371,7 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
             fixture.viewModel.requestUIRefresh(tabID: fixture.tabID, urgent: true)
             fixture.viewModel.applySessionToBindings(session)
             let replacementSnapshot = fixture.viewModel.ui.transcript.snapshot
-            XCTAssertEqual(replacementSnapshot.panePresentation, .restoring)
+            XCTAssertEqual(replacementSnapshot.panePresentation, .resolving)
             XCTAssertEqual(replacementSnapshot.paneTarget.scope?.binding, replacement)
             XCTAssertTrue(replacementSnapshot.presentation.workingRows.isEmpty)
             XCTAssertTrue(replacementSnapshot.presentation.visibleRows.isEmpty)
@@ -1460,15 +1395,15 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
             await fixture.gate.waitUntilEntered()
             let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
             let firstLoad = try XCTUnwrap(session.persistedLoadTask)
-            let heldAttempt = try XCTUnwrap(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID])
+            let heldAttempt = try XCTUnwrap(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt)
             let localItem = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Sent while restoring")
             session.appendItem(localItem)
-            let attemptAfterAppend = fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]
+            let attemptAfterAppend = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt
             fixture.viewModel.cancelPersistedLoad(for: session)
-            let attemptAfterCancel = fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]
+            let attemptAfterCancel = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt
             await fixture.gate.open()
             await firstLoad.value
-            let attemptAfterUnwind = fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]
+            let attemptAfterUnwind = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt
             let entriesAfterUnwind = await fixture.gate.entries
             XCTAssertEqual(
                 attemptAfterUnwind?.attemptID,
@@ -1480,12 +1415,12 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
                     + "liveTask=\(session.persistedLoadTask != nil) entries=\(entriesAfterUnwind)"
             )
             await fixture.gate.rearm()
-            let settledPhase = fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID]?.phase
+            let settledPhase = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase
             if case .settled(_, .cancelled) = settledPhase {} else {
                 let recordAttemptID: UUID? = if case let .loading(attempt) = settledPhase { attempt.attemptID } else { nil }
                 XCTFail(
                     "precondition: cancelled load settled; recordLoadingAttempt=\(String(describing: recordAttemptID)) "
-                        + "currentAttempt=\(String(describing: fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID)) "
+                        + "currentAttempt=\(String(describing: fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID)) "
                         + "pendingLoadTask=\(session.persistedLoadTask != nil) "
                         + "pane=\(fixture.viewModel.ui.transcript.snapshot.panePresentation) "
                         + "presentedRows=\(fixture.viewModel.activeTranscriptPresentation.workingRows.map(\.id)) "
@@ -1564,7 +1499,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             fixture.viewModel.setAgentModeActive(true)
             await fixture.gate.waitUntilEntered()
             let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
-            let heldAttempt = try XCTUnwrap(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID])
+            let heldAttempt = try XCTUnwrap(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt)
             let localItem = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Sent while restoring")
             session.appendItem(localItem)
             fixture.viewModel.cancelPersistedLoad(for: session)
@@ -1573,7 +1508,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             _ = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
 
             XCTAssertEqual(
-                fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID,
+                fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID,
                 heldAttempt.attemptID,
                 "no successor attempt minted while the current attempt unwinds"
             )
@@ -1601,7 +1536,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             await fixture.gate.waitUntilEntered()
             let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
             let cancelledLoad = try XCTUnwrap(session.persistedLoadTask)
-            let heldAttempt = try XCTUnwrap(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID])
+            let heldAttempt = try XCTUnwrap(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt)
             let localItem = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Sent while restoring")
             session.appendItem(localItem)
             fixture.viewModel.cancelPersistedLoad(for: session)
@@ -1612,7 +1547,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             _ = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
 
             XCTAssertEqual(
-                fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID,
+                fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID,
                 heldAttempt.attemptID,
                 "no automatic successor after the cancelled attempt settled"
             )
@@ -1828,7 +1763,7 @@ extension AgentTranscriptRestorationLifecycleTests {
 extension AgentTranscriptRestorationLifecycleTests {
     /// §4.2/§4.4 rows 4–5: for a genuinely unbound selected tab, unresolved discovery of the current
     /// workspace is restoring; settling that discovery publishes settled-unbound welcome.
-    func testUnboundSelectedTabRestoresWhileDiscoveryPendingThenWelcome() async throws {
+    func testUnboundSelectedTabResolvesDiscoveryThenWelcome() async throws {
         try await withSavedSelectedTab(bound: false) { fixture in
             let workspaceID = try XCTUnwrap(fixture.manager.activeWorkspace?.id)
             XCTAssertNil(fixture.manager.activeAgentSessionID(forTabID: fixture.tabID), "no saved binding")
@@ -1842,7 +1777,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertTrue(fixture.viewModel.agentSessionLinkDiscoveryState.isComplete, "switch epoch settled")
 
             let epoch = fixture.viewModel.beginAgentSessionLinkDiscoveryEpoch(workspaceID: workspaceID)
-            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .restoring)
+            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .resolving)
 
             fixture.viewModel.completeAgentSessionLinkDiscoveryEpoch(epoch)
             XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .welcome)
@@ -1916,7 +1851,7 @@ extension AgentTranscriptRestorationLifecycleTests {
 @MainActor
 extension AgentTranscriptRestorationLifecycleTests {
     /// §4.4 row 1/§4.5: after a real canonical rebind to another saved session, the previous
-    /// incarnation's rows are not presented for the new scope, which restores until its own attempt.
+    /// incarnation's rows are not shown while the new scope awaits its own attempt.
     func testRebindDoesNotPresentPreviousIncarnationRows() async throws {
         try await withSavedSelectedTab { fixture in
             let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
@@ -1948,7 +1883,7 @@ extension AgentTranscriptRestorationLifecycleTests {
 
             let presentedIDs = fixture.viewModel.ui.transcript.snapshot.presentation.workingRows.map(\.id)
             XCTAssertFalse(presentedIDs.contains(oldItemID), "previous incarnation rows not presented")
-            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .restoring)
+            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .resolving)
         }
     }
 }
@@ -1977,7 +1912,7 @@ extension AgentTranscriptRestorationLifecycleTests {
 
             XCTAssertEqual(result, .started)
             XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .restoring)
-            XCTAssertNotEqual(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID, retry.attemptID)
+            XCTAssertNotEqual(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID, retry.attemptID)
             XCTAssertTrue(fixture.viewModel.sessions[fixture.tabID] === session, "same session object")
             XCTAssertEqual(session.persistentSessionBindingIdentity, bindingBefore, "binding unchanged")
             XCTAssertEqual(session.sourceItemsRevision, revisionBefore, "source items unchanged")
@@ -2014,9 +1949,9 @@ extension AgentTranscriptRestorationLifecycleTests {
             let (session, retry) = try await settleMissing(fixture)
 
             XCTAssertEqual(fixture.viewModel.retryTranscriptRestoration(retry), .started)
-            let admitted = fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID
+            let admitted = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID
             XCTAssertEqual(fixture.viewModel.retryTranscriptRestoration(retry), .alreadyLoading)
-            XCTAssertEqual(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID, admitted, "one admission")
+            XCTAssertEqual(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID, admitted, "one admission")
             await fixture.gate.waitUntilEntered(count: 2)
             await session.persistedLoadTask?.value
 
@@ -2099,7 +2034,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             )
 
             XCTAssertEqual(fixture.viewModel.retryTranscriptRestoration(wrongOwner), .stale)
-            XCTAssertEqual(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID, retry.attemptID, "nothing admitted")
+            XCTAssertEqual(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID, retry.attemptID, "nothing admitted")
         }
     }
 }
@@ -2113,16 +2048,16 @@ extension AgentTranscriptRestorationLifecycleTests {
             let (session, retry) = try await settleMissing(fixture)
             await fixture.gate.rearm()
             XCTAssertEqual(fixture.viewModel.retryTranscriptRestoration(retry), .started)
-            let replacementID = try XCTUnwrap(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID)
+            let replacementID = try XCTUnwrap(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID)
 
             await fixture.gate.waitUntilEntered(count: 2)
             let producer = try XCTUnwrap(session.persistedLoadTask, "actual prepared producer")
-            XCTAssertEqual(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID, replacementID)
+            XCTAssertEqual(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID, replacementID)
             XCTAssertEqual(session.qualifiedRestorationReadiness.terminalFailure, .missingPayload, "proof unchanged")
             await fixture.gate.open()
             await producer.value
 
-            let settled = fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID]?.phase
+            let settled = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase
             guard case let .settled(attempt, .missingPayload) = settled else {
                 return XCTFail("expected settled missing, got \(String(describing: settled))")
             }
@@ -2719,8 +2654,8 @@ extension AgentTranscriptRestorationLifecycleTests {
 
             let entries = await fixture.gate.entries
             XCTAssertEqual(entries, 1, "only the cancelled attempt reached the gate")
-            XCTAssertNotEqual(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.scope.binding?.sessionID, fixture.sessionID)
-            XCTAssertEqual(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.scope.binding?.sessionID, reboundSessionID, "changed incarnation admitted its own load")
+            XCTAssertNotEqual(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.scope.binding?.sessionID, fixture.sessionID)
+            XCTAssertEqual(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.scope.binding?.sessionID, reboundSessionID, "changed incarnation admitted its own load")
         }
     }
 }
@@ -2748,12 +2683,12 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertNil(session.qualifiedRestorationReadiness.terminalFailure, "precondition: no proof from cancellation")
 
             XCTAssertEqual(fixture.viewModel.retryTranscriptRestoration(retry), .started)
-            let replacementID = try XCTUnwrap(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID]?.attemptID)
+            let replacementID = try XCTUnwrap(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt?.attemptID)
             XCTAssertNotEqual(replacementID, retry.attemptID)
             await fixture.gate.waitUntilEntered(count: 2)
             await session.persistedLoadTask?.value
 
-            let settled = fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID]?.phase
+            let settled = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase
             guard case let .settled(attempt, .missingPayload) = settled else {
                 return XCTFail("expected settled missing, got \(String(describing: settled))")
             }
@@ -2804,7 +2739,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertNotEqual(fixture.viewModel.sessionIndexOwner?.workspaceID, incoming.id, "no owner installed yet")
             XCTAssertNil(fixture.viewModel.sessions[incomingTabID], "observer created no session/load")
             XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.paneTarget.owner, .awaitingOwner(workspaceID: incoming.id))
-            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .restoring)
+            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .resolving)
 
             await switchGate.open()
             _ = await switchTask.value
@@ -3111,13 +3046,12 @@ extension AgentTranscriptRestorationLifecycleTests {
             await fixture.gate.open()
             await loadTask.value
             await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
-            XCTAssertNotNil(fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID], "precondition: record")
-            XCTAssertNotNil(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID], "precondition: attempt")
+            XCTAssertNotNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID), "precondition: record")
+            XCTAssertNotNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt, "precondition: attempt")
 
             await fixture.viewModel.prepareForWindowClose()
 
-            XCTAssertTrue(fixture.viewModel.transcriptPresentationRecordsByTabID.isEmpty, "records dropped")
-            XCTAssertTrue(fixture.viewModel.persistedLoadAttemptByTabID.isEmpty, "attempts dropped")
+            XCTAssertTrue(fixture.viewModel.transcriptRestoration.records.isEmpty, "records dropped")
         }
     }
 }
@@ -3134,7 +3068,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             await fixture.gate.open()
             await loadTask.value
             await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
-            XCTAssertNotNil(fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID], "precondition: record")
+            XCTAssertNotNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID), "precondition: record")
 
             let otherTabID = UUID()
             let other = WorkspaceModel(
@@ -3150,8 +3084,8 @@ extension AgentTranscriptRestorationLifecycleTests {
             await fixture.viewModel.handleWorkspaceSwitch(other)
 
             XCTAssertNil(fixture.viewModel.sessions[fixture.tabID], "precondition: session discarded")
-            XCTAssertNil(fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID], "discarded record dropped")
-            XCTAssertNil(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID], "discarded attempt dropped")
+            XCTAssertNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID), "discarded record dropped")
+            XCTAssertNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt, "discarded attempt dropped")
         }
     }
 }
@@ -3168,7 +3102,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             await fixture.gate.open()
             await loadTask.value
             await fixture.completions.wait(tabID: fixture.tabID, generation: activationGeneration)
-            XCTAssertNotNil(fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID], "precondition: record")
+            XCTAssertNotNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID), "precondition: record")
 
             var workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
             workspace.composeTabs.removeAll { $0.id == fixture.tabID }
@@ -3177,8 +3111,8 @@ extension AgentTranscriptRestorationLifecycleTests {
             _ = await fixture.viewModel.handleComposeTabsDidRemove([fixture.tabID], reason: .close, workspaceID: workspace.id)
 
             XCTAssertNil(fixture.viewModel.sessions[fixture.tabID], "precondition: session removed")
-            XCTAssertNil(fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID], "record dropped")
-            XCTAssertNil(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID], "attempt dropped")
+            XCTAssertNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID), "record dropped")
+            XCTAssertNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt, "attempt dropped")
         }
     }
 }
@@ -4315,7 +4249,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             XCTAssertEqual(fixture.viewModel.retryTranscriptRestoration(retry), .started)
             try await AsyncTestWait.waitUntil("explicit retry settles when Attempt.capture returns nil") {
                 await MainActor.run {
-                    guard case .settled(_, .cancelled)? = fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID]?.phase else {
+                    guard case .settled(_, .cancelled)? = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase else {
                         return false
                     }
                     return true
@@ -4411,10 +4345,9 @@ extension AgentTranscriptRestorationLifecycleTests {
                 return XCTFail("expected terminal loadFailed on workspace mismatch, got \(session.qualifiedRestorationReadiness)")
             }
             XCTAssertNotEqual(session.operationAdmissionFailureMessage, AgentTabSession.loadingAdmissionFailureMessage)
-            XCTAssertNotEqual(
-                fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID]?.phase,
-                fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID].map(AgentSessionPresentationRecord.Phase.loading)
-            )
+            if case .loading? = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase {
+                XCTFail("The workspace mismatch left the transcript load pending")
+            }
         }
     }
 
@@ -4540,7 +4473,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             let session = fixture.viewModel.session(for: fixture.tabID)
             session.recordRestorationInterrupted()
             XCTAssertTrue(session.qualifiedRestorationReadiness.isInterrupted)
-            XCTAssertNil(fixture.viewModel.persistedLoadAttemptByTabID[fixture.tabID])
+            XCTAssertNil(fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.attempt)
             await fixture.gate.open()
 
             let ensured = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
@@ -4574,7 +4507,7 @@ extension AgentTranscriptRestorationLifecycleTests {
             await loadTask.value
             XCTAssertTrue(session.qualifiedRestorationReadiness.isAuthoritative)
             XCTAssertEqual(session.items.map(\.text), ["Prepared transcript"])
-            guard case .settled(_, .payloadApplied)? = fixture.viewModel.transcriptPresentationRecordsByTabID[fixture.tabID]?.phase else {
+            guard case .settled(_, .payloadApplied)? = fixture.viewModel.transcriptRestoration.record(for: fixture.tabID)?.phase else {
                 return XCTFail("Expected the pane to settle using the current restoration proof")
             }
         }

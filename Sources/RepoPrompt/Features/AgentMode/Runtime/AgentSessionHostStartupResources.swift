@@ -82,8 +82,8 @@ final class AgentSessionHostStartupResources {
         selection = tab.selection
         worktreeBindings = session.worktreeBindings
         promptText = tab.promptText
-        workspacePaths = lease.snapshot.document.metadata.canonicalLoadableRepoPaths
-        workspace = AgentRunWorkspaceInput(fallbackWorkspacePath: workspacePaths.first)
+        workspacePaths = lease.projectPaths
+        workspace = try AgentRunWorkspaceInput(fallbackWorkspacePath: lease.executionDirectory(for: worktreeBindings))
     }
 
     /// Command admission never substitutes for the independent activation/resource receipt.

@@ -5229,7 +5229,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
                 }
                 let command = try writer.admitCommand().get()
-                let capture = try await host.captureStartupResources(for: command, rootIDs: [])
+                let capture = try await host.captureStartupResources(for: command)
                 let valid = await capture.validate()
                 XCTAssertTrue(valid)
                 let intruder = AgentTabSession(tabID: tab.id)
@@ -5245,7 +5245,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertEqual(restored.disposition, .applied)
                 let superseded = await capture.validate()
                 XCTAssertFalse(superseded, "A stale capture cannot become current again through matching bytes")
-                let current = try await host.captureStartupResources(for: command, rootIDs: [])
+                let current = try await host.captureStartupResources(for: command)
                 let currentIsValid = await current.validate()
                 XCTAssertTrue(currentIsValid)
                 XCTAssertNil(writer.session.activeRunOwnership)

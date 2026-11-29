@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// A retained join/recovery obligation over the existing scope, not a run or writer store.
@@ -29,16 +30,15 @@ final class AgentSessionHostDrainRuntime {
             })
         }
 
-        /// Reuses the link owner's receipts, including objects removed from the live census.
-        static func managedInput(_ links: AgentSessionLinkExecutionRuntime) -> Self {
+        static func messageInput(_ scope: AgentSessionRuntimeStore.Scope) -> Self {
             .init(hasPending: { session in
-                links.pendingInputEffects.values.contains { $0.sessionIdentity == ObjectIdentifier(session) }
+                scope.messageDelivery.hasPending(for: ObjectIdentifier(session))
             }, drain: { session in
-                await links.drainPendingInputEffects(for: session)
+                await scope.messageDelivery.drain(for: ObjectIdentifier(session))
             }, hasPendingInScope: {
-                !links.pendingInputEffects.isEmpty
+                scope.messageDelivery.hasPending()
             }, drainScope: {
-                await links.drainPendingInputEffects(for: nil)
+                await scope.messageDelivery.drain()
             })
         }
     }

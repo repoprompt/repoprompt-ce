@@ -397,15 +397,26 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         replacement.activeComposerSubmitAttempt = nil
     }
 
-    func testLocalUnboundClaimSurvivesItsFirstBindingWithoutMintingRemoteAuthority() {
+    func testLocalUnboundClaimFollowsOnlyItsAdmittedCreationWriter() throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let session = AgentTabSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
-        session.hasLoadedPersistedState = true
-        guard case let .claimed(claim) = scope.submissions.claim(attempt(firstSendTarget(session))) else { return XCTFail("Expected local claim") }
+        session.initializeUnboundConversation()
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(firstSendTarget(session))) else {
+            return XCTFail("Expected local claim")
+        }
         XCTAssertNil(claim.command)
-        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
+
+        let workspaceID = UUID()
+        let creation = AgentSessionCreationClaim(workspaceID: workspaceID)
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: creation.sessionID, workspaceID: workspaceID))
+        XCTAssertFalse(scope.submissions.isCurrent(claim), "Assigning a binding cannot transfer the pending input")
+
+        let handle = try XCTUnwrap(session.acceptFreshCreation(creation, workspaceID: workspaceID))
+        let command = try scope.admit(session: session, expectedWorkspaceID: workspaceID, requirement: .creation(handle))
+        scope.submissions.bindFirstSendInPlace(claim, writer: command.writer)
         XCTAssertTrue(scope.submissions.isCurrent(claim))
+        XCTAssertThrowsError(try scope.admit(session: session), "Ordinary input still requires the first configured save")
         XCTAssertTrue(scope.submissions.release(claim))
     }
 }

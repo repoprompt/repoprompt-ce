@@ -86,6 +86,22 @@ The external target graph is intentionally stable at its boundary: the executabl
 
 `RepoPromptACPProviders` owns the existing ACP model registry, its derived Devin catalog, the Cursor and OpenCode launch resolvers and probe coordination, neutral launch values, configuration, and the existing Cursor, Grok and OpenCode polling services, including OpenCode's demand-scoped observation queue. App composition supplies persistence and invalidation operations, environment filtering, telemetry, and the controller-backed discovery client; it remains the authority for those effects. It also owns ACP provider run/session contracts, shared event normalization and the OpenCode ACP provider and event normalizer. App composition supplies the existing tool-name authority and OpenCode overlay preparation; controller lifecycle and physical workspace effects stay app-side. It depends on AIContracts, DomainRuntime, Foundation and Process, not RepoPromptApp.
 
+`RepoPromptAgentRuntime` owns session incarnation, input routing, message delivery, and run
+settlement. `AgentSessionMessageDelivery` orders transcript publication and provider queue handoff.
+The macOS host supplies the exact writer, prepared provider payload, Stop fence, and persistence
+operations. Its provider tasks remain tracked by originating session through window detachment
+and retirement. The composer issues Send and observes the result. The runtime restores unsent
+input only while its original recovery receipt still applies, and records uncertain delivery for
+review when a provider write may have occurred.
+
+New Session opens an unbound editor. A first Send from that editor supplies the draft carrier to
+the originating host. The host publishes the carrier, commits the configured payload, and retains
+the same writer through dispatch. The accepted input owns this work across changes in presentation.
+
+The host's workspace receipt carries canonical chat and storage identity separately from project
+file authority. An unavailable folder allows a plain conversation in a private temporary working
+directory. File tools and worktree operations still require the exact project catalog lease.
+
 `RepoPromptProviderQuota` is an internal, Foundation-only owner with no first-party target dependencies. It owns provider/account/window quota facts, pure mapping and presentation, injected acquisition ports/coordinators, and cached advisory signals. Concrete HTTP, credential access, and app-server adapters remain in the app's `Infrastructure/AI/Providers/` owners; composition stays in `App/ProviderQuotaRuntime.swift`. Settings projections depend on the quota owner, not the generic MCP runtime. Acquisition consent and presentation preferences are independent. Router policy is not part of this quota module, and cached lookup never acquires data.
 
 The legacy top-level layer buckets under `Sources/RepoPrompt` have been pruned and must not be recreated:
