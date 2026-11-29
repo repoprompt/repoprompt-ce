@@ -19,6 +19,11 @@ struct AgentPersistentBindingTransitionToken: Equatable {
     }
 }
 
+struct AgentPersistedHydrationCommitToken: Equatable {
+    let transition: AgentPersistentBindingTransitionToken
+    let requestedSessionID: UUID
+}
+
 /// Reads and commits persisted payloads for an exact runtime incarnation. Optional display
 /// updates pass through the presentation owner; no attached UI is needed to earn readiness.
 @MainActor

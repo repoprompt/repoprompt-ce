@@ -16,13 +16,8 @@ extension AgentModeViewModel {
     }
 
     private func autoWorkflowSessionIsInitial(_ session: TabSession) -> Bool {
-        // Empty/unhydrated saved transcripts are not evidence of a new session. Require
-        // current fresh-creation provenance as well as the actual provider/turn state.
-        guard let record = transcriptPresentationRecordsByTabID[session.tabID],
-              record.origin == .fresh,
-              record.scope.sessionIdentity == ObjectIdentifier(session),
-              record.scope.binding == session.persistentSessionBindingIdentity,
-              record.scope.bindingTransitionGeneration == session.bindingTransitionGeneration,
+        guard sessions[session.tabID] === session,
+              session.localConversationOrigin != nil,
               session.hasLoadedPersistedState,
               session.providerSessionID == nil,
               session.codexConversationID == nil,

@@ -2383,6 +2383,8 @@ struct AgentModeChatDetailView: View {
             emptyStateView
         case .restoring:
             restoringPaneView
+        case .resolving, .sendingFirstMessage:
+            EmptyView()
         case let .unavailable(reason, retry):
             unavailablePaneView(reason: reason, retry: retry)
         case let .workspaceActivationFailed(owner):

@@ -4,7 +4,9 @@ import Foundation
 enum AgentTranscriptPanePresentation: Equatable {
     case transcript
     case runningOrWaiting
+    case resolving
     case restoring
+    case sendingFirstMessage
     case welcome
     case unavailable(UnavailableReason, retry: AgentTranscriptRetryTarget?)
     case workspaceActivationFailed(AgentWorkspaceSessionIndexStore.SessionIndexOwner)
@@ -42,73 +44,114 @@ enum AgentTranscriptPanePresentation: Equatable {
     struct Input: Equatable {
         let target: AgentTranscriptPaneTarget
         let content: AgentTranscriptPaneContentFacts?
+        let localConversation: LocalConversation?
         /// Scope of the session with a current run or pending interaction.
         let liveRunScope: AgentSessionPresentationScope?
         /// Current activation's workspace/binding discovery has not completed.
         let isDiscoveryPending: Bool
-        /// The persisted-load attempt the owner currently considers live or latest for this scope.
-        let currentAttemptID: UUID?
         let record: AgentSessionPresentationRecord?
     }
 
-    /// Pure classifier: no I/O, tasks, clocks or mutable authority.
-    static func resolve(_ input: Input) -> AgentTranscriptPanePresentation? {
-        if case let .activationFailed(owner) = input.target.owner {
-            return .workspaceActivationFailed(owner)
+    struct LocalConversation: Equatable {
+        let scope: AgentSessionPresentationScope
+        let origin: AgentTabSession.LocalConversationOrigin
+        let isSendingFirstMessage: Bool
+    }
+
+    private struct Restoration {
+        let pane: AgentTranscriptPanePresentation
+        let settlement: AgentSelectedRestorationSettlement
+
+        init(_ pane: AgentTranscriptPanePresentation, _ settlement: AgentSelectedRestorationSettlement = .pending) {
+            self.pane = pane
+            self.settlement = settlement
         }
-        let scope = input.target.scope
-        if let scope, scope.tabID != input.target.tabID {
-            return nil
+    }
+
+    /// The pane and sidebar consume the same qualified history outcome. Live content
+    /// can cover that outcome without making a pending restore settle.
+    static func resolve(_ input: Input) -> AgentTranscriptPanePresentation {
+        if case let .activationFailed(owner) = input.target.owner { return .workspaceActivationFailed(owner) }
+        if let scope = currentScope(input.target) {
+            if input.content?.canPresentExistingTranscript(for: input.target) == true { return .transcript }
+            if input.liveRunScope == scope { return .runningOrWaiting }
         }
-        // A materialized scope is current only under the installed owner it names; awaiting-owner and
-        // no-workspace targets authorize no scope (outgoing or same-workspace replacement).
-        if let scope {
-            guard case let .owner(owner) = input.target.owner, scope.owner == owner else { return nil }
+        return restoration(for: input).pane
+    }
+
+    static func restorationSettlement(_ input: Input) -> AgentSelectedRestorationSettlement {
+        restoration(for: input).settlement
+    }
+
+    private static func currentScope(_ target: AgentTranscriptPaneTarget) -> AgentSessionPresentationScope? {
+        guard let scope = target.scope, scope.tabID == target.tabID,
+              case let .owner(owner) = target.owner, owner == scope.owner
+        else { return nil }
+        return scope
+    }
+
+    private static func restoration(for input: Input) -> Restoration {
+        let target = input.target
+        switch target.owner {
+        case let .activationFailed(owner):
+            return .init(.workspaceActivationFailed(owner), .settled(.workspaceUnavailable))
+        case .settledUnowned(_, true):
+            return .init(.unavailable(.workspaceUnavailable, retry: nil), .settled(.workspaceUnavailable))
+        case .settledUnowned(_, false):
+            return .init(.welcome, .settled(.workspaceUnavailable))
+        case .awaitingOwner:
+            return .init(.resolving)
+        case .noWorkspace:
+            return .init(target.scope == nil ? .welcome : .resolving)
+        case .owner:
+            break
         }
-        if let content = input.content, content.canPresentExistingTranscript(for: input.target) {
-            return .transcript
+
+        guard let scope = currentScope(target) else {
+            guard target.scope == nil else { return .init(.resolving) }
+            let pane: AgentTranscriptPanePresentation = input.isDiscoveryPending ? .resolving : .welcome
+            return .init(pane, target.tabID == nil ? .settled(.noSelection) : .pending)
         }
-        if let runScope = input.liveRunScope, runScope == scope {
-            return .runningOrWaiting
+        if let local = input.localConversation, local.scope == scope,
+           local.origin != .unbound || !input.isDiscoveryPending
+        {
+            return .init(local.isSendingFirstMessage ? .sendingFirstMessage : .welcome, .settled(.fresh))
         }
-        if input.isDiscoveryPending {
-            return .restoring
+        let record = input.record.flatMap { $0.scope == scope ? $0 : nil }
+        guard !input.isDiscoveryPending else { return .init(.resolving) }
+        guard let record else {
+            if input.record == nil, scope.binding == nil { return .init(.welcome, .settled(.unbound)) }
+            return .init(.resolving)
         }
-        if case .awaitingOwner = input.target.owner {
-            return .restoring
+        return savedHistory(record.phase, scope: scope, input: input)
+    }
+
+    private static func savedHistory(
+        _ phase: AgentSessionPresentationRecord.Phase,
+        scope: AgentSessionPresentationScope,
+        input: Input
+    ) -> Restoration {
+        func projected(_ reason: AgentSelectedRestorationSettlement.Reason) -> Restoration {
+            input.content?.scope == scope ? .init(.welcome, .settled(reason)) : .init(.restoring)
         }
-        if case .settledUnowned(_, hasSelectedSavedBinding: true) = input.target.owner {
-            return .unavailable(.workspaceUnavailable, retry: nil)
-        }
-        guard let record = input.record else { return scope?.binding == nil ? .welcome : nil }
-        guard record.scope == scope else { return nil }
-        guard record.origin == .saved else { return .welcome }
-        /// Load evidence is the full qualified attempt for this scope, not only its UUID.
-        func isCurrent(_ attempt: AgentPersistedLoadAttempt) -> Bool {
-            attempt.attemptID == input.currentAttemptID && attempt.scope == scope
-        }
-        switch record.phase {
+
+        switch phase {
         case .notStarted:
-            return .restoring
-        case .settledLocal:
-            return input.content?.scope == scope ? .welcome : .restoring
+            return .init(.restoring)
         case let .loading(attempt):
-            return isCurrent(attempt) ? .restoring : nil
+            return .init(attempt.scope == scope ? .restoring : .resolving)
         case let .settled(attempt, exit):
-            guard isCurrent(attempt) else { return nil }
+            guard attempt.scope == scope else { return .init(.resolving) }
             let retry = AgentTranscriptRetryTarget(
-                target: input.target,
-                attemptID: attempt.attemptID,
-                sourceItemsRevision: attempt.sourceItemsRevision
+                target: input.target, attemptID: attempt.attemptID, sourceItemsRevision: attempt.sourceItemsRevision
             )
             switch exit {
-            case .payloadApplied, .sourceRevisionSuperseded:
-                // Intentional emptiness only once this scope's projection has committed.
-                return input.content?.scope == scope ? .welcome : .restoring
-            case .missingPayload: return .unavailable(.missing, retry: retry)
-            case .loadFailed: return .unavailable(.loadFailed, retry: retry)
-            case .cancelled: return .unavailable(.interrupted, retry: retry)
-            case .persistenceSuppressed: return .unavailable(.persistenceSuppressed, retry: nil)
+            case .payloadApplied: return projected(.payloadApplied)
+            case .sourceRevisionSuperseded: return projected(.localStateReclassified)
+            case .missingPayload: return .init(.unavailable(.missing, retry: retry), .settled(.missing))
+            case .loadFailed: return .init(.unavailable(.loadFailed, retry: retry), .settled(.loadFailed))
+            case .cancelled: return .init(.unavailable(.interrupted, retry: retry), .settled(.interrupted))
+            case .persistenceSuppressed: return .init(.unavailable(.persistenceSuppressed, retry: nil), .settled(.persistenceSuppressed))
             }
         }
     }

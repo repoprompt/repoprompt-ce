@@ -1596,6 +1596,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget?.tabID == createdTabID
         }
         let createdSession = try XCTUnwrap(agent.sessions[createdTabID])
+        XCTAssertEqual(agent.ui.transcript.snapshot.panePresentation, .welcome)
         XCTAssertNil(createdSession.activeAgentSessionID, "Opening the editor needs no provisional Agent session")
         XCTAssertFalse(createdSession.hasSentFirstMessage)
         XCTAssertTrue(createdSession.items.isEmpty)
@@ -1612,12 +1613,33 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             id: UUID(), target: freshSendTarget, inputRevision: 0,
             noticeRevision: 0, rawDraftSnapshot: freshPrompt
         )
+        let creationSaveGate = AutoWakeCatalogAuthorityGate()
+        defer { Task { await creationSaveGate.open() } }
+        var reachedConfiguredSave = false
+        recoveredHost.scope.persistence.test_afterConfiguredCreationAcknowledgement = { _ in
+            reachedConfiguredSave = true
+            _ = await creationSaveGate.requirement()
+        }
+        var frames: [AgentTranscriptPanePresentation] = []
+        let snapshots = agent.ui.transcript.$snapshot.sink { snapshot in
+            if snapshot.currentTabID == createdTabID { frames.append(snapshot.panePresentation) }
+        }
         guard case let .accepted(send) = agent.enqueuePresentedComposerInput(
             attempt, text: freshPrompt, active: true, presentationStore: agent.ui.composer
         ) else { return XCTFail("A newly opened composer must accept Send immediately") }
         XCTAssertNil(agent.composerSubmitDisabledReason(tabID: createdTabID, session: createdSession))
+        try await AsyncTestWait.waitUntil("the first configured save commits", timeout: 10) { reachedConfiguredSave }
+        XCTAssertEqual(createdSession.localConversationOrigin, .createdBinding)
+        XCTAssertTrue(agent.autoWorkflowIsEligible(session: createdSession, text: freshPrompt))
+        agent.syncTranscriptUIState()
+        XCTAssertEqual(agent.ui.transcript.snapshot.panePresentation, .sendingFirstMessage)
+        XCTAssertEqual(agent.selectedRestorationSettlement(), .settled(.fresh))
+        await creationSaveGate.open()
         let freshSubmit = await send.value
         XCTAssertEqual(freshSubmit, .submitted)
+        withExtendedLifetime(snapshots) {
+            XCTAssertFalse(frames.contains(.restoring), "New session published \(frames)")
+        }
         try await AsyncTestWait.waitUntil("launch fresh post-recovery ACP attempt") {
             createdSession.agentTask != nil && createdSession.runID != nil && createdSession.acpController != nil
         }
@@ -3266,7 +3288,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 let original = try XCTUnwrap(captured)
                 let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: original.document.documentBytes)
                 draft = try XCTUnwrap(workspace.composeTabs.first { $0.id == session.tabID })
-                session.isUnsentForegroundComposer = true
+                session.initializeUnboundConversation(isForegroundDraft: true)
             } else {
                 draft = nil
             }

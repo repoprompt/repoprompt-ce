@@ -125,7 +125,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private var sessionActivationGeneration: Int = 0
+    private(set) var sessionActivationGeneration: Int = 0
     private(set) var workspaceSwitchInFlight = false
 
     /// Working-thread rows for the active tab. This is the bounded equilibrium view.
@@ -1619,7 +1619,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         func test_canCommitHydration(
             payloadSessionID: UUID,
-            token: PersistedHydrationCommitToken
+            token: AgentPersistedHydrationCommitToken
         ) -> Bool {
             payloadSessionID == token.requestedSessionID
                 && persistentBindingTransitionIsCurrent(token.transition)
@@ -4847,9 +4847,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         // Window teardown drops ephemeral presentation state; late producers find no current attempt.
-        transcriptPresentationRecordsByTabID.removeAll()
-        persistedLoadAttemptByTabID.removeAll()
-        persistedLoadProducerByTabID.removeAll()
+        transcriptRestoration.removeAll()
         liveActivationContinuation = nil
         activeTranscriptPresentationScope = nil
         codexCoordinator.stop()
@@ -5285,18 +5283,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 invalidateAsyncWork: false
             )
         }
-        newSession.hasLoadedPersistedState = newSession.activeAgentSessionID == nil
+        if newSession.activeAgentSessionID == nil {
+            newSession.initializeUnboundConversation()
+        }
         seedSortMetadataForUnhydratedSession(newSession, tabID: tabID)
         sessions[tabID] = newSession
-        // Creation provenance (§4.2): materializing an explicit existing binding starts saved; deliberately
-        // creating an unbound session starts fresh. Only for a real current scope; never mints an owner.
         if let scope = transcriptPresentationScope(for: newSession) {
-            transcriptPresentationRecordsByTabID[tabID] = explicitSessionID == nil
-                ? .init(scope: scope, origin: .fresh, phase: .settledLocal)
-                : .init(scope: scope, origin: .saved, phase: .notStarted)
-            if tabID == currentTabID, !isActiveUISyncSuppressed {
-                syncTranscriptUIState()
-            }
+            if explicitSessionID != nil { transcriptRestoration.expectSavedBinding(in: scope) }
+            if tabID == currentTabID, !isActiveUISyncSuppressed { syncTranscriptUIState() }
         }
         interactionRuntime.ensureApprovalSync(for: newSession)
         return newSession
@@ -5367,21 +5361,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func markSessionAsFreshlyCreated(_ session: TabSession) {
         guard case .creating = session.qualifiedRestorationReadiness else { return }
         cancelPersistedLoad(for: session)
-        // Fresh provenance is established by this creation transaction itself (§4.2). Only the live
-        // session object may touch its tab's ephemeral records; a stale object never does.
         let isLiveSession = sessions[session.tabID] === session
-        if isLiveSession {
-            persistedLoadAttemptByTabID.removeValue(forKey: session.tabID)
-            if let scope = transcriptPresentationScope(for: session) {
-                transcriptPresentationRecordsByTabID[session.tabID] = .init(scope: scope, origin: .fresh, phase: .settledLocal)
-            } else {
-                transcriptPresentationRecordsByTabID.removeValue(forKey: session.tabID)
-            }
-        }
+        if isLiveSession { transcriptRestoration.invalidateBinding(for: session.tabID) }
         defer {
-            if isLiveSession {
-                syncTranscriptUIState()
-            }
+            if isLiveSession { syncTranscriptUIState() }
         }
         session.hasLoadedPersistedState = true
         session.lastActivityAt = Date()
@@ -5613,8 +5596,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         // The previous incarnation's presentation evidence never describes the new scope (§4.1/§4.2).
         if sessions[session.tabID] === session {
-            transcriptPresentationRecordsByTabID.removeValue(forKey: session.tabID)
-            persistedLoadAttemptByTabID.removeValue(forKey: session.tabID)
+            transcriptRestoration.invalidateBinding(for: session.tabID)
             if !isActiveUISyncSuppressed {
                 syncTranscriptUIState()
             }
@@ -5718,28 +5700,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         guard let workspaceID = workspaceManager?.activeWorkspaceID else { return nil }
         let creation = AgentSessionCreationClaim(workspaceID: workspaceID)
-        // First-binding allocation preserves an explicitly established fresh origin of this live scope
-        // (§4.2); it never infers freshness from absence. One non-suspending transaction, one sync.
-        let isFreshBeforeAllocation: Bool = {
-            guard sessions[session.tabID] === session,
-                  let scope = transcriptPresentationScope(for: session),
-                  let record = transcriptPresentationRecordsByTabID[session.tabID]
-            else { return false }
-            return record.scope == scope && record.origin == .fresh
-        }()
         let binding = runtimeSessionStore.presentation.withActiveUISyncSuppressed {
-            let binding = installPersistentSessionBindingUpdatingInferredWorkspace(
+            installPersistentSessionBindingUpdatingInferredWorkspace(
                 sessionID: creation.sessionID,
                 on: session,
                 invalidateAsyncWork: true,
                 freshCreation: creation
             )
-            if isFreshBeforeAllocation, binding?.sessionID == creation.sessionID, sessions[session.tabID] === session,
-               let scope = transcriptPresentationScope(for: session)
-            {
-                transcriptPresentationRecordsByTabID[session.tabID] = .init(scope: scope, origin: .fresh, phase: .settledLocal)
-            }
-            return binding
         }
         syncTranscriptUIState()
         if let handle = creation.creationHandle {
@@ -6272,14 +6239,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return
         }
         let startRevision: Int
-        let hydrationToken: PersistedHydrationCommitToken?
+        let hydrationToken: AgentPersistedHydrationCommitToken?
         let hydration: AgentSessionHydrationRuntime.Attempt?
         let loadAttempt: AgentPersistedLoadAttempt?
         if let admittedAttempt {
             // Explicit Retry pre-admitted this attempt; adopt it (never mint twice) while still current.
-            guard persistedLoadAttemptByTabID[session.tabID] == admittedAttempt,
-                  case let .loading(recordAttempt)? = transcriptPresentationRecordsByTabID[session.tabID]?.phase,
-                  recordAttempt == admittedAttempt,
+            guard transcriptRestoration.record(for: session.tabID)?.phase == .loading(admittedAttempt),
                   admittedAttempt.scope == transcriptPresentationScope(for: session),
                   let commitToken = admittedAttempt.commitToken
             else { return }
@@ -6296,7 +6261,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         } else {
             startRevision = session.sourceItemsRevision
             hydrationToken = session.persistentSessionBindingIdentity.map {
-                PersistedHydrationCommitToken(
+                AgentPersistedHydrationCommitToken(
                     transition: session.persistentBindingTransitionToken(),
                     requestedSessionID: $0.sessionID
                 )
@@ -6327,19 +6292,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.persistedLoadTask = persistedLoadTask
         if let loadAttempt,
            sessions[session.tabID] === session,
-           persistedLoadAttemptByTabID[session.tabID] == loadAttempt,
            loadAttempt.scope == transcriptPresentationScope(for: session)
         {
-            persistedLoadProducerByTabID[session.tabID] = .init(attempt: loadAttempt, task: persistedLoadTask)
+            transcriptRestoration.trackProducer(persistedLoadTask, attempt: loadAttempt)
         }
         defer {
             // Attempt-owned cleanup: never clear a successor's task or producer entry (§4.3).
             if session.persistedLoadTask == persistedLoadTask {
                 session.persistedLoadTask = nil
             }
-            if persistedLoadProducerByTabID[session.tabID]?.task == persistedLoadTask {
-                persistedLoadProducerByTabID.removeValue(forKey: session.tabID)
-            }
+            transcriptRestoration.finishProducer(persistedLoadTask, tabID: session.tabID)
         }
         Self.logCodexDebug(
             "[AgentModeVM][PersistedLoad] start tab=\(session.tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
@@ -6352,22 +6314,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     // MARK: - Transcript restoration presentation (§4.1)
 
-    /// Presentation-only lifecycle records, validated by full scope on every read.
-    private(set) var transcriptPresentationRecordsByTabID: [UUID: AgentSessionPresentationRecord] = [:]
-    /// The latest admitted persisted-load attempt per tab.
-    private(set) var persistedLoadAttemptByTabID: [UUID: AgentPersistedLoadAttempt] = [:]
-
-    /// Observation of the existing loader task paired with the attempt admitted alongside it.
-    private struct PersistedLoadProducer {
-        let attempt: AgentPersistedLoadAttempt
-        let task: Task<Void, Never>
-    }
-
-    private var persistedLoadProducerByTabID: [UUID: PersistedLoadProducer] = [:]
+    let transcriptRestoration = AgentTranscriptRestorationStore()
 
     /// The presentation scope whose committed projection `activeTranscriptPresentation` currently
     /// holds; attached at each publish boundary, never re-derived from the selected session (§4.1).
-    private var activeTranscriptPresentationScope: AgentSessionPresentationScope?
+    private(set) var activeTranscriptPresentationScope: AgentSessionPresentationScope?
 
     /// Projection ownership exists independently of classifier evidence. An unowned target
     /// authorizes no rows even though transcriptPaneInput deliberately supplies no content facts.
@@ -6423,13 +6374,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // The current continuation has not taken its first turn yet: it will start this target's load,
         // so a resume queued ahead of it joins rather than abandoning it (§4.5).
         guard session.persistedLoadTask != nil || session.hasLoadedPersistedState
-            || persistedLoadProducerByTabID[tabID] != nil
+            || transcriptRestoration.producer(for: tabID) != nil
         else { return true }
         guard let liveTask = session.persistedLoadTask,
-              let producer = persistedLoadProducerByTabID[tabID],
+              let producer = transcriptRestoration.producer(for: tabID),
               producer.task == liveTask,
               !liveTask.isCancelled,
-              persistedLoadAttemptByTabID[tabID] == producer.attempt
+              transcriptRestoration.record(for: tabID)?.attempt == producer.attempt
         else { return false }
         return producer.attempt.scope == transcriptPresentationScope(for: session)
     }
@@ -6437,14 +6388,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// The current attempt's own producer was cancelled for this same live scope and has not
     /// finished unwinding.
     private func isCurrentAttemptProducerUnwinding(_ session: TabSession) -> Bool {
-        guard let producer = persistedLoadProducerByTabID[session.tabID],
+        guard let producer = transcriptRestoration.producer(for: session.tabID),
               producer.task.isCancelled,
               sessions[session.tabID] === session,
-              persistedLoadAttemptByTabID[session.tabID] == producer.attempt,
-              let record = transcriptPresentationRecordsByTabID[session.tabID],
-              record.scope == producer.attempt.scope,
-              case let .loading(recordAttempt) = record.phase,
-              recordAttempt == producer.attempt
+              transcriptRestoration.record(for: session.tabID)?.phase == .loading(producer.attempt)
         else { return false }
         return producer.attempt.scope == transcriptPresentationScope(for: session)
     }
@@ -6459,7 +6406,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard let attempt,
               token.tabID == session.tabID,
               sessions[token.tabID] === session,
-              persistedLoadAttemptByTabID[session.tabID] == attempt,
+              transcriptRestoration.record(for: session.tabID)?.attempt == attempt,
               attempt.scope == transcriptPresentationScope(for: session),
               ObjectIdentifier(session) == token.sessionIdentity,
               session.persistentSessionBindingIdentity == token.binding,
@@ -6491,10 +6438,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               // The full current pane target: owner kind, tab, activation generation and scope.
               target.target == transcriptPaneInput(tabID: tabID, session: session).target,
               let scope = transcriptPresentationScope(for: session),
-              let record = transcriptPresentationRecordsByTabID[tabID],
-              record.scope == scope,
-              record.origin == .saved,
-              let current = persistedLoadAttemptByTabID[tabID]
+              let record = transcriptRestoration.record(for: tabID), record.scope == scope
         else { return .stale }
         // Safety is revalidated before any deduplication or admission.
         guard session.sourceItemsRevision == target.sourceItemsRevision,
@@ -6506,16 +6450,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               let binding = session.persistentSessionBindingIdentity
         else { return .notRetryable }
         switch record.phase {
-        case let .loading(attempt) where attempt == current && attempt.retriedAttemptID == target.attemptID:
+        case let .loading(attempt) where attempt.retriedAttemptID == target.attemptID:
             return .alreadyLoading
-        case let .settled(attempt, exit) where attempt == current && attempt.attemptID == target.attemptID:
+        case let .settled(attempt, exit) where attempt.attemptID == target.attemptID:
             guard exit == .missingPayload || exit == .loadFailed || exit == .cancelled else { return .notRetryable }
         default:
             return .stale
         }
         // Reset only the compatibility completion latch this admitted load needs.
         session.hasLoadedPersistedState = false
-        let commitToken = PersistedHydrationCommitToken(
+        let commitToken = AgentPersistedHydrationCommitToken(
             transition: session.persistentBindingTransitionToken(),
             requestedSessionID: binding.sessionID
         )
@@ -6534,22 +6478,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Admits a saved persisted-load attempt for the live session's current scope (§4.1/§4.3).
     private func admitSavedLoadAttempt(
         for session: TabSession,
-        commitToken: PersistedHydrationCommitToken,
+        commitToken: AgentPersistedHydrationCommitToken,
         sourceItemsRevision: Int,
         retriedAttemptID: UUID? = nil
     ) -> AgentPersistedLoadAttempt? {
         guard sessions[session.tabID] === session, let scope = transcriptPresentationScope(for: session) else {
             return nil
         }
-        let attempt = AgentPersistedLoadAttempt(
-            scope: scope,
-            attemptID: UUID(),
-            sourceItemsRevision: sourceItemsRevision,
-            commitToken: commitToken,
+        let attempt = transcriptRestoration.admit(
+            in: scope, commitToken: commitToken, sourceItemsRevision: sourceItemsRevision,
             retriedAttemptID: retriedAttemptID
         )
-        persistedLoadAttemptByTabID[session.tabID] = attempt
-        transcriptPresentationRecordsByTabID[session.tabID] = .init(scope: scope, origin: .saved, phase: .loading(attempt))
         syncTranscriptUIState()
         return attempt
     }
@@ -6571,11 +6510,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func currentCancelledSavedAttempt(_ session: TabSession) -> AgentPersistedLoadAttempt? {
         guard sessions[session.tabID] === session,
               !session.hasLoadedPersistedState,
-              let record = transcriptPresentationRecordsByTabID[session.tabID],
-              record.origin == .saved,
+              let record = transcriptRestoration.record(for: session.tabID),
               case let .settled(attempt, .cancelled) = record.phase,
-              persistedLoadAttemptByTabID[session.tabID] == attempt,
-              record.scope == attempt.scope,
               attempt.scope == transcriptPresentationScope(for: session)
         else { return nil }
         return attempt
@@ -6623,17 +6559,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Records a terminal exit for `attempt` only while it is still the tab's current attempt and its
     /// scope still describes the live session.
     private func settlePersistedLoadAttempt(_ attempt: AgentPersistedLoadAttempt?, exit: AgentPersistedLoadExit) {
-        guard let attempt, persistedLoadAttemptByTabID[attempt.scope.tabID] == attempt,
-              let record = transcriptPresentationRecordsByTabID[attempt.scope.tabID],
-              record.scope == attempt.scope,
-              let liveSession = sessions[attempt.scope.tabID],
-              transcriptPresentationScope(for: liveSession) == attempt.scope
+        guard let attempt, let liveSession = sessions[attempt.scope.tabID],
+              transcriptPresentationScope(for: liveSession) == attempt.scope,
+              transcriptRestoration.settle(attempt, exit: exit)
         else { return }
-        transcriptPresentationRecordsByTabID[attempt.scope.tabID] = .init(
-            scope: record.scope,
-            origin: record.origin,
-            phase: .settled(attempt, exit)
-        )
         syncTranscriptUIState()
     }
 
@@ -6645,53 +6574,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         #endif
         return AppLaunchConfiguration.current.suppressesAgentSessionPersistence
-    }
-
-    /// Selected-tab restoration settlement for the sidebar baseline join (§5.5), from the same records
-    /// and exits the pane classifies.
-    func selectedRestorationSettlement() -> AgentSelectedRestorationSettlement {
-        let input = transcriptPaneInput(tabID: currentTabID, session: activeSession)
-        if case .owner = input.target.owner, input.target.tabID == nil {
-            return .settled(.noSelection)
-        }
-        switch input.target.owner {
-        case .settledUnowned, .activationFailed:
-            return .settled(.workspaceUnavailable)
-        default:
-            break
-        }
-        if let record = input.record, record.scope == input.target.scope, record.origin == .fresh {
-            return .settled(.fresh)
-        }
-        guard !input.isDiscoveryPending, case .owner = input.target.owner, let scope = input.target.scope else {
-            return .pending
-        }
-        guard let record = input.record, record.scope == scope else {
-            // Completed discovery with no saved binding and no load record: nothing to restore.
-            return scope.binding == nil && input.record == nil ? .settled(.unbound) : .pending
-        }
-        let projectionCommitted = input.content?.scope == scope
-        switch record.phase {
-        case .settledLocal:
-            // Local state owns the scope; settle after its projection is reclassified.
-            return projectionCommitted ? .settled(.localStateReclassified) : .pending
-        case let .settled(attempt, exit) where attempt.attemptID == input.currentAttemptID:
-            switch exit {
-            case .missingPayload: return .settled(.missing)
-            case .loadFailed: return .settled(.loadFailed)
-            case .cancelled: return .settled(.interrupted)
-            case .persistenceSuppressed: return .settled(.persistenceSuppressed)
-            case .payloadApplied:
-                // Settled only once this scope's projection committed: the published content carries
-                // this exact scope (independent of display precedence).
-                return projectionCommitted ? .settled(.payloadApplied) : .pending
-            case .sourceRevisionSuperseded:
-                // Source supersession settles after the current local projection, not the discarded result.
-                return projectionCommitted ? .settled(.localStateReclassified) : .pending
-            }
-        default:
-            return .pending
-        }
     }
 
     /// Drives the sidebar join's selected side from the same pane facts (§5.5). Follows only the
@@ -6970,7 +6852,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private func transcriptPaneTargetOwner() -> AgentTranscriptPaneTarget.Owner {
+    func transcriptPaneTargetOwner() -> AgentTranscriptPaneTarget.Owner {
         if let owner = refusedWorkspaceActivationOwner {
             return .activationFailed(owner)
         }
@@ -6980,53 +6862,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .awaitingOwner(workspaceID: workspaceID)
         }
         return sessionIndexPresentationOwner()
-    }
-
-    func transcriptPaneInput(tabID: UUID?, session: TabSession?) -> AgentTranscriptPanePresentation.Input {
-        let paneOwner = transcriptPaneTargetOwner()
-        // Only the resolved installed owner authorizes session evidence (scope, content, run, record);
-        // awaiting-owner, settled-unowned and no-workspace targets carry none (§4.5).
-        let authorizedOwner: SessionIndexOwner? = if case let .owner(owner) = paneOwner {
-            owner
-        } else {
-            nil
-        }
-        let scope = authorizedOwner.flatMap { owner in
-            session.flatMap(transcriptPresentationScope(for:)).flatMap { $0.owner == owner ? $0 : nil }
-        }
-        let targetWorkspaceID: UUID? = switch paneOwner {
-        case let .owner(owner): owner.workspaceID
-        case let .activationFailed(owner): owner.workspaceID
-        case let .awaitingOwner(workspaceID): workspaceID
-        case .noWorkspace: nil
-        case let .settledUnowned(workspaceID, _): workspaceID
-        }
-        let discovery = agentSessionLinkDiscoveryState
-        let isDiscoveryPending = targetWorkspaceID != nil
-            && !discovery.isComplete
-            && discovery.epoch.workspaceID == targetWorkspaceID
-        let presentation = scopedActiveTranscriptPresentation(for: tabID)
-        let content = scope.flatMap { _ -> AgentTranscriptPaneContentFacts? in
-            guard presentation.tabID == tabID, let contentScope = activeTranscriptPresentationScope else { return nil }
-            return AgentTranscriptPaneContentFacts(
-                scope: contentScope,
-                hasUsableContent: !presentation.visibleRows.isEmpty || !presentation.workingRows.isEmpty,
-                hasArchivedHistory: !(session?.archivedTranscriptSnapshot.blocks.isEmpty ?? true)
-            )
-        }
-        return AgentTranscriptPanePresentation.Input(
-            target: AgentTranscriptPaneTarget(
-                owner: paneOwner,
-                tabID: tabID,
-                sessionActivationGeneration: sessionActivationGeneration,
-                scope: scope
-            ),
-            content: content,
-            liveRunScope: session.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
-            isDiscoveryPending: isDiscoveryPending,
-            currentAttemptID: authorizedOwner == nil ? nil : tabID.flatMap { persistedLoadAttemptByTabID[$0]?.attemptID },
-            record: authorizedOwner == nil ? nil : tabID.flatMap { transcriptPresentationRecordsByTabID[$0] }
-        )
     }
 
     private func isActivationTargetedPersistedHydration(for session: TabSession) -> Bool {
@@ -7052,7 +6887,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func performPersistedSessionLoad(
         for session: TabSession,
-        hydrationToken: PersistedHydrationCommitToken?,
+        hydrationToken: AgentPersistedHydrationCommitToken?,
         hydration: AgentSessionHydrationRuntime.Attempt?,
         startRevision: Int,
         attempt: AgentPersistedLoadAttempt? = nil
@@ -7232,7 +7067,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func applyPersistedHydration(
         _ payload: AgentSessionHydrationPayload,
         to session: TabSession,
-        token: PersistedHydrationCommitToken,
+        token: AgentPersistedHydrationCommitToken,
         hydration: AgentSessionHydrationRuntime.Attempt
     ) async -> Bool {
         guard hydration.writer.session === session, hydration.isCurrent,
@@ -7719,7 +7554,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound
         }
-        let hydrationToken = PersistedHydrationCommitToken(
+        let hydrationToken = AgentPersistedHydrationCommitToken(
             transition: session.persistentBindingTransitionToken(),
             requestedSessionID: binding.sessionID
         )
@@ -9629,8 +9464,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 creation.session.saveDebounceTask = nil
                 creation.session.cancelEphemeralRuntimeState()
                 sessions.removeValue(forKey: creation.session.tabID)
-                transcriptPresentationRecordsByTabID.removeValue(forKey: creation.session.tabID)
-                persistedLoadAttemptByTabID.removeValue(forKey: creation.session.tabID)
+                transcriptRestoration.removeTab(creation.session.tabID)
                 removePendingUIRefresh(for: creation.session.tabID)
             }
         }
@@ -13805,9 +13639,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             sessions.removeAll()
         }
         // Clear the departing presenter's projection, not the retained execution state.
-        transcriptPresentationRecordsByTabID.removeAll()
-        persistedLoadAttemptByTabID.removeAll()
-        persistedLoadProducerByTabID.removeAll()
+        transcriptRestoration.removeAll()
         activeTranscriptPresentationScope = nil
         if workspace == nil {
             workspaceSwitchInFlight = false
@@ -14623,9 +14455,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             {
                 sessions.removeValue(forKey: tabID)
                 // Tab removal drops that tab's ephemeral presentation state (§4.1).
-                transcriptPresentationRecordsByTabID.removeValue(forKey: tabID)
-                persistedLoadAttemptByTabID.removeValue(forKey: tabID)
-                persistedLoadProducerByTabID.removeValue(forKey: tabID)
+                transcriptRestoration.removeTab(tabID)
             }
         }
         // Drop any sidebar attention / observed run-state for tabs that are
@@ -19227,7 +19057,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             onBlankTabCreated: { [self] tab in
                 guard runtimeHost === host, sessions[tab.id] == nil else { return false }
                 let draft = makeSession(for: tab.id)
-                draft.isUnsentForegroundComposer = true
+                draft.initializeUnboundConversation(isForegroundDraft: true)
                 sessions[tab.id] = draft
                 return true
             }
