@@ -903,9 +903,16 @@ final class WorkspaceRootRetentionTests: XCTestCase {
 
         do {
             try await filesVM.loadFolder(at: dir, for: workspace, freshStart: false)
-            XCTFail("Conflicting loadFolder must fail with rootLoadInFlightWithDifferentConfiguration")
+            XCTFail("Conflicting loadFolder must report the incumbent root kind")
         } catch let error as WorkspaceFileContextStoreError {
-            XCTAssertEqual(error, .rootLoadInFlightWithDifferentConfiguration(canonicalPath))
+            XCTAssertEqual(
+                error,
+                .rootLoadInFlightWithDifferentKind(
+                    path: canonicalPath,
+                    existingKind: .sessionWorktree,
+                    requestedKind: .primaryWorkspace
+                )
+            )
         }
 
         await gate.release()
