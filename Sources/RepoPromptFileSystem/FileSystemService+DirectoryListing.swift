@@ -620,6 +620,29 @@ package extension FileSystemService {
         return DirID(dev: safeDeviceID(st.st_dev), ino: UInt64(st.st_ino))
     }
 
+    /// `stat()`-based directory identity probe for authoritative enumeration with cycle tracking.
+    /// Returns `nil` only on definitive absence (`ENOENT`, `ENOTDIR`) or a symlink loop (`ELOOP`
+    /// when `isSymbolicLink` is `true`); throws `DirectoryListingError.statFailed` on every other
+    /// failure (`EACCES`, `EPERM`, `EIO`, `ESTALE`, ...) so recovery never silently omits a subtree.
+    static func directoryIDIfPresent(
+        followingSymlinksAtPath path: String,
+        isSymbolicLink: Bool = false
+    ) throws -> DirID? {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            let code = errno
+            switch code {
+            case ENOENT, ENOTDIR:
+                return nil
+            case ELOOP where isSymbolicLink:
+                return nil
+            default:
+                throw DirectoryListingError.statFailed(path, posixCode: code)
+            }
+        }
+        return DirID(dev: safeDeviceID(st.st_dev), ino: UInt64(st.st_ino))
+    }
+
     /// Canonicalize a path via `realpath()`. Returns nil on ELOOP, missing targets, etc.
     @inline(__always)
     static func realpathString(_ path: String) -> String? {

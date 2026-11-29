@@ -82,6 +82,19 @@ extension FileSystemService {
         )
     }
 
+    private struct PreparedNewItem {
+        let relativePath: String
+        let isDirectory: Bool
+        let subtreeItems: [String: Bool]
+    }
+
+    private struct PreparedFolderScan {
+        let newItems: [PreparedNewItem]
+        let removedItems: [String]
+        let ignoreCacheDelta: [IgnoreCacheStore.PathKey: Bool]
+        let pathComponentsCacheDelta: PathComponentsCache
+    }
+
     /// Scan multiple folders in parallel for better I/O performance.
     /// Uses configurable caps to prevent CPU saturation.
     package func scanFoldersInParallel(_ folders: [String]) async throws -> FolderScanBatchResult {
@@ -99,9 +112,6 @@ extension FileSystemService {
             }
         #endif
 
-        let originalVisitedInventory = visitedInventory.captureState()
-        let originalPathComponentsCache = pathCompsCache
-
         // Classify every target before mutating state: an ambiguous precheck failure on a later
         // folder must not leave earlier folders' subtree removals applied.
         var missingFolders: [String] = []
@@ -116,54 +126,16 @@ extension FileSystemService {
             }
         }
 
-        var missingFolderDeltas: [FileSystemDelta] = []
-        for folder in missingFolders {
-            missingFolderDeltas.append(contentsOf: removeSubtree(for: folder))
-        }
-
         guard !existingFolders.isEmpty else {
+            let missingFolderDeltas = commitPreparedFolderScans(
+                missingFolders: missingFolders,
+                preparedScans: []
+            )
             return FolderScanBatchResult(deltas: missingFolderDeltas, scannedFolders: scannedFolders)
         }
 
-        // In test mode or with an injected virtual filesystem, use the same cap but scan serially
-        // so virtual FileSystemProviding doubles are never bypassed or accessed off-actor.
-        #if DEBUG
-            if isTestMode || !(fm is FileManager) {
-                return try await withScanStateRestore(
-                    inventory: originalVisitedInventory,
-                    pathCompsCache: originalPathComponentsCache
-                ) {
-                    var deltas: [FileSystemDelta] = []
-                    for folder in existingFolders {
-                        let folderDeltas = try await scanOneLevelAndDiff(folder)
-                        deltas.append(contentsOf: folderDeltas)
-                    }
-                    return FolderScanBatchResult(deltas: missingFolderDeltas + deltas, scannedFolders: scannedFolders)
-                }
-            }
-        #endif
-
-        // For small sets, just use serial scanning
-        if existingFolders.count <= 2 {
-            return try await withScanStateRestore(
-                inventory: originalVisitedInventory,
-                pathCompsCache: originalPathComponentsCache
-            ) {
-                var deltas: [FileSystemDelta] = []
-                for folder in existingFolders {
-                    let folderDeltas = try await scanOneLevelAndDiff(folder)
-                    deltas.append(contentsOf: folderDeltas)
-                }
-                return FolderScanBatchResult(deltas: missingFolderDeltas + deltas, scannedFolders: scannedFolders)
-            }
-        }
-
-        // Use parallel scanning for larger sets with BOUNDED CONCURRENCY
-        var aggregatedDeltas = [FileSystemDelta]()
-
-        // Use configured parallelism cap (prevents CPU saturation)
-        let maxParallel = min(existingFolders.count, maxParallelScansPerActor)
-
+        // Snapshot tracked children per target folder before any `await` so concurrent mutations
+        // (such as `deleteFile` reconciliation) during scan I/O are never resurrected or clobbered.
         let targetParents = Set(existingFolders)
         var preservedChildrenByFolder: [String: Set<String>] = [:]
         preservedChildrenByFolder.reserveCapacity(targetParents.count)
@@ -174,131 +146,222 @@ extension FileSystemService {
             }
         }
 
+        // In test mode, with an injected virtual filesystem, or for small batches, prepare all
+        // folders serially without mutating inventory/cache, then commit atomically at the end.
+        let useSerialScan: Bool
+        #if DEBUG
+            useSerialScan = isTestMode || !(fm is FileManager) || existingFolders.count <= 2
+        #else
+            useSerialScan = existingFolders.count <= 2
+        #endif
+
+        if useSerialScan {
+            var extraMissingFolders: [String] = []
+            var preparedScans: [PreparedFolderScan] = []
+            preparedScans.reserveCapacity(existingFolders.count)
+
+            for folder in existingFolders {
+                try consumeInjectedFolderScanFailureIfNeeded(for: folder)
+                if try scanFolderPresence(folder) == .absent {
+                    extraMissingFolders.append(folder)
+                    continue
+                }
+                let prepared = try await prepareExistingFolderScan(
+                    folder,
+                    preAwaitOldSet: preservedChildrenByFolder[folder] ?? [],
+                    skipSubtreeFolders: targetParents
+                )
+                preparedScans.append(prepared)
+            }
+
+            let deltas = commitPreparedFolderScans(
+                missingFolders: missingFolders + extraMissingFolders,
+                preparedScans: preparedScans
+            )
+            return FolderScanBatchResult(deltas: deltas, scannedFolders: scannedFolders)
+        }
+
+        // Use parallel scanning for larger sets with BOUNDED CONCURRENCY.
+        // Stage every read and recursive subtree gather before mutating tracked inventory so
+        // any failure leaves state untouched without rolling back concurrent unrelated mutations.
+        let maxParallel = min(existingFolders.count, maxParallelScansPerActor)
         var folderIterator = existingFolders.makeIterator()
         var inFlight = 0
+        var preparedScans: [PreparedFolderScan] = []
+        preparedScans.reserveCapacity(existingFolders.count)
 
         // Capture ignoreRules before entering the task group to avoid actor isolation issues
         let fallbackRules = ignoreRules.snapshot()
 
-        do {
-            try await withThrowingTaskGroup(of: ScanResult.self) { group in
-                /// Helper to schedule tasks up to maxParallel
-                /// Note: captures must be resolved before the closure to avoid actor isolation issues
-                func scheduleMoreTasks() {
-                    while inFlight < maxParallel, let folderRel = folderIterator.next() {
-                        // Capture everything we need before going off-actor
-                        let absFolder = fullPath(forRelativePath: folderRel)
-                        let rulesForFolder = perFolderIgnoreCache[folderRel]?.snapshot() ?? fallbackRules
-                        let skipLinks = self.skipSymlinks
-                        let preservedChildren = preservedChildrenByFolder[folderRel] ?? Set<String>()
+        try await withThrowingTaskGroup(of: ScanResult.self) { group in
+            /// Helper to schedule tasks up to maxParallel
+            /// Note: captures must be resolved before the closure to avoid actor isolation issues
+            func scheduleMoreTasks() {
+                while inFlight < maxParallel, let folderRel = folderIterator.next() {
+                    // Capture everything we need before going off-actor
+                    let absFolder = fullPath(forRelativePath: folderRel)
+                    let rulesForFolder = perFolderIgnoreCache[folderRel]?.snapshot() ?? fallbackRules
+                    let skipLinks = self.skipSymlinks
+                    let preservedChildren = preservedChildrenByFolder[folderRel] ?? Set<String>()
+                    #if DEBUG
+                        let enumerationHook = parallelFolderEnumerationHookForTesting
+                    #endif
+
+                    inFlight += 1
+                    group.addTask(priority: .utility) {
+                        // This runs outside the actor for true parallelism
                         #if DEBUG
-                            let enumerationHook = parallelFolderEnumerationHookForTesting
+                            if let enumerationHook {
+                                try await enumerationHook(folderRel)
+                            }
                         #endif
-
-                        inFlight += 1
-                        group.addTask(priority: .utility) {
-                            // This runs outside the actor for true parallelism
-                            #if DEBUG
-                                if let enumerationHook {
-                                    try await enumerationHook(folderRel)
-                                }
-                            #endif
-                            return try await HostResourceBudget.shared.withPermit(.io, background: true) {
-                                try Self.enumerateOneLevel(
-                                    absFolder: absFolder,
-                                    relFolder: folderRel,
-                                    skipSymlinks: skipLinks,
-                                    rules: rulesForFolder,
-                                    preserveChildren: preservedChildren
-                                )
-                            }
+                        return try await HostResourceBudget.shared.withPermit(.io, background: true) {
+                            try Self.enumerateOneLevel(
+                                absFolder: absFolder,
+                                relFolder: folderRel,
+                                skipSymlinks: skipLinks,
+                                rules: rulesForFolder,
+                                preserveChildren: preservedChildren
+                            )
                         }
                     }
-                }
-
-                // Prime with initial batch
-                scheduleMoreTasks()
-
-                // Process results as they complete
-                for try await scan in group {
-                    inFlight -= 1 // Decrement as result arrives
-
-                    // Back inside actor context - safe to mutate state
-                    let actualSet = Set(scan.children.keys)
-                    let oldSet = preservedChildrenByFolder[scan.folderRel] ?? Set<String>()
-
-                    let newItems = actualSet.subtracting(oldSet)
-                    let removedItems = oldSet.subtracting(actualSet)
-
-                    // Generate deltas for new items
-                    for newItem in newItems {
-                        // Keep the existing special handling for app-specific ignore controls.
-                        if isAppIgnoreFile(newItem) {
-                            continue
-                        }
-                        let isDir = scan.children[newItem] ?? false
-                        visitedPaths.insert(newItem)
-                        visitedItems[newItem] = isDir
-
-                        if isDir {
-                            aggregatedDeltas.append(.folderAdded(newItem))
-                            // If this folder is already queued for its own scan, avoid duplicate subtree walk.
-                            let hasPendingScan = pendingScanTargets[newItem] != nil
-                            if !hasPendingScan {
-                                let deeperDeltas = try await scanSubtreeForNewFolder(newItem)
-                                aggregatedDeltas.append(contentsOf: deeperDeltas)
-                            }
-                        } else {
-                            aggregatedDeltas.append(.fileAdded(newItem))
-                        }
-                    }
-
-                    // Generate deltas for removed items
-                    for removedItem in removedItems {
-                        let wasDir = visitedItems[removedItem] ?? false
-                        visitedPaths.remove(removedItem)
-                        visitedItems.removeValue(forKey: removedItem)
-
-                        if wasDir {
-                            aggregatedDeltas.append(.folderRemoved(removedItem))
-                            let subtreeDeltas = removeSubtree(for: removedItem)
-                            aggregatedDeltas.append(contentsOf: subtreeDeltas)
-                        } else {
-                            aggregatedDeltas.append(.fileRemoved(removedItem))
-                        }
-                    }
-
-                    // Schedule more tasks to fill the slot (sliding window)
-                    scheduleMoreTasks()
                 }
             }
-        } catch {
-            restoreScanState(inventory: originalVisitedInventory, pathCompsCache: originalPathComponentsCache)
-            throw error
+
+            // Prime with initial batch
+            scheduleMoreTasks()
+
+            // Process results as they complete, staging diffs without mutating inventory yet.
+            for try await scan in group {
+                inFlight -= 1 // Decrement as result arrives
+
+                let actualSet = Set(scan.children.keys)
+                let oldSet = preservedChildrenByFolder[scan.folderRel] ?? Set<String>()
+                let newItems = actualSet.subtracting(oldSet)
+                let removedItems = oldSet.subtracting(actualSet)
+
+                var preparedNewItems: [PreparedNewItem] = []
+                preparedNewItems.reserveCapacity(newItems.count)
+                for newItem in newItems {
+                    // Keep the existing special handling for app-specific ignore controls.
+                    if isAppIgnoreFile(newItem) {
+                        continue
+                    }
+                    let isDir = scan.children[newItem] ?? false
+                    let subtreeItems: [String: Bool]
+                    if isDir, pendingScanTargets[newItem] == nil, !targetParents.contains(newItem) {
+                        let absSubfolder = fullPath(forRelativePath: newItem)
+                        subtreeItems = try await gatherPathsUsingEnumerator(
+                            rootURL: URL(fileURLWithPath: absSubfolder),
+                            skipSymlinks: skipSymlinks,
+                            baseRelativePath: newItem
+                        )
+                    } else {
+                        subtreeItems = [:]
+                    }
+                    preparedNewItems.append(PreparedNewItem(
+                        relativePath: newItem,
+                        isDirectory: isDir,
+                        subtreeItems: subtreeItems
+                    ))
+                }
+
+                preparedScans.append(PreparedFolderScan(
+                    newItems: preparedNewItems,
+                    removedItems: Array(removedItems),
+                    ignoreCacheDelta: [:],
+                    pathComponentsCacheDelta: PathComponentsCache()
+                ))
+
+                // Schedule more tasks to fill the slot (sliding window)
+                scheduleMoreTasks()
+            }
         }
 
-        return FolderScanBatchResult(deltas: missingFolderDeltas + aggregatedDeltas, scannedFolders: scannedFolders)
+        let deltas = commitPreparedFolderScans(
+            missingFolders: missingFolders,
+            preparedScans: preparedScans
+        )
+        return FolderScanBatchResult(deltas: deltas, scannedFolders: scannedFolders)
     }
 
-    private func withScanStateRestore<T>(
-        inventory: FileSystemVisitedInventory.State,
-        pathCompsCache: PathComponentsCache,
-        operation: () async throws -> T
-    ) async throws -> T {
-        do {
-            return try await operation()
-        } catch {
-            restoreScanState(inventory: inventory, pathCompsCache: pathCompsCache)
-            throw error
+    /// Commits already-read folder diffs in a single synchronous, non-throwing actor turn so
+    /// failed reads never leak partial inventory/cache state and concurrent unrelated mutations
+    /// are never overwritten by whole-inventory rollback.
+    private func commitPreparedFolderScans(
+        missingFolders: [String],
+        preparedScans: [PreparedFolderScan]
+    ) -> [FileSystemDelta] {
+        var deltas: [FileSystemDelta] = []
+
+        // 1) Apply confirmed-absent batch removals first so parent+deleted-child batches do not
+        // emit duplicate removals for the same subtree.
+        for folder in missingFolders {
+            deltas.append(contentsOf: removeSubtree(for: folder))
         }
-    }
 
-    private func restoreScanState(inventory: FileSystemVisitedInventory.State, pathCompsCache: PathComponentsCache) {
-        visitedInventory.restore(inventory)
-        self.pathCompsCache = pathCompsCache
+        // 2) Commit each prepared folder diff idempotently against current inventory.
+        for scan in preparedScans {
+            if !scan.ignoreCacheDelta.isEmpty {
+                mergeIgnoreCache(scan.ignoreCacheDelta)
+            }
+            pathCompsCache.merge(scan.pathComponentsCacheDelta)
+
+            for newItem in scan.newItems {
+                if !visitedPaths.contains(newItem.relativePath) {
+                    visitedPaths.insert(newItem.relativePath)
+                    visitedItems[newItem.relativePath] = newItem.isDirectory
+                    deltas.append(
+                        newItem.isDirectory
+                            ? .folderAdded(newItem.relativePath)
+                            : .fileAdded(newItem.relativePath)
+                    )
+                }
+
+                if newItem.isDirectory, !newItem.subtreeItems.isEmpty {
+                    deltas.append(contentsOf: applyGatheredSubtreeItems(
+                        newItem.subtreeItems,
+                        under: newItem.relativePath
+                    ))
+                }
+            }
+
+            for removedItem in scan.removedItems {
+                guard visitedPaths.contains(removedItem) else { continue }
+                let wasDir = visitedItems[removedItem] ?? false
+                visitedPaths.remove(removedItem)
+                visitedItems.removeValue(forKey: removedItem)
+
+                if wasDir {
+                    deltas.append(.folderRemoved(removedItem))
+                    deltas.append(contentsOf: removeSubtree(for: removedItem))
+                } else {
+                    deltas.append(.fileRemoved(removedItem))
+                }
+            }
+        }
+
+        return deltas
     }
 
     // MARK: - Single-level scanning & removal
+
+    private func consumeInjectedFolderScanFailureIfNeeded(for folderRelPath: String) throws {
+        #if DEBUG
+            if let remaining = folderScanFailuresRemainingForTesting[folderRelPath], remaining > 0 {
+                if remaining == 1 {
+                    folderScanFailuresRemainingForTesting.removeValue(forKey: folderRelPath)
+                } else {
+                    folderScanFailuresRemainingForTesting[folderRelPath] = remaining - 1
+                }
+                throw NSError(
+                    domain: "FileSystemServiceRecoveryTests",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Injected folder scan failure for \(folderRelPath)"]
+                )
+            }
+        #endif
+    }
 
     /// Only definitive absence (missing, non-directory ancestor, or replaced by a non-directory)
     /// may remove tracked state. Other `stat` failures throw so the target stays dirty for recovery.
@@ -320,29 +383,17 @@ extension FileSystemService {
         return removeSubtree(for: folderRelPath)
     }
 
-    package func scanOneLevelAndDiff(_ folderRelPath: String) async throws -> [FileSystemDelta] {
-        #if DEBUG
-            if let remaining = folderScanFailuresRemainingForTesting[folderRelPath], remaining > 0 {
-                if remaining == 1 {
-                    folderScanFailuresRemainingForTesting.removeValue(forKey: folderRelPath)
-                } else {
-                    folderScanFailuresRemainingForTesting[folderRelPath] = remaining - 1
-                }
-                throw NSError(
-                    domain: "FileSystemServiceRecoveryTests",
-                    code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "Injected folder scan failure for \(folderRelPath)"]
-                )
-            }
-        #endif
+    /// Performs all directory listing, ignore-rule resolution, and recursive new-folder gathering
+    /// without mutating `visitedInventory`, `pathCompsCache`, or the ignore cache.
+    private func prepareExistingFolderScan(
+        _ folderRelPath: String,
+        preAwaitOldSet: Set<String>? = nil,
+        skipSubtreeFolders: Set<String> = []
+    ) async throws -> PreparedFolderScan {
         let absFolder = fullPath(forRelativePath: folderRelPath)
+        let oldSet = preAwaitOldSet ?? Set(visitedPaths.filter { parentDirectory(of: $0) == folderRelPath })
 
-        // 1) If missing or not a directory => remove entire subtree
-        if let missingDeltas = try removeSubtreeIfFolderMissing(folderRelPath) {
-            return missingDeltas
-        }
-
-        // 2) Single-level listing using POSIX directory scanning
+        // Single-level listing using POSIX directory scanning
         #if DEBUG
             let scanResult = try Self.listDirectoryWithIgnoreDetection(absFolder, fm: fm)
         #else
@@ -361,6 +412,7 @@ extension FileSystemService {
 
         let globalCacheSnapshot = snapshotIgnoreCacheWithPathKeys()
         var deltaCache: [IgnoreCacheStore.PathKey: Bool] = [:]
+        var stagedPathCompsCache = PathComponentsCache()
         var actualChildren: [String] = []
         actualChildren.reserveCapacity(scanResult.entries.count)
         var childIsDir: [String: Bool] = [:]
@@ -374,7 +426,11 @@ extension FileSystemService {
             }
 
             let childRel = folderRelPath.isEmpty ? name : "\(folderRelPath)/\(name)"
-            let comps = pathCompsCache.components(for: childRel)
+            let comps: [Substring] = if let cached = pathCompsCache.cachedComponents(for: childRel) {
+                cached
+            } else {
+                stagedPathCompsCache.components(for: childRel)
+            }
             let isDirEntry = entry.isDir
             if entry.isSym, skipSymlinks {
                 continue
@@ -404,7 +460,7 @@ extension FileSystemService {
 
             let requiresTraversal = isDirEntry && effectiveRules.requiresTraversal(for: childRel)
 
-            if ignoredForItem, !visitedPaths.contains(childRel), !requiresTraversal {
+            if ignoredForItem, !oldSet.contains(childRel), !requiresTraversal {
                 continue
             }
 
@@ -412,17 +468,12 @@ extension FileSystemService {
             childIsDir[childRel] = isDirEntry
         }
 
-        mergeIgnoreCache(deltaCache)
-
         let actualSet = Set(actualChildren)
-        let oldSet = Set(visitedPaths.filter { parentDirectory(of: $0) == folderRelPath })
-
         let newItems = actualSet.subtracting(oldSet)
         let removedItems = oldSet.subtracting(actualSet)
 
-        var deltas: [FileSystemDelta] = []
-
-        // 3) Handle new items
+        var preparedNewItems: [PreparedNewItem] = []
+        preparedNewItems.reserveCapacity(newItems.count)
         for newItem in newItems {
             // Keep the existing special handling for app-specific ignore controls.
             if isAppIgnoreFile(newItem) {
@@ -430,42 +481,44 @@ extension FileSystemService {
             }
 
             let isDir = childIsDir[newItem] ?? fileOrFolderIsDir(newItem)
-            visitedPaths.insert(newItem)
-            visitedItems[newItem] = isDir
-
-            if isDir {
-                deltas.append(.folderAdded(newItem))
-
-                // Recursively load everything inside this newly added folder unless it is already queued.
-                let hasPendingScan = pendingScanTargets[newItem] != nil
-                if !hasPendingScan {
-                    let deeperDeltas = try await scanSubtreeForNewFolder(newItem)
-                    if !deeperDeltas.isEmpty {
-                        deltas.append(contentsOf: deeperDeltas)
-                    }
-                }
-
+            let subtreeItems: [String: Bool]
+            if isDir, pendingScanTargets[newItem] == nil, !skipSubtreeFolders.contains(newItem) {
+                let absSubfolder = fullPath(forRelativePath: newItem)
+                subtreeItems = try await gatherPathsUsingEnumerator(
+                    rootURL: URL(fileURLWithPath: absSubfolder),
+                    skipSymlinks: skipSymlinks,
+                    baseRelativePath: newItem
+                )
             } else {
-                deltas.append(.fileAdded(newItem))
+                subtreeItems = [:]
             }
+
+            preparedNewItems.append(PreparedNewItem(
+                relativePath: newItem,
+                isDirectory: isDir,
+                subtreeItems: subtreeItems
+            ))
         }
 
-        // 4) Handle removed items
-        for removedItem in removedItems {
-            let wasDir = visitedItems[removedItem] ?? false
-            visitedPaths.remove(removedItem)
-            visitedItems.removeValue(forKey: removedItem)
+        return PreparedFolderScan(
+            newItems: preparedNewItems,
+            removedItems: Array(removedItems),
+            ignoreCacheDelta: deltaCache,
+            pathComponentsCacheDelta: stagedPathCompsCache
+        )
+    }
 
-            if wasDir {
-                deltas.append(.folderRemoved(removedItem))
-                let subtreeDeltas = removeSubtree(for: removedItem)
-                deltas.append(contentsOf: subtreeDeltas)
-            } else {
-                deltas.append(.fileRemoved(removedItem))
-            }
+    package func scanOneLevelAndDiff(_ folderRelPath: String) async throws -> [FileSystemDelta] {
+        try consumeInjectedFolderScanFailureIfNeeded(for: folderRelPath)
+
+        // 1) If missing or not a directory => remove entire subtree
+        if let missingDeltas = try removeSubtreeIfFolderMissing(folderRelPath) {
+            return missingDeltas
         }
 
-        return deltas
+        // 2) Prepare listing + recursive discovery before mutating inventory/cache, then commit.
+        let prepared = try await prepareExistingFolderScan(folderRelPath)
+        return commitPreparedFolderScans(missingFolders: [], preparedScans: [prepared])
     }
 
     /// Rebuilds the service's canonical path snapshot after bounded incremental
@@ -547,7 +600,13 @@ extension FileSystemService {
             skipSymlinks: skipSymlinks,
             baseRelativePath: folderRelPath
         )
+        return applyGatheredSubtreeItems(subtreeItems, under: folderRelPath)
+    }
 
+    private func applyGatheredSubtreeItems(
+        _ subtreeItems: [String: Bool],
+        under folderRelPath: String
+    ) -> [FileSystemDelta] {
         var subDeltas: [FileSystemDelta] = []
 
         for (subRelPath, isDir) in subtreeItems {
@@ -929,7 +988,10 @@ extension FileSystemService {
                 )
 
                 if trackCycles {
-                    guard let id = Self.dirID(followingSymlinksAtPath: absolutePath) else {
+                    guard let id = try Self.directoryIDIfPresent(
+                        followingSymlinksAtPath: absolutePath,
+                        isSymbolicLink: entry.isSym
+                    ) else {
                         continue
                     }
                     if let chain = context.chain, chain.contains(id) {
