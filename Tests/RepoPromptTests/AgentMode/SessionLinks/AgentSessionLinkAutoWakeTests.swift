@@ -1650,6 +1650,31 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(secondPrompt.userMessage.contains(freshPrompt))
         XCTAssertNotNil(createdSession.activeAgentSessionID)
         XCTAssertNotEqual(createdSession.activeAgentSessionID, savedSessionID)
+
+        // A latent composer is still the same window and tab when the originating folder goes away.
+        await agent.openNewAgentComposer()
+        let disconnectedTabID = try XCTUnwrap(agent.currentTabID)
+        let disconnectedSession = try XCTUnwrap(agent.sessions[disconnectedTabID])
+        disconnectedSession.selectedAgent = .openCode
+        disconnectedSession.selectedModelRaw = "model-a"
+        let disconnectedTarget = try XCTUnwrap(AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget)
+        try FileManager.default.removeItem(at: root)
+        let draft = "Keep this draft when the workspace folder disappears"
+        let disconnectedAttempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: disconnectedTarget, inputRevision: 0,
+            noticeRevision: 0, rawDraftSnapshot: draft
+        )
+        guard case let .accepted(refusedSend) = agent.enqueuePresentedComposerInput(
+            disconnectedAttempt, text: draft, active: true, presentationStore: agent.ui.composer
+        ) else { return XCTFail("The runtime must settle the exact submitted draft") }
+        let refusal = await refusedSend.value
+        let expected = try XCTUnwrap(WorkspaceOpeningAvailability.foldersUnavailable.errorDescription)
+        XCTAssertEqual(refusal, .blocked(message: expected))
+        XCTAssertEqual(agent.draftRuntime.text(for: disconnectedTabID), draft)
+        XCTAssertEqual(agent.currentTabID, disconnectedTabID)
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
+        XCTAssertNil(disconnectedSession.activeAgentSessionID)
+        XCTAssertEqual(provider.promptedMessages.count, 2)
     }
 
     func testRemoteFollowUpReachesVisibleSessionOnIndependentHost() async throws {

@@ -1,8 +1,23 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
 extension AgentSessionRuntimeHost {
+    /// Checks the command's own workspace before it can publish any input.
+    func requireComposerWorkspace(_ claim: AgentSessionComposerSubmitClaim) async throws {
+        guard scope.submissions.isCurrent(claim),
+              let activation = workspaceActivation, activation.isCurrent,
+              let workspaceID = activation.key.owner.workspaceID,
+              let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspaceID)
+        else { throw WorkspaceOpeningAvailability.documentUnavailable }
+        try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
+        guard let current = await activation.authority.canonicalWorkspaceSnapshot(workspaceID),
+              current.isInSameExecutionLineage(as: snapshot), current.health.acceptsMutations,
+              activation.isCurrent, workspaceActivation === activation, scope.submissions.isCurrent(claim)
+        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+    }
+
     /// Input may be captured by the originating creation command before its first save. This
     /// does not authorize startup, which still requires restored admission and its own resources.
     func captureCanonicalInput(

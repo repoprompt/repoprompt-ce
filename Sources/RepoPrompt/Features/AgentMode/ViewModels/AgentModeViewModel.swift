@@ -14827,6 +14827,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
+            if let host = claim.canonicalHost {
+                do {
+                    try await host.requireComposerWorkspace(claim)
+                } catch {
+                    if claim.cancellation.isWithdrawn { return .blocked(message: "") }
+                    return .blocked(message: (error as? LocalizedError)?.errorDescription ?? Self.staleComposerSubmitTargetMessage)
+                }
+            }
             if let message = preparedSession.operationAdmissionFailureMessage {
                 return .blocked(message: message)
             }

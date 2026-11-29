@@ -49,13 +49,15 @@ extension AgentSessionRuntimeHost {
             workspaceID: workspaceID, admissionID: submission.attempt.id
         )
         defer { admission.release() }
-        let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
+        guard let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID) else {
+            throw WorkspaceOpeningAvailability.documentUnavailable
+        }
+        try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
         guard !Task.isCancelled, !route.isClosing,
               workspaceOwnerIsCurrent(),
               membership.permitsBindingPreparation, scope.submissions.isCurrent(submission),
               unboundStop.permitsStart(of: session), session.activeAgentSessionID == nil,
               session.runID == nil, session.activeRunOwnership == nil, !session.runState.isActive,
-              let snapshot, snapshot.health.acceptsMutations,
               snapshot.document.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let baselineWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)

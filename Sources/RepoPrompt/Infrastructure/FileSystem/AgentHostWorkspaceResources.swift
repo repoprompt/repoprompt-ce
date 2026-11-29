@@ -59,6 +59,8 @@ struct AgentHostWorkspaceResources {
         fileSystemSettings: FileSystemSettingsSnapshot,
         isCurrent: () -> Bool
     ) async throws -> Lease {
+        try await WorkspaceOpeningAvailability.requireAvailable(original)
+        guard isCurrent() else { throw Failure.authorityUnavailable }
         let paths = original.document.metadata.canonicalLoadableRepoPaths
         let rootIDs: [UUID]
         let access: AgentWorkspaceFileAccess

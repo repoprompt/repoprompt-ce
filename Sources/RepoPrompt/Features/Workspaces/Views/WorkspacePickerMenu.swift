@@ -80,7 +80,7 @@ struct WorkspacePickerMenu<Label: View>: View {
             label()
         }
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            menuContent
+            menuContent.onAppear { workspaceManager.refreshWorkspaceOpeningAvailability() }
         }
     }
 

@@ -419,6 +419,8 @@ final class AgentSessionHostWorkspaceActivation {
             workspaceID: workspaceID, authority: snapshotAuthority, matchesSnapshot: matchesSnapshot, admits: admits
         )
         do {
+            try await WorkspaceOpeningAvailability.requireAvailable(lease.snapshot)
+            guard await lease.isCurrent() else { throw AgentHostWorkspaceResources.Failure.contextChanged }
             if savedTarget != nil {
                 guard let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID),
                       executionInputMatches(lease.snapshot, canonical, command: command), lease.rootsAreCurrent
