@@ -42,6 +42,8 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         "Sources/RepoPromptInstrumentation/MCPToolExecutionPhaseInstrumentation.swift#recorder": "existential container",
         "Sources/RepoPromptFileSystem/FileSystemRuntimeHooks.swift#currentContext":
             "struct of closures and an existential only; no Foundation or resilient fields",
+        "Sources/RepoPromptFileSystem/FileSystemService+DirectoryListing.swift#readdirFaultForTesting":
+            "closure (optional @Sendable function; DEBUG-only readdir fault hook)",
         "Sources/RepoPromptDomainRuntime/MCPDomainProtectedMutationToolProvider.swift#observer": "closure",
         "Sources/RepoPromptProcess/ProcessTermination.swift#reaperPollObserverForTesting":
             "closure (optional @Sendable function; DEBUG-only poll observer)",
