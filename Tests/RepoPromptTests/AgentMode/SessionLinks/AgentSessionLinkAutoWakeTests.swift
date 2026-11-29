@@ -3230,7 +3230,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     func testHostFreshCreationKeepsOriginAcrossCanonicalCarrierAndRequiredSave() async throws {
-        for change in ["none", "stop", "writer", "activation", "saveStop"] {
+        for change in ["none", "stop", "withdraw", "writer", "activation", "saveStop"] {
             let gate = AutoWakeCatalogAuthorityGate()
             let (host, f, _, _, activations, _, originalAuthority) = try await hostStartupFixture(
                 canonicalWorkspace: true, commandWillExecute: { _ in
@@ -3265,6 +3265,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let createdID = try XCTUnwrap(session.activeAgentSessionID)
             switch change {
             case "stop", "saveStop": session.stopState.invalidateScheduledStarts()
+            case "withdraw":
+                host.scope.submissions.captureSubmittedDraft(submission)
+                XCTAssertTrue(submission.cancellation.withdraw(on: session))
             case "writer":
                 host.scope.replaceSessions([:])
                 host.scope.replaceSessions([session.tabID: session])
@@ -3294,9 +3297,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 createdID,
                 "The submitted carrier CAS is not rolled back or replayed after invalidation"
             )
-            XCTAssertEqual(writes, change == "none" || change == "saveStop" ? 1 : 0, change)
-            XCTAssertEqual(session.permitsBoundOperationAndSave, change == "none" || change == "saveStop", change)
+            let saved = ["none", "withdraw", "saveStop"].contains(change)
+            XCTAssertEqual(writes, saved ? 1 : 0, change)
+            XCTAssertEqual(session.permitsBoundOperationAndSave, saved, change)
             XCTAssertNil(session.activeRunOwnership, "Carrier and save receipts never launch a provider")
+            if change == "withdraw" { XCTAssertEqual(session.draftText, "new instruction") }
             if change == "none" {
                 var displaced = workspace
                 let index = try XCTUnwrap(displaced.composeTabs.firstIndex(where: { $0.id == session.tabID }))

@@ -145,8 +145,9 @@ extension AgentSessionRuntimeHost {
                 try requireOrigin()
                 session.pendingInitialStartLocation = .local
             }
-            // Once the carrier is durable, finish its configured save even if the user
-            // withdrew the local message. The original Stop still fences the provider start.
+            // An explicit withdrawal can leave a committed carrier usable for the restored
+            // draft. An invalidated start without that receipt also fences the configured save.
+            if !submission.cancellation.isWithdrawn { try requireOrigin() }
             try command.requireCurrent()
             guard workspaceOwnerIsCurrent(),
                   case .durablySaved = await scope.persistence.commitConfiguredCreation(creation, writer: command.writer)
