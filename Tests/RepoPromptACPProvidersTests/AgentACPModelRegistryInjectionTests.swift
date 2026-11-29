@@ -70,6 +70,28 @@ final class AgentACPModelRegistryInjectionTests: XCTestCase {
         XCTAssertEqual(store.counts.loadAll, 1)
     }
 
+    func testAntigravityCurrentSelectionChangesStillSaveWithoutInvalidatingEquivalentOptions() async {
+        let store = ACPRegistryMemoryStore()
+        let low = snapshot("fixture-low").options[0]
+        let high = snapshot("fixture-high").options[0]
+        let before = ACPDiscoveredSessionModels(options: [low, high], currentModelRaw: low.rawValue)
+        let after = ACPDiscoveredSessionModels(options: [low, high], currentModelRaw: high.rawValue)
+        store.seed(before, provider: .antigravity)
+        let registry = AgentACPModelRegistry(dependencies: store.dependencies)
+        await registry.warmStandardStoreIfNeeded()
+        XCTAssertEqual(store.invalidated, [.antigravity])
+        XCTAssertTrue(registry.updateDiscoveredModels(after, for: .antigravity))
+        XCTAssertFalse(registry.updateDiscoveredModels(after, for: .antigravity))
+        XCTAssertTrue(registry.updateDiscoveredModels(before, for: .antigravity))
+        XCTAssertEqual(store.counts.save, 2)
+        XCTAssertEqual(store.invalidated, [.antigravity])
+        XCTAssertEqual(registry.resolvedSnapshot(for: .antigravity)?.currentModelRaw, low.rawValue)
+
+        XCTAssertTrue(registry.updateDiscoveredModels(before, for: .openCode))
+        XCTAssertTrue(registry.updateDiscoveredModels(after, for: .openCode))
+        XCTAssertEqual(store.invalidated, [.antigravity, .openCode, .openCode])
+    }
+
     func testInvalidatorCanReadAnotherRegistryWithoutSharedGuardState() {
         let firstStore = ACPRegistryMemoryStore()
         let otherStore = ACPRegistryMemoryStore()
