@@ -6853,6 +6853,13 @@ class WorkspaceManagerViewModel: ObservableObject {
                 diagnostics: diagnostics
             )
         }
+
+        func hydrateWorkspaceFoldersForTesting(for workspace: WorkspaceModel) async {
+            activeWorkspace = workspace
+            invalidateRootReconciliation(workspaceID: nil, reason: .staleInvocation)
+            let generation = advanceWorkspaceHydrationGeneration()
+            await loadWorkspaceFolders(for: workspace, hydrationGeneration: generation)
+        }
     #endif
 
     func awaitWorkspaceSearchReadiness(
@@ -15814,9 +15821,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !Task.isCancelled,
               isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id)
         else {
-            for rootRecord in hydrationResults.compactMap(\.rootRecord) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
-            }
+            await fileManager.detachRootPresentationsIfUnowned(
+                ids: hydrationResults.compactMap(\.rootRecord).map(\.id)
+            )
             return
         }
         #if DEBUG
@@ -15832,7 +15839,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
                 guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
                     if let rootRecord = result.rootRecord {
-                        await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                        await fileManager.detachRootPresentationsIfUnowned(ids: [rootRecord.id])
                     }
                     continue
                 }
@@ -15880,7 +15887,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                         kind: .primaryWorkspace,
                         errorDescription: String(describing: error)
                     ))
-                    await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                    await fileManager.detachRootPresentationsIfUnowned(ids: [rootRecord.id])
                     #if DEBUG
                         debugRecordRootShellAttach(
                             workspace: workspace,
@@ -16286,7 +16293,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 )
             #endif
             if Task.isCancelled || !isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                await fileManager.detachRootPresentationsIfUnowned(ids: [rootRecord.id])
                 throw CancellationError()
             }
             #if DEBUG

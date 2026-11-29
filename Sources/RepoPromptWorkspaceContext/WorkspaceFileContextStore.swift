@@ -869,10 +869,116 @@ package actor WorkspaceFileContextStore {
         }
     }
 
+    private final class RootLoadFlightWaiterTracker: @unchecked Sendable {
+        enum WaiterKind {
+            case owning
+            case shared
+        }
+
+        enum CancellationAction {
+            case cancelUnderlyingTask
+            case cancelWaiterOnly
+        }
+
+        private let lock = NSLock()
+        private var owningWaiterIDs = Set<UUID>()
+        private var sharedWaiterIDs = Set<UUID>()
+        private var ownerIDByWaiterID: [UUID: UUID] = [:]
+        private var cancellationOwnerCounts: [UUID: Int] = [:]
+        private var deferredCancelRequested = false
+
+        func enter(kind: WaiterKind, cancellationOwnerID: UUID? = nil) -> UUID {
+            let waiterID = UUID()
+            lock.lock()
+            switch kind {
+            case .owning:
+                owningWaiterIDs.insert(waiterID)
+            case .shared:
+                sharedWaiterIDs.insert(waiterID)
+            }
+            if let cancellationOwnerID {
+                ownerIDByWaiterID[waiterID] = cancellationOwnerID
+                cancellationOwnerCounts[cancellationOwnerID, default: 0] += 1
+            }
+            lock.unlock()
+            return waiterID
+        }
+
+        private func removeOwnerLocked(for waiterID: UUID) {
+            guard let ownerID = ownerIDByWaiterID.removeValue(forKey: waiterID) else { return }
+            let remaining = (cancellationOwnerCounts[ownerID] ?? 1) - 1
+            if remaining > 0 {
+                cancellationOwnerCounts[ownerID] = remaining
+            } else {
+                cancellationOwnerCounts.removeValue(forKey: ownerID)
+            }
+        }
+
+        func cancelWaiter(_ waiterID: UUID, kind: WaiterKind) -> CancellationAction {
+            lock.lock()
+            defer { lock.unlock() }
+            switch kind {
+            case .owning:
+                guard owningWaiterIDs.remove(waiterID) != nil else {
+                    return .cancelWaiterOnly
+                }
+                if sharedWaiterIDs.isEmpty, owningWaiterIDs.isEmpty {
+                    return .cancelUnderlyingTask
+                }
+                deferredCancelRequested = true
+                return .cancelWaiterOnly
+            case .shared:
+                guard sharedWaiterIDs.remove(waiterID) != nil else {
+                    return .cancelWaiterOnly
+                }
+                if sharedWaiterIDs.isEmpty, owningWaiterIDs.isEmpty, deferredCancelRequested {
+                    return .cancelUnderlyingTask
+                }
+                return .cancelWaiterOnly
+            }
+        }
+
+        func exit(_ waiterID: UUID, kind: WaiterKind) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            removeOwnerLocked(for: waiterID)
+            let removed: Bool = switch kind {
+            case .owning:
+                owningWaiterIDs.remove(waiterID) != nil
+            case .shared:
+                sharedWaiterIDs.remove(waiterID) != nil
+            }
+            guard removed else { return false }
+            return sharedWaiterIDs.isEmpty && owningWaiterIDs.isEmpty && deferredCancelRequested
+        }
+
+        func requestPathCancellation(ownerID: UUID?) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if let ownerID {
+                guard cancellationOwnerCounts[ownerID, default: 0] > 0 else {
+                    return false
+                }
+                let hasOtherOwningWaiters = owningWaiterIDs.contains { ownerIDByWaiterID[$0] != ownerID }
+                if !sharedWaiterIDs.isEmpty || hasOtherOwningWaiters {
+                    deferredCancelRequested = true
+                    return false
+                }
+                return true
+            }
+            if sharedWaiterIDs.isEmpty {
+                return true
+            }
+            deferredCancelRequested = true
+            return false
+        }
+    }
+
     private struct RootLoadFlight {
         let id: UUID
         let task: Task<WorkspaceRootRecord, Error>
         let completion: RootLoadFlightCompletion
+        let waiterTracker: RootLoadFlightWaiterTracker
     }
 
     private struct SessionWorktreeRootLifetimeKey: Hashable {
@@ -12097,7 +12203,7 @@ package actor WorkspaceFileContextStore {
                 throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentConfiguration(standardizedPath)
             }
             return try await awaitRootLoadTask(
-                inFlight.task,
+                inFlight,
                 standardizedPath: standardizedPath,
                 cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation
             )
@@ -12118,6 +12224,7 @@ package actor WorkspaceFileContextStore {
         kind: WorkspaceRootKind? = nil,
         fileSystemSettings: FileSystemSettingsSnapshot,
         cancelUnderlyingLoadOnCallerCancellation: Bool = false,
+        cancellationOwnerID: UUID? = nil,
         sessionWorktreeReservationToken: WorkspaceSessionWorktreeOwnershipToken? = nil
     ) async throws -> WorkspaceRootRecord {
         try await loadRoot(
@@ -12129,6 +12236,7 @@ package actor WorkspaceFileContextStore {
             skipSymlinks: fileSystemSettings.skipSymlinks,
             enableHierarchicalIgnores: fileSystemSettings.enableHierarchicalIgnores,
             cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
+            cancellationOwnerID: cancellationOwnerID,
             sessionWorktreeReservationToken: sessionWorktreeReservationToken
         )
     }
@@ -12146,6 +12254,7 @@ package actor WorkspaceFileContextStore {
         skipSymlinks: Bool = true,
         enableHierarchicalIgnores: Bool = true,
         cancelUnderlyingLoadOnCallerCancellation: Bool = false,
+        cancellationOwnerID: UUID? = nil,
         sessionWorktreeReservationToken: WorkspaceSessionWorktreeOwnershipToken? = nil
     ) async throws -> WorkspaceRootRecord {
         let standardizedPath = (path as NSString).standardizingPath
@@ -12222,9 +12331,10 @@ package actor WorkspaceFileContextStore {
                 }
             #endif
             return try await awaitRootLoadTask(
-                inFlight.task,
+                inFlight,
                 standardizedPath: standardizedPath,
-                cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation
+                cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
+                cancellationOwnerID: cancellationOwnerID
             )
         }
 
@@ -12257,7 +12367,8 @@ package actor WorkspaceFileContextStore {
         let flight = RootLoadFlight(
             id: flightID,
             task: task,
-            completion: completion
+            completion: completion,
+            waiterTracker: RootLoadFlightWaiterTracker()
         )
         rootLoadFlightsByPath[standardizedPath] = flight
         rootLoadConfigurationsByPath[standardizedPath] = loadConfiguration
@@ -12280,48 +12391,89 @@ package actor WorkspaceFileContextStore {
         #endif
         _ = cleanupTask
         return try await awaitRootLoadTask(
-            task,
+            flight,
             standardizedPath: standardizedPath,
-            cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation
+            cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
+            cancellationOwnerID: cancellationOwnerID
         )
     }
 
     private func awaitRootLoadTask(
-        _ task: Task<WorkspaceRootRecord, Error>,
+        _ flight: RootLoadFlight,
         standardizedPath: String,
-        cancelUnderlyingLoadOnCallerCancellation: Bool
+        cancelUnderlyingLoadOnCallerCancellation: Bool,
+        cancellationOwnerID: UUID? = nil
     ) async throws -> WorkspaceRootRecord {
-        if cancelUnderlyingLoadOnCallerCancellation {
-            let root = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                task.cancel()
+        let waiterKind: RootLoadFlightWaiterTracker.WaiterKind = cancelUnderlyingLoadOnCallerCancellation
+            ? .owning
+            : .shared
+        let waiterID = flight.waiterTracker.enter(
+            kind: waiterKind,
+            cancellationOwnerID: cancellationOwnerID
+        )
+        defer {
+            if flight.waiterTracker.exit(waiterID, kind: waiterKind) {
+                flight.task.cancel()
             }
+        }
+
+        let race = RootLoadTaskWaitRace()
+        let bridgeTask = Task {
+            await race.resolve(flight.task.result)
+        }
+        defer { bridgeTask.cancel() }
+
+        let root = try await withTaskCancellationHandler {
+            try await race.value()
+        } onCancel: {
+            switch flight.waiterTracker.cancelWaiter(waiterID, kind: waiterKind) {
+            case .cancelUnderlyingTask:
+                flight.task.cancel()
+                if !cancelUnderlyingLoadOnCallerCancellation {
+                    race.cancel()
+                }
+            case .cancelWaiterOnly:
+                race.cancel()
+            }
+        }
+        if cancelUnderlyingLoadOnCallerCancellation {
             #if DEBUG
                 if let rootLoadWillReturnHandlerForTesting {
                     await rootLoadWillReturnHandlerForTesting(standardizedPath, root.id)
                 }
             #endif
-            // The caller must receive a committed root before checking cancellation. Throwing
-            // here would abandon a store-only root that its UI cleanup has never learned about.
+            // The caller must receive a committed root before checking cancellation when it
+            // owns cancellation. Throwing here would abandon an unretained store-only root.
             return root
-        }
-        let race = RootLoadTaskWaitRace()
-        Task {
-            await race.resolve(task.result)
-        }
-        let root = try await withTaskCancellationHandler {
-            try await race.value()
-        } onCancel: {
-            race.cancel()
         }
         try Task.checkCancellation()
         return root
     }
 
-    package func cancelRootLoad(path: String) {
-        let standardizedPath = (path as NSString).standardizingPath
-        guard let flight = rootLoadFlightsByPath[standardizedPath] else { return }
+    private func resolveRootLoadFlightPath(for path: String) -> String? {
+        let rawStandardized = StandardizedPath.absolute(path)
+        if rootLoadFlightsByPath[rawStandardized] != nil {
+            return rawStandardized
+        }
+        guard let canonical = StandardizedPath.canonicalWorkspaceRootPath(path) else {
+            return nil
+        }
+        let canonicalStandardized = StandardizedPath.absolute(canonical)
+        if rootLoadFlightsByPath[canonicalStandardized] != nil {
+            return canonicalStandardized
+        }
+        return rootLoadFlightsByPath.keys.first { key in
+            StandardizedPath.canonicalWorkspaceRootPath(key).map(StandardizedPath.absolute) == canonicalStandardized
+        }
+    }
+
+    package func cancelRootLoad(path: String, ownerID: UUID? = nil) {
+        guard let standardizedPath = resolveRootLoadFlightPath(for: path),
+              let flight = rootLoadFlightsByPath[standardizedPath]
+        else { return }
+        guard flight.waiterTracker.requestPathCancellation(ownerID: ownerID) else {
+            return
+        }
         flight.task.cancel()
         removeRootLoadFlight(
             standardizedPath: standardizedPath,

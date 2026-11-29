@@ -3012,6 +3012,18 @@ class WorkspaceFilesViewModel: ObservableObject {
         )
     }
 
+    @MainActor
+    func ownsActiveVisibleRootShell(rootID: UUID) -> Bool {
+        workspaceFileContextRootsByRootKey.values.contains { $0.id == rootID }
+    }
+
+    @MainActor
+    func detachRootPresentationsIfUnowned(ids rootIDs: [UUID]) async {
+        let unownedIDs = rootIDs.filter { !ownsActiveVisibleRootShell(rootID: $0) }
+        guard !unownedIDs.isEmpty else { return }
+        await workspaceFileContextStore.detachRootPresentations(ids: unownedIDs)
+    }
+
     /// Detaches only the root shell/projection state. Store unloading is optional so later workspace
     /// switch code can separate UI shell lifecycle from catalog ownership.
     @MainActor
@@ -3165,7 +3177,8 @@ class WorkspaceFilesViewModel: ObservableObject {
                     respectCursorignore: self.respectCursorignore,
                     skipSymlinks: self.skipSymlinks,
                     enableHierarchicalIgnores: self.enableHierarchicalIgnores,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                    cancelUnderlyingLoadOnCallerCancellation: true,
+                    cancellationOwnerID: loadTaskID
                 )
                 #if DEBUG
                     restorePerfRecorder.event(
@@ -3291,27 +3304,41 @@ class WorkspaceFilesViewModel: ObservableObject {
                 } else {
                     currentRootGeneration != nil
                 }
-                let canCleanSharedRootState = tokenIsCurrent || !hasNewerRootLoadForKey
+                let hasNewerShellInNewerLifecycle = !lifecycleIsCurrent
+                    && workspaceFileContextRootsByRootKey[rootKey] != nil
+                let canCleanSharedRootState = tokenIsCurrent
+                    || (!hasNewerRootLoadForKey && !hasNewerShellInNewerLifecycle)
                 let loadOwnsRootShell = appendedRootFolder != nil || !hadRootShellBeforeLoad
                 if canCleanSharedRootState {
-                    await workspaceFileContextStore.cancelRootLoad(path: rootPath)
+                    await workspaceFileContextStore.cancelRootLoad(path: rootPath, ownerID: loadTaskID)
                 }
+                let lifecycleStillMatchesAfterCancel = rootLoadLifecycleGeneration == loadToken.lifecycleGeneration
                 if let loadedWorkspaceRootRecord {
                     if canCleanSharedRootState, loadOwnsRootShell {
-                        if workspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id {
+                        if lifecycleStillMatchesAfterCancel,
+                           workspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id
+                        {
                             workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
+                            rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
                         }
-                        if preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id {
+                        if lifecycleStillMatchesAfterCancel,
+                           preloadedWorkspaceFileContextRootsByRootKey[rootKey]?.id == loadedWorkspaceRootRecord.id
+                        {
                             preloadedWorkspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
                         }
-                        rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
-                        await workspaceFileContextStore.unloadRoot(id: loadedWorkspaceRootRecord.id)
+                        await detachRootPresentationsIfUnowned(ids: [loadedWorkspaceRootRecord.id])
                     }
-                } else if canCleanSharedRootState, loadOwnsRootShell, let workspaceRoot = workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey) {
+                } else if canCleanSharedRootState,
+                          loadOwnsRootShell,
+                          lifecycleStillMatchesAfterCancel,
+                          let workspaceRoot = workspaceFileContextRootsByRootKey.removeValue(forKey: rootKey)
+                {
                     rootShellPersistenceKeysByRootKey.removeValue(forKey: rootKey)
-                    await workspaceFileContextStore.unloadRoot(id: workspaceRoot.id)
+                    await detachRootPresentationsIfUnowned(ids: [workspaceRoot.id])
                 }
-                if canCleanSharedRootState {
+                let canCleanShellState = canCleanSharedRootState
+                    && (lifecycleStillMatchesAfterCancel || workspaceFileContextRootsByRootKey[rootKey] == nil)
+                if canCleanShellState {
                     await workspaceFileContextStore.unregisterDeferredReplayRootGeneration(forRootKey: rootKey)
                     self.currentSlicesByRoot.removeValue(forKey: stdRootPath)
                     self.requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
@@ -3321,11 +3348,11 @@ class WorkspaceFilesViewModel: ObservableObject {
                     removePartiallyLoadedRoot(
                         appendedRootFolder,
                         notifyWorkspaceManager: false,
-                        cleanupSharedRootState: canCleanSharedRootState
+                        cleanupSharedRootState: canCleanShellState
                     )
                 } else if let attachedRootFolder, !loadOwnsRootShell {
                     resetRootShellToUnmaterializedProjection(attachedRootFolder)
-                } else if canCleanSharedRootState {
+                } else if canCleanShellState {
                     removeFolderBeingAdded()
                 }
 
@@ -3368,7 +3395,7 @@ class WorkspaceFilesViewModel: ObservableObject {
                 if self.currentFolderLoadingTaskID == loadTaskID {
                     self.currentFolderLoadingTask?.cancel()
                 }
-                await self.workspaceFileContextStore.cancelRootLoad(path: loadRootPath)
+                await self.workspaceFileContextStore.cancelRootLoad(path: loadRootPath, ownerID: loadTaskID)
             }
         }
     }

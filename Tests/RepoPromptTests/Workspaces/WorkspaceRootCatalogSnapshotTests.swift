@@ -382,6 +382,116 @@ import XCTest
         }
 
         @MainActor
+        func testSupersededWorkspaceHydrationPreservesRetainedRootLifetime() async throws {
+            let retainedRootURL = try makeTemporaryRoot(name: "SupersededRetainedRoot")
+            let unretainedRootURL = try makeTemporaryRoot(name: "SupersededUnretainedRoot")
+            let unretainedCanonicalPath = unretainedRootURL.standardizedFileURL.path
+            let seedWorkspace = WorkspaceModel(name: "Seed", repoPaths: [retainedRootURL.path])
+            let workspaceA = WorkspaceModel(
+                name: "WorkspaceA",
+                repoPaths: [retainedRootURL.path, unretainedRootURL.path]
+            )
+            let workspaceB = WorkspaceModel(name: "WorkspaceB", repoPaths: [])
+            let manager = makeManager(workspaces: [seedWorkspace, workspaceA, workspaceB], active: workspaceB)
+            let store = manager.fileManager.workspaceFileContextStore
+
+            let initialSwitch = await manager.switchWorkspace(to: seedWorkspace, saveState: false, reason: "initial-seed")
+            XCTAssertTrue(initialSwitch.didSwitch)
+            let initialVisibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            let retainedRoot = try XCTUnwrap(initialVisibleRoots.first)
+            let retention = try await store.retainRoots(ids: [retainedRoot.id])
+            addTeardownBlock { await store.releaseRootRetention(retention) }
+
+            let returnToB = await manager.switchWorkspace(to: workspaceB, saveState: false, reason: "park-on-b")
+            XCTAssertTrue(returnToB.didSwitch)
+
+            let gate = RootHydrationSuspensionGate()
+            let holdFlag = HydrationFirstCallGateFlag()
+            await store.setRootLoadWillReturnHandlerForTesting { path, _ in
+                guard path == unretainedCanonicalPath, holdFlag.claimFirst() else { return }
+                await gate.hold()
+            }
+            addTeardownBlock {
+                await store.setRootLoadWillReturnHandlerForTesting(nil)
+                await gate.release()
+            }
+
+            let hydrateATask = Task { @MainActor in
+                await manager.hydrateWorkspaceFoldersForTesting(for: workspaceA)
+            }
+            await gate.waitUntilHeld()
+
+            let switchToBResult = await manager.switchWorkspace(to: workspaceB, saveState: false, reason: "supersede-with-b")
+            XCTAssertTrue(switchToBResult.didSwitch)
+            await gate.release()
+            await hydrateATask.value
+
+            let stillCurrent = await store.isRootRetentionCurrent(retention)
+            XCTAssertTrue(stillCurrent, "Superseded hydration cleanup must preserve RootRetention lifetimes")
+            let storedRoots = await store.roots()
+            XCTAssertTrue(storedRoots.contains { $0.id == retainedRoot.id })
+            XCTAssertFalse(storedRoots.contains { $0.standardizedFullPath == unretainedCanonicalPath })
+        }
+
+        @MainActor
+        func testSupersededWorkspaceHydrationNeverDetachesSharedRootOwnedByNewlyActiveWorkspace() async throws {
+            let sharedRootURL = try makeTemporaryRoot(name: "SharedRootOwnership")
+            let sharedCanonicalPath = sharedRootURL.standardizedFileURL.path
+            try "shared\n".write(
+                to: sharedRootURL.appendingPathComponent("Shared.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+            let workspaceA = WorkspaceModel(name: "WorkspaceA", repoPaths: [sharedRootURL.path])
+            let workspaceB = WorkspaceModel(name: "WorkspaceB", repoPaths: [sharedRootURL.path])
+            let rootless = WorkspaceModel(name: "Rootless", repoPaths: [])
+            let manager = makeManager(workspaces: [workspaceA, workspaceB, rootless], active: rootless)
+            let store = manager.fileManager.workspaceFileContextStore
+
+            let gate = RootHydrationSuspensionGate()
+            let holdFlag = HydrationFirstCallGateFlag()
+            let capturedRootID = HydrationRootIDBox()
+            await store.setRootLoadWillReturnHandlerForTesting { path, rootID in
+                guard path == sharedCanonicalPath, holdFlag.claimFirst() else { return }
+                capturedRootID.set(rootID)
+                await gate.hold()
+            }
+            addTeardownBlock {
+                await store.setRootLoadWillReturnHandlerForTesting(nil)
+                await gate.release()
+            }
+
+            let hydrateATask = Task { @MainActor in
+                await manager.hydrateWorkspaceFoldersForTesting(for: workspaceA)
+            }
+            await gate.waitUntilHeld()
+
+            let sharedRootID = try XCTUnwrap(capturedRootID.get())
+
+            // Supersede Workspace A's in-flight hydration by switching to Workspace B, which shares the root.
+            let switchToBResult = await manager.switchWorkspace(to: workspaceB, saveState: false, reason: "shared-b")
+            XCTAssertTrue(switchToBResult.didSwitch)
+            XCTAssertTrue(manager.fileManager.ownsActiveVisibleRootShell(rootID: sharedRootID))
+
+            await gate.release()
+            await hydrateATask.value
+
+            XCTAssertEqual(manager.activeWorkspaceID, workspaceB.id)
+            XCTAssertTrue(
+                manager.fileManager.ownsActiveVisibleRootShell(rootID: sharedRootID),
+                "Superseded Workspace A hydration must never detach a shared root owned by active Workspace B"
+            )
+            let visibleAfterRelease = await store.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(visibleAfterRelease.map(\.id), [sharedRootID])
+            let snapshotB = try await manager.awaitWorkspaceRootCatalogSnapshot(
+                workspaceID: workspaceB.id,
+                timeout: .seconds(1)
+            )
+            XCTAssertEqual(snapshotB.primaryRoots.map(\.id), [sharedRootID])
+            await store.unloadRoot(id: sharedRootID)
+        }
+
+        @MainActor
         private func makeManager(
             workspaces: [WorkspaceModel],
             active: WorkspaceModel
@@ -445,6 +555,36 @@ import XCTest
             let waiters = releaseWaiters
             releaseWaiters.removeAll()
             waiters.forEach { $0.resume() }
+        }
+    }
+
+    private final class HydrationFirstCallGateFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+
+        func claimFirst() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !claimed else { return false }
+            claimed = true
+            return true
+        }
+    }
+
+    private final class HydrationRootIDBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var rootID: UUID?
+
+        func set(_ id: UUID) {
+            lock.lock()
+            rootID = id
+            lock.unlock()
+        }
+
+        func get() -> UUID? {
+            lock.lock()
+            defer { lock.unlock() }
+            return rootID
         }
     }
 #endif

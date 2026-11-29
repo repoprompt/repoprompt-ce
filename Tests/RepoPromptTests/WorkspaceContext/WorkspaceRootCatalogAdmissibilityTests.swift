@@ -306,6 +306,688 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         XCTAssertEqual(joinedAfterCompletion.id, loaded.id)
     }
 
+    func testSharedInFlightLoadSurvivesOwningAndPathCancelUntilLastSharedWaiterCancels() async throws {
+        actor CancellationAwareFactoryProbe {
+            private var entered = false
+            private var underlyingCancelled = false
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseContinuation: CheckedContinuation<Void, Error>?
+
+            func enterAndSuspend() async throws {
+                entered = true
+                let waiters = enteredWaiters
+                enteredWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        if underlyingCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            releaseContinuation = continuation
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.markCancelled() }
+                }
+            }
+
+            private func markCancelled() {
+                underlyingCancelled = true
+                let waiters = cancelWaiters
+                cancelWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                releaseContinuation?.resume(throwing: CancellationError())
+                releaseContinuation = nil
+            }
+
+            func waitUntilEntered() async {
+                guard !entered else { return }
+                await withCheckedContinuation { enteredWaiters.append($0) }
+            }
+
+            func waitUntilCancelled() async {
+                guard !underlyingCancelled else { return }
+                await withCheckedContinuation { cancelWaiters.append($0) }
+            }
+
+            var isUnderlyingCancelled: Bool {
+                underlyingCancelled
+            }
+        }
+
+        let path = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path.path))
+        let probe = CancellationAwareFactoryProbe()
+        let originalHost = WorkspaceFileContextHost.app()
+        let host = WorkspaceFileContextHost(
+            rootReusableSnapshotCoordinator: originalHost.rootReusableSnapshotCoordinator,
+            rootMaterializationHintEvaluator: originalHost.rootMaterializationHintEvaluator,
+            rootSeedPlanner: originalHost.rootSeedPlanner,
+            workspaceStateAuthority: originalHost.workspaceStateAuthority,
+            worktreeSeedGitService: originalHost.worktreeSeedGitService,
+            fileSystemFactory: WorkspaceFileSystemServiceFactory { _, _, _, _, _ in
+                try await probe.enterAndSuspend()
+                throw CancellationError()
+            }
+        )
+        let store = WorkspaceFileContextStore(
+            host: host,
+            codemapRuntimeProvider: { throw CancellationError() },
+            codemapGitEligibilityProbe: .production(),
+            nonGitCodeMapsEnabled: false,
+            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+        )
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+
+        let ownerTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await probe.waitUntilEntered()
+
+        let sharedTask1 = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        let sharedTask2 = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        for _ in 0 ..< 4 {
+            await Task.yield()
+            _ = await store.rootRefs()
+        }
+
+        let variantPath = if canonicalPath.hasPrefix("/var/") || canonicalPath.hasPrefix("/tmp/") {
+            "  /private\(canonicalPath)/  "
+        } else {
+            "  \(canonicalPath)/  "
+        }
+        await store.cancelRootLoad(path: variantPath)
+        ownerTask.cancel()
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Owning caller must unblock promptly with CancellationError when shared waiters remain")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let cancelledWhileTwoSharedWaitersRemain = await probe.isUnderlyingCancelled
+        XCTAssertFalse(
+            cancelledWhileTwoSharedWaitersRemain,
+            "Deferred cancel must not cancel underlying flight while shared waiters remain"
+        )
+
+        sharedTask1.cancel()
+        do {
+            _ = try await sharedTask1.value
+            XCTFail("First shared waiter must cancel promptly")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let cancelledWhileSecondSharedWaiterRemains = await probe.isUnderlyingCancelled
+        XCTAssertFalse(
+            cancelledWhileSecondSharedWaiterRemains,
+            "Deferred cancel must wait until the final shared waiter leaves"
+        )
+
+        sharedTask2.cancel()
+        do {
+            _ = try await sharedTask2.value
+            XCTFail("Last shared waiter must cancel promptly")
+        } catch is CancellationError {
+            // Expected.
+        }
+        await probe.waitUntilCancelled()
+        let cancelledAfterAllWaitersLeft = await probe.isUnderlyingCancelled
+        XCTAssertTrue(
+            cancelledAfterAllWaitersLeft,
+            "Underlying load must cancel promptly once all waiters have left"
+        )
+    }
+
+    func testOwningCancellationCompletesSharedInFlightLoadForRemainingSharedWaiter() async throws {
+        actor SharedFlightGate {
+            private var entered = false
+            private var released = false
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func hold() async {
+                entered = true
+                let waiters = enteredWaiters
+                enteredWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                guard !released else { return }
+                await withCheckedContinuation { releaseWaiters.append($0) }
+            }
+
+            func waitUntilEntered() async {
+                guard !entered else { return }
+                await withCheckedContinuation { enteredWaiters.append($0) }
+            }
+
+            func release() {
+                released = true
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
+
+        let path = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path.path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let gate = SharedFlightGate()
+        await store.setRootLoadWillStartHandler { startedPath in
+            guard startedPath == canonicalPath else { return }
+            await gate.hold()
+        }
+        addTeardownBlock {
+            await store.setRootLoadWillStartHandler(nil)
+            await gate.release()
+        }
+
+        let ownerTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await gate.waitUntilEntered()
+
+        let sharedTask = Task {
+            try await store.loadOrJoinPrimaryRoot(
+                path: canonicalPath,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: false
+            )
+        }
+        for _ in 0 ..< 4 {
+            await Task.yield()
+            _ = await store.rootRefs()
+        }
+
+        ownerTask.cancel()
+        do {
+            _ = try await ownerTask.value
+            XCTFail("Cancelled owning caller must unblock promptly while shared waiter remains")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.release()
+        let sharedRoot = try await sharedTask.value
+        addTeardownBlock { await store.unloadRoot(id: sharedRoot.id) }
+        XCTAssertEqual(sharedRoot.standardizedFullPath, canonicalPath)
+    }
+
+    func testLoadFolderCancellationPreservesRetainedRootLifetimeAndUnloadsUnretainedRoot() async throws {
+        actor AttachedRootCapture {
+            private var captured: (rootID: UUID, lease: WorkspaceFileContextStore.RootRetention)?
+            private var waiters: [CheckedContinuation<(rootID: UUID, lease: WorkspaceFileContextStore.RootRetention), Never>] = []
+
+            func record(rootID: UUID, lease: WorkspaceFileContextStore.RootRetention) {
+                captured = (rootID, lease)
+                let pending = waiters
+                waiters.removeAll()
+                pending.forEach { $0.resume(returning: (rootID, lease)) }
+            }
+
+            func waitForCapture() async -> (rootID: UUID, lease: WorkspaceFileContextStore.RootRetention) {
+                if let captured {
+                    return captured
+                }
+                return await withCheckedContinuation { waiters.append($0) }
+            }
+        }
+
+        let dir = try directory()
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
+        let workspace = WorkspaceModel(name: "LoadFolderRetention", repoPaths: [dir.path])
+
+        let capture = AttachedRootCapture()
+        filesVM.setRootLoadDidAttachRootShellHandler { _, rootID in
+            if let lease = try? await store.retainRoots(ids: [rootID]) {
+                await capture.record(rootID: rootID, lease: lease)
+            }
+            try? await Task.sleep(for: .seconds(5))
+        }
+        addTeardownBlock { filesVM.setRootLoadDidAttachRootShellHandler(nil) }
+
+        let loadTask = Task { @MainActor in
+            try await filesVM.loadFolder(at: dir, for: workspace, freshStart: false)
+        }
+        let captured = await capture.waitForCapture()
+        loadTask.cancel()
+        do {
+            try await loadTask.value
+            XCTFail("Cancelled loadFolder must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        let rootID = captured.rootID
+        let lease = captured.lease
+        let isStillCurrent = await store.isRootRetentionCurrent(lease)
+        XCTAssertTrue(isStillCurrent, "Cancelled loadFolder must preserve active RootRetention")
+        let visibleAfterCancel = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertTrue(visibleAfterCancel.isEmpty)
+        let allAfterCancel = await store.rootRefs()
+        XCTAssertEqual(allAfterCancel.map(\.id), [rootID])
+
+        await store.releaseRootRetention(lease)
+        let afterRelease = await store.rootRefs()
+        XCTAssertTrue(afterRelease.isEmpty, "Releasing retention after detached cancel must unload cleanly")
+
+        // Without retention, cancelling loadFolder unloads the root immediately.
+        let unretainedAttached = expectation(description: "unretained attached root shell")
+        filesVM.setRootLoadDidAttachRootShellHandler { _, _ in
+            unretainedAttached.fulfill()
+            try? await Task.sleep(for: .seconds(5))
+        }
+        let unretainedTask = Task { @MainActor in
+            try await filesVM.loadFolder(at: dir, for: workspace, freshStart: false)
+        }
+        await fulfillment(of: [unretainedAttached], timeout: 2)
+        unretainedTask.cancel()
+        do {
+            try await unretainedTask.value
+            XCTFail("Cancelled unretained loadFolder must throw")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let finalRoots = await store.rootRefs()
+        XCTAssertTrue(finalRoots.isEmpty, "Unretained cancelled loadFolder must unload the root cleanly")
+    }
+
+    func testLoadFolderErrorCleanupNeverDetachesRootOwnedByNewerActiveShell() async throws {
+        actor AttachedRootGate {
+            private var capturedRootID: UUID?
+            private var capturedWaiters: [CheckedContinuation<UUID, Never>] = []
+            private var released = false
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func recordAndHold(rootID: UUID) async {
+                capturedRootID = rootID
+                let waiters = capturedWaiters
+                capturedWaiters.removeAll()
+                waiters.forEach { $0.resume(returning: rootID) }
+                guard !released else { return }
+                await withCheckedContinuation { releaseWaiters.append($0) }
+            }
+
+            func waitForCapturedRootID() async -> UUID {
+                if let capturedRootID {
+                    return capturedRootID
+                }
+                return await withCheckedContinuation { capturedWaiters.append($0) }
+            }
+
+            func release() {
+                released = true
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
+
+        let dir = try directory()
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
+        let workspaceA = WorkspaceModel(name: "LoadFolderOwnerA", repoPaths: [dir.path])
+        let workspaceB = WorkspaceModel(name: "LoadFolderOwnerB", repoPaths: [dir.path])
+
+        let gate = AttachedRootGate()
+        filesVM.setRootLoadDidAttachRootShellHandler { _, rootID in
+            await gate.recordAndHold(rootID: rootID)
+        }
+        addTeardownBlock {
+            await MainActor.run {
+                filesVM.setRootLoadDidAttachRootShellHandler(nil)
+            }
+            await gate.release()
+        }
+
+        let loadATask = Task { @MainActor in
+            try await filesVM.loadFolder(at: dir, for: workspaceA, freshStart: false)
+        }
+        let rootID = await gate.waitForCapturedRootID()
+        let storedRoots = await store.roots()
+        let rootRecord = try XCTUnwrap(storedRoots.first { $0.id == rootID })
+
+        // Supersede Workspace A's presentation and attach the shared root to Workspace B's active shell.
+        await filesVM.detachAllRootFolderPresentations()
+        let reloadedRecord = try await store.loadRoot(path: rootRecord.fullPath)
+        try filesVM.attachRootShell(for: reloadedRecord, workspaceID: workspaceB.id)
+        XCTAssertTrue(filesVM.ownsActiveVisibleRootShell(rootID: reloadedRecord.id))
+
+        await gate.release()
+        do {
+            try await loadATask.value
+            XCTFail("Superseded loadFolder must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        XCTAssertTrue(
+            filesVM.ownsActiveVisibleRootShell(rootID: reloadedRecord.id),
+            "Superseded loadFolder error cleanup must preserve active shell ownership"
+        )
+        let visibleAfterRelease = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertEqual(visibleAfterRelease.map(\.id), [reloadedRecord.id])
+        await store.unloadRoot(id: reloadedRecord.id)
+    }
+
+    func testRejectedLoadFolderDoesNotCancelIncumbentConflictingInFlightRootLoad() async throws {
+        actor IncumbentLoadGate {
+            private var entered = false
+            private var released = false
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func hold() async {
+                entered = true
+                let waiters = enteredWaiters
+                enteredWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                guard !released else { return }
+                await withCheckedContinuation { releaseWaiters.append($0) }
+            }
+
+            func waitUntilEntered() async {
+                guard !entered else { return }
+                await withCheckedContinuation { enteredWaiters.append($0) }
+            }
+
+            func release() {
+                released = true
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
+
+        let dir = try directory()
+        let canonicalPath = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let filesVM = WorkspaceFilesViewModel(workspaceFileContextStore: store)
+        let workspace = WorkspaceModel(name: "RejectedLoadFolder", repoPaths: [dir.path])
+        let gate = IncumbentLoadGate()
+
+        await store.setRootLoadWillStartHandler { startedPath in
+            guard startedPath == canonicalPath else { return }
+            await gate.hold()
+        }
+        addTeardownBlock {
+            await store.setRootLoadWillStartHandler(nil)
+            await gate.release()
+        }
+
+        let incumbentTask = Task {
+            try await store.loadRoot(
+                path: canonicalPath,
+                kind: .sessionWorktree,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        await gate.waitUntilEntered()
+
+        do {
+            try await filesVM.loadFolder(at: dir, for: workspace, freshStart: false)
+            XCTFail("Conflicting loadFolder must fail with rootLoadInFlightWithDifferentConfiguration")
+        } catch let error as WorkspaceFileContextStoreError {
+            XCTAssertEqual(error, .rootLoadInFlightWithDifferentConfiguration(canonicalPath))
+        }
+
+        await gate.release()
+        let incumbentRoot = try await incumbentTask.value
+        addTeardownBlock { await store.unloadRoot(id: incumbentRoot.id) }
+        XCTAssertEqual(incumbentRoot.kind, .sessionWorktree)
+        XCTAssertEqual(incumbentRoot.standardizedFullPath, canonicalPath)
+    }
+
+    func testCoWaitingOwningCallerSurvivesOtherOwnerCancelRootLoadAndCancelsWhenLastOwnerLeaves() async throws {
+        actor GateProbe {
+            private var entered = false
+            private var released = false
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func hold() async {
+                entered = true
+                let waiters = enteredWaiters
+                enteredWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                guard !released else { return }
+                await withCheckedContinuation { releaseWaiters.append($0) }
+            }
+
+            func waitUntilEntered() async {
+                guard !entered else { return }
+                await withCheckedContinuation { enteredWaiters.append($0) }
+            }
+
+            func release() {
+                released = true
+                let waiters = releaseWaiters
+                releaseWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
+
+        // Part 1: Co-waiting owning caller completes cleanly when the first owner cancels and calls cancelRootLoad(ownerID:).
+        let path1 = try directory()
+        let canonicalPath1 = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path1.path))
+        let store1 = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true,
+            respectCursorignore: true,
+            globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true,
+            skipSymlinks: true,
+            showEmptyFolders: false
+        )
+        let gate = GateProbe()
+        await store1.setRootLoadWillStartHandler { startedPath in
+            guard startedPath == canonicalPath1 else { return }
+            await gate.hold()
+        }
+        addTeardownBlock {
+            await store1.setRootLoadWillStartHandler(nil)
+            await gate.release()
+        }
+
+        let ownerAID = UUID()
+        let ownerBID = UUID()
+        let ownerATask = Task {
+            try await store1.loadRoot(
+                path: canonicalPath1,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true,
+                cancellationOwnerID: ownerAID
+            )
+        }
+        await gate.waitUntilEntered()
+
+        let ownerBTask = Task {
+            try await store1.loadRoot(
+                path: canonicalPath1,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true,
+                cancellationOwnerID: ownerBID
+            )
+        }
+        for _ in 0 ..< 4 {
+            await Task.yield()
+            _ = await store1.rootRefs()
+        }
+
+        await store1.cancelRootLoad(path: canonicalPath1, ownerID: ownerAID)
+        ownerATask.cancel()
+        do {
+            _ = try await ownerATask.value
+            XCTFail("Cancelled ownerA must unblock promptly with CancellationError while ownerB remains")
+        } catch is CancellationError {
+            // Expected.
+        }
+
+        await gate.release()
+        let ownerBRoot = try await ownerBTask.value
+        addTeardownBlock { await store1.unloadRoot(id: ownerBRoot.id) }
+        XCTAssertEqual(ownerBRoot.standardizedFullPath, canonicalPath1)
+
+        // Part 2: Deferred path cancellation cancels the underlying task once the final co-waiting owner also cancels.
+        actor FactoryCancelProbe {
+            private var entered = false
+            private var underlyingCancelled = false
+            private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+            private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseContinuation: CheckedContinuation<Void, Error>?
+
+            func enterAndSuspend() async throws {
+                entered = true
+                let waiters = enteredWaiters
+                enteredWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                        if underlyingCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            releaseContinuation = continuation
+                        }
+                    }
+                } onCancel: {
+                    Task { await self.markCancelled() }
+                }
+            }
+
+            private func markCancelled() {
+                underlyingCancelled = true
+                let waiters = cancelWaiters
+                cancelWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                releaseContinuation?.resume(throwing: CancellationError())
+                releaseContinuation = nil
+            }
+
+            func waitUntilEntered() async {
+                guard !entered else { return }
+                await withCheckedContinuation { enteredWaiters.append($0) }
+            }
+
+            func waitUntilCancelled() async {
+                guard !underlyingCancelled else { return }
+                await withCheckedContinuation { cancelWaiters.append($0) }
+            }
+
+            var isUnderlyingCancelled: Bool {
+                underlyingCancelled
+            }
+        }
+
+        let path2 = try directory()
+        let canonicalPath2 = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(path2.path))
+        let probe = FactoryCancelProbe()
+        let originalHost = WorkspaceFileContextHost.app()
+        let host = WorkspaceFileContextHost(
+            rootReusableSnapshotCoordinator: originalHost.rootReusableSnapshotCoordinator,
+            rootMaterializationHintEvaluator: originalHost.rootMaterializationHintEvaluator,
+            rootSeedPlanner: originalHost.rootSeedPlanner,
+            workspaceStateAuthority: originalHost.workspaceStateAuthority,
+            worktreeSeedGitService: originalHost.worktreeSeedGitService,
+            fileSystemFactory: WorkspaceFileSystemServiceFactory { _, _, _, _, _ in
+                try await probe.enterAndSuspend()
+                throw CancellationError()
+            }
+        )
+        let store2 = WorkspaceFileContextStore(
+            host: host,
+            codemapRuntimeProvider: { throw CancellationError() },
+            codemapGitEligibilityProbe: .production(),
+            nonGitCodeMapsEnabled: false,
+            codemapGraphIndexBuildLaunchPolicyForTesting: .disabled
+        )
+
+        let cancelOwnerID = UUID()
+        let firstOwner = Task {
+            try await store2.loadRoot(
+                path: canonicalPath2,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true,
+                cancellationOwnerID: cancelOwnerID
+            )
+        }
+        await probe.waitUntilEntered()
+
+        let secondOwner = Task {
+            try await store2.loadRoot(
+                path: canonicalPath2,
+                kind: .primaryWorkspace,
+                fileSystemSettings: settings,
+                cancelUnderlyingLoadOnCallerCancellation: true
+            )
+        }
+        for _ in 0 ..< 4 {
+            await Task.yield()
+            _ = await store2.rootRefs()
+        }
+
+        await store2.cancelRootLoad(path: canonicalPath2, ownerID: cancelOwnerID)
+        firstOwner.cancel()
+        do {
+            _ = try await firstOwner.value
+            XCTFail("Cancelled firstOwner must unblock promptly")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let cancelledWhileSecondOwnerRemains = await probe.isUnderlyingCancelled
+        XCTAssertFalse(cancelledWhileSecondOwnerRemains)
+
+        secondOwner.cancel()
+        do {
+            _ = try await secondOwner.value
+            XCTFail("Cancelled secondOwner must throw CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        await probe.waitUntilCancelled()
+        let cancelledAfterAllOwnersLeft = await probe.isUnderlyingCancelled
+        XCTAssertTrue(cancelledAfterAllOwnersLeft)
+    }
+
     func testCanonicalWorkspaceRootPathsAndLoadableMetadataNormalizeWhitespaceTildeSystemAndProbe() async throws {
         let dir = try directory()
         let canonicalDir = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(dir.path))
