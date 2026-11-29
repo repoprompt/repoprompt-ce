@@ -12505,6 +12505,8 @@ package actor WorkspaceFileContextStore {
                     await rootLoadDidJoinInFlightHandler(standardizedPath)
                 }
             #endif
+            let reattachesFinalizedPresentation = reattachExistingPresentation
+                && finalizedRootLoad(inFlight.completion) != nil
             return try await awaitRootLoadTask(
                 inFlight,
                 standardizedPath: standardizedPath,
@@ -12512,7 +12514,7 @@ package actor WorkspaceFileContextStore {
                 cancellationOwnerID: cancellationOwnerID
             ) { root in
                 let result = try onLoaded(root)
-                if cancelUnderlyingLoadOnCallerCancellation {
+                if cancelUnderlyingLoadOnCallerCancellation || reattachesFinalizedPresentation {
                     deliverRootPresentation(root)
                 }
                 return result
@@ -12642,12 +12644,13 @@ package actor WorkspaceFileContextStore {
             deferredRootUnloads.remove(lifetime)
         }
         rootPresentations[lifetime] = presentation
-        // Both a newer pending load and an already attached successor own this presentation.
-        if !attached, detachIfUnowned,
-           presentation.pendingHandoffs.isEmpty,
-           presentation.attachmentGeneration == handoff.attachmentGeneration
-        {
+        guard !attached, detachIfUnowned, presentation.pendingHandoffs.isEmpty else { return }
+        if presentation.attachmentGeneration == handoff.attachmentGeneration {
             await detachRootPresentations(ids: [lifetime.rootID])
+        } else {
+            // A successor may have attached and later detached while this older receipt was pending.
+            // Consume that real detach without giving the stale receipt a new detach of its own.
+            await pruneUnretainedDeferredRoots(ids: [lifetime.rootID])
         }
     }
 
@@ -12771,14 +12774,19 @@ package actor WorkspaceFileContextStore {
         await settleRootLoadPresentation(completion: flight.completion, waiterTracker: flight.waiterTracker)
     }
 
+    private func finalizedRootLoad(_ completion: RootLoadFlightCompletion) -> RootLoadCompletionIdentity? {
+        guard let identity = completion.identity(),
+              rootStatesByID[identity.rootID]?.lifetimeID == identity.lifetimeID,
+              !unfinalizedLoadedRootIDs.contains(identity.rootID)
+        else { return nil }
+        return identity
+    }
+
     private func settleRootLoadPresentation(
         completion: RootLoadFlightCompletion,
         waiterTracker: RootLoadFlightWaiterTracker
     ) async {
-        guard let identity = completion.identity(),
-              rootStatesByID[identity.rootID]?.lifetimeID == identity.lifetimeID,
-              !unfinalizedLoadedRootIDs.contains(identity.rootID)
-        else { return }
+        guard let identity = finalizedRootLoad(completion) else { return }
         let lifetime = RetainedRootLifetime(rootID: identity.rootID, lifetimeID: identity.lifetimeID)
         // Even after the flight was unregistered, a direct load may have claimed this root.
         if rootPresentations[lifetime, default: .init()].deliveryGeneration == identity.presentationDelivery,
@@ -13294,14 +13302,11 @@ package actor WorkspaceFileContextStore {
             guard seenRootIDs.insert(rootID).inserted else { return false }
             guard let state = rootStatesByID[rootID] else { return true }
             let lifetime = RetainedRootLifetime(rootID: rootID, lifetimeID: state.lifetimeID)
-            if preservingRetainedLifetimes {
-                if rootPresentations[lifetime]?.pendingHandoffs.isEmpty == false { return false }
-                if rootRetentionCounts[lifetime, default: 0] > 0
-                    || rootPresentations[lifetime]?.deliveryWaiters?.hasActiveWaiters() == true
-                {
-                    deferredRootUnloads.insert(lifetime)
-                    return false
-                }
+            if preservingRetainedLifetimes,
+               rootRetentionCounts[lifetime, default: 0] > 0 || rootPresentations[lifetime]?.blocksRemoval == true
+            {
+                deferredRootUnloads.insert(lifetime)
+                return false
             }
             rootPresentations.removeValue(forKey: lifetime)
             deferredRootUnloads.remove(lifetime)

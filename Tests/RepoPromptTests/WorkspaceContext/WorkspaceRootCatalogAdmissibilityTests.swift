@@ -30,9 +30,13 @@ final class WorkspaceRootRetentionTests: XCTestCase {
     }
 
     func testNewLoadCancelsTheOlderDeferredUnloadIntent() async throws {
-        let (store, rootID) = try await fixture()
-        let roots = await store.rootRefs()
-        let path = try XCTUnwrap(roots.first?.fullPath)
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
+        await flight.load.release()
+        let rootID = try await store.loadRoot(path: path).id
+        await flight.settlement.waitUntilEntered()
+
         let lease = try await store.retainRoots(ids: [rootID])
         await store.detachRootPresentations(ids: [rootID])
         let loaded = try await store.loadRoot(path: path)
@@ -40,6 +44,10 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         await store.releaseRootRetention(lease)
         let after = await store.rootRefs()
         XCTAssertEqual(after.map(\.id), [rootID])
+        await flight.settlement.release()
+        var cleanupTasks = flight.cleanupTasks.makeAsyncIterator()
+        let cleanup = await cleanupTasks.next()
+        await cleanup?.value
     }
 
     func testFailedAcquisitionDoesNotPartiallyPinLoadedRoots() async throws {
@@ -1237,6 +1245,35 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         await store.releaseRootRetention(retained.retention)
         let removed = await store.rootRefs()
         XCTAssertTrue(removed.isEmpty)
+    }
+
+    func testFinalAbandonedHandoffSettlesDetachOfAnAttachedSuccessor() async throws {
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        func loadPresentation() async throws -> WorkspaceFileContextStore.RootPresentationHandoff {
+            try await store.loadRootForPresentation(
+                path: path,
+                respectRepoIgnore: true,
+                respectCursorignore: true,
+                skipSymlinks: true,
+                enableHierarchicalIgnores: true
+            )
+        }
+
+        let older = try await loadPresentation()
+        let successor = try await loadPresentation()
+        XCTAssertEqual(older.root.id, successor.root.id)
+        await store.settleRootPresentation(successor, attached: true, detachIfUnowned: false)
+        await store.detachRootPresentations(ids: [successor.root.id])
+
+        let visible = await store.rootRefs(scope: .visibleWorkspace)
+        let awaitingHandoff = await store.rootRefs()
+        XCTAssertTrue(visible.isEmpty)
+        XCTAssertEqual(awaitingHandoff.map(\.id), [older.root.id])
+        await store.settleRootPresentation(older, attached: false, detachIfUnowned: true)
+
+        let remaining = await store.rootRefs()
+        XCTAssertTrue(remaining.isEmpty)
     }
 
     private func holdRootFlight(
