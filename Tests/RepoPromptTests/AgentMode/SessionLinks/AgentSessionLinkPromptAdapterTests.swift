@@ -1421,6 +1421,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
             }
             XCTAssertEqual(vm.agentSessionLinkRunCatalogProjectionByEndpoint[input.observer]?.routeToken, route, "Supplement drift must not invalidate the route instead")
             XCTAssertEqual(session.pendingHandoff.providerSwitchDispatch, proof, "Admitted evidence must never refresh")
+            let bindingUpdatesBeforeAcceptance = vm.test_updateBindingsCallCount
             gate.release()
             let outcome = await send.value
             if drift {
@@ -1431,6 +1432,7 @@ final class AgentSessionLinkCodexPromptAdapterTests: XCTestCase {
                 XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "sent" })
             } else {
                 XCTAssertEqual(outcome, .sent)
+                XCTAssertGreaterThan(vm.test_updateBindingsCallCount, bindingUpdatesBeforeAcceptance, "Physical acceptance must publish the cleared handover projection")
                 XCTAssertEqual(fixture.startedTurns.count, 1)
                 XCTAssertTrue(try XCTUnwrap(fixture.startedTurns.first).contains("SWITCH-READ-PROOF-CORRECTION"))
                 XCTAssertEqual(session.pendingHandoff, .init())
