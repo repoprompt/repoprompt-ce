@@ -12339,6 +12339,29 @@ package actor WorkspaceFileContextStore {
         )
     }
 
+    /// Git tools consume the catalog created by the first loader. Its settings govern that
+    /// lifetime even when a window and the host observed different filesystem preferences.
+    package func loadOrJoinGitDataRoot(
+        path: String, fileSystemSettings: FileSystemSettingsSnapshot
+    ) async throws -> WorkspaceRootRef {
+        try await loadRoot(
+            path: path, isSystemRoot: false, kind: .workspaceGitData,
+            respectRepoIgnore: fileSystemSettings.respectRepoIgnore,
+            respectCursorignore: fileSystemSettings.respectCursorignore,
+            skipSymlinks: fileSystemSettings.skipSymlinks,
+            enableHierarchicalIgnores: fileSystemSettings.enableHierarchicalIgnores,
+            cancelUnderlyingLoadOnCallerCancellation: true, cancellationOwnerID: nil,
+            sessionWorktreeReservationToken: nil, reattachExistingPresentation: false,
+            reuseExistingConfiguration: true
+        ) { root in
+            try Task.checkCancellation()
+            guard let ref = exactRootRef(path: path, kind: .workspaceGitData), ref.id == root.id else {
+                throw WorkspaceFileContextStoreError.rootNotLoaded(root.id)
+            }
+            return ref
+        }
+    }
+
     @discardableResult
     package func loadRoot(
         path: String,
@@ -12442,6 +12465,7 @@ package actor WorkspaceFileContextStore {
         cancellationOwnerID: UUID?,
         sessionWorktreeReservationToken: WorkspaceSessionWorktreeOwnershipToken?,
         reattachExistingPresentation: Bool,
+        reuseExistingConfiguration: Bool = false,
         onLoaded: (WorkspaceRootRecord) throws -> Result
     ) async throws -> Result {
         let standardizedPath = (path as NSString).standardizingPath
@@ -12483,7 +12507,7 @@ package actor WorkspaceFileContextStore {
                     requestedKind: loadConfiguration.kind
                 )
             }
-            guard inFlightConfiguration == loadConfiguration else {
+            guard reuseExistingConfiguration || inFlightConfiguration == loadConfiguration else {
                 throw WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentConfiguration(standardizedPath)
             }
             if let sessionWorktreeReservationToken {
@@ -12532,7 +12556,7 @@ package actor WorkspaceFileContextStore {
                 )
             }
             guard let existingConfiguration = rootLoadConfigurationsByPath[standardizedPath],
-                  existingConfiguration == loadConfiguration
+                  reuseExistingConfiguration || existingConfiguration == loadConfiguration
             else {
                 throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
             }

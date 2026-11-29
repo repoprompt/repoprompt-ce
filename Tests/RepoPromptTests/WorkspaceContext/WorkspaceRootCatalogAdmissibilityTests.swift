@@ -73,6 +73,65 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         XCTAssertEqual(after.map(\.id), [rootID])
     }
 
+    func testGitDataRootJoinsInFlightAndLoadedPresentationWithDifferentSettings() async throws {
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
+        await flight.settlement.release()
+        await store.setRootLoadDidJoinInFlightHandler { _ in await flight.load.release() }
+
+        let presentation = Task {
+            try await store.loadRootForPresentation(
+                path: path, kind: .workspaceGitData, respectRepoIgnore: false,
+                respectCursorignore: false, skipSymlinks: false, enableHierarchicalIgnores: false
+            )
+        }
+        await flight.load.waitUntilEntered()
+        let settings = FileSystemSettingsSnapshot(
+            respectRepoIgnore: true, respectCursorignore: true, globalIgnoreDefaults: "",
+            enableHierarchicalIgnores: true, skipSymlinks: true, showEmptyFolders: false
+        )
+        let joined = try await store.loadOrJoinGitDataRoot(path: path, fileSystemSettings: settings)
+        let handoff = try await presentation.value
+        XCTAssertEqual(joined.id, handoff.root.id)
+        await store.settleRootPresentation(handoff, attached: true, detachIfUnowned: false)
+        var cleanup = flight.cleanupTasks.makeAsyncIterator()
+        await cleanup.next()?.value
+        let existing = try await store.loadOrJoinGitDataRoot(path: path, fileSystemSettings: settings)
+        XCTAssertEqual(existing, joined)
+        await store.unloadRoot(id: joined.id)
+    }
+
+    func testGitDataRootRejectsInFlightAndLoadedPrimaryRoot() async throws {
+        let path = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(directory().path))
+        let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let flight = await holdRootFlight(store, path: path, at: .flightCleanup)
+        await flight.settlement.release()
+        await store.setRootLoadDidJoinInFlightHandler { _ in await flight.load.release() }
+        let primary = Task { try await store.loadRoot(path: path) }
+        await flight.load.waitUntilEntered()
+        let settings = GlobalSettingsStore.shared.fileSystemSettingsSnapshot()
+        do {
+            _ = try await store.loadOrJoinGitDataRoot(path: path, fileSystemSettings: settings)
+            XCTFail("An in-flight primary root cannot serve git artifacts")
+        } catch let WorkspaceFileContextStoreError.rootLoadInFlightWithDifferentKind(_, existing, requested) {
+            XCTAssertEqual(existing, .primaryWorkspace)
+            XCTAssertEqual(requested, .workspaceGitData)
+        }
+        await flight.load.release()
+        let root = try await primary.value
+        var cleanup = flight.cleanupTasks.makeAsyncIterator()
+        await cleanup.next()?.value
+        do {
+            _ = try await store.loadOrJoinGitDataRoot(path: path, fileSystemSettings: settings)
+            XCTFail("A loaded primary root cannot serve git artifacts")
+        } catch let WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentKind(_, existing, requested) {
+            XCTAssertEqual(existing, .primaryWorkspace)
+            XCTAssertEqual(requested, .workspaceGitData)
+        }
+        await store.unloadRoot(id: root.id)
+    }
+
     func testLoadOrJoinPrimaryRootJoinsExistingRootLoadedWithNonDefaultFileSystemSettings() async throws {
         let path = try directory()
         let store = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)

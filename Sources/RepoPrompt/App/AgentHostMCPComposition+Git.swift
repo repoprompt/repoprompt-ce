@@ -52,17 +52,9 @@ extension AgentSessionRuntimeHost {
                 try await requireCurrent()
                 guard !workspace.isSystemWorkspace else { throw MCPFileToolAuthorityFailure.unavailable }
                 let path = directory.appendingPathComponent("_git_data", isDirectory: true).path
-                if let root = await files.exactRootRef(path: path, kind: .workspaceGitData) { return root }
-                let fileSystemSettings = settingsStore.fileSystemSettingsSnapshot()
-                _ = try await files.loadRoot(
-                    path: path,
-                    kind: .workspaceGitData,
-                    fileSystemSettings: fileSystemSettings,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                let root = try await files.loadOrJoinGitDataRoot(
+                    path: path, fileSystemSettings: settingsStore.fileSystemSettingsSnapshot()
                 )
-                guard let root = await files.exactRootRef(path: path, kind: .workspaceGitData) else {
-                    throw MCPFileToolAuthorityFailure.unavailable
-                }
                 try await requireCurrent()
                 return root
             }, commitArtifacts: { candidates in
