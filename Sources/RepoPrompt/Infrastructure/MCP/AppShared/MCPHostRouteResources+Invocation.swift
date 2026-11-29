@@ -47,8 +47,18 @@ extension MCPHostRouteResources {
             if captureIndependentOrigin != nil, independentHostTools.contains(name) || independentFileReads.contains(name), origin == nil {
                 throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
             }
+            // Freeze the observer's input generation at the same synchronous origin snapshot,
+            // matching the physical-window route. Later awaits must not borrow a newer generation.
+            let waitCallOrigin: DomainAgentSessionLinkWaitInput? = if name == MCPWindowToolName.agentSessionLink,
+                                                                      let endpoint = origin?.endpoint
+            {
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
+            } else {
+                nil
+            }
             return try await executeIndependentReadInvocation(
-                context, requiresBoundFileContext: independentFileReads.contains(name), validateInvocation: validateInvocation
+                context, requiresBoundFileContext: independentFileReads.contains(name),
+                waitCallOrigin: waitCallOrigin, validateInvocation: validateInvocation
             ) {
                 try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
                     try await implementation(.init(toolName: name, windowID: self.identity.routeID, context: context), arguments)
@@ -65,15 +75,20 @@ extension MCPHostRouteResources {
     private func executeIndependentReadInvocation(
         _ context: ToolInvocationContext,
         requiresBoundFileContext: Bool,
+        waitCallOrigin: DomainAgentSessionLinkWaitInput?,
         validateInvocation: @escaping MCPToolInvocationValidator,
         body: @escaping @Sendable () async throws -> Value
     ) async throws -> Value {
         let network = ServerNetworkManager.shared
         // Freeze the route's exact run association before the first actor hop. Independent
         // routes never borrow the selected window or a manager fallback to manufacture it.
-        let indexedRunID = context.connectionID.flatMap {
-            runRouteBindings.connectionIDToRunID[$0] ?? runRouteBindings.tabContextByConnectionID[$0]?.runID
-        }
+        // External control-plane tools never index under the caller's run, so they cannot
+        // block that run's steering flush behind their own request.
+        let indexedRunID = MCPToolCapabilities.registersRunOwnedToolExecution(toolName: context.toolName)
+            ? context.connectionID.flatMap {
+                runRouteBindings.connectionIDToRunID[$0] ?? runRouteBindings.tabContextByConnectionID[$0]?.runID
+            }
+            : nil
         let fileContext = requiresBoundFileContext ? context.connectionID.flatMap {
             runRouteBindings.tabContextByConnectionID[$0]
         } : nil
@@ -96,7 +111,8 @@ extension MCPHostRouteResources {
         let ownerIdentity = ObjectIdentifier(self)
         return try await toolExecutionRuntime.execute(
             .init(toolName: context.toolName, windowID: identity.routeID, context: context),
-            ownerIdentity: ownerIdentity, indexedRunID: indexedRunID, lifecycleCorrelation: lifecycleCorrelation,
+            ownerIdentity: ownerIdentity, indexedRunID: indexedRunID, waitCallOrigin: waitCallOrigin,
+            lifecycleCorrelation: lifecycleCorrelation,
             validateInvocation: { [self] invocation, routeID, owner in
                 guard await fileContextIsCurrent() else { return false }
                 let valid = await independentReadInvocationIsCurrent(

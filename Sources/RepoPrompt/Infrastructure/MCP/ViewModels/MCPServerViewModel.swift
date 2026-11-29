@@ -3527,14 +3527,8 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     private func shouldRegisterRunToolExecution(toolName: String) -> Bool {
-        // The per-run idle waiter should observe tools executed *by* the active run.
-        // External control-plane calls (agent_run/agent_manage) may intentionally
-        // steer that same run from outside it; tracking them as run-owned tools can
-        // deadlock steering behind its own MCP request. Agent-run wait ownership is
-        // tracked separately by beginAgentRunWaitScope/endAgentRunWaitScope.
-        let capabilities = MCPToolCapabilities.capabilities(for: toolName)
-        return !capabilities.contains(.agentExternalControl)
-            && !capabilities.contains(.agentExploreControl)
+        // Shared with independent Agent session routes; see the predicate's documentation.
+        MCPToolCapabilities.registersRunOwnedToolExecution(toolName: toolName)
     }
 
     /// Executes `body` with a standardised life‑cycle around every tool call:

@@ -2276,3 +2276,232 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
     }
 #endif
+
+/// Records what each provider body observed and optionally parks it until released.
+private actor IndependentRouteProviderProbe {
+    struct Entry {
+        let waitOrigin: DomainAgentSessionLinkWaitInput?
+        let selfOrigin: AgentSelfMCPCallOrigin?
+    }
+
+    private let autoRelease: Bool
+    private var entries: [String: Entry] = [:]
+    private var released: Set<String> = []
+    private var entryWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var releaseWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    init(autoRelease: Bool) {
+        self.autoRelease = autoRelease
+    }
+
+    func enter(_ name: String, entry: Entry) async {
+        entries[name] = entry
+        entryWaiters.removeValue(forKey: name)?.forEach { $0.resume() }
+        guard !autoRelease, !released.contains(name) else { return }
+        await withCheckedContinuation { releaseWaiters[name, default: []].append($0) }
+    }
+
+    func waitUntilEntered(_ name: String) async {
+        guard entries[name] == nil else { return }
+        await withCheckedContinuation { entryWaiters[name, default: []].append($0) }
+    }
+
+    func release(_ name: String) {
+        released.insert(name)
+        releaseWaiters.removeValue(forKey: name)?.forEach { $0.resume() }
+    }
+
+    func entry(_ name: String) -> Entry? {
+        entries[name]
+    }
+}
+
+/// Accepts one local composer input after the route's synchronous origin snapshot, so a provider
+/// body can prove it received the generation frozen at admission instead of a later one.
+@MainActor
+private final class LocalInputAfterAdmission {
+    private let endpoint: DomainAgentSessionLinkEndpointIdentity
+    private(set) var release: Task<Void, Never>?
+
+    init(endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        self.endpoint = endpoint
+    }
+
+    func acceptOnce() {
+        guard release == nil else { return }
+        release = AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
+    }
+}
+
+/// Regression coverage for #1896: the independent Agent session route must apply the same
+/// run-indexing and `agent_session_link` wait-origin contract as the physical-window route.
+final class MCPIndependentRouteToolExecutionTests: XCTestCase {
+    private static let hostTools: Set<String> = [
+        MCPWindowToolName.agentRun, MCPWindowToolName.agentManage, MCPWindowToolName.agentExplore,
+        MCPWindowToolName.agentSessionLink, MCPWindowToolName.git
+    ]
+
+    func testRunOwnedPredicateExcludesOnlyExternalControlPlaneTools() {
+        for name in [MCPWindowToolName.agentRun, MCPWindowToolName.agentManage, MCPWindowToolName.agentExplore] {
+            XCTAssertFalse(MCPToolCapabilities.registersRunOwnedToolExecution(toolName: name), name)
+        }
+        for name in [MCPWindowToolName.git, MCPWindowToolName.readFile, MCPWindowToolName.agentSessionLink, MCPWindowToolName.history] {
+            XCTAssertTrue(MCPToolCapabilities.registersRunOwnedToolExecution(toolName: name), name)
+        }
+    }
+
+    @MainActor
+    func testExternalControlToolsDoNotIndexUnderTheCallerRun() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: false)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: makeOrigin(), validateInvocation: { _, _, _ in true }
+            )
+            let connectionID = UUID(), runID = UUID()
+            let installed = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-index-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let cleanup = try XCTUnwrap(installed)
+            XCTAssertEqual(route.runRouteBindings.register(
+                connectionID: connectionID, runID: runID, windowID: route.identity.routeID, cleanupReceipt: cleanup
+            ), .registered(displacedConnectionID: nil))
+
+            let expectations: [(name: String, indexesRun: Bool)] = [
+                (MCPWindowToolName.agentRun, false),
+                (MCPWindowToolName.agentManage, false),
+                (MCPWindowToolName.agentExplore, false),
+                (MCPWindowToolName.git, true),
+                (MCPWindowToolName.agentSessionLink, true)
+            ]
+            for (name, indexesRun) in expectations {
+                let pending = Task { try await self.invoke(name, route: route, runtime: runtime, connectionID: connectionID) }
+                await probe.waitUntilEntered(name)
+                XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1, name)
+                XCTAssertEqual(
+                    route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID), indexesRun,
+                    "\(name) run indexing must match the physical-window route"
+                )
+                await probe.release(name)
+                let value = try await pending.value
+                XCTAssertEqual(value, .string(name))
+                XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0, name)
+                XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID), name)
+            }
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: cleanup)
+        }
+    }
+
+    @MainActor
+    func testAgentSessionLinkReceivesWaitOriginCapturedBeforeAdmissionAwaits() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: true)
+            let origin = makeOrigin()
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            // Establish a non-zero generation before dispatch so the provider proves it received
+            // the live bridge snapshot rather than a default zero or a post-await generation.
+            await bridge.acceptLocalInput(for: origin.endpoint).value
+            let admitted = bridge.captureWaitInput(for: origin.endpoint)
+            XCTAssertGreaterThan(admitted.generation, 0)
+
+            let laterInput = LocalInputAfterAdmission(endpoint: origin.endpoint)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: origin, validateInvocation: { _, _, _ in
+                    await laterInput.acceptOnce()
+                    return true
+                }
+            )
+
+            let value = try await invoke(MCPWindowToolName.agentSessionLink, route: route, runtime: runtime, connectionID: UUID())
+            XCTAssertEqual(value, .string(MCPWindowToolName.agentSessionLink))
+            XCTAssertNotNil(laterInput.release, "Local input must be accepted after the synchronous snapshot")
+            XCTAssertEqual(bridge.captureWaitInput(for: origin.endpoint).generation, admitted.generation + 1)
+            let linkEntry = await probe.entry(MCPWindowToolName.agentSessionLink)
+            let entry = try XCTUnwrap(linkEntry)
+            XCTAssertEqual(entry.waitOrigin, admitted, "The provider must observe the generation frozen at admission")
+            XCTAssertEqual(entry.selfOrigin, origin)
+
+            _ = try await invoke(MCPWindowToolName.git, route: route, runtime: runtime, connectionID: UUID())
+            let gitEntry = await probe.entry(MCPWindowToolName.git)
+            XCTAssertNil(try XCTUnwrap(gitEntry).waitOrigin, "Only agent_session_link carries a wait origin")
+            await laterInput.release?.value
+        }
+    }
+
+    // MARK: - Fixture
+
+    private func makeOrigin() -> AgentSelfMCPCallOrigin {
+        AgentSelfMCPCallOrigin(
+            endpoint: DomainAgentSessionLinkEndpointIdentity(
+                windowID: Int.random(in: 1_000_000 ... 9_000_000), workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            ),
+            runID: UUID(), runAttemptID: UUID()
+        )
+    }
+
+    private func makeRuntime() async throws -> MCPDomainRuntime {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("independent-route-\(UUID())")
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: UUID().uuidString, storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return runtime
+    }
+
+    /// Registers a complete canonical catalog whose provider bodies are probes, bound through the
+    /// production independent-route binder the Agent host composition uses.
+    @MainActor
+    private func registerRoute(
+        runtime: MCPDomainRuntime, probe: IndependentRouteProviderProbe, origin: AgentSelfMCPCallOrigin,
+        validateInvocation: @escaping MCPToolInvocationValidator
+    ) async throws -> MCPHostRouteResources {
+        let route = MCPHostRouteResources(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        addTeardownBlock { await route.close() }
+        let service = MCPService(hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {})
+        let binder = route.makeToolBinder(
+            service: service, validateInvocation: validateInvocation, independentHostTools: Self.hostTools,
+            captureIndependentOrigin: { _ in origin },
+            windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
+        )
+        let bindings = try MCPAppToolGroup.orderedToolNames.map { name in
+            let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
+            return MCPDomainToolBinding(definition: definition) { _ in
+                await probe.enter(name, entry: .init(
+                    waitOrigin: AgentSessionLinkWaitCallOrigin.current, selfOrigin: AgentSelfMCPCallOrigin.current
+                ))
+                return .string(name)
+            }
+        }
+        _ = await route.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
+        _ = try await route.registerCatalog(MCPAppToolCatalogRegistration(
+            windowID: route.identity.routeID, providers: [], sharedBindings: bindings, runtime: binder
+        ))
+        return route
+    }
+
+    @MainActor
+    private func invoke(
+        _ name: String, route: MCPHostRouteResources, runtime: MCPDomainRuntime, connectionID: UUID
+    ) async throws -> Value {
+        let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: route.identity.routeID))
+        let tool = try XCTUnwrap(resolved, "\(name) must resolve from the route's registered catalog")
+        let invocation = ToolInvocationContext.trustedLocal(
+            toolName: name, metadata: .init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID)
+        )
+        return try await MCPInvocationContextBridge.withInvocation(invocation) {
+            try await tool.binding([:])
+        }
+    }
+}
