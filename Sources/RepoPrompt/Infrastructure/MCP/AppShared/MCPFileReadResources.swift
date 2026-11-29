@@ -229,7 +229,7 @@ struct MCPFileReadResources {
                     readFile: { input, start, count, lookup in
                         try await MCPWorkspaceFileRead.readStoreFile(
                             input: input, startLine1Based: start, lineCount: count, lookupContext: lookup, store: store,
-                            workspaceMessage: { await Self.workspaceMessage(store: store, path: $0) }
+                            workspaceMessage: { await Self.workspaceMessage(store: store, rootScope: lookup.rootScope, path: $0) }
                         )
                     }, readArtifact: contentEffects.artifact,
                     search: { pattern, mode, regex, insensitive, maxPaths, maxMatches, paths, extensions, excludes, context, wholeWord, countOnly, fuzzy, scope in
@@ -322,7 +322,7 @@ struct MCPFileReadResources {
                 "No selected files could be resolved in the loaded workspace."
             } else if hasStartPath {
                 if let workspaceMessage { await workspaceMessage(startPath) }
-                else { await self.workspaceMessage(store: store, path: startPath) }
+                else { await self.workspaceMessage(store: store, rootScope: lookupContext.rootScope, path: startPath) }
             } else { "The resolved workspace has no configured roots." }
             let reason: MCPStoreBackedFileTreeEmptyReason = hasStartPath ? .requestedPathOutsideLoadedRoots : (presentationMode == .selected ? .selectionEmpty : .rootProjectionEmpty)
             let note = selectedPathsUnavailable ? "Selected files are unavailable" : (hasStartPath ? "Requested path is outside the loaded roots" : "No roots configured")
@@ -331,17 +331,27 @@ struct MCPFileReadResources {
         return (FileTreeResult(tree: fileTree.content, usedSelectedMarker: fileTree.content.contains(" *"), usedCodeMapMarker: showCodeMapMarkers && fileTree.content.contains(" +"), wasTruncated: false, note: nil), fileTree.rootCount, nil)
     }
 
-    private static func workspaceMessage(store: WorkspaceFileContextStore, path: String?) async -> String {
-        let roots = await store.rootRefs(scope: .visibleWorkspace)
+    private static func workspaceMessage(
+        store: WorkspaceFileContextStore,
+        rootScope: WorkspaceLookupRootScope,
+        path: String?
+    ) async -> String {
+        let roots = await store.rootRefs(scope: rootScope)
         if roots.isEmpty {
-            return "No workspace is currently loaded in this window. Use the 'manage_workspaces' tool with action: 'list' to see available workspaces, then action: 'switch' to load one."
+            if case .visibleWorkspace = rootScope {
+                return "No workspace is currently loaded in this window. Use the 'manage_workspaces' tool with action: 'list' to see available workspaces, then action: 'switch' to load one."
+            }
+            return "The resolved workspace has no loaded roots."
         }
         let rootsList = roots.map { "\($0.name) → \($0.fullPath)" }.joined(separator: "; ")
         if let path, !path.isEmpty {
             let standardized = StandardizedPath.absolute((path as NSString).expandingTildeInPath)
             let underRoot = roots.contains { standardized == $0.standardizedFullPath || StandardizedPath.isDescendant(standardized, of: $0.standardizedFullPath) }
             guard path.hasPrefix("/"), !underRoot else { return "Loaded roots: \(rootsList)" }
-            return "The requested path '\(path)' is not inside any loaded folder in this window. Loaded roots: \(rootsList). Use the 'manage_workspaces' tool to switch to a workspace containing this path, or add the folder to the current workspace."
+            if case .visibleWorkspace = rootScope {
+                return "The requested path '\(path)' is not inside any loaded folder in this window. Loaded roots: \(rootsList). Use the 'manage_workspaces' tool to switch to a workspace containing this path, or add the folder to the current workspace."
+            }
+            return "The requested path '\(path)' is not inside any loaded folder for this bound workspace. Loaded roots: \(rootsList)."
         }
         return "Loaded roots: \(rootsList)"
     }
