@@ -113,9 +113,9 @@ final class OracleHeadlessRuntime {
         // An aborted owner (for example an Agent Mode thread stopped mid context_builder
         // follow-up) must terminate the provider stream explicitly. Relying on the iterator
         // being dropped leaves the upstream request running until the provider finishes (#26).
-        let (finalText, _, finalTokenInfo, providerCleanupHandle, terminalOutcome) = try await withTaskCancellationHandler {
+        let (finalText, _, finalTokenInfo, providerCleanupHandle, terminalOutcome, streamEndDiagnostics) = try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(
-                of: (String, String, ChatTokenInfo, ProviderConversationCleanupHandle?, ChatStreamTerminalOutcome?).self
+                of: (String, String, ChatTokenInfo, ProviderConversationCleanupHandle?, ChatStreamTerminalOutcome?, ProviderStreamEndDiagnostics?).self
             ) { group in
                 group.addTask {
                     try await Task.sleep(for: timeout)
@@ -128,9 +128,14 @@ final class OracleHeadlessRuntime {
                     var tokens = ChatTokenInfo()
                     var cleanupHandle: ProviderConversationCleanupHandle?
                     var terminalOutcome: ChatStreamTerminalOutcome?
+                    var streamEndDiagnostics: ProviderStreamEndDiagnostics?
                     var iterator = stream.makeAsyncIterator()
 
                     while let chunk = try await iterator.next() {
+                        if let diagnostics = chunk.streamEndDiagnostics {
+                            streamEndDiagnostics = diagnostics
+                            continue
+                        }
                         accumulatedText += chunk.text
                         if let reasoning = chunk.reasoning, !reasoning.isEmpty {
                             accumulatedReasoning += reasoning
@@ -161,7 +166,8 @@ final class OracleHeadlessRuntime {
                         accumulatedReasoning,
                         tokens,
                         cleanupHandle,
-                        terminalOutcome
+                        terminalOutcome,
+                        streamEndDiagnostics
                     )
                 }
 
@@ -183,7 +189,7 @@ final class OracleHeadlessRuntime {
             case let .incomplete(reason):
                 throw OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
             case nil:
-                throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion
+                throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion(diagnostics: streamEndDiagnostics)
             }
         }
 
