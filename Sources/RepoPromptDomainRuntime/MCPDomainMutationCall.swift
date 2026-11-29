@@ -10,7 +10,7 @@ import RepoPromptShared
 package final class MCPDomainMutationCall: @unchecked Sendable {
     @TaskLocal package static var current: MCPDomainMutationCall?
 
-    package enum Stage: String {
+    package enum Stage: String, Sendable {
         case connectionLaneQueue = "queue.connection_lane"
         case windowLeaseQueue = "queue.window_lease"
         case lease
@@ -19,14 +19,14 @@ package final class MCPDomainMutationCall: @unchecked Sendable {
         case write
     }
 
-    package enum Outcome: String {
+    package enum Outcome: String, Sendable {
         case completed
         case expired
         case cancelled
         case failed
     }
 
-    package struct Span {
+    package struct Span: Sendable {
         fileprivate let stage: Stage
         fileprivate let start: ContinuousClock.Instant
         fileprivate let detail: String?

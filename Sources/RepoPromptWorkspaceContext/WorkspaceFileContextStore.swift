@@ -5781,6 +5781,7 @@ package actor WorkspaceFileContextStore {
         phase: String
     ) async throws {
         let call = MCPDomainMutationCall.current
+        try editDeadline?.check()
         guard editDeadline != nil || call != nil,
               publishedSeededAuthorityFencesByRootID[rootID] != nil,
               !publishedSeededAuthorityIsQueryable(rootID: rootID)
@@ -5799,6 +5800,7 @@ package actor WorkspaceFileContextStore {
                     group.addTask { try await editDeadline.waitUntilExpired() }
                     try await group.next()
                     group.cancelAll()
+                    try editDeadline.check()
                 }
             } else {
                 try await requirePublishedSeededAuthorityFresh(rootID: rootID)
