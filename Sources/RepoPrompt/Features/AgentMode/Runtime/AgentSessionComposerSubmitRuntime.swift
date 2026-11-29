@@ -10,6 +10,15 @@ struct AgentSessionComposerSubmitClaim {
     let scope: AgentSessionRuntimeStore.Scope
     let command: AgentSessionRuntimeStore.Command?
     let cancellation: AgentComposerStartCancellation
+
+    var canonicalHost: AgentSessionRuntimeHost? {
+        guard let host = scope.executableHost, host.workspaceActivation != nil else { return nil }
+        return host
+    }
+
+    func ownsInput(to session: AgentTabSession) -> Bool {
+        scope.submissions.isCurrent(self) && cancellation.runTarget === session && scope.sessions[session.tabID] === session
+    }
 }
 
 enum AgentSessionComposerSubmitClaimRejection: Equatable {

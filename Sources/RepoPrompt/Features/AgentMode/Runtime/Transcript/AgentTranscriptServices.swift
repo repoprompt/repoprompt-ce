@@ -2684,6 +2684,12 @@ enum AgentTranscriptIO {
     }
 
     static func workingSourceItems(from transcript: AgentTranscript) -> [AgentChatItem] {
+        workingSourceItems(from: transcript, preservingLiveInputFrom: [])
+    }
+
+    static func workingSourceItems(
+        from transcript: AgentTranscript, preservingLiveInputFrom liveItems: [AgentChatItem]
+    ) -> [AgentChatItem] {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
         #endif
@@ -2696,7 +2702,23 @@ enum AgentTranscriptIO {
                 }
                 return lhs.sequenceIndex < rhs.sequenceIndex
             }
-        let repairedRows = repairedSourceItems(rows, diagnosticContext: "working_source_items")
+        // A derived request anchor deliberately omits execution text. Rebuilding the live
+        // suffix must preserve that text for the exact request (including ACP interrupt replay).
+        // The value is never sourced from the archive or copied to a rekeyed or edited request.
+        let liveRequests = Dictionary(
+            liveItems.lazy.filter { $0.kind == .user && $0.dispatchedProviderText != nil }.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var repairedRows = repairedSourceItems(rows, diagnosticContext: "working_source_items")
+        if !liveRequests.isEmpty {
+            for index in repairedRows.indices {
+                let row = repairedRows[index]
+                guard let live = liveRequests[row.id],
+                      AgentTranscriptRequestAnchor(from: row) == AgentTranscriptRequestAnchor(from: live)
+                else { continue }
+                repairedRows[index].dispatchedProviderText = live.dispatchedProviderText
+            }
+        }
         #if DEBUG
             if AgentTranscriptDebugInstrumentation.isEnabled {
                 AgentTranscriptDebugInstrumentation.emitWorkingSourceItems(.init(

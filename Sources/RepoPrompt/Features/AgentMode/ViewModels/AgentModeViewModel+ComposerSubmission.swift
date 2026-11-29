@@ -8,11 +8,6 @@ extension AgentModeViewModel {
         _ attempt: AgentComposerSubmitAttempt, requireActiveTabOwnership: Bool = true,
         presentationStore: AgentComposerUIStore? = nil
     ) -> AgentComposerSubmitClaimResult {
-        if let pending = ui.composer.pendingSubmissions.values.first(where: {
-            $0.sourceTabID == attempt.sourceTabID || $0.destinationTabID == attempt.sourceTabID
-        }) {
-            return .rejected(.activeAttemptExists(activeAttemptID: pending.id))
-        }
         let result = claimComposerSubmitAttempt(
             attempt, requireActiveTabOwnership: requireActiveTabOwnership, awaitsExecutor: true,
             adoptsLocalReprompt: true
@@ -31,10 +26,7 @@ extension AgentModeViewModel {
         // Move recovery ownership into the pending send, rather than discarding it.
         repromptUIStore.clearSubmittedDraft(submittedRepromptDraft)
         // claim captured the exact original before this clear. Any later typing is a new draft.
-        if composerSubmitRuntime.isCurrent(claim) {
-            claim.cancellation.oweDraftRestoration(attempt.rawDraftSnapshot)
-            storeDraftText(for: attempt.sourceTabID, "")
-        }
+        claim.scope.submissions.clearSubmittedDraft(claim)
         return result
     }
 
@@ -62,6 +54,12 @@ extension AgentModeViewModel {
               let session = sessions[pending.sourceTabID],
               let attempt = session.activeComposerSubmitAttempt, attempt.id == id,
               let claim = composerSubmitRuntime.cleanupClaim(attempt: attempt, session: session) else { return nil }
+        // Once a canonical writer is bound, navigation releases presentation only.
+        if !explicitCancellation, claim.canonicalHost != nil,
+           claim.attempt.target.route == .existingAgentSession
+        {
+            return nil
+        }
         // This receipt restores the draft while an entered producer still owes its own finalizer.
         let withdrawn = if explicitCancellation {
             claim.cancellation.withdraw(on: session) || claim.cancellation.cancelPresentedInput(on: session)
@@ -75,8 +73,15 @@ extension AgentModeViewModel {
 
     /// Always finish a UI handoff even if the asynchronous execution rejects a stale claim.
     /// The restoration ledger composes rejected text above newer typing, including on inactive tabs.
-    func executePresentedComposerSubmitAttempt(text: String, claim: AgentComposerSubmitClaim) async -> UserTurnSubmissionResult {
-        let result = await executeComposerSubmitAttempt(text: text, claim: claim)
+    func executePresentedComposerSubmitAttempt(
+        text: String, claim: AgentComposerSubmitClaim, createAndActivateSessionTab: (() async -> UUID?)? = nil
+    ) async -> UserTurnSubmissionResult {
+        let result = await executeComposerSubmitAttempt(
+            text: text, claim: claim, createAndActivateSessionTab: createAndActivateSessionTab
+        )
+        if case let .blocked(message) = result {
+            claim.cancellation.restoreOwedDraftIfNeeded(message: message)
+        }
         finishPresentedComposerSubmitAttempt(claim, result: result)
         return result
     }
@@ -120,7 +125,6 @@ extension AgentModeViewModel {
         if case let .blocked(message) = result,
            sessions[claim.attempt.sourceTabID] === claim.sourceSession
         {
-            claim.cancellation.restoreOwedDraftIfNeeded(message: message)
             restorePendingComposerRepromptMetadata(pending, message: message)
         }
         if case .blocked = result { clearRepromptSubmissionState(claimID: claim.attempt.id) }

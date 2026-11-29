@@ -155,7 +155,9 @@ enum AgentSessionTranscriptRefreshRuntime {
                         || (!canReusePresentation && builtPresentation.sanitizedActivityCount > 0)
                 )
             if shouldReconcileWorkingItems {
-                let trimmedWorkingItems = AgentTranscriptIO.workingSourceItems(from: builtPresentation.transcript)
+                let trimmedWorkingItems = AgentTranscriptIO.workingSourceItems(
+                    from: builtPresentation.transcript, preservingLiveInputFrom: workingItemsSnapshot
+                )
                 if trimmedWorkingItems != session.items {
                     session.setItemsSilentlyForRetentionCompaction(trimmedWorkingItems)
                     markDerivedTranscriptSynchronized(
@@ -498,7 +500,9 @@ enum AgentSessionTranscriptRefreshRuntime {
         if !didApplyIncrementalSummaryOnlyCompaction,
            shouldReconcileWorkingItems || mayCompactActiveSummaryOnlyToolResults
         {
-            let trimmedWorkingItems = AgentTranscriptIO.workingSourceItems(from: builtPresentation.transcript)
+            let trimmedWorkingItems = AgentTranscriptIO.workingSourceItems(
+                from: builtPresentation.transcript, preservingLiveInputFrom: workingItemsSnapshot
+            )
             let canApplyWorkingItems = shouldReconcileWorkingItems
                 || Self.canApplyActiveSummaryOnlyToolResultCompaction(
                     from: workingItemsSnapshot,

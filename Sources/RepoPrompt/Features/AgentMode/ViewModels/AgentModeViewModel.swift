@@ -14965,7 +14965,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var submittedApprovedBrief = false
         // Even a late, already-withdrawn executor must acknowledge its original producer.
         defer { releaseComposerSubmitClaim(claim) }
-        guard claim.cancellation.beginExecution(), composerSubmitRuntime.isCurrent(claim) else {
+        guard claim.cancellation.beginExecution(), claim.scope.submissions.isCurrent(claim) else {
             clearRepromptSubmissionState(claimID: claim.attempt.id)
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
@@ -14986,16 +14986,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         switch target.route {
         case .existingAgentSession:
-            let preparedSession = await ensureSessionReady(tabID: target.tabID)
-            guard preparedSession === claimedSourceSession,
-                  composerSubmitRuntime.isCurrent(claim)
+            // A canonical command already proved that its writer is restored. Going back
+            // through the active window here could adopt a successor or refuse on detach.
+            let preparedSession = if claim.canonicalHost != nil {
+                claimedSourceSession
+            } else {
+                await ensureSessionReady(tabID: target.tabID)
+            }
+            guard preparedSession === claimedSourceSession, claim.ownsInput(to: preparedSession)
             else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let message = preparedSession.operationAdmissionFailureMessage {
                 return .blocked(message: message)
             }
-            if let rejectionReason = submitTargetRejectionReason(
+            if claim.canonicalHost == nil, let rejectionReason = submitTargetRejectionReason(
                 target,
                 session: preparedSession,
                 validateSubmissionToken: false
@@ -15272,7 +15277,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         repromptedText: String? = nil
     ) async -> UserTurnSubmissionResult {
         movePendingComposerSubmission(claim, to: destinationTabID)
-        guard composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session else {
+        guard claim.ownsInput(to: session) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         if let invocation = resolvedNativeSlashCommand(in: text, session: session),
@@ -15282,7 +15287,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if let message = await armComputerUseForLocalUser(session: session) {
                 return .blocked(message: message)
             }
-            guard composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session else {
+            guard claim.ownsInput(to: session) else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
         }
@@ -15290,11 +15295,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // Routing already excludes pending handoffs. Keep ordinary effort policy, then await
             // pending-switch composition while the existing composer owner retains its draft.
             let judgingText = Self.automationJudgingText(original: text, reprompted: repromptedText)
+            let effortPolicy = autoEffortTurnPolicy(for: claim.canonicalHost)
             let choice = modelRouterSettingsStore.autoEffortEnabled()
-                ? await chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: session.selectedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
-                    composerSubmitRuntime.isCurrent(claim) && sessions[destinationTabID] === session
+                ? await effortPolicy.chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: session.selectedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
+                    claim.ownsInput(to: session)
                 }) : nil
-            guard composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session else {
+            guard claim.ownsInput(to: session) else {
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             var pending: Task<UserTurnSubmissionResult, Never>?
@@ -15311,8 +15317,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             let result: UserTurnSubmissionResult = if let pending {
                 await withTaskCancellationHandler { await pending.value } onCancel: { pending.cancel() }
-            } else { immediate }
-            if result == .submitted, let selection = choice?.selection { recordSubmittedAutoEffort(selection, for: session) }
+            } else {
+                immediate
+            }
+            if result == .submitted, let selection = choice?.selection {
+                effortPolicy.recordSubmittedAutoEffort(selection, for: session)
+            }
             return result
         }
         let original = repromptDispatchOriginals[claim.attempt.id] ?? claim.attempt.rawDraftSnapshot
@@ -15322,7 +15332,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 text: Self.automationJudgingText(original: original, reprompted: repromptedText),
                 claim: claim, session: session
             )
-        guard !Task.isCancelled, composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session else {
+        guard !Task.isCancelled, claim.ownsInput(to: session) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         return await submitUserTurnAfterFreshTaskRouting(
@@ -15527,7 +15537,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         remoteInterviewFirst: Bool? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
-        let session = session(for: tabID)
+        let originatingHost = providerSwitchClaim?.canonicalHost
+        let session: TabSession
+        let availability: AgentModelCatalog.AvailabilityContext
+        if let claim = providerSwitchClaim, let originatingHost {
+            guard let target = claim.cancellation.runTarget, target.tabID == tabID, claim.ownsInput(to: target),
+                  let originatingAvailability = originatingHost.workspaceActivation?.modelAvailability
+            else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+            session = target
+            availability = originatingAvailability
+        } else {
+            session = self.session(for: tabID)
+            availability = agentAvailabilityContext
+        }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard repromptedText == nil || isLocalComposerInput else { return .blocked(message: "Re-prompt is local composer input only.") }
         let attachmentsToSend = remoteAttachments ?? session.pendingFileAttachments
@@ -15571,7 +15593,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let message = session.operationAdmissionFailureMessage {
             return .blocked(message: message)
         }
-        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: agentAvailabilityContext) else {
+        guard AgentModelCatalog.isAgentAvailable(session.selectedAgent, availability: availability) else {
             return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
         }
         if session.stopState.isStopping(binding: session.persistentSessionBindingIdentity),
@@ -15583,7 +15605,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .blocked(message: CodexManagedSessionFence.blockedMessage)
         }
 
-        scheduleSkillCatalogRefresh()
+        if originatingHost == nil || originatingHost === runtimeHost {
+            scheduleSkillCatalogRefresh()
+        }
 
         let restorationSelectedWorkflow = session.selectedWorkflow
         let activeWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow)
@@ -15664,13 +15688,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if activeWorkflow != nil {
                 return activeWorkflow
             }
-            guard let invocation = providerInputRuntime.resolvedSlashSkillInvocations(in: trimmedText, agentKind: session.selectedAgent).first else { return nil }
+            let input = originatingHost?.scope.installedProviderInput ?? providerInputRuntime
+            guard let invocation = input.resolvedSlashSkillInvocations(in: trimmedText, agentKind: session.selectedAgent).first else { return nil }
             return invocation.definition.asBubbleWorkflowDefinition()
         }()
 
         // An unloaded payload may restore a pending switch. Its composer remains untouched until
         // hydration and actual input admission finish.
-        if remoteAttachments == nil, session.pendingHandoff.providerSwitchDelivery == nil,
+        if originatingHost == nil, remoteAttachments == nil, session.pendingHandoff.providerSwitchDelivery == nil,
            !(isLocalComposerInput && codexAttemptID == nil && !taggedFilesToSend.isEmpty),
            session.activeAgentSessionID == nil || session.hasLoadedPersistedState
         {
@@ -16178,12 +16203,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) -> UserTurnSubmissionResult {
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
         let trimmedText = repromptedText ?? originalText
-        let canonicalHost = runtimeHost.workspaceActivation != nil ? runtimeHost : nil
-        let canonicalLocalDispatch = canonicalHost != nil
+        let canonicalHost = providerSwitchClaim?.canonicalHost
+        let canonicalLocalDispatch = (canonicalHost != nil || runtimeHost.workspaceActivation != nil)
             && isLocalComposerInput && managedTurn == nil && codexAttemptID == nil
         if canonicalLocalDispatch {
-            guard let claim = providerSwitchClaim,
-                  composerSubmitRuntime.dispatchCommand(for: claim, on: session) != nil
+            guard let claim = providerSwitchClaim, canonicalHost != nil,
+                  claim.scope.submissions.dispatchCommand(for: claim, on: session) != nil
             else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         }
         if let message = session.operationAdmissionFailureMessage {
@@ -16261,7 +16286,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let claim: AgentComposerSubmitClaim
             let ownsClaim = providerSwitchClaim == nil
             if let providerSwitchClaim {
-                guard composerSubmitRuntime.isCurrent(providerSwitchClaim) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+                guard providerSwitchClaim.ownsInput(to: session) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
                 claim = providerSwitchClaim
             } else {
                 guard let target = makeComposerSubmitTarget(tabID: tabID, session: session) else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
@@ -16272,6 +16297,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let capturedHandoff = session.pendingHandoff
             let capturedBinding = session.currentRestorationBindingToken
             let capturedWorkspaceID = workspaceManager?.activeWorkspaceID
+            let canonicalCommand: AgentSessionRuntimeStore.Command?
+            let originatingInput: AgentSessionProviderInputRuntime
+            let originatingLinks: AgentSessionLinkExecutionRuntime
+            if let canonicalHost {
+                guard let command = canonicalHost.scope.submissions.dispatchCommand(for: claim, on: session),
+                      let input = canonicalHost.scope.installedProviderInput, let links = canonicalHost.scope.linkExecution
+                else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
+                canonicalCommand = command
+                originatingInput = input
+                originatingLinks = links
+            } else {
+                canonicalCommand = nil
+                originatingInput = providerInputRuntime
+                originatingLinks = linkExecutionRuntime
+            }
             let capturedAgent = session.selectedAgent
             let capturedModel = session.selectedModelRaw
             let capturedStop = stopFence ?? claim.cancellation.pendingStartFence(for: session)
@@ -16284,23 +16324,39 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 guard session.isCodexComputerUseArmed == computerUseArmedAtComposition else {
                     return .blocked(message: Self.staleComposerSubmitTargetMessage)
                 }
-                guard sessions[tabID] === session, session.currentRestorationBindingToken == capturedBinding,
-                      session.pendingHandoff == capturedHandoff else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
                 @MainActor func inputIsCurrent() -> Bool {
-                    composerSubmitRuntime.isCurrent(claim) && capturedStop.permitsStart(of: session)
-                        && workspaceManager?.activeWorkspaceID == capturedWorkspaceID && !Task.isCancelled
+                    let workspaceIsCurrent = if let canonicalHost {
+                        canonicalCommand?.isCurrent == true && canonicalHost.workspaceActivation?.isCurrent == true
+                    } else {
+                        workspaceManager?.activeWorkspaceID == capturedWorkspaceID
+                    }
+                    return claim.ownsInput(to: session) && capturedStop.permitsStart(of: session)
+                        && workspaceIsCurrent && !Task.isCancelled
+                        && session.currentRestorationBindingToken == capturedBinding
                         && session.pendingHandoff == capturedHandoff
                         && session.selectedAgent == capturedAgent && session.selectedModelRaw == capturedModel
                         && session.isCodexComputerUseArmed == computerUseArmedAtComposition
                 }
+                guard inputIsCurrent() else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
                 var preparedInput = preparedTaggedInput
                 if requiresAttachmentAdmission {
-                    let result = await providerInputRuntime.prepareUserInput(
-                        wrappedText, taggedFileAttachments: taggedFilesToSend, agent: session.selectedAgent,
-                        workspacePaths: currentWorkspacePaths(),
-                        workspace: { self.providerWorkspaceSource(tabID: tabID, session: session) },
-                        skipsSlashExpansion: repromptedText != nil, isCurrent: inputIsCurrent
-                    )
+                    let result: AgentSessionProviderInputRuntime.TaggedFileAugmentation
+                    do {
+                        result = try await originatingInput.prepareUserInput(
+                            wrappedText, taggedFileAttachments: taggedFilesToSend, agent: capturedAgent,
+                            workspacePaths: canonicalHost == nil ? currentWorkspacePaths() : [],
+                            workspace: {
+                                if let canonicalHost {
+                                    return try await canonicalHost.captureCanonicalInput(session: session, command: canonicalCommand).workspace
+                                }
+                                return self.providerWorkspaceSource(tabID: tabID, session: session)
+                            },
+                            workspaceCaptureOrder: canonicalHost == nil ? .afterSkillExpansion : .beforeSkillExpansion,
+                            skipsSlashExpansion: repromptedText != nil, isCurrent: inputIsCurrent
+                        )
+                    } catch {
+                        return .blocked(message: "The originating workspace changed while reading the attachments.")
+                    }
                     guard inputIsCurrent() else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
                     if let failure = result.failureMessage {
                         let message = failure + "\nRemove the attachment(s) or retry before sending."
@@ -16327,7 +16383,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 let admission: Result<ProviderSwitchSendPreparation?, AgentSessionLinkSendFailure> = if switchInFlightOnActiveRun || capturedHandoff.providerSwitchDelivery == nil {
                     .success(nil)
                 } else {
-                    await linkExecutionRuntime.providerSwitchSendAdmission(
+                    await originatingLinks.providerSwitchSendAdmission(
                         session: session, input: preparedInput ?? wrappedText, attachments: attachmentsToSend,
                         taggedFiles: preparedInput == nil ? taggedFilesToSend : [],
                         skipsSlashExpansion: preparedInput != nil || repromptedText != nil,
@@ -16396,7 +16452,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             && codexCoordinator.isCodexCompactionInFlight(session: session)
 
         // Mentions in an overseer's words must not change the target user's file selection.
-        if managedTurn == nil {
+        if managedTurn == nil, canonicalHost == nil || canonicalHost === runtimeHost {
             autoSelectTaggedFilesForTurn(
                 tabID: tabID,
                 text: originalText,
@@ -16437,7 +16493,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     autoEffortSelection: autoEffortSelection, routerAudit: routerAudit, autoEffortAudit: autoEffortAudit,
                     repromptAudit: repromptAudit, steeringMessage: steeringMessage, skipsSlashExpansion: providerSkipsSlashExpansion,
                     registersLocalComposerOrigin: registersLocalComposerOrigin,
-                    consumesPreparedAttachments: providerSwitchPreparation != nil || preparedTaggedInput != nil,
+                    consumesPreparedAttachments: true,
                     stopFence: stopFence, providerSwitchPreparation: providerSwitchPreparation
                 ),
                 claim: claim, host: originalHost,

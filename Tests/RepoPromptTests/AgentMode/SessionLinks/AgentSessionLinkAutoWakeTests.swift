@@ -798,6 +798,81 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    func testCanonicalRepromptReachesCodexDuringTranscriptRefresh() async throws {
+        try await exerciseRepromptThroughTranscriptRefresh(stopBeforeDispatch: false)
+    }
+
+    func testCanonicalRepromptRestoresTheDraftWhenStopFencesQueuedInput() async throws {
+        try await exerciseRepromptThroughTranscriptRefresh(stopBeforeDispatch: true)
+    }
+
+    private func exerciseRepromptThroughTranscriptRefresh(stopBeforeDispatch: Bool) async throws {
+        let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
+        let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true,
+            codexController: controller
+        )
+        let session = fixture.session
+        session.selectedAgent = .codexExec
+        let scope = host.scope
+        let submissions = scope.submissions
+        let command = try scope.admit(session: session)
+        let target = try XCTUnwrap(submissions.programmaticTarget(command))
+        let draft = "Original draft"
+        let brief = "Approved rewritten brief"
+        let message = "Provider instructions followed by the approved rewritten brief"
+        session.draftText = draft
+        let attempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: draft
+        )
+        guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+            return XCTFail("Expected the local input claim")
+        }
+        XCTAssertTrue(submissions.clearSubmittedDraft(claim))
+        var didRefresh = false
+        var deliveryWasOwnedAtRefresh = false
+        let presentation = scope.presentation.attach(session, sink: .init(
+            activityChanged: { _, _ in }, refresh: { _, _, _ in },
+            turnComplete: { _ in }, turnFailed: { _, _ in },
+            binding: { observed in
+                deliveryWasOwnedAtRefresh = scope.messageDelivery.hasPending(for: ObjectIdentifier(observed))
+                didRefresh = scope.observation.catchUpDerivedTranscriptIfNeeded(for: observed, reason: .liveMutation)
+                    || didRefresh
+            }
+        ))
+
+        let row = AgentChatItem.user(brief, dispatchedProviderText: message)
+        let admission = submissions.acceptCanonicalInput(.init(
+            row: row, message: message, providerTaggedFiles: [],
+            restorationDraftText: draft, followUpDraftText: draft, steeringDraftText: draft,
+            workflow: nil, workflowMutationGeneration: nil, autoEffortSelection: nil,
+            routerAudit: nil, autoEffortAudit: nil, repromptAudit: nil, steeringMessage: message,
+            skipsSlashExpansion: true, registersLocalComposerOrigin: true, consumesPreparedAttachments: false,
+            stopFence: nil, providerSwitchPreparation: nil
+        ), claim: claim, host: host)
+        if stopBeforeDispatch {
+            session.stopState.invalidateScheduledStarts()
+        }
+        submissions.release(claim)
+        await fixture.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+
+        if case let .refused(error) = admission { XCTFail(error) }
+        XCTAssertTrue(didRefresh)
+        XCTAssertTrue(deliveryWasOwnedAtRefresh)
+        let userRows = session.items.filter { $0.kind == .user }
+        if stopBeforeDispatch {
+            XCTAssertTrue(controller.startedTurns.isEmpty)
+            XCTAssertTrue(userRows.isEmpty)
+            XCTAssertEqual(session.draftText, draft)
+        } else {
+            XCTAssertEqual(controller.startedTurns.count, 1)
+            XCTAssertTrue(controller.startedTurns.first?.contains(message) == true)
+            XCTAssertEqual(userRows.map(\.id), [row.id])
+            XCTAssertTrue(session.draftText.isEmpty)
+        }
+        XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+    }
+
     func testCanonicalActiveCodexInputOutlivesItsComposerClaim() async throws {
         let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
         let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
@@ -843,7 +918,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertNil(session.composerStartCancellation, "Another input must be admissible while the provider queue is held")
         session.codexDispatchSerialGate.finish(ticket)
         guard case .queued = admission else { return XCTFail("Expected the admitted input producer") }
-        await fixture.runtime.drainPendingInputEffects(for: session)
+        await fixture.scope.messageDelivery.drain(for: ObjectIdentifier(session))
 
         XCTAssertEqual(controller.startedTurns.count, 1)
         XCTAssertEqual(controller.steeredTurns.count, 1)
@@ -2135,7 +2210,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 gate.release()
                 await revoke.value
                 await task.value
-                await host.scope.linkExecution?.drainPendingInputEffects(for: session)
+                await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
                 XCTAssertEqual(session.runState, .cancelled)
                 XCTAssertEqual(session.lastTerminalCommitRevision?.ownership.attemptID, attemptID)
                 XCTAssertTrue(command.writer.ownsPersistentClaim)
@@ -3233,7 +3308,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 } catch {}
                 XCTAssertTrue(host.scope.submissions.release(submission))
                 let drain = host.beginRetirement(adapters: .live(
-                    managedInput: .managedInput(f.runtime), selfCompact: .selfCompact(f.runtime), finishProvider: { _ in }
+                    managedInput: .messageInput(f.scope), selfCompact: .selfCompact(f.runtime), finishProvider: { _ in }
                 ))
                 drain.attemptRecovery()
                 let outcome = await drain.wait(until: .now.advanced(by: .seconds(2)))

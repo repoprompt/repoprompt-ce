@@ -71,7 +71,7 @@ extension AgentModeViewModel {
     ) async -> AutoWorkflowTurnSelection? {
         let configuration = modelRouterSettingsStore.autoWorkflowConfiguration()
         guard !Task.isCancelled, configuration.enabled,
-              composerSubmitRuntime.isCurrent(claim),
+              claim.ownsInput(to: session),
               session.selectedWorkflow == nil,
               autoWorkflowIsEligible(session: session, text: text),
               let excerpt = AutoEffortTaskSummary.make(from: AgentTaskRoutingTaskExcerpt.make(from: text)),
@@ -85,8 +85,7 @@ extension AgentModeViewModel {
         defer { claim.cancellation.releaseProducer() }
         let generation = session.userWorkflowSelectionMutationGeneration
         guard let registration = await runtime.registry.registration(for: backendID),
-              !Task.isCancelled, composerSubmitRuntime.isCurrent(claim),
-              sessions[session.tabID] === session,
+              !Task.isCancelled, claim.ownsInput(to: session),
               session.selectedWorkflow == nil,
               session.userWorkflowSelectionMutationGeneration == generation,
               configuration == modelRouterSettingsStore.autoWorkflowConfiguration(),
@@ -114,8 +113,7 @@ extension AgentModeViewModel {
             task.cancel()
         }
         guard !Task.isCancelled,
-              composerSubmitRuntime.isCurrent(claim),
-              sessions[session.tabID] === session,
+              claim.ownsInput(to: session),
               autoWorkflowIsEligible(session: session, text: text),
               case let .workflow(workflow)? = prepared.selection(for: outcome)
         else { return nil }
