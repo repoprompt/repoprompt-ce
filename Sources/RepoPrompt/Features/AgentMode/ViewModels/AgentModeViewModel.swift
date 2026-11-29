@@ -7307,9 +7307,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         #endif
         guard isPersistedLoadOperationCurrent(loadOperationID, for: session, attempt: attempt) else { return }
-        // The saved-target loader may have completed this same writer's restoration while the
-        // presenter was reading. Use the existing proof to settle the pane.
-        if hydration.ownsBinding, session.qualifiedRestorationReadiness.isAuthoritative {
+        // Another loader can complete this writer while the presenter is reading. A
+        // same-binding refresh retains its previous proof with the completion latch cleared.
+        if session.hasLoadedPersistedState, session.qualifiedRestorationReadiness.isAuthoritative, hydration.ownsBinding {
             settlePersistedLoadAttempt(attempt, exit: .payloadApplied)
             return
         }
