@@ -121,11 +121,12 @@ extension IgnoreRulePolicy {
         }
 
         if faccessat(AT_FDCWD, loadedRoot.path, R_OK | X_OK, AT_EACCESS) != 0 {
-            throw IgnoreRulePolicyResolutionError.unreadableRootDirectory(loadedRoot.path, posixCode: errno)
+            let accessErrno = errno
+            throw rootAvailabilityError(for: loadedRoot.path, posixCode: accessErrno)
         }
     }
 
-    private static func rootAvailabilityError(for path: String, posixCode: Int32) -> IgnoreRulePolicyResolutionError {
+    static func rootAvailabilityError(for path: String, posixCode: Int32) -> IgnoreRulePolicyResolutionError {
         switch posixCode {
         case ENOENT:
             .missingRootDirectory(path)

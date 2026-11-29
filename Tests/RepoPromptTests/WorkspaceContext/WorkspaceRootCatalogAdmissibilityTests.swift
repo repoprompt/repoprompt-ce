@@ -709,6 +709,26 @@ final class WorkspaceRootAvailabilityErrorTaxonomyTests: XCTestCase {
         }
     }
 
+    func testRootAvailabilityErrorClassifiesPosixFailureCodes() {
+        let samplePath = "/tmp/sample-root"
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: ENOENT),
+            .missingRootDirectory(samplePath)
+        )
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: ENOTDIR),
+            .notADirectory(samplePath)
+        )
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: EACCES),
+            .unreadableRootDirectory(samplePath, posixCode: EACCES)
+        )
+        XCTAssertEqual(
+            IgnoreRulePolicy.rootAvailabilityError(for: samplePath, posixCode: EPERM),
+            .unreadableRootDirectory(samplePath, posixCode: EPERM)
+        )
+    }
+
     private func makeTempDir() throws -> URL {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("root-availability-\(UUID())")
         try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
