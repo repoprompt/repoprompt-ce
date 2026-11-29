@@ -68,16 +68,14 @@ package final class AgentACPModelRegistry {
         lock.lock()
         let didChange = liveSignaturesByProvider[providerID] != providerRecord
         if didChange {
-            if providerID == .antigravity {
-                let previousOptions = liveSignaturesByProvider[providerID]?.options
-                    ?? persistedSnapshotsByProvider[providerID].flatMap {
-                        ACPDynamicModelCanonicalization.canonicalProviderRecord(from: $0, providerID: providerID)?.options
-                    }
-                // Admission caches options, not the provider's current selection. Fence old
-                // producers before publishing changed options under the registry lock.
-                if previousOptions != providerRecord.options {
-                    invalidateAdvertisedModels(for: providerID)
+            let previous = liveSignaturesByProvider[providerID]
+                ?? persistedSnapshotsByProvider[providerID].flatMap {
+                    ACPDynamicModelCanonicalization.canonicalProviderRecord(from: $0, providerID: providerID)
                 }
+            // Parameter choices can synthesize model IDs. Current model and effort cannot.
+            // Fence old producers before publishing changes to either catalog input.
+            if previous?.options != providerRecord.options || previous?.modelParameterSets != providerRecord.modelParameterSets {
+                invalidateAdvertisedModels(for: providerID)
             }
             liveSnapshotsByProvider[providerID] = normalizedSnapshot
             liveSignaturesByProvider[providerID] = providerRecord
@@ -87,9 +85,6 @@ package final class AgentACPModelRegistry {
         lock.unlock()
 
         guard didChange else { return false }
-        if providerID != .antigravity {
-            invalidateAdvertisedModels(for: providerID)
-        }
         dependencies.save(normalizedSnapshot, providerID)
         return true
     }
