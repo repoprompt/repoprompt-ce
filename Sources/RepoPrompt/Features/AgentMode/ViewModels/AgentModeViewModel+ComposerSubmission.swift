@@ -2,6 +2,24 @@ import Foundation
 
 @MainActor
 extension AgentModeViewModel {
+    func enqueuePresentedComposerInput(
+        _ attempt: AgentComposerSubmitAttempt, text: String, active: Bool, presentationStore: AgentComposerUIStore
+    ) -> AgentComposerActions.Submission {
+        switch claimComposerSubmitForImmediatePresentation(attempt, requireActiveTabOwnership: active, presentationStore: presentationStore) {
+        case let .claimed(claim):
+            .accepted(claim.scope.retainMessageEffect(for: claim.sourceSession) { [self] in
+                defer {
+                    if presentationStore !== ui.composer { presentationStore.pendingSubmissions[claim.attempt.id] = nil }
+                }
+                return await executePresentedComposerSubmitAttempt(
+                    text: text, claim: claim, createAndActivateSessionTab: active ? nil : { nil }
+                )
+            })
+        case let .rejected(rejection):
+            .rejected(rejection)
+        }
+    }
+
     /// Local UI handoff, distinct from eventual provider dispatch. The existing claim remains
     /// the only admission authority; the pending row is merely its visible projection.
     func claimComposerSubmitForImmediatePresentation(
@@ -56,7 +74,7 @@ extension AgentModeViewModel {
               let claim = composerSubmitRuntime.cleanupClaim(attempt: attempt, session: session) else { return nil }
         // Once a canonical writer is bound, navigation releases presentation only.
         if !explicitCancellation, claim.canonicalHost != nil,
-           claim.attempt.target.route == .existingAgentSession
+           claim.attempt.target.route == .existingAgentSession || claim.sourceSession.isUnsentForegroundComposer
         {
             return nil
         }

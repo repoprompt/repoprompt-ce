@@ -1371,7 +1371,7 @@ class WindowState: ObservableObject {
             if await MainActor.run(body: { agentModeViewModel.shouldSwallowNewSessionClick(for: activeTabID) }) {
                 return
             }
-            await agentModeViewModel.createAndActivateSessionTab()
+            await agentModeViewModel.openNewAgentComposer()
         }
     }
 

@@ -7,27 +7,29 @@ extension AgentSessionRuntimeHost {
     /// cancellation before entering this operation; neither a carrier CAS nor its snapshot
     /// grants provider admission. A committed carrier is never rolled back or replayed on refusal.
     func prepareFreshCreation(
-        submission: AgentSessionComposerSubmitClaim
+        submission: AgentSessionComposerSubmitClaim, draftCarrier: ComposeTabState? = nil
     ) async throws -> (command: AgentSessionRuntimeStore.Command, stopFence: AgentRunStartStopFence) {
         let session = submission.sourceSession
-        // A new local composer binding is still a presenter-origin action. Retained restored
-        // commands use host currency; they do not authorize a new binding in a later UI epoch.
-        guard let resources = workspaceActivation, resources.isPresenterCurrent else {
+        guard let resources = workspaceActivation, resources.isCurrent else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let authority = resources.authority
-        let activations = resources.activations
+        func workspaceOwnerIsCurrent() -> Bool {
+            resources.isCurrent && (draftCarrier != nil || resources.isPresenterCurrent)
+        }
         guard submission.scope === scope, submission.command == nil,
               let initialLocation = submission.attempt.target.expectedInitialStartLocation,
               session.pendingInitialStartLocation == initialLocation,
               scope.submissions.isCurrent(submission), session.activeAgentSessionID == nil,
               session.persistentSessionBindingIdentity == nil,
               let membership = scope.membership(of: session), membership.permitsBindingPreparation,
-              let activation = activations.latestSessionIndexOwner,
-              let workspaceID = activation.workspaceID,
+              let workspaceID = resources.key.owner.workspaceID,
               scope.persistence.composition?.canonicalStorage?.workspaceID == workspaceID,
-              authority.windowID == routeID, !route.isClosing, resources.isCurrent, !Task.isCancelled
+              authority.windowID == routeID, !route.isClosing, workspaceOwnerIsCurrent(), !Task.isCancelled
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        if initialLocation != .local, resources.catalogFileLease == nil {
+            throw AgentHostWorkspaceResources.Failure.workspaceFilesUnavailable
+        }
         submission.cancellation.retainProducer()
         if initialLocation != .local {
             submission.cancellation.ownsInitialPreparation(on: session)
@@ -40,22 +42,33 @@ extension AgentSessionRuntimeHost {
         let unboundStop = AgentRunStartStopFence(session: session)
         let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID)
         guard !Task.isCancelled, !route.isClosing,
-              activations.latestSessionIndexOwner == activation,
+              workspaceOwnerIsCurrent(),
               membership.permitsBindingPreparation, scope.submissions.isCurrent(submission),
               unboundStop.permitsStart(of: session), session.activeAgentSessionID == nil,
               session.runID == nil, session.activeRunOwnership == nil, !session.runState.isActive,
-              let snapshot, snapshot.health != .removed,
-              snapshot.document.workspaceID == workspaceID,
-              snapshot.contexts.contains(where: {
-                  $0.metadata.identity == .init(workspaceID: workspaceID, contextID: session.tabID) && $0.health != .removed
-              })
+              let snapshot, snapshot.health.acceptsMutations,
+              snapshot.document.workspaceID == workspaceID
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let baselineWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
-        let indices = baselineWorkspace.composeTabs.indices.filter { baselineWorkspace.composeTabs[$0].id == session.tabID }
-        guard baselineWorkspace.id == workspaceID, indices.count == 1, let index = indices.first,
-              baselineWorkspace.composeTabs[index].activeAgentSessionID == nil,
-              !baselineWorkspace.stashedTabs.contains(where: { $0.tab.id == session.tabID })
-        else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
+        func insertingDraftIfNeeded(in workspace: WorkspaceModel) throws -> (WorkspaceModel, Int) {
+            let matches = workspace.composeTabs.indices.filter { workspace.composeTabs[$0].id == session.tabID }
+            guard workspace.id == workspaceID, !workspace.stashedTabs.contains(where: { $0.tab.id == session.tabID }) else {
+                throw AgentHostWorkspaceResources.Failure.contextUnavailable
+            }
+            if let index = matches.first {
+                guard matches.count == 1, workspace.composeTabs[index].activeAgentSessionID == nil else {
+                    throw AgentHostWorkspaceResources.Failure.contextUnavailable
+                }
+                return (workspace, index)
+            }
+            guard session.isUnsentForegroundComposer, let draftCarrier, draftCarrier.id == session.tabID,
+                  draftCarrier.activeAgentSessionID == nil else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
+            var workspace = workspace
+            let nextIndex = workspace.composeTabs.endIndex
+            workspace.composeTabs.append(draftCarrier)
+            return (workspace, nextIndex)
+        }
+        let (workspaceWithDraft, draftIndex) = try insertingDraftIfNeeded(in: baselineWorkspace)
 
         // No suspension between allocation, binding installation, and creation admission. The
         // existing submission cancellation is already installed and follows this first binding.
@@ -68,18 +81,20 @@ extension AgentSessionRuntimeHost {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let command = try scope.admit(session: session, expectedWorkspaceID: workspaceID, requirement: .creation(creation))
+        scope.submissions.bindFirstSendInPlace(submission, writer: command.writer)
         let stop = AgentRunStartStopFence(session: session)
         func requireOrigin() throws {
             try command.requireCurrent()
-            guard !Task.isCancelled, !route.isClosing, resources.isCurrent, activations.latestSessionIndexOwner == activation,
+            guard !Task.isCancelled, !route.isClosing, workspaceOwnerIsCurrent(),
                   scope.submissions.isCurrent(submission), stop.permitsStart(of: session)
             else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         }
+        var publicationMayHaveCommitted = false
         do {
             let maxPublicationAttempts = 4
             var currentSnapshot = snapshot
-            var currentWorkspace = baselineWorkspace
-            var currentIndex = index
+            var currentWorkspace = workspaceWithDraft
+            var currentIndex = draftIndex
             var published = false
             for attempt in 0 ..< maxPublicationAttempts {
                 var candidate = currentWorkspace
@@ -89,14 +104,16 @@ extension AgentSessionRuntimeHost {
                     for: candidate, fileURL: currentSnapshot.document.fileURL
                 )
                 try requireOrigin()
+                publicationMayHaveCommitted = true
                 let publication = try await authority.replaceWorkingFailClosed(
                     document, expectedWorkspaceRevision: currentSnapshot.revisions.workingRevision
                 )
-                try requireOrigin()
                 if publication.disposition == .applied || publication.disposition == .unchanged || publication.disposition == .deduplicated {
                     published = true
                     break
                 }
+                publicationMayHaveCommitted = false
+                try requireOrigin()
                 guard publication.disposition == .conflict,
                       publication.errorCode == .stateConflict,
                       attempt + 1 < maxPublicationAttempts,
@@ -107,21 +124,14 @@ extension AgentSessionRuntimeHost {
                     throw AgentHostWorkspaceResources.Failure.contextUnavailable
                 }
                 try requireOrigin()
-                let latestIndices = latestWorkspace.composeTabs.indices.filter { latestWorkspace.composeTabs[$0].id == session.tabID }
-                guard latestWorkspace.id == workspaceID, latestIndices.count == 1, let latestIndex = latestIndices.first,
-                      latestWorkspace.composeTabs[latestIndex].activeAgentSessionID == nil,
-                      !latestWorkspace.stashedTabs.contains(where: { $0.tab.id == session.tabID })
-                else {
-                    throw AgentHostWorkspaceResources.Failure.contextUnavailable
-                }
                 currentSnapshot = latest
-                currentWorkspace = latestWorkspace
-                currentIndex = latestIndex
+                (currentWorkspace, currentIndex) = try insertingDraftIfNeeded(in: latestWorkspace)
             }
             guard published else {
                 throw AgentHostWorkspaceResources.Failure.contextUnavailable
             }
             if initialLocation != .local {
+                try requireOrigin()
                 let admission = try await resources.captureWorktreeAdmission(command: command, route: route)
                 try requireOrigin()
                 try await scope.worktrees.prepareInitialExecutionLocation(
@@ -135,25 +145,34 @@ extension AgentSessionRuntimeHost {
                 try requireOrigin()
                 session.pendingInitialStartLocation = .local
             }
-            // This is the actual configured payload/save acknowledgement, not a carrier receipt.
-            guard case .durablySaved = await scope.persistence.commitConfiguredCreation(creation, writer: command.writer) else {
+            // Once the carrier is durable, finish its configured save even if the user
+            // withdrew the local message. The original Stop still fences the provider start.
+            try command.requireCurrent()
+            guard workspaceOwnerIsCurrent(),
+                  case .durablySaved = await scope.persistence.commitConfiguredCreation(creation, writer: command.writer)
+            else {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
             // The creation capability is intentionally consumed by the durable acknowledgement.
             // Admit restored execution ONLY on that same writer, never by resolving today's owner.
             let restored = try command.writer.admitCommand().get()
             try restored.requireCurrent()
-            guard !Task.isCancelled, !route.isClosing, resources.isCurrent, activations.latestSessionIndexOwner == activation,
+            guard !Task.isCancelled, !route.isClosing, workspaceOwnerIsCurrent(),
                   scope.submissions.isCurrent(submission), stop.permitsStart(of: session)
             else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
             // The caller forwards this original pending-start fence into RunStart options;
             // recreating it after capture would adopt a Stop that arrived during preparation.
             return (restored, stop)
         } catch {
-            // Originating cleanup may record a failed preparation, but cannot follow a successor
-            // writer or undo a possibly committed carrier/sidecar. An acknowledged save is retained.
             if command.writer.ownsPersistentClaim {
-                session.failCreationPreparation(creation, message: "The new session could not finish its canonical preparation.")
+                if draftCarrier != nil, !publicationMayHaveCommitted, session.creationHandleIsCurrent(creation) {
+                    // A request cancelled before publication can retry in the same draft.
+                    session.beginPersistentBindingTransition()
+                    session.installPersistentSessionBinding(nil)
+                } else {
+                    // A possibly committed carrier or an acknowledged save stays intact.
+                    session.failCreationPreparation(creation, message: "Couldn’t finish preparing this chat.")
+                }
             }
             throw error
         }

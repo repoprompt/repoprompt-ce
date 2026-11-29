@@ -1,5 +1,7 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -7,7 +9,15 @@ import RepoPromptWorkspaceCore
 /// proves readable resources, not an Agent writer or permission to mutate a workspace.
 @MainActor
 struct AgentHostWorkspaceResources {
-    enum Failure: Error { case authorityUnavailable, contextUnavailable, rootsChanged, contextChanged }
+    enum Failure: LocalizedError {
+        case authorityUnavailable, contextUnavailable, rootsChanged, contextChanged
+        case workspaceFilesUnavailable
+
+        var errorDescription: String? {
+            if case .workspaceFilesUnavailable = self { return "Reconnect the workspace folders before using project files or a worktree." }
+            return nil
+        }
+    }
 
     enum SnapshotAuthority {
         case canonical
@@ -42,6 +52,54 @@ struct AgentHostWorkspaceResources {
         }
     }
 
+    /// Visible chats need a canonical workspace document even when its project files
+    /// are unavailable. Root loading grants a separate capability for this host.
+    func prepareVisibleWorkspace(
+        _ original: DomainWorkspaceSnapshot,
+        fileSystemSettings: FileSystemSettingsSnapshot,
+        isCurrent: () -> Bool
+    ) async throws -> Lease {
+        let paths = original.document.metadata.canonicalLoadableRepoPaths
+        let rootIDs: [UUID]
+        let access: AgentWorkspaceFileAccess
+        do {
+            var loaded: [UUID] = []
+            if !paths.isEmpty {
+                let probe = WorkspaceRootDirectoryProbe()
+                guard try await probe.run(paths: paths, attemptID: UUID(), checkpoint: nil) == nil else {
+                    throw Failure.workspaceFilesUnavailable
+                }
+            }
+            for path in paths {
+                try Task.checkCancellation()
+                guard isCurrent() else { throw CancellationError() }
+                let root = try await files.loadOrJoinPrimaryRoot(path: path, fileSystemSettings: fileSystemSettings)
+                loaded.append(root.id)
+            }
+            rootIDs = loaded
+            access = .workspace
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            guard isCurrent() else { throw Failure.authorityUnavailable }
+            rootIDs = []
+            access = try .conversationOnly(in: FileManager.default.temporaryDirectory)
+        }
+        do {
+            return try await acquire(
+                workspaceID: original.document.workspaceID, rootIDs: rootIDs, authority: .canonical,
+                fileAccess: access, admits: {
+                    $0.document.fileURL == original.document.fileURL
+                        && $0.document.metadata.canonicalLoadableRepoPaths == paths
+                }
+            )
+        } catch {
+            access.release()
+            throw error
+        }
+    }
+
     /// Roots must already have been loaded through this store's ordinary bounded load API and
     /// cover the canonical workspace paths. An actually empty workspace needs no root retention.
     /// This retains resources and a read receipt, NOT writer, mutation, consent or run admission.
@@ -64,21 +122,38 @@ struct AgentHostWorkspaceResources {
         matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
         admits: (DomainWorkspaceSnapshot) -> Bool
     ) async throws -> Lease {
+        try await acquire(
+            workspaceID: workspaceID, rootIDs: rootIDs, authority: authority,
+            fileAccess: .workspace, matchesSnapshot: matchesSnapshot, admits: admits
+        )
+    }
+
+    private func acquire(
+        workspaceID: UUID, rootIDs: [UUID], authority: SnapshotAuthority,
+        fileAccess: AgentWorkspaceFileAccess,
+        matchesSnapshot: ((DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool)? = nil,
+        admits: (DomainWorkspaceSnapshot) -> Bool
+    ) async throws -> Lease {
         try Task.checkCancellation()
         guard contexts != nil else { throw Failure.authorityUnavailable }
         guard let snapshot = await workspaceSnapshot(for: workspaceID, authority: authority),
               snapshot.health != .removed, admits(snapshot)
         else { throw Failure.contextUnavailable }
-        let roots = await files.rootRefs()
         let paths = snapshot.document.metadata.canonicalLoadableRepoPathSet
-        let requestedIDs = Set(rootIDs)
-        let requestedRoots = roots.filter { requestedIDs.contains($0.id) }
-        let retainedRootPathSet = Set(requestedRoots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
-        guard requestedRoots.count == requestedIDs.count,
-              retainedRootPathSet == paths
-        else { throw Failure.rootsChanged }
-        try Task.checkCancellation()
-        let retention = try await files.retainRoots(ids: rootIDs)
+        let requestedRoots: [WorkspaceRootRef]
+        let retention: WorkspaceFileContextStore.RootRetention?
+        if fileAccess.permitsWorkspaceFiles {
+            let requestedIDs = Set(rootIDs)
+            requestedRoots = await files.rootRefs().filter { requestedIDs.contains($0.id) }
+            guard requestedRoots.count == requestedIDs.count,
+                  Set(requestedRoots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) }) == paths
+            else { throw Failure.rootsChanged }
+            try Task.checkCancellation()
+            retention = try await files.retainRoots(ids: rootIDs)
+        } else {
+            requestedRoots = []
+            retention = nil
+        }
         do {
             #if DEBUG
                 await test_afterRetainRootsBeforeRecheck?()
@@ -89,16 +164,15 @@ struct AgentHostWorkspaceResources {
                   after.isInSameExecutionLineage(as: snapshot), admits(after),
                   matchesSnapshot?(snapshot, after) ?? true
             else { throw Failure.contextChanged }
-            guard after.document.metadata.canonicalLoadableRepoPathSet == retainedRootPathSet,
-                  await files.isRootRetentionCurrent(retention)
-            else { throw Failure.rootsChanged }
+            guard after.document.metadata.canonicalLoadableRepoPathSet == paths else { throw Failure.rootsChanged }
+            if let retention, await !files.isRootRetentionCurrent(retention) { throw Failure.rootsChanged }
             try Task.checkCancellation()
             return Lease(
                 resources: self, snapshot: after, snapshotAuthority: authority,
-                roots: requestedRoots, retention: retention
+                roots: requestedRoots, retention: retention, fileAccess: fileAccess
             )
         } catch {
-            await files.releaseRootRetention(retention)
+            if let retention { await files.releaseRootRetention(retention) }
             throw error
         }
     }
@@ -109,7 +183,8 @@ struct AgentHostWorkspaceResources {
         let snapshot: DomainWorkspaceSnapshot
         let snapshotAuthority: SnapshotAuthority
         let roots: [WorkspaceRootRef]
-        private let retention: WorkspaceFileContextStore.RootRetention
+        let fileAccess: AgentWorkspaceFileAccess
+        private let retention: WorkspaceFileContextStore.RootRetention?
         private let rootOwner: Lease?
         private(set) var isReleased = false
         private var isInvalidated = false
@@ -119,7 +194,8 @@ struct AgentHostWorkspaceResources {
             snapshot: DomainWorkspaceSnapshot,
             snapshotAuthority: SnapshotAuthority,
             roots: [WorkspaceRootRef],
-            retention: WorkspaceFileContextStore.RootRetention,
+            retention: WorkspaceFileContextStore.RootRetention?,
+            fileAccess: AgentWorkspaceFileAccess,
             rootOwner: Lease? = nil
         ) {
             self.resources = resources
@@ -127,23 +203,35 @@ struct AgentHostWorkspaceResources {
             self.snapshotAuthority = snapshotAuthority
             self.roots = roots
             self.retention = retention
+            self.fileAccess = fileAccess
             self.rootOwner = rootOwner
         }
 
         /// Root lifetime revocation is independently readable after any actor hop. Context
         /// document currency remains the domain authority's async check, never a local mirror.
         var rootsAreCurrent: Bool {
-            !isReleased && retention.rootLifetimesAreCurrent && (rootOwner?.rootsAreCurrent ?? true)
+            !isReleased && (retention?.rootLifetimesAreCurrent ?? true) && (rootOwner?.rootsAreCurrent ?? true)
+        }
+
+        var projectPaths: [String] {
+            fileAccess.permitsWorkspaceFiles ? snapshot.document.metadata.canonicalLoadableRepoPaths : []
+        }
+
+        func executionDirectory(for bindings: [AgentSessionWorktreeBinding]) throws -> String? {
+            guard fileAccess.permitsWorkspaceFiles || bindings.isEmpty else { throw Failure.workspaceFilesUnavailable }
+            return fileAccess.workingDirectory(primaryWorkspacePath: projectPaths.first)
         }
 
         /// The same retained roots can outlive a presentation/document revision. Mutation
         /// callers must prove their canonical carrier separately, never reacquire replacement roots.
         func retainedRootsAreCurrent() async -> Bool {
-            guard rootsAreCurrent, await resources.files.isRootRetentionCurrent(retention) else { return false }
+            guard rootsAreCurrent else { return false }
+            if let retention, await !resources.files.isRootRetentionCurrent(retention) { return false }
             return rootsAreCurrent
         }
 
         func lookupContext(for source: AgentWorkspaceLookupContextSource) async throws -> WorkspaceLookupContext {
+            guard fileAccess.permitsWorkspaceFiles else { throw Failure.workspaceFilesUnavailable }
             guard await retainedRootsAreCurrent() else { throw Failure.rootsChanged }
             let lookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
                 source: source, visibleRoots: roots, store: resources.files, usesRetainedRoots: true
@@ -190,30 +278,32 @@ struct AgentHostWorkspaceResources {
                   let current = await resources.workspaceSnapshot(for: workspaceID, authority: effectiveAuthority),
                   current.health != .removed, admits(current)
             else { throw Failure.contextUnavailable }
-            let retainedRootPathSet = Set(roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
-            guard current.document.metadata.canonicalLoadableRepoPathSet == retainedRootPathSet,
-                  await resources.files.isRootRetentionCurrent(retention), rootsAreCurrent
+            let declaredPaths = snapshot.document.metadata.canonicalLoadableRepoPathSet
+            guard current.document.metadata.canonicalLoadableRepoPathSet == declaredPaths,
+                  await retainedRootsAreCurrent()
             else { throw Failure.rootsChanged }
             guard let after = await resources.workspaceSnapshot(for: workspaceID, authority: effectiveAuthority),
                   after.health != .removed,
                   after.isInSameExecutionLineage(as: current), admits(after),
                   matchesSnapshot?(current, after) ?? true
             else { throw Failure.contextChanged }
-            guard after.document.metadata.canonicalLoadableRepoPathSet == retainedRootPathSet else {
+            guard after.document.metadata.canonicalLoadableRepoPathSet == declaredPaths else {
                 throw Failure.rootsChanged
             }
             try Task.checkCancellation()
             guard rootsAreCurrent else { throw Failure.rootsChanged }
             return Lease(
                 resources: resources, snapshot: after, snapshotAuthority: effectiveAuthority,
-                roots: roots, retention: retention, rootOwner: rootOwner ?? self
+                roots: roots, retention: retention, fileAccess: fileAccess, rootOwner: rootOwner ?? self
             )
         }
 
         func release() async {
             guard !isReleased else { return }
             isReleased = true
-            if rootOwner == nil { await resources.files.releaseRootRetention(retention) }
+            guard rootOwner == nil else { return }
+            if let retention { await resources.files.releaseRootRetention(retention) }
+            fileAccess.release()
         }
     }
 }

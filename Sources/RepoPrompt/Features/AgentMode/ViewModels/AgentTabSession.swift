@@ -2145,6 +2145,9 @@ final class AgentTabSession: ObservableObject {
         return restorationAdmissionFailureMessage ?? pendingHandoff.executionLocationFailure
     }
 
+    /// A draft opened by New Session. The first accepted input binds this tab in place.
+    var isUnsentForegroundComposer = false
+
     var creationState: AgentSessionRestorationReadiness.CreationState? {
         qualifiedRestorationReadiness.creationState
     }

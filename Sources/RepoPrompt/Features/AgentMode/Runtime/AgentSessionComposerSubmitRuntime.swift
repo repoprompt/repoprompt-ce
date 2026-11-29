@@ -10,6 +10,7 @@ struct AgentSessionComposerSubmitClaim {
     let scope: AgentSessionRuntimeStore.Scope
     let command: AgentSessionRuntimeStore.Command?
     let cancellation: AgentComposerStartCancellation
+    let foregroundDraftCarrier: ComposeTabState?
 
     var canonicalHost: AgentSessionRuntimeHost? {
         guard let host = scope.executableHost, host.workspaceActivation != nil else { return nil }
@@ -81,6 +82,7 @@ final class AgentSessionComposerSubmitRuntime {
         _ attempt: AgentComposerSubmitAttempt,
         command suppliedCommand: AgentSessionRuntimeStore.Command? = nil,
         presentationRejection: String? = nil,
+        foregroundDraftCarrier: ComposeTabState? = nil,
         publishesPresentation: Bool = true,
         awaitsExecutor: Bool = false,
         allowsPendingStartWithdrawal: Bool = true
@@ -135,7 +137,7 @@ final class AgentSessionComposerSubmitRuntime {
         session.composerSubmissionToken = UUID()
         let claim = AgentSessionComposerSubmitClaim(
             attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration,
-            scope: scope, command: command, cancellation: cancellation
+            scope: scope, command: command, cancellation: cancellation, foregroundDraftCarrier: foregroundDraftCarrier
         )
         if publishesPresentation { scope.presentation.composerClaimChanged(session) }
         return .claimed(claim)
@@ -151,12 +153,8 @@ final class AgentSessionComposerSubmitRuntime {
         if let command = claim.command { return command.isCurrent }
         guard claim.attempt.target.route == .createAgentSessionFromSourceTab,
               !claim.sourceSession.bindingTransitionInProgress else { return false }
-        if let sessionID = claim.sourceSession.activeAgentSessionID {
-            // In-place creation binds its original membership. It cannot acquire another
-            // output writer through a handoff after the original source has been bound.
-            guard claim.cancellation.destinationWriterIdentity == nil,
-                  case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
-                  writer.scope === scope, writer.session === claim.sourceSession, writer.isCurrent else { return false }
+        if claim.sourceSession.activeAgentSessionID != nil {
+            return firstSendWriter(for: claim)?.session === claim.sourceSession
         }
         return claim.cancellation.destinationWriterIdentity == nil || firstSendWriter(for: claim) != nil
     }
@@ -215,12 +213,19 @@ final class AgentSessionComposerSubmitRuntime {
         return true
     }
 
+    /// First-save admission consumes this writer; the queued input keeps its exact
+    /// incarnation when the same writer becomes eligible for restored execution.
+    func bindFirstSendInPlace(_ claim: AgentSessionComposerSubmitClaim, writer: AgentSessionRuntimeStore.Writer) {
+        precondition(claim.command == nil && claim.scope === scope && writer.scope === scope)
+        precondition(writer.session === claim.sourceSession && claim.cancellation.destinationWriterIdentity == nil)
+        claim.cancellation.captureSourceWriter(writer.identity)
+    }
+
     private func firstSendWriter(for claim: AgentSessionComposerSubmitClaim) -> AgentSessionRuntimeStore.Writer? {
         guard let scope, claim.scope === scope,
-              let destination = claim.cancellation.destination,
-              destination.composerStartCancellation === claim.cancellation,
-              let identity = claim.cancellation.destinationWriterIdentity,
-              let writer = scope.originatingWriter(identity: identity, session: destination),
+              let session = claim.cancellation.runTarget, session.composerStartCancellation === claim.cancellation,
+              let identity = claim.cancellation.destinationWriterIdentity ?? claim.cancellation.sourceWriterIdentity,
+              let writer = scope.originatingWriter(identity: identity, session: session),
               writer.isCurrent else { return nil }
         return writer
     }
@@ -323,7 +328,7 @@ final class AgentSessionComposerSubmitRuntime {
               ObjectIdentifier(session) == attempt.sourceTabSessionIdentity,
               session.activeComposerSubmitAttempt?.id == attempt.id,
               let cancellation = session.composerStartCancellation, cancellation.attemptID == attempt.id else { return nil }
-        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation)
+        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation, foregroundDraftCarrier: nil)
     }
 }
 
@@ -335,7 +340,7 @@ final class AgentComposerStartCancellation {
     let attemptID: UUID
     let sourceTabID: UUID
     let sourceObjectIdentity: ObjectIdentifier
-    let sourceWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
+    private(set) var sourceWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     private(set) weak var source: AgentTabSession?
     private(set) weak var destination: AgentTabSession?
     private(set) var destinationWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
@@ -450,6 +455,11 @@ final class AgentComposerStartCancellation {
         owedDraft = nil
         didRestoreDraft = true
         return text
+    }
+
+    fileprivate func captureSourceWriter(_ identity: AgentSessionRuntimeStore.WriterIdentity) {
+        precondition(sourceWriterIdentity == nil)
+        sourceWriterIdentity = identity
     }
 
     fileprivate func alias(to session: AgentTabSession, identity: AgentSessionRuntimeStore.WriterIdentity) {

@@ -13,6 +13,9 @@ enum AgentRunHostChildComposition {
         from parent: AgentRunHostAdmission, childSessionID: UUID,
         displayName: @escaping @MainActor (UUID) -> String
     ) async throws -> AgentSessionRuntimeHost {
+        guard parent.rootLease.fileAccess.permitsWorkspaceFiles else {
+            throw MCPFileToolAuthorityFailure.unavailable
+        }
         let workspace = try await parent.canonicalWorkspace()
         guard !workspace.isSystemWorkspace, !AppLaunchConfiguration.current.suppressesAgentSessionPersistence,
               parent.sourceIsCurrent,

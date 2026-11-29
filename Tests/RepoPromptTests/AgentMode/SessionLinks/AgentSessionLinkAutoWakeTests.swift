@@ -1086,7 +1086,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
             )
             let command = try host.scope.admit(session: f.session)
-            let resources = try await host.captureStartupResources(for: command, rootIDs: [])
+            let resources = try await host.captureStartupResources(for: command)
             let activation = try XCTUnwrap(host.workspaceActivation)
             let originalKey = activation.key
             host.scope.retainExecutableHost()
@@ -1147,7 +1147,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
             )
             let command = try host.scope.admit(session: f.session)
-            let resources = try await host.captureStartupResources(for: command, rootIDs: [])
+            let resources = try await host.captureStartupResources(for: command)
             let gate = AutoWakeCatalogAuthorityGate()
             resources.test_beforeValidation = { _ = await gate.requirement() }
             let validation = Task { await resources.validate() }
@@ -1587,12 +1587,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         XCTAssertEqual(agent.draftRuntime.text(for: freshTab.id), "Inactive draft edited mid-preparation")
 
-        agent.test_afterFreshForegroundSessionCreation = { _ in
-            await window.workspaceManager.debugDrainScheduledSaves()
-        }
-        defer { agent.test_afterFreshForegroundSessionCreation = nil }
-        let createdTabIDValue = await agent.createAndActivateSessionTab()
-        let createdTabID = try XCTUnwrap(createdTabIDValue)
+        await agent.openNewAgentComposer()
+        let createdTabID = try XCTUnwrap(agent.currentTabID)
         XCTAssertNotEqual(createdTabID, savedTab.id)
         XCTAssertNotEqual(createdTabID, freshTab.id)
         try await AsyncTestWait.waitUntil("publish usable composer for newly created fresh session") {
@@ -1600,6 +1596,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget?.tabID == createdTabID
         }
         let createdSession = try XCTUnwrap(agent.sessions[createdTabID])
+        XCTAssertNil(createdSession.activeAgentSessionID, "Opening the editor needs no provisional Agent session")
         XCTAssertFalse(createdSession.hasSentFirstMessage)
         XCTAssertTrue(createdSession.items.isEmpty)
         createdSession.selectedAgent = .openCode
@@ -1609,11 +1606,17 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         createdSession.oversight.autoWakeOnUpdates = false
         let freshSendTarget = try XCTUnwrap(AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget)
         XCTAssertEqual(freshSendTarget.tabID, createdTabID)
-        XCTAssertEqual(freshSendTarget.route, .existingAgentSession)
+        XCTAssertEqual(freshSendTarget.route, .createAgentSessionFromSourceTab)
         let freshPrompt = "Fresh post-recovery send"
-        let freshSubmit = await agent.submitUserTurnCreatingSessionIfNeeded(
-            text: freshPrompt, target: freshSendTarget
+        let attempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: freshSendTarget, inputRevision: 0,
+            noticeRevision: 0, rawDraftSnapshot: freshPrompt
         )
+        guard case let .accepted(send) = agent.enqueuePresentedComposerInput(
+            attempt, text: freshPrompt, active: true, presentationStore: agent.ui.composer
+        ) else { return XCTFail("A newly opened composer must accept Send immediately") }
+        XCTAssertNil(agent.composerSubmitDisabledReason(tabID: createdTabID, session: createdSession))
+        let freshSubmit = await send.value
         XCTAssertEqual(freshSubmit, .submitted)
         try await AsyncTestWait.waitUntil("launch fresh post-recovery ACP attempt") {
             createdSession.agentTask != nil && createdSession.runID != nil && createdSession.acpController != nil
@@ -1911,9 +1914,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         } else {
             outboundLink = nil
         }
-        let rootIDs = try await activation.loadedRootIDs(for: command, route: host.route)
+        let rootIDs = try XCTUnwrap(activation.catalogFileLease).roots.map(\.id)
         XCTAssertEqual(rootIDs.count, 1)
-        let resources = try await host.captureStartupResources(for: command, rootIDs: rootIDs)
+        let resources = try await host.captureStartupResources(for: command)
         let failedSaveDestination: URL?
         if failFinalSave {
             session.isDirty = true
@@ -3197,7 +3200,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(f.session.permitsBoundOperationAndSave, "Carrier publication is not a required-save acknowledgement")
         XCTAssertThrowsError(try host.scope.admit(session: f.session))
         do {
-            _ = try await host.captureStartupResources(for: command, rootIDs: [])
+            _ = try await host.captureStartupResources(for: command)
             XCTFail("Creation input capture must not manufacture restored provider-start authority")
         } catch {}
     }
@@ -3276,7 +3279,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertTrue(prepared.stopFence.permitsStart(of: session))
                 XCTAssertTrue(restored.isCurrent)
                 XCTAssertEqual(restored.writer.identity.sessionID, createdID)
-                let resources = try await host.captureStartupResources(for: restored, rootIDs: [])
+                let resources = try await host.captureStartupResources(for: restored)
                 XCTAssertEqual(resources.origin.identity, restored.identity)
                 XCTAssertTrue(resources.isCurrent)
                 _ = try host.makeStartupEnvironment(resources: resources)
@@ -3303,7 +3306,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 )
                 XCTAssertTrue(changed.disposition == .applied || changed.disposition == .unchanged || changed.disposition == .deduplicated)
                 do {
-                    _ = try await host.captureStartupResources(for: host.scope.admit(session: session), rootIDs: [])
+                    _ = try await host.captureStartupResources(for: host.scope.admit(session: session))
                     XCTFail("A current writer must not consume a successor carrier's context")
                 } catch {}
                 XCTAssertTrue(host.scope.submissions.release(submission))

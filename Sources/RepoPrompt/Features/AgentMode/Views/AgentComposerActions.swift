@@ -74,21 +74,7 @@ extension AgentComposerActions {
             },
             send: { attempt, text in
                 guard isCurrent() else { return .rejected(.missingSession) }
-                switch agentModeVM.claimComposerSubmitForImmediatePresentation(
-                    attempt, requireActiveTabOwnership: active, presentationStore: composerUI
-                ) {
-                case let .claimed(claim):
-                    return .accepted(Task { @MainActor in
-                        defer {
-                            if composerUI !== agentModeVM.ui.composer { composerUI.pendingSubmissions[claim.attempt.id] = nil }
-                        }
-                        return await agentModeVM.executePresentedComposerSubmitAttempt(
-                            text: text, claim: claim, createAndActivateSessionTab: active ? nil : { nil }
-                        )
-                    })
-                case let .rejected(rejection):
-                    return .rejected(rejection)
-                }
+                return agentModeVM.enqueuePresentedComposerInput(attempt, text: text, active: active, presentationStore: composerUI)
             },
             cancelRun: { target in guard isCurrent() else { return }
                 _ = await agentModeVM.cancelAgentRun(target: target)

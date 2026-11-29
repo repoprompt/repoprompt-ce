@@ -94,6 +94,14 @@ and retirement. The composer issues Send and observes the result. The runtime re
 input only while its original recovery receipt still applies, and records uncertain delivery for
 review when a provider write may have occurred.
 
+New Session opens an unbound editor. A first Send from that editor supplies the draft carrier to
+the originating host. The host publishes the carrier, commits the configured payload, and retains
+the same writer through dispatch. The accepted input owns this work across changes in presentation.
+
+The host's workspace receipt carries canonical chat and storage identity separately from project
+file authority. An unavailable folder allows a plain conversation in a private temporary working
+directory. File tools and worktree operations still require the exact project catalog lease.
+
 `RepoPromptProviderQuota` is an internal, Foundation-only owner with no first-party target dependencies. It owns provider/account/window quota facts, pure mapping and presentation, injected acquisition ports/coordinators, and cached advisory signals. Concrete HTTP, credential access, and app-server adapters remain in the app's `Infrastructure/AI/Providers/` owners; composition stays in `App/ProviderQuotaRuntime.swift`. Settings projections depend on the quota owner, not the generic MCP runtime. Acquisition consent and presentation preferences are independent. Router policy is not part of this quota module, and cached lookup never acquires data.
 
 The legacy top-level layer buckets under `Sources/RepoPrompt` have been pruned and must not be recreated:

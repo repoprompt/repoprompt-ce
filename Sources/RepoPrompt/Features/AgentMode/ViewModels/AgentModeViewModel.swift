@@ -15109,6 +15109,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             let repromptedText = repromptDispatchTexts[claim.attempt.id]
             approvedBriefForRecovery = repromptedText
+            if createAndActivateSessionTab == nil, let draft = claim.foregroundDraftCarrier, let host = claim.canonicalHost {
+                let result = await sendFromForegroundDraft(text, repromptedText: repromptedText, claim: claim, host: host, draft: draft)
+                if result == .submitted {
+                    submittedApprovedBrief = true
+                    clearComposerDraftIfUnchanged(for: claim)
+                }
+                return result
+            }
             let sourceSnapshot = FirstSendSourceSnapshot(
                 session: sourceSession,
                 fallbackSelectedAgent: selectedAgent,
@@ -17827,9 +17835,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             resyncAfterRejectedSubmitTarget(target)
             return .rejected(rejection)
         }
+        let source = sessions[target.tabID]
+        let foregroundDraftCarrier: ComposeTabState? = if source?.isUnsentForegroundComposer == true,
+                                                          target.route == .createAgentSessionFromSourceTab,
+                                                          let workspaceID = runtimeHost.workspaceActivation?.key.owner.workspaceID,
+                                                          workspaceManager?.activeWorkspaceID == workspaceID
+        {
+            workspaceManager?.composeTab(with: target.tabID)
+        } else {
+            nil
+        }
         let result = composerSubmitRuntime.claim(
             attempt,
-            presentationRejection: submitTargetRejectionReason(target, session: sessions[target.tabID]),
+            presentationRejection: submitTargetRejectionReason(target, session: source),
+            foregroundDraftCarrier: foregroundDraftCarrier,
             publishesPresentation: false,
             awaitsExecutor: awaitsExecutor,
             allowsPendingStartWithdrawal: allowsPendingStartWithdrawal
@@ -19003,9 +19022,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Returns true when a new-session click should be ignored because the current tab is still untouched.
     /// This prevents creating multiple consecutive empty sessions.
     func shouldSwallowNewSessionClick(for tabID: UUID?) -> Bool {
-        guard let tabID,
-              hasLinkedAgentSession(for: tabID),
-              let session = sessions[tabID]
+        guard let tabID, let session = sessions[tabID],
+              session.isUnsentForegroundComposer || hasLinkedAgentSession(for: tabID)
         else {
             return false
         }
@@ -19192,6 +19210,61 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard handle.expectedConfigurationStamp != nil,
               freshSessionCreationIsCurrent(handle), handle.session.creationHandleIsCurrent(handle) else { return false }
         return await commitConfiguredSessionCreation(handle: handle)
+    }
+
+    /// Opening a composer is a presentation request. The first message owns the new
+    /// Agent writer and its configured save.
+    func openNewAgentComposer() async {
+        guard let promptManager, let workspaceManager else { return }
+        let host = runtimeHost
+        guard host.workspaceActivation != nil, workspaceManager.activeWorkspace?.isEphemeral == false else {
+            _ = await createAndActivateSessionTab()
+            return
+        }
+        guard !isAwaitingWorkspaceAdoption else { return }
+        guard case let .created(tab) = await promptManager.createBlankComposeTab(
+            schedulesWorkspaceSave: false,
+            onBlankTabCreated: { [self] tab in
+                guard runtimeHost === host, sessions[tab.id] == nil else { return false }
+                let draft = makeSession(for: tab.id)
+                draft.isUnsentForegroundComposer = true
+                sessions[tab.id] = draft
+                return true
+            }
+        ), currentTabID == tab.id else { return }
+        promptManager.requestUserComposerActivation(tabID: tab.id)
+    }
+
+    private func sendFromForegroundDraft(
+        _ text: String, repromptedText: String?, claim: AgentComposerSubmitClaim, host: AgentSessionRuntimeHost, draft: ComposeTabState
+    ) async -> UserTurnSubmissionResult {
+        let session = claim.sourceSession
+        guard let workspaceID = host.workspaceActivation?.key.owner.workspaceID else {
+            return .blocked(message: "This draft’s workspace is unavailable.")
+        }
+        if let blocked = preflightInitialUserTurn(text: text, session: session) { return blocked }
+        func projectSavedBinding() {
+            guard session.permitsBoundOperationAndSave, let binding = session.persistentSessionBindingIdentity,
+                  binding.workspaceID == workspaceID, claim.cancellation.sourceWriterIdentity?.sessionID == binding.sessionID
+            else { return }
+            _ = workspaceManager?.compareAndSetActiveAgentSessionID(
+                expected: nil, replacement: binding.sessionID, forTabID: binding.tabID, inWorkspaceID: workspaceID
+            )
+            if currentTabID == session.tabID, sessions[session.tabID] === session {
+                updateBindingsFromSession(session)
+            }
+        }
+        do {
+            _ = try await host.prepareFreshCreation(submission: claim, draftCarrier: draft)
+        } catch {
+            projectSavedBinding()
+            if claim.cancellation.isWithdrawn { return .blocked(message: "") }
+            return .blocked(message: (error as? LocalizedError)?.errorDescription ?? "Couldn’t send this message. Your draft was kept.")
+        }
+        projectSavedBinding()
+        return await submitClaimedComposerUserTurn(
+            text: text, claim: claim, session: session, destinationTabID: session.tabID, repromptedText: repromptedText
+        )
     }
 
     func createAndActivateSessionTab(composerClaim: AgentComposerSubmitClaim? = nil) async -> UUID? {
