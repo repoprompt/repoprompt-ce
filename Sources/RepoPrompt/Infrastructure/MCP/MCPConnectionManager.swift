@@ -638,10 +638,16 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
     #endif
 
+    @MainActor
+    private static func liveRouteOwners() async -> [MCPHostRouteResources] {
+        let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+        return WindowStatesManager.shared.allWindows.map(\.mcpServer.routeResources) + independent
+    }
+
     /// Resolve the window currently associated with a run ID.
     /// Fast path prefers actor-local caches (run routing/policy state) and only falls
-    /// back to scanning live windows when no cached mapping exists.
-    private func windowIDForRunID(_ runID: UUID) async -> Int? {
+    /// back to scanning live routes when no cached mapping exists.
+    func windowIDForRunID(_ runID: UUID) async -> Int? {
         if let cachedWindowID = presentationWindowByRun[runID] {
             return cachedWindowID
         }
@@ -649,13 +655,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             presentationWindowByRun[runID] = policyWindowID
             return policyWindowID
         }
-        let resolvedWindowID = await MainActor.run {
-            WindowStatesManager.shared.allWindows.first { $0.mcpServer.runRouteBindings.connectionID(forRunID: runID) != nil }?.windowID
+        let identity = await { @MainActor in
+            await Self.liveRouteOwners().first { $0.runRouteBindings.connectionID(forRunID: runID) != nil }?.identity
+        }()
+        // A discovered independent route can be replaced without a window lifecycle event.
+        if let identity, identity.kind != .independent {
+            presentationWindowByRun[runID] = identity.routeID
         }
-        if let resolvedWindowID {
-            presentationWindowByRun[runID] = resolvedWindowID
-        }
-        return resolvedWindowID
+        return identity?.routeID
     }
 
     static func sanitizedRoutingRestrictedTools(_ names: Set<String>) -> Set<String> {
@@ -2536,17 +2543,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             }
         #endif
 
-        let cancelledCount = await MainActor.run { () -> Int in
-            // The VM API is identity-bound, so it is safe to scan all windows. This avoids
-            // missing tools routed via a per-call _windowID override that differs from the
-            // connection's sticky/default assigned window.
-            WindowStatesManager.shared.allWindows.reduce(into: 0) { partialResult, window in
-                partialResult += window.mcpServer.cancelActiveToolsForConnection(
-                    connectionID: connectionID,
-                    reason: reason
-                )
+        let cancelledCount = await { @MainActor in
+            let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+            // Per-call route overrides may differ from the connection's assigned window.
+            var count = WindowStatesManager.shared.allWindows.reduce(into: 0) { count, window in
+                count += window.mcpServer.cancelActiveToolsForConnection(connectionID: connectionID, reason: reason)
             }
-        }
+            for owner in independent {
+                let runtime = owner.toolExecutionRuntime
+                for id in runtime.executionIDs(connectionID: connectionID) where runtime.cancelToolExecution(executionID: id, reason: reason) {
+                    count += 1
+                }
+            }
+            return count
+        }()
 
         _ = removeActiveToolScopes(capturedScopeIDsByWindow)
         return cancelledCount
@@ -4153,35 +4163,37 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     /// Get the runID associated with a connection (if any)
-    /// Fast path uses actor-local cache; fallback scans all windows for resilient recovery.
+    /// Fast path uses actor-local cache; fallback checks both window and independent routes.
     func runIDForConnection(_ connectionID: UUID) async -> UUID? {
         if let cachedRunID = runIDByConnectionID[connectionID] {
             return cachedRunID
         }
 
-        let resolved = await MainActor.run { () -> (runID: UUID, windowID: Int)? in
-            for window in WindowStatesManager.shared.allWindows {
-                guard let candidateRunID = window.mcpServer.runRouteBindings.connectionIDToRunID[connectionID],
+        let resolved = await { @MainActor () -> (runID: UUID, identity: MCPHostRouteIdentity)? in
+            for owner in await Self.liveRouteOwners() {
+                guard let candidateRunID = owner.runRouteBindings.connectionIDToRunID[connectionID],
                       let runID = Self.validatedLiveRunID(
                           candidateRunID: candidateRunID,
                           connectionID: connectionID,
-                          connectionIDByRunID: window.mcpServer.runRouteBindings.connectionIDByRunID,
-                          connectionIDToRunID: window.mcpServer.runRouteBindings.connectionIDToRunID
+                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID,
+                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID
                       )
                 else {
                     continue
                 }
-                return (runID, window.windowID)
+                return (runID, owner.identity)
             }
             return nil
-        }
+        }()
         guard let resolved else {
             connectionLog("runIDForConnection: no run mapping found for connection \(connectionID)")
             return nil
         }
 
-        setConnectionRunID(resolved.runID, for: connectionID)
-        presentationWindowByRun[resolved.runID] = resolved.windowID
+        if resolved.identity.kind != .independent {
+            setConnectionRunID(resolved.runID, for: connectionID)
+            presentationWindowByRun[resolved.runID] = resolved.identity.routeID
+        }
         return resolved.runID
     }
 
@@ -8647,54 +8659,64 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// Maximum entries in toolSchemaCache to prevent unbounded growth
     private let maxToolSchemaCacheEntries = 256
 
+    @MainActor
+    private static func bindingSnapshots(for connectionID: UUID) async -> [(binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)] {
+        let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+        let windows = WindowStatesManager.shared.allWindows.map { window in
+            window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID)
+        }
+        return windows.map { ($0, nil) } + independent.compactMap { owner in
+            guard let context = owner.runRouteBindings.tabContextByConnectionID[connectionID],
+                  context.windowID == owner.identity.routeID, context.routeOwnerIdentity == ObjectIdentifier(owner)
+            else { return nil }
+            return (MCPConnectionBindingSnapshot(
+                windowID: context.windowID, tabID: context.tabID, workspaceID: context.workspaceID,
+                workspaceName: nil, tabName: context.tabName, repoPaths: [],
+                explicitlyBound: context.explicitlyBound, runID: context.runID
+            ), owner)
+        }
+    }
+
+    @MainActor
+    static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID) async -> [MCPContextBindingMatch] {
+        let snapshots = await bindingSnapshots(for: connectionID)
+        let authoritative = snapshots.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
+            ?? snapshots.first { $0.binding.runID != nil }
+        if let authoritative, authoritative.binding.tabID == contextID,
+           let workspaceID = authoritative.binding.workspaceID, let routeID = authoritative.binding.windowID
+        {
+            var name = authoritative.binding.workspaceName
+            var paths = authoritative.binding.repoPaths
+            if let owner = authoritative.independentOwner {
+                let app = AppDomainRuntimeComposition.shared
+                let metadata = await app.runtime.contextStore.workspaceSnapshot(workspaceID)?.document.metadata
+                guard case let .available(current) = await app.independentRouteResources(routeID: routeID), current === owner,
+                      let context = owner.runRouteBindings.tabContextByConnectionID[connectionID],
+                      context.tabID == contextID, context.workspaceID == workspaceID, context.runID == authoritative.binding.runID,
+                      context.windowID == routeID, context.routeOwnerIdentity == ObjectIdentifier(owner)
+                else { return [] }
+                name = metadata?.name
+                paths = metadata?.repoPaths ?? []
+            }
+            if let name {
+                return [.init(windowID: routeID, tabID: contextID, workspaceID: workspaceID, workspaceName: name, repoPaths: paths)]
+            }
+        }
+        return WindowStatesManager.shared.allWindows.compactMap { window in
+            guard let candidate = window.workspaceManager.bindingCandidate(forContextID: contextID) else { return nil }
+            return .init(
+                windowID: window.windowID,
+                tabID: candidate.tabID,
+                workspaceID: candidate.workspaceID,
+                workspaceName: candidate.workspaceName,
+                repoPaths: candidate.repoPaths
+            )
+        }
+    }
+
     private var bindingResolver: MCPBindingResolver {
         MCPBindingResolver(
-            collectMatchesForContextID: { connectionID, contextID in
-                await MainActor.run {
-                    let windows = WindowStatesManager.shared.allWindows
-                    let bindingSnapshots = windows.map { windowState in
-                        (
-                            windowState: windowState,
-                            binding: windowState.mcpServer.connectionBindingSnapshot(route: windowState.mcpServer.routeResources, forConnection: connectionID)
-                        )
-                    }
-                    let authoritativeBinding = bindingSnapshots.first {
-                        $0.binding.explicitlyBound && $0.binding.runID == nil
-                    } ?? bindingSnapshots.first {
-                        $0.binding.runID != nil
-                    }
-
-                    // Preserve an exact authoritative connection binding before active-workspace discovery
-                    if let authoritativeBinding,
-                       authoritativeBinding.binding.tabID == contextID,
-                       let tabID = authoritativeBinding.binding.tabID,
-                       let workspaceID = authoritativeBinding.binding.workspaceID,
-                       let workspaceName = authoritativeBinding.binding.workspaceName
-                    {
-                        return [MCPContextBindingMatch(
-                            windowID: authoritativeBinding.windowState.windowID,
-                            tabID: tabID,
-                            workspaceID: workspaceID,
-                            workspaceName: workspaceName,
-                            repoPaths: authoritativeBinding.binding.repoPaths
-                        )]
-                    }
-
-                    // Unbound one-shot context IDs share bind_context's active-workspace authority
-                    return windows.compactMap { windowState in
-                        guard let candidate = windowState.workspaceManager.bindingCandidate(forContextID: contextID) else {
-                            return nil
-                        }
-                        return MCPContextBindingMatch(
-                            windowID: windowState.windowID,
-                            tabID: candidate.tabID,
-                            workspaceID: candidate.workspaceID,
-                            workspaceName: candidate.workspaceName,
-                            repoPaths: candidate.repoPaths
-                        )
-                    }
-                }
-            },
+            collectMatchesForContextID: Self.collectMatchesForContextID,
             collectMatchesForWorkingDirs: { workingDirs in
                 await MainActor.run {
                     WindowStatesManager.shared.allWindows.flatMap { windowState in
@@ -10371,45 +10393,43 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 ]
             }
 
-            private func debugBindingSnapshot(for connectionID: UUID, selectedWindowID: Int?) async -> MCPServerViewModel.ConnectionBindingSnapshot {
-                await MainActor.run {
-                    let windows = WindowStatesManager.shared.allWindows
-                    let snapshots = windows.map { $0.mcpServer.connectionBindingSnapshot(route: $0.mcpServer.routeResources, forConnection: connectionID) }
-                    if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {
-                        return explicit
-                    }
-                    if let runScoped = snapshots.first(where: { $0.bindingKind == .tabContext && $0.runID != nil }) {
-                        return runScoped
-                    }
-                    if let context = snapshots.first(where: { $0.bindingKind == .tabContext }) {
-                        return context
-                    }
-                    if let selectedWindowID,
-                       let selectedWindow = windows.first(where: { $0.windowID == selectedWindowID })
-                    {
-                        let workspace = selectedWindow.workspaceManager.activeWorkspace
-                        return MCPServerViewModel.ConnectionBindingSnapshot(
-                            windowID: selectedWindowID,
-                            tabID: nil,
-                            workspaceID: workspace?.id,
-                            workspaceName: workspace?.isSystemWorkspace == true ? "Default (no workspace loaded)" : workspace?.name,
-                            tabName: nil,
-                            repoPaths: workspace.map { WorkspaceManagerViewModel.loadableRepoPaths(for: $0) } ?? [],
-                            explicitlyBound: false,
-                            runID: nil
-                        )
-                    }
+            @MainActor
+            func debugBindingSnapshot(for connectionID: UUID, selectedWindowID: Int?) async -> MCPServerViewModel.ConnectionBindingSnapshot {
+                let snapshots = await Self.bindingSnapshots(for: connectionID).map(\.binding)
+                if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {
+                    return explicit
+                }
+                if let runScoped = snapshots.first(where: { $0.bindingKind == .tabContext && $0.runID != nil }) {
+                    return runScoped
+                }
+                if let context = snapshots.first(where: { $0.bindingKind == .tabContext }) {
+                    return context
+                }
+                if let selectedWindowID,
+                   let selectedWindow = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == selectedWindowID })
+                {
+                    let workspace = selectedWindow.workspaceManager.activeWorkspace
                     return MCPServerViewModel.ConnectionBindingSnapshot(
-                        windowID: nil,
+                        windowID: selectedWindowID,
                         tabID: nil,
-                        workspaceID: nil,
-                        workspaceName: nil,
+                        workspaceID: workspace?.id,
+                        workspaceName: workspace?.isSystemWorkspace == true ? "Default (no workspace loaded)" : workspace?.name,
                         tabName: nil,
-                        repoPaths: [],
+                        repoPaths: workspace.map { WorkspaceManagerViewModel.loadableRepoPaths(for: $0) } ?? [],
                         explicitlyBound: false,
                         runID: nil
                     )
                 }
+                return MCPServerViewModel.ConnectionBindingSnapshot(
+                    windowID: nil,
+                    tabID: nil,
+                    workspaceID: nil,
+                    workspaceName: nil,
+                    tabName: nil,
+                    repoPaths: [],
+                    explicitlyBound: false,
+                    runID: nil
+                )
             }
 
             private func debugBindingObject(_ snapshot: MCPServerViewModel.ConnectionBindingSnapshot) -> [String: Any] {
