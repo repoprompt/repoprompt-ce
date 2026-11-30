@@ -110,7 +110,14 @@ extension AgentSessionWorktreeRuntime {
             )
             do {
                 try requireOrigin()
-                _ = try await transition([binding], admission: admission, intent: .initialSend, revalidateAuthority: validateOrigin)
+                _ = try await transition(
+                    [binding], admission: admission, intent: .initialSend,
+                    revalidateAuthority: validateOrigin,
+                    commitAuthority: { publish in
+                        try requireOrigin()
+                        try publish()
+                    }
+                )
             } catch {
                 throw locationBindingFailure((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
             }

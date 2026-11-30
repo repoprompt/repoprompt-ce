@@ -95,20 +95,10 @@ extension AgentSessionComposerSubmitRuntime {
 
                 let row = turn.publication.item
                 let route = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
-                if provider != .codexExec {
-                    let providerText = AgentSessionProviderInputRuntime.renderProviderMessage(
-                        text: turn.message, attachments: row.attachments, agent: provider
-                    )
-                    _ = owner.usage.nonCodexContextUsageEstimator(for: provider)?
-                        .enqueueUserTurnEstimate(messageForProvider: providerText, session: session)
-                }
                 switch route {
                 case .codex, .start:
                     enqueueCanonicalStart(turn, claim: claim, host: host, stop: stop, receipt: receipt)
                 case .waitingInstruction:
-                    if provider != .codexExec {
-                        _ = owner.usage.dequeuePendingNonCodexUserTokens(for: session)
-                    }
                     links.enqueueCanonicalWaitingInstruction(
                         command: command, text: turn.message, row: row, providerTaggedFiles: turn.providerTaggedFiles,
                         stop: stop, localComposerCandidate: turn.options.localComposerCandidate,
@@ -122,8 +112,10 @@ extension AgentSessionComposerSubmitRuntime {
                         skipsSlashExpansion: request.skipsSlashExpansion, providerTaggedFiles: turn.providerTaggedFiles,
                         originatingCommand: command
                     ) else { return stale }
+                    owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
                     receipt.settle(.accepted)
                 case .followUp:
+                    owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
                     session.pendingInstructions.append(.init(
                         providerText: turn.message, localDraftText: request.followUpDraftText,
                         stopFence: stop, skipsSlashExpansion: request.skipsSlashExpansion
@@ -355,7 +347,12 @@ extension AgentSessionComposerSubmitRuntime {
         claim.cancellation.admitProducer()
         return command.writer.scope.retainMessageEffect(for: session) { [self, host] in
             defer { claim.cancellation.releaseProducer() }
-            defer { session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained) }
+            var runnerOwnsComposerOrigin = false
+            defer {
+                if !runnerOwnsComposerOrigin {
+                    session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
+                }
+            }
             if let ticket, await !session.codexDispatchSerialGate.awaitTurn(ticket) {
                 let message = "The input queue stopped before sending this message."
                 receipt.settle(.notDispatched(message))
@@ -373,7 +370,9 @@ extension AgentSessionComposerSubmitRuntime {
                 receipt.settle(.notDispatched(message))
                 return .preDispatchRejected(message: message)
             }
-            return await launchCanonicalTurn(turn, host: host, stop: stop, fallback: fallback, receipt: receipt)
+            let launch = await launchCanonicalTurn(turn, host: host, stop: stop, fallback: fallback, receipt: receipt)
+            runnerOwnsComposerOrigin = launch.runnerOwnsComposerOrigin
+            return launch.outcome
         }
     }
 
@@ -411,10 +410,20 @@ extension AgentSessionComposerSubmitRuntime {
     private func launchCanonicalTurn(
         _ turn: PreparedTurn, host: AgentSessionRuntimeHost, stop: AgentRunStartStopFence,
         fallback: AgentTabSession.CodexFallbackSubmissionContext?, receipt: AgentSessionMessageDelivery.Receipt
-    ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+    ) async -> (outcome: CodexAgentModeCoordinator.NativeSendOutcome?, runnerOwnsComposerOrigin: Bool) {
         var options = turn.options
         options.stopFence = stop
         let startup = AgentRunStartOutcomeRecorder()
+        if turn.providerSwitchPreparation?.agent == .antigravity, let links = host.scope.linkExecution {
+            startup.recoverUnwrittenProviderSwitch = { dispatchID in
+                await links.providerSwitchRecoverUnwrittenDispatch(
+                    session: turn.publication.command.writer.session, dispatchID: dispatchID, inputID: turn.userItemID
+                ) {
+                    receipt.settle(.notDispatched(AgentProviderHandover.antigravityBudgetRefusalMessage))
+                }
+            }
+        }
+        let recoversUnwrittenProviderSwitch = startup.recoverUnwrittenProviderSwitch != nil
         let outcome = await host.startCanonicalRequest(
             command: turn.publication.command, message: turn.message, attachments: turn.attachments,
             taggedFileAttachments: turn.providerTaggedFiles, codexFallbackContext: fallback,
@@ -433,12 +442,15 @@ extension AgentSessionComposerSubmitRuntime {
             }
         case nil:
             switch startup.outcome {
-            case .accepted: receipt.settle(.accepted)
+            case .accepted:
+                // ACP startup has taken the input. The late byte check may still prove no write.
+                if !recoversUnwrittenProviderSwitch { receipt.settle(.accepted) }
             case let .startFailed(message):
                 receipt.settle(.notDispatched(message ?? "The provider could not start this message."))
             }
         }
-        return outcome
+        // Stamping provenance here would change the exact row that an unwritten handover can still restore.
+        return (outcome, outcome == nil && recoversUnwrittenProviderSwitch && startup.outcome.didStart)
     }
 
     private func restoreUnsentInput(

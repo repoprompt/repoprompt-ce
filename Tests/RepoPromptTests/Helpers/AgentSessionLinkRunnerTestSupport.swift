@@ -286,7 +286,7 @@ final class AgentSessionLinkRunnerHarness {
             usage: .init(
                 estimateRuntimeTokens: { $0.count },
                 addUserInputTokensToActiveNonCodexTurn: { _, _ in },
-                startNonCodexTurnAccountingIfNeeded: { _, _ in },
+                startNonCodexTurnAccountingIfNeeded: { _, _, _ in },
                 finalizeNonCodexTurnUsage: { _, _, _, _ in }
             ),
             attachments: attachmentHooks ?? .init(
@@ -651,12 +651,24 @@ final class AgentSessionLinkCapturingACPProvider: ACPAgentProvider, @unchecked S
 
     func buildPromptBlocks(
         for message: AgentMessage,
-        request _: ACPRunRequest
+        request: ACPRunRequest
     ) throws -> [[String: Any]] {
         lock.lock()
         captured.append(message)
         lock.unlock()
-        return [["type": "text", "text": message.userMessage]]
+        let padding = String(repeating: "x", count: Int(environment["ACP_TEST_PROMPT_PADDING"] ?? "") ?? 0)
+        guard environment["ACP_TEST_ANTIGRAVITY_PROMPT"] == "1" else {
+            return [["type": "text", "text": padding + message.userMessage]]
+        }
+        let antigravity = AntigravityACPAgentProvider(
+            executablePath: commandPath, harnessPath: nil, installedRuntime: { nil },
+            prepareSessionHome: { FileManager.default.temporaryDirectory },
+            toolNames: .init(isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil }, isRepoPromptToolNameWithServerPrefix: { _ in false })
+        )
+        return try antigravity.buildPromptBlocks(for: message, request: request).map { block in
+            guard let text = block["text"] as? String else { return block }
+            return block.merging(["text": padding + text]) { _, padded in padded }
+        }
     }
 
     func normalizeSessionUpdate(
@@ -852,7 +864,10 @@ enum AgentSessionLinkACPServerScript {
                 respond_error(request.get("id"), "injected startup failure")
                 continue
             if method == "initialize":
-                respond(request.get("id"), {"agentCapabilities": {"loadSession": True}, "authMethods": []})
+                capabilities = {"loadSession": True}
+                if os.environ.get("ACP_TEST_IMAGE_INPUT") == "1":
+                    capabilities["promptCapabilities"] = {"image": True}
+                respond(request.get("id"), {"agentCapabilities": capabilities, "authMethods": []})
             elif method == "session/load" and os.environ.get("ACP_FAIL_LOAD"):
                 respond_error(request.get("id"), "session not found: invalid params")
             elif method == "session/load":

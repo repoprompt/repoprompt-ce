@@ -727,6 +727,92 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertTrue(provider.promptedMessages.isEmpty)
     }
 
+    func testCanonicalAntigravityHandoverBudgetRefusalRestoresDraftAndKeepsWrittenReadyState() async throws {
+        let (host, fixture, _, provider, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, agent: .antigravity
+        )
+        let session = fixture.session
+        session.selectedAgent = .antigravity
+        session.selectedModelRaw = "model-a"
+        let directory = URL(fileURLWithPath: provider.commandPath).deletingLastPathComponent()
+        let promptLog = directory.appendingPathComponent("prompts.jsonl")
+        provider.environment = [
+            "ACP_PROMPT_LOG": promptLog.path, "ACP_TEST_IMAGE_INPUT": "1",
+            "ACP_TEST_ANTIGRAVITY_PROMPT": "1", "ACP_TEST_PROMPT_PADDING": "192000"
+        ]
+
+        let imageURL = directory.appendingPathComponent("attachment.png")
+        let image = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jOuoAAAAASUVORK5CYII="))
+        try image.write(to: imageURL)
+        let attachment = AgentFileAttachment(source: .localFile(path: imageURL.path))
+        session.pendingFileAttachments = [attachment]
+
+        let sourceRow = AgentChatItem.user("Source history")
+        let turn = AgentTranscriptTurn(
+            request: .init(from: sourceRow), responseSpans: [], conclusionActivityID: nil,
+            terminalState: .completed, startedAt: sourceRow.timestamp, completedAt: sourceRow.timestamp
+        )
+        let projection = try AgentProviderHandover.project(AgentTranscript(turns: [turn]))
+        let source = try AgentProviderHandover.Source(provider: "Source", model: "Source model")
+        let carrier = AgentProviderHandover.render(AgentProviderHandover.history(projection, source: source, historyReference: nil))
+        session.pendingHandoff = .init(payload: carrier, createdAt: Date(), providerSwitchDelivery: .ready)
+
+        let persistence = host.scope.persistence
+        let save = persistence.saver
+        var supersededReadySave = false
+        persistence.saver = { payload, workspace, count in
+            let url = try await save(payload, workspace, count)
+            if payload.pendingHandoffProviderSwitchDelivery == .ready, session.activeRunOwnership != nil, !supersededReadySave {
+                supersededReadySave = true
+                persistence.scheduleSave(for: session)
+            }
+            return url
+        }
+        defer { persistence.saver = save }
+
+        let submissions = host.scope.submissions
+        let command = try host.scope.admit(session: session)
+        let target = try XCTUnwrap(submissions.programmaticTarget(command))
+        let draft = "Continue with this image"
+        session.draftText = draft
+        let attempt = AgentComposerSubmitAttempt(id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: draft)
+        guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+            return XCTFail("Expected the original composer claim")
+        }
+        defer { submissions.release(claim) }
+        guard case let .success(.some(preparation)) = await fixture.runtime.providerSwitchSendAdmission(
+            session: session, input: draft, attachments: [attachment]
+        ) else { return XCTFail("The preview must fit before the scripted provider adds text") }
+        let row = AgentChatItem.user(draft, attachments: [attachment])
+        let admission = submissions.acceptCanonicalInput(.init(
+            row: row, message: draft, providerTaggedFiles: [],
+            restorationDraftText: draft, followUpDraftText: draft, steeringDraftText: draft,
+            workflow: nil, workflowMutationGeneration: nil, autoEffortSelection: nil,
+            routerAudit: nil, autoEffortAudit: nil, repromptAudit: nil, steeringMessage: nil,
+            skipsSlashExpansion: true, registersLocalComposerOrigin: true, consumesPreparedAttachments: true,
+            stopFence: nil, providerSwitchPreparation: preparation
+        ), claim: claim, host: host)
+        guard case .queued = admission else { return XCTFail("Expected the original composer input to queue") }
+        XCTAssertTrue(submissions.clearSubmittedDraft(claim))
+        XCTAssertTrue(session.pendingFileAttachments.isEmpty)
+        submissions.release(claim)
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        await session.agentTask?.value
+
+        XCTAssertEqual(provider.promptedMessages.count, 1, "The final byte check must see the constructed prompt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: promptLog.path), "An oversized prompt must never reach ACP transport")
+        XCTAssertEqual(session.runState, .failed)
+        XCTAssertTrue(supersededReadySave, "The completed ready write must outlive its superseded save request")
+        XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+        XCTAssertEqual(session.pendingHandoff.payload, carrier)
+        XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
+        XCTAssertEqual(session.draftText, draft)
+        XCTAssertEqual(session.pendingFileAttachments.map(\.id), [attachment.id])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: imageURL.path))
+        XCTAssertFalse(session.items.contains(where: { $0.id == row.id }))
+        XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+    }
+
     func testCanonicalComposerPublicationRefusalUsesPrepublicationCleanupOnly() async throws {
         for change in ["claim", "claim-existing-draft", "membership", "draft", "workflow", "reused-row"] {
             let (host, f, _, provider, _, _, _) = try await hostStartupFixture(
@@ -871,6 +957,83 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertTrue(session.draftText.isEmpty)
         }
         XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+    }
+
+    func testRefusedClaudeInputsPreserveAcceptedTurnEstimates() async throws {
+        let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, installsExecution: false
+        )
+        let session = fixture.session
+        session.selectedAgent = .claudeCode
+        let submissions = host.scope.submissions
+        @MainActor func submit(_ message: String) throws -> AgentSessionComposerSubmitRuntime.CanonicalInputAdmission {
+            session.draftText = message
+            let command = try host.scope.admit(session: session)
+            let target = try XCTUnwrap(submissions.programmaticTarget(command))
+            let attempt = AgentComposerSubmitAttempt(
+                id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: message
+            )
+            guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+                XCTFail("Expected a composer claim")
+                return .refused("No claim")
+            }
+            defer { submissions.release(claim) }
+            XCTAssertTrue(submissions.clearSubmittedDraft(claim))
+            return submissions.acceptCanonicalInput(.init(
+                row: .user(message), message: message, providerTaggedFiles: [],
+                restorationDraftText: message, followUpDraftText: message, steeringDraftText: message,
+                workflow: nil, workflowMutationGeneration: nil, autoEffortSelection: nil,
+                routerAudit: nil, autoEffortAudit: nil, repromptAudit: nil, steeringMessage: nil,
+                skipsSlashExpansion: true, registersLocalComposerOrigin: true, consumesPreparedAttachments: false,
+                stopFence: nil, providerSwitchPreparation: nil
+            ), claim: claim, host: host)
+        }
+
+        let first = "First"
+        let refused = String(repeating: "Refused steer ", count: 12)
+        let stopped = String(repeating: "Stopped start ", count: 24)
+        let last = String(repeating: "Accepted follow-up ", count: 36)
+        session.runState = .waitingForApproval
+        XCTAssertEqual(try submit(first), .queued)
+
+        let command = try host.scope.admit(session: session)
+        let links = try XCTUnwrap(host.scope.linkExecution)
+        let waiting = Task {
+            try await links.waitForInstruction(command: command, waitID: UUID(), prompt: nil, timeoutSeconds: nil)
+        }
+        defer { AgentSessionInteractionRuntime.cancelPendingInstruction(for: session) }
+        try await AsyncTestWait.waitUntil("instruction wait installed") {
+            await MainActor.run { session.instructionContinuation != nil }
+        }
+        let reply = "Continue with the current task"
+        XCTAssertEqual(try submit(reply), .queued)
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [AgentSessionUsageRuntime.estimateRuntimeTokens(for: first)])
+        guard session.instructionWait == nil else { return XCTFail("Waiting input was not delivered") }
+        let response = try await waiting.value
+        XCTAssertTrue(response.text?.contains(reply) == true)
+
+        // The host accepts queued follow-ups but has no execution service for active steering.
+        session.runState = .running
+        XCTAssertEqual(try submit(refused), .refused(AgentSessionComposerSubmitRuntime.staleTargetMessage))
+        XCTAssertEqual(session.draftText, refused)
+        session.runState = .idle
+        XCTAssertEqual(try submit(stopped), .queued)
+        session.stopState.invalidateScheduledStarts()
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        XCTAssertEqual(session.draftText, stopped)
+
+        session.runState = .waitingForApproval
+        XCTAssertEqual(try submit(last), .queued)
+        XCTAssertEqual(session.pendingInstructions.map(\.providerText), [first, last])
+        for message in [first, last] {
+            _ = host.scope.usage.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "")
+            XCTAssertEqual(
+                session.activeNonCodexTurnTokenAccumulator?.estimatedUserInputTokens,
+                AgentSessionUsageRuntime.estimateRuntimeTokens(for: message)
+            )
+        }
+        XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
     }
 
     func testCanonicalActiveCodexInputOutlivesItsComposerClaim() async throws {
@@ -3318,6 +3481,45 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(route.runRouteBindings.connectionID(forRunID: secondRunID), secondConnection)
     }
 
+    func testHostInputAndProviderStartupUseCanonicalCarrierAcrossReadOverlay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderInput-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let selected = root.appendingPathComponent("canonical.txt")
+        let other = root.appendingPathComponent("overlay.txt")
+        for file in [selected, other] {
+            try file.lastPathComponent.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let (host, f, _, provider, _, _, authority) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, selectedFile: selected
+        )
+        let command = try host.scope.admit(session: f.session)
+        let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID)
+        let canonical = try XCTUnwrap(snapshot)
+        var overlay = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
+        let index = try XCTUnwrap(overlay.composeTabs.firstIndex { $0.id == f.session.tabID })
+        overlay.composeTabs[index].promptText = "Transient overlay prompt"
+        overlay.composeTabs[index].selection = .init(selectedPaths: [other.path])
+        let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(overlay), fileURL: canonical.document.fileURL)
+        _ = await authority.store.registerReadDocument(document)
+
+        let captured = try await f.runtime.commands.initialThreadInput(f.session, command)
+        let input = try XCTUnwrap(captured)
+        XCTAssertEqual(input.promptText, "Exact canonical prompt")
+        XCTAssertEqual(input.selection.selectedPaths, [selected.path])
+
+        let start = AgentRunStartOutcomeRecorder()
+        _ = await host.startCanonicalRequest(command: command, message: "Start", options: .init(), outcome: start)
+        XCTAssertTrue(start.outcome.didStart)
+        try await routeScriptedHostProvider(f.session)
+        await f.session.agentTask?.value
+        let message = try XCTUnwrap(provider.promptedMessages.first?.userMessage)
+        XCTAssertTrue(message.contains("Exact canonical prompt"))
+        XCTAssertFalse(message.contains("Transient overlay prompt"))
+        XCTAssertTrue(message.contains("canonical.txt *"), message)
+        XCTAssertFalse(message.contains("overlay.txt *"), message)
+    }
+
     func testHostInputCompositionRetainsCanonicalCaptureWithoutPresenterOrWriterRenewal() async throws {
         let (host, f, _, _, _, _, authority) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
@@ -3685,6 +3887,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     /// the external provider is scripted; startup is never intercepted or delegated to a VM.
     private func hostStartupFixture(
         canonicalWorkspace: Bool = false, boundCanonicalCarrier: Bool = false, canonicalInput: Bool = false,
+        selectedFile: URL? = nil, installsExecution: Bool = true, agent: AgentProviderKind = .openCode,
         registersProviderRoute: Bool = false, codexController: MonitorFakeCodexController? = nil,
         makeResponseGate: ((URL) throws -> AgentSessionLinkACPResponseGate)? = nil,
         commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil
@@ -3706,8 +3909,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         let gate = try makeResponseGate?(directory)
-        let provider = AgentSessionLinkCapturingACPProvider(
-            providerID: .openCode, commandPath: script.path,
+        let provider = try AgentSessionLinkCapturingACPProvider(
+            providerID: XCTUnwrap(agent.acpProviderID), commandPath: script.path,
             environment: gate.map { ["ACP_HOLD_METHOD": "session/prompt", "ACP_RESPONSE_GATE": $0.path] } ?? [:]
         )
         let routeIdentity = MCPRouteIdentityAllocator.allocateHost()
@@ -3739,6 +3942,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var tab = ComposeTabState()
         tab.activeAgentSessionID = boundCanonicalCarrier ? sessionID : nil
         tab.promptText = "Exact canonical prompt"
+        if let selectedFile {
+            workspace.repoPaths = [selectedFile.deletingLastPathComponent().path]
+            tab.selection = .init(selectedPaths: [selectedFile.path])
+        }
         var unrelated = ComposeTabState()
         unrelated.promptText = "Unrelated tab prompt"
         workspace.composeTabs = [unrelated, tab]
@@ -3751,11 +3958,20 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await domain.workspaceStore.registerReadDocument(document)
         }
         let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        var rootIDs: [UUID] = []
+        if let rootPath = workspace.repoPaths.first {
+            let root = try await files.loadRoot(path: rootPath)
+            rootIDs.append(root.id)
+            addTeardownBlock { await files.unloadRoot(id: root.id) }
+        }
         let lease = try await AgentHostWorkspaceResources(files: files, contexts: domain.contextStore).acquire(
-            context: .init(workspaceID: workspace.id, contextID: tab.id), rootIDs: []
+            context: .init(workspaceID: workspace.id, contextID: tab.id), rootIDs: rootIDs
         )
         let keys = KeyManager()
-        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { agent == .antigravity }
+        )
         settings.isOpenCodeConnected = true
         if codexController != nil { settings.isCodexConnected = true }
         let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
@@ -3773,7 +3989,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             try await host.installWorkspaceActivation(
                 activation, attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false
             )
-            try await activation.retainHostFileResources(rootIDs: [])
+            try await activation.retainHostFileResources(rootIDs: rootIDs)
         }
         if canonicalInput {
             XCTAssertTrue(host.scope.sessions.isEmpty)
@@ -3805,7 +4021,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ) }, sessionTitle: { _ in "Host startup" },
             prepareLaunch: { nil }, perfRecorder: NoopAgentModePerfRecorder()
         )
-        host.scope.installExecution(execution)
+        if installsExecution { host.scope.installExecution(execution) }
         if codexController != nil {
             host.installCodexRuntime(
                 codex, routeID: route.identity.routeID, approvalStore: approvalStore,

@@ -261,6 +261,10 @@ package actor DomainRoutingCoordinator {
         windows[windowID]
     }
 
+    package func windowDescriptors(for routeIDs: [Int]) -> [DomainWindowDescriptor] {
+        routeIDs.compactMap { windows[$0] }
+    }
+
     /// Returns the coordinator-owned registration token for the live connection incarnation.
     /// Callers must never synthesize a generation from transport lifecycle counters.
     package func currentRegistration(connectionID: UUID) throws -> DomainConnectionRegistration {

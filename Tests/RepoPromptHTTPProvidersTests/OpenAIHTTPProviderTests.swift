@@ -360,6 +360,212 @@ final class OpenAIHTTPExecutionTests: XCTestCase {
     }
 }
 
+/// The SDK chat path parses SSE itself; these pin its request parity with SwiftOpenAI and
+/// its handling of in-band errors and marker-less end-of-file.
+final class OpenAIChatStreamParsingTests: XCTestCase {
+    func testChatStreamRequestMatchesSwiftOpenAIForEachServiceConfiguration() async throws {
+        struct Case { let label: String
+            let baseURL: URL?
+            let version: String?
+            let includeUsage: Bool
+        }
+        let host = "fixture-\(UUID().uuidString.lowercased()).invalid"
+        let cases = [
+            // Without a base URL the service uses factory defaults, ignoring both overrides.
+            Case(label: "default endpoint", baseURL: nil, version: "v9", includeUsage: false),
+            Case(label: "proxy path and version", baseURL: URL(string: "https://\(host)/proxy"), version: "v4", includeUsage: false),
+            Case(label: "trailing slash, empty version", baseURL: URL(string: "https://\(host)/"), version: "", includeUsage: true)
+        ]
+        var parameters = try ChatCompletionParameters(
+            messages: AIMessage(systemPrompt: "system", userMessage: "question").openAIChatMessages(embedSystemPrompt: false),
+            model: .custom("fixture-model")
+        )
+        parameters.maxTokens = 99
+        parameters.temperature = 0.5
+
+        for testCase in cases {
+            let fixture = HTTPFixture(mode: .sse("data: [DONE]\n\n"), baseURL: testCase.baseURL ?? URL(string: "https://api.openai.com"))
+            defer { fixture.dispose() }
+            let sdk: OpenAIService = if let baseURL = testCase.baseURL {
+                OpenAIServiceFactory.service(
+                    apiKey: "fixture-key",
+                    overrideBaseURL: baseURL.absoluteString,
+                    configuration: fixture.sessionConfiguration(),
+                    overrideVersion: testCase.version,
+                    includeUsageInStream: testCase.includeUsage,
+                    debugEnabled: false
+                )
+            } else {
+                OpenAIServiceFactory.service(apiKey: "fixture-key", configuration: fixture.sessionConfiguration())
+            }
+            for try await _ in try await sdk.startStreamedChat(parameters: parameters) {}
+            let expected = try XCTUnwrap(fixture.requests.first, testCase.label)
+
+            let provider = OpenAIProvider(
+                host: HTTPTestHost(),
+                apiKey: "fixture-key",
+                baseURL: testCase.baseURL,
+                overrideVersion: testCase.version,
+                includeUsageInStream: testCase.includeUsage
+            )
+            let actual = try provider.buildChatStreamRequest(parameters)
+
+            XCTAssertEqual(actual.url, expected.url, testCase.label)
+            XCTAssertEqual(actual.httpMethod, "POST", testCase.label)
+            // URLSession adds Content-Length on the wire; the body comparison covers it.
+            XCTAssertEqual(actual.allHTTPHeaderFields, expected.headers.filter { $0.key != "Content-Length" }, testCase.label)
+            let actualBody = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(actual.httpBody)) as? NSDictionary)
+            let expectedBody = try XCTUnwrap(JSONSerialization.jsonObject(with: expected.body) as? NSDictionary)
+            XCTAssertEqual(actualBody, expectedBody, testCase.label)
+            XCTAssertEqual(actualBody["stream"] as? Bool, true, testCase.label)
+        }
+    }
+
+    func testInBandErrorAfterContentFailsWithUpstreamMessageAndNoCompletion() async throws {
+        let cases: [(label: String, tail: String, expected: [String])] = [
+            (
+                "error object",
+                #"data: {"error":{"message":"upstream ended without a completion","type":"litellm_malformed_stream","code":502}}"#,
+                ["upstream ended without a completion", "Type: litellm_malformed_stream", "Code: 502"]
+            ),
+            ("error event with message", "event: error\n" + #"data: {"message":"proxy failed"}"#, ["proxy failed"]),
+            ("error string", #"data: {"error":"plain failure"}"#, ["plain failure"]),
+            ("error without a space", #"data:{"error":"tight failure"}"#, ["tight failure"])
+        ]
+        for testCase in cases {
+            let fixture = HTTPFixture(mode: .sse(Self.sse([Self.contentChunk("partial")]) + testCase.tail + "\n\n"))
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+
+            XCTAssertEqual(events.map(\.type), ["content"], testCase.label)
+            XCTAssertEqual(events.first?.text, "partial", testCase.label)
+            let message = try XCTUnwrap(error as? AIProviderError, testCase.label).localizedDescription
+            for fragment in testCase.expected {
+                XCTAssertTrue(message.contains(fragment), "\(testCase.label): \(message)")
+            }
+            XCTAssertEqual(fixture.requests.count, 1, testCase.label)
+        }
+    }
+
+    func testEndOfFileWithoutFinishReasonReportsDiagnosticsInsteadOfCompletion() async throws {
+        let afterContent = HTTPFixture(mode: .sse(Self.sse([Self.contentChunk("partial")])))
+        defer { afterContent.dispose() }
+        let (contentEvents, contentError) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: afterContent))
+        XCTAssertNil(contentError)
+        XCTAssertEqual(contentEvents.map(\.type), ["content", AIStreamResult.streamEndDiagnosticsType])
+        let contentDiagnostics = try XCTUnwrap(contentEvents.last?.streamEndDiagnostics)
+        XCTAssertTrue(contentDiagnostics.receivedContent)
+        XCTAssertNotNil(contentDiagnostics.secondsSinceLastContent)
+        XCTAssertFalse(contentDiagnostics.sawFinishReason)
+        XCTAssertEqual(contentDiagnostics.decodedEventCount, 1)
+
+        // A proxy keep-alive: an SSE comment plus an empty-delta chunk, repeated, then EOF.
+        let keepaliveBody = String(repeating: ": keepalive\n\n" + Self.sse([#"{"choices":[{"index":0,"delta":{}}]}"#]), count: 2)
+        let keepaliveOnly = HTTPFixture(mode: .sse(keepaliveBody))
+        defer { keepaliveOnly.dispose() }
+        let (keepaliveEvents, keepaliveError) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: keepaliveOnly))
+        XCTAssertNil(keepaliveError)
+        XCTAssertEqual(keepaliveEvents.map(\.type), [
+            AIStreamResult.transportActivityType, AIStreamResult.transportActivityType, AIStreamResult.streamEndDiagnosticsType
+        ])
+        let diagnostics = try XCTUnwrap(keepaliveEvents.last?.streamEndDiagnostics)
+        XCTAssertTrue(diagnostics.receivedOnlyKeepalives)
+        XCTAssertFalse(diagnostics.receivedContent)
+        XCTAssertNil(diagnostics.secondsSinceLastContent)
+        XCTAssertEqual(diagnostics.keepaliveEventCount, 2)
+        XCTAssertEqual(diagnostics.decodedEventCount, 2)
+        XCTAssertEqual(diagnostics.byteCount, keepaliveBody.utf8.count)
+        XCTAssertTrue(diagnostics.summary.hasPrefix("received only keep-alive events for "), diagnostics.summary)
+    }
+
+    func testExplicitFinishReasonsKeepTheirTerminalMapping() async {
+        let cases: [(reason: String, terminal: String, stopReason: String?)] = [
+            ("stop", "message_stop", nil),
+            ("length", AIStreamResult.incompleteType, "length")
+        ]
+        for testCase in cases {
+            // `"error": null` appears in some compatible endpoints' ordinary chunks.
+            let finish = #"{"error":null,"choices":[{"index":0,"delta":{},"finish_reason":"\#(testCase.reason)"}]}"#
+            let fixture = HTTPFixture(mode: .sse(Self.sse([Self.contentChunk("answer"), finish]) + "data: [DONE]\n\n"))
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+            XCTAssertNil(error, testCase.reason)
+            XCTAssertEqual(events.map(\.type), ["content", testCase.terminal], testCase.reason)
+            XCTAssertEqual(events.last?.stopReason, testCase.stopReason, testCase.reason)
+        }
+    }
+
+    func testDoneMarkerFinishesTheStreamWhileTheConnectionStaysOpen() async {
+        let usage = #"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#
+        let finish = #"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+        // A bare CR is already a line ending and needs no next byte or EOF.
+        let fixture = HTTPFixture(mode: .sseHeldOpen(Self.sse([Self.contentChunk("answer"), finish, usage]) + "data: [DONE]\r"))
+        defer { fixture.dispose() }
+        let provider = FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture)
+        let finished = expectation(description: "stream finished after [DONE]")
+        let collector = Task {
+            let result = await Self.collect(provider)
+            finished.fulfill()
+            return result
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        collector.cancel()
+        let (events, error) = await collector.value
+        XCTAssertNil(error)
+        XCTAssertEqual(events.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(events.last?.promptTokens, 3)
+        XCTAssertEqual(events.last?.completionTokens, 2)
+        await fulfillment(of: [fixture.stopped], timeout: 5)
+    }
+
+    func testSSEFieldParsingFollowsTheSpecForSpacesAndEventBoundaries() async {
+        let body = "event: error\n\n"
+            + "data:" + Self.contentChunk("answer") + "\n\n"
+            + "data:" + #"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"# + "\n\n"
+            + "data:[DONE]\n\n"
+        let fixture = HTTPFixture(mode: .sse(body))
+        defer { fixture.dispose() }
+        let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+        XCTAssertNil(error)
+        XCTAssertEqual(events.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(events.first?.text, "answer")
+    }
+
+    func testNonSSEBodyIsNotReportedAsKeepalives() async throws {
+        let fixture = HTTPFixture(mode: .sse(#"{"id":"x","choices":[{"index":0,"message":{"content":"SECRET-ANSWER"}}]}"#))
+        defer { fixture.dispose() }
+        let (events, error) = await Self.collect(FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture))
+        XCTAssertNil(error)
+        XCTAssertEqual(events.map(\.type), [AIStreamResult.streamEndDiagnosticsType])
+        let diagnostics = try XCTUnwrap(events.last?.streamEndDiagnostics)
+        XCTAssertFalse(diagnostics.receivedOnlyKeepalives)
+        XCTAssertEqual(diagnostics.dataEventCount, 0)
+        XCTAssertEqual(diagnostics.unrecognizedLineCount, 1)
+        XCTAssertTrue(diagnostics.summary.hasPrefix("received no SSE events for "), diagnostics.summary)
+        XCTAssertFalse(diagnostics.summary.contains("SECRET"))
+    }
+
+    private static func contentChunk(_ text: String) -> String {
+        #"{"id":"chatcmpl-fixture","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"\#(text)"}}]}"#
+    }
+
+    private static func sse(_ rows: [String]) -> String {
+        rows.map { "data: \($0)\n\n" }.joined()
+    }
+
+    private static func collect(_ provider: OpenAIProvider) async -> ([AIStreamResult], Error?) {
+        var events: [AIStreamResult] = []
+        do {
+            for try await event in try await provider.streamMessage(.init(systemPrompt: "", userMessage: "question"), model: .gpt41, maxTokens: nil) {
+                events.append(event)
+            }
+            return (events, nil)
+        } catch {
+            return (events, error)
+        }
+    }
+}
+
 private enum HTTPFixtureError: Error, Equatable { case endpointDenied, missingFixture, unreadableBody }
 
 /// Test-only mutable policy. It stores fixture answers, never production policy switches.
@@ -439,15 +645,17 @@ private final class FixtureOpenAIProvider: OpenAIProvider {
     }
 
     override func getService() throws -> OpenAIService {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [HTTPFixtureURLProtocol.self]
-        return OpenAIServiceFactory.service(apiKey: "fixture-key", overrideBaseURL: fixture.baseURL.absoluteString, configuration: configuration)
+        OpenAIServiceFactory.service(apiKey: "fixture-key", overrideBaseURL: fixture.baseURL.absoluteString, configuration: fixture.sessionConfiguration())
     }
 }
 
 private final class HTTPFixture {
-    enum Mode: Equatable { case completion, stream, parkedStream }
-    struct CapturedRequest { let body: Data }
+    enum Mode: Equatable { case completion, stream, parkedStream, sse(String), sseHeldOpen(String) }
+    struct CapturedRequest { let url: URL?
+        let headers: [String: String]
+        let body: Data
+    }
+
     let mode: Mode
     let baseURL: URL
     let started = XCTestExpectation(description: "intercepted SDK request started")
@@ -457,10 +665,16 @@ private final class HTTPFixture {
     private var hasStarted = false
     private var hasStopped = false
 
-    init(mode: Mode) {
+    init(mode: Mode, baseURL: URL? = nil) {
         self.mode = mode
-        baseURL = URL(string: "https://fixture-\(UUID().uuidString.lowercased()).invalid")!
+        self.baseURL = baseURL ?? URL(string: "https://fixture-\(UUID().uuidString.lowercased()).invalid")!
         HTTPFixtureURLProtocol.register(self)
+    }
+
+    func sessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HTTPFixtureURLProtocol.self]
+        return configuration
     }
 
     var requests: [CapturedRequest] {
@@ -493,7 +707,7 @@ private final class HTTPFixture {
             }
         }
         lock.lock()
-        recorded.append(.init(body: body))
+        recorded.append(.init(url: request.url, headers: request.allHTTPHeaderFields ?? [:], body: body))
         lock.unlock()
     }
 
@@ -567,6 +781,12 @@ private final class HTTPFixtureURLProtocol: URLProtocol {
             let body = rows.map { "data: \($0)\n\n" }.joined() + "data: [DONE]\n\n"
             client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
+        } else if case let .sse(body) = selected.mode {
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        } else if case let .sseHeldOpen(body) = selected.mode {
+            // The server keeps the connection open after the body.
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
         }
         selected.noteStarted()
     }

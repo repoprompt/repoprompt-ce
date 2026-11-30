@@ -583,6 +583,20 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTAssertEqual(carrier.name, emptyTab.name)
                         XCTAssertEqual(carrier.promptText, emptyTab.promptText)
                         XCTAssertEqual(bound.activeComposeTabID, recoveredWorkspace.activeComposeTabID)
+
+                        var overlay = bound
+                        let index = try XCTUnwrap(overlay.composeTabs.firstIndex { $0.id == emptyTab.id })
+                        overlay.composeTabs[index].promptText = "Transient child prompt"
+                        overlay.composeTabs[index].selection = .init(selectedPaths: [file.path])
+                        let overlayDocument = try DomainWorkspaceDocument.decode(
+                            documentBytes: JSONEncoder().encode(overlay), fileURL: beforeSwitch.document.fileURL
+                        )
+                        _ = await authority.store.registerReadDocument(overlayDocument)
+                        let input = try await emptyAdmission.host.captureCanonicalInput(
+                            session: emptyAdmission.command.writer.session, command: emptyAdmission.command
+                        )
+                        XCTAssertEqual(input.promptText, emptyTab.promptText)
+                        XCTAssertEqual(input.selection, emptyTab.selection)
                     } catch {
                         await emptyAdmission.discardIfProvisional()
                         throw error

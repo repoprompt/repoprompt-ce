@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 final class CodexContextUsageEstimator: ContextUsageEstimating {
     let agent: AgentProviderKind = .codexExec
 
-    func beginTurn(session _: AgentTabSession, initialMessage _: String) {
+    func beginTurn(session _: AgentTabSession, initialMessage _: String, queuedTokens _: Int? = nil) {
         // Codex uses native token usage events.
     }
 

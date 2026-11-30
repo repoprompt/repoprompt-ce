@@ -481,7 +481,8 @@ actor DomainWorkspaceContextAuthority {
         previousExecutionRevision: UInt64?,
         nextDocument: DomainWorkspaceDocument,
         nextHealth: DomainAuthorityHealth,
-        nextWorkingRevision: UInt64
+        nextWorkingRevision: UInt64,
+        preservesCanonicalLineage: Bool
     ) -> UInt64 {
         let floor = workspaceExecutionRevisionFloor[workspaceID, default: 0]
         if let previousDocument,
@@ -494,6 +495,8 @@ actor DomainWorkspaceContextAuthority {
            nextWorkingRevision >= previousWorkingRevision,
            nextWorkingRevision - previousWorkingRevision <= 1
         {
+            // Read registrations can raise the floor without changing the canonical record.
+            if preservesCanonicalLineage { return previousExecutionRevision }
             let kept = max(previousExecutionRevision, floor)
             workspaceExecutionRevisionFloor[workspaceID] = kept
             return kept
@@ -507,7 +510,19 @@ actor DomainWorkspaceContextAuthority {
     }
 
     func workspaceSnapshot(_ workspaceID: UUID) -> DomainWorkspaceSnapshot? {
-        readRegistrations[workspaceID] ?? records[workspaceID].map(makeSnapshot)
+        if let registration = readRegistrations[workspaceID] { return registration }
+        guard let canonical = canonicalWorkspaceSnapshot(workspaceID) else { return nil }
+        // Returning to a canonical fallback must not revalidate a routing receipt that
+        // predates a discarded, execution-relevant read registration.
+        let executionRevision = workspaceExecutionRevisionFloor[workspaceID, default: 0]
+        guard executionRevision > canonical.executionRevision else { return canonical }
+        return DomainWorkspaceSnapshot(
+            document: canonical.document,
+            revisions: canonical.revisions,
+            executionRevision: executionRevision,
+            health: canonical.health,
+            contexts: canonical.contexts
+        )
     }
 
     /// Command outcomes and mutation admission must report canonical record state; the read
@@ -554,7 +569,8 @@ actor DomainWorkspaceContextAuthority {
             previousExecutionRevision: current?.executionRevision,
             nextDocument: replacement.document,
             nextHealth: replacement.health,
-            nextWorkingRevision: replacement.revisions.workingRevision
+            nextWorkingRevision: replacement.revisions.workingRevision,
+            preservesCanonicalLineage: true
         )
         // A new saved baseline ends the old dirty lineage. Keep its origin only for a
         // clean transition's dirtyCleared event, or while the same dirty lineage advances.
@@ -651,8 +667,7 @@ actor DomainWorkspaceContextAuthority {
 
     func registerReadDocument(_ document: DomainWorkspaceDocument) async -> DomainWorkspaceSnapshot {
         await bootstrap()
-        let previous = readRegistrations[document.workspaceID]
-            ?? records[document.workspaceID].map(makeSnapshot)
+        let previous = workspaceSnapshot(document.workspaceID)
         if let previous, previous.document.contentDigest == document.contentDigest {
             return previous
         }
@@ -686,7 +701,8 @@ actor DomainWorkspaceContextAuthority {
             previousExecutionRevision: previous?.executionRevision,
             nextDocument: document,
             nextHealth: .writable,
-            nextWorkingRevision: nextWorking
+            nextWorkingRevision: nextWorking,
+            preservesCanonicalLineage: false
         )
         let registration = DomainWorkspaceSnapshot(
             document: document,

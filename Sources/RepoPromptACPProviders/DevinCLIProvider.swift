@@ -16,6 +16,8 @@ package final class DevinCLIProvider: AIProvider {
     private let config: DevinAgentConfig
     private let launchResolver: DevinACPLaunchResolver
     private let requestTimeout: TimeInterval
+    private let livenessHeartbeatInterval: TimeInterval
+    private let now: @Sendable () -> ContinuousClock.Instant
     private let headlessProviderFactory: HeadlessProviderFactory
     private let activeRuns = ActiveDevinOneShotRunStore()
 
@@ -24,12 +26,16 @@ package final class DevinCLIProvider: AIProvider {
         config: DevinAgentConfig,
         launchResolver: DevinACPLaunchResolver,
         requestTimeout: TimeInterval = 6000,
+        livenessHeartbeatInterval: TimeInterval = ProviderTransportActivity.pendingCompletionHeartbeatInterval,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         headlessProviderFactory: @escaping HeadlessProviderFactory
     ) {
         self.host = host
         self.config = config
         self.launchResolver = launchResolver
         self.requestTimeout = requestTimeout
+        self.livenessHeartbeatInterval = livenessHeartbeatInterval
+        self.now = now
         self.headlessProviderFactory = headlessProviderFactory
     }
 
@@ -63,7 +69,12 @@ package final class DevinCLIProvider: AIProvider {
                 do {
                     let modelName = host.modelName(for: model)
                     if aiMessage.attachments.isEmpty {
-                        let text = try await runOneShot(aiMessage, modelName: modelName)
+                        let text = try await runOneShot(aiMessage, modelName: modelName) {
+                            if case .terminated = continuation.yield(ProviderTransportActivity.result()) {
+                                return false
+                            }
+                            return true
+                        }
                         continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: text))
                         continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil))
                     } else {
@@ -197,7 +208,11 @@ package final class DevinCLIProvider: AIProvider {
         )
     }
 
-    private func runOneShot(_ message: RepoPromptDomainRuntime.AIMessage, modelName: String?) async throws -> String {
+    private func runOneShot(
+        _ message: RepoPromptDomainRuntime.AIMessage,
+        modelName: String?,
+        reportTransportActivity: @escaping ProviderTransportHeartbeat.Report
+    ) async throws -> String {
         try Task.checkCancellation()
         let support = try await launchResolver.probeSupport(for: config)
         guard case .supported = support else {
@@ -247,7 +262,15 @@ package final class DevinCLIProvider: AIProvider {
             shellLookupMode: .disabled
         )
         let runner = CLIProcessRunner(config: processConfig)
+        // Liveness is attested only while the runner reports a spawned, unreaped child.
+        // Pre-launch work above and any stall before spawn stay silent so the Context
+        // Builder inactivity budget still bounds them.
+        let heartbeat = ProviderTransportHeartbeat(
+            interval: livenessHeartbeatInterval,
+            report: reportTransportActivity
+        )
         let result: CLIProcessRunner.Result
+        let runStarted = now()
         do {
             try launch.executableIdentity.validateForTrustedPathLaunch(atPath: launch.command)
             result = try await runner.run(
@@ -258,11 +281,16 @@ package final class DevinCLIProvider: AIProvider {
                 stdin: nil,
                 outputMode: .none,
                 timeout: requestTimeout,
-                cancelChildOnTaskCancellation: true
+                cancelChildOnTaskCancellation: true,
+                onProcessStarted: { _ in heartbeat.start() },
+                onProcessExited: { _ in await heartbeat.stop() }
             )
+            await heartbeat.stop()
         } catch is CancellationError {
+            await heartbeat.stop()
             throw CancellationError()
         } catch {
+            await heartbeat.stop()
             throw mapProcessError(error)
         }
 
@@ -278,6 +306,19 @@ package final class DevinCLIProvider: AIProvider {
             let stdout = String(decoding: result.stdout, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let message = !stderr.isEmpty ? stderr : !stdout.isEmpty ? stdout : "Devin failed (exit \(result.status))."
+            if DevinOneShotErrorOutput.reportsRetryableEmptyResponse(stderr)
+                || DevinOneShotErrorOutput.reportsRetryableEmptyResponse(stdout)
+            {
+                // Devin's own text says "send a message to continue", which a finished
+                // one-shot process cannot do. Nothing is retried here: a replay re-sends the
+                // whole prompt and can take as long again.
+                let seconds = Int((runStarted.duration(to: now()) / .seconds(1)).rounded())
+                throw runtimeError(
+                    code: Int(result.status),
+                    message: "Devin ended this one-shot request without a response after running for \(seconds) s "
+                        + "(it reported a retryable empty_response). Nothing was returned; run the request again."
+                )
+            }
             throw runtimeError(code: Int(result.status), message: message)
         }
 
@@ -338,6 +379,69 @@ package final class DevinCLIProvider: AIProvider {
                 userInfo: [NSLocalizedDescriptionKey: message]
             )
         )
+    }
+}
+
+/// Finds Devin's agent-error data object in `devin -p` output, which prints it as
+/// `Error: <text>: <JSON object>` (possibly pretty-printed) among other diagnostic lines.
+/// Detection anchors on the `"cognition.ai/errorKind"` key and parses only the JSON object that
+/// encloses it, so free text alone never matches and surrounding lines are ignored.
+private enum DevinOneShotErrorOutput {
+    private static let errorKindKey = Array(#""cognition.ai/errorKind""#.utf8)
+
+    static func reportsRetryableEmptyResponse(_ output: String) -> Bool {
+        let bytes = Array(output.utf8)
+        return bytes.ranges(of: errorKindKey).contains { key in
+            guard let object = enclosingObject(of: key, in: bytes) else { return false }
+            return DevinACPAgentProvider.isRetryableEmptyResponse(errorData: object)
+        }
+    }
+
+    /// The innermost balanced `{…}` around `key`, if it parses as a JSON object. Balanced
+    /// objects that close before the key are siblings and are skipped; an unbalanced or
+    /// unparsable enclosing candidate ends the search because no outer one could parse either.
+    private static func enclosingObject(of key: Range<Int>, in bytes: [UInt8]) -> [String: Any]? {
+        var candidate = key.lowerBound
+        while let open = bytes[..<candidate].lastIndex(of: UInt8(ascii: "{")) {
+            candidate = open
+            guard let close = matchingClose(from: open, in: bytes) else { return nil }
+            guard close >= key.upperBound else { continue }
+            return (try? JSONSerialization.jsonObject(with: Data(bytes[open ... close]))) as? [String: Any]
+        }
+        return nil
+    }
+
+    /// String-aware brace matching, so `{` or `}` inside JSON strings do not count. Byte-wise
+    /// scanning is safe because UTF-8 multi-byte sequences never contain ASCII bytes.
+    private static func matchingClose(from open: Int, in bytes: [UInt8]) -> Int? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for index in open ..< bytes.endIndex {
+            let byte = bytes[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = false
+                }
+                continue
+            }
+            switch byte {
+            case UInt8(ascii: "\""):
+                inString = true
+            case UInt8(ascii: "{"):
+                depth += 1
+            case UInt8(ascii: "}"):
+                depth -= 1
+                if depth == 0 { return index }
+            default:
+                break
+            }
+        }
+        return nil
     }
 }
 
