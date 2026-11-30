@@ -80,6 +80,9 @@ extension AgentSessionRuntimeHost {
                     activation.gitArtifactAdvertisements.invalidate(identity: identity)
                     return
                 }
+                #if DEBUG
+                    await activation.test_beforeGitArtifactAdvertisement?()
+                #endif
                 let workspaceRevision = (origin.selectionCommit.snapshot ?? snapshot).revisions.workingRevision
                 guard expectedRevision.map({ $0 == workspaceRevision }) ?? true,
                       let capability = await Self.hostGitArtifactCapability(for: origin, directory: directory)
@@ -103,7 +106,11 @@ extension AgentSessionRuntimeHost {
         } catch {
             result = .failure(error)
         }
-        for retained in gitRootRetentions {
+        // A coordinator-owned advertisement can outlive its cancelled caller.
+        // Remove its access to unclaimed receipts before releasing them across an actor hop.
+        let unclaimedRetentions = gitRootRetentions
+        gitRootRetentions.removeAll()
+        for retained in unclaimedRetentions {
             await files.releaseRootRetention(retained.retention)
         }
         return try result.get()
