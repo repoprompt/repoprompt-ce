@@ -95,18 +95,12 @@ extension AgentSessionComposerSubmitRuntime {
 
                 let row = turn.publication.item
                 let route = links.inputRouting(for: session, hasImages: !row.attachments.isEmpty).composer
-                if provider != .codexExec {
-                    let providerText = AgentSessionProviderInputRuntime.renderProviderMessage(
-                        text: turn.message, attachments: row.attachments, agent: provider
-                    )
-                    _ = owner.usage.nonCodexContextUsageEstimator(for: provider)?
-                        .enqueueUserTurnEstimate(messageForProvider: providerText, session: session)
-                }
                 switch route {
                 case .codex, .start:
                     enqueueCanonicalStart(turn, claim: claim, host: host, stop: stop, receipt: receipt)
                 case .waitingInstruction:
                     if provider != .codexExec {
+                        owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
                         _ = owner.usage.dequeuePendingNonCodexUserTokens(for: session)
                     }
                     links.enqueueCanonicalWaitingInstruction(
@@ -122,8 +116,10 @@ extension AgentSessionComposerSubmitRuntime {
                         skipsSlashExpansion: request.skipsSlashExpansion, providerTaggedFiles: turn.providerTaggedFiles,
                         originatingCommand: command
                     ) else { return stale }
+                    owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
                     receipt.settle(.accepted)
                 case .followUp:
+                    owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
                     session.pendingInstructions.append(.init(
                         providerText: turn.message, localDraftText: request.followUpDraftText,
                         stopFence: stop, skipsSlashExpansion: request.skipsSlashExpansion

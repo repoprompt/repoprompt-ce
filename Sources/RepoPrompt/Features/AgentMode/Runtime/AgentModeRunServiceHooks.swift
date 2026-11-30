@@ -26,7 +26,7 @@ extension AgentModeRunService {
     struct UsageAccountingHooks {
         let estimateRuntimeTokens: (String) -> Int
         let addUserInputTokensToActiveNonCodexTurn: (Int, AgentTabSession) -> Void
-        let startNonCodexTurnAccountingIfNeeded: (AgentTabSession, String) -> Void
+        let startNonCodexTurnAccountingIfNeeded: (AgentTabSession, String, _ consumesQueuedEstimate: Bool) -> Void
         let finalizeNonCodexTurnUsage: (AgentTabSession, Int?, Int?, Int?) -> Void
     }
 
@@ -279,15 +279,16 @@ extension AgentModeRunService.Hooks {
         session: AgentTabSession,
         attachments turnAttachments: [AgentFileAttachment],
         initialUserMessage: String,
-        initialMessageForRun: String
+        initialMessageForRun: String,
+        consumesQueuedEstimate: Bool = true
     ) -> UUID? {
         let reservationID = attachments.reserveAttachmentsForTurn(turnAttachments, session)
-        if initialMessageForRun != initialUserMessage,
+        if consumesQueuedEstimate, initialMessageForRun != initialUserMessage,
            !session.pendingNonCodexUserInputTokenQueue.isEmpty
         {
             session.pendingNonCodexUserInputTokenQueue[0] = usage.estimateRuntimeTokens(initialMessageForRun)
         }
-        usage.startNonCodexTurnAccountingIfNeeded(session, initialMessageForRun)
+        usage.startNonCodexTurnAccountingIfNeeded(session, initialMessageForRun, consumesQueuedEstimate)
         return reservationID
     }
 

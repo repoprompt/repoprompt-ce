@@ -225,9 +225,12 @@ final class ClaudeIntegratedAgentModeRunner {
             }
             return
         }
+        // A direct submission carries its own row and prepared message. FIFO estimates
+        // belong to instructions that were accepted into a provider queue.
         let attachmentReservationID = hooks.prepareNonCodexTurnInputs(
             session: session, attachments: attachments,
-            initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun
+            initialUserMessage: initialUserMessage, initialMessageForRun: initialMessageForRun,
+            consumesQueuedEstimate: initialUserItemID == nil
         )
         session.activeReasoningItemID = nil
         session.reasoningItemIDsByGroupID.removeAll()

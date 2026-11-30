@@ -286,7 +286,7 @@ final class AgentSessionLinkRunnerHarness {
             usage: .init(
                 estimateRuntimeTokens: { $0.count },
                 addUserInputTokensToActiveNonCodexTurn: { _, _ in },
-                startNonCodexTurnAccountingIfNeeded: { _, _ in },
+                startNonCodexTurnAccountingIfNeeded: { _, _, _ in },
                 finalizeNonCodexTurnUsage: { _, _, _, _ in }
             ),
             attachments: attachmentHooks ?? .init(

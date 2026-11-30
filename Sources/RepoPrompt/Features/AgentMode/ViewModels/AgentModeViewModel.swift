@@ -16845,15 +16845,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return UserTurnSubmissionResult.submitted
         }
 
-        let providerPreviewText = AgentSessionProviderInputRuntime.renderProviderMessage(
-            text: wrappedText,
-            attachments: attachmentsToSend,
-            agent: session.selectedAgent
-        )
-        let userInputTokenEstimate = usageRuntime.nonCodexContextUsageEstimator(for: session.selectedAgent)?
-            .enqueueUserTurnEstimate(messageForProvider: providerPreviewText, session: session)
-            ?? AgentSessionUsageRuntime.estimateRuntimeTokens(for: providerPreviewText)
-
         if route == .restartClaudeForImages {
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
@@ -16913,7 +16904,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return UserTurnSubmissionResult.submitted
         }
         if route == .waitingInstruction {
-            _ = usageRuntime.dequeuePendingNonCodexUserTokens(for: session) ?? userInputTokenEstimate
+            usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
+            _ = usageRuntime.dequeuePendingNonCodexUserTokens(for: session)
             dispatchWaitingInstruction()
             return .submitted
         }
@@ -16964,7 +16956,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 skipsSlashExpansion: providerSkipsSlashExpansion,
                 providerTaggedFiles: providerTaggedFiles
             )
-            if !accepted {
+            if accepted {
+                usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
+            } else {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 if let managedTurn {
                     withdrawAgentSessionLinkManagedTurn(
@@ -16974,6 +16968,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         } else {
+            usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
             // Shared follow-up queue for providers that consume queued instructions at the next turn boundary.
             session.pendingInstructions.append(.init(
                 providerText: wrappedText,

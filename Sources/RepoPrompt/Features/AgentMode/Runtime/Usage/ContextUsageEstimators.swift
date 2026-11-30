@@ -65,7 +65,7 @@ protocol ContextUsageEstimating: AnyObject {
     ) -> Int?
 
     func dequeueQueuedUserTurnEstimate(session: AgentTabSession) -> Int?
-    func beginTurn(session: AgentTabSession, initialMessage: String)
+    func beginTurn(session: AgentTabSession, initialMessage: String, queuedTokens: Int?)
     func addUserInputTokens(_ tokens: Int, session: AgentTabSession)
     func addToolInputPayload(_ payload: String?, session: AgentTabSession)
     func addToolOutputPayload(_ payload: String?, session: AgentTabSession)

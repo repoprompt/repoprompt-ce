@@ -873,6 +873,66 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertFalse(session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
     }
 
+    func testRefusedClaudeInputsPreserveAcceptedTurnEstimates() async throws {
+        let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, installsExecution: false
+        )
+        let session = fixture.session
+        session.selectedAgent = .claudeCode
+        let submissions = host.scope.submissions
+        @MainActor func submit(_ message: String) throws -> AgentSessionComposerSubmitRuntime.CanonicalInputAdmission {
+            session.draftText = message
+            let command = try host.scope.admit(session: session)
+            let target = try XCTUnwrap(submissions.programmaticTarget(command))
+            let attempt = AgentComposerSubmitAttempt(
+                id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: message
+            )
+            guard case let .claimed(claim) = submissions.claim(attempt, command: command) else {
+                XCTFail("Expected a composer claim")
+                return .refused("No claim")
+            }
+            defer { submissions.release(claim) }
+            XCTAssertTrue(submissions.clearSubmittedDraft(claim))
+            return submissions.acceptCanonicalInput(.init(
+                row: .user(message), message: message, providerTaggedFiles: [],
+                restorationDraftText: message, followUpDraftText: message, steeringDraftText: message,
+                workflow: nil, workflowMutationGeneration: nil, autoEffortSelection: nil,
+                routerAudit: nil, autoEffortAudit: nil, repromptAudit: nil, steeringMessage: nil,
+                skipsSlashExpansion: true, registersLocalComposerOrigin: true, consumesPreparedAttachments: false,
+                stopFence: nil, providerSwitchPreparation: nil
+            ), claim: claim, host: host)
+        }
+
+        let first = "First"
+        let refused = String(repeating: "Refused steer ", count: 12)
+        let stopped = String(repeating: "Stopped start ", count: 24)
+        let last = String(repeating: "Accepted follow-up ", count: 36)
+        session.runState = .waitingForApproval
+        XCTAssertEqual(try submit(first), .queued)
+
+        // The host accepts queued follow-ups but has no execution service for active steering.
+        session.runState = .running
+        XCTAssertEqual(try submit(refused), .refused(AgentSessionComposerSubmitRuntime.staleTargetMessage))
+        XCTAssertEqual(session.draftText, refused)
+        session.runState = .idle
+        XCTAssertEqual(try submit(stopped), .queued)
+        session.stopState.invalidateScheduledStarts()
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        XCTAssertEqual(session.draftText, stopped)
+
+        session.runState = .waitingForApproval
+        XCTAssertEqual(try submit(last), .queued)
+        XCTAssertEqual(session.pendingInstructions.map(\.providerText), [first, last])
+        for message in [first, last] {
+            _ = host.scope.usage.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: "")
+            XCTAssertEqual(
+                session.activeNonCodexTurnTokenAccumulator?.estimatedUserInputTokens,
+                AgentSessionUsageRuntime.estimateRuntimeTokens(for: message)
+            )
+        }
+        XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
+    }
+
     func testCanonicalActiveCodexInputOutlivesItsComposerClaim() async throws {
         let controller = MonitorFakeCodexController(dispatches: MonitorCodexDispatchRecorder())
         let (host, fixture, _, _, _, _, _) = try await hostStartupFixture(
@@ -3685,7 +3745,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     /// the external provider is scripted; startup is never intercepted or delegated to a VM.
     private func hostStartupFixture(
         canonicalWorkspace: Bool = false, boundCanonicalCarrier: Bool = false, canonicalInput: Bool = false,
-        registersProviderRoute: Bool = false, codexController: MonitorFakeCodexController? = nil,
+        installsExecution: Bool = true, registersProviderRoute: Bool = false, codexController: MonitorFakeCodexController? = nil,
         makeResponseGate: ((URL) throws -> AgentSessionLinkACPResponseGate)? = nil,
         commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil
     ) async throws -> (
@@ -3805,7 +3865,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             ) }, sessionTitle: { _ in "Host startup" },
             prepareLaunch: { nil }, perfRecorder: NoopAgentModePerfRecorder()
         )
-        host.scope.installExecution(execution)
+        if installsExecution { host.scope.installExecution(execution) }
         if codexController != nil {
             host.installCodexRuntime(
                 codex, routeID: route.identity.routeID, approvalStore: approvalStore,
