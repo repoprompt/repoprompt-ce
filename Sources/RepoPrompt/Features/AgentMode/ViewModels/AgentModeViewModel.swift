@@ -13079,26 +13079,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    nonisolated static func rebuildEphemeralToolResultPayloadMap(
-        from items: [AgentChatItem],
-        context: AgentToolResultProcessingContext? = nil,
-        diagnosticContext: String? = nil
-    ) -> [UUID: String] {
-        AgentSessionTranscriptBuilder.rebuildEphemeralToolResultPayloadMap(from: items, context: context, diagnosticContext: diagnosticContext)
-    }
-
-    static func makeDerivedTranscriptSyncState(
-        for session: TabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) -> DerivedTranscriptSyncState {
-        AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
-    }
-
     private func markDerivedTranscriptSynchronized(
         for session: TabSession,
         projectionProtection: AgentTranscriptProjectionProtection
     ) {
-        session.derivedTranscriptSyncState = Self.makeDerivedTranscriptSyncState(
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
             for: session,
             projectionProtection: projectionProtection
         )
