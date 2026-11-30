@@ -1157,17 +1157,16 @@ import XCTest
                 started.fulfill()
                 await gate.wait()
             }
-            let loading = expectation(description: "switch loading Default")
-            manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting { phase in
-                if phase == .loadingTargetWorkspace { loading.fulfill() }
-            }
+            let admitted = expectation(description: "fallback switch admitted")
+            let subscription = manager.$activeWorkspaceSwitch.compactMap(\.self).first().sink { _ in admitted.fulfill() }
+            defer { subscription.cancel() }
             let prematurePublication = expectation(description: "active Default before creation")
             prematurePublication.isInverted = true
             manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { _ in
                 prematurePublication.fulfill()
             }
             let close = Task { await manager.closeForConfirmedWorkspaceDeletion(workspaceID: previous.id) }
-            await fulfillment(of: [started, loading], timeout: 2)
+            await fulfillment(of: [started, admitted], timeout: 2)
             let fallback = manager.getOrCreateSystemWorkspace()
             let snapshot = await client.snapshot()
             XCTAssertTrue(manager.applyDomainWorkspaceProjection(
@@ -1226,6 +1225,116 @@ import XCTest
             let result = await manager.switchWorkspace(to: retry, saveState: false)
             XCTAssertEqual(result, .switched)
             XCTAssertEqual(manager.activeWorkspaceID, retry.id)
+        }
+
+        func testSaveAndExitRetriesDefaultCreationFromEstablishedProject() async throws {
+            let project = WorkspaceModel(name: "Project", repoPaths: [])
+            try writeWorkspace(project)
+            try writeLegacyIndex([project])
+            let runtime = try await makeRuntime(profileIdentifier: "save-and-exit-retry")
+            addTeardownBlock { _ = await runtime.shutdown() }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -767)
+            let manager = makeManager(windowID: client.windowID, domainWorkspaceAuthorityClient: client)
+            let activation = await manager.switchWorkspace(to: project, saveState: false)
+            XCTAssertEqual(activation, .switched)
+
+            var failedID: UUID?
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { id in
+                await MainActor.run {
+                    failedID = id
+                    guard let workspace = manager.workspace(withID: id) else { return XCTFail("Missing provisional Default") }
+                    let directory = manager.workspaceFileURL(for: workspace).deletingLastPathComponent()
+                    XCTAssertTrue(FileManager.default.createFile(atPath: directory.path, contents: nil))
+                }
+            }
+            let failed = await manager.saveAndExitToFallback()
+            let rejected = try XCTUnwrap(failedID)
+            guard case .blocked = failed else { return XCTFail("Expected failed Default creation, got \(failed)") }
+            XCTAssertNil(manager.workspace(withID: rejected))
+            XCTAssertEqual(manager.activeWorkspaceID, project.id)
+
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting(nil)
+            let retry = await manager.saveAndExitToFallback()
+            XCTAssertEqual(retry, .switched)
+            let active = try XCTUnwrap(manager.activeWorkspace)
+            XCTAssertTrue(active.isSystemWorkspace)
+            XCTAssertNotEqual(active.id, rejected)
+            let published = await client.canonicalWorkspaceSnapshot(active.id)
+            XCTAssertNotNil(published)
+        }
+
+        func testConfirmedDeleteTimeoutReleasesSwitchWhileDefaultWriterIsSuspended() async throws {
+            let project = WorkspaceModel(name: "Project", repoPaths: [])
+            try writeWorkspace(project)
+            try writeLegacyIndex([project])
+            let runtime = try await makeRuntime(profileIdentifier: "delete-during-default-create")
+            addTeardownBlock { _ = await runtime.shutdown() }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -768)
+            let manager = makeManager(
+                windowID: client.windowID, domainWorkspaceAuthorityClient: client,
+                workspaceActivityCoordinator: WorkspaceActivityCoordinator(confirmedDeletionTimeout: .milliseconds(200))
+            )
+            let activation = await manager.switchWorkspace(to: project, saveState: false)
+            XCTAssertEqual(activation, .switched)
+            let gate = WorkspaceDeleteSuspensionGate()
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { _ in
+                await gate.wait()
+                XCTAssertFalse(Task.isCancelled)
+            }
+            let finished = expectation(description: "deletion released its switch before Default creation finished")
+            manager.setWorkspaceSwitchDidFinishHandlerForTesting { _ in finished.fulfill() }
+            let deletion = await manager.deleteWorkspacesAsync(workspaceIDs: [project.id], closeOpenWorkspaces: true)
+            await fulfillment(of: [finished], timeout: 2)
+            manager.setWorkspaceSwitchDidFinishHandlerForTesting(nil)
+            XCTAssertTrue(deletion.deletedWorkspaceIDs.isEmpty)
+            XCTAssertTrue(deletion.skippedReasonsByWorkspaceID[project.id]?.contains("timeout") == true)
+            XCTAssertNil(manager.activeWorkspaceSwitch)
+            XCTAssertEqual(manager.activeWorkspaceID, project.id)
+            let fallback = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+            let other = manager.createEphemeralWorkspace(name: "Other", repoPaths: [])
+            let subsequent = await manager.switchWorkspace(to: other, saveState: false)
+            XCTAssertEqual(subsequent, .switched)
+            await gate.open()
+            try await assertDefaultWasPublished(fallback, client: client)
+            XCTAssertEqual(manager.activeWorkspaceID, other.id)
+        }
+
+        func testClosingWindowReleasesPendingDefaultSwitchBeforeWriterCompletes() async throws {
+            let runtime = try await makeRuntime(profileIdentifier: "close-during-default-create")
+            addTeardownBlock { _ = await runtime.shutdown() }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -769)
+            let manager = makeManager(windowID: client.windowID, domainWorkspaceAuthorityClient: client)
+            let gate = WorkspaceDeleteSuspensionGate()
+            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { _ in
+                await gate.wait()
+                XCTAssertFalse(Task.isCancelled)
+            }
+            let fallback = manager.getOrCreateSystemWorkspace()
+            let admitted = expectation(description: "Default switch admitted")
+            let subscription = manager.$activeWorkspaceSwitch.compactMap(\.self).first().sink { _ in admitted.fulfill() }
+            defer { subscription.cancel() }
+            let finished = expectation(description: "closing window released its switch")
+            let activation = Task {
+                defer { finished.fulfill() }
+                return await manager.switchWorkspace(to: fallback, saveState: false)
+            }
+            await fulfillment(of: [admitted], timeout: 2)
+            manager.prepareForWindowClose()
+            await fulfillment(of: [finished], timeout: 2)
+            XCTAssertNil(manager.activeWorkspaceSwitch)
+            await gate.open()
+            let result = await activation.value
+            guard case .cancelled = result else { return XCTFail("Expected closing switch to cancel, got \(result)") }
+            try await assertDefaultWasPublished(fallback, client: client)
+            XCTAssertNil(manager.activeWorkspaceID)
+        }
+
+        private func assertDefaultWasPublished(_ workspace: WorkspaceModel, client: DomainWorkspaceAuthorityClient) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while await client.canonicalWorkspaceSnapshot(workspace.id) == nil {
+                guard ContinuousClock.now < deadline else { return XCTFail("Shared writer did not publish Default") }
+                try await Task.sleep(for: .milliseconds(10))
+            }
         }
 
         func testInitialPersistedDefaultCanActivateBeforeCatalogBootstrap() async throws {

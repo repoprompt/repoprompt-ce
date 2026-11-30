@@ -1951,7 +1951,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         [PendingPersistentWorkspacePublicationKey: PendingPersistentWorkspacePublication] = [:]
     private var pendingPersistentWorkspaceCreationsByWorkspaceID:
         [UUID: PendingPersistentWorkspaceCreation] = [:]
-    private var pendingSystemWorkspaceCreationTasks: [UUID: Task<Void, Never>] = [:]
+    // An entry exists from placeholder insertion until the authority writer finishes.
+    // Each activation owns only its continuation and can withdraw independently.
+    private var systemWorkspaceCreationWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
     private var domainWorkspaceFileURLsByID: [UUID: URL] = [:]
     private var domainWorkspaceRevisionsByID: [UUID: DomainRevisionState] = [:]
     private var domainWorkspaceDigestsByID: [UUID: String] = [:]
@@ -5174,7 +5176,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         scheduledWorkspaceSaveTasks.removeAll()
         pendingPersistentWorkspacePublications.removeAll()
         pendingPersistentWorkspaceCreationsByWorkspaceID.removeAll()
-        pendingSystemWorkspaceCreationTasks.removeAll()
+        systemWorkspaceCreationWaiters.removeAll()
         for tasks in postCatalogRootWorkTasks.values {
             tasks.forEach { $0.cancel() }
         }
@@ -5212,7 +5214,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         ownSaveFenceGeneration &+= 1
         pendingPersistentWorkspacePublications.removeAll()
         pendingPersistentWorkspaceCreationsByWorkspaceID.removeAll()
-        pendingSystemWorkspaceCreationTasks.removeAll()
+        for waiters in systemWorkspaceCreationWaiters.values {
+            waiters.values.forEach { $0.resume() }
+        }
+        systemWorkspaceCreationWaiters.removeAll()
         postSwitchGitDataLoadTasks.values.forEach { $0.cancel() }
         for tasks in postCatalogRootWorkTasks.values {
             tasks.forEach { $0.cancel() }
@@ -7262,6 +7267,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         operationID: UUID,
         deletionToken: WorkspaceDeletionCancellationToken? = nil
     ) async -> WorkspaceSwitchResult {
+        if newWorkspace.isSystemWorkspace {
+            do {
+                try await waitForSystemWorkspaceCreation(workspaceID: newWorkspace.id)
+            } catch {
+                return .cancelled("Workspace switch to Default was cancelled during creation.")
+            }
+            if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: newWorkspace, boundary: "waiting for Default creation") {
+                return cancellation
+            }
+            guard workspace(withID: newWorkspace.id) != nil
+                || FileManager.default.fileExists(atPath: workspaceFileURL(for: newWorkspace).path)
+            else {
+                return .blocked("Default workspace creation failed. Try again to return to Default.")
+            }
+        }
         guard ownsWorkspaceSwitchOperation(operationID) else {
             return .cancelled("Workspace switch to \"\(newWorkspace.name)\" was superseded before preparation.")
         }
@@ -9354,8 +9374,8 @@ class WorkspaceManagerViewModel: ObservableObject {
            !pendingConsolidatedRestoreIDs.contains(workspaceID)
         {
             guard let client = domainWorkspaceAuthorityClient else { return true }
-            let snapshot = await systemWorkspaceActivationSnapshot(for: target, using: client)
-            guard let metadata = snapshot.workspace?.document.metadata,
+            guard let snapshot = try? await systemWorkspaceActivationSnapshot(for: target, using: client),
+                  let metadata = snapshot.workspace?.document.metadata,
                   metadata.isSystemWorkspace, metadata.repoPaths.isEmpty, metadata.consolidatedIntoWorkspaceID == nil,
                   let current = workspace(withID: workspaceID)
             else { return false }
@@ -10051,7 +10071,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                revisionsByWorkspaceID[workspace.id] == nil, digestsByWorkspaceID[workspace.id] == nil,
                workspaceCreationTasksByID[workspace.id] == nil,
                pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil,
-               pendingSystemWorkspaceCreationTasks[workspace.id] == nil
+               systemWorkspaceCreationWaiters[workspace.id] == nil
             {
                 repairBaselines[workspace.id] = .absent
             }
@@ -10086,7 +10106,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 && (
                     workspaceCreationTasksByID[workspace.id] != nil
                         || pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] != nil
-                        || pendingSystemWorkspaceCreationTasks[workspace.id] != nil
+                        || systemWorkspaceCreationWaiters[workspace.id] != nil
                 )
         })
         if domainWorkspaceAuthorityClient != nil {
@@ -10235,7 +10255,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         func isEligible(_ workspace: WorkspaceModel) -> Bool {
             workspace.consolidatedIntoWorkspaceID == nil
                 && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && (pendingSystemWorkspaceCreationTasks[workspace.id] == nil || canonicalSystemWorkspaceIDs.contains(workspace.id))
+                && (systemWorkspaceCreationWaiters[workspace.id] == nil || canonicalSystemWorkspaceIDs.contains(workspace.id))
         }
 
         if let preferred = workspace(withID: preferredActiveWorkspaceID), isEligible(preferred),
@@ -18967,10 +18987,31 @@ class WorkspaceManagerViewModel: ObservableObject {
         return attempt
     }
 
+    private func waitForSystemWorkspaceCreation(workspaceID: UUID) async throws {
+        if systemWorkspaceCreationWaiters[workspaceID] != nil {
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    guard !Task.isCancelled, !isPreparingForWindowClose, systemWorkspaceCreationWaiters[workspaceID] != nil else {
+                        continuation.resume()
+                        return
+                    }
+                    systemWorkspaceCreationWaiters[workspaceID]?[waiterID] = continuation
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.systemWorkspaceCreationWaiters[workspaceID]?.removeValue(forKey: waiterID)?.resume()
+                }
+            }
+        }
+        try Task.checkCancellation()
+        guard !isPreparingForWindowClose else { throw CancellationError() }
+    }
+
     private func systemWorkspaceActivationSnapshot(
         for workspace: WorkspaceModel, using client: DomainWorkspaceAuthorityClient
-    ) async -> DomainWorkspaceActivationSnapshot {
-        await pendingSystemWorkspaceCreationTasks[workspace.id]?.value
+    ) async throws -> DomainWorkspaceActivationSnapshot {
+        try await waitForSystemWorkspaceCreation(workspaceID: workspace.id)
         return await client.activationSnapshot(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspace))
     }
 
@@ -18983,8 +19024,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         )
         defer { authorityWaitSpan.end() }
 
-        let snapshot = await systemWorkspaceActivationSnapshot(for: fallback, using: domainWorkspaceAuthorityClient)
-        guard let authoritative = snapshot.workspace,
+        guard let snapshot = try? await systemWorkspaceActivationSnapshot(for: fallback, using: domainWorkspaceAuthorityClient),
+              let authoritative = snapshot.workspace,
               workspace(withID: fallback.id)?.isSystemWorkspace == true
         else { return nil }
         let canonical: WorkspaceModel
@@ -19029,8 +19070,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         if let domainWorkspaceAuthorityClient {
             let fileURL = workspaceFileURL(for: ws)
             let operationID = UUID()
-            let creationTask = Task { @MainActor [self] in
-                defer { pendingSystemWorkspaceCreationTasks.removeValue(forKey: ws.id) }
+            systemWorkspaceCreationWaiters[ws.id] = [:]
+            Task { @MainActor [self] in
+                defer {
+                    if let waiters = systemWorkspaceCreationWaiters.removeValue(forKey: ws.id) {
+                        waiters.values.forEach { $0.resume() }
+                    }
+                }
                 do {
                     #if DEBUG
                         await systemWorkspaceCreationWillPublishHandlerForTesting?(ws.id)
@@ -19040,10 +19086,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                         fileURL: fileURL,
                         operationID: operationID
                     )
+                    guard !isPreparingForWindowClose else { return }
                     applyDomainAuthorityOutcome(outcome, workspaceID: ws.id)
                     if Self.isSuccessfulDomainOutcome(outcome) { return }
                     reportDomainAuthorityIssue(outcome, operation: "create_default")
                 } catch {
+                    guard !isPreparingForWindowClose else { return }
                     reportDomainAuthorityFailure(
                         error,
                         workspaceID: ws.id,
@@ -19052,10 +19100,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
                 // A failed command may still have a canonical record from the presentation bridge.
                 if await domainWorkspaceAuthorityClient.canonicalWorkspaceSnapshot(ws.id) == nil {
+                    guard !isPreparingForWindowClose else { return }
                     workspaces.removeAll { $0.id == ws.id }
                 }
             }
-            pendingSystemWorkspaceCreationTasks[ws.id] = creationTask
             return ws
         }
 
@@ -19347,9 +19395,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     func saveAndExitToFallback() async -> WorkspaceSwitchResult {
         let signpost = WorkspaceExitPerf.begin("saveAndExitToFallback")
         defer { WorkspaceExitPerf.end("saveAndExitToFallback", signpost) }
-        guard let fallback = workspaces.first(where: { $0.isSystemWorkspace }) else {
-            return .blocked("No fallback workspace is available.")
-        }
+        guard !isPreparingForWindowClose else { return .cancelled("The window is closing.") }
+        let fallback = getOrCreateSystemWorkspace()
         return await requestWorkspaceSwitch(to: fallback, reason: "saveAndExitToFallback")
     }
 
