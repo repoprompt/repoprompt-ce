@@ -13,10 +13,7 @@ private actor OracleHeadlessCleanupHandleBox {
     }
 }
 
-/// Executes Oracle requests that do not participate in the live chat transcript.
-///
-/// This runtime owns only provider-stream lifecycle. Prompt construction, chat-session
-/// persistence, transcript state, and presentation remain with `OracleViewModel`.
+/// Owns provider stream execution and cleanup for captured Oracle requests.
 @MainActor
 final class OracleHeadlessRuntime {
     struct Output {
@@ -39,6 +36,7 @@ final class OracleHeadlessRuntime {
     ) async -> Void
 
     private let sendPrompt: SendPrompt
+    private let waitForProducer: (ChatStreamID) async -> Void
     private let cancelStream: CancelStream
     private let cleanupConversation: CleanupConversation
     private let timeout: Duration
@@ -52,6 +50,7 @@ final class OracleHeadlessRuntime {
             cancelStream: { streamID in
                 await aiQueriesService.cancelStream(id: streamID)
             },
+            waitForProducer: { await aiQueriesService.waitForProducer(id: $0) },
             cleanupConversation: { handle, model in
                 let outcome = await aiQueriesService.cleanupProviderConversation(
                     handle: handle,
@@ -72,10 +71,12 @@ final class OracleHeadlessRuntime {
     init(
         sendPrompt: @escaping SendPrompt,
         cancelStream: @escaping CancelStream,
+        waitForProducer: @escaping (ChatStreamID) async -> Void = { _ in },
         cleanupConversation: @escaping CleanupConversation,
         timeout: Duration = .seconds(4 * 60 * 60)
     ) {
         self.sendPrompt = sendPrompt
+        self.waitForProducer = waitForProducer
         self.cancelStream = cancelStream
         self.cleanupConversation = cleanupConversation
         self.timeout = timeout
@@ -86,35 +87,24 @@ final class OracleHeadlessRuntime {
         model: AIModel,
         tabID: UUID,
         completionPolicy: OracleResponseCompletionPolicy,
+        onDelta: (@Sendable (String) async -> Void)? = nil,
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil
     ) async throws -> Output {
         try Task.checkCancellation()
 
         let (streamID, stream) = try await sendPrompt(message, model)
         let cleanupHandleBox = OracleHeadlessCleanupHandleBox()
-        var completedSuccessfully = false
-        defer {
-            if !completedSuccessfully {
-                Task {
-                    await self.cleanup(
-                        cleanupHandleBox.current(),
-                        model: model
-                    )
-                }
-            }
-        }
-
         streamIDsByTabID[tabID] = streamID
         defer {
-            streamIDsByTabID.removeValue(forKey: tabID)
+            if streamIDsByTabID[tabID] == streamID { streamIDsByTabID.removeValue(forKey: tabID) }
         }
 
         let timeout = timeout
         // An aborted owner (for example an Agent Mode thread stopped mid context_builder
         // follow-up) must terminate the provider stream explicitly. Relying on the iterator
         // being dropped leaves the upstream request running until the provider finishes (#26).
-        let (finalText, _, finalTokenInfo, providerCleanupHandle, terminalOutcome, streamEndDiagnostics) = try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(
+        do {
+            let (finalText, _, finalTokenInfo, providerCleanupHandle, terminalOutcome, streamEndDiagnostics) = try await withThrowingTaskGroup(
                 of: (String, String, ChatTokenInfo, ProviderConversationCleanupHandle?, ChatStreamTerminalOutcome?, ProviderStreamEndDiagnostics?).self
             ) { group in
                 group.addTask {
@@ -151,6 +141,7 @@ final class OracleHeadlessRuntime {
                             cleanupHandle = handle
                             await cleanupHandleBox.update(handle)
                         }
+                        if let onDelta, !chunk.text.isEmpty { await onDelta(chunk.text) }
                         if let onProgress {
                             let text = accumulatedText
                             let reasoning = accumulatedReasoning.isEmpty ? nil : accumulatedReasoning
@@ -175,51 +166,56 @@ final class OracleHeadlessRuntime {
                 group.cancelAll()
                 return result
             }
-        } onCancel: {
-            Task { @MainActor in await self.cancelUpstreamStream(streamID) }
-        }
-        // `AsyncThrowingStream.next()` yields `nil` on cancellation, so an aborted run must
-        // surface as cancellation here rather than as a provider-incomplete failure.
-        try Task.checkCancellation()
+            // `AsyncThrowingStream.next()` yields `nil` on cancellation, so an aborted run must
+            // surface as cancellation here rather than as a provider-incomplete failure.
+            try Task.checkCancellation()
 
-        if completionPolicy == .contextBuilderStrict {
-            switch terminalOutcome {
-            case .completed:
-                break
-            case let .incomplete(reason):
-                throw OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
-            case nil:
-                throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion(diagnostics: streamEndDiagnostics)
+            if completionPolicy == .providerCompleted {
+                switch terminalOutcome {
+                case .completed:
+                    break
+                case let .incomplete(reason):
+                    throw OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
+                case nil:
+                    throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion(diagnostics: streamEndDiagnostics)
+                }
             }
-        }
 
-        let trimmedResponse = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedResponse.isEmpty else {
-            if completionPolicy == .contextBuilderStrict {
-                throw OracleContextBuilderCompletionError.emptyProcessedContent
+            let trimmedResponse = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedResponse.isEmpty else {
+                if completionPolicy == .providerCompleted {
+                    throw OracleContextBuilderCompletionError.emptyProcessedContent
+                }
+                throw ChatToolError.internalError("Request produced no content.")
             }
-            throw ChatToolError.internalError("Request produced no content.")
-        }
 
-        completedSuccessfully = true
-        return Output(
-            text: trimmedResponse,
-            tokenInfo: finalTokenInfo,
-            providerCleanupHandle: providerCleanupHandle
-        )
+            await waitForProducer(streamID)
+            try Task.checkCancellation()
+            return Output(
+                text: trimmedResponse,
+                tokenInfo: finalTokenInfo,
+                providerCleanupHandle: providerCleanupHandle
+            )
+        } catch {
+            // Cancellation terminates the iterator. Join upstream cancellation and provider
+            // cleanup here so a host drain cannot release the settings owner underneath them.
+            if streamIDsByTabID[tabID] == streamID {
+                await cancelStream(for: tabID)
+            }
+            await waitForProducer(streamID)
+            await cleanup(cleanupHandleBox.current(), model: model)
+            throw error
+        }
     }
 
     func hasActiveStream(for tabID: UUID) -> Bool {
         streamIDsByTabID[tabID] != nil
     }
 
-    private func cancelUpstreamStream(_ streamID: ChatStreamID) async {
-        await cancelStream(streamID)
-    }
-
     func cancelStream(for tabID: UUID) async {
         guard let streamID = streamIDsByTabID.removeValue(forKey: tabID) else { return }
         await cancelStream(streamID)
+        await waitForProducer(streamID)
     }
 
     func cancelAllStreams() async {
@@ -227,6 +223,7 @@ final class OracleHeadlessRuntime {
         streamIDsByTabID.removeAll(keepingCapacity: false)
         for streamID in streamIDs {
             await cancelStream(streamID)
+            await waitForProducer(streamID)
         }
     }
 
@@ -236,5 +233,52 @@ final class OracleHeadlessRuntime {
     ) async {
         guard let handle else { return }
         await cleanupConversation(handle, model)
+    }
+}
+
+enum OracleResponseCompletionPolicy: Equatable {
+    case interactive
+    case providerCompleted
+}
+
+enum OracleMessageFinalizationOutcome: Equatable {
+    case providerCompleted
+    case providerTerminatedIncomplete(reason: String)
+    case streamEndedWithoutProviderCompletion(diagnostics: ProviderStreamEndDiagnostics?)
+    case interactiveWatchdog
+    case cancelled
+    case failed(message: String)
+}
+
+enum OracleContextBuilderCompletionError: LocalizedError, Equatable {
+    case missingExactQuery
+    case missingFinalizationOutcome
+    case providerTerminatedIncomplete(reason: String)
+    case streamEndedWithoutProviderCompletion(diagnostics: ProviderStreamEndDiagnostics?)
+    case interactiveWatchdogFinalization
+    case providerStreamFailed(message: String)
+    case emptyProcessedContent
+
+    var errorDescription: String? {
+        switch self {
+        case .missingExactQuery:
+            "The exact Context Builder query could not be found."
+        case .missingFinalizationOutcome:
+            "The Context Builder query finalized without a terminal outcome."
+        case let .providerTerminatedIncomplete(reason):
+            "The provider ended the response before successful completion (reason: \(reason))."
+        case let .streamEndedWithoutProviderCompletion(diagnostics):
+            if let diagnostics {
+                "The provider stream ended before reporting completion (\(diagnostics.summary))."
+            } else {
+                "The provider stream ended before reporting completion."
+            }
+        case .interactiveWatchdogFinalization:
+            "The Context Builder query was finalized by the interactive inactivity watchdog."
+        case let .providerStreamFailed(message):
+            message
+        case .emptyProcessedContent:
+            "The Oracle query completed without a response."
+        }
     }
 }

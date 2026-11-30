@@ -314,53 +314,6 @@ struct OracleMessageLifecycleActivityEvent: Equatable {
     }
 }
 
-enum OracleResponseCompletionPolicy: Equatable {
-    case interactive
-    case contextBuilderStrict
-}
-
-enum OracleMessageFinalizationOutcome: Equatable {
-    case providerCompleted
-    case providerTerminatedIncomplete(reason: String)
-    case streamEndedWithoutProviderCompletion(diagnostics: ProviderStreamEndDiagnostics?)
-    case interactiveWatchdog
-    case cancelled
-    case failed(message: String)
-}
-
-enum OracleContextBuilderCompletionError: LocalizedError, Equatable {
-    case missingExactQuery
-    case missingFinalizationOutcome
-    case providerTerminatedIncomplete(reason: String)
-    case streamEndedWithoutProviderCompletion(diagnostics: ProviderStreamEndDiagnostics?)
-    case interactiveWatchdogFinalization
-    case providerStreamFailed(message: String)
-    case emptyProcessedContent
-
-    var errorDescription: String? {
-        switch self {
-        case .missingExactQuery:
-            "The exact Context Builder query could not be found."
-        case .missingFinalizationOutcome:
-            "The Context Builder query finalized without a terminal outcome."
-        case let .providerTerminatedIncomplete(reason):
-            "The provider ended the response before successful completion (reason: \(reason))."
-        case let .streamEndedWithoutProviderCompletion(diagnostics):
-            if let diagnostics {
-                "The provider stream ended before reporting completion (\(diagnostics.summary))."
-            } else {
-                "The provider stream ended before reporting completion."
-            }
-        case .interactiveWatchdogFinalization:
-            "The Context Builder query was finalized by the interactive inactivity watchdog."
-        case let .providerStreamFailed(message):
-            message
-        case .emptyProcessedContent:
-            "The Context Builder query completed without a response."
-        }
-    }
-}
-
 actor MessageFinalisationHub {
     private struct WaiterKey: Hashable {
         let messageID: UUID
@@ -704,13 +657,19 @@ class OracleViewModel: ObservableObject {
     }
 
     @MainActor
+    private var windowOwnedStreamingSessions: Set<UUID> {
+        streamingSessions.filter { liveOracleTurns[$0]?.ownedByWindow != false }
+    }
+
+    @MainActor
     private func refreshActiveChatTabs() {
-        guard !streamingSessions.isEmpty else {
+        let owned = windowOwnedStreamingSessions
+        guard !owned.isEmpty else {
             workspaceManager.setActiveChatTabs(Set<UUID>())
             return
         }
         let tabs: Set<UUID> = Set(sessions.compactMap { session in
-            guard streamingSessions.contains(session.id) else { return nil }
+            guard owned.contains(session.id) else { return nil }
             return session.composeTabID
         })
         workspaceManager.setActiveChatTabs(tabs)
@@ -828,6 +787,7 @@ class OracleViewModel: ObservableObject {
     @MainActor
     func messagesSnapshot(for sessionID: UUID?) -> [AIChatMessage] {
         guard let sessionID else { return messages }
+        if let turn = liveOracleTurns[sessionID] { return turn.messages }
         if let storedMessages = messageStore[sessionID] {
             return storedMessages
         }
@@ -882,7 +842,7 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func recomputeWorkspaceBusyAndFontFreeze() {
         let anyStreaming = !streamingSessions.isEmpty
-        workspaceManager.isChatBusy = anyStreaming
+        workspaceManager.isChatBusy = !windowOwnedStreamingSessions.isEmpty
         refreshActiveChatTabs()
 
         if anyStreaming {
@@ -1050,6 +1010,7 @@ class OracleViewModel: ObservableObject {
         sessionIDByMessageId.removeAll(keepingCapacity: false)
         runStateBySession.removeAll(keepingCapacity: false)
         nextSequenceIndexBySession.removeAll(keepingCapacity: false)
+        liveOracleTurns.removeAll()
         streamingSessions.removeAll()
         pinnedSessionRefCounts.removeAll(keepingCapacity: false)
         recentDisplayedSessionIDs.removeAll(keepingCapacity: false)
@@ -1094,12 +1055,38 @@ class OracleViewModel: ObservableObject {
     let chatData: ChatDataService // Changed from private to let for MCP access
     let workspaceManager: WorkspaceManagerViewModel // Changed from private to let for MCP access
 
+    private struct LiveOracleTurn {
+        var messages: [AIChatMessage]
+        let queryID: UUID
+        let ownedByWindow: Bool
+        let cancel: @MainActor () -> Void
+    }
+
+    private var liveOracleTurns: [UUID: LiveOracleTurn] = [:]
     private let finalisationHub = MessageFinalisationHub()
-    var oracleHistoryDeletingGroups: Set<OracleGroupID> = []
-    var oracleHistoryClearingWorkspaces: Set<UUID> = []
 
     func oracleBackgroundHistoryAdmissionIsOpen(workspaceID: UUID?, groupID: OracleGroupID?) -> Bool {
-        !(workspaceID.map(oracleHistoryClearingWorkspaces.contains) ?? false) && !(groupID.map(oracleHistoryDeletingGroups.contains) ?? false)
+        OracleHistoryAdmission.shared.isOpen(workspaceID: workspaceID, groupID: groupID)
+    }
+
+    func agentOracleExecution(context: OracleSendTabContext, requireCurrent: @escaping @MainActor @Sendable () async throws -> Void) throws -> OracleConversationExecution {
+        guard let workspaceID = context.workspaceID, let workspace = workspaceManager.workspace(withID: workspaceID) else {
+            throw ChatToolError.invalidParams("Oracle workspace is unavailable")
+        }
+        var runtime = headlessRuntime
+        #if DEBUG
+            if let transport = oraclePostPackagingTransportOverrideForTesting {
+                runtime = OracleHeadlessRuntime(sendPrompt: transport, cancelStream: { [aiQueriesService] in await aiQueriesService.cancelStream(id: $0) }, cleanupConversation: { [headlessRuntime] in await headlessRuntime.cleanup($0, model: $1) })
+            }
+        #endif
+        return OracleConversationExecution(
+            store: oracleConversationStore, groupRuntime: AppDomainRuntimeComposition.shared.oracleGroupRuntime,
+            history: .init(workspace: workspace, data: chatData, tabID: context.tabID, sessionID: context.agentModeSessionID, runID: context.agentModeRunID, presenter: ObjectIdentifier(self)),
+            resolver: .init(promptViewModel: promptViewModel),
+            runtime: runtime,
+            files: promptViewModel.workspaceFileContextStore,
+            requireCurrent: requireCurrent
+        )
     }
 
     // Dependencies
@@ -1108,6 +1095,7 @@ class OracleViewModel: ObservableObject {
     var promptViewModel: PromptViewModel
 
     #if DEBUG
+        private(set) static var constructionCountForTesting = 0
         typealias OraclePostPackagingTransportOverride = @MainActor @Sendable (
             _ message: AIMessage,
             _ model: AIModel
@@ -1210,6 +1198,9 @@ class OracleViewModel: ObservableObject {
         chatData: ChatDataService,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
+        #if DEBUG
+            Self.constructionCountForTesting += 1
+        #endif
         self.restorePerfRecorder = restorePerfRecorder
         self.aiQueriesService = aiQueriesService
         headlessRuntime = OracleHeadlessRuntime(aiQueriesService: aiQueriesService)
@@ -1218,7 +1209,11 @@ class OracleViewModel: ObservableObject {
         self.chatData = chatData
         debugMode = false
 
-        // (removed old immediate $inputText sink)
+        OracleConversationHistory.changes.sink { [weak self] workspaceID, change in
+            self?.receiveConversationChange(change, workspaceID: workspaceID)
+        }.store(in: &cancellables)
+
+        if let id = workspaceManager.activeWorkspaceID { hydrateActiveOracleTurns(workspaceID: id) }
 
         // Debounced input listener – cancels previous attempts automatically
         $inputText
@@ -1284,6 +1279,61 @@ class OracleViewModel: ObservableObject {
         tabCloseListenerToken = promptViewModel.addComposeTabsWillCloseListener { [weak self] tabIDs in
             guard let self else { return }
             await handleComposeTabsWillClose(tabIDs)
+        }
+    }
+
+    private func hydrateActiveOracleTurns(workspaceID: UUID) {
+        OracleConversationHistory.replay(workspaceID: workspaceID) { receiveConversationChange($0, workspaceID: workspaceID) }
+    }
+
+    private func receiveConversationChange(_ change: OracleConversationHistory.Change, workspaceID: UUID) {
+        guard workspaceManager.activeWorkspaceID == workspaceID else { return }
+        switch change {
+        case let .turnStarted(session, queryID, message, presenter, cancel):
+            guard liveOracleTurns[session.id]?.queryID != queryID else { return }
+            if !sessions.contains(where: { $0.id == session.id }) { sessions.append(session) }
+            var transcript = session.messages.map(Self.parseSingleRawMessage)
+            let next = (transcript.map(\.sequenceIndex).max() ?? -1) + 1
+            transcript.append(.init(content: message, isUser: true, isFinalized: true, sequenceIndex: next))
+            transcript.append(.init(id: queryID, content: "", isUser: false, sequenceIndex: next + 1))
+            liveOracleTurns[session.id] = .init(messages: transcript, queryID: queryID, ownedByWindow: presenter == ObjectIdentifier(self), cancel: cancel)
+            setSessionStreaming(session.id, queryId: queryID, streamId: nil)
+            transcriptChanges.send(session.id)
+        case let .turnProgress(sessionID, queryID, text, reasoning):
+            guard let turn = liveOracleTurns[sessionID], turn.queryID == queryID,
+                  let index = turn.messages.indices.last else { return }
+            liveOracleTurns[sessionID]?.messages[index].updateContent(text)
+            liveOracleTurns[sessionID]?.messages[index].updateReasoningContent(reasoning ?? "")
+            transcriptChanges.send(sessionID)
+        case let .turnFinished(sessionID, queryID):
+            guard liveOracleTurns[sessionID]?.queryID == queryID else { return }
+            liveOracleTurns.removeValue(forKey: sessionID)
+            if activeQueryId(for: sessionID) == queryID { clearSessionStreaming(sessionID) }
+            sessions.removeAll { $0.id == sessionID && $0.fileURL == nil }
+            transcriptChanges.send(sessionID)
+        case let .group(document, invocationID): recordOracleGroupPresentation(document, invocationID: invocationID)
+        case let .progress(event, owner, invocationID): receiveOracleGroupProgress(event, owner: owner, invocationID: invocationID)
+        case let .finished(invocationID):
+            Task { @MainActor [weak self] in
+                guard let self, workspaceManager.activeWorkspaceID == workspaceID else { return }
+                await finishOracleGroupPresentation(invocationID: invocationID)
+            }
+        case let .saved(session):
+            if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[index] = session
+            } else {
+                sessions.append(session)
+            }
+            if currentSessionID == session.id || messageStore[session.id] != nil {
+                Task { @MainActor [weak self] in
+                    guard let self, workspaceManager.activeWorkspaceID == workspaceID else { return }
+                    await reloadSessionFromMemory(session, projectionIsCurrent: { [weak self] in
+                        guard let self, workspaceManager.activeWorkspaceID == workspaceID,
+                              let current = sessions.first(where: { $0.id == session.id }) else { return false }
+                        return current.savedAt == session.savedAt
+                    })
+                }
+            }
         }
     }
 
@@ -1391,10 +1441,10 @@ class OracleViewModel: ObservableObject {
         streamInactivityWatchdogs[queryId]?.cancel()
         #if DEBUG
             streamWatchdogScheduledForTesting?(
-                queryId, currentInactivityGrace(for: queryId), completionPolicies[queryId] != .contextBuilderStrict
+                queryId, currentInactivityGrace(for: queryId), completionPolicies[queryId] != .providerCompleted
             )
         #endif
-        guard completionPolicies[queryId] != .contextBuilderStrict else {
+        guard completionPolicies[queryId] != .providerCompleted else {
             streamInactivityWatchdogs[queryId] = nil
             return
         }
@@ -1538,7 +1588,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     private func scheduleFinalizationWatchdog(for queryId: UUID, delay: TimeInterval = 1.5) {
-        guard completionPolicies[queryId] != .contextBuilderStrict else { return }
+        guard completionPolicies[queryId] != .providerCompleted else { return }
         guard finalizationWatchdogs[queryId] == nil else {
             EditFlowPerf.event(
                 EditFlowPerf.Stage.Finalization.watchdogSkip,
@@ -1829,6 +1879,9 @@ class OracleViewModel: ObservableObject {
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
+        let admission = OracleHistoryAdmission.shared
+        guard admission.close(.session(session.workspaceID, session.id)) else { return }
+        defer { admission.reopen(.session(session.workspaceID, session.id)) }
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
         do {
             if try await deleteOracleGroupIfNeeded(containing: session) { return }
@@ -1846,14 +1899,15 @@ class OracleViewModel: ObservableObject {
             )
         }
         if invalidateDeletedSnapshot.isCurrent() { clearMCPSessionUIState(for: session.id) }
-        // 1) Attempt to delete file from disk (if it exists).
-        if let fileURL = session.fileURL {
-            do {
-                // Ensure we do it on background or in an actor
-                try await chatData.deleteChatSessionFile(fileURL)
-            } catch {
-                print("Error deleting chat session file: \(error)")
+        do {
+            var target = session.fileURL
+            if target == nil, let id = session.workspaceID, let workspace = workspaceManager.workspace(withID: id) {
+                target = try await chatData.oracleSession(id: session.id, workspace: workspace)?.fileURL
             }
+            if let target, invalidateDeletedSnapshot.isCurrent() { try await chatData.deleteChatSessionFile(target) }
+        } catch {
+            sessionOperationError = error.asFriendlyString()
+            return
         }
 
         // 2) Remove from in-memory list with animation on the main actor
@@ -1896,10 +1950,13 @@ class OracleViewModel: ObservableObject {
             return
         }
 
-        guard oracleHistoryClearingWorkspaces.insert(activeWS.id).inserted else { return }
-        defer { oracleHistoryClearingWorkspaces.remove(activeWS.id) }
+        let admission = OracleHistoryAdmission.shared
+        guard admission.close(.workspace(activeWS.id)) else { return }
+        defer { admission.reopen(.workspace(activeWS.id)) }
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: activeWS.id)
+        OracleConversationHistory.cancelSingles(workspaceID: activeWS.id)
         await OracleBackgroundInvocationRegistry.shared.closeAll(workspaceID: activeWS.id).value
+        await admission.drainGroups(workspaceID: activeWS.id)
         await cancelAllActiveSessionStreams(cleanupOwnerIsCurrent: invalidateDeletedSnapshot.isCurrent)
         await drainTrackedAutosaves(for: activeWS.id)
         guard invalidateDeletedSnapshot.isCurrent(), isActiveChatWorkspace(activeWS) else { return }
@@ -2094,6 +2151,7 @@ class OracleViewModel: ObservableObject {
         }
         chatSessionCatalogWorkspaceID = workspace.id
         chatSessionCatalogStoragePath = storagePath
+        hydrateActiveOracleTurns(workspaceID: workspace.id)
     }
 
     /// Logical deletion invalidates every older disk snapshot, including disk-only entries.
@@ -2869,10 +2927,10 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func reloadSessionFromMemory(
         _ session: ChatSession,
-        contextBuilderScope: ContextBuilderOracleLaneScope? = nil
+        contextBuilderScope: ContextBuilderOracleLaneScope? = nil, projectionIsCurrent: (() -> Bool)? = nil
     ) async {
-        guard contextBuilderScope?.isLive != false else { return }
-        let shouldAffectDisplayed = (session.id == currentSessionID)
+        guard contextBuilderScope?.isLive != false, projectionIsCurrent?() != false else { return }
+        let shouldAffectDisplayed = (session.id == currentSessionID && projectionIsCurrent == nil)
         if shouldAffectDisplayed, contextBuilderScope == nil {
             // Scoped background loads stage their replacement until the post-await guard, so
             // expiry during parsing cannot leave an empty displayed transcript or loading flag.
@@ -2889,7 +2947,7 @@ class OracleViewModel: ObservableObject {
         await withTaskGroup(of: AIChatMessage?.self) { group in
             for storedMsg in sortedMessages {
                 group.addTask {
-                    await Self.parseSingleRawMessage(storedMsg)
+                    Self.parseSingleRawMessage(storedMsg)
                 }
             }
             for await parsedResult in group {
@@ -2899,7 +2957,7 @@ class OracleViewModel: ObservableObject {
             }
         }
 
-        guard contextBuilderScope?.isLive != false else { return }
+        guard contextBuilderScope?.isLive != false, projectionIsCurrent?() != false else { return }
         var newSortedMessages = newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
         for index in newSortedMessages.indices where !newSortedMessages[index].isUser {
             newSortedMessages[index].setIsFinalized(true)
@@ -3480,7 +3538,7 @@ class OracleViewModel: ObservableObject {
             msgs.append(aiPlaceholder)
         }
         registerMessage(aiResponseId, sessionID: targetSessionID)
-        completionPolicies[aiResponseId] = contextBuilderScope == nil ? completionPolicy : .contextBuilderStrict
+        completionPolicies[aiResponseId] = contextBuilderScope == nil ? completionPolicy : .providerCompleted
         if oraclePromptConfiguration != nil {
             oracleControlledResponseIDs.insert(aiResponseId)
         }
@@ -4205,7 +4263,7 @@ class OracleViewModel: ObservableObject {
             // 2. Cancel normal chat streaming sessions associated with this tab
             let sessionsForTab = sessions.filter { $0.composeTabID == tabID }
             for session in sessionsForTab {
-                if streamingSessions.contains(session.id) {
+                if windowOwnedStreamingSessions.contains(session.id) {
                     await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
                 }
             }
@@ -4224,6 +4282,10 @@ class OracleViewModel: ObservableObject {
     ) async {
         guard cleanupOwnerIsCurrent?() != false else { return }
         runStateBySession[sessionID]?.pendingAttachmentPreparationID = nil
+        if let turn = liveOracleTurns[sessionID], turn.queryID == activeQueryId(for: sessionID) {
+            turn.cancel()
+            return
+        }
         if let query = runStateBySession[sessionID]?.activeQueryId, let scope = contextBuilderScopes[query] {
             await scope.cancelAndDrain()
             return
@@ -4328,14 +4390,14 @@ class OracleViewModel: ObservableObject {
         for sessionID in Array(runStateBySession.keys) {
             runStateBySession[sessionID]?.pendingAttachmentPreparationID = nil
         }
-        let activeSessions = Array(streamingSessions)
+        let activeSessions = windowOwnedStreamingSessions
         for sessionID in activeSessions {
             guard cleanupOwnerIsCurrent?() != false else { return }
             await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true, cleanupOwnerIsCurrent: cleanupOwnerIsCurrent)
         }
     }
 
-    nonisolated static func parseSingleRawMessage(_ stored: StoredMessage) async -> AIChatMessage {
+    nonisolated static func parseSingleRawMessage(_ stored: StoredMessage) -> AIChatMessage {
         var message = AIChatMessage(
             id: stored.id,
             content: stored.rawText,

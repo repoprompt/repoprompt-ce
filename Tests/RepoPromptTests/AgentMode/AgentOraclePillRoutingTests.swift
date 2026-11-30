@@ -659,7 +659,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertFalse(AgentOraclePillLogic.canCopyAll(latestSingle))
         XCTAssertTrue(AgentOraclePillLogic.canCopyAll(latestProjected))
         XCTAssertEqual(
-            (0 ... 4).map(OracleViewModel.oracleLabel(laneIndex:)),
+            (0 ... 4).map(OracleConversationExecution.oracleLabel(laneIndex:)),
             ["Oracle", "Oracle 2", "Oracle 3", "Oracle 4", "Oracle 5"]
         )
     }
@@ -1585,7 +1585,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
 
         let restored = try XCTUnwrap(fixture.oracleViewModel.sessions.first)
-        XCTAssertEqual(restored.name, OracleViewModel.oracleProjectionName(base: canonical.group.name, laneIndex: 0))
+        XCTAssertEqual(restored.name, OracleConversationExecution.oracleProjectionName(base: canonical.group.name, laneIndex: 0))
         XCTAssertEqual(ProjectionIdentitySnapshot(restored), beforeIdentity)
     }
 
@@ -1691,7 +1691,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             agentModeRunID: nil
         ))
         XCTAssertEqual(candidate.id, session.id)
-        XCTAssertFalse(OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+        XCTAssertFalse(OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
             session,
             agentModeSessionID: agentSessionID,
             agentModeRunID: nil
@@ -1837,7 +1837,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let descriptor = try OracleGroupDescriptor(size: models.count)
         let memberIDs = models.map { _ in UUID() }
         let members = try models.enumerated().map { index, model in
-            let name = OracleViewModel.oracleProjectionName(base: "Canonical Group", laneIndex: index)
+            let name = OracleConversationExecution.oracleProjectionName(base: "Canonical Group", laneIndex: index)
             return try OracleGroupMember(
                 laneID: OracleLaneID(index: index),
                 memberID: OracleMemberID(rawValue: memberIDs[index]),
@@ -1878,7 +1878,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             oracleLaneIndex: member.laneID.index,
             oracleGroupSize: group.group.size,
             oracleModelRaw: member.model.modelID,
-            name: OracleViewModel.oracleProjectionName(base: group.name, laneIndex: member.laneID.index),
+            name: OracleConversationExecution.oracleProjectionName(base: group.name, laneIndex: member.laneID.index),
             shortID: member.publicChatID
         )
     }
@@ -1894,11 +1894,11 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
     }
 
-    private func oracleTabContext(_ fixture: Fixture) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func oracleTabContext(_ fixture: Fixture) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: fixture.tabID,
             workspaceID: fixture.workspace.id,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: fixture.tabID,
                 sourceWorkspaceID: fixture.workspace.id,
                 sourceSelectionRevision: 0,

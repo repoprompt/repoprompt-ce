@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
@@ -64,52 +65,32 @@ actor TaskManager {
     /// Keep track of each stream's continuation so we can explicitly finish it on cancel
     private var continuations: [UUID: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
 
-    /// Tracks streams that have been requested to cancel before the task or continuation existed.
-    /// This prevents race conditions where cancelTask is called before addTask/storeContinuation.
-    private var cancelledIDs: Set<UUID> = []
-
-    // MARK: - Registering Tasks & Continuations
-
-    func addTask(_ task: Task<Void, Never>, for id: UUID) {
-        // If cancellation was requested before task was registered, cancel immediately
-        if cancelledIDs.contains(id) {
-            task.cancel()
-            return
-        }
-        tasks[id] = task
-    }
-
-    /// Store the AsyncThrowingStream continuation so we can signal cancellation later.
-    func storeContinuation(
-        _ continuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation,
-        for id: UUID
-    ) {
-        // If cancellation was requested before continuation was stored, finish immediately
-        if cancelledIDs.contains(id) {
-            continuation.finish(throwing: CancellationError())
-            return
-        }
+    /// Register before exposing the stream ID. Cancellation always finds either the
+    /// exact producer or a producer that has already finished disposal.
+    func start(id: UUID, continuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation, produce: @escaping @Sendable () async -> Void) {
+        partialBuffers[id] = PartialBuffer()
         continuations[id] = continuation
+        tasks[id] = Task {
+            await produce()
+            removeTask(for: id)
+        }
     }
+
+    #if DEBUG
+        func register(id: UUID, continuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation, producer: Task<Void, Never>) {
+            continuations[id] = continuation
+            tasks[id] = producer
+        }
+    #endif
 
     func removeTask(for id: UUID) {
         tasks[id] = nil
         partialBuffers[id] = nil
         continuations[id] = nil
-        cancelledIDs.remove(id)
     }
 
-    // MARK: - Partial Buffer
-
-    func createPartialBuffer(for id: UUID) {
-        // Clear any stale cancelled flag when starting fresh
-        cancelledIDs.remove(id)
-        partialBuffers[id] = PartialBuffer()
-    }
-
-    /// Check if a stream ID has been marked for cancellation
-    func isCancelled(_ id: UUID) -> Bool {
-        cancelledIDs.contains(id)
+    func waitForProducer(_ id: UUID) async {
+        await tasks[id]?.value
     }
 
     /// Accumulates text / reasoning / token counts in the partial buffer.
@@ -187,19 +168,9 @@ actor TaskManager {
     // MARK: - Cancellation
 
     /// Cancel only the given stream: task + stream continuation + buffer.
-    /// Records the ID so that late-arriving task/continuation registrations are also cancelled.
     func cancelTask(for id: UUID) {
-        // Record cancellation intent - handles race where cancel arrives before registration
-        cancelledIDs.insert(id)
-
-        if let task = tasks[id] {
-            task.cancel()
-        }
-        if let cont = continuations.removeValue(forKey: id) {
-            cont.finish(throwing: CancellationError())
-        }
-        tasks[id] = nil
-        partialBuffers[id] = nil
+        tasks[id]?.cancel()
+        continuations.removeValue(forKey: id)?.finish(throwing: CancellationError())
     }
 
     /// Cancels all tasks by delegating to cancelTask(for:) for each.
@@ -232,8 +203,7 @@ public class AIQueriesService {
             continuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation,
             producer: Task<Void, Never>
         ) async {
-            await taskManager.storeContinuation(continuation, for: id)
-            await taskManager.addTask(producer, for: id)
+            await taskManager.register(id: id, continuation: continuation, producer: producer)
         }
 
         func removeControlledStreamForTesting(id: ChatStreamID) async {
@@ -242,7 +212,7 @@ public class AIQueriesService {
     #endif
     private let chunkSizeThreshold = 8000 // e.g. 8KB
     private let timeThreshold: TimeInterval = 0.7 // 0.4 seconds
-    private let providerPool: DisposableProviderPool
+    private let createProvider: (AIModel) async throws -> any AIProvider
     private let keyManager: KeyManager
     private let sendPromptOverride: SendPromptOverride?
     private let cleanupProviderConversationOverride: CleanupProviderConversationOverride?
@@ -251,13 +221,15 @@ public class AIQueriesService {
     init(
         keyManager: KeyManager,
         sendPromptOverride: SendPromptOverride? = nil,
-        cleanupProviderConversationOverride: CleanupProviderConversationOverride? = nil
+        cleanupProviderConversationOverride: CleanupProviderConversationOverride? = nil,
+        createProvider: ((AIModel) async throws -> any AIProvider)? = nil
     ) {
         currentModel = .claude4Sonnet
         self.keyManager = keyManager
         self.sendPromptOverride = sendPromptOverride
         self.cleanupProviderConversationOverride = cleanupProviderConversationOverride
-        providerPool = DisposableProviderPool(keyManager: keyManager)
+        let pool = DisposableProviderPool(keyManager: keyManager)
+        self.createProvider = createProvider ?? { try await pool.createProvider(for: $0) }
     }
 
     init(
@@ -272,7 +244,8 @@ public class AIQueriesService {
         self.keyManager = keyManager
         self.sendPromptOverride = sendPromptOverride
         self.cleanupProviderConversationOverride = cleanupProviderConversationOverride
-        providerPool = DisposableProviderPool(keyManager: keyManager)
+        let pool = DisposableProviderPool(keyManager: keyManager)
+        createProvider = { try await pool.createProvider(for: $0) }
     }
 
     /// Cancel all active streams. Prefer `cancelStream(id:)` for targeted cancellation.
@@ -362,6 +335,10 @@ public class AIQueriesService {
         await taskManager.cancelTask(for: id)
     }
 
+    func waitForProducer(id: ChatStreamID) async {
+        await taskManager.waitForProducer(id)
+    }
+
     func cleanupProviderConversation(
         handle: ProviderConversationCleanupHandle,
         model: AIModel,
@@ -371,9 +348,10 @@ public class AIQueriesService {
             return await cleanupProviderConversationOverride(handle, model, action)
         }
         do {
-            let provider = try await providerPool.createProvider(for: model)
-            defer { Task { await provider.dispose() } }
-            return await provider.cleanupConversation(handle, action: action)
+            let provider = try await createProvider(model)
+            let outcome = await provider.cleanupConversation(handle, action: action)
+            await provider.dispose()
+            return outcome
         } catch {
             return .failed(message: error.localizedDescription)
         }
@@ -388,168 +366,140 @@ public class AIQueriesService {
         }
 
         let taskId = UUID()
-        await taskManager.createPartialBuffer(for: taskId)
-
-        let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
-            // Store the continuation so we can call finish(throwing:) on cancel.
-            Task {
-                await self.taskManager.storeContinuation(continuation, for: taskId)
-            }
-
-            // Our "streamingTask" is a Task<Void, Never>
-            let streamingTask = Task<Void, Never> {
-                defer {
-                    Task { await self.taskManager.removeTask(for: taskId) }
-                }
-
+        let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        await taskManager.start(id: taskId, continuation: continuation) {
+            do {
+                try Task.checkCancellation()
+                let provider = try await self.createProvider(model)
                 do {
-                    // Build a provider
-                    let provider = try await self.providerPool.createProvider(for: model)
+                    let providerStream = try await provider.streamMessage(aiMessage, model: model)
 
-                    // Ensure provider is always disposed, regardless of how we exit
-                    defer {
-                        Task { await provider.dispose() }
-                    }
+                    var wasCancelled = false
+                    var sawMessageStop = false
+                    var lastTokenInfo: ChatTokenInfo?
+                    var cleanupHandle: ProviderConversationCleanupHandle?
+                    let shouldEagerlyFlushReasoning = Self.shouldEagerlyFlushReasoningSummaries(for: model)
 
-                    do {
-                        let providerStream = try await provider.streamMessage(aiMessage, model: model)
+                    // Loop through the partial stream
+                    streamLoop: for try await result in providerStream {
+                        if Task.isCancelled {
+                            wasCancelled = true
+                            break streamLoop
+                        }
 
-                        var wasCancelled = false
-                        var sawMessageStop = false
-                        var lastTokenInfo: ChatTokenInfo?
-                        var cleanupHandle: ProviderConversationCleanupHandle?
-                        let shouldEagerlyFlushReasoning = Self.shouldEagerlyFlushReasoningSummaries(for: model)
+                        if let activityOutput = Self.transportActivityOutput(for: result) {
+                            continuation.yield(activityOutput)
+                            continue streamLoop
+                        }
+                        if let diagnosticsOutput = Self.streamEndDiagnosticsOutput(for: result) {
+                            continuation.yield(diagnosticsOutput)
+                            continue streamLoop
+                        }
 
-                        // Loop through the partial stream
-                        streamLoop: for try await result in providerStream {
-                            // Check cancellation - use flag + break pattern to ensure cleanup
-                            // Note: Must check taskManager.isCancelled separately since await can't be used with ||
-                            let managerCancelled = await self.taskManager.isCancelled(taskId)
-                            if Task.isCancelled || managerCancelled {
-                                wasCancelled = true
-                                break streamLoop
-                            }
+                        var shouldYield = false
 
-                            if let activityOutput = Self.transportActivityOutput(for: result) {
-                                continuation.yield(activityOutput)
-                                continue streamLoop
-                            }
-                            if let diagnosticsOutput = Self.streamEndDiagnosticsOutput(for: result) {
-                                continuation.yield(diagnosticsOutput)
-                                continue streamLoop
-                            }
-
-                            var shouldYield = false
-
-                            if let text = result.text, !text.isEmpty {
-                                let yieldText = await self.taskManager.bufferChunk(
-                                    text,
-                                    for: taskId,
-                                    chunkSizeThreshold: self.chunkSizeThreshold,
-                                    timeThreshold: self.timeThreshold,
-                                    isReasoning: false,
-                                    promptTokens: result.promptTokens,
-                                    completionTokens: result.completionTokens,
-                                    cost: result.cost
-                                )
-                                shouldYield = shouldYield || yieldText
-                            }
-
-                            if let reasoning = result.reasoning, !reasoning.isEmpty {
-                                let yieldReasoning = await self.taskManager.bufferChunk(
-                                    reasoning,
-                                    for: taskId,
-                                    chunkSizeThreshold: self.chunkSizeThreshold,
-                                    timeThreshold: self.timeThreshold,
-                                    isReasoning: true,
-                                    promptTokens: result.promptTokens,
-                                    completionTokens: result.completionTokens,
-                                    cost: result.cost
-                                )
-                                shouldYield = shouldYield || yieldReasoning
-                                if shouldEagerlyFlushReasoning, Self.isLikelyReasoningSummaryChunk(reasoning) {
-                                    shouldYield = true
-                                }
-                            }
-
-                            if let resultCleanupHandle = Self.cleanupHandle(for: result, model: model) {
-                                cleanupHandle = resultCleanupHandle
-                            }
-
-                            // Track last known token info for final flush
-                            let chunkTokenInfo = ChatTokenInfo(
+                        if let text = result.text, !text.isEmpty {
+                            let yieldText = await self.taskManager.bufferChunk(
+                                text,
+                                for: taskId,
+                                chunkSizeThreshold: self.chunkSizeThreshold,
+                                timeThreshold: self.timeThreshold,
+                                isReasoning: false,
                                 promptTokens: result.promptTokens,
                                 completionTokens: result.completionTokens,
                                 cost: result.cost
                             )
-                            if result.promptTokens != nil || result.completionTokens != nil || result.cost != nil {
-                                lastTokenInfo = chunkTokenInfo
-                            }
+                            shouldYield = shouldYield || yieldText
+                        }
 
-                            let terminalOutcome = try Self.terminalOutcome(for: result)
-
-                            // Flush when the provider reports a terminal outcome or buffers are ready.
-                            if terminalOutcome != nil || shouldYield {
-                                let (combinedText, combinedReasoning, bufferedTokenInfo, _) = await self.taskManager.flushBuffer(for: taskId)
-                                if terminalOutcome == .completed { sawMessageStop = true }
-
-                                // Prefer buffered counts; fall back to this chunk's counts
-                                let tokenInfo = bufferedTokenInfo ?? chunkTokenInfo
-
-                                continuation.yield(
-                                    ChatStreamOutput(
-                                        text: combinedText,
-                                        reasoning: combinedReasoning.map(ReasoningTextFormatter.normalize),
-                                        tokens: tokenInfo,
-                                        terminalOutcome: terminalOutcome,
-                                        cleanupHandle: cleanupHandle
-                                    )
-                                )
-                                if terminalOutcome != nil {
-                                    break streamLoop
-                                }
+                        if let reasoning = result.reasoning, !reasoning.isEmpty {
+                            let yieldReasoning = await self.taskManager.bufferChunk(
+                                reasoning,
+                                for: taskId,
+                                chunkSizeThreshold: self.chunkSizeThreshold,
+                                timeThreshold: self.timeThreshold,
+                                isReasoning: true,
+                                promptTokens: result.promptTokens,
+                                completionTokens: result.completionTokens,
+                                cost: result.cost
+                            )
+                            shouldYield = shouldYield || yieldReasoning
+                            if shouldEagerlyFlushReasoning, Self.isLikelyReasoningSummaryChunk(reasoning) {
+                                shouldYield = true
                             }
                         }
 
-                        // Handle stream exit conditions
-                        if wasCancelled {
-                            // Clear any pending buffer without emitting
-                            _ = await self.taskManager.flushBuffer(for: taskId)
-                            continuation.finish(throwing: CancellationError())
-                        } else if !sawMessageStop {
-                            // Stream ended without message_stop - flush remaining content as non-final
-                            let (combinedText, combinedReasoning, bufferedTokenInfo, didHaveContent) = await self.taskManager.flushBuffer(for: taskId)
-                            if didHaveContent {
-                                let tokenInfo = bufferedTokenInfo ?? lastTokenInfo ?? ChatTokenInfo()
-                                continuation.yield(
-                                    ChatStreamOutput(
-                                        text: combinedText,
-                                        reasoning: combinedReasoning.map(ReasoningTextFormatter.normalize),
-                                        tokens: tokenInfo,
-                                        cleanupHandle: cleanupHandle
-                                    )
-                                )
-                            }
-                            continuation.finish()
-                        } else {
-                            // Normal completion - already emitted final chunk
-                            continuation.finish()
+                        if let resultCleanupHandle = Self.cleanupHandle(for: result, model: model) {
+                            cleanupHandle = resultCleanupHandle
                         }
 
-                    } catch {
-                        // Streaming error - provider disposal handled by defer
-                        throw error
+                        // Track last known token info for final flush
+                        let chunkTokenInfo = ChatTokenInfo(
+                            promptTokens: result.promptTokens,
+                            completionTokens: result.completionTokens,
+                            cost: result.cost
+                        )
+                        if result.promptTokens != nil || result.completionTokens != nil || result.cost != nil {
+                            lastTokenInfo = chunkTokenInfo
+                        }
+
+                        let terminalOutcome = try Self.terminalOutcome(for: result)
+
+                        // Flush when the provider reports a terminal outcome or buffers are ready.
+                        if terminalOutcome != nil || shouldYield {
+                            let (combinedText, combinedReasoning, bufferedTokenInfo, _) = await self.taskManager.flushBuffer(for: taskId)
+                            if terminalOutcome == .completed { sawMessageStop = true }
+
+                            // Prefer buffered counts; fall back to this chunk's counts
+                            let tokenInfo = bufferedTokenInfo ?? chunkTokenInfo
+
+                            continuation.yield(
+                                ChatStreamOutput(
+                                    text: combinedText,
+                                    reasoning: combinedReasoning.map(ReasoningTextFormatter.normalize),
+                                    tokens: tokenInfo,
+                                    terminalOutcome: terminalOutcome,
+                                    cleanupHandle: cleanupHandle
+                                )
+                            )
+                            if terminalOutcome != nil {
+                                break streamLoop
+                            }
+                        }
+                    }
+
+                    // Handle stream exit conditions
+                    if wasCancelled {
+                        // Clear any pending buffer without emitting
+                        _ = await self.taskManager.flushBuffer(for: taskId)
+                        continuation.finish(throwing: CancellationError())
+                    } else if !sawMessageStop {
+                        // Stream ended without message_stop - flush remaining content as non-final
+                        let (combinedText, combinedReasoning, bufferedTokenInfo, didHaveContent) = await self.taskManager.flushBuffer(for: taskId)
+                        if didHaveContent {
+                            let tokenInfo = bufferedTokenInfo ?? lastTokenInfo ?? ChatTokenInfo()
+                            continuation.yield(
+                                ChatStreamOutput(
+                                    text: combinedText,
+                                    reasoning: combinedReasoning.map(ReasoningTextFormatter.normalize),
+                                    tokens: tokenInfo,
+                                    cleanupHandle: cleanupHandle
+                                )
+                            )
+                        }
+                        continuation.finish()
+                    } else {
+                        // Normal completion - already emitted final chunk
+                        continuation.finish()
                     }
 
                 } catch {
-                    // Provider creation or streaming error
                     continuation.finish(throwing: error)
                 }
-            }
-
-            // Register the streamingTask so we can cancel it later
-            Task {
-                await self.taskManager.addTask(streamingTask, for: taskId)
+                await provider.dispose()
+            } catch {
+                // Provider creation or streaming error
+                continuation.finish(throwing: error)
             }
         }
 
@@ -623,7 +573,7 @@ public class AIQueriesService {
     }
 
     func testModelCompletion(model: AIModel, message: AIMessage, expectedText: String) async throws -> Bool {
-        let provider = try await providerPool.createProvider(for: model)
+        let provider = try await createProvider(model)
         defer {
             Task { await provider.dispose() }
         }

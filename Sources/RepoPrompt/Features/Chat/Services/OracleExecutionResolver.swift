@@ -583,3 +583,49 @@ struct OracleExecutionResolver {
         return preset
     }
 }
+
+extension OraclePromptConfiguration {
+    static func capture(chatPreset: ChatPreset, mode: OracleMode, activeConfig: PromptContextResolved, storedPrompts: [StoredPromptRecord], planningPrompt: String, chatPrompt: String, metaInstructionsForChat: [MetaInstruction]) -> Self {
+        let idsCandidate = activeConfig.storedPromptIds ?? chatPreset.storedPromptIds
+        let systemStoredPrompt: StoredPromptRecord? = if chatPreset.useStoredPromptsAsSystem ?? false,
+                                                         let ids = idsCandidate,
+                                                         ids.count == 1,
+                                                         let only = ids.first
+        {
+            storedPrompts.first(where: { $0.id == only })
+        } else {
+            nil
+        }
+        let systemPrompt: String
+        switch mode {
+        case .plan:
+            var prompt = planningPrompt
+            prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
+            prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
+            systemPrompt = prompt
+        case .chat, .review:
+            if let systemStoredPrompt {
+                var prompt = systemStoredPrompt.content
+                prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
+                prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
+                systemPrompt = prompt
+            } else {
+                systemPrompt = chatPrompt
+            }
+        }
+        let metaInstructions: [MetaInstruction] = if let ids = idsCandidate, !ids.isEmpty {
+            storedPrompts
+                .filter { ids.contains($0.id) && $0.id != systemStoredPrompt?.id }
+                .map { MetaInstruction(title: $0.title, content: $0.content) }
+        } else {
+            metaInstructionsForChat
+        }
+        return OraclePromptConfiguration(
+            chatPreset: chatPreset,
+            mode: mode,
+            promptContext: activeConfig,
+            systemPrompt: systemPrompt,
+            metaInstructions: metaInstructions
+        )
+    }
+}

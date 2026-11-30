@@ -720,12 +720,14 @@ class WindowState: ObservableObject {
             domainRuntime: MCPDomainRuntime,
             visibleAgentProviderResources: AgentRunProviderComposition,
             mcpTransport: MCPService,
+            aiQueriesServiceFactory: ((KeyManager) -> AIQueriesService)? = nil,
             visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
         ) {
             self.init(
                 contextBuilderProviderFactory: nil, loadStoredAPISettingsDataOnInit: false,
                 codexModelPollingService: .shared, automaticProviderModelDiscoveryEnabled: false,
-                domainRuntimeOverride: domainRuntime, visibleAgentProviderResources: visibleAgentProviderResources,
+                domainRuntimeOverride: domainRuntime, aiQueriesServiceFactory: aiQueriesServiceFactory,
+                visibleAgentProviderResources: visibleAgentProviderResources,
                 visibleClaudeControllerFactory: visibleClaudeControllerFactory, mcpTransport: mcpTransport
             )
         }
@@ -802,6 +804,7 @@ class WindowState: ObservableObject {
         automaticProviderModelDiscoveryEnabled: Bool = true,
         domainRuntimeOverride: MCPDomainRuntime?,
         keyManager injectedKeyManager: KeyManager? = nil,
+        aiQueriesServiceFactory: ((KeyManager) -> AIQueriesService)? = nil,
         agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil,
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
         visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
@@ -827,6 +830,7 @@ class WindowState: ObservableObject {
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
             keyManager: injectedKeyManager,
+            aiQueriesServiceFactory: aiQueriesServiceFactory,
             workspaceFileContextStore: injectedWorkspaceFileContextStore,
             storedPromptPersistence: storedPromptPersistence,
             loadStoredAPISettingsDataOnInit: loadStoredAPISettingsDataOnInit,

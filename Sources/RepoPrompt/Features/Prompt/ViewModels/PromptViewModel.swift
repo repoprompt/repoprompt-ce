@@ -449,7 +449,7 @@ class PromptViewModel: ObservableObject {
     }
 
     func mcpOracleIsProviderConfigured(for model: AIModel) -> Bool {
-        AgentOperationEligibility.AIOperation.oracle.eligibility(for: model, available: isProviderConfigured(for: model)).isEligible
+        apiSettingsViewModel?.oracleModelIsAvailable(model) ?? false
     }
 
     nonisolated static func mcpOraclePlanningModelErrorMessage(
@@ -1158,7 +1158,7 @@ class PromptViewModel: ObservableObject {
             gitDiffInclusionModeForChat = chatSettings.manualGitInclusion ?? chatSettings.gitInclusion
         } else {
             // Apply the preset's git inclusion value
-            let currentChatPreset = resolvedChatPreset(for: selectedChatPresetID ?? ChatPreset.BuiltIn.chat.id)
+            let currentChatPreset = Self.resolvedWorkspaceChatPreset(for: selectedChatPresetID ?? ChatPreset.BuiltIn.chat.id)
             let presetGitInclusion = currentChatPreset.gitInclusion ?? .none
             switch presetGitInclusion {
             case .none: gitDiffInclusionModeForChat = .none
@@ -2015,7 +2015,11 @@ class PromptViewModel: ObservableObject {
         """
     )
 
-    let architectPrompt = StoredPrompt(
+    var architectPrompt: StoredPrompt {
+        Self.defaultArchitectPrompt
+    }
+
+    static let defaultArchitectPrompt = StoredPrompt(
         id: UUID(uuidString: "8E81AAC2-79CE-4897-A59E-EFD81EEBB7E9")!,
         title: "[Architect]",
         content: """
@@ -2119,7 +2123,11 @@ class PromptViewModel: ObservableObject {
         """
     )
 
-    private let engineerPrompt = StoredPrompt(
+    private var engineerPrompt: StoredPrompt {
+        Self.defaultEngineerPrompt
+    }
+
+    static let defaultEngineerPrompt = StoredPrompt(
         id: UUID(uuidString: "4798D902-CC16-4B5B-8859-27CCF93151BC")!,
         title: "[Engineer]",
         content: """
@@ -2149,7 +2157,11 @@ class PromptViewModel: ObservableObject {
         """
     )
 
-    private let mcpPairProgramPrompt = StoredPrompt(
+    private var mcpPairProgramPrompt: StoredPrompt {
+        Self.defaultMcpPairProgramPrompt
+    }
+
+    static let defaultMcpPairProgramPrompt = StoredPrompt(
         id: UUID(uuidString: "A7E8F2C1-3D5B-4E9A-BC6D-8F2A7C9E1D3B")!,
         title: "[MCP: Pair Program]",
         content: """
@@ -2297,7 +2309,11 @@ class PromptViewModel: ObservableObject {
         """
     )
 
-    let reviewPrompt = StoredPrompt(
+    var reviewPrompt: StoredPrompt {
+        Self.defaultReviewPrompt
+    }
+
+    static let defaultReviewPrompt = StoredPrompt(
         id: UUID(uuidString: "D7F1B2E4-3C5A-6B8D-CF8E-1F5D0E2A4C6B")!,
         title: "[Review]",
         content: """
@@ -2343,7 +2359,11 @@ class PromptViewModel: ObservableObject {
         """
     )
 
-    private let mcpAgentPrompt = StoredPrompt(
+    private var mcpAgentPrompt: StoredPrompt {
+        Self.defaultMcpAgentPrompt
+    }
+
+    static let defaultMcpAgentPrompt = StoredPrompt(
         id: UUID(uuidString: "B5F9D8E2-4C6A-5F0B-AD7E-9F3B8D0E2C4A")!,
         title: "[MCP: Agent]",
         content: """
@@ -6115,12 +6135,12 @@ class PromptViewModel: ObservableObject {
 
     func currentChatPreset() -> ChatPreset {
         if let id = selectedChatPresetID {
-            return resolvedChatPreset(for: id)
+            return Self.resolvedWorkspaceChatPreset(for: id)
         }
         return ChatPreset.BuiltIn.chat
     }
 
-    private func resolvedChatPreset(for id: UUID) -> ChatPreset {
+    static func resolvedWorkspaceChatPreset(for id: UUID) -> ChatPreset {
         if let preset = ChatPresetManager.shared.preset(with: id) {
             return preset
         }
@@ -6240,7 +6260,7 @@ class PromptViewModel: ObservableObject {
 
     @MainActor
     func selectChatPreset(_ id: UUID) {
-        let preset = resolvedChatPreset(for: id)
+        let preset = Self.resolvedWorkspaceChatPreset(for: id)
         applyChatPreset(preset, using: id)
     }
 
@@ -6429,49 +6449,7 @@ class PromptViewModel: ObservableObject {
             throw ChatToolError.invalidParams("Chat Preset '\(chatPreset.name)' has no resolvable prompt context.")
         }
         let activeConfig = applyingGlobalCodeMapOverride(resolved)
-        let idsCandidate = activeConfig.storedPromptIds ?? chatPreset.storedPromptIds
-        let systemStoredPrompt: StoredPrompt? = if chatPreset.useStoredPromptsAsSystem ?? false,
-                                                   let ids = idsCandidate,
-                                                   ids.count == 1,
-                                                   let only = ids.first
-        {
-            storedPrompts.first(where: { $0.id == only })
-        } else {
-            nil
-        }
-        let systemPrompt: String
-        switch mode {
-        case .plan:
-            var prompt = customPlanningPrompt.isEmpty ? architectPrompt.content : customPlanningPrompt
-            prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-            prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
-            systemPrompt = prompt
-        case .chat, .review:
-            if let systemStoredPrompt {
-                var prompt = systemStoredPrompt.content
-                prompt += "\n\nYou may include one chat-name tag on its own line near the top: <chatName=\"Unique name describing user request\"/>"
-                prompt += "\n\nProvide your response in clean, well-formatted Markdown. Use proper headings, lists, code blocks, and other Markdown elements to make your response easy to read and understand. Do not emit machine-readable edit blocks."
-                systemPrompt = prompt
-            } else {
-                systemPrompt = getChatPrompt()
-            }
-        }
-        let metaInstructions: [MetaInstruction] = if let ids = activeConfig.storedPromptIds, !ids.isEmpty, systemStoredPrompt == nil {
-            storedPrompts
-                .filter { ids.contains($0.id) }
-                .map { MetaInstruction(title: $0.title, content: $0.content) }
-        } else if let systemStoredPrompt {
-            metaInstructionsForChat.filter { $0.title != systemStoredPrompt.title }
-        } else {
-            metaInstructionsForChat
-        }
-        return OraclePromptConfiguration(
-            chatPreset: chatPreset,
-            mode: mode,
-            promptContext: activeConfig,
-            systemPrompt: systemPrompt,
-            metaInstructions: metaInstructions
-        )
+        return OraclePromptConfiguration.capture(chatPreset: chatPreset, mode: mode, activeConfig: activeConfig, storedPrompts: storedPrompts, planningPrompt: customPlanningPrompt.isEmpty ? architectPrompt.content : customPlanningPrompt, chatPrompt: getChatPrompt(), metaInstructionsForChat: metaInstructionsForChat)
     }
 
     func packagePrompt(
@@ -6603,33 +6581,7 @@ class PromptViewModel: ObservableObject {
                 if requiresSelectedFileContent {
                     try PromptSelectedFileContentRequirement.validate(preAssembly, config: activeConfig)
                 }
-                let (_, codeEntries) = PromptPackagingService.partitionPromptEntriesForGitDiff(
-                    preAssembly.entries
-                )
-                let partitionedBlocks = PromptPackagingService.generatePartitionedFileBlocks(
-                    codeEntries,
-                    filePathDisplay: filePathDisplay,
-                    codemapPresentation: preAssembly.codemapPresentation,
-                    displayPathResolver: { entry in
-                        preAssembly.displayPath(for: entry)
-                    }
-                )
-                let fileTreeString = PromptPackagingService.combinedFileMapContent(
-                    fileTreeContent: preAssembly.fileTreeContent,
-                    codemapBlocks: partitionedBlocks.codemapBlocks
-                ) ?? ""
-                let message = PromptPackagingService.buildAIMessage(
-                    systemPrompt: systemPrompt,
-                    metaInstructions: metaForThisChat,
-                    fileTree: fileTreeString,
-                    fileContents: partitionedBlocks.contentBlocks,
-                    gitDiff: preAssembly.gitDiff,
-                    conversation: conversation,
-                    temperature: temperature,
-                    promptSectionsOrder: self.promptSectionsOrder,
-                    disabledPromptSections: self.disabledPromptSections,
-                    duplicateUserInstructionsAtTop: self.duplicateUserInstructionsAtTop
-                )
+                let message = OraclePromptPackaging.message(from: preAssembly, filePathDisplay: filePathDisplay, systemPrompt: systemPrompt, metaInstructions: metaForThisChat, conversation: conversation, temperature: temperature, order: self.promptSectionsOrder, disabled: self.disabledPromptSections, duplicateUserInstructions: self.duplicateUserInstructionsAtTop)
                 return (message, preAssembly)
             }
         } catch {
@@ -6661,7 +6613,11 @@ class PromptViewModel: ObservableObject {
     }
 
     func getChatPrompt() -> String {
-        if fileManager.visibleRootFolders.isEmpty {
+        Self.chatPrompt(hasRoots: !fileManager.visibleRootFolders.isEmpty)
+    }
+
+    static func chatPrompt(hasRoots: Bool) -> String {
+        if !hasRoots {
             return """
             Answer clearly and directly. Format every response in markdown.
 
@@ -6723,52 +6679,7 @@ class PromptViewModel: ObservableObject {
     /// This is more stable than checking array membership, which can fail when enum definitions change.
     @MainActor
     private func isProviderConfigured(for model: AIModel) -> Bool {
-        guard let api = apiSettingsViewModel else { return false }
-
-        switch model.providerType {
-        case .anthropic:
-            return api.isAnthropicKeyValid
-        case .openAI:
-            return api.isOpenAIKeyValid
-        case .gemini:
-            return api.isGeminiKeyValid
-        case .azure:
-            return api.isAzureKeyValid
-        case .openRouter:
-            return api.isOpenRouterKeyValid
-        case .ollama:
-            return api.isOllamaURLValid && api.isOllamaModelValid
-        case .deepseek:
-            return api.isDeepSeekKeyValid
-        case .fireworks:
-            return api.isFireworksKeyValid
-        case .customProvider:
-            return api.isCustomProviderValid
-        case .grok:
-            return api.isGrokKeyValid
-        case .groq:
-            return api.isGroqKeyValid
-        case .zAI:
-            return api.isZaiKeyValid
-        case .claudeCode:
-            if let backendID = ClaudeCodeAIModelCatalog.compatibleBackendID(for: model) {
-                return api.compatibleBackendIsActive(backendID)
-            }
-            return api.isClaudeCodeConnected
-        case .codex:
-            return api.isCodexConnected
-        case .openCode:
-            return api.isOpenCodeConnected
-        case .cursor:
-            return api.isCursorConnected
-        case .grokBuild:
-            return api.isGrokBuildConnected
-        case .antigravity:
-            return AntigravityCLILocator.installedCommand() != nil
-                && ACPAIModelCatalog.antigravityModelOption(for: model.modelName) != nil
-        case .devin:
-            return DevinRuntimeLocator.isInstalledSync()
-        }
+        apiSettingsViewModel?.isProviderConfigured(for: model) ?? false
     }
 
     /// Checks if a stored model rawValue is safe to preserve as a preference.
@@ -7319,6 +7230,7 @@ extension PromptViewModel {
             sessionID: sessionID,
             bindings: bindings,
             base: effectiveBase,
+            selectedRootPath: gitViewModel.selectedRootFolder?.standardizedFullPath,
             store: workspaceFileContextStore
         )
     }
@@ -7658,39 +7570,17 @@ extension PromptViewModel {
 
     /// Build a resolved config from a ChatPreset when it does not reference a CopyPreset.
     func resolvedPromptContext(from chatPreset: ChatPreset) -> PromptContextResolved? {
-        // Synthesize from ChatPreset fields, using current UI defaults as fallback
-        let isManualChatPreset = (chatPreset.id == ChatPreset.BuiltIn.manual.id)
-        let resolvedGit: GitInclusion = if let gi = chatPreset.gitInclusion {
-            gi
-        } else if isManualChatPreset {
-            switch gitDiffInclusionModeForChat {
-            case .none:
-                .none
-            case .selectedFiles:
-                .selected
-            case .all:
-                .complete
-            }
-        } else {
-            switch gitDiffInclusionModeForChat {
-            case .none:
-                .none
-            case .selectedFiles:
-                .selected
-            case .all:
-                .complete
-            }
+        let git: GitInclusion = switch gitDiffInclusionModeForChat {
+        case .none: .none
+        case .selectedFiles: .selected
+        case .all: .complete
         }
-
-        return PromptContextResolved(
-            includeFiles: true,
-            includeUserPrompt: true,
-            includeMetaPrompts: true,
-            includeFileTree: true,
-            fileTreeMode: chatPreset.fileTreeMode ?? fileTreeOptionForChat,
-            codeMapUsage: codeMapsGloballyDisabled ? .none : (chatPreset.codeMapUsage ?? codeMapUsageForChat),
-            gitInclusion: resolvedGit,
-            storedPromptIds: chatPreset.storedPromptIds
+        return OraclePromptPackaging.resolvedContext(
+            preset: chatPreset,
+            tree: fileTreeOptionForChat,
+            codeMaps: codeMapUsageForChat,
+            codeMapsDisabled: codeMapsGloballyDisabled,
+            git: git
         )
     }
 

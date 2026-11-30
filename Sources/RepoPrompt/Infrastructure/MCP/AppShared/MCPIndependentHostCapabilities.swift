@@ -3,6 +3,8 @@ import RepoPromptDomainRuntime
 enum MCPIndependentHostCapabilities {
     enum HostTool: String, CaseIterable {
         case git
+        case askOracle = "ask_oracle"
+        case oracleChatLog = "oracle_chat_log"
         case applyEdits = "apply_edits"
         case askUser = "ask_user"
         case agentSelf = "self_compact"

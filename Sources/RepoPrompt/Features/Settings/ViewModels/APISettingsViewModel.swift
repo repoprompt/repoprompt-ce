@@ -1132,7 +1132,7 @@ public class APISettingsViewModel: ObservableObject {
         await updateAvailableModels()
     }
 
-    private let aiQueriesService: AIQueriesService
+    let aiQueriesService: AIQueriesService
     private let keyManager: KeyManager
     private let cursorModelPollingService: CursorACPModelPollingService
     private let antigravityRuntimeInstalledProvider: @MainActor () -> Bool
@@ -4544,5 +4544,58 @@ extension APISettingsViewModel {
             codexConnected: isCodexConnected,
             cursorConnected: isCursorConnected
         )
+    }
+}
+
+extension APISettingsViewModel {
+    func oracleModelIsAvailable(_ model: AIModel) -> Bool {
+        AgentOperationEligibility.AIOperation.oracle.eligibility(for: model, available: isProviderConfigured(for: model)).isEligible
+    }
+
+    func isProviderConfigured(for model: AIModel) -> Bool {
+        switch model.providerType {
+        case .anthropic:
+            return isAnthropicKeyValid
+        case .openAI:
+            return isOpenAIKeyValid
+        case .gemini:
+            return isGeminiKeyValid
+        case .azure:
+            return isAzureKeyValid
+        case .openRouter:
+            return isOpenRouterKeyValid
+        case .ollama:
+            return isOllamaURLValid && isOllamaModelValid
+        case .deepseek:
+            return isDeepSeekKeyValid
+        case .fireworks:
+            return isFireworksKeyValid
+        case .customProvider:
+            return isCustomProviderValid
+        case .grok:
+            return isGrokKeyValid
+        case .groq:
+            return isGroqKeyValid
+        case .zAI:
+            return isZaiKeyValid
+        case .claudeCode:
+            if let backendID = ClaudeCodeAIModelCatalog.compatibleBackendID(for: model) {
+                return compatibleBackendIsActive(backendID)
+            }
+            return isClaudeCodeConnected
+        case .codex:
+            return isCodexConnected
+        case .openCode:
+            return isOpenCodeConnected
+        case .cursor:
+            return isCursorConnected
+        case .grokBuild:
+            return isGrokBuildConnected
+        case .antigravity:
+            return AntigravityCLILocator.installedCommand() != nil
+                && ACPAIModelCatalog.antigravityModelOption(for: model.modelName) != nil
+        case .devin:
+            return DevinRuntimeLocator.isInstalledSync()
+        }
     }
 }

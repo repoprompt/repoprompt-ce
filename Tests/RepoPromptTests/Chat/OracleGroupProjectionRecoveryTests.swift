@@ -45,7 +45,7 @@ final class OracleGroupProjectionRecoveryTests: XCTestCase {
             let descriptor = try OracleGroupDescriptor(size: models.count)
             let members = try models.enumerated().map { index, model in
                 let id = UUID()
-                let name = OracleViewModel.oracleProjectionName(base: "History", laneIndex: index)
+                let name = OracleConversationExecution.oracleProjectionName(base: "History", laneIndex: index)
                 return try OracleGroupMember(
                     laneID: OracleLaneID(index: index),
                     memberID: OracleMemberID(rawValue: id),
@@ -113,10 +113,10 @@ final class OracleGroupProjectionRecoveryTests: XCTestCase {
                 messages: [StoredMessage(isUser: false, rawText: "Previous answer", sequenceIndex: 0)],
                 shortID: primary.publicChatID
             )]
-            let context = OracleViewModel.OracleSendTabContext(
+            let context = OracleSendTabContext(
                 tabID: tab.id,
                 workspaceID: workspace.id,
-                packaging: OracleViewModel.OracleSendPackagingContext(
+                packaging: OracleSendPackagingContext(
                     sourceTabID: tab.id,
                     sourceWorkspaceID: workspace.id,
                     sourceSelectionRevision: 0,

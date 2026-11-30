@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import MCP
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
@@ -1328,7 +1329,8 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
     @MainActor
     func testCanonicalCarrierAdmissionAndWorktreePreparationNormalizeWhitespaceAndDuplicateRepoPaths() async throws {
-        let fixture = try await makeVisibleHostPreparationFixture { root in
+        let oracle = ControlledHostOracleTransport()
+        let fixture = try await makeVisibleHostPreparationFixture(oracle: oracle) { root in
             ["   ", "file:///ignored/repo", "  \(root.path)  ", root.path]
         }
         let sessionID = UUID()
@@ -1422,7 +1424,96 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             ).first
         )
 
+        // The same retained visible host can admit an Oracle on its exact roots. Closing the
+        // presenter settings owner leaves the host lease in force until execution retires.
+        let connectionID = try XCTUnwrap(metadata.connectionID)
+        let runID = try XCTUnwrap(session.runID)
+        var tabContext = try XCTUnwrap(host.route.runRouteBindings.tabContextByConnectionID[connectionID])
+        fixture.apiSettings.isOpenAIKeyValid = true
+        let ask = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.askOracle, metadata: .init(connectionID: connectionID, clientName: nil, windowID: host.routeID, invocationID: UUID()))
+        let request: [String: Value] = ["message": .string("Hold Oracle across workspace switch"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])]
+        let accepted = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
+        defer { accepted.cancel() }
+        try await AsyncTestWait.waitUntil("visible host stream is open") { await oracle.isWaitingForSwitch }
+        fixture.apiSettings.prepareForWindowClose()
+        await oracle.finishSwitch()
+        let answer = try await accepted.value
+        XCTAssertEqual(answer.objectValue?["response"], .string("Workspace A"))
+        func assertRevoked(_ reason: String, beforeLateResponse: () async throws -> Void) async throws {
+            let rejected = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
+            defer { rejected.cancel() }
+            try await AsyncTestWait.waitUntil("Oracle has started before " + reason) { await oracle.isWaitingForSwitch }
+            try await beforeLateResponse()
+            await oracle.finishSwitch()
+            do {
+                _ = try await rejected.value
+                XCTFail("Revocation must fence an in-flight Oracle: " + reason)
+            } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
+        }
+        func setCanonicalPaths(_ paths: [String]) async throws {
+            let current = await fixture.authority.canonicalWorkspaceSnapshot(canonicalWorkspace.id)
+            let snapshot = try XCTUnwrap(current)
+            var document = canonicalWorkspace
+            document.repoPaths = paths
+            let receipt = try await fixture.authority.save(
+                document,
+                fileURL: fixture.workspaceURL,
+                expectedWorkspaceRevision: snapshot.revisions.workingRevision,
+                expectedContentDigest: snapshot.document.contentDigest
+            )
+            XCTAssertEqual(receipt.disposition, .applied)
+        }
+        try await assertRevoked("canonical roots removed") { try await setCanonicalPaths([]) }
+        try await setCanonicalPaths(canonicalWorkspace.repoPaths)
+        try await assertRevoked("same-ID writer replaced") {
+            let successor = host.scope.makeSession(tabID: canonicalTab.id)
+            successor.installPersistentSessionBinding(.init(tabID: canonicalTab.id, sessionID: sessionID, workspaceID: canonicalWorkspace.id))
+            successor.installRunID(runID)
+            host.scope.replaceSessions([canonicalTab.id: successor])
+        }
+        host.scope.replaceSessions([canonicalTab.id: session])
+        let restored = try host.scope.admit(session: session, expectedWorkspaceID: canonicalWorkspace.id)
+        tabContext.modelWriterAtBinding = .captured(restored.identity)
+        host.route.runRouteBindings.tabContextByConnectionID[connectionID] = tabContext
+        host.route.publishBinding(connectionID: connectionID, context: tabContext)
+        await host.route.settleRoutingPublications()
+        try await assertRevoked("catalog retired") {
+            let handle = try XCTUnwrap(host.route.catalogHandle)
+            await host.route.unregisterCatalog(handle)
+            // A silent stream has to observe revocation without a final provider chunk.
+            try await AsyncTestWait.waitUntil("revoked provider stream was cancelled", timeout: 6) { await oracle.abortedStreams > 0 }
+        }
+        let data = ChatDataService(workspaceStorageDirectory: fixture.runtime.configuration.workspaceStorageDirectory)
+        let files = try await data.chatSessionFiles(for: canonicalWorkspace)
+        XCTAssertEqual(files.count, 1, "Only the originally admitted successful chat may be published")
         await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testOracleHistoryPublicationRequiresCurrentWriterAndUnchangedTranscript() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspace = WorkspaceModel(name: "Oracle commit", repoPaths: [], customStoragePath: directory)
+        let data = ChatDataService(workspaceStorageDirectory: directory)
+        let session = ChatSession(workspaceID: workspace.id, composeTabID: UUID())
+        do {
+            _ = try await data.saveOracleSession(session, for: workspace) { throw MCPFileToolAuthorityFailure.superseded }
+            XCTFail("Revocation after encoding must discard the staged transcript")
+        } catch MCPFileToolAuthorityFailure.superseded {}
+        let empty = try await data.chatSessionFiles(for: workspace)
+        XCTAssertTrue(empty.isEmpty)
+        let original = try await data.saveOracleSession(session, for: workspace) {}
+        var successor = original
+        successor.name = "Current transcript"
+        _ = try await data.saveOracleSession(successor, for: workspace) {}
+        do {
+            _ = try await data.saveOracleSession(original, for: workspace) {}
+            XCTFail("An older transcript cannot overwrite a concurrent save")
+        } catch let error as ChatToolError {
+            XCTAssertTrue(error.localizedDescription.contains("changed"))
+        }
+        let final = try await data.oracleSession(id: session.id, workspace: workspace)
+        XCTAssertEqual(final?.name, "Current transcript")
     }
 
     @MainActor
@@ -1528,6 +1619,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     @MainActor
     private func makeVisibleHostPreparationFixture(
         activeSessionID: UUID? = nil,
+        oracle: ControlledHostOracleTransport? = nil,
         repoPaths: ((URL) -> [String])? = nil
     ) async throws -> VisibleHostPreparationFixture {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VisibleHost-\(UUID())")
@@ -1568,7 +1660,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let owner = activations.receiveWorkspaceSwitchNotification(workspace)
         let keys = KeyManager()
         let apiSettings = APISettingsViewModel(
-            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+            aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: oracle.map { probe in { @Sendable in await probe.send($0, model: $1) } }), keyManager: keys, loadStoredDataOnInit: false
         )
         let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
         let resources = AgentHostWorkspaceResources(files: files, contexts: runtime.contextStore)

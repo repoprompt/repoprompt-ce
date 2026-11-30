@@ -87,6 +87,7 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
             OracleLaneResult(laneIndex: 0, chatID: "primary", providerID: nil, modelID: "primary-model", status: .completed, response: "87"),
             OracleLaneResult(laneIndex: 1, chatID: "sibling", providerID: nil, modelID: "sibling-model", status: .cancelled, error: .init(code: "cancelled", message: "Owner cancelled"))
         ])
+        XCTAssertNil(session.runID, "Settlement must use the captured writer and terminal run attempt")
         let failedPayload = session.items.first?.toolResultJSON
         try callbacks.settled(OracleGroupResult(groupID: OracleGroupID(rawValue: UUID()), status: result.status, oracleResults: result.oracleResults), turn, nil)
         XCTAssertEqual(session.items.first?.toolResultJSON, failedPayload, "Wrong group has no row authority")

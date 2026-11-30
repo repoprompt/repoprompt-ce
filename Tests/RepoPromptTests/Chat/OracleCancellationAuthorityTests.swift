@@ -1039,12 +1039,12 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         )
     }
 
-    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: tabID,
             workspaceID: workspaceID,
             activationPolicy: .foregroundWhenActive,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: workspaceID,
                 sourceSelectionRevision: 0,

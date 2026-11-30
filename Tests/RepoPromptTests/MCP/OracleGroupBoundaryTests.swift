@@ -717,7 +717,7 @@ import XCTest
             )
             let recorder = OracleRebindRecorder()
             let sendRecorder = OracleSendArgsRecorder()
-            let service = MCPOracleToolService(
+            let service = MCPPhysicalOracleToolService(
                 askOracleToolName: "ask_oracle",
                 oracleSendToolName: "oracle_send",
                 oracleChatLogToolName: "oracle_chat_log",
@@ -920,7 +920,7 @@ import XCTest
     private struct OracleSendBoundaryFixture {
         let window: WindowState
         let context: MCPTabContextSnapshot
-        let service: MCPOracleToolService
+        let service: MCPPhysicalOracleToolService
         let invocationContext: ToolInvocationContext
         let rebindRecorder: OracleRebindRecorder
         let sendRecorder: OracleSendArgsRecorder

@@ -10,6 +10,73 @@ import XCTest
 
 @MainActor
 final class OraclePresetExecutionTests: XCTestCase {
+    func testCompleteDiffUsesCapturedAdmittedRootAcrossMultiRootWorkspaces() async throws {
+        let repositories = try ReviewGitRepositoryFixture()
+        defer { repositories.cleanup() }
+        let first = try repositories.makeRepository(named: "A", files: ["a.md": "base\n"])
+        let second = try repositories.makeRepository(named: "B", files: ["b.md": "base\n"])
+        try repositories.write("only-change-in-A\n", to: "a.md", at: first)
+        try repositories.write("only-change-in-B\n", to: "b.md", at: second)
+        let plain = repositories.sandbox.appendingPathComponent("plain")
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        for leading in [first, plain] {
+            let store = WorkspaceFileContextStore()
+            let paths = [leading.path, second.path]
+            for path in paths {
+                _ = try await store.loadRoot(path: path)
+            }
+            let tabID = UUID(), workspaceID = UUID()
+            let git = await FrozenPromptGitReviewContext.make(
+                workspaceID: workspaceID, workspaceDirectoryPath: repositories.sandbox.path,
+                workspaceRootPaths: paths, tabID: tabID, sessionID: nil, bindings: [], base: "HEAD",
+                selectedRootPath: second.path, store: store
+            )
+            let source = OracleSendPackagingContext(sourceTabID: tabID, sourceWorkspaceID: workspaceID, sourceSelectionRevision: 0, sourceAgentSessionID: nil, sourceAgentRunID: nil, promptText: "", selection: StoredSelection(), lookupContext: .visibleWorkspace, reviewGitContext: git, provenance: .direct)
+            let preset = ChatPreset(name: "Complete", mode: .chat, gitInclusion: .complete)
+            let configuration = try OraclePromptPackaging.configuration(preset: preset, mode: .chat, workspace: WorkspaceModel(id: workspaceID, name: "Diff", repoPaths: paths), chatSelection: [])
+            let payload = try await OraclePromptPackaging.package(configuration, source: source, store: store, conversation: [.init(role: .user, content: "review")])
+            let diff = try XCTUnwrap(payload.gitDiff)
+            XCTAssertTrue(diff.contains("only-change-in-B"), diff)
+            XCTAssertFalse(diff.contains("only-change-in-A"), diff)
+        }
+    }
+
+    func testIndependentProviderPayloadUsesChatSelectionAndExplicitPresetPrecedence() async throws {
+        let copy = PromptViewModel.defaultEngineerPrompt
+        let chat = PromptViewModel.defaultArchitectPrompt
+        let explicit = PromptViewModel.defaultReviewPrompt
+        let tab = ComposeTabState(selectedMetaPromptIDs: [copy.id])
+        var workspace = WorkspaceModel(name: "Chat instructions", repoPaths: [])
+        workspace.composeTabs = [tab]
+        workspace.chatPresetId = ChatPreset.BuiltIn.manual.id
+        let preferences = GlobalSettingsStore.shared
+        let previous = preferences.chatSettings(for: workspace.id)
+        var settings = previous
+        settings.manualSelectedPromptIDs = [chat.id]
+        preferences.updateChatSettings(settings, commit: false)
+        defer { preferences.updateChatSettings(previous, commit: false) }
+        let store = WorkspaceFileContextStore()
+        let source = OracleSendPackagingContext(sourceTabID: tab.id, sourceWorkspaceID: workspace.id, sourceSelectionRevision: 0, sourceAgentSessionID: nil, sourceAgentRunID: nil, promptText: "", selection: StoredSelection(), lookupContext: .visibleWorkspace, reviewGitContext: .automaticOnly(), provenance: .direct)
+        var preset = ChatPreset(name: "Fallback", mode: .chat)
+        func payload(_ ids: [UUID]?) async throws -> AIMessage {
+            let config = try OraclePromptPackaging.configuration(preset: preset, mode: .chat, workspace: workspace, chatSelection: ids)
+            return try await OraclePromptPackaging.package(config, source: source, store: store, conversation: [.init(role: .user, content: "hello")])
+        }
+        for selection in [nil, [chat.id]] as [[UUID]?] {
+            let message = try await payload(selection)
+            XCTAssertTrue(message.metaPromptsXML.contains(chat.content))
+            XCTAssertFalse(message.metaPromptsXML.contains(copy.content))
+        }
+        preset.storedPromptIds = [explicit.id]
+        let mapped = try await payload([chat.id])
+        XCTAssertTrue(mapped.metaPromptsXML.contains(explicit.content))
+        XCTAssertFalse(mapped.metaPromptsXML.contains(chat.content))
+        preset.useStoredPromptsAsSystem = true
+        let system = try await payload([chat.id])
+        XCTAssertTrue(system.systemPrompt.contains(explicit.content))
+        XCTAssertTrue(system.metaPrompts.isEmpty)
+    }
+
     func testBackgroundFlatSchemaSurvivesCanonicalCallerProjection() async throws {
         let canonical = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.askOracle))
         var schema = try XCTUnwrap(canonical.inputSchema.objectValue)
@@ -1046,12 +1113,12 @@ final class OraclePresetExecutionTests: XCTestCase {
         return try XCTUnwrap(store.loadModelPresets().modelPresets.first)
     }
 
-    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: tabID,
             workspaceID: workspaceID,
             activationPolicy: .background,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: workspaceID,
                 sourceSelectionRevision: 0,
@@ -1280,11 +1347,11 @@ final class OracleSelectedFileContentRequirementTests: XCTestCase {
                 .review: ChatPreset.BuiltIn.review
             ]
         )
-        let tabContext = OracleViewModel.OracleSendTabContext(
+        let tabContext = OracleSendTabContext(
             tabID: fixture.tabID,
             workspaceID: fixture.workspaceID,
             activationPolicy: .background,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: fixture.tabID,
                 sourceWorkspaceID: fixture.workspaceID,
                 sourceSelectionRevision: 0,

@@ -350,6 +350,7 @@ final class OracleBackgroundInvocationRegistry {
         runID: UUID,
         invocationID: UUID,
         admissionIsCurrent: @escaping @MainActor () -> Bool,
+        settled: @escaping @MainActor @Sendable () -> Void = {},
         operation: @escaping @MainActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
         guard !isShuttingDown, admissionIsCurrent() else { throw RegistryError.staleOwner }
@@ -366,6 +367,7 @@ final class OracleBackgroundInvocationRegistry {
         state.liveInvocationIDs.insert(invocationID)
         // No inherited MCP task-local authority or request cancellation lifetime.
         let worker = Task.detached { @MainActor in
+            defer { settled() }
             do {
                 try await operation(job)
                 await self.finish(job, error: nil)

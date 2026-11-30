@@ -103,6 +103,8 @@ extension MCPHostRouteResources {
                 switch tool {
                 case .manageSelection:
                     return try await host.executeHostSelection(args: args, invocation: invocation)
+                case .askOracle, .oracleChatLog:
+                    return try await host.executeHostOracle(name: name, args: args, invocation: invocation)
                 case .git:
                     return try await host.executeHostGit(args, invocation: invocation)
                 case .applyEdits:

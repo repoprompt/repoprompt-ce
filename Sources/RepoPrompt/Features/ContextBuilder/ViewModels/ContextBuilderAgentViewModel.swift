@@ -5002,7 +5002,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             )
             artifactReservation = frozenPack.reservation
             try requireCurrentOracleRun(session: session, generation: generation)
-            let packaging = OracleViewModel.OracleSendPackagingContext(
+            let packaging = OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: originWorkspaceID,
                 sourceSelectionRevision: workspaceManager?.selectionRevisionForMCP(
@@ -5018,7 +5018,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 prebuiltAIMessage: frozenPack.message,
                 provenance: .direct
             )
-            let tabContext = OracleViewModel.OracleSendTabContext(
+            let tabContext = OracleSendTabContext(
                 tabID: tabID,
                 workspaceID: originWorkspaceID,
                 agentModeSessionID: agentModeSessionID,
@@ -5323,7 +5323,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 selectionOverride: selection,
                 lookupContextOverride: lookupContext,
                 overrideAIMessage: aiMessage,
-                completionPolicy: .contextBuilderStrict,
+                completionPolicy: .providerCompleted,
                 onProgress: { [weak self] text, reasoning in
                     guard let self,
                           let session = sessions[tabID],
@@ -5486,7 +5486,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     finalReviewAuthorization: finalReviewAuthorization,
                     agentModeSessionID: agentModeSessionID,
                     agentModeRunID: agentModeRunID,
-                    completionPolicy: .contextBuilderStrict,
+                    completionPolicy: .providerCompleted,
                     onProgress: { [weak self] text, reasoning in
                         guard let self, let session = sessions[tabID], session.isBackgroundPlanGenerating else { return }
                         session.backgroundPlanResponseText = text
@@ -6206,7 +6206,7 @@ extension ContextBuilderAgentViewModel.TabSession {
         let primaryResult = groupReply.result.primary
         let errors = groupReply.orderedResults.compactMap { result in
             result.error.map {
-                "\(OracleViewModel.oracleLabel(laneIndex: result.laneIndex)) \(result.status.rawValue): \($0.message)"
+                "\(OracleConversationExecution.oracleLabel(laneIndex: result.laneIndex)) \(result.status.rawValue): \($0.message)"
             }
         }
         let reply = ChatSendReply(

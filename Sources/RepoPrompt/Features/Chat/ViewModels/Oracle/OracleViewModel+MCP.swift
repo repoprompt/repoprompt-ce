@@ -15,139 +15,6 @@ extension OracleViewModel {
         return formatter
     }()
 
-    enum OracleSendActivationPolicy: Equatable {
-        case foregroundWhenActive
-        case background
-    }
-
-    enum OracleSendPackagingProvenance: Equatable {
-        case direct
-        case delegated(delegationID: UUID)
-    }
-
-    /// Immutable prompt-packaging inputs. These may be source-owned by a launching tab while
-    /// `OracleSendTabContext` remains owned by the exact child conversation/session/run.
-    struct OracleSendPackagingContext {
-        let sourceTabID: UUID
-        let sourceWorkspaceID: UUID?
-        let sourceSelectionRevision: UInt64
-        let sourceAgentSessionID: UUID?
-        let sourceAgentRunID: UUID?
-        let promptText: String
-        let selection: StoredSelection
-        let lookupContext: WorkspaceLookupContext?
-        let reviewGitContext: FrozenPromptGitReviewContext
-        let prebuiltAIMessage: AIMessage?
-        let provenance: OracleSendPackagingProvenance
-
-        init(
-            sourceTabID: UUID,
-            sourceWorkspaceID: UUID?,
-            sourceSelectionRevision: UInt64,
-            sourceAgentSessionID: UUID?,
-            sourceAgentRunID: UUID?,
-            promptText: String,
-            selection: StoredSelection,
-            lookupContext: WorkspaceLookupContext?,
-            reviewGitContext: FrozenPromptGitReviewContext,
-            prebuiltAIMessage: AIMessage? = nil,
-            provenance: OracleSendPackagingProvenance
-        ) {
-            self.sourceTabID = sourceTabID
-            self.sourceWorkspaceID = sourceWorkspaceID
-            self.sourceSelectionRevision = sourceSelectionRevision
-            self.sourceAgentSessionID = sourceAgentSessionID
-            self.sourceAgentRunID = sourceAgentRunID
-            self.promptText = promptText
-            self.selection = selection
-            self.lookupContext = lookupContext
-            self.reviewGitContext = reviewGitContext
-            self.prebuiltAIMessage = prebuiltAIMessage
-            self.provenance = provenance
-        }
-
-        init(delegated context: DelegatedAgentRunOracleReviewContext) throws {
-            if let reason = context.unavailableReason {
-                throw reason
-            }
-            guard let source = context.capturedSource else {
-                throw AgentRunOracleReviewUnavailableReason.sourceCaptureFailed(
-                    "The immutable launch snapshot is unavailable."
-                )
-            }
-            let artifactDelegation = SelectedGitArtifactDelegation(
-                delegationID: source.delegationID,
-                sourceWorkspaceID: source.workspaceID,
-                sourceTabID: source.sourceTabID,
-                sourceAgentSessionID: source.sourceAgentSessionID,
-                sourceAgentRunID: source.sourceAgentRunID,
-                targetWorkspaceID: context.target.workspaceID,
-                targetTabID: context.target.tabID,
-                targetAgentSessionID: context.target.agentSessionID,
-                targetAgentRunID: context.targetRunID,
-                exactSelectedArtifactPaths: Set(source.exactSelectedIdentities),
-                targetBoundCheckouts: context.target.boundCheckouts
-            )
-            let delegatedReviewContext = FrozenPromptGitReviewContext(
-                artifactCapability: source.reviewGitContext.artifactCapability?.delegated(artifactDelegation),
-                artifactDelegationConsumer: SelectedGitArtifactDelegationConsumer(
-                    workspaceID: context.target.workspaceID,
-                    tabID: context.target.tabID,
-                    agentSessionID: context.target.agentSessionID,
-                    agentRunID: context.targetRunID,
-                    boundCheckouts: context.target.boundCheckouts
-                ),
-                compareIntent: source.reviewGitContext.compareIntent,
-                displayContext: source.reviewGitContext.displayContext
-            )
-            self.init(
-                sourceTabID: source.sourceTabID,
-                sourceWorkspaceID: source.workspaceID,
-                sourceSelectionRevision: source.sourceSelectionRevision,
-                sourceAgentSessionID: source.sourceAgentSessionID,
-                sourceAgentRunID: source.sourceAgentRunID,
-                promptText: source.promptText,
-                selection: source.selection,
-                lookupContext: source.lookupContext,
-                reviewGitContext: delegatedReviewContext,
-                provenance: .delegated(delegationID: source.delegationID)
-            )
-        }
-    }
-
-    struct OracleSendTabContext {
-        /// Conversation ownership. Never substitute packaging source identity here.
-        let tabID: UUID
-        let workspaceID: UUID?
-        let origin: OracleSendOrigin
-        let agentModeSessionID: UUID?
-        let agentModeRunID: UUID?
-        let activationPolicy: OracleSendActivationPolicy
-        let packaging: OracleSendPackagingContext
-        let attachments: [OracleAttachment]
-        var toolSettlement: OracleToolSettlementCallbacks?
-
-        init(
-            tabID: UUID,
-            workspaceID: UUID? = nil,
-            origin: OracleSendOrigin = .compatibility,
-            agentModeSessionID: UUID? = nil,
-            agentModeRunID: UUID? = nil,
-            activationPolicy: OracleSendActivationPolicy = .foregroundWhenActive,
-            packaging: OracleSendPackagingContext,
-            attachments: [OracleAttachment] = []
-        ) {
-            self.tabID = tabID
-            self.workspaceID = workspaceID
-            self.origin = origin
-            self.agentModeSessionID = agentModeSessionID
-            self.agentModeRunID = agentModeRunID
-            self.activationPolicy = activationPolicy
-            self.packaging = packaging
-            self.attachments = attachments
-        }
-    }
-
     @MainActor
     func resolveOracleStartExecution(
         mode: String,
@@ -321,13 +188,13 @@ extension OracleViewModel {
         guard Self.sessionBelongsToResolvedTab(session, tabID: tabID) else {
             throw ChatToolError.invalidParams("Chat with ID '\(rawID)' belongs to a different tab")
         }
-        guard Self.sessionMatchesOracleOwnerForExplicitContinuation(
+        guard OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
             session,
             agentModeSessionID: agentModeSessionID,
             agentModeRunID: agentModeRunID
         ) else {
             throw ChatToolError.invalidParams(
-                Self.oracleOwnerRefusalMessage(chatID: rawID, session: session, agentModeSessionID: agentModeSessionID)
+                OracleConversationHistory.oracleOwnerRefusalMessage(chatID: rawID, session: session, agentModeSessionID: agentModeSessionID)
             )
         }
         return session
@@ -484,93 +351,12 @@ extension OracleViewModel {
         return session.composeTabID == tabID
     }
 
-    private static func sessionMatchesOracleOwner(
-        _ session: ChatSession,
-        agentModeSessionID: UUID?,
-        agentModeRunID: UUID?,
-        allowUnownedLegacy: Bool
-    ) -> Bool {
-        if !allowUnownedLegacy {
-            return session.agentModeSessionID == agentModeSessionID
-                && session.agentModeRunID == agentModeRunID
-        }
-        guard agentModeSessionID != nil || agentModeRunID != nil else {
-            return session.agentModeSessionID == nil && session.agentModeRunID == nil
-        }
-
-        let sessionIsUnowned = session.agentModeSessionID == nil && session.agentModeRunID == nil
-        if sessionIsUnowned {
-            return allowUnownedLegacy
-        }
-
-        if let agentModeSessionID {
-            guard session.agentModeSessionID == agentModeSessionID else { return false }
-            if let agentModeRunID {
-                if let sessionRunID = session.agentModeRunID {
-                    return sessionRunID == agentModeRunID
-                }
-                return allowUnownedLegacy
-            }
-            return true
-        }
-
-        if let agentModeRunID {
-            if let sessionRunID = session.agentModeRunID {
-                return sessionRunID == agentModeRunID
-            }
-            return allowUnownedLegacy && session.agentModeSessionID == nil
-        }
-
-        return true
-    }
-
     static func validateRawAttachmentDispatchInvariant(_ args: [String: Value]) throws {
         guard OracleAttachmentContract.redactedArgumentKeys.allSatisfy({ args[$0] == nil }) else {
             throw ChatToolError.internalError(
                 "Raw ask_oracle attachment arguments must be consumed before Oracle dispatch."
             )
         }
-    }
-
-    static func sessionMatchesOracleOwnerForExplicitContinuation(
-        _ session: ChatSession,
-        agentModeSessionID: UUID?,
-        agentModeRunID: UUID?
-    ) -> Bool {
-        sessionMatchesOracleOwner(
-            session,
-            agentModeSessionID: agentModeSessionID,
-            agentModeRunID: agentModeRunID,
-            allowUnownedLegacy: false
-        )
-    }
-
-    /// Text for a chat refused by ``sessionMatchesOracleOwnerForExplicitContinuation``. It changes
-    /// only the message: a chat stamped with the caller's own Agent session can differ only in its
-    /// run, so that case names the run limit and the next step. Every other mismatch keeps the
-    /// generic text and reveals nothing about another owner.
-    static func oracleOwnerRefusalMessage(
-        chatID: String,
-        session: ChatSession,
-        agentModeSessionID: UUID?
-    ) -> String {
-        guard let agentModeSessionID, session.agentModeSessionID == agentModeSessionID else {
-            return "Chat with ID '\(chatID)' belongs to a different Agent Mode owner"
-        }
-        return "Chat with ID '\(chatID)' belongs to this Agent session but not to its current run. "
-            + "Oracle chats can be continued or read only from the run that created them, and the run can change, "
-            + "for example after Stop, Clear chat, or an app relaunch. "
-            + "Start a new Oracle chat (new_chat: true) and restate the context you need."
-    }
-
-    /// `oracle_chat_log` text when the tab has no chat the caller may read without a `chat_id`.
-    static func oracleChatLogNoEligibleChatMessage(agentModeSessionID: UUID?, agentModeRunID: UUID?) -> String {
-        guard agentModeSessionID != nil || agentModeRunID != nil else {
-            return "No chats found in the current tab"
-        }
-        return "No Oracle chats from this Agent session's current run were found in the current tab. "
-            + "oracle_chat_log cannot read chats from an earlier run (for example before Stop, Clear chat, or an app relaunch) "
-            + "or from another Agent session; start a new Oracle chat instead."
     }
 
     private static func oracleOwnerRank(
@@ -706,7 +492,7 @@ extension OracleViewModel {
 
         func eligible(_ session: ChatSession, allowUnownedLegacy: Bool = true) -> Bool {
             Self.sessionBelongsToResolvedTab(session, tabID: resolvedTabID) &&
-                Self.sessionMatchesOracleOwner(
+                OracleConversationHistory.sessionMatchesOracleOwner(
                     session,
                     agentModeSessionID: agentModeSessionID,
                     agentModeRunID: agentModeRunID,
@@ -1007,7 +793,7 @@ extension OracleViewModel {
                 reviewGitContextOverride: reviewGitContextOverride,
                 overrideAIMessage: tabContext?.packaging.prebuiltAIMessage,
                 oracleAttachments: attachments,
-                completionPolicy: contextBuilderScope == nil ? .interactive : .contextBuilderStrict,
+                completionPolicy: contextBuilderScope == nil ? .interactive : .providerCompleted,
                 contextBuilderScope: contextBuilderScope,
                 onQueryCreated: onQueryCreated,
                 onProgress: onProgress,
@@ -1166,93 +952,11 @@ extension OracleViewModel {
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil
     ) async throws -> [String: Value] {
-        let chatIDIn = args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedChatID = (chatIDIn?.isEmpty == false) ? chatIDIn : nil
-
-        let limit: Int = {
-            guard let rawLimit = args["limit"]?.intValue else { return 8 }
-            return min(max(rawLimit, 1), 50)
-        }()
-        let includeUser = args["include_user"]?.boolValue ?? false
-
-        let resolvedSession: ChatSession
-        if let normalizedChatID {
-            guard let found = resolveSession(id: normalizedChatID) else {
-                throw ChatToolError.invalidParams("Chat with ID '\(normalizedChatID)' not found")
-            }
-            guard found.composeTabID == tabID else {
-                throw ChatToolError.invalidParams(
-                    "Chat with ID '\(normalizedChatID)' belongs to a different tab. oracle_utils op='log' can only read chats from the current tab during agent mode."
-                )
-            }
-            guard Self.sessionMatchesOracleOwnerForExplicitContinuation(
-                found,
-                agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
-            ) else {
-                throw ChatToolError.invalidParams(
-                    Self.oracleOwnerRefusalMessage(
-                        chatID: normalizedChatID,
-                        session: found,
-                        agentModeSessionID: agentModeSessionID
-                    )
-                )
-            }
-            guard let loaded = await ensureSessionLoadedForBackground(found) else {
-                throw ChatToolError.internalError("Failed to load chat session '\(normalizedChatID)'")
-            }
-            resolvedSession = loaded
-        } else {
-            guard let preferredSession = Self.preferredOracleLogSession(
-                forTabID: tabID,
-                sessions: sessions,
-                activeSessionID: workspaceManager.activeChatSessionID(forTabID: tabID),
-                agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
-            ) else {
-                throw ChatToolError.invalidParams(
-                    Self.oracleChatLogNoEligibleChatMessage(
-                        agentModeSessionID: agentModeSessionID,
-                        agentModeRunID: agentModeRunID
-                    )
-                )
-            }
-            guard let loaded = await ensureSessionLoadedForBackground(preferredSession) else {
-                throw ChatToolError.internalError("Failed to load the preferred chat for the current tab")
-            }
-            resolvedSession = loaded
-        }
-
-        let maxCharsPerMessage = 8000
-        func compactOracleLogText(_ text: String) -> String {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count > maxCharsPerMessage else { return trimmed }
-            let endIndex = trimmed.index(trimmed.startIndex, offsetBy: maxCharsPerMessage)
-            return String(trimmed[..<endIndex]) + "\n… [truncated]"
-        }
-
-        let filteredMessages = resolvedSession.messages.filter { includeUser || !$0.isUser }
-        let trimmedMessages = Array(filteredMessages.suffix(limit))
-        let msgArray: [Value] = trimmedMessages.map { msg in
-            .object([
-                "role": .string(msg.isUser ? "user" : "assistant"),
-                "text": .string(compactOracleLogText(msg.rawText))
-            ])
-        }
-
-        var result: [String: Value] = [
-            "action": .string("log"),
-            "chat_id": .string(resolvedSession.shortID),
-            "messages": .array(msgArray),
-            "context_id": .string(tabID.uuidString)
-        ]
-        if let agentModeSessionID = resolvedSession.agentModeSessionID ?? agentModeSessionID {
-            result["agent_session_id"] = .string(agentModeSessionID.uuidString)
-        }
-        if let agentModeRunID = resolvedSession.agentModeRunID ?? agentModeRunID {
-            result["agent_run_id"] = .string(agentModeRunID.uuidString)
-        }
-        return result
+        guard let workspace = workspaceManager.activeWorkspace else { throw ChatToolError.invalidParams("Oracle workspace is unavailable") }
+        let history = OracleConversationHistory(workspace: workspace, data: chatData, tabID: tabID, sessionID: agentModeSessionID, runID: agentModeRunID)
+        let loaded = try await history.lookup(args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard workspaceManager.activeWorkspaceID == workspace.id else { throw MCPFileToolAuthorityFailure.superseded }
+        return OracleConversationHistory.log(loaded, args: args, tabID: tabID)
     }
 
     /// Full implementation of **chat_list** MCP tool.
@@ -1659,309 +1363,5 @@ extension OracleViewModel {
         }
 
         return (session, session.shortID)
-    }
-}
-
-extension MCPOracleToolService {
-    var backgroundRegistry: OracleBackgroundInvocationRegistry {
-        OracleBackgroundInvocationRegistry.shared
-    }
-
-    func startBackgroundOracle(args: [String: Value], tabContext: OracleViewModel.OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID) async throws -> Value {
-        guard caller.admitsStart else { return Self.backgroundEnvelope(.unsupported, reason: "session") }
-        let registry = backgroundRegistry
-        let context = OracleViewModel.backgroundOracleContext(tabContext)
-        let profile = GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: caller.owner.workspaceID)
-        do {
-            let prepared = try await oracleVM.prepareConfiguredOracleRoster(args: args, promptVM: promptVM, tabContext: context, capturedProfile: profile, freezeGroupLanes: true)
-            guard prepared.isGrouped else { return Self.backgroundEnvelope(.unsupported, reason: "group") }
-            guard caller.admitsStart else { return Self.backgroundEnvelope(.unsupported, reason: "session") }
-            if let group = prepared.existingGroup, let busy = authorizedLiveBackground(groupID: group.group.id, caller: caller) {
-                return Self.backgroundEnvelope(.busy, reference: busy.reference, caller: caller)
-            }
-            let admits = { caller.admitsStart && oracleVM.oracleBackgroundHistoryAdmissionIsOpen(workspaceID: caller.owner.workspaceID, groupID: prepared.existingGroup?.group.id) }
-            guard admits() else { return Self.backgroundEnvelope(.busy, caller: caller) }
-            if let previous = caller.session.oracleBackgroundOwner, previous != caller.owner, !registry.isDrained(previous) {
-                return Self.backgroundEnvelope(.busy, caller: caller)
-            }
-            if registry.admissionIsClosed(for: caller.owner) {
-                try registry.reopen(caller.owner, admissionIsCurrent: admits)
-            }
-            // Install only after preparation/validation, without a suspension before registry reservation.
-            // A different binding's outstanding drain must never lose its session Stop pointer.
-            caller.session.oracleBackgroundOwner = caller.owner
-            let reference = try await registry.start(owner: caller.owner, runID: caller.runID, invocationID: invocationID, admissionIsCurrent: admits) { [oracleVM, promptVM, window = caller.window] job in
-                // The worker owns captured composition independently of parent-run disposal.
-                defer { withExtendedLifetime(window) {} }
-                _ = try await oracleVM.executePreparedOracleGroup(prepared, args: args, promptVM: promptVM, tabContext: context, backgroundJob: job)
-            }
-            var receipt = Self.backgroundIdentity(reference, caller: caller)
-            receipt.merge([
-                "status": .string("running"), "chat_id": .string(reference.members[0].publicChatID),
-                "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
-                "lanes": .array(reference.members.map { member in .object(Self.backgroundLane(member, status: "running")) })
-            ]) { _, new in new }
-            return .object(receipt)
-        } catch let error as ChatToolError where error.code == .invalidParams { throw error }
-        catch let error as OracleBackgroundInvocationRegistry.RegistryError {
-            return Self.backgroundEnvelope(error == .limit ? .limit : error == .staleOwner ? .unsupported : error == .busy ? .busy : .unavailable, caller: caller, reason: error == .staleOwner ? "session" : nil)
-        } catch is CancellationError { throw CancellationError() }
-        catch OracleGroupClaimError.conflict { return await backgroundBusyAfterClaim(args: args, caller: caller) ?? Self.backgroundEnvelope(.busy, caller: caller) }
-        catch { return Self.backgroundEnvelope(.unavailable, caller: caller) }
-    }
-
-    func backgroundBusyAfterClaim(args: [String: Value], caller: OracleBackgroundCaller?) async -> Value? {
-        if let caller, let chatID = args["chat_id"]?.stringValue,
-           let owner = try? OracleViewModel.oracleGroupOwner(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID),
-           let lookup = try? OracleMemberLookup(publicChatID: chatID),
-           let group = try? await oracleVM.oracleConversationStore.load(member: lookup, owner: owner),
-           caller.isCurrent, let turn = group.turns.last, turn.state == .prepared, let provenance = turn.backgroundExecution,
-           provenance.agentSessionID == caller.owner.binding.sessionID,
-           backgroundProjectionMatches(group, provenance: provenance, caller: caller)
-        {
-            let reference = OracleBackgroundInvocationRegistry.Reference(groupID: group.group.id, turnID: turn.id, members: group.members, provenance: provenance)
-            return Self.backgroundEnvelope(.busy, reference: reference, caller: caller)
-        }
-        return nil
-    }
-
-    func authorizedLiveBackground(groupID: OracleGroupID, caller: OracleBackgroundCaller) -> OracleBackgroundInvocationRegistry.Snapshot? {
-        backgroundRegistry.snapshot(for: caller.owner, includeFinished: false).invocations.first { $0.reference.groupID == groupID }
-    }
-
-    func backgroundBusyContinuation(chatID: String, caller: OracleBackgroundCaller) async -> Value? {
-        guard let owner = try? OracleViewModel.oracleGroupOwner(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID),
-              let lookup = try? OracleMemberLookup(publicChatID: chatID),
-              let group = try? await oracleVM.oracleConversationStore.load(member: lookup, owner: owner),
-              caller.isCurrent, let live = authorizedLiveBackground(groupID: group.group.id, caller: caller),
-              backgroundProjectionMatches(group, provenance: live.reference.provenance, caller: caller)
-        else { return nil }
-        return Self.backgroundEnvelope(.busy, reference: live.reference, caller: caller)
-    }
-
-    func executeBackgroundOracleControl(args: [String: Value], invocation: ToolInvocationContext, cancel: Bool) async throws -> Value {
-        let allowed = cancel ? ["op", "oracle_group_id", "oracle_turn_id"] : ["op", "oracle_group_id", "oracle_turn_id", "chat_id", "include_finished"]
-        let unsupported = args.keys.filter { !$0.hasPrefix("_") && !allowed.contains($0) }.sorted()
-        if !unsupported.isEmpty {
-            throw MCPError.invalidParams("\(cancel ? askOracleToolName : oracleChatLogToolName) only accepts: \(allowed.joined(separator: ", ")). Unsupported args: \(unsupported.joined(separator: ", "))")
-        }
-        let groupID = try OracleBackgroundContract.uuid(args, "oracle_group_id").map(OracleGroupID.init(rawValue:))
-        let turnID = try OracleBackgroundContract.uuid(args, "oracle_turn_id").map(OracleTurnID.init(rawValue:))
-        let includeFinished = try OracleBackgroundContract.boolean(args, "include_finished", default: true)
-        let chatID: String?
-        if let value = args["chat_id"] {
-            guard let text = value.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OracleBackgroundContract.invalid("chat_id", expected: "non-empty string") }
-            chatID = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else { chatID = nil }
-        if cancel, groupID == nil || turnID == nil { throw OracleBackgroundContract.invalidConstraint("cancel needs both Oracle IDs") }
-        if turnID != nil, groupID == nil, chatID == nil { throw OracleBackgroundContract.invalidConstraint("turn ID needs group ID or chat_id") }
-        if args["include_finished"] != nil, groupID != nil || chatID != nil || turnID != nil { throw OracleBackgroundContract.invalidConstraint("include_finished needs no selector") }
-        guard let caller = try await backgroundCaller(args: args, invocation: invocation, tool: cancel ? askOracleToolName : oracleChatLogToolName), caller.isCurrent else {
-            return Self.backgroundEnvelope(.unsupported, reason: "session")
-        }
-        if groupID == nil, chatID == nil {
-            return backgroundList(caller: caller, includeFinished: includeFinished)
-        }
-        let canonicalOwner = try OracleViewModel.oracleGroupOwner(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID)
-        var document: OracleGroupDocument?
-        let beforeLoad = backgroundRegistry.awarenessVersion(for: caller.owner).generation
-        do {
-            let store = oracleVM.oracleConversationStore
-            if let groupID { document = try await store.load(groupID: groupID, owner: canonicalOwner) }
-            else if let chatID { document = try await store.load(member: OracleMemberLookup(publicChatID: chatID), owner: canonicalOwner) }
-            else { document = nil }
-            // A completed worker can publish, release its claim and be evicted during the load.
-            // Reload only this target once; uncertainty must not masquerade as interruption.
-            if document?.turns.last?.state == .prepared,
-               backgroundRegistry.awarenessVersion(for: caller.owner).generation != beforeLoad,
-               let id = document?.group.id
-            {
-                let beforeReload = backgroundRegistry.awarenessVersion(for: caller.owner).generation
-                document = try await store.load(groupID: id, owner: canonicalOwner)
-                if document?.turns.last?.state == .prepared,
-                   backgroundRegistry.awarenessVersion(for: caller.owner).generation != beforeReload
-                {
-                    return Self.backgroundEnvelope(.unavailable, caller: caller)
-                }
-            }
-        } catch OraclePersistenceError.ownerMismatch { return Self.backgroundEnvelope(.notFound, caller: caller) }
-        catch OraclePersistenceError.ambiguousMemberAlias { return Self.backgroundEnvelope(.notFound, caller: caller) }
-        catch { return Self.backgroundEnvelope(.unavailable, caller: caller) }
-        guard caller.isCurrent, let document,
-              let turn = turnID.flatMap({ id in document.turns.first { $0.id == id } }) ?? (turnID == nil ? document.turns.last : nil),
-              let provenance = turn.backgroundExecution,
-              provenance.agentSessionID == caller.owner.binding.sessionID,
-              backgroundProjectionMatches(document, provenance: provenance, caller: caller)
-        else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-        if let chatID, !document.members.contains(where: { $0.publicChatID == chatID }) {
-            throw OracleBackgroundContract.invalidConstraint("group ID and chat_id must match")
-        }
-        let reference = OracleBackgroundInvocationRegistry.Reference(groupID: document.group.id, turnID: turn.id, members: document.members, provenance: provenance)
-        let current = backgroundRegistry.snapshot(for: caller.owner).invocations.first { $0.reference == reference }
-        if cancel {
-            if turn.state != .terminal, current?.phase.isLive == true {
-                do { _ = try backgroundRegistry.cancel(owner: caller.owner, reference: reference) }
-                catch { return Self.backgroundEnvelope(.notFound, caller: caller) }
-                return Self.backgroundEnvelope(.cancelling, reference: reference, caller: caller)
-            }
-            return Self.backgroundEnvelope(.notRunning, reference: reference, caller: caller)
-        }
-        if turn.state == .terminal {
-            return try backgroundTerminalValue(document: document, turn: turn, reference: reference, caller: caller)
-        }
-        if current?.groupStatus != nil {
-            return await backgroundReloadPublished(reference: reference, caller: caller)
-        }
-        guard let current, current.phase.isLive else {
-            if current?.phase == .orphaned { return Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller) }
-            guard case var .object(interrupted) = Self.backgroundEnvelope(.interrupted, reference: reference, caller: caller) else { preconditionFailure() }
-            interrupted["chat_id"] = .string(reference.members[0].publicChatID)
-            interrupted["mode"] = .string(turn.input.mode.rawValue)
-            interrupted["lanes"] = .array(reference.members.map { member in
-                var lane = Self.backgroundLane(member, status: "interrupted")
-                lane["answer_ready"] = .bool(false)
-                lane["partial"] = .bool(false)
-                lane["truncated"] = .bool(false)
-                return .object(lane)
-            })
-            return .object(interrupted)
-        }
-        var lanes: [Value] = [], unavailable = false
-        for member in reference.members {
-            let index = member.laneID.index
-            var status = current.laneOutcomes[index]?.rawValue ?? "running"
-            var response: String?, partial = false
-            if let query = current.queries[index] {
-                let (outcome, message) = await oracleVM.backgroundOracleQuerySnapshot(query)
-                if case .providerCompleted? = outcome, message?.isFinalized == true {
-                    status = "completed"
-                    response = message?.content
-                    if response?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { unavailable = true
-                        response = nil
-                    }
-                } else if let outcome {
-                    if case .cancelled = outcome { status = "cancelled" } else { status = "failed" }
-                    response = message?.content
-                    partial = response?.isEmpty == false
-                } else if status == "completed" { unavailable = true }
-            } else if status == "completed" { unavailable = true }
-            var lane = Self.backgroundLane(member, status: status)
-            lane["answer_ready"] = .bool(status == "completed" && response != nil)
-            lane["partial"] = .bool(partial)
-            lane["truncated"] = .bool((response?.count ?? 0) > 8000)
-            if let response {
-                let text = String(response.prefix(8000))
-                if partial { lane["error"] = .object(["partial_response": .string(text)]) }
-                else { lane["response"] = .string(text) }
-            }
-            lanes.append(.object(lane))
-        }
-        guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-        let latest = backgroundRegistry.snapshot(for: caller.owner).invocations.first { $0.reference == reference }
-        if latest?.groupStatus != nil || latest?.phase.isLive != true {
-            return await backgroundReloadPublished(reference: reference, caller: caller)
-        }
-        var object = Self.backgroundIdentity(reference, caller: caller)
-        object["status"] = .string(latest?.phase == .cancelling ? "cancelling" : "running")
-        object["mode"] = .string(turn.input.mode.rawValue)
-        object["chat_id"] = .string(reference.members[0].publicChatID)
-        object["lanes"] = .array(lanes)
-        if unavailable, case let .object(envelope) = Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller) { object.merge(envelope) { _, new in new } }
-        return .object(object)
-    }
-
-    private func backgroundReloadPublished(reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) async -> Value {
-        do {
-            let owner = try OracleViewModel.oracleGroupOwner(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID)
-            let loaded = try await oracleVM.oracleConversationStore.load(groupID: reference.groupID, owner: owner)
-            guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-            guard let document = loaded, let turn = document.turns.first(where: { $0.id == reference.turnID }),
-                  turn.backgroundExecution == reference.provenance,
-                  backgroundProjectionMatches(document, provenance: reference.provenance, caller: caller), turn.state == .terminal
-            else { return Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller) }
-            return try backgroundTerminalValue(document: document, turn: turn, reference: reference, caller: caller)
-        } catch { return Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller) }
-    }
-
-    private func backgroundTerminalValue(document: OracleGroupDocument, turn: OracleTurnRecord, reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) throws -> Value {
-        guard let status = turn.status, turn.results.count == document.members.count else { return Self.backgroundEnvelope(.unavailable, reference: reference, caller: caller) }
-        let result = try OracleGroupResult(groupID: document.group.id, status: status, oracleResults: turn.results, warnings: turn.warnings)
-        var object = OracleViewModel.oracleGroupValue(result, mode: turn.input.mode.rawValue, tabContext: nil, reconciliationGuidance: GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: caller.owner.workspaceID).oracleReconciliationGuidance)
-        object.merge(Self.backgroundIdentity(reference, caller: caller)) { _, new in new }
-        return .object(object)
-    }
-
-    private func backgroundProjectionMatches(_ group: OracleGroupDocument, provenance: OracleBackgroundExecution, caller: OracleBackgroundCaller) -> Bool {
-        for member in group.members {
-            do {
-                if let index = try oracleVM.validatedOracleProjectionIndex(member: member, group: group, workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID) {
-                    let projection = oracleVM.sessions[index]
-                    guard projection.agentModeSessionID == provenance.agentSessionID,
-                          projection.agentModeRunID == provenance.agentRunID else { return false }
-                }
-            } catch { return false }
-        }
-        return true
-    }
-
-    private func backgroundList(caller: OracleBackgroundCaller, includeFinished: Bool) -> Value {
-        let snapshot = backgroundRegistry.snapshot(for: caller.owner, includeFinished: includeFinished)
-        let open = snapshot.invocations.filter(\.phase.isLive)
-        let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
-        var object: [String: Value] = [
-            "status": .string(snapshot.invocations.isEmpty ? "empty" : "listed"), "scope": .string("current_process"),
-            "count": .int(snapshot.invocations.count), "open_count": .int(open.count), "answer_ready_count": .int(ready),
-            "retention_limit": .int(OracleBackgroundInvocationRegistry.inactiveSessionLimit), "history_truncated": .bool(snapshot.historyTruncated),
-            "backend": .string("app"), "context_id": .string(caller.owner.binding.tabID.uuidString), "agent_session_id": .string(caller.owner.binding.sessionID.uuidString),
-            "turns": .array(snapshot.invocations.map { item in
-                var turn = Self.backgroundIdentity(item.reference, caller: caller)
-                turn["status"] = .string(item.phase == .orphaned ? "unavailable" : item.phase == .cancelling ? "cancelling" : item.phase.isLive ? "running" : item.groupStatus?.rawValue ?? "unavailable")
-                turn["lanes"] = .array(item.reference.members.map { member in
-                    var lane = Self.backgroundLane(member, status: item.laneOutcomes[member.laneID.index]?.rawValue ?? (item.phase.isLive ? "running" : "interrupted"))
-                    lane["answer_ready"] = .bool(item.phase.isLive && item.laneOutcomes[member.laneID.index] == .completed)
-                    return .object(lane)
-                })
-                return .object(turn)
-            })
-        ]
-        if snapshot.invocations.isEmpty {
-            object["code"] = .string("oracle_background_empty")
-            object["message"] = .string(OracleBackgroundContract.ResultCode.empty.message)
-            object["next_action"] = .null
-        }
-        return .object(object)
-    }
-
-    private static func backgroundLane(_ member: OracleGroupMember, status: String) -> [String: Value] {
-        ["lane_index": .int(member.laneID.index), "chat_id": .string(member.publicChatID), "model_id": .string(member.model.modelID), "status": .string(status)]
-    }
-
-    static func backgroundIdentity(_ reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) -> [String: Value] {
-        [
-            "oracle_group_id": .string(reference.groupID.rawValue.uuidString),
-            "oracle_turn_id": .string(reference.turnID.rawValue.uuidString),
-            "agent_session_id": .string(reference.provenance.agentSessionID.uuidString),
-            "agent_run_id": .string(reference.provenance.agentRunID.uuidString),
-            "backend": .string("app"),
-            "context_id": .string(caller.owner.binding.tabID.uuidString)
-        ]
-    }
-
-    static func backgroundEnvelope(_ code: OracleBackgroundContract.ResultCode, reference: OracleBackgroundInvocationRegistry.Reference? = nil, caller: OracleBackgroundCaller? = nil, reason: String? = nil) -> Value {
-        var object: [String: Value] = ["status": .string(code.status), "code": .string("oracle_background_" + code.rawValue), "message": .string(code.message), "next_action": .null]
-        if let caller {
-            object.merge(["backend": .string("app"), "context_id": .string(caller.owner.binding.tabID.uuidString), "agent_session_id": .string(caller.owner.binding.sessionID.uuidString)]) { _, new in new }
-            if let reference { object.merge(backgroundIdentity(reference, caller: caller)) { _, new in new } }
-        }
-        if let reason { object["reason"] = .string(reason) }
-        if [.busy, .notFound, .notRunning, .cancelling, .unavailable].contains(code) {
-            var args: [String: Value] = ["op": .string("collect")]
-            if let reference {
-                args["oracle_group_id"] = .string(reference.groupID.rawValue.uuidString)
-                args["oracle_turn_id"] = .string(reference.turnID.rawValue.uuidString)
-            }
-            object["next_action"] = .object(["tool": .string("oracle_chat_log"), "arguments": .object(args)])
-        }
-        return .object(object)
     }
 }
