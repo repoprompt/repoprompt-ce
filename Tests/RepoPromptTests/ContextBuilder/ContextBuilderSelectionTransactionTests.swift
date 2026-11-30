@@ -536,6 +536,13 @@ final class MCPHostRouteResourceTests: XCTestCase {
             let owner = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime)
             let routeID = owner.identity.routeID
             let run = UUID(), connection = UUID(), execution = UUID()
+            func makeReceipt(generation: UInt64) -> MCPRunRoutingCleanupReceipt {
+                .init(
+                    managerIdentity: ObjectIdentifier(manager), policyID: UUID(), runID: run, routeID: routeID,
+                    routingAuthorityGeneration: generation, routingWaitGeneration: nil, routeOwner: owner
+                )
+            }
+            let receipt = makeReceipt(generation: 1)
             let tab = ComposeTabState()
             var workspace = WorkspaceModel(name: "Independent route", repoPaths: ["/test/host"])
             workspace.composeTabs = [tab]
@@ -550,7 +557,9 @@ final class MCPHostRouteResourceTests: XCTestCase {
             )
             context.routeOwnerIdentity = ObjectIdentifier(owner)
             owner.runRouteBindings.tabContextByConnectionID[connection] = context
-            _ = owner.runRouteBindings.register(connectionID: connection, runID: run, windowID: routeID)
+            _ = owner.runRouteBindings.register(
+                connectionID: connection, runID: run, windowID: routeID, cleanupReceipt: receipt
+            )
             var cancellations = 0
             owner.toolExecutionRuntime.registerToolExecution(
                 executionID: execution, runID: run, connectionID: connection, toolName: "read_file"
@@ -597,6 +606,27 @@ final class MCPHostRouteResourceTests: XCTestCase {
 
             WindowStatesManager.shared.unregisterWindowState(window)
             await window.tearDown()
+
+            // Cleanup consumes ownership before it crosses actors to remove retained mappings.
+            receipt.markConsumed()
+            XCTAssertEqual(owner.runRouteBindings.connectionID(forRunID: run), connection)
+            let retiringRoute = await manager.windowIDForRunID(run)
+            let retiringRun = await manager.runIDForConnection(connection)
+            let retiringBinding = await manager.debugBindingSnapshot(for: connection, selectedWindowID: nil)
+            let retiringMatches = await ServerNetworkManager.collectMatchesForContextID(connection, contextID: tab.id)
+            XCTAssertNil(retiringRoute)
+            XCTAssertNil(retiringRun)
+            XCTAssertNil(retiringBinding.tabID)
+            XCTAssertTrue(retiringMatches.isEmpty)
+
+            let successor = makeReceipt(generation: 2)
+            _ = owner.runRouteBindings.register(
+                connectionID: connection, runID: run, windowID: routeID, cleanupReceipt: successor
+            )
+            let successorRoute = await manager.windowIDForRunID(run)
+            let successorRun = await manager.runIDForConnection(connection)
+            XCTAssertEqual(successorRoute, routeID)
+            XCTAssertEqual(successorRun, run)
 
             // Supersede only the domain generation, leaving a non-closing weak owner in the index.
             _ = await runtime.routingCoordinator.openWindow(

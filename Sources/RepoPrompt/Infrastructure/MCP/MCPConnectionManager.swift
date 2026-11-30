@@ -656,7 +656,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             return policyWindowID
         }
         let identity = await { @MainActor in
-            await Self.liveRouteOwners().first { $0.runRouteBindings.connectionID(forRunID: runID) != nil }?.identity
+            await Self.liveRouteOwners().first { owner in
+                let bindings = owner.runRouteBindings
+                guard let connectionID = bindings.connectionID(forRunID: runID) else { return false }
+                return owner.identity.kind != .independent
+                    || bindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
+            }?.identity
         }()
         // A discovered independent route can be replaced without a window lifecycle event.
         if let identity, identity.kind != .independent {
@@ -4177,7 +4182,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                           connectionID: connectionID,
                           connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID,
                           connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID
-                      )
+                      ),
+                      owner.identity.kind != .independent
+                      || owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
                 else {
                     continue
                 }
@@ -8661,6 +8668,22 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
     private typealias BindingCandidate = (binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)
 
+    /// A retained snapshot remains available to cleanup after its receipt stops routing.
+    @MainActor
+    private static func currentIndependentBindingContext(
+        for connectionID: UUID,
+        owner: MCPHostRouteResources
+    ) -> MCPTabContextSnapshot? {
+        let bindings = owner.runRouteBindings
+        guard let context = bindings.tabContextByConnectionID[connectionID],
+              context.windowID == owner.identity.routeID,
+              context.routeOwnerIdentity == ObjectIdentifier(owner),
+              let runID = context.runID,
+              bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: context.tabID)
+        else { return nil }
+        return context
+    }
+
     @MainActor
     private static func bindingSnapshots(for connectionID: UUID) async -> [BindingCandidate] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
@@ -8668,9 +8691,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID)
         }
         return windows.map { ($0, nil) } + independent.compactMap { owner in
-            guard let context = owner.runRouteBindings.tabContextByConnectionID[connectionID],
-                  context.windowID == owner.identity.routeID, context.routeOwnerIdentity == ObjectIdentifier(owner)
-            else { return nil }
+            guard let context = currentIndependentBindingContext(for: connectionID, owner: owner) else { return nil }
             return (MCPConnectionBindingSnapshot(
                 windowID: context.windowID, tabID: context.tabID, workspaceID: context.workspaceID,
                 workspaceName: nil, tabName: context.tabName, repoPaths: [],
@@ -8691,8 +8712,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             nil
         }
         guard case let .available(current) = await app.independentRouteResources(routeID: routeID), current === owner,
-              let context = owner.runRouteBindings.tabContextByConnectionID[connectionID],
-              context.routeOwnerIdentity == ObjectIdentifier(owner), context.windowID == routeID,
+              let context = currentIndependentBindingContext(for: connectionID, owner: owner),
               context.tabID == binding.tabID, context.workspaceID == binding.workspaceID, context.runID == binding.runID,
               context.explicitlyBound == binding.explicitlyBound
         else { return nil }
