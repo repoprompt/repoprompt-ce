@@ -1816,6 +1816,190 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
     }
 
+    func testCanonicalCodexComputerUseRecognizesPresentedTab() async throws {
+        try await assertCanonicalCodexComputerUse(restored: false)
+    }
+
+    func testCanonicalCodexComputerUseRestoresAndRejectsSupersededArming() async throws {
+        try await assertCanonicalCodexComputerUse(restored: true)
+    }
+
+    func testCanonicalCodexComputerUseBindsItsUnboundTab() async throws {
+        try await assertCanonicalCodexComputerUse(restored: false, bindWhenArming: true)
+    }
+
+    private func assertCanonicalCodexComputerUse(restored: Bool, bindWhenArming: Bool = false) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CanonicalComputerUse-\(UUID())")
+        let root = directory.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-computer-use-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let settings = GlobalSettingsStore.shared
+        let previousAutoStart = settings.mcpAutoStart()
+        settings.setMCPAutoStart(false, commit: false)
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer {
+            CodexComputerUseWorkflow.setEnabledForTesting(nil)
+            settings.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providers = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("No provider launch expected") },
+            acp: { _, _ in preconditionFailure("No provider launch expected") },
+            controller: { _, _ in preconditionFailure("No provider launch expected") }
+        )
+        let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providers, transport: transport)
+        let agent = window.agentModeViewModel
+        let bootstrap = agent.runtimeHost
+        var tab = ComposeTabState()
+        let sibling = ComposeTabState()
+        let savedID = restored ? UUID() : nil
+        tab.activeAgentSessionID = savedID
+        var workspace = WorkspaceModel(name: "Canonical Codex", repoPaths: [root.path], customStoragePath: directory.appendingPathComponent("sessions"))
+        workspace.composeTabs = [tab, sibling]
+        workspace.activeComposeTabID = tab.id
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let creation = try await authority.create(
+            workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        )
+        XCTAssertEqual(creation.disposition, .applied)
+        if let savedID {
+            _ = try await AgentSessionDataService.shared.saveAgentSession(.init(
+                id: savedID, workspaceID: workspace.id, composeTabID: tab.id, name: "Saved Codex tab",
+                items: [AgentChatItemPersist(from: AgentChatItem(kind: .user, text: "Saved transcript"))],
+                agentKind: AgentProviderKind.codexExec.rawValue
+            ), for: workspace)
+        }
+        try await activateVisibleLifetimeWorkspace(workspace, in: window)
+        let host = agent.runtimeHost
+        addVisibleLifetimeHostCleanup(host)
+        XCTAssertFalse(host === bootstrap)
+        XCTAssertEqual(host.route.identity.kind, .independent)
+        window.apiSettingsViewModel.isCodexConnected = true
+        let session: AgentTabSession
+        if restored {
+            try await AsyncTestWait.waitUntil("select the saved Codex tab") { agent.currentTabID == tab.id }
+            session = try XCTUnwrap(agent.session(for: tab.id, createIfNeeded: true))
+            let loaded = await agent.ensureSessionReady(tabID: tab.id)
+            XCTAssertTrue(loaded === session)
+            XCTAssertTrue(session.items.contains { $0.text == "Saved transcript" })
+        } else if bindWhenArming {
+            try await AsyncTestWait.waitUntil("select the unbound canonical tab") { agent.currentTabID == tab.id }
+            session = try XCTUnwrap(agent.session(for: tab.id, createIfNeeded: true))
+            session.selectedAgent = .codexExec
+            XCTAssertNil(session.activeAgentSessionID)
+        } else {
+            let created = await agent.createAndActivateSessionTab()
+            let createdTabID = try XCTUnwrap(created)
+            try await AsyncTestWait.waitUntil("select the newly saved tab") { agent.currentTabID == createdTabID }
+            session = try XCTUnwrap(agent.sessions[createdTabID])
+            session.selectedAgent = .codexExec
+        }
+        let initialSessionID = session.activeAgentSessionID
+        XCTAssertTrue(agent.runtimeHost === host)
+        let presentation = host.scope.presentation
+        let originalAttachment = try XCTUnwrap(presentation.currentAttachment(for: session))
+        let coordinator = host.codexCoordinator
+        let passingProbes = CodexAgentModeCoordinator.TestComputerUseProbes(preflight: { nil }, companionReady: true, reservedEntryExists: false)
+        coordinator.test_computerUseProbes = passingProbes
+        XCTAssertTrue(presentation.hasPresenter(for: session))
+        XCTAssertTrue(agent.computerUseComposerProps(session: session).isVisible)
+        XCTAssertNil(coordinator.nativeSlashCommandAvailabilityMessage(
+            .computerUse, argumentsText: "", session: session, deferComputerUseRuntimeCheckUntilArming: true
+        ))
+        if restored {
+            try await assertCanonicalCodexArmingRejectsStaleOrigin(session: session, sibling: sibling.id, window: window)
+            coordinator.test_computerUseProbes = passingProbes
+        }
+        let message = await agent.armComputerUseForLocalUser(session: session)
+        XCTAssertNil(message)
+        let activation = try XCTUnwrap(session.pendingCodexComputerUseActivation)
+        XCTAssertNil(session.codexController)
+        XCTAssertNil(session.codexComputerUseArmingRequestID)
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        if let initialSessionID { XCTAssertEqual(sessionID, initialSessionID) }
+        if let savedID { XCTAssertEqual(sessionID, savedID) }
+        XCTAssertEqual(presentation.currentAttachment(for: session), originalAttachment)
+
+        await window.promptManager.switchComposeTab(sibling.id, focusIntent: .userInitiated)
+        try await AsyncTestWait.waitUntil("select sibling without detaching the Codex tab") { agent.currentTabID == sibling.id }
+        let admitted = await coordinator.test_computerUseForNextTurn(session: session)
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(session.pendingCodexComputerUseActivation, activation)
+        session.parentSessionID = UUID()
+        XCTAssertEqual(coordinator.nativeSlashCommandAvailabilityMessage(.computerUse, session: session), CodexComputerUseWorkflow.ineligibleMessage)
+        session.parentSessionID = nil
+        if restored {
+            await coordinator.revokeCodexComputerUse(session: session, reason: "test")
+            await window.promptManager.switchComposeTab(session.tabID, focusIntent: .userInitiated)
+            try await AsyncTestWait.waitUntil("return to the original Codex tab") { agent.currentTabID == session.tabID }
+            try await assertCanonicalCodexArmingRejectsStaleOrigin(session: session, sibling: sibling.id, window: window, reattach: true)
+        } else {
+            try presentation.detach(XCTUnwrap(presentation.currentAttachment(for: session)))
+            let admittedAfterDetach = await coordinator.test_computerUseForNextTurn(session: session)
+            XCTAssertFalse(admittedAfterDetach)
+            XCTAssertNil(session.pendingCodexComputerUseActivation)
+        }
+    }
+
+    private func assertCanonicalCodexArmingRejectsStaleOrigin(
+        session: AgentTabSession, sibling: UUID, window: WindowState, reattach: Bool = false
+    ) async throws {
+        let agent = window.agentModeViewModel
+        let coordinator = agent.runtimeHost.codexCoordinator
+        let gate = AgentSessionLinkStopSignal<Void>()
+        var probes = 0
+        coordinator.test_computerUseProbes = .init(preflight: {
+            probes += 1
+            if probes == 2 { await gate.value() }
+            return nil
+        }, companionReady: true, reservedEntryExists: false)
+        let arming = Task { await agent.armComputerUseForLocalUser(session: session) }
+        defer { gate.finish(())
+            arming.cancel()
+        }
+        try await AsyncTestWait.waitUntil("reach the coordinator's final preflight", timeout: 3) { probes == 2 }
+        let presentation = agent.runtimeHost.scope.presentation
+        var replacement: AgentSessionPresentationRuntime.Attachment?
+        defer { if let replacement { presentation.detach(replacement) } }
+        if reattach {
+            let original = try XCTUnwrap(presentation.currentAttachment(for: session))
+            replacement = presentation.attachCurrent(
+                session, sink: .init(activityChanged: { _, _ in }, refresh: { _, _, _ in }, turnComplete: { _ in }, turnFailed: { _, _ in }),
+                isDestinationCurrent: { [weak agent, weak session] in
+                    guard let agent, let session else { return false }
+                    return agent.sessions[session.tabID] === session
+                }, seed: { _ in }
+            )
+            XCTAssertNotNil(replacement)
+            XCTAssertNotEqual(replacement, original)
+        } else {
+            await window.promptManager.switchComposeTab(sibling, focusIntent: .userInitiated)
+            try await AsyncTestWait.waitUntil("replace arming focus with sibling") { agent.currentTabID == sibling }
+            await window.promptManager.switchComposeTab(session.tabID, focusIntent: .userInitiated)
+            try await AsyncTestWait.waitUntil("return focus before the old arming completes") { agent.currentTabID == session.tabID }
+        }
+        XCTAssertTrue(presentation.hasPresenter(for: session))
+        gate.finish(())
+        let refused = await arming.value
+        XCTAssertEqual(refused, CodexComputerUseWorkflow.ineligibleMessage)
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        XCTAssertNil(agent.sessions[sibling]?.pendingCodexComputerUseActivation)
+    }
+
     private func runVisibleLifetimeWitness(
         switchWorkspace: Bool, failFinalSave: Bool = false, leaveOtherWindowOpen: Bool = false,
         explicitStop: Bool = false, detachedShutdown: DetachedShutdown? = nil,

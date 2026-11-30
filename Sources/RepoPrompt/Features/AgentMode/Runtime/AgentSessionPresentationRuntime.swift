@@ -176,10 +176,20 @@ final class AgentSessionPresentationRuntime {
         refreshDetachedState()
     }
 
+    func currentAttachment(for session: AgentTabSession) -> Attachment? {
+        qualifiedEntry(for: session)?.attachment
+    }
+
+    private func qualifiedEntry(for session: AgentTabSession) -> Entry? {
+        let identity = ObjectIdentifier(session)
+        guard let entry = entries[identity], entry.session === session,
+              entry.sink.isAvailable?() != false,
+              entries[identity]?.attachment == entry.attachment else { return nil }
+        return entry
+    }
+
     private func sink(for session: AgentTabSession) -> Sink? {
-        guard let entry = entries[ObjectIdentifier(session)], entry.session === session,
-              entry.sink.isAvailable?() != false else { return nil }
-        return entry.sink
+        qualifiedEntry(for: session)?.sink
     }
 
     func assistantDeltaApplied(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
