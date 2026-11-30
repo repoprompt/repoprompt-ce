@@ -4759,7 +4759,7 @@ import XCTest
                         name: MCPWindowToolName.prompt,
                         arguments: ["op": "export", "path": "\(parentRoot.name)/Nested/receipt.md", "_rawJSON": true]
                     )
-                    let exported = try XCTUnwrap(toolResultObject(response)["export"] as? [String: Any], response.rawJSON)
+                    let exported = try XCTUnwrap(Self.toolResultObject(response)["export"] as? [String: Any], response.rawJSON)
                     XCTAssertEqual(exported["path"] as? String, target.standardizedFileURL.path)
                     let ingressCount = await ingress.entryCount()
                     XCTAssertEqual(ingressCount, 1)

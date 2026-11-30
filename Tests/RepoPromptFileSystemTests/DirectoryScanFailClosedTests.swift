@@ -413,9 +413,9 @@ final class DirectoryScanFailClosedTests: XCTestCase {
     }
 
     func testFullTreeRecoveryWithSymlinksEnabledFailsClosedOnIdentityStatError() async throws {
-        try writeFiles(["parent/sub/file.txt", "keep.txt"])
-        // Include a valid symlink cycle to verify normal cycle skipping still works.
-        try FileManager.default.createSymbolicLink(atPath: absolutePath("parent/cycle"), withDestinationPath: "..")
+        try writeFiles(["parent/sub/file.txt", "keep.txt", "cycle-container/anchor.txt"])
+        // Keep the ancestor cycle outside the locked directory so only `parent/sub` fails stat.
+        try FileManager.default.createSymbolicLink(atPath: absolutePath("cycle-container/cycle"), withDestinationPath: "..")
         let service = try await makeLoadedService(skipSymlinks: false)
         let baseline = await captureState(service)
         XCTAssertTrue(baseline.visitedPaths.contains("parent/sub/file.txt"))
@@ -438,6 +438,8 @@ final class DirectoryScanFailClosedTests: XCTestCase {
         XCTAssertEqual(Self.removedPaths(deltas), [])
         let recovered = await service.getTestState()
         XCTAssertTrue(recovered.visitedPaths.contains("parent/sub/file.txt"))
+        XCTAssertTrue(recovered.visitedPaths.contains("cycle-container/cycle"))
+        XCTAssertFalse(recovered.visitedPaths.contains("cycle-container/cycle/keep.txt"))
     }
 
     func testDirectorySymlinkTargetStatFailurePreservesTrackedSubtree() async throws {
