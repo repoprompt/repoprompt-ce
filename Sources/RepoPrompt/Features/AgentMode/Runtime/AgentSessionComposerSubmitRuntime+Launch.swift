@@ -99,10 +99,6 @@ extension AgentSessionComposerSubmitRuntime {
                 case .codex, .start:
                     enqueueCanonicalStart(turn, claim: claim, host: host, stop: stop, receipt: receipt)
                 case .waitingInstruction:
-                    if provider != .codexExec {
-                        owner.usage.enqueueUserTurnEstimate(message: turn.message, attachments: row.attachments, for: session)
-                        _ = owner.usage.dequeuePendingNonCodexUserTokens(for: session)
-                    }
                     links.enqueueCanonicalWaitingInstruction(
                         command: command, text: turn.message, row: row, providerTaggedFiles: turn.providerTaggedFiles,
                         stop: stop, localComposerCandidate: turn.options.localComposerCandidate,

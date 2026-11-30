@@ -16904,8 +16904,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return UserTurnSubmissionResult.submitted
         }
         if route == .waitingInstruction {
-            usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
-            _ = usageRuntime.dequeuePendingNonCodexUserTokens(for: session)
             dispatchWaitingInstruction()
             return .submitted
         }

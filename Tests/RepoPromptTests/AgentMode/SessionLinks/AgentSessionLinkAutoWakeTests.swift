@@ -910,6 +910,23 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         session.runState = .waitingForApproval
         XCTAssertEqual(try submit(first), .queued)
 
+        let command = try host.scope.admit(session: session)
+        let links = try XCTUnwrap(host.scope.linkExecution)
+        let waiting = Task {
+            try await links.waitForInstruction(command: command, waitID: UUID(), prompt: nil, timeoutSeconds: nil)
+        }
+        defer { AgentSessionInteractionRuntime.cancelPendingInstruction(for: session) }
+        try await AsyncTestWait.waitUntil("instruction wait installed") {
+            await MainActor.run { session.instructionContinuation != nil }
+        }
+        let reply = "Continue with the current task"
+        XCTAssertEqual(try submit(reply), .queued)
+        await host.scope.messageDelivery.drain(for: ObjectIdentifier(session))
+        XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [AgentSessionUsageRuntime.estimateRuntimeTokens(for: first)])
+        guard session.instructionWait == nil else { return XCTFail("Waiting input was not delivered") }
+        let response = try await waiting.value
+        XCTAssertTrue(response.text?.contains(reply) == true)
+
         // The host accepts queued follow-ups but has no execution service for active steering.
         session.runState = .running
         XCTAssertEqual(try submit(refused), .refused(AgentSessionComposerSubmitRuntime.staleTargetMessage))
