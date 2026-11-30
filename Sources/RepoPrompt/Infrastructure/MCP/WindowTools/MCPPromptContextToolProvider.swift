@@ -368,10 +368,13 @@ final class MCPPromptContextToolProvider {
         }
 
         try await withPromptExportPhase(.promptExportIngressWait) {
-            _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngressForExplicitRequest(
-                userPath: written.absolutePath,
-                fallbackScope: destination.lookupRootScope
-            )
+            let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
+            let scopedRoots = await store.rootRefs(scope: destination.lookupRootScope)
+            // An alias can write through a parent root that also contains a separately loaded root.
+            // Wait for the root that accepted the write, even when the absolute path is in both.
+            if let writtenRoot = scopedRoots.first(where: { $0.id == written.rootID }) {
+                _ = await store.awaitAppliedIngress(rootRefs: [writtenRoot])
+            }
         }
 
         return try await withPromptExportPhase(.promptExportReplyAssembly) {

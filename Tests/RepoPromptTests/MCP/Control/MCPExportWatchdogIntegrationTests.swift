@@ -4595,6 +4595,58 @@ import XCTest
             }
         }
 
+        func testPromptExportWaitsForTheRootChosenByAnAliasAcrossNestedRoots() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let context = fixture.contextA
+                let window = context.window
+                let store = window.workspaceFileContextStore
+                let parent = fixture.rootURL.appendingPathComponent("ExportParent")
+                let nested = parent.appendingPathComponent("Nested")
+                let target = nested.appendingPathComponent("receipt.md")
+                let ingress = MCPPromptExportPhaseProbe()
+                do {
+                    let previousDisplay = window.promptManager.filePathDisplayOption
+                    defer { window.promptManager.filePathDisplayOption = previousDisplay }
+                    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths.append(contentsOf: [parent.path, nested.path])
+                    window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
+                    let endpoint = try fixture.endpointA()
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let roots = await store.rootRefs(scope: .visibleWorkspace)
+                    let parentRoot = try XCTUnwrap(roots.first { $0.standardizedFullPath == parent.standardizedFileURL.path })
+                    XCTAssertTrue(roots.contains { $0.standardizedFullPath == nested.standardizedFileURL.path })
+                    let parentID = parentRoot.id
+                    window.promptManager.filePathDisplayOption = .full
+                    MCPAppPhysicalCapabilityAdapters.setPromptExportPhaseHookForTesting { phase in
+                        guard phase == .afterDurableWrite else { return }
+                        await store.setAppliedIngressDidCaptureWatermarksHandler { watermarks in
+                            XCTAssertEqual(Set(watermarks.keys), [parentID])
+                            await ingress.recordEntry()
+                        }
+                    }
+                    defer { MCPAppPhysicalCapabilityAdapters.setPromptExportPhaseHookForTesting(nil) }
+                    let response = try await endpoint.callTool(
+                        name: MCPWindowToolName.prompt,
+                        arguments: ["op": "export", "path": "\(parentRoot.name)/Nested/receipt.md", "_rawJSON": true]
+                    )
+                    let exported = try XCTUnwrap(toolResultObject(response)["export"] as? [String: Any], response.rawJSON)
+                    XCTAssertEqual(exported["path"] as? String, target.standardizedFileURL.path)
+                    let ingressCount = await ingress.entryCount()
+                    XCTAssertEqual(ingressCount, 1)
+                    XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).contains(Self.exportReadbackPrompt))
+                    await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
+                } catch {
+                    await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+            }
+        }
+
         private static let exportReadbackPrompt = "Verify the exported prompt can be read using its receipt path."
 
         private static func assertExportReadback(
