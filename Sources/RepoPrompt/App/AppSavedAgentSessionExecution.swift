@@ -319,6 +319,7 @@ extension AgentSessionRuntimeHost {
         perf: any AgentModePerfRecording, diagnostics: any AgentSessionLinkCatalogEventSink
     ) throws {
         let links = try installCanonicalLinkExecution(skillCatalog: AgentSkillCatalog(), perfRecorder: perf, diagnostics: diagnostics)
+        scope.mcp.installRunRoute(id: routeID, bindings: route.runRouteBindings)
         let enable: AgentRunExecutionContracts.MCPServerEnabler = { [route] in await route.ensureHostProviderTransport() }
         installCodexRuntime(codexCoordinator, routeID: routeID, approvalStore: .shared, links: links, mcpServerEnabler: enable, modelRouterSettingsStore: settings)
         let input = makeCanonicalInputEnvironment()
