@@ -12334,7 +12334,7 @@ package actor WorkspaceFileContextStore {
             cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
             cancellationOwnerID: nil,
             sessionWorktreeReservationToken: nil,
-            reattachExistingPresentation: false,
+            presentationDelivery: .none,
             onLoaded: onLoaded
         )
     }
@@ -12343,7 +12343,7 @@ package actor WorkspaceFileContextStore {
     /// lifetime even when a window and the host observed different filesystem preferences.
     package func loadOrJoinGitDataRoot(
         path: String, fileSystemSettings: FileSystemSettingsSnapshot
-    ) async throws -> WorkspaceRootRef {
+    ) async throws -> (root: WorkspaceRootRef, retention: RootRetention) {
         try await loadRoot(
             path: path, isSystemRoot: false, kind: .workspaceGitData,
             respectRepoIgnore: fileSystemSettings.respectRepoIgnore,
@@ -12351,14 +12351,15 @@ package actor WorkspaceFileContextStore {
             skipSymlinks: fileSystemSettings.skipSymlinks,
             enableHierarchicalIgnores: fileSystemSettings.enableHierarchicalIgnores,
             cancelUnderlyingLoadOnCallerCancellation: true, cancellationOwnerID: nil,
-            sessionWorktreeReservationToken: nil, reattachExistingPresentation: false,
+            sessionWorktreeReservationToken: nil, presentationDelivery: .none,
             reuseExistingConfiguration: true
         ) { root in
             try Task.checkCancellation()
             guard let ref = exactRootRef(path: path, kind: .workspaceGitData), ref.id == root.id else {
                 throw WorkspaceFileContextStoreError.rootNotLoaded(root.id)
             }
-            return ref
+            // Acquire the host's exact lifetime before this delivery stops blocking window detach.
+            return try (ref, retainRoots(ids: [ref.id]))
         }
     }
 
@@ -12413,7 +12414,7 @@ package actor WorkspaceFileContextStore {
             cancelUnderlyingLoadOnCallerCancellation: cancelUnderlyingLoadOnCallerCancellation,
             cancellationOwnerID: cancellationOwnerID,
             sessionWorktreeReservationToken: sessionWorktreeReservationToken,
-            reattachExistingPresentation: true,
+            presentationDelivery: cancelUnderlyingLoadOnCallerCancellation ? .onLoad : .ifAlreadyPublished,
             onLoaded: { $0 }
         )
     }
@@ -12440,7 +12441,7 @@ package actor WorkspaceFileContextStore {
             cancelUnderlyingLoadOnCallerCancellation: true,
             cancellationOwnerID: cancellationOwnerID,
             sessionWorktreeReservationToken: nil,
-            reattachExistingPresentation: true
+            presentationDelivery: .onLoad
         ) { root in
             guard !unfinalizedLoadedRootIDs.contains(root.id),
                   let state = rootStatesByID[root.id]
@@ -12451,6 +12452,12 @@ package actor WorkspaceFileContextStore {
             rootPresentations[lifetime, default: .init()].pendingHandoffs.insert(id)
             return RootPresentationHandoff(root: root, id: id, lifetimeID: state.lifetimeID, attachmentGeneration: generation)
         }
+    }
+
+    private enum RootPresentationDelivery {
+        case none
+        case ifAlreadyPublished
+        case onLoad
     }
 
     private func loadRoot<Result: Sendable>(
@@ -12464,7 +12471,7 @@ package actor WorkspaceFileContextStore {
         cancelUnderlyingLoadOnCallerCancellation: Bool,
         cancellationOwnerID: UUID?,
         sessionWorktreeReservationToken: WorkspaceSessionWorktreeOwnershipToken?,
-        reattachExistingPresentation: Bool,
+        presentationDelivery: RootPresentationDelivery,
         reuseExistingConfiguration: Bool = false,
         onLoaded: (WorkspaceRootRecord) throws -> Result
     ) async throws -> Result {
@@ -12529,8 +12536,8 @@ package actor WorkspaceFileContextStore {
                     await rootLoadDidJoinInFlightHandler(standardizedPath)
                 }
             #endif
-            let reattachesFinalizedPresentation = reattachExistingPresentation
-                && finalizedRootLoad(inFlight.completion) != nil
+            let deliversPresentation = presentationDelivery == .onLoad
+                || (presentationDelivery == .ifAlreadyPublished && finalizedRootLoad(inFlight.completion) != nil)
             return try await awaitRootLoadTask(
                 inFlight,
                 standardizedPath: standardizedPath,
@@ -12538,7 +12545,7 @@ package actor WorkspaceFileContextStore {
                 cancellationOwnerID: cancellationOwnerID
             ) { root in
                 let result = try onLoaded(root)
-                if cancelUnderlyingLoadOnCallerCancellation || reattachesFinalizedPresentation {
+                if deliversPresentation {
                     deliverRootPresentation(root)
                 }
                 return result
@@ -12561,7 +12568,7 @@ package actor WorkspaceFileContextStore {
                 throw WorkspaceFileContextStoreError.rootAlreadyLoadedWithDifferentConfiguration(standardizedPath)
             }
             let result = try onLoaded(existing)
-            if reattachExistingPresentation {
+            if presentationDelivery != .none {
                 deliverRootPresentation(existing)
             }
             #if DEBUG
@@ -12639,7 +12646,7 @@ package actor WorkspaceFileContextStore {
             cancellationOwnerID: cancellationOwnerID
         ) { root in
             let result = try onLoaded(root)
-            if cancelUnderlyingLoadOnCallerCancellation {
+            if presentationDelivery == .onLoad {
                 deliverRootPresentation(root)
             }
             return result

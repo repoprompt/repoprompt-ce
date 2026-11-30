@@ -44,6 +44,7 @@ extension AgentSessionRuntimeHost {
         let requireCurrent = origin.requireCurrent
         let settingsStore = modelRouterSettingsStore
         let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: origin.tab.id)
+        var gitRootRetentions: [WorkspaceFileContextStore.RootRetention] = []
         let config = MCPGitToolProvider.HostExecution(
             workspaceID: workspace.id, workspaceDirectory: directory, repoPaths: workspace.repoPaths,
             tabID: origin.tab.id, selection: origin.tab.selection, lookup: origin.lookup,
@@ -52,11 +53,12 @@ extension AgentSessionRuntimeHost {
                 try await requireCurrent()
                 guard !workspace.isSystemWorkspace else { throw MCPFileToolAuthorityFailure.unavailable }
                 let path = directory.appendingPathComponent("_git_data", isDirectory: true).path
-                let root = try await files.loadOrJoinGitDataRoot(
+                let retained = try await files.loadOrJoinGitDataRoot(
                     path: path, fileSystemSettings: settingsStore.fileSystemSettingsSnapshot()
                 )
+                gitRootRetentions.append(retained.retention)
                 try await requireCurrent()
-                return root
+                return retained.root
             }, commitArtifacts: { candidates in
                 let current = try await origin.currentWorkspace()
                 let merge = WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: origin.tab.selection, candidates: candidates)
@@ -86,7 +88,18 @@ extension AgentSessionRuntimeHost {
                 _ = try activation.gitArtifactAdvertisements.replace(identity: identity, capability: capability, artifacts: artifacts)
             }
         )
-        return try await MCPGitToolProvider().executeDomainRead(context: domain, appContext: nil, args: args, sideEffects: effects, host: config)
+        let result: Result<Value, Error>
+        do {
+            result = try await .success(MCPGitToolProvider().executeDomainRead(
+                context: domain, appContext: nil, args: args, sideEffects: effects, host: config
+            ))
+        } catch {
+            result = .failure(error)
+        }
+        for retention in gitRootRetentions {
+            await files.releaseRootRetention(retention)
+        }
+        return try result.get()
     }
 
     func readHostSelectedGitArtifact(

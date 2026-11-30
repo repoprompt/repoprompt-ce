@@ -150,11 +150,6 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertTrue(host.makeHostFileReadResources(lease).settings === settings)
         XCTAssertTrue(host.makeCanonicalInputEnvironment()(session).settings === settings)
 
-        var behavior = settings.contextBuilderBehaviorSettings()
-        behavior.questionTimeoutSeconds = 127
-        settings.setContextBuilderBehaviorSettings(behavior, commit: false)
-        XCTAssertEqual(host.hostQuestionTimeout(), 127)
-
         settings.setCodeMapsGloballyDisabled(true, commit: false)
         let selection = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.manageSelection, metadata: metadata)
         do {
@@ -171,6 +166,53 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let result = try await host.executeHostAgentManage(["op": .string("list_agents")], invocation: discovery)
         XCTAssertNotNil(result.objectValue?["task_labels"])
         XCTAssertNil(result.objectValue?["agents"])
+    }
+
+    @MainActor
+    func testRegisteredAskUserResolvesTimeoutForTheRequestingHost() async throws {
+        var requests: [(timeout: TimeInterval, invoke: @MainActor () async throws -> Value)] = []
+        for timeout in [127.0, 193.0] {
+            let sessionID = UUID()
+            let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+            let settings = fixture.settingsStore
+            var behavior = settings.contextBuilderBehaviorSettings()
+            behavior.questionTimeoutSeconds = timeout
+            settings.setContextBuilderBehaviorSettings(behavior, commit: false)
+            let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+                resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: settings,
+                runtime: fixture.runtime
+            ) { host, roots in
+                try await self.installTestVisibleExecution(host, roots: roots, settings: settings, service: fixture.mcpService)
+            }
+            addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+            let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+            let (_, _, metadata) = try await bindAgentRun(
+                host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+            )
+            let name = MCPWindowToolName.askUser
+            let connectionID = try XCTUnwrap(metadata.connectionID)
+            let invocation = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+            let security = await ServerNetworkManager.shared.debugDomainInvocationSecurityContextForTesting(
+                connectionID: connectionID, toolName: name
+            )
+            let registered = await fixture.runtime.toolRegistry.resolve(toolName: name, scope: .window(id: host.routeID))
+            let tool = try XCTUnwrap(registered)
+            await fixture.runtime.interactionBroker.installNegotiatedElicitationProvider(.init(
+                kind: .elicitation, present: { request in
+                    try .double(XCTUnwrap(request.renewalTimeoutSeconds))
+                }, cancel: { _ in }
+            ), clientID: connectionID)
+            requests.append((timeout, {
+                try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                    try await MCPInvocationContextBridge.withInvocation(invocation) { try await tool.binding([:]) }
+                }
+            }))
+        }
+        for request in requests {
+            let reply = try await request.invoke()
+            XCTAssertEqual(reply, .double(request.timeout))
+        }
     }
 
     @MainActor
