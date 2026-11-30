@@ -4516,6 +4516,7 @@ import XCTest
                     try "seed".write(to: owner.appendingPathComponent("reports/seed.txt"), atomically: true, encoding: .utf8)
                     let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
                     window.workspaceManager.workspaces[index].repoPaths.append(owner.path)
+                    window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
                     try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
                     let roots = await window.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
                     let root = try XCTUnwrap(roots.first { $0.standardizedFullPath == owner.standardizedFileURL.path })
@@ -4529,15 +4530,10 @@ import XCTest
                             let suffix = isIgnored ? ".ignored.md" : ".md"
                             let relativePath = "reports/\(display.rawValue)\(suffix)"
                             let target = owner.appendingPathComponent(relativePath)
-                            let response = try await endpoint.callTool(
-                                name: toolName,
-                                arguments: ["op": "export", "path": relativePath, "_rawJSON": true]
-                            )
-                            let payload = try Self.toolResultObject(response)
-                            let exported = try XCTUnwrap(payload["export"] as? [String: Any], response.rawJSON)
                             let expected = display == .full ? target.standardizedFileURL.path : "\(root.name)/\(relativePath)"
-                            XCTAssertEqual(exported["path"] as? String, expected)
-                            XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+                            try await Self.assertExportReadback(
+                                endpoint, tool: toolName, input: relativePath, target: target, expectedPath: expected
+                            )
                             let eligibility = await service.catalogRegularFileEligibility(relativePath: relativePath)
                             XCTAssertEqual(eligibility, isIgnored ? .ineligible(.ignored) : .eligible)
                         }
@@ -4549,6 +4545,69 @@ import XCTest
                 await fixture.cleanup()
                 try await fixture.assertCleanedUp()
             }
+        }
+
+        func testRelativePromptExportFallsBackWhenLiteralPathShadowsRootAlias() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let context = fixture.contextA
+                let window = context.window
+                let owner = fixture.rootURL.appendingPathComponent("App")
+                let peer = context.rootURL
+                do {
+                    let previousDisplay = window.promptManager.filePathDisplayOption
+                    defer { window.promptManager.filePathDisplayOption = previousDisplay }
+                    let fm = FileManager.default
+                    for directory in ["reports", "App/reports/dir_collision.md"] {
+                        try fm.createDirectory(at: owner.appendingPathComponent(directory), withIntermediateDirectories: true)
+                    }
+                    try fm.createDirectory(at: peer.appendingPathComponent("App/App"), withIntermediateDirectories: true)
+                    try "seed".write(to: owner.appendingPathComponent("reports/seed.txt"), atomically: true, encoding: .utf8)
+                    try "seed".write(to: owner.appendingPathComponent("App/seed.txt"), atomically: true, encoding: .utf8)
+                    try "/App/reports/export.md\n".write(to: owner.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+                    try "WRONG_SAME_ROOT".write(to: owner.appendingPathComponent("App/reports/export.md"), atomically: true, encoding: .utf8)
+                    try fm.createSymbolicLink(atPath: owner.appendingPathComponent("App/reports/link.md").path, withDestinationPath: "missing")
+                    try "WRONG_PEER_ROOT".write(to: peer.appendingPathComponent("App/App/out.md"), atomically: true, encoding: .utf8)
+
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths.append(owner.path)
+                    window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
+                    let endpoint = try fixture.endpointA()
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    window.promptManager.filePathDisplayOption = .relative
+                    for (tool, input) in [
+                        (MCPWindowToolName.prompt, "reports/export.md"),
+                        (MCPWindowToolName.workspaceContext, "reports/dir_collision.md"),
+                        (MCPWindowToolName.workspaceContext, "reports/link.md"),
+                        (MCPWindowToolName.prompt, "App/out.md")
+                    ] {
+                        let target = owner.appendingPathComponent(input)
+                        try await Self.assertExportReadback(
+                            endpoint, tool: tool, input: input, target: target, expectedPath: target.standardizedFileURL.path
+                        )
+                    }
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+            }
+        }
+
+        private static let exportReadbackPrompt = "Verify the exported prompt can be read using its receipt path."
+
+        private static func assertExportReadback(
+            _ endpoint: PersistentMCPTestEndpoint, tool: String, input: String, target: URL, expectedPath: String
+        ) async throws {
+            let response = try await endpoint.callTool(name: tool, arguments: ["op": "export", "path": input, "_rawJSON": true])
+            let exported = try XCTUnwrap(toolResultObject(response)["export"] as? [String: Any], response.rawJSON)
+            let path = try XCTUnwrap(exported["path"] as? String)
+            XCTAssertEqual(path, expectedPath)
+            let content = try String(contentsOf: target, encoding: .utf8)
+            XCTAssertTrue(content.contains(exportReadbackPrompt), content)
+            let read = try await endpoint.callTool(name: "read_file", arguments: ["path": path, "_rawJSON": true])
+            XCTAssertEqual(try toolResultObject(read)["content"] as? String, content, read.rawJSON)
         }
 
         func testExportFailsClosedForStaleBoundRootAndDetachedCollidingRootViaPublicProviders() async throws {
