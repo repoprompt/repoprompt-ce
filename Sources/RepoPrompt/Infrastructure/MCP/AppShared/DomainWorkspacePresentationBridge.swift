@@ -352,6 +352,7 @@ private extension DomainCommandOutcome {
 final class DomainWorkspacePresentationBridge {
     private weak var workspaceManager: WorkspaceManagerViewModel?
     private let client: DomainWorkspaceAuthorityClient
+    private let publishAcceptedMetadata: ([DomainWorkspaceSnapshot]) -> Void
     private var subscriptionTask: Task<Void, Never>?
     /// Subscription incarnation created by `start()` and invalidated by `stop()`. An authority read
     /// that returns after stop must neither apply a stale snapshot nor credit a newer run.
@@ -370,7 +371,12 @@ final class DomainWorkspacePresentationBridge {
     private var catalogRefreshTask: Task<Void, Never>?
     private var catalogRefreshID: UUID?
 
-    init(workspaceManager: WorkspaceManagerViewModel, client: DomainWorkspaceAuthorityClient) {
+    init(
+        workspaceManager: WorkspaceManagerViewModel,
+        client: DomainWorkspaceAuthorityClient,
+        publishAcceptedMetadata: @escaping ([DomainWorkspaceSnapshot]) -> Void = { _ in }
+    ) {
+        self.publishAcceptedMetadata = publishAcceptedMetadata
         self.workspaceManager = workspaceManager
         self.client = client
     }
@@ -803,7 +809,7 @@ final class DomainWorkspacePresentationBridge {
         // Preserve a newer local edit without treating an unrelated newer canonical snapshot as
         // its write baseline. Cached overlays remain subject to the same per-record witness.
         if projectedDigests[workspaceID] != workspace.document.contentDigest {
-            WindowStatesManager.shared.publishCanonicalOversightMetadata([workspace])
+            publishAcceptedMetadata([workspace])
         }
         projectedModels[workspaceID] = model
         projectedDigests[workspaceID] = workspace.document.contentDigest
@@ -986,7 +992,7 @@ final class DomainWorkspacePresentationBridge {
         )
         guard case let .accepted(receipt) = result else { return result.rejection }
         guard isCurrentRun(runID) else { return nil }
-        WindowStatesManager.shared.publishCanonicalOversightMetadata(available.workspaces.filter {
+        publishAcceptedMetadata(available.workspaces.filter {
             projectedDigests[$0.document.workspaceID] != $0.document.contentDigest
         })
         // Accepted chooser publication can synchronously adopt another model for the same digest.

@@ -28,7 +28,7 @@ extension AgentSessionLinkExecutionRuntime {
             in: session.worktreeBindings, fallbackWorkspacePath: activation.oversightPrimaryRoot
         )
         return AgentMonitorLocationLabelFormatter.label(
-            worktreeLabel: binding.map { AgentWorktreeIndicatorResolver.label(for: $0.summary) },
+            worktreeLabel: binding.map { AgentWorktreeLabelFormatter.label(for: $0.summary) },
             workspaceName: activation.oversightWorkspaceName
         )
     }
