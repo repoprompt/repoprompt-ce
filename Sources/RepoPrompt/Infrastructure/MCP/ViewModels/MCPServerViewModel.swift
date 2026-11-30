@@ -5925,7 +5925,7 @@ final class MCPServerViewModel: ObservableObject {
                     addToSelection: shouldSelectCreatedFileInActiveUI,
                     lookupRootScope: lookupContext.rootScope,
                     mutationRootMappings: mutationRootMappings
-                )
+                ).file
 
             case "delete":
                 // Validate that the path is absolute for safety. Destructive delete intentionally
@@ -6017,7 +6017,7 @@ final class MCPServerViewModel: ObservableObject {
         addToSelection: Bool = true,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         mutationRootMappings: [DomainMutationPhysicalRootMapping] = []
-    ) async throws -> WorkspaceFileRecord? {
+    ) async throws -> WorkspaceFileEditHost.WriteReceipt {
         do {
             let store = promptVM.workspaceFileContextStore
             let mutationService = WorkspaceFileMutationService(store: store)
@@ -6041,7 +6041,7 @@ final class MCPServerViewModel: ObservableObject {
                 writeReceipt: receipt
             )
             try await host.writeText(path: path, content: content, overwrite: overwrite)
-            return receipt.file
+            return receipt
         } catch is CancellationError {
             throw CancellationError()
         } catch FileSystemError.fileAlreadyExists {
@@ -6215,45 +6215,31 @@ final class MCPServerViewModel: ObservableObject {
         content: String,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         mutationRootMappings: [DomainMutationPhysicalRootMapping]
-    ) async throws -> String {
+    ) async throws -> WorkspaceFileWriteDestination {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let expandedPath = (trimmed as NSString).expandingTildeInPath
         let standardizedPath = (expandedPath as NSString).standardizingPath
         let resolvedPath = expandedPath.hasPrefix("/") ? standardizedPath : trimmed
 
-        // Relative paths should continue to be resolved inside the workspace.
-        guard resolvedPath.hasPrefix("/") else {
-            try await writeFile(
-                path: resolvedPath,
-                content: content,
-                overwrite: false,
-                addToSelection: false,
-                lookupRootScope: lookupRootScope,
-                mutationRootMappings: mutationRootMappings
-            )
-            return resolvedPath
+        if resolvedPath.hasPrefix("/") {
+            let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: lookupRootScope)
+            guard roots.contains(where: { StandardizedPath.isDescendant(resolvedPath, of: $0.standardizedFullPath) }) else {
+                throw MCPError.invalidParams("Protected prompt export outside a loaded workspace root is unsupported.")
+            }
         }
 
-        let roots = await promptVM.workspaceFileContextStore.rootRefs(scope: lookupRootScope)
-        let isUnderRoot = roots.contains { root in
-            resolvedPath == root.standardizedFullPath || StandardizedPath.isDescendant(resolvedPath, of: root.standardizedFullPath)
-        }
-
-        if isUnderRoot {
-            try await writeFile(
-                path: resolvedPath,
-                content: content,
-                overwrite: false,
-                addToSelection: false,
-                lookupRootScope: lookupRootScope,
-                mutationRootMappings: mutationRootMappings
-            )
-            return resolvedPath
-        }
-
-        throw MCPError.invalidParams(
-            "Protected prompt export outside a loaded workspace root is unsupported."
+        let receipt = try await writeFile(
+            path: resolvedPath,
+            content: content,
+            overwrite: false,
+            addToSelection: false,
+            lookupRootScope: lookupRootScope,
+            mutationRootMappings: mutationRootMappings
         )
+        guard let destination = receipt.destination else {
+            throw MCPError.internalError("Prompt export write completed without a destination receipt.")
+        }
+        return destination
     }
 
     private func renameFile(

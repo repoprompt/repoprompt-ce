@@ -31,22 +31,27 @@ package enum WorkspaceFileCreatePathResolutionPolicy {
     case canonicalAliasFirst
 }
 
+package struct WorkspaceFileWriteDestination: Equatable {
+    package let rootID: UUID
+    package let relativePath: String
+    package let absolutePath: String
+}
+
 package struct WorkspaceFileMutationWriteResult: Equatable {
-    let diskSucceeded: Bool
-    package let materializedFile: WorkspaceFileRecord?
-    package let catalogIneligibility: CatalogRegularFileIneligibilityReason?
+    let diskSucceeded = true
+    package let destination: WorkspaceFileWriteDestination
+    let catalogResult: WorkspaceFileCatalogMaterializationResult?
+
+    package var materializedFile: WorkspaceFileRecord? {
+        catalogResult?.file
+    }
+
+    package var catalogIneligibility: CatalogRegularFileIneligibilityReason? {
+        catalogResult?.ineligibilityReason
+    }
 
     var catalogMaterialized: Bool {
         materializedFile != nil
-    }
-
-    static func fromCatalogMaterialization(_ result: WorkspaceFileCatalogMaterializationResult) -> WorkspaceFileMutationWriteResult {
-        switch result {
-        case let .materialized(file):
-            WorkspaceFileMutationWriteResult(diskSucceeded: true, materializedFile: file, catalogIneligibility: nil)
-        case let .ineligible(reason):
-            WorkspaceFileMutationWriteResult(diskSucceeded: true, materializedFile: nil, catalogIneligibility: reason)
-        }
     }
 }
 
@@ -120,10 +125,10 @@ package struct WorkspaceFileMutationService {
             rootMappings: mutationRootMappings
         )
         let result = try await store.editFile(rootID: file.rootID, relativePath: file.standardizedRelativePath, newContent: content)
-        if let result {
-            return .fromCatalogMaterialization(result)
-        }
-        return WorkspaceFileMutationWriteResult(diskSucceeded: true, materializedFile: nil, catalogIneligibility: nil)
+        return WorkspaceFileMutationWriteResult(
+            destination: .init(rootID: file.rootID, relativePath: file.standardizedRelativePath, absolutePath: file.standardizedFullPath),
+            catalogResult: result
+        )
     }
 
     @discardableResult
@@ -143,10 +148,10 @@ package struct WorkspaceFileMutationService {
             newContent: content,
             expectedOriginalContent: expectedOriginalContent
         )
-        if let result {
-            return .fromCatalogMaterialization(result)
-        }
-        return WorkspaceFileMutationWriteResult(diskSucceeded: true, materializedFile: nil, catalogIneligibility: nil)
+        return WorkspaceFileMutationWriteResult(
+            destination: .init(rootID: file.rootID, relativePath: file.standardizedRelativePath, absolutePath: file.standardizedFullPath),
+            catalogResult: result
+        )
     }
 
     func createFile(
@@ -321,7 +326,10 @@ package struct WorkspaceFileMutationService {
             overwrite: overwrite,
             validating: rootScope
         )
-        return .fromCatalogMaterialization(result)
+        return WorkspaceFileMutationWriteResult(
+            destination: .init(rootID: root.id, relativePath: relativePath, absolutePath: absolutePath),
+            catalogResult: result
+        )
     }
 
     private func resolvedAbsoluteCreateResult(

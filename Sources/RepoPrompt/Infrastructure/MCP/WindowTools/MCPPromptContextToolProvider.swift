@@ -353,23 +353,23 @@ final class MCPPromptContextToolProvider {
             )
         }
 
-        let resolvedPath = try await withPromptExportPhase(.promptExportDurableWrite) {
+        let written = try await withPromptExportPhase(.promptExportDurableWrite) {
             await dependencies.prompt.reachExportPhaseHook(.beforeDurableWrite)
             try Task.checkCancellation()
             try await validateExportAuthority(exportAuthority)
-            let path = try await dependencies.prompt.writePromptExportFile(
+            let receipt = try await dependencies.prompt.writePromptExportFile(
                 destination.physicalPath,
                 text,
                 destination.lookupRootScope,
                 destination.mutationRootMappings
             )
             await dependencies.prompt.reachExportPhaseHook(.afterDurableWrite)
-            return path
+            return receipt
         }
 
         try await withPromptExportPhase(.promptExportIngressWait) {
             _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngressForExplicitRequest(
-                userPath: resolvedPath,
+                userPath: written.absolutePath,
                 fallbackScope: destination.lookupRootScope
             )
         }
@@ -377,15 +377,16 @@ final class MCPPromptContextToolProvider {
         return try await withPromptExportPhase(.promptExportReplyAssembly) {
             let exportPath: String
             if exportMetadata.pathDisplay == .full {
-                exportPath = resolvedPath
+                exportPath = written.absolutePath
             } else {
                 let rootRefs = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
                     scope: destination.lookupRootScope
                 )
-                exportPath = MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
-                    forPath: resolvedPath,
-                    rootRefs: rootRefs
-                )
+                if let root = rootRefs.first(where: { $0.id == written.rootID }) {
+                    exportPath = ClientPathFormatter.displayPath(root: root, relativePath: written.relativePath, visibleRoots: rootRefs)
+                } else {
+                    exportPath = written.absolutePath
+                }
             }
             let envelope = ToolResultDTOs.PromptToolEnvelope.forExport(ToolResultDTOs.PromptExportReply(
                 path: exportPath,

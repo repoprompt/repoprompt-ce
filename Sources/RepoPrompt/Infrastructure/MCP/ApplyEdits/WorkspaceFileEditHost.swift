@@ -8,7 +8,10 @@ struct WorkspaceFileEditHost: FileEditHost {
     final class WriteReceipt {
         private(set) var file: WorkspaceFileRecord?
 
-        func record(_ file: WorkspaceFileRecord?) {
+        private(set) var destination: WorkspaceFileWriteDestination?
+
+        func record(_ result: WorkspaceFileMutationWriteResult, file: WorkspaceFileRecord?) {
+            destination = result.destination
             self.file = file
         }
     }
@@ -87,12 +90,12 @@ struct WorkspaceFileEditHost: FileEditHost {
                 throw FileManagerError.fileSystemServiceNotFoundWithContext("Existing file write requires overwrite semantics.")
             }
             try Task.checkCancellation()
-            try await mutationService.overwrite(
+            let result = try await mutationService.overwrite(
                 file: file,
                 content: content,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(file)
+            await writeReceipt?.record(result, file: file)
 
         case let .create(path):
             try Task.checkCancellation()
@@ -105,7 +108,7 @@ struct WorkspaceFileEditHost: FileEditHost {
                 pathResolutionPolicy: createPathResolutionPolicy,
                 mutationRootMappings: mutationRootMappings
             )
-            await writeReceipt?.record(writeResult.materializedFile)
+            await writeReceipt?.record(writeResult, file: writeResult.materializedFile)
             if selectCreatedFiles, let selectionCoordinator, let created = writeResult.materializedFile {
                 _ = await selectionCoordinator.addPathsToActiveSelection(
                     paths: [created.standardizedFullPath],

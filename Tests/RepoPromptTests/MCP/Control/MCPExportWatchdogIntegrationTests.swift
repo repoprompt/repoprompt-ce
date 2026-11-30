@@ -4501,6 +4501,56 @@ import XCTest
             }
         }
 
+        func testRelativePromptExportReportsResolvedMultiRootDestination() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let context = fixture.contextA
+                let window = context.window
+                let owner = fixture.rootURL.appendingPathComponent("ExportRoot", isDirectory: true)
+                do {
+                    let previousDisplay = window.promptManager.filePathDisplayOption
+                    defer { window.promptManager.filePathDisplayOption = previousDisplay }
+                    let endpoint = try fixture.endpointA()
+                    try FileManager.default.createDirectory(at: owner.appendingPathComponent("reports"), withIntermediateDirectories: true)
+                    try "*.ignored.md\n".write(to: owner.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+                    try "seed".write(to: owner.appendingPathComponent("reports/seed.txt"), atomically: true, encoding: .utf8)
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths.append(owner.path)
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let roots = await window.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
+                    let root = try XCTUnwrap(roots.first { $0.standardizedFullPath == owner.standardizedFileURL.path })
+                    XCTAssertEqual(roots.count, 2)
+                    let loadedService = await window.workspaceFileContextStore.fileSystemServiceForTesting(rootID: root.id)
+                    let service = try XCTUnwrap(loadedService)
+
+                    for display in [FilePathDisplay.full, .relative] {
+                        window.promptManager.filePathDisplayOption = display
+                        for (toolName, isIgnored) in [(MCPWindowToolName.prompt, false), (MCPWindowToolName.workspaceContext, true)] {
+                            let suffix = isIgnored ? ".ignored.md" : ".md"
+                            let relativePath = "reports/\(display.rawValue)\(suffix)"
+                            let target = owner.appendingPathComponent(relativePath)
+                            let response = try await endpoint.callTool(
+                                name: toolName,
+                                arguments: ["op": "export", "path": relativePath, "_rawJSON": true]
+                            )
+                            let payload = try Self.toolResultObject(response)
+                            let exported = try XCTUnwrap(payload["export"] as? [String: Any], response.rawJSON)
+                            let expected = display == .full ? target.standardizedFileURL.path : "\(root.name)/\(relativePath)"
+                            XCTAssertEqual(exported["path"] as? String, expected)
+                            XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
+                            let eligibility = await service.catalogRegularFileEligibility(relativePath: relativePath)
+                            XCTAssertEqual(eligibility, isIgnored ? .ineligible(.ignored) : .eligible)
+                        }
+                    }
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+            }
+        }
+
         func testExportFailsClosedForStaleBoundRootAndDetachedCollidingRootViaPublicProviders() async throws {
             for toolName in [MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext] {
                 try await MCPSharedServerTestLease.shared.withLease { lease in
