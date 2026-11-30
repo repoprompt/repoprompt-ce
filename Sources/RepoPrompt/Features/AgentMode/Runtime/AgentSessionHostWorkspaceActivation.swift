@@ -9,6 +9,10 @@ import RepoPromptWorkspaceCore
 @MainActor
 final class AgentSessionHostWorkspaceActivation {
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
+    #if DEBUG
+        var test_beforeGitArtifactAdvertisement: (@MainActor () async -> Void)?
+    #endif
+
     struct Key: Equatable {
         let windowID: Int
         let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner

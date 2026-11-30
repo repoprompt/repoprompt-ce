@@ -168,8 +168,20 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertNil(result.objectValue?["agents"])
     }
 
+    #if DEBUG
+        @MainActor
+        func testHostGitArtifactRemainsReadableAfterTheWindowDetachesItsRoot() async throws {
+            try await exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: false)
+        }
+
+        @MainActor
+        func testCancelledHostGitInvocationReleasesItsPinBeforeDelayedAdvertisement() async throws {
+            try await exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: true)
+        }
+    #endif
+
     @MainActor
-    func testHostGitArtifactRemainsReadableAfterTheWindowDetachesItsRoot() async throws {
+    private func exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: Bool) async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
         let repository = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
@@ -214,7 +226,69 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         addTeardownBlock { await fixture.files.releaseRootRetention(incumbent.retention) }
         await fixture.files.detachRootPresentations(ids: [incumbent.root.id])
 
-        let diff = try await invoke(MCPWindowToolName.git, ["op": .string("diff"), "artifacts": .bool(true)])
+        let gitArguments: [String: Value] = ["op": .string("diff"), "artifacts": .bool(true)]
+        #if DEBUG
+            if cancelBeforeAdvertisement {
+                let activation = try XCTUnwrap(host.workspaceActivation)
+                let beforeAdvertisement = expectation(description: "Git selection committed and advertisement admitted")
+                let gate = AsyncStream<Void>.makeStream()
+                activation.test_beforeGitArtifactAdvertisement = {
+                    beforeAdvertisement.fulfill()
+                    for await _ in gate.stream {}
+                }
+                defer {
+                    activation.test_beforeGitArtifactAdvertisement = nil
+                    gate.continuation.finish()
+                }
+                let callerFinished = expectation(description: "Cancelled Git caller finished before advertisement")
+                let publication = Task {
+                    defer { callerFinished.fulfill() }
+                    return try await invoke(MCPWindowToolName.git, gitArguments)
+                }
+                await fulfillment(of: [beforeAdvertisement], timeout: 10)
+                publication.cancel()
+                await fulfillment(of: [callerFinished], timeout: 5)
+                gate.continuation.finish()
+                do {
+                    _ = try await publication.value
+                    XCTFail("The cancelled Git caller must report cancellation")
+                } catch is CancellationError {}
+
+                let connection = try host.route.fileReadConnection(metadata: metadata)
+                let handle = try await host.route.fileReadHandle(for: connection)
+                let coordinator = host.route.readSideEffectCoordinator
+                let revision = try await coordinator.highWaterRevision(for: handle, effectClass: .gitArtifacts)
+                try await coordinator.drain(handle: handle, effectClass: .gitArtifacts, through: revision)
+
+                // The independent incumbent keeps the old lifetime queryable. A stale
+                // receipt cannot authorize an advertisement just because that root exists.
+                let context = await FrozenPromptGitReviewContext.make(
+                    workspaceID: fixture.workspace.id, workspaceDirectoryPath: gitDataPath.deletingLastPathComponent().path,
+                    workspaceRootPaths: fixture.workspace.repoPaths, tabID: tab.id, sessionID: sessionID,
+                    bindings: [], base: "HEAD", store: fixture.files
+                )
+                let capability = try XCTUnwrap(context.artifactCapability)
+                XCTAssertEqual(capability.gitDataRoot, incumbent.root)
+                let canonical = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+                let bytes = try XCTUnwrap(canonical?.document.documentBytes)
+                let saved = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
+                let selectedPath = try XCTUnwrap(saved.composeTabs.first?.selection.selectedPaths.first)
+                let prefix = incumbent.root.standardizedFullPath + "/"
+                XCTAssertTrue(selectedPath.hasPrefix(prefix), selectedPath)
+                let alias = "_git_data/" + selectedPath.dropFirst(prefix.count)
+                let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: tab.id)
+                XCTAssertEqual(
+                    activation.gitArtifactAdvertisements.lookup(exactAlias: alias, identity: identity, capability: capability),
+                    .rejected(.neverAdvertised)
+                )
+                await fixture.files.releaseRootRetention(incumbent.retention)
+                let afterRelease = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
+                XCTAssertNil(afterRelease)
+                return
+            }
+        #endif
+
+        let diff = try await invoke(MCPWindowToolName.git, gitArguments)
         let aliases = diff.objectValue?["primary_artifacts"]?.objectValue?["auto_selected"]?.arrayValue
         let alias = try XCTUnwrap(aliases?.first?.stringValue, "\(diff)")
         await fixture.files.releaseRootRetention(incumbent.retention)
