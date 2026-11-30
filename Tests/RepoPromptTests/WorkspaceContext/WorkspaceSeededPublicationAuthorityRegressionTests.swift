@@ -519,6 +519,23 @@ import XCTest
             }
         }
 
+        private final class OriginalReadDeadlineClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var checksBeforeExpiry: Int
+
+            init(checksBeforeExpiry: Int) {
+                self.checksBeforeExpiry = checksBeforeExpiry
+            }
+
+            func now() -> Duration {
+                lock.withLock {
+                    guard checksBeforeExpiry > 0 else { return .seconds(1) }
+                    checksBeforeExpiry -= 1
+                    return .zero
+                }
+            }
+        }
+
         func testPreWriteWaitBudgetDerivesFromShortestClientAllowance() {
             XCTAssertEqual(MCPTimeoutPolicy.antigravityToolCallAbortSeconds, 180)
             XCTAssertEqual(
@@ -624,11 +641,11 @@ import XCTest
                 await self.beginGitMutation(seeded, generation: 1)
                 let service = self.service(seeded, deadline: Self.deadline(after: .seconds(60)))
                 let request = self.rewriteRequest(seeded)
-                let read = Task { try await service.run(request) }
+                let read = Task { _ = try await service.run(request) }
                 await seeded.store.waitForPublishedSeededAuthorityWaiterForTesting(rootID: seeded.rootID)
                 read.cancel()
                 do {
-                    _ = try await read.value
+                    try await read.value
                     XCTFail("cancelled read must not succeed")
                 } catch is CancellationError {
                 } catch {
@@ -640,6 +657,26 @@ import XCTest
                 XCTAssertEqual(try String(contentsOf: seeded.fileURL, encoding: .utf8), Self.originalText)
                 await self.finishGitMutation(seeded, generation: 2)
                 await seeded.store.waitForPublishedSeededAuthorityReconciliationForTesting(rootID: seeded.rootID)
+            }
+        }
+
+        func testExpiryAtEitherOriginalReadAuthorityCheckIsAReplaySafeFreshnessFailure() async throws {
+            try await withBlockableSeededRoot { seeded in
+                // The first authority check precedes file I/O and the second follows it.
+                for checksBeforeExpiry in 0 ... 1 {
+                    let clock = OriginalReadDeadlineClock(checksBeforeExpiry: checksBeforeExpiry)
+                    let deadline = MCPDomainAdmissionDeadline(
+                        instant: .seconds(1),
+                        now: { clock.now() },
+                        sleep: { _ in XCTFail("A fresh root should not park in the Git-sync wait") }
+                    )
+                    do {
+                        _ = try await self.service(seeded, deadline: deadline).run(self.rewriteRequest(seeded))
+                        XCTFail("The original read should fail at authority check \(checksBeforeExpiry + 1)")
+                    } catch is WorkspaceSeededAuthorityWaitTimeout {
+                        XCTAssertEqual(try String(contentsOf: seeded.fileURL, encoding: .utf8), Self.originalText)
+                    }
+                }
             }
         }
 

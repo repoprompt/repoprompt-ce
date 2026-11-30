@@ -17,6 +17,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import SwiftUI
 
 #if DEBUG
@@ -14443,13 +14444,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 : nil
             // One absolute deadline bounds both queue waits (connection lane, then window lease).
             let admissionDeadline = promptExportExecutionEnvelope?.admissionDeadline ?? mutationCall?.preWriteWaitDeadline
-            func mutationAdmissionTimeoutResult() -> CallTool.Result {
-                let failure = MCPMutationRetryableFailure.admissionTimeout()
+            @Sendable func mutationWaitFailureResult(
+                _ failure: MCPMutationRetryableFailure,
+                settlement: String
+            ) -> CallTool.Result {
                 var metadata: [String: Value] = [
                     "retryable": .bool(failure.retryable),
                     "retry_after_ms": .int(failure.retryAfterMilliseconds),
                     "mutation_state": .string("not_applied"),
-                    "settlement": .string("admission_timeout"),
+                    "settlement": .string(settlement),
                     "tool": .string(toolName),
                     "suggestion": .string(failure.suggestion)
                 ]
@@ -14459,7 +14462,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 return Self.executionContractToolErrorResult(
                     rawJSON: capturedRawJSON,
                     code: failure.errorCode,
-                    message: failure.errorMessage,
+                    message: capturedRawJSON ? failure.errorMessage : "\(failure.errorMessage) \(failure.suggestion)",
                     metadata: metadata
                 )
             }
@@ -14545,7 +14548,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     admissionTimeoutResult: {
                         endLaneQueue(.expired)
                         if mutationCall != nil {
-                            return mutationAdmissionTimeoutResult()
+                            return mutationWaitFailureResult(.admissionTimeout(), settlement: "admission_timeout")
                         }
                         return promptExportAdmissionTimeoutResultIfExpired()
                             ?? Self.executionContractToolErrorResult(
@@ -14876,7 +14879,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                         return result
                                     }
                                     if deadlineExpired, mutationCall != nil {
-                                        return mutationAdmissionTimeoutResult()
+                                        return mutationWaitFailureResult(.admissionTimeout(), settlement: "admission_timeout")
                                     }
                                     return Self.executionContractToolErrorResult(rawJSON: capturedRawJSON, code: code, message: message)
                                 }
@@ -15390,7 +15393,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                                 }
                                             #endif
                                         },
-                                        errorResult: { Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \($0)") },
+                                        errorResult: { error in
+                                            if error is WorkspaceSeededAuthorityWaitTimeout {
+                                                return mutationWaitFailureResult(
+                                                    .workspaceFreshnessUnavailable(),
+                                                    settlement: "workspace_freshness_timeout"
+                                                )
+                                            }
+                                            return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \(error)")
+                                        },
                                         logError: { log.error("Error executing tool \(toolName): \($0.localizedDescription)") },
                                         finish: { handlerResult($0, outcome: $1) }
                                     )

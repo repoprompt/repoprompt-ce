@@ -79,7 +79,7 @@ struct WorkspaceFileEditHost: FileEditHost {
             throw FileManagerError.fileSystemServiceNotFoundWithContext("Approved writes require an existing file.")
         }
         try Task.checkCancellation()
-        try await Self.timed(.write) {
+        _ = try await Self.timed(.write) {
             try await mutationService.overwriteIfUnchanged(
                 file: file,
                 content: content,

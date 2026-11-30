@@ -299,12 +299,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                     mode: request.mode,
                     verbose: true
                 )
-                let preview: (exists: Bool, originalText: String?, result: ApplyEditsResult)
-                do {
-                    preview = try await service.preview(previewRequest)
-                } catch is WorkspaceSeededAuthorityWaitTimeout {
-                    return Self.retryableFailureSummary(request: request, failure: .workspaceFreshnessUnavailable())
-                }
+                let preview = try await service.preview(previewRequest)
                 let previewResult = preview.result
                 if previewResult.editsApplied == 0 {
                     return editSummary(from: previewResult, path: displayPath)
@@ -409,13 +404,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             let effectiveRequest = ApplyEditsRequest(path: effectivePath, mode: request.mode, verbose: request.verbose)
             try Task.checkCancellation()
             try await context.requireCurrent()
-            let result: ApplyEditsResult
-            do {
-                result = try await service.run(effectiveRequest)
-            } catch is WorkspaceSeededAuthorityWaitTimeout {
-                // Thrown only by the original-file read, before the write in `run`.
-                return Self.retryableFailureSummary(request: request, failure: .workspaceFreshnessUnavailable())
-            }
+            let result = try await service.run(effectiveRequest)
             let selectionWarning = result.fileCreated
                 ? await context.selectCreated(writeReceipt.file)
                 : nil
@@ -452,6 +441,10 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as WorkspaceSeededAuthorityWaitTimeout {
+            // The protected mutation journal must settle the failed read before the
+            // transport returns the retryable failure to the caller.
+            throw error
         } catch let error as DomainMutationRefusedBeforeEffects {
             throw error
         } catch let error as FileManagerError {

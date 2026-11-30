@@ -5781,19 +5781,23 @@ package actor WorkspaceFileContextStore {
         phase: String
     ) async throws {
         let call = MCPDomainMutationCall.current
-        try editDeadline?.check()
-        guard editDeadline != nil || call != nil,
-              publishedSeededAuthorityFencesByRootID[rootID] != nil,
-              !publishedSeededAuthorityIsQueryable(rootID: rootID)
-        else {
-            try await requirePublishedSeededAuthorityFresh(rootID: rootID)
-            return
-        }
-        let span = call?.begin(.gitSyncWait, detail: phase)
+        var span: MCPDomainMutationCall.Span?
         func finish(_ outcome: MCPDomainMutationCall.Outcome) {
             if let call, let span { call.end(span, outcome) }
         }
         do {
+            if let editDeadline {
+                try Task.checkCancellation()
+                try editDeadline.check()
+            }
+            guard editDeadline != nil || call != nil,
+                  publishedSeededAuthorityFencesByRootID[rootID] != nil,
+                  !publishedSeededAuthorityIsQueryable(rootID: rootID)
+            else {
+                try await requirePublishedSeededAuthorityFresh(rootID: rootID)
+                return
+            }
+            span = call?.begin(.gitSyncWait, detail: phase)
             if let editDeadline {
                 try await withThrowingTaskGroup(of: Void.self) { group in
                     group.addTask { try await self.requirePublishedSeededAuthorityFresh(rootID: rootID) }
@@ -14060,8 +14064,8 @@ package actor WorkspaceFileContextStore {
         return result
     }
 
-    /// - Parameter authorityDeadline: An edit's pre-write deadline for its original-file read. When
-    ///   the root's Git-sync check is still pending at that deadline, the read throws
+    /// - Parameter authorityDeadline: An edit's pre-write deadline for its original-file read.
+    ///   Expiry at either authority check or during the Git-sync wait throws
     ///   `WorkspaceSeededAuthorityWaitTimeout` before any mutation could have started.
     package func readContent(
         rootID: UUID,
@@ -24853,8 +24857,8 @@ package enum WorkspaceAppliedIngressWaitError: Error, Equatable {
     case timedOut
 }
 
-/// An edit's original-file read reached its pre-write deadline while the root's Git-sync check
-/// was still pending. Thrown only from that read, so no mutation can have started.
+/// An edit's original-file read reached its pre-write deadline while checking root freshness.
+/// Thrown only from that read, so no mutation can have started.
 package struct WorkspaceSeededAuthorityWaitTimeout: Error, Equatable {
     package init() {}
 }

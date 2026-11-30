@@ -2645,6 +2645,22 @@ import XCTest
                     let next = try await createdSibling.callTool(name: MCPWindowToolName.applyEdits, arguments: arguments)
                     XCTAssertFalse(try Self.toolResultText(next).contains("admission_timeout"))
                     XCTAssertEqual(providerEntries.value, 2, "the window lease is free again once the holder settles")
+
+                    await manager.debugSetResolvedToolOperationOverride(toolName: MCPWindowToolName.applyEdits) {
+                        throw WorkspaceSeededAuthorityWaitTimeout()
+                    }
+                    let freshnessResponse = try await createdSibling.callTool(
+                        name: MCPWindowToolName.applyEdits,
+                        arguments: arguments
+                    )
+                    let freshness = try Self.toolResultObject(freshnessResponse)
+                    XCTAssertEqual(freshness["code"] as? String, "workspace_freshness_timeout")
+                    XCTAssertEqual(freshness["settlement"] as? String, "workspace_freshness_timeout")
+                    XCTAssertEqual(freshness["mutation_state"] as? String, "not_applied")
+                    XCTAssertEqual(freshness["retryable"] as? Bool, true)
+                    XCTAssertEqual((freshness["edits_applied"] as? NSNumber)?.intValue, 0)
+                    XCTAssertEqual(freshness["suggestion"] as? String, MCPMutationRetryableFailure.workspaceFreshnessUnavailable().suggestion)
+
                     pending.removeAll()
                     await cleanUp()
                     try await fixture.assertCleanedUp()
