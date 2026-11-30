@@ -43,8 +43,8 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
         return session.pendingNonCodexUserInputTokenQueue.removeFirst()
     }
 
-    func beginTurn(session: AgentTabSession, initialMessage: String) {
-        let userTokens = dequeueQueuedUserTurnEstimate(session: session) ?? tokenEstimate(for: initialMessage)
+    func beginTurn(session: AgentTabSession, initialMessage: String, queuedTokens: Int?) {
+        let userTokens = queuedTokens ?? tokenEstimate(for: initialMessage)
         session.activeNonCodexTurnTokenAccumulator = AgentModeViewModel.NonCodexTurnTokenAccumulator(
             estimatedUserInputTokens: max(0, userTokens),
             estimatedToolInputTokens: 0,

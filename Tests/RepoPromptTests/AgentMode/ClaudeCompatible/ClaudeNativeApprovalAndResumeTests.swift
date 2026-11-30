@@ -2453,6 +2453,59 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         if let context = session.mcpControlContext { await AgentRunSessionStore.cleanup(registration: context.registration) }
     }
 
+    func testAdoptedLocalStartSteersWithoutConsumingFollowUpEstimates() async throws {
+        let (h, session, controller, listener) = try await spyFixture()
+        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        let providerID = UUID()
+        await controller.setTurnInFlight(true)
+        await controller.setInterruptedTurnID(providerID)
+        await controller.emit(.providerTurnStarted(turnID: providerID))
+        await until("provider adopted") { session.runState == .running && listener.adoptionTask == nil }
+
+        let adoptedOwner = try XCTUnwrap(session.activeRunOwnership)
+        // MCP owns the steering drain until both later submissions have been admitted.
+        session.isMCPInstructionDispatchInProgress = true
+        let row = AgentChatItem.user("Direct input", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let candidate = session.registerLocalComposerCandidate(itemID: row.id, at: session.items.count - 1)
+        let outcome = AgentRunStartOutcomeRecorder()
+        await h.host.startAgentRun(
+            tabID: session.tabID, initialMessage: row.text,
+            directStartOptions: .init(localComposerCandidate: candidate, initialUserItemID: row.id),
+            startOutcome: outcome
+        )
+        XCTAssertEqual(outcome.outcome, .accepted)
+        session.runState = .waitingForApproval
+        let first = String(repeating: "first", count: 5)
+        let second = String(repeating: "second", count: 13)
+        for message in [first, second] {
+            XCTAssertEqual(h.host.submitUserTurn(text: message, tabID: session.tabID), .submitted)
+        }
+        XCTAssertEqual(session.pendingInstructions.map(\.providerText), [first, second])
+
+        session.runState = .running
+        session.isMCPInstructionDispatchInProgress = false
+        _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
+        await session.claudeSteeringFlushTask?.task.value
+        let sent = await controller.sentMessages
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertTrue(sent.first?.contains(row.text) == true)
+        await controller.setTurnInFlight(false)
+        await controller.completeLastTurn()
+        await until("first follow-up owns the next Claude turn") {
+            session.activeRunOwnership != nil && session.activeRunOwnership != adoptedOwner && !session.claudeExpectedTurnIDs.isEmpty
+        }
+        let messages = await controller.sentMessages
+        XCTAssertEqual(messages.count, 2)
+        XCTAssertTrue(messages.last?.contains(first) == true)
+        XCTAssertEqual(session.pendingInstructions.map(\.providerText), [second])
+        XCTAssertEqual(session.providerSessionID, "monitor-native-session")
+        XCTAssertEqual(session.activeNonCodexTurnTokenAccumulator?.estimatedUserInputTokens, AgentSessionUsageRuntime.estimateRuntimeTokens(for: first))
+        XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [AgentSessionUsageRuntime.estimateRuntimeTokens(for: second)])
+        await h.host.cancelAgentRun(tabID: session.tabID, origin: .internalLifecycle)
+        await h.host.claudeCoordinator.shutdownClaudeSession(session)
+    }
+
     func testAlreadyAdoptedLocalSendSteersAndCompetingStartupCannotClaimAcceptance() async throws {
         let (h, session, controller, listener) = try await spyFixture()
         let providerID = UUID()

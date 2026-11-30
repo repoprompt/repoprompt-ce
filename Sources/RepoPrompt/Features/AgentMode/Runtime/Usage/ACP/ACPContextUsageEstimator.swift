@@ -46,7 +46,7 @@ final class ACPContextUsageEstimator: ContextUsageEstimating {
             && session.contextUsageSnapshot?.used != nil
     }
 
-    func beginTurn(session: AgentTabSession, initialMessage _: String) {
+    func beginTurn(session: AgentTabSession, initialMessage _: String, queuedTokens _: Int? = nil) {
         session.acpOccupancyReportThisTurn = nil
     }
 

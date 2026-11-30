@@ -200,7 +200,10 @@ final class AgentSessionRunStartRuntime {
                     draftText: directStartOptions.restorationDraftText ?? initialMessage, userItem: userItem,
                     localComposerCandidate: directStartOptions.localComposerCandidate,
                     skipsSlashExpansion: directStartOptions.skipsSlashExpansion,
-                    providerTaggedFiles: taggedFileAttachments
+                    providerTaggedFiles: taggedFileAttachments,
+                    accepted: {
+                        owner.usage.enqueueUserTurnEstimate(message: initialMessage, attachments: attachments, for: session)
+                    }
                 ) else {
                     recordClaudeStartRefusal()
                     return nil
