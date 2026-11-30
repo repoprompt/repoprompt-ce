@@ -3318,6 +3318,45 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         XCTAssertEqual(route.runRouteBindings.connectionID(forRunID: secondRunID), secondConnection)
     }
 
+    func testHostInputAndProviderStartupUseCanonicalCarrierAcrossReadOverlay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ProviderInput-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let selected = root.appendingPathComponent("canonical.txt")
+        let other = root.appendingPathComponent("overlay.txt")
+        for file in [selected, other] {
+            try file.lastPathComponent.write(to: file, atomically: true, encoding: .utf8)
+        }
+        let (host, f, _, provider, _, _, authority) = try await hostStartupFixture(
+            canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true, selectedFile: selected
+        )
+        let command = try host.scope.admit(session: f.session)
+        let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID)
+        let canonical = try XCTUnwrap(snapshot)
+        var overlay = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
+        let index = try XCTUnwrap(overlay.composeTabs.firstIndex { $0.id == f.session.tabID })
+        overlay.composeTabs[index].promptText = "Transient overlay prompt"
+        overlay.composeTabs[index].selection = .init(selectedPaths: [other.path])
+        let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(overlay), fileURL: canonical.document.fileURL)
+        _ = await authority.store.registerReadDocument(document)
+
+        let captured = try await f.runtime.commands.initialThreadInput(f.session, command)
+        let input = try XCTUnwrap(captured)
+        XCTAssertEqual(input.promptText, "Exact canonical prompt")
+        XCTAssertEqual(input.selection.selectedPaths, [selected.path])
+
+        let start = AgentRunStartOutcomeRecorder()
+        _ = await host.startCanonicalRequest(command: command, message: "Start", options: .init(), outcome: start)
+        XCTAssertTrue(start.outcome.didStart)
+        try await routeScriptedHostProvider(f.session)
+        await f.session.agentTask?.value
+        let message = try XCTUnwrap(provider.promptedMessages.first?.userMessage)
+        XCTAssertTrue(message.contains("Exact canonical prompt"))
+        XCTAssertFalse(message.contains("Transient overlay prompt"))
+        XCTAssertTrue(message.contains("canonical.txt *"), message)
+        XCTAssertFalse(message.contains("overlay.txt *"), message)
+    }
+
     func testHostInputCompositionRetainsCanonicalCaptureWithoutPresenterOrWriterRenewal() async throws {
         let (host, f, _, _, _, _, authority) = try await hostStartupFixture(
             canonicalWorkspace: true, boundCanonicalCarrier: true, canonicalInput: true
@@ -3685,7 +3724,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     /// the external provider is scripted; startup is never intercepted or delegated to a VM.
     private func hostStartupFixture(
         canonicalWorkspace: Bool = false, boundCanonicalCarrier: Bool = false, canonicalInput: Bool = false,
-        registersProviderRoute: Bool = false, codexController: MonitorFakeCodexController? = nil,
+        selectedFile: URL? = nil, registersProviderRoute: Bool = false, codexController: MonitorFakeCodexController? = nil,
         makeResponseGate: ((URL) throws -> AgentSessionLinkACPResponseGate)? = nil,
         commandWillExecute: (@Sendable (DomainWorkspaceCommandEnvelope) async -> Void)? = nil
     ) async throws -> (
@@ -3739,6 +3778,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         var tab = ComposeTabState()
         tab.activeAgentSessionID = boundCanonicalCarrier ? sessionID : nil
         tab.promptText = "Exact canonical prompt"
+        if let selectedFile {
+            workspace.repoPaths = [selectedFile.deletingLastPathComponent().path]
+            tab.selection = .init(selectedPaths: [selectedFile.path])
+        }
         var unrelated = ComposeTabState()
         unrelated.promptText = "Unrelated tab prompt"
         workspace.composeTabs = [unrelated, tab]
@@ -3751,8 +3794,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             _ = await domain.workspaceStore.registerReadDocument(document)
         }
         let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        var rootIDs: [UUID] = []
+        if let rootPath = workspace.repoPaths.first {
+            let root = try await files.loadRoot(path: rootPath)
+            rootIDs.append(root.id)
+            addTeardownBlock { await files.unloadRoot(id: root.id) }
+        }
         let lease = try await AgentHostWorkspaceResources(files: files, contexts: domain.contextStore).acquire(
-            context: .init(workspaceID: workspace.id, contextID: tab.id), rootIDs: []
+            context: .init(workspaceID: workspace.id, contextID: tab.id), rootIDs: rootIDs
         )
         let keys = KeyManager()
         let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
@@ -3773,7 +3822,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             try await host.installWorkspaceActivation(
                 activation, attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false
             )
-            try await activation.retainHostFileResources(rootIDs: [])
+            try await activation.retainHostFileResources(rootIDs: rootIDs)
         }
         if canonicalInput {
             XCTAssertTrue(host.scope.sessions.isEmpty)

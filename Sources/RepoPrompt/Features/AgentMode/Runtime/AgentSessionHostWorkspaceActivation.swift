@@ -287,10 +287,6 @@ final class AgentSessionHostWorkspaceActivation {
         }
     #endif
 
-    private var executionInputAuthority: AgentHostWorkspaceResources.SnapshotAuthority {
-        savedTarget == nil ? .readOverlay : .canonical
-    }
-
     func capture(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionHostStartupResources {
@@ -300,9 +296,7 @@ final class AgentSessionHostWorkspaceActivation {
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        let lease = try await captureLease(
-            command: command, route: route, snapshotAuthority: executionInputAuthority
-        )
+        let lease = try await captureLease(command: command, route: route)
         do {
             let captured = try AgentSessionHostStartupResources(
                 origin: command, lease: lease, settings: settings, activations: activations,
@@ -324,9 +318,7 @@ final class AgentSessionHostWorkspaceActivation {
     func captureInput(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput {
-        let lease = try await captureLease(
-            command: command, route: route, snapshotAuthority: executionInputAuthority
-        )
+        let lease = try await captureLease(command: command, route: route)
         let session = command.writer.session
         guard let tab = executionTab(in: lease.snapshot, command: command)
         else {
@@ -401,8 +393,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private func captureLease(
-        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources,
-        snapshotAuthority: AgentHostWorkspaceResources.SnapshotAuthority
+        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentHostWorkspaceResources.Lease {
         try command.requireCurrent()
         guard owns(scope: command.writer.scope, route: route), command.identity.workspaceID == key.owner.workspaceID,
@@ -416,7 +407,7 @@ final class AgentSessionHostWorkspaceActivation {
             self.executionInputMatches($0, $1, command: command)
         }
         let lease = try await base.capture(
-            workspaceID: workspaceID, authority: snapshotAuthority, matchesSnapshot: matchesSnapshot, admits: admits
+            workspaceID: workspaceID, authority: .canonical, matchesSnapshot: matchesSnapshot, admits: admits
         )
         do {
             try await WorkspaceOpeningAvailability.requireAvailable(lease.snapshot)
