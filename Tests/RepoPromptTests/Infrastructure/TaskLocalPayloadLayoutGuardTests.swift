@@ -45,6 +45,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         "Sources/RepoPromptFileSystem/FileSystemService+DirectoryListing.swift#readdirFaultForTesting":
             "closure (optional @Sendable function; DEBUG-only readdir fault hook)",
         "Sources/RepoPromptDomainRuntime/MCPDomainProtectedMutationToolProvider.swift#observer": "closure",
+        "Sources/RepoPromptDomainRuntime/MCPDomainMutationCall.swift#current": "optional final-class reference",
         "Sources/RepoPromptProcess/ProcessTermination.swift#reaperPollObserverForTesting":
             "closure (optional @Sendable function; DEBUG-only poll observer)",
         "Sources/RepoPromptShared/ProviderProcessLaunchPolicy.swift#allowsLaunchForTesting": "Bool"
