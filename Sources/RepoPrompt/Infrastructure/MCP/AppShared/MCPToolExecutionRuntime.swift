@@ -46,6 +46,7 @@ final class MCPToolExecutionRuntime {
     private struct ActiveToolExecution {
         let executionID: UUID
         let runID: UUID?
+        let owningRunID: UUID?
         let connectionID: UUID?
         let runRoutingRegistrationID: UUID?
         let toolName: String
@@ -124,11 +125,14 @@ final class MCPToolExecutionRuntime {
 
     /// Retiring a policy may cancel only executions dispatched by that original registration.
     /// Preserve successor executions and do not reset the shared run-wide completion counters.
+    /// Matches against `owningRunID` rather than the optional steering idle-index `runID`, so
+    /// external control-plane tools excluded from `activeToolExecutionIDsByRunID` still cancel
+    /// when their originating registration is retired.
     @discardableResult
     func cancelActiveTools(ownedBy receipt: MCPRunRoutingCleanupReceipt, reason: String?) -> Int {
         guard receipt.routeOwner?.toolExecutionRuntime === self else { return 0 }
         let executionIDs = activeToolExecutionsByID.values.compactMap { execution in
-            execution.runID == receipt.runID && execution.runRoutingRegistrationID == receipt.policyID
+            execution.owningRunID == receipt.runID && execution.runRoutingRegistrationID == receipt.policyID
                 ? execution.executionID : nil
         }
         return executionIDs.reduce(into: 0) { count, executionID in
@@ -140,6 +144,7 @@ final class MCPToolExecutionRuntime {
     func registerToolExecution(
         executionID: UUID,
         runID: UUID?,
+        owningRunID: UUID? = nil,
         connectionID: UUID?,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
@@ -149,6 +154,7 @@ final class MCPToolExecutionRuntime {
         let execution = ActiveToolExecution(
             executionID: executionID,
             runID: runID,
+            owningRunID: owningRunID ?? runID,
             connectionID: connectionID,
             runRoutingRegistrationID: runRoutingRegistrationID,
             toolName: toolName,

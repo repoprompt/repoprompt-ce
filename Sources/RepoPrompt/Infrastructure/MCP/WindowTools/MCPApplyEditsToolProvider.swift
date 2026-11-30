@@ -263,7 +263,8 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                 createPathResolutionPolicy: .canonicalAliasFirst,
                 selectCreatedFiles: false,
                 mutationRootMappings: mutationRootMappings,
-                writeReceipt: writeReceipt
+                writeReceipt: writeReceipt,
+                originalReadDeadline: MCPDomainMutationCall.current?.preWriteWaitDeadline
             )
             let service = ApplyEditsService(engine: .default, host: host)
 
@@ -440,6 +441,10 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as WorkspaceSeededAuthorityWaitTimeout {
+            // The protected mutation journal must settle the failed read before the
+            // transport returns the retryable failure to the caller.
+            throw error
         } catch let error as DomainMutationRefusedBeforeEffects {
             throw error
         } catch let error as FileManagerError {

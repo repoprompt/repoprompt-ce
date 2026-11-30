@@ -401,11 +401,18 @@ enum AgentWorktreeMergeCoordinator {
 
 @MainActor
 extension AgentModeViewModel {
-    private func mergeAdmission(sessionID: UUID) throws -> AgentSessionWorktreeRuntime.Admission {
+    private func mergeAdmission(sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
         guard let command = try runtimeCommand(sessionID: sessionID) else {
             throw MCPError.invalidParams("The requested agent session is not currently available.")
         }
-        return try command.writer.scope.worktrees.admit(command)
+        // Canonical hosts borrow their own workspace activation; `admitForExecution` revalidates
+        // command currency and bindings after its suspension and falls back to the legacy adapter.
+        let admission = try await command.writer.scope.worktrees.admitForExecution(command)
+        guard admission.command.writer.scope === runtimeSessionStore else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        try admission.requireCurrent()
+        return admission
     }
 
     func previewWorktreeMerge(
@@ -413,7 +420,7 @@ extension AgentModeViewModel {
         workspaceDirectory: URL? = nil, contextLines: Int = 3, detectRenames: Bool = false,
         publishArtifacts: Bool = true, graphLimit: Int = 24
     ) async throws -> GitWorktreeMergePreview {
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.previewMerge(
             admission: admission, repoRoot: repoRoot, target: target, workspaceDirectory: workspaceDirectory,
             contextLines: contextLines, detectRenames: detectRenames, publishArtifacts: publishArtifacts, graphLimit: graphLimit
@@ -425,7 +432,7 @@ extension AgentModeViewModel {
         timeoutSeconds: TimeInterval = MCPTimeoutPolicy.worktreeMergeApprovalTimeoutSeconds,
         commitMessage: String? = nil
     ) async throws -> GitWorktreeMergeApplyResult {
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.applyMerge(
             admission: admission, operationID: operationID, review: true,
             timeoutSeconds: timeoutSeconds, commitMessage: commitMessage
@@ -433,7 +440,7 @@ extension AgentModeViewModel {
     }
 
     func applyConfirmedWorktreeMerge(sessionID: UUID, operationID: String, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.applyMerge(
             admission: admission, operationID: operationID, review: false, commitMessage: commitMessage
         )
@@ -448,13 +455,13 @@ extension AgentModeViewModel {
 
     func continueWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true, commitMessage: String? = nil) async throws -> GitWorktreeMergeApplyResult {
         guard confirmed else { throw MCPError.invalidParams("continue requires confirmation.") }
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.continueMerge(admission: admission, operationID: operationID, commitMessage: commitMessage)
     }
 
     func abortWorktreeMerge(sessionID: UUID, operationID: String, confirmed: Bool = true) async throws -> GitWorktreeMergeAbortResult {
         guard confirmed else { throw MCPError.invalidParams("abort requires confirmation.") }
-        let admission = try mergeAdmission(sessionID: sessionID)
+        let admission = try await mergeAdmission(sessionID: sessionID)
         return try await admission.command.writer.scope.worktrees.abortMerge(admission: admission, operationID: operationID)
     }
 

@@ -44,6 +44,7 @@ extension AgentSessionRuntimeHost {
         let requireCurrent = origin.requireCurrent
         let settingsStore = modelRouterSettingsStore
         let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: origin.tab.id)
+        var gitRootRetentions: [(root: WorkspaceRootRef, retention: WorkspaceFileContextStore.RootRetention)] = []
         let config = MCPGitToolProvider.HostExecution(
             workspaceID: workspace.id, workspaceDirectory: directory, repoPaths: workspace.repoPaths,
             tabID: origin.tab.id, selection: origin.tab.selection, lookup: origin.lookup,
@@ -52,19 +53,12 @@ extension AgentSessionRuntimeHost {
                 try await requireCurrent()
                 guard !workspace.isSystemWorkspace else { throw MCPFileToolAuthorityFailure.unavailable }
                 let path = directory.appendingPathComponent("_git_data", isDirectory: true).path
-                if let root = await files.exactRootRef(path: path, kind: .workspaceGitData) { return root }
-                let fileSystemSettings = settingsStore.fileSystemSettingsSnapshot()
-                _ = try await files.loadRoot(
-                    path: path,
-                    kind: .workspaceGitData,
-                    fileSystemSettings: fileSystemSettings,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                let retained = try await files.loadOrJoinGitDataRoot(
+                    path: path, fileSystemSettings: settingsStore.fileSystemSettingsSnapshot()
                 )
-                guard let root = await files.exactRootRef(path: path, kind: .workspaceGitData) else {
-                    throw MCPFileToolAuthorityFailure.unavailable
-                }
+                gitRootRetentions.append(retained)
                 try await requireCurrent()
-                return root
+                return retained.root
             }, commitArtifacts: { candidates in
                 let current = try await origin.currentWorkspace()
                 let merge = WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: origin.tab.selection, candidates: candidates)
@@ -91,10 +85,28 @@ extension AgentSessionRuntimeHost {
                       let capability = await Self.hostGitArtifactCapability(for: origin, directory: directory)
                 else { throw MCPFileToolAuthorityFailure.superseded }
                 try await requireCurrent()
+                let root = capability.gitDataRoot
+                guard let index = gitRootRetentions.firstIndex(where: { $0.root == root }),
+                      gitRootRetentions[index].retention.rootLifetimesAreCurrent
+                else { throw MCPFileToolAuthorityFailure.superseded }
                 _ = try activation.gitArtifactAdvertisements.replace(identity: identity, capability: capability, artifacts: artifacts)
+                if activation.adoptAdvertisedGitRoot(id: root.id, retention: gitRootRetentions[index].retention) {
+                    gitRootRetentions.remove(at: index)
+                }
             }
         )
-        return try await MCPGitToolProvider().executeDomainRead(context: domain, appContext: nil, args: args, sideEffects: effects, host: config)
+        let result: Result<Value, Error>
+        do {
+            result = try await .success(MCPGitToolProvider().executeDomainRead(
+                context: domain, appContext: nil, args: args, sideEffects: effects, host: config
+            ))
+        } catch {
+            result = .failure(error)
+        }
+        for retained in gitRootRetentions {
+            await files.releaseRootRetention(retained.retention)
+        }
+        return try result.get()
     }
 
     func readHostSelectedGitArtifact(

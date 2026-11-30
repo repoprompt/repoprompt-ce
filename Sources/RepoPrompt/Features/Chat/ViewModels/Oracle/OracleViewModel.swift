@@ -322,7 +322,7 @@ enum OracleResponseCompletionPolicy: Equatable {
 enum OracleMessageFinalizationOutcome: Equatable {
     case providerCompleted
     case providerTerminatedIncomplete(reason: String)
-    case streamEndedWithoutProviderCompletion
+    case streamEndedWithoutProviderCompletion(diagnostics: ProviderStreamEndDiagnostics?)
     case interactiveWatchdog
     case cancelled
     case failed(message: String)
@@ -332,7 +332,7 @@ enum OracleContextBuilderCompletionError: LocalizedError, Equatable {
     case missingExactQuery
     case missingFinalizationOutcome
     case providerTerminatedIncomplete(reason: String)
-    case streamEndedWithoutProviderCompletion
+    case streamEndedWithoutProviderCompletion(diagnostics: ProviderStreamEndDiagnostics?)
     case interactiveWatchdogFinalization
     case providerStreamFailed(message: String)
     case emptyProcessedContent
@@ -345,8 +345,12 @@ enum OracleContextBuilderCompletionError: LocalizedError, Equatable {
             "The Context Builder query finalized without a terminal outcome."
         case let .providerTerminatedIncomplete(reason):
             "The provider ended the response before successful completion (reason: \(reason))."
-        case .streamEndedWithoutProviderCompletion:
-            "The provider stream ended before reporting completion."
+        case let .streamEndedWithoutProviderCompletion(diagnostics):
+            if let diagnostics {
+                "The provider stream ended before reporting completion (\(diagnostics.summary))."
+            } else {
+                "The provider stream ended before reporting completion."
+            }
         case .interactiveWatchdogFinalization:
             "The Context Builder query was finalized by the interactive inactivity watchdog."
         case let .providerStreamFailed(message):
@@ -1733,8 +1737,8 @@ class OracleViewModel: ObservableObject {
             return content
         case let .providerTerminatedIncomplete(reason):
             throw OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
-        case .streamEndedWithoutProviderCompletion:
-            throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion
+        case let .streamEndedWithoutProviderCompletion(diagnostics):
+            throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion(diagnostics: diagnostics)
         case .interactiveWatchdog:
             throw OracleContextBuilderCompletionError.interactiveWatchdogFinalization
         case .cancelled:
@@ -3576,11 +3580,17 @@ class OracleViewModel: ObservableObject {
                 var reasoningBuffer = ""
                 var latestTokenInfo = ChatTokenInfo()
                 var incompleteProviderReason: String?
+                var streamEndDiagnostics: ProviderStreamEndDiagnostics?
                 var didFinalize = false
 
                 for try await output in stream {
                     if contextBuilderScope != nil || backgroundJob != nil {
                         guard await shouldContinueStreaming() else { throw CancellationError() }
+                    }
+                    if let diagnostics = output.streamEndDiagnostics {
+                        // Count-only end-of-stream facts: not activity, content, or an outcome.
+                        streamEndDiagnostics = diagnostics
+                        continue
                     }
                     let activityKind = Self.lifecycleActivityKind(for: output)
                     if output.isTransportActivity {
@@ -3708,7 +3718,7 @@ class OracleViewModel: ObservableObject {
                     let outcome: OracleMessageFinalizationOutcome = if let incompleteProviderReason {
                         .providerTerminatedIncomplete(reason: incompleteProviderReason)
                     } else {
-                        .streamEndedWithoutProviderCompletion
+                        .streamEndedWithoutProviderCompletion(diagnostics: streamEndDiagnostics)
                     }
                     let cleanupHandle = providerCleanupHandle
                     if contextBuilderScope != nil { providerCleanupHandle = nil }

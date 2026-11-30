@@ -620,12 +620,12 @@ import XCTest
                 lookupRootScope: .visibleWorkspace,
                 mutationRootMappings: []
             )
-            XCTAssertEqual(writtenPath, allowedExportURL.standardizedFileURL.path)
+            XCTAssertEqual(writtenPath.absolutePath, allowedExportURL.standardizedFileURL.path)
             XCTAssertTrue(FileManager.default.fileExists(atPath: allowedExportURL.path))
             let refreshedVisibleRoots = await store.rootRefs(scope: .visibleWorkspace)
             XCTAssertEqual(
                 MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
-                    forPath: writtenPath,
+                    forPath: writtenPath.absolutePath,
                     rootRefs: refreshedVisibleRoots
                 ),
                 "visible-export.md"
@@ -651,7 +651,7 @@ import XCTest
                 lookupRootScope: sessionScope,
                 mutationRootMappings: sessionMappings
             )
-            XCTAssertEqual(sessionWrittenPath, sessionExportURL.standardizedFileURL.path)
+            XCTAssertEqual(sessionWrittenPath.absolutePath, sessionExportURL.standardizedFileURL.path)
             XCTAssertTrue(FileManager.default.fileExists(atPath: sessionExportURL.path))
         }
 

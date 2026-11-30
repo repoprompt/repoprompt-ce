@@ -379,7 +379,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ content: String,
         _ lookupRootScope: WorkspaceLookupRootScope,
         _ mutationRootMappings: [DomainMutationPhysicalRootMapping]
-    ) async throws -> String
+    ) async throws -> WorkspaceFileWriteDestination
     typealias LatestTokenBreakdown = @MainActor @Sendable () -> TokenCountingViewModel.TokenBreakdown
 
     struct Execution {

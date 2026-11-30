@@ -8532,8 +8532,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             return .blocked("This thread cannot change execution location right now.")
         }
-        guard let admission = admitWorktreeTransition(forSessionID: sessionID) else {
-            return .blocked("This thread has no available execution-location writer.")
+        func presentationIsCurrent() -> Bool {
+            tabID == currentTabID
+                && sessions[tabID] === presentingSession
+                && presentingSession.activeAgentSessionID == sessionID
+                && executionLocationProps(tabID: tabID)?.isEnabled == true
+        }
+        let admission: AgentSessionWorktreeRuntime.Admission
+        do {
+            admission = try await admitWorktreeTransition(forSessionID: sessionID)
+        } catch {
+            guard presentationIsCurrent() else { return .blocked("This thread cannot change execution location right now.") }
+            return .blocked((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+        guard presentationIsCurrent() else {
+            return .blocked("This thread cannot change execution location right now.")
         }
         let session = admission.session
         let previousPrimary = Self.primaryExecutionBinding(in: admission.bindings, fallbackWorkspacePath: admission.resources.fallbackWorkspacePath)
@@ -8602,10 +8615,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    /// Capture without suspension. Callers may defer reporting admission failure until after authorization.
-    func admitWorktreeTransition(forSessionID sessionID: UUID) -> AgentSessionWorktreeRuntime.Admission? {
-        guard let command = try? runtimeCommand(sessionID: sessionID) else { return nil }
-        return try? command.writer.scope.worktrees.admit(command)
+    /// Canonical hosts borrow their own workspace activation; legacy presenters keep the synchronous
+    /// adapter. Admission failures propagate so callers can report the canonical refusal; callers
+    /// must revalidate their own presentation currency after the suspension.
+    func admitWorktreeTransition(forSessionID sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
+        guard let command = try runtimeCommand(sessionID: sessionID) else {
+            throw AgentSessionWorktreeRuntime.TransitionError.unavailable("This thread has no available execution-location writer.")
+        }
+        let admission = try await command.writer.scope.worktrees.admitForExecution(command)
+        guard admission.command.writer.scope === runtimeSessionStore else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        try admission.requireCurrent()
+        return admission
     }
 
     @discardableResult
@@ -8736,13 +8758,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         admission: AgentSessionWorktreeRuntime.Admission,
         source: String
     ) async throws -> (bindings: [AgentSessionWorktreeBinding], created: GitWorktreeDescriptor?) {
+        func validateOrigin() async throws {
+            try admission.requireCurrent()
+            try await admission.resources.validatePlacement?()
+            try admission.requireCurrent()
+        }
         try admission.requireCurrent()
         let session = admission.session
         let sessionID = admission.command.identity.sessionID
         let previousBindings = admission.bindings
         let context = try await executionLocationContext(admission: admission)
         let existingWorktrees = try await VCSService.shared.listGitWorktrees(at: context.repo.rootURL)
-        try admission.requireCurrent()
+        try await validateOrigin()
         var createdWorktree: GitWorktreeDescriptor?
         let worktree: GitWorktreeDescriptor
         switch choice {
@@ -8752,7 +8779,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let plan = try GitWorktreeDefaultPathPlanner.planAgentStart(repoRoot: context.repo.rootPath, worktrees: existingWorktrees, sessionID: sessionID)
             worktree = try await VCSService.shared.createGitWorktree(
                 request: plan.createRequest, at: context.repo.rootURL,
-                beforeCommit: { try await admission.requireCurrent() }
+                beforeCommit: { @MainActor in try await validateOrigin() }
             )
             createdWorktree = worktree
         case let .existingWorktree(selection):
@@ -15520,12 +15547,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
         }
-        guard let admission = admitWorktreeTransition(forSessionID: sessionID) else {
+        func originIsCurrent() -> Bool {
+            !Task.isCancelled && isReadyForInitialNewWorktreeCommit(session) && operationIsCurrent()
+        }
+        let admission: AgentSessionWorktreeRuntime.Admission
+        do {
+            admission = try await admitWorktreeTransition(forSessionID: sessionID)
+        } catch {
+            guard originIsCurrent() else {
+                throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
+            }
+            throw error
+        }
+        guard originIsCurrent() else {
             throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
         }
         try await admission.command.writer.scope.worktrees.prepareInitialExecutionLocation(
             choice, admission: admission, sessionName: resolvedSessionDisplayName(for: session.tabID),
-            operationIsCurrent: operationIsCurrent, revalidateResources: {}
+            operationIsCurrent: operationIsCurrent,
+            revalidateResources: { try await admission.resources.validatePlacement?() }
         )
     }
 

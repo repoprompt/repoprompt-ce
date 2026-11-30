@@ -124,6 +124,9 @@ package struct AIStreamResult {
     package static let transportActivityType = "transport_activity"
     /// Provider-reported terminal state that preserves partial output without declaring success.
     package static let incompleteType = "message_incomplete"
+    /// Count-only facts about a stream that reached end-of-file without a completion
+    /// marker. Carries no assistant payload and is not a terminal outcome.
+    package static let streamEndDiagnosticsType = "stream_end_diagnostics"
 
     package let type: String // e.g. "content", "message_stop", "tool_call", "tool_result", "final_content", "lifecycle", "transport_activity"
     package let text: String? // normal content (like streaming tokens)
@@ -158,6 +161,8 @@ package struct AIStreamResult {
     package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?
+    /// Present only on `streamEndDiagnosticsType` results.
+    package let streamEndDiagnostics: ProviderStreamEndDiagnostics?
 
     package init(
         type: String,
@@ -180,7 +185,8 @@ package struct AIStreamResult {
         contextUsedTokens: Int? = nil,
         contentMessageID: String? = nil,
         claudeCompactEvidence: ClaudeCompactEvidence? = nil,
-        cleanupHandle: ProviderConversationCleanupHandle? = nil
+        cleanupHandle: ProviderConversationCleanupHandle? = nil,
+        streamEndDiagnostics: ProviderStreamEndDiagnostics? = nil
     ) {
         self.type = type
         self.text = text
@@ -203,6 +209,11 @@ package struct AIStreamResult {
         self.contentMessageID = contentMessageID
         self.claudeCompactEvidence = claudeCompactEvidence
         self.cleanupHandle = cleanupHandle
+        self.streamEndDiagnostics = streamEndDiagnostics
+    }
+
+    package static func streamEnd(_ diagnostics: ProviderStreamEndDiagnostics) -> AIStreamResult {
+        AIStreamResult(type: streamEndDiagnosticsType, text: nil, streamEndDiagnostics: diagnostics)
     }
 }
 
@@ -259,6 +270,8 @@ public struct ChatStreamOutput: Sendable {
     public let terminalOutcome: ChatStreamTerminalOutcome?
     public let cleanupHandle: ProviderConversationCleanupHandle?
     public let isTransportActivity: Bool
+    /// How a stream without a completion marker ended; never set alongside content.
+    public let streamEndDiagnostics: ProviderStreamEndDiagnostics?
 
     public var isFinal: Bool {
         terminalOutcome == .completed
@@ -270,7 +283,8 @@ public struct ChatStreamOutput: Sendable {
         tokens: ChatTokenInfo,
         terminalOutcome: ChatStreamTerminalOutcome? = nil,
         cleanupHandle: ProviderConversationCleanupHandle? = nil,
-        isTransportActivity: Bool = false
+        isTransportActivity: Bool = false,
+        streamEndDiagnostics: ProviderStreamEndDiagnostics? = nil
     ) {
         self.text = text
         self.reasoning = reasoning
@@ -278,5 +292,6 @@ public struct ChatStreamOutput: Sendable {
         self.terminalOutcome = terminalOutcome
         self.cleanupHandle = cleanupHandle
         self.isTransportActivity = isTransportActivity
+        self.streamEndDiagnostics = streamEndDiagnostics
     }
 }

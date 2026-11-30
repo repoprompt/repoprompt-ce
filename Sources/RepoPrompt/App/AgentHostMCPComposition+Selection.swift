@@ -9,7 +9,7 @@ import RepoPromptWorkspaceCore
 
 extension AgentSessionRuntimeHost {
     func makeHostFileReadResources(_ lease: AgentHostWorkspaceResources.Lease) -> MCPFileReadResources {
-        .init(workspace: lease, settings: .shared, contentEffects: .init(
+        .init(workspace: lease, settings: modelRouterSettingsStore, contentEffects: .init(
             artifact: { [weak self] requested, translated, start, count, _, lookup in
                 guard let self else { throw MCPFileToolAuthorityFailure.superseded }
                 return try await readHostSelectedGitArtifact(requested: requested, translated: translated, start: start, count: count, lookup: lookup)
@@ -45,7 +45,7 @@ extension AgentSessionRuntimeHost {
             throw MCPError.invalidParams("Unsupported op '\(op)' for manage_selection when tab context is active")
         }
         guard ["full", "slices", "codemap_only"].contains(mode) else { throw MCPError.invalidParams("Unknown selection mode") }
-        let codeMapsDisabled = GlobalSettingsStore.shared.globalCodeMapsDisabled()
+        let codeMapsDisabled = modelRouterSettingsStore.globalCodeMapsDisabled()
         if codeMapsDisabled, mode == "codemap_only" || op == "demote" {
             throw MCPError.invalidParams(MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
         }
