@@ -992,6 +992,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return runtime
     }
 
+    func agentSessionLinkRouteToolSupport(for candidate: AgentSessionLinkEndpointCandidate) -> MCPRouteToolSupport {
+        agentSessionLinkCommandRuntime(for: candidate)?.admit(candidate)?.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none
+    }
+
     func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
         guard let runtime = agentSessionLinkCommandRuntime(for: candidate),
               let command = runtime.admit(candidate) else { return nil }

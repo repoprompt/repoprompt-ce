@@ -216,13 +216,14 @@ extension WindowStatesManager {
         creatorSessionID: UUID,
         sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition?,
         authorizesPublication: @escaping @MainActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard !isTerminating else { throw AgentSessionLaneHostUnavailable.unavailable }
         if let host = canonicalLaneHost(routeID: destinationWindowID, workspaceID: workspaceID) {
             return try await host.createManagedLane(
                 workspaceID: workspaceID, creatorSessionID: creatorSessionID, sessionName: sessionName,
-                selection: selection, authorizesPublication: authorizesPublication
+                selection: selection, workflow: workflow, authorizesPublication: authorizesPublication
             )
         }
         // Named destinations may still come from the compatibility window list. Capture that
@@ -235,7 +236,7 @@ extension WindowStatesManager {
         if !workspace.isEphemeral, host.workspaceActivation != nil {
             return try await host.createManagedLane(
                 workspaceID: workspaceID, creatorSessionID: creatorSessionID, sessionName: sessionName,
-                selection: selection, authorizesPublication: authorizesPublication
+                selection: selection, workflow: workflow, authorizesPublication: authorizesPublication
             )
         }
         // Only workspaces explicitly owned by the local store can use this route. An
@@ -245,7 +246,7 @@ extension WindowStatesManager {
         else { throw AgentSessionLaneDestinationFailure.destinationChanged }
         return try await agentSessionLinkCreateLane(
             destinationWindowID: destinationWindowID, workspaceID: workspaceID, creatorSessionID: creatorSessionID,
-            sessionName: sessionName, selection: selection
+            sessionName: sessionName, selection: selection, workflow: workflow
         )
     }
 
@@ -256,7 +257,8 @@ extension WindowStatesManager {
         workspaceID: UUID,
         creatorSessionID: UUID,
         sessionName: String?,
-        selection: AgentSessionLanePolicy.RoleSelection
+        selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition? = nil
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard !isTerminating,
               let window = window(withID: destinationWindowID),
@@ -269,7 +271,7 @@ extension WindowStatesManager {
         let outcome = try await window.agentModeViewModel.mcpCreateOversightLane(
             creatorSessionID: creatorSessionID,
             sessionName: sessionName,
-            selection: selection,
+            selection: selection, workflow: workflow,
             expectedWorkspaceID: workspaceID
         )
         switch outcome {

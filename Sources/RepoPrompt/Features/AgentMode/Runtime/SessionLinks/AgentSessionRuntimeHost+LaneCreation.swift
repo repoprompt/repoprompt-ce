@@ -8,6 +8,7 @@ extension AgentSessionRuntimeHost {
     func createManagedLane(
         workspaceID: UUID, creatorSessionID: UUID, sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition? = nil,
         authorizesPublication: @escaping @MainActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard let activation = workspaceActivation, let workspace = activation.workspaceLease?.snapshot,
@@ -16,6 +17,9 @@ extension AgentSessionRuntimeHost {
               let models = activation.modelAvailability
         else { throw AgentSessionLaneDestinationFailure.destinationChanged }
 
+        func workflowAvailability() -> AgentWorkflowAvailability {
+            AgentWorkflowAvailability.current(workflow, routeToolSupport: effectiveWorkflowRouteToolSupport)
+        }
         func ownsDestination() -> Bool {
             activation.owns(scope: scope, route: route) && !scope.isRetiring && !Task.isCancelled
         }
@@ -28,6 +32,7 @@ extension AgentSessionRuntimeHost {
             return matchesPlacement(current)
         }
         guard await admitsPublication() else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        if case let .unavailable(reason) = workflowAvailability() { throw reason }
         let admission: DelegationSpawnAdmission.Admission?
         do {
             admission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: creatorSessionID)
@@ -41,10 +46,11 @@ extension AgentSessionRuntimeHost {
             lane = try await AgentHostSessionCreation.publish(
                 on: self, allocation: allocation, kind: .oversightLane(creatorID: creatorSessionID),
                 name: sessionName, connectionID: nil, validateSource: admitsPublication,
-                sourceIsCurrent: ownsDestination, provesSource: matchesPlacement
+                sourceIsCurrent: { ownsDestination() && workflowAvailability() == .available }, provesSource: matchesPlacement
             )
         } catch let failure as AgentHostSessionCreation.PublicationFailure {
             if let cause = AgentSessionLaneAdmissionFailure(result: failure.result) {
+                if !cause.workingCommitted, cause.retainedAdmission == nil, case let .unavailable(reason) = workflowAvailability() { throw reason }
                 throw AgentSessionLaneDestinationFailure.admissionRejected(cause)
             }
             throw AgentSessionLaneDestinationFailure.destinationChanged

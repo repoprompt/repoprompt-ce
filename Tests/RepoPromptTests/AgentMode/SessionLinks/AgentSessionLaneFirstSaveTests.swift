@@ -33,6 +33,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         ephemeral: Bool = true,
         runtimeBacked: Bool = false,
         repoPaths: [String]? = nil,
+        beforeAdoption: (@MainActor () async -> Void)? = nil,
         _ body: (Fixture) async throws -> Void
     ) async throws {
         let root = FileManager.default.temporaryDirectory
@@ -93,6 +94,11 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                     name: "Lane first save \(UUID().uuidString.prefix(8))",
                     repoPaths: repoPaths ?? [root.path], ephemeral: ephemeral
                 )
+            }
+            if let beforeAdoption {
+                window.agentModeViewModel.test_beforeWorkspaceSwitchAdoption = { owner in
+                    if owner.workspaceID == workspace.id { await beforeAdoption() }
+                }
             }
             let switched = await window.workspaceManager.switchWorkspace(
                 to: workspace, saveState: false, reason: "laneFirstSaveTest"
@@ -165,6 +171,36 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         window.beginClose()
         await window.tearDown()
         WindowStatesManager.shared.unregisterWindowState(window)
+    }
+
+    func testLaneWorkflowIsCheckedBeforeAllocatingItsSession() async throws {
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        try await withFixture(ephemeral: false, runtimeBacked: true, beforeAdoption: {
+            for await _ in gate {}
+        }) { fixture in
+            let vm = fixture.window.agentModeViewModel
+            XCTAssertTrue(vm.isAwaitingWorkspaceAdoption)
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let original = workspace.composeTabs
+            let saved = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+            // The lane call below owns the main actor until it suspends for adoption.
+            Task { @MainActor in release.finish() }
+            do {
+                _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+                    destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
+                    creatorSessionID: UUID(), sessionName: "Unavailable review", selection: fixture.selection,
+                    workflow: AgentWorkflow.review.definition
+                )
+                XCTFail("An unavailable workflow must refuse allocation")
+            } catch let reason as AgentWorkflowAvailability.Reason {
+                XCTAssertEqual(reason, .missingRouteCapabilities(["context_builder"]))
+            }
+            XCTAssertFalse(vm.isAwaitingWorkspaceAdoption)
+            XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.composeTabs, original)
+            let after = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+            XCTAssertEqual(Set(after), Set(saved))
+        }
     }
 
     func testScopedCreatorCreatesLaneThroughResolvedDestination() async throws {

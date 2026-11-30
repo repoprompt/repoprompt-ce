@@ -87,7 +87,8 @@ extension AppDomainRuntimeComposition {
             let result = try await domainRuntime.toolRegistry.registerWithResult(
                 registrationID: service.domainRegistrationID,
                 scope: registrationScope(for: service),
-                bindings: bindings
+                bindings: bindings,
+                routeToolSupport: (service as? MCPAppToolCatalogRegistration)?.routeToolSupport ?? .unrestricted
             )
             guard result.disposition != .unchanged else { return result }
 

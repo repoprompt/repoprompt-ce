@@ -282,9 +282,13 @@ package enum MCPDomainToolCatalog {
             operations: ["models", "sessions"],
             normalization: .trimmedLowercased
         )),
-        .init(name: MCPWindowToolName.askOracle, scope: .window, capability: .agentConversationSend, admissionClass: .control),
+        .init(name: MCPWindowToolName.askOracle, scope: .window, capability: .agentConversationSend, admissionClass: .control, operationPolicy: .init(
+            operations: ["send", "cancel"], defaultOperation: "send", normalization: .exact
+        )),
         .init(name: MCPWindowToolName.oracleSend, scope: .window, capability: .conversationSend, admissionClass: .control),
-        .init(name: MCPWindowToolName.oracleChatLog, scope: .window, capability: .conversationLog, admissionClass: .smallRead),
+        .init(name: MCPWindowToolName.oracleChatLog, scope: .window, capability: .conversationLog, admissionClass: .smallRead, operationPolicy: .init(
+            operations: ["read", "collect"], defaultOperation: "read", normalization: .exact
+        )),
         .init(name: MCPWindowToolName.git, scope: .window, capability: .gitRead, admissionClass: .gitRead, operationPolicy: .init(
             operations: ["status", "diff", "log", "show", "blame"],
             defaultOperation: "status",

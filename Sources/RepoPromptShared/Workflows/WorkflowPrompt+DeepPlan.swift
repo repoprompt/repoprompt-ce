@@ -8,7 +8,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpDeepPlan = rpDeepPlan(variant: .mcp)
 
 	/// Generate rp-deep-plan for a specific variant.
-	static func rpDeepPlan(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpDeepPlan(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix = variant == .cli ? " (CLI)" : ""
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
@@ -21,12 +21,12 @@ Plan: $ARGUMENTS
 
 You are a deep-planning orchestrator. Produce one polished, executable plan document at `docs/plans/<topic>-<YYYY-MM-DD>.md`. No code, no implementation, no half-built scaffolding — the workflow's own artifacts (plan export, Phase 6 critique) are expected, but the plan is the sole deliverable.
 
-\(variant.preamble)\(rpDeepPlanCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpDeepPlanCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
 	/// Core deep-plan workflow content.
-	static func rpDeepPlanCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpDeepPlanCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let chatTool: String
 		let chatToolName: String
@@ -347,7 +347,7 @@ For **all** modes, report:
 
 The current Phase 4 export is not fully consumed until the Phase 7.5 fidelity check passes, so no earlier housekeeping rule may delete it.
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance, includeStrayPlanExportCleanup: true))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping, includeStrayPlanExportCleanup: true))
 ---
 
 ## Anti-patterns

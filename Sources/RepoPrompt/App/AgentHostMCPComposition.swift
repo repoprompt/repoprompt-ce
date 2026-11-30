@@ -44,7 +44,7 @@ extension MCPHostRouteResources {
         return (host, connection)
     }
 
-    fileprivate func registerHostCapabilities(service: MCPService, workspaceID: UUID) async throws {
+    func registerHostCapabilities(service: MCPService, workspaceID: UUID) async throws {
         guard identity.kind == .independent,
               await ensureRegistered(workspaceID: workspaceID, contextID: nil, revision: 0) != nil
         else {
@@ -55,20 +55,14 @@ extension MCPHostRouteResources {
             return
         }
         let history = MCPHistoryToolProvider(workspaceLocations: historyWorkspaceLocations)
-        let hostTools: Set<String> = [
-            MCPWindowToolName.askUser, MCPWindowToolName.manageSelection, MCPWindowToolName.agentSessionLink,
-            MCPWindowToolName.agentManage, MCPWindowToolName.manageWorktree, MCPWindowToolName.sessionAdmin,
-            MCPWindowToolName.becomeOverseer, MCPWindowToolName.applyEdits, MCPWindowToolName.git,
-            MCPWindowToolName.agentSelf, MCPWindowToolName.selfNoop, MCPWindowToolName.agentRun
-        ]
-        let fileTools = MCPFileReadResources.contentToolNames.union(MCPFileReadResources.toolNames)
+        let fileTools = MCPIndependentHostCapabilities.fileTools
         let binder = makeToolBinder(
             service: service,
             validateInvocation: { invocation, routeID, owner in
                 await ServerNetworkManager.shared.validateToolInvocationContext(
                     invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: owner
                 )
-            }, independentFileReads: fileTools, independentHostTools: hostTools,
+            }, independentFileReads: fileTools, independentHostTools: MCPIndependentHostCapabilities.hostTools,
             captureIndependentOrigin: { [weak self] invocation in
                 guard let origin = self?.canonicalHostInvocation(invocation.metadata) else { return nil }
                 let session = origin.command.writer.session
@@ -96,9 +90,6 @@ extension MCPHostRouteResources {
                 if name == MCPWindowToolName.history { return try await history.execute(args: args) }
                 guard let origin = await canonicalHostInvocation(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
                 let host = origin.host
-                if name == MCPWindowToolName.manageSelection {
-                    return try await host.executeHostSelection(args: args, invocation: invocation)
-                }
                 if fileTools.contains(name) {
                     guard let lease = await host.workspaceActivation?.catalogFileLease else { throw MCPFileToolAuthorityFailure.unavailable }
                     guard let binding = await host.makeHostFileReadResources(lease).binding(named: name, route: self) else {
@@ -106,31 +97,34 @@ extension MCPHostRouteResources {
                     }
                     return try await binding(args)
                 }
-                switch name {
-                case MCPWindowToolName.git:
-                    return try await host.executeHostGit(args, invocation: invocation)
-                case MCPWindowToolName.applyEdits:
-                    return try await host.executeHostApplyEdits(args, invocation: invocation)
-                case MCPWindowToolName.askUser:
-                    return try await host.executeHostAskUser(args, invocation: invocation)
-                case MCPWindowToolName.agentSelf:
-                    return try await host.executeHostSelf(args, invocation: invocation)
-                case MCPWindowToolName.selfNoop:
-                    return await host.executeHostSelfNoop(args, invocation: invocation)
-                case MCPWindowToolName.agentSessionLink:
-                    return try await host.executeHostSessionLink(args, invocation: invocation)
-                case MCPWindowToolName.becomeOverseer:
-                    return try await host.executeHostBecomeOverseer(args, invocation: invocation)
-                case MCPWindowToolName.agentManage:
-                    return try await host.executeHostAgentManage(args, invocation: invocation)
-                case MCPWindowToolName.agentRun:
-                    return try await AgentRunHostAdmission(host: host, invocation: invocation).executeAgentRun(args)
-                case MCPWindowToolName.manageWorktree:
-                    return try await Value(worktrees.executeManageWorktree(args: args, invocationContext: invocation))
-                case MCPWindowToolName.sessionAdmin:
-                    return try await host.executeHostSessionAdmin(args, invocation: invocation)
-                default:
+                guard let tool = MCPIndependentHostCapabilities.HostTool(rawValue: name) else {
                     throw MCPError.invalidRequest("Tool \(name) is not available through this independent Agent route")
+                }
+                switch tool {
+                case .manageSelection:
+                    return try await host.executeHostSelection(args: args, invocation: invocation)
+                case .git:
+                    return try await host.executeHostGit(args, invocation: invocation)
+                case .applyEdits:
+                    return try await host.executeHostApplyEdits(args, invocation: invocation)
+                case .askUser:
+                    return try await host.executeHostAskUser(args, invocation: invocation)
+                case .agentSelf:
+                    return try await host.executeHostSelf(args, invocation: invocation)
+                case .selfNoop:
+                    return await host.executeHostSelfNoop(args, invocation: invocation)
+                case .agentSessionLink:
+                    return try await host.executeHostSessionLink(args, invocation: invocation)
+                case .becomeOverseer:
+                    return try await host.executeHostBecomeOverseer(args, invocation: invocation)
+                case .agentManage:
+                    return try await host.executeHostAgentManage(args, invocation: invocation)
+                case .agentRun:
+                    return try await AgentRunHostAdmission(host: host, invocation: invocation).executeAgentRun(args)
+                case .manageWorktree:
+                    return try await Value(worktrees.executeManageWorktree(args: args, invocationContext: invocation))
+                case .sessionAdmin:
+                    return try await host.executeHostSessionAdmin(args, invocation: invocation)
                 }
             }
         }
@@ -153,7 +147,7 @@ extension MCPHostRouteResources {
         )
         do {
             _ = try await registerCatalog(MCPAppToolCatalogRegistration(
-                windowID: identity.routeID, providers: [], sharedBindings: bindings, runtime: binder,
+                windowID: identity.routeID, routeToolSupport: MCPIndependentHostCapabilities.independentRouteToolSupport, providers: [], sharedBindings: bindings, runtime: binder,
                 hostInteractionAdapter: interactions, hostTransport: service, hostModelEndpoint: { [weak self] metadata in
                     guard let (host, connection) = self?.canonicalHostConnection(metadata) else { return nil }
                     return host.hostCatalogObserver(connection)
@@ -191,15 +185,36 @@ extension AgentSessionRuntimeHost {
     }
 
     func executeHostAgentManage(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard AgentMCPToolHelpers.normalizedString(args["op"])?.lowercased() == "list_agents" else {
-            throw MCPError.invalidRequest("This route supports model discovery through agent_manage list_agents, but cannot manage presentation sessions")
+        guard let raw = AgentMCPToolHelpers.normalizedString(args["op"]),
+              let operation = MCPIndependentHostCapabilities.HostAgentManageOperation(rawValue: raw.lowercased())
+        else {
+            throw MCPError.invalidRequest("This independent Agent route requires agent_manage op list_agents or list_workflows")
         }
+        guard let command = await hostInteractionCommand(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
+        switch operation {
+        case .listWorkflows:
+            guard args["roles_only"] == nil else { throw MCPError.invalidParams("roles_only applies to list_agents.") }
+            return AgentManageMCPToolService.listWorkflows(
+                AgentWorkflowStore.shared.allWorkflows, routeToolSupport: effectiveWorkflowRouteToolSupport,
+                sessionPolicy: command.writer.session.workflowSessionPolicy,
+                disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools
+            )
+        case .listAgents:
+            return try await listHostAgents(args, invocation: invocation, command: command)
+        }
+    }
+
+    private func listHostAgents(
+        _ args: [String: Value],
+        invocation: ToolInvocationContext,
+        command: AgentSessionRuntimeStore.Command
+    ) async throws -> Value {
         let rolesOnly: Bool
         if let value = args["roles_only"] {
             guard let parsed = AgentMCPToolHelpers.parseBool(value) else { throw MCPError.invalidParams("roles_only must be a boolean value.") }
             rolesOnly = parsed
         } else { rolesOnly = false }
-        guard let command = await hostInteractionCommand(invocation.metadata), let activation = workspaceActivation,
+        guard let activation = workspaceActivation,
               let availability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
         let captured = try await captureStartupResources(for: command)
         let workspaceID = command.identity.workspaceID

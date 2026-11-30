@@ -255,7 +255,8 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         workspaceID: UUID,
         creatorSessionID: UUID,
         sessionName: String?,
-        selection: AgentSessionLanePolicy.RoleSelection
+        selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition?
     ) async throws -> AgentSessionLaneHostCreationOutcome
 
     func agentSessionLinkCreateLane(
@@ -264,6 +265,7 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         creatorSessionID: UUID,
         sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition?,
         authorizesPublication: @escaping @MainActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome
 
@@ -529,6 +531,7 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     /// dispatch. Returning a value outcome keeps the bridge free of view-model types.
     ///
     /// - Parameter liveness: host-backed probe re-read at every fence the transaction crosses.
+    func agentSessionLinkRouteToolSupport(for candidate: AgentSessionLinkEndpointCandidate) -> MCPRouteToolSupport
     func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence?
 
     func agentSessionLinkPerformSend(
@@ -659,7 +662,8 @@ extension AgentSessionLinkEndpointHost {
 
     func agentSessionLinkCreateLane(
         destinationWindowID _: Int, workspaceID _: UUID, creatorSessionID _: UUID,
-        sessionName _: String?, selection _: AgentSessionLanePolicy.RoleSelection
+        sessionName _: String?, selection _: AgentSessionLanePolicy.RoleSelection,
+        workflow _: AgentWorkflowDefinition? = nil
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         throw AgentSessionLaneHostUnavailable.unavailable
     }
@@ -667,12 +671,13 @@ extension AgentSessionLinkEndpointHost {
     func agentSessionLinkCreateLane(
         destinationWindowID: Int, workspaceID: UUID, creatorSessionID: UUID,
         sessionName: String?, selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition?,
         authorizesPublication: @escaping @MainActor () async -> Bool
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard await authorizesPublication() else { throw AgentSessionLaneHostUnavailable.unavailable }
         return try await agentSessionLinkCreateLane(
             destinationWindowID: destinationWindowID, workspaceID: workspaceID, creatorSessionID: creatorSessionID,
-            sessionName: sessionName, selection: selection
+            sessionName: sessionName, selection: selection, workflow: workflow
         )
     }
 
@@ -736,6 +741,10 @@ extension AgentSessionLinkEndpointHost {
     ) async {}
 
     func agentSessionLinkForgetDeletedSubagent(_: UUID) {}
+
+    func agentSessionLinkRouteToolSupport(for _: AgentSessionLinkEndpointCandidate) -> MCPRouteToolSupport {
+        .none
+    }
 
     func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
         // A host without a live session cannot admit a queued send; reject before enqueuing.
@@ -8025,6 +8034,9 @@ final class AgentSessionLinkRuntimeBridge {
         guard let startStopFence = host.agentSessionLinkStartStopFence(for: target.candidate) else {
             return .send(.blocked(.endpointStopFence))
         }
+        if let workflow, AgentWorkflowAvailability.current(workflow, routeToolSupport: host.agentSessionLinkRouteToolSupport(for: target.candidate)) != .available {
+            return .send(.blocked(.workflowUnavailable))
+        }
         let entry = AgentSessionLinkPendingSend(
             revision: UUID(),
             reference: reference,
@@ -8307,7 +8319,7 @@ final class AgentSessionLinkRuntimeBridge {
                 // The target became busy or is still hydrating. Nothing was mutated, so the entry
                 // waits for the next accepted readiness publication rather than retrying on a timer.
                 park(.targetReadiness, failure: failure)
-            case .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
+            case .workflowUnavailable, .persistenceFailed, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
                  .providerHandoverDoesNotFit, .providerHandoverNeedsReview, .targetSubscriptionReadOnly:
                 // Terminal for this entry. `persistence_failed` is retryable by the caller, but only
                 // by explicitly queuing again — never by a background loop over failing storage.
@@ -8923,17 +8935,23 @@ final class AgentSessionLinkRuntimeBridge {
                 ) == selection else { return .refused(.modelUnavailable) }
             }
         } catch { return .refused(.modelUnavailable) }
+        let workflow = request.workflowReference?.resolved()
+        if request.workflowReference != nil, workflow == nil { return .refused(.workflowUnavailable) }
         do {
             creation = try await host.agentSessionLinkCreateLane(
                 destinationWindowID: destinationWindowID,
                 workspaceID: workspaceID,
                 creatorSessionID: observerEndpoint.sessionID,
                 sessionName: request.sessionName,
-                selection: selection,
+                selection: selection, workflow: workflow,
                 authorizesPublication: { [weak self] in
                     await self?.laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) == true
                 }
             )
+        } catch let reason as AgentWorkflowAvailability.Reason {
+            var receipt = AgentSessionLaneCreateReceipt.refused(.workflowUnavailable)
+            receipt.refusalDetail = reason.message
+            return receipt
         } catch is AgentSessionLaneHostUnavailable {
             return .refused(.hostUnavailable)
         } catch let failure as AgentSessionLaneSpawnAdmissionFailure {
