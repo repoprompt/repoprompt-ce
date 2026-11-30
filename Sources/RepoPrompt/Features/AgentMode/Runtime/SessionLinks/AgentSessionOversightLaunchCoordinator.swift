@@ -888,8 +888,9 @@ final class AgentSessionOversightLaunchCoordinator {
                     switch matches[0].restorationReadiness {
                     case .pending, .unbound: true
                     // An owned creation must finish its configured first save. Loading a missing
-                    // payload cannot establish that preparation or authorize its replacement.
-                    case .creating, .authoritative, .terminal: false
+                    // payload cannot establish that preparation or authorize its replacement; an
+                    // interrupted load requires explicit UI retry.
+                    case .creating, .authoritative, .interrupted, .terminal: false
                     }
                 default:
                     false
@@ -994,6 +995,9 @@ final class AgentSessionOversightLaunchCoordinator {
                     // Still inspect the other endpoint for a proven terminal reason.
                     continue
                 }
+            case .interrupted:
+                // Interrupted restoration requires explicit retry; preserve saved intent while checking the peer.
+                continue
             case .creating, .pending, .unbound:
                 return .wait
             }

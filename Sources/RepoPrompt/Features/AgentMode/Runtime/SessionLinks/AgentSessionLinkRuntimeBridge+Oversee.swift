@@ -48,7 +48,8 @@ extension AgentSessionLinkRuntimeBridge {
             return refusal(
                 "target_not_preparable",
                 subreason: reason.rawValue,
-                detail: "No approval card was created. Ask the user to resolve the exact saved target's missing, conflicting or unreadable state before retrying."
+                detail: reason.userFacingMessage
+                    ?? "No approval card was created. Ask the user to resolve the exact saved target's missing, conflicting or unreadable state before retrying."
             )
         }
         guard !Task.isCancelled, await revalidateObserver(endpoint: observer) else {
@@ -272,7 +273,11 @@ extension AgentSessionLinkRuntimeBridge {
             switch prepared {
             case let .success(writer): targetWriter = writer
             case let .failure(reason):
-                finish("link_refused", subreason: reason.rawValue, detail: "The approved target could not be prepared. Nothing was delivered.")
+                finish(
+                    "link_refused",
+                    subreason: reason.rawValue,
+                    detail: reason.userFacingMessage ?? "The approved target could not be prepared. Nothing was delivered."
+                )
                 return
             }
             guard targetWriter.isCurrent else {

@@ -241,7 +241,7 @@ struct ProviderSSELines<Base: AsyncSequence>: AsyncSequence where Base.Element =
         var base: Base.AsyncIterator
         let counter: ProviderStreamByteCounter
         private var buffer: [UInt8] = []
-        private var lookahead: UInt8?
+        private var skipLineFeedAfterCarriageReturn = false
         private var finished = false
 
         init(base: Base.AsyncIterator, counter: ProviderStreamByteCounter) {
@@ -251,37 +251,26 @@ struct ProviderSSELines<Base: AsyncSequence>: AsyncSequence where Base.Element =
 
         mutating func next() async throws -> String? {
             guard !finished else { return nil }
-            while true {
-                let byte: UInt8
-                if let pending = lookahead {
-                    lookahead = nil
-                    byte = pending
-                } else if let read = try await nextByte() {
-                    byte = read
-                } else {
-                    finished = true
-                    return buffer.isEmpty ? nil : takeLine()
+            while let byte = try await base.next() {
+                counter.add()
+                if skipLineFeedAfterCarriageReturn {
+                    skipLineFeedAfterCarriageReturn = false
+                    if byte == 0x0A { continue }
                 }
                 switch byte {
                 case 0x0A:
                     return takeLine()
                 case 0x0D:
-                    if let following = try await nextByte() {
-                        if following != 0x0A { lookahead = following }
-                    } else {
-                        finished = true
-                    }
+                    // Return a CR-delimited line immediately. An optional LF is
+                    // consumed on the next pull, without delaying this line.
+                    skipLineFeedAfterCarriageReturn = true
                     return takeLine()
                 default:
                     buffer.append(byte)
                 }
             }
-        }
-
-        private mutating func nextByte() async throws -> UInt8? {
-            guard let byte = try await base.next() else { return nil }
-            counter.add()
-            return byte
+            finished = true
+            return buffer.isEmpty ? nil : takeLine()
         }
 
         private mutating func takeLine() -> String {

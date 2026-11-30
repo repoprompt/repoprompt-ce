@@ -19,7 +19,7 @@ struct AgentRunHostAdmission {
     init(host: AgentSessionRuntimeHost, invocation: ToolInvocationContext) async throws {
         let connection = try host.route.fileReadConnection(metadata: invocation.metadata)
         guard let source = host.hostFileCommand(connection), let activation = host.workspaceActivation,
-              let lease = activation.catalogFileLease, lease.rootsAreCurrent,
+              let lease = activation.workspaceLease, lease.rootsAreCurrent,
               await ServerNetworkManager.shared.runPurpose(for: connection.connectionID) == .agentModeRun
         else { throw MCPFileToolAuthorityFailure.unavailable }
         self.host = host
@@ -73,7 +73,7 @@ struct AgentRunHostAdmission {
         sourceIsCurrent && snapshot.document.workspaceID == workspaceID && snapshot.health.acceptsMutations
             && activation.executionTab(in: snapshot, command: source) != nil
             && snapshot.document.metadata.canonicalLoadableRepoPathSet
-            == Set(rootLease.roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
+            == rootLease.snapshot.document.metadata.canonicalLoadableRepoPathSet
     }
 
     func resolveStartSelection(

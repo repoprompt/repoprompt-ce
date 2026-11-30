@@ -150,6 +150,8 @@ final class AgentSessionLinkDeliveryReadinessTests: XCTestCase {
             snapshot.restorationReadiness = .terminal(token, failure)
             XCTAssertEqual(Readiness.evaluate(snapshot: snapshot), .blocked(.targetRestoreUnavailable))
         }
+        snapshot.restorationReadiness = .interrupted(token)
+        XCTAssertEqual(Readiness.evaluate(snapshot: snapshot), .blocked(.targetRestoreUnavailable))
         let pendingStates: [AgentSessionRestorationReadiness] = [.unbound, .pending(token)]
         for pending in pendingStates {
             snapshot.restorationReadiness = pending

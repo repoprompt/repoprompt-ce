@@ -366,9 +366,18 @@ extension AgentRunHostAdmission {
             manager.beginPreparedOversightPreparation(sessionID)
             holdingPreparation = true
             let environment = try captureContinuationProviderEnvironment()
-            let restored = try await manager.prepareSavedOversightTarget(
+            let prepared = await manager.prepareSavedOversightTarget(
                 sessionID, providerEnvironment: environment, isStillAuthorized: { sourceIsCurrent }
-            ).get()
+            )
+            let restored: AgentSessionRuntimeStore.Writer
+            switch prepared {
+            case let .success(resolvedWriter):
+                restored = resolvedWriter
+            case let .failure(.restorationInterrupted(message)):
+                throw MCPError.invalidParams(message)
+            case let .failure(failure):
+                throw failure
+            }
             initial = try await requireSingleSteerTarget(sessionID)
             guard initial.command.identity == restored.identity, initial.command.writer.session.tabID == saved.tab.id,
                   initial.command.writer.session.parentSessionID == saved.entry.parentSessionID

@@ -249,6 +249,7 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
         let unavailable: [(String, AgentSessionRestorationReadiness)] = [
             ("unbound", .unbound),
             ("pending", .pending(token)),
+            ("interrupted", .interrupted(token)),
             ("preparing", .creating(token, .init(
                 workspaceID: candidate.workspaceID, ownerID: ownerID, phase: .preparing
             ))),
@@ -293,6 +294,11 @@ final class AgentSessionLinkEndpointResolverTests: XCTestCase {
             )
             XCTAssertTrue(AgentSessionCopyIDPolicy.isOfferable(candidate))
         }
+
+        let interruptedMessage = try XCTUnwrap(AgentSessionRestorationReadiness.interrupted(token).operationAdmissionFailureMessage)
+        XCTAssertNotEqual(interruptedMessage, AgentSessionRestorationReadiness.pending(token).operationAdmissionFailureMessage)
+        XCTAssertTrue(interruptedMessage.localizedCaseInsensitiveContains("interrupted"))
+        XCTAssertTrue(interruptedMessage.localizedCaseInsensitiveContains("retry"))
     }
 
     func testUnknownSessionIsNotFound() {

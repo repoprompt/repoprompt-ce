@@ -498,7 +498,8 @@ final class OpenAIChatStreamParsingTests: XCTestCase {
     func testDoneMarkerFinishesTheStreamWhileTheConnectionStaysOpen() async {
         let usage = #"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#
         let finish = #"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
-        let fixture = HTTPFixture(mode: .sseHeldOpen(Self.sse([Self.contentChunk("answer"), finish, usage]) + "data: [DONE]\n\n"))
+        // A bare CR is already a line ending and needs no next byte or EOF.
+        let fixture = HTTPFixture(mode: .sseHeldOpen(Self.sse([Self.contentChunk("answer"), finish, usage]) + "data: [DONE]\r"))
         defer { fixture.dispose() }
         let provider = FixtureOpenAIProvider(host: HTTPTestHost(), fixture: fixture)
         let finished = expectation(description: "stream finished after [DONE]")

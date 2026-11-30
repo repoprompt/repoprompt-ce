@@ -171,9 +171,12 @@ final class AgentRepromptSubmissionTests: XCTestCase {
         vm.test_setCurrentTabIDOverride(destination)
         let destinationTarget = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: destination, session: destinationSession))
         let secondAttempt = AgentComposerSubmitAttempt(id: UUID(), target: destinationTarget, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "Second send")
-        guard case .rejected(.activeAttemptExists) = vm.claimComposerSubmitForImmediatePresentation(secondAttempt) else {
-            return XCTFail("A first-send destination must not accept another send while its source claim is preparing")
+        // This destination has only a preview. It has never acquired the first send's writer.
+        guard case let .claimed(secondClaim) = vm.claimComposerSubmitForImmediatePresentation(secondAttempt) else {
+            return XCTFail("A preview in an unrelated chat must not block its runtime admission")
         }
+        vm.releaseComposerSubmitClaim(secondClaim)
+        vm.finishPresentedComposerSubmitAttempt(secondClaim, result: .submitted)
         vm.storeDraftText(for: tabID, "Next message")
         // This UI-only test stands in for the executor's real completion. Presentation cleanup
         // cannot itself acknowledge a producer that might still be suspended.

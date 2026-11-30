@@ -153,7 +153,15 @@ extension AgentRunHostAdmission {
         let prepared = await manager.prepareSavedOversightTarget(
             sessionID, providerEnvironment: environment, isStillAuthorized: { sourceIsCurrent }
         )
-        let writer = try prepared.get()
+        let writer: AgentSessionRuntimeStore.Writer
+        switch prepared {
+        case let .success(resolvedWriter):
+            writer = resolvedWriter
+        case let .failure(.restorationInterrupted(message)):
+            throw MCPError.invalidParams(message)
+        case let .failure(failure):
+            throw failure
+        }
         let target = try writer.admitCommand().get()
         let session = writer.session
         guard writer.identity.workspaceID == workspaceID, session.tabID == tabID, !session.runState.isActive,

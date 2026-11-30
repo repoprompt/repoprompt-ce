@@ -1885,6 +1885,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     var persistedLoadTask: Task<Void, Never>?
+    var activePersistedLoadID: UUID?
     var lastActivityAt: Date = .init()
     var lastUserMessageAt: Date?
     var lastCommandOutputSaveAt: Date?
@@ -2145,6 +2146,39 @@ final class AgentTabSession: ObservableObject {
         return restorationAdmissionFailureMessage ?? pendingHandoff.executionLocationFailure
     }
 
+    enum LocalConversationOrigin: Equatable {
+        case unbound
+        case foregroundDraft
+        case createdBinding
+    }
+
+    private var unboundConversationOrigin: LocalConversationOrigin?
+
+    /// New Session opens a draft that the first accepted input binds in place.
+    var isUnsentForegroundComposer: Bool {
+        unboundConversationOrigin == .foregroundDraft
+    }
+
+    func initializeUnboundConversation(isForegroundDraft: Bool = false) {
+        precondition(currentRestorationBindingToken == nil)
+        unboundConversationOrigin = isForegroundDraft ? .foregroundDraft : .unbound
+        hasLoadedPersistedState = true
+    }
+
+    /// Creation provenance for the current binding survives the first configured save.
+    var localConversationOrigin: LocalConversationOrigin? {
+        switch qualifiedRestorationReadiness {
+        case .unbound: unboundConversationOrigin
+        case .creating, .authoritative(_, .freshBindingDurablyCreated): .createdBinding
+        case .pending, .interrupted, .authoritative, .terminal: nil
+        }
+    }
+
+    var isComposerStartPending: Bool {
+        guard let receipt = composerStartCancellation else { return false }
+        return !receipt.isWithdrawn && !receipt.isFinalized
+    }
+
     var creationState: AgentSessionRestorationReadiness.CreationState? {
         qualifiedRestorationReadiness.creationState
     }
@@ -2276,6 +2310,20 @@ final class AgentTabSession: ObservableObject {
         guard !qualifiedRestorationReadiness.isCreating,
               let current = currentRestorationBindingToken else { return }
         restorationReadiness = .terminal(current, failure)
+    }
+
+    func recordRestorationInterrupted() {
+        guard !bindingTransitionInProgress,
+              case let .pending(current) = qualifiedRestorationReadiness else { return }
+        restorationReadiness = .interrupted(current)
+    }
+
+    func resetInterruptedRestorationToPending() {
+        guard !bindingTransitionInProgress,
+              case let .interrupted(token) = qualifiedRestorationReadiness,
+              let current = currentRestorationBindingToken,
+              current == token else { return }
+        restorationReadiness = .pending(current)
     }
 
     func finishPersistentBindingTransition(generation: UInt64) {

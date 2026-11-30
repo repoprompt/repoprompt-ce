@@ -19,6 +19,11 @@ struct AgentPersistentBindingTransitionToken: Equatable {
     }
 }
 
+struct AgentPersistedHydrationCommitToken: Equatable {
+    let transition: AgentPersistentBindingTransitionToken
+    let requestedSessionID: UUID
+}
+
 /// Reads and commits persisted payloads for an exact runtime incarnation. Optional display
 /// updates pass through the presentation owner; no attached UI is needed to earn readiness.
 @MainActor
@@ -65,7 +70,7 @@ enum AgentSessionHydrationRuntime {
         case missing
         case failed(Error)
         case cancelled(Error?)
-        // Candidates only: the presenter must still own its exact presentation attempt.
+        // Candidates only: the caller checks its exact load operation before settling.
         case sourceSuperseded
         case localProjection(Error?)
         case obsolete
@@ -102,8 +107,8 @@ enum AgentSessionHydrationRuntime {
     }
 
     /// Commits only the original writer's terminal proof, before its compatibility latch.
-    /// Source supersession additionally requires the caller's current presentation-attempt
-    /// check; it alone may settle despite revision drift. This is not a retry or payload apply.
+    /// Source supersession also requires the caller's exact load operation. When presented,
+    /// the corresponding presentation attempt must still be current.
     @discardableResult
     static func settleTerminal(_ attempt: Attempt, reason: AgentSessionRestorationReadiness.Failure) -> Bool {
         let canSettle = reason == .sourceRevisionSuperseded

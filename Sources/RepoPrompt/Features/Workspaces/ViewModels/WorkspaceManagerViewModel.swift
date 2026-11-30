@@ -1289,6 +1289,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The chooser's Retry: delegates to the Bridge's sole refresh task (`reloadExternalChanges`).
     func retryWorkspaceChooser() {
         guard !isPreparingForWindowClose, workspaceChooserPresentation.failure != nil else { return }
+        refreshWorkspaceOpeningAvailability()
         domainCatalogRefreshRequest?(true)
     }
 
@@ -3970,7 +3971,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private struct WorkspaceRootHydrationResult {
         let request: WorkspaceRootLoadRequest
-        let rootRecord: WorkspaceRootRecord?
+        let presentation: WorkspaceFileContextStore.RootPresentationHandoff?
         let failure: WorkspaceRootLoadFailure?
         let wasCancelled: Bool
     }
@@ -5082,7 +5083,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         #endif
         workspaces = loaded
         if domainWorkspaceAuthorityClient == nil {
-            workspaceChooserPresentation = .ready(.init(workspaces: loaded, source: .local), refresh: .current)
+            publishChooserRows(.init(workspaces: loaded, source: .local), refresh: .current)
         }
         corpusLoadSpan.end(extraFields: ["entries": indexEntries.count, "loaded": loaded.count])
         recordRepoPathBaselines(for: loaded)
@@ -5183,6 +5184,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         isPreparingForWindowClose = true
+        chooserOpeningCheck?.task.cancel()
+        chooserOpeningCheck = nil
         domainCatalogRefreshCancellation?()
         // Revoke and cancel startup; its handle stays retained so teardown can join it.
         markInitialDefaultActivationSuperseded()
@@ -6880,6 +6883,15 @@ class WorkspaceManagerViewModel: ObservableObject {
                 indexedGeneration: indexedGeneration,
                 diagnostics: diagnostics
             )
+        }
+
+        var workspaceRootHydrationDidReceiveRootForTesting: (@MainActor (UUID, UUID) async -> Void)?
+
+        func hydrateWorkspaceFoldersForTesting(for workspace: WorkspaceModel) async {
+            activeWorkspace = workspace
+            invalidateRootReconciliation(workspaceID: nil, reason: .staleInvocation)
+            let generation = advanceWorkspaceHydrationGeneration()
+            await loadWorkspaceFolders(for: workspace, hydrationGeneration: generation)
         }
     #endif
 
@@ -9406,6 +9418,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var hasAcceptedCompleteChooserCatalog = false
     /// Incomplete accepted row sets (last-complete when available) receive only local deltas.
     private var chooserRetainsLastCompleteRows = false
+
+    private var chooserOpeningCheck: (
+        id: UUID, targets: Set<WorkspaceOpeningAvailability.Target>, task: Task<Void, Never>
+    )?
+
     /// Set by unaccepted bulk replacement or an uncertain save; only an accepted complete full
     /// reconciliation clears it, so metadata/self-echo cannot certify unresolved retained state.
     private(set) var requiresFullCatalogReconciliation = false
@@ -9554,13 +9571,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         if stamp.isComplete {
             hasAcceptedCompleteChooserCatalog = true
             chooserRetainsLastCompleteRows = false
-            workspaceChooserPresentation = .ready(accepted, refresh: refresh)
+            publishChooserRows(accepted, refresh: refresh)
         } else if hasAcceptedCompleteChooserCatalog, case let .ready(retained, _) = workspaceChooserPresentation {
             chooserRetainsLastCompleteRows = true
-            workspaceChooserPresentation = .ready(retained, refresh: refresh)
+            // An incomplete read can retain a known member whose document could not be read.
+            // An absent member of that same accepted catalog has no opening target.
+            let knownIDs = Set(accepted.workspaces.map(\.id)).union(unavailableWorkspaceIDs)
+            var qualified = retained
+            qualified.workspaces.removeAll { !knownIDs.contains($0.id) }
+            publishChooserRows(qualified, refresh: refresh)
         } else {
             chooserRetainsLastCompleteRows = true
-            workspaceChooserPresentation = .ready(accepted, refresh: refresh)
+            publishChooserRows(accepted, refresh: refresh)
         }
     }
 
@@ -9575,8 +9597,68 @@ class WorkspaceManagerViewModel: ObservableObject {
         } else {
             catalog.workspaces = workspaces
         }
-        workspaceChooserPresentation = .ready(catalog, refresh: refresh)
+        publishChooserRows(catalog, refresh: refresh)
     }
+
+    private func openingTarget(for workspace: WorkspaceModel, checkingDocument: Bool = false) -> WorkspaceOpeningAvailability.Target {
+        .init(
+            folders: workspace.isSystemWorkspace ? [] : workspace.repoPaths,
+            document: checkingDocument && !workspace.isEphemeral ? domainWorkspaceFileURLsByID[workspace.id] : nil
+        )
+    }
+
+    private func publishChooserRows(_ rows: WorkspaceChooserCatalog, refresh: WorkspaceChooserRefresh) {
+        var catalog = rows
+        let members = Set(catalog.workspaces.map(\.id))
+        catalog.unavailableDocuments = members.filter { id in
+            acceptedCatalogMembership?.unavailable.contains(id) == true
+                || domainWorkspaceHealthByID[id]?.acceptsMutations == false
+        }
+        catalog.openingTargets = Dictionary(
+            catalog.workspaces.compactMap { workspace in
+                let target = openingTarget(for: workspace)
+                return target.requiresFolder ? (workspace.id, target) : nil
+            },
+            uniquingKeysWith: { _, newest in newest }
+        )
+        if case let .ready(previous, _) = workspaceChooserPresentation {
+            let currentTargets = Set(catalog.openingTargets.values)
+            catalog.openingEvidence = previous.openingEvidence.filter { currentTargets.contains($0.key) }
+        }
+        workspaceChooserPresentation = .ready(catalog, refresh: refresh)
+        refreshWorkspaceOpeningAvailability(recheck: false)
+    }
+
+    /// Revalidate on entry and focus. Metadata-only catalog updates reuse matching path evidence.
+    func refreshWorkspaceOpeningAvailability(recheck: Bool = true) {
+        guard !isPreparingForWindowClose,
+              case let .ready(catalog, _) = workspaceChooserPresentation else { return }
+        let targets = Set(catalog.openingTargets.values)
+        if chooserOpeningCheck?.targets == targets { return }
+        if let previous = chooserOpeningCheck {
+            chooserOpeningCheck = nil
+            previous.task.cancel()
+        }
+        guard !targets.isEmpty, recheck || targets.contains(where: { catalog.openingEvidence[$0] == nil }) else { return }
+        let id = UUID()
+        let task = Task { [weak self] in
+            let evidence = try? await WorkspaceOpeningAvailability.inspect(targets)
+            guard let self, chooserOpeningCheck?.id == id else { return }
+            chooserOpeningCheck = nil
+            guard !isPreparingForWindowClose, let evidence,
+                  case .ready(var current, let refresh) = workspaceChooserPresentation
+            else { return }
+            current.openingEvidence.merge(evidence) { _, latest in latest }
+            workspaceChooserPresentation = .ready(current, refresh: refresh)
+        }
+        chooserOpeningCheck = (id, targets, task)
+    }
+
+    #if DEBUG
+        func awaitWorkspaceOpeningAvailabilityForTesting() async {
+            await chooserOpeningCheck?.task.value
+        }
+    #endif
 
     /// Read admission precedes decoding and ordinary failure reporting; exhaustion is reported separately.
     func catalogReadRejection(_ snapshot: DomainWorkspaceCatalogSnapshot, attempt: DomainCatalogAttempt) -> DomainCatalogRejection? {
@@ -16002,8 +16084,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !Task.isCancelled,
               isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id)
         else {
-            for rootRecord in hydrationResults.compactMap(\.rootRecord) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+            for presentation in hydrationResults.compactMap(\.presentation) {
+                await fileManager.settleRootPresentation(presentation, attached: false)
             }
             return
         }
@@ -16018,16 +16100,16 @@ class WorkspaceManagerViewModel: ObservableObject {
                 if result.wasCancelled {
                     continue
                 }
-                guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
-                    if let rootRecord = result.rootRecord {
-                        await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                guard !Task.isCancelled, isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else {
+                    if let presentation = result.presentation {
+                        await fileManager.settleRootPresentation(presentation, attached: false)
                     }
                     continue
                 }
                 if let failure = result.failure {
                     failures.append(failure)
                 }
-                guard let rootRecord = result.rootRecord else {
+                guard let presentation = result.presentation else {
                     workspaceSearchReadinessState = .loadingCatalog(
                         workspaceID: workspace.id,
                         generation: hydrationGeneration,
@@ -16037,6 +16119,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     )
                     continue
                 }
+                let rootRecord = presentation.root
                 do {
                     #if DEBUG
                         let rootAttachStartMS = restorePerfRecorder.timestampMSIfEnabled()
@@ -16062,13 +16145,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                         failures: failures
                     )
                     schedulePostCatalogRootWork(for: rootRecord, workspace: workspace, generation: hydrationGeneration)
+                    await fileManager.settleRootPresentation(presentation, attached: true)
                 } catch {
                     failures.append(WorkspaceRootLoadFailure(
                         rootPath: result.request.canonicalPath,
                         kind: .primaryWorkspace,
                         errorDescription: String(describing: error)
                     ))
-                    await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                    await fileManager.settleRootPresentation(presentation, attached: false)
                     #if DEBUG
                         debugRecordRootShellAttach(
                             workspace: workspace,
@@ -16415,11 +16499,17 @@ class WorkspaceManagerViewModel: ObservableObject {
 
             while let result = await group.next() {
                 results.append(result)
-                guard !Task.isCancelled else {
+                #if DEBUG
+                    if let presentation = result.presentation, let workspaceRootHydrationDidReceiveRootForTesting {
+                        await workspaceRootHydrationDidReceiveRootForTesting(workspace.id, presentation.root.id)
+                    }
+                #endif
+                // Drain completed child receipts even after cancellation so the caller can abandon them.
+                if Task.isCancelled {
                     group.cancelAll()
-                    break
+                } else {
+                    enqueueNext()
                 }
-                enqueueNext()
             }
         }
         return results
@@ -16446,37 +16536,36 @@ class WorkspaceManagerViewModel: ObservableObject {
                     hydrationGeneration: hydrationGeneration,
                     request: request
                 )
-                let rootRecord = try await WorkspaceRootLoadDiagnostics.withContext(
+                let presentation = try await WorkspaceRootLoadDiagnostics.withContext(
                     rootLoadDebugContext,
                     path: request.canonicalPath
                 ) {
-                    try await fileManager.workspaceFileContextStore.loadRoot(
+                    try await fileManager.workspaceFileContextStore.loadRootForPresentation(
                         path: request.canonicalPath,
                         isSystemRoot: false,
                         kind: .primaryWorkspace,
                         respectRepoIgnore: fileManager.respectRepoIgnore,
                         respectCursorignore: fileManager.respectCursorignore,
                         skipSymlinks: fileManager.skipSymlinks,
-                        enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores,
-                        cancelUnderlyingLoadOnCallerCancellation: true
+                        enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores
                     )
                 }
             #else
-                let rootRecord = try await fileManager.workspaceFileContextStore.loadRoot(
+                let presentation = try await fileManager.workspaceFileContextStore.loadRootForPresentation(
                     path: request.canonicalPath,
                     isSystemRoot: false,
                     kind: .primaryWorkspace,
                     respectRepoIgnore: fileManager.respectRepoIgnore,
                     respectCursorignore: fileManager.respectCursorignore,
                     skipSymlinks: fileManager.skipSymlinks,
-                    enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores,
-                    cancelUnderlyingLoadOnCallerCancellation: true
+                    enableHierarchicalIgnores: fileManager.enableHierarchicalIgnores
                 )
             #endif
             if Task.isCancelled || !isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) {
-                await fileManager.workspaceFileContextStore.unloadRoot(id: rootRecord.id)
+                await fileManager.settleRootPresentation(presentation, attached: false)
                 throw CancellationError()
             }
+            let rootRecord = presentation.root
             #if DEBUG
                 debugRecordRootShellPossible(
                     workspace: workspace,
@@ -16502,7 +16591,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: rootRecord,
+                presentation: presentation,
                 failure: nil,
                 wasCancelled: false
             )
@@ -16523,7 +16612,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: nil,
+                presentation: nil,
                 failure: nil,
                 wasCancelled: true
             )
@@ -16544,7 +16633,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #endif
             return WorkspaceRootHydrationResult(
                 request: request,
-                rootRecord: nil,
+                presentation: nil,
                 failure: WorkspaceRootLoadFailure(
                     rootPath: request.canonicalPath,
                     kind: .primaryWorkspace,
@@ -18579,13 +18668,38 @@ class WorkspaceManagerViewModel: ObservableObject {
     @MainActor
     func workspacesForMenu(_ query: WorkspaceMenuQuery = .init()) -> [WorkspaceModel] {
         guard case let .ready(catalog, _) = workspaceChooserPresentation else { return [] }
-        return WorkspaceMenuPolicy.items(in: catalog.workspaces, query: query)
+        return WorkspaceMenuPolicy.items(in: catalog.selectableWorkspaces, query: query)
     }
 
     /// Only explicit UI opens advance library recency; autosave and MCP activity do not.
     @discardableResult
     func openWorkspaceFromLibrary(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
-        let result = await requestWorkspaceSwitch(to: workspace, reason: "user")
+        let unavailable = WorkspaceOpeningAvailability.documentUnavailable
+        func refuse(_ reason: WorkspaceOpeningAvailability) -> WorkspaceSwitchResult {
+            refreshWorkspaceOpeningAvailability()
+            return userVisibleWorkspaceSwitchResult(.blocked(reason.errorDescription ?? "This workspace is unavailable."))
+        }
+
+        guard acceptedCatalogMembership?.unavailable.contains(workspace.id) != true,
+              let current = self.workspace(withID: workspace.id)
+        else { return refuse(unavailable) }
+        var target = openingTarget(for: current, checkingDocument: true)
+        if let authority = domainWorkspaceAuthorityClient, !current.isEphemeral {
+            guard let snapshot = await authority.canonicalWorkspaceSnapshot(current.id),
+                  snapshot.health.acceptsMutations else { return refuse(unavailable) }
+            target = .init(snapshot)
+        }
+        do {
+            let availability = try await WorkspaceOpeningAvailability.inspect(target)
+            if availability != .available { return refuse(availability) }
+        } catch {
+            return .cancelled("Workspace opening was cancelled.")
+        }
+        guard let latest = self.workspace(withID: workspace.id),
+              openingTarget(for: latest).folders == target.folders,
+              !isPreparingForWindowClose else { return refuse(unavailable) }
+
+        let result = await requestWorkspaceSwitch(to: latest, reason: "user")
         if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
             workspaces[index].lastUsed = Date()
             bumpStateVersion(for: workspace.id)
