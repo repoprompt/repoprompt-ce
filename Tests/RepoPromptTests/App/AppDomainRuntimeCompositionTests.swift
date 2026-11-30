@@ -173,12 +173,12 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         do {
             _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
                 destinationWindowID: host.routeID, workspaceID: working.id, creatorSessionID: creatorID,
-                sessionName: "Unavailable review", selection: selection, workflow: AgentWorkflow.review.definition,
+                sessionName: "Unavailable export", selection: selection, workflow: AgentWorkflow.oracleExport.definition,
                 authorizesPublication: { true }
             )
-            XCTFail("The managed host must refuse Review before publishing its carrier")
+            XCTFail("The managed host must refuse Oracle Export before publishing its carrier")
         } catch let reason as AgentWorkflowAvailability.Reason {
-            XCTAssertEqual(reason, .missingRouteCapabilities(["context_builder"]))
+            XCTAssertEqual(reason, .missingRouteCapabilities(["prompt"]))
         }
         let afterRefusal = await fixture.authority.canonicalWorkspaceSnapshot(working.id)
         let unchanged = try XCTUnwrap(afterRefusal)
@@ -1443,12 +1443,30 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let rejected = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
             defer { rejected.cancel() }
             try await AsyncTestWait.waitUntil("Oracle has started before " + reason) { await oracle.isWaitingForSwitch }
+            let discovery = ParkedHostDiscovery()
+            host.discoveryProviderForTesting = { _, _, _ in discovery }
+            defer { host.discoveryProviderForTesting = nil }
+            fixture.apiSettings.isClaudeCodeConnected = true
+            fixture.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+            var builderProfile = fixture.settingsStore.globalAgentModelsProfile()
+            builderProfile.contextBuilderAgentRaw = AgentProviderKind.claudeCode.rawValue
+            fixture.settingsStore.setGlobalAgentModelsProfile(builderProfile, contextBuilderWriteIntent: .userInitiated)
+            let builderInvocation = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.contextBuilder, metadata: ask.metadata)
+            let building = Task { @MainActor in try await host.executeHostContextBuilder([:], invocation: builderInvocation) }
+            defer { building.cancel() }
+            try await AsyncTestWait.waitUntil("discovery has started before " + reason) { discovery.started }
             try await beforeLateResponse()
             await oracle.finishSwitch()
             do {
                 _ = try await rejected.value
                 XCTFail("Revocation must fence an in-flight Oracle: " + reason)
             } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
+            do {
+                _ = try await building.value
+                XCTFail("Discovery accepted a revoked origin: " + reason)
+            } catch {}
+            XCTAssertTrue(discovery.disposed)
+            XCTAssertTrue(host.route.contextBuilderRuns.isEmpty)
         }
         func setCanonicalPaths(_ paths: [String]) async throws {
             let current = await fixture.authority.canonicalWorkspaceSnapshot(canonicalWorkspace.id)
@@ -1481,7 +1499,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let handle = try XCTUnwrap(host.route.catalogHandle)
             await host.route.unregisterCatalog(handle)
             // A silent stream has to observe revocation without a final provider chunk.
-            try await AsyncTestWait.waitUntil("revoked provider stream was cancelled", timeout: 6) { await oracle.abortedStreams > 0 }
+            try await AsyncTestWait.waitUntil("revoked provider stream was cancelled", timeout: 6) { await oracle.abortedStreams["Hold Oracle across workspace switch", default: 0] > 0 }
         }
         let data = ChatDataService(workspaceStorageDirectory: fixture.runtime.configuration.workspaceStorageDirectory)
         let files = try await data.chatSessionFiles(for: canonicalWorkspace)

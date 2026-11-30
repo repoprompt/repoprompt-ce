@@ -5,8 +5,10 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
@@ -304,6 +306,12 @@ import XCTest
         }
 
         func connect(name: String, purpose: MCPRunPurpose) async throws -> RoutedConnection {
+            let connection = try await Self.openConnection(name: name, purpose: purpose)
+            connections.append(connection)
+            return connection
+        }
+
+        static func openConnection(name: String, purpose: MCPRunPurpose) async throws -> RoutedConnection {
             var descriptors = [Int32](repeating: -1, count: 2)
             guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENFILE)
@@ -330,7 +338,6 @@ import XCTest
             await network.debugInstallDirectAdmissionConnectionForTesting(connectionID: id, connection: server, pendingClientID: name)
             _ = await network.debugInstallConnectionLimiterForTesting(connectionID: id)
             let connection = RoutedConnection(client: Client(name: name, version: "1.0"), connectionID: id, server: server)
-            connections.append(connection)
             do {
                 try await server.start { info in
                     guard info.name == name else { return false }
@@ -556,6 +563,481 @@ import XCTest
             }
 
             func stop() async {}
+        }
+    }
+
+    @MainActor
+    final class RoutedDiscoveryProvider: HeadlessAgentProvider {
+        typealias Connection = ContextBuilderMultiRootDiscoveryDriver.RoutedConnection
+        let registration: MCPRunRoutingCleanupReceipt
+        let name: String
+        let explore: (Connection) async throws -> Void
+        let disposalGate: TestReleaseFence?
+        var connection: Connection?
+        var retry: (@MainActor () async throws -> MCPRunRoutingCleanupReceipt)?
+        var assistantOutput: String?
+        var finalRegistration: MCPRunRoutingCleanupReceipt?
+
+        init(registration: MCPRunRoutingCleanupReceipt, name: String, disposalGate: TestReleaseFence? = nil, explore: @escaping (Connection) async throws -> Void) {
+            self.registration = registration
+            self.name = name
+            self.disposalGate = disposalGate
+            self.explore = explore
+        }
+
+        func streamAgentMessage(_: AgentMessage, runID: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+            XCTAssertEqual(registration.runID, runID)
+            await ServerNetworkManager.shared.registerExpectedAgentPID(getpid(), for: name, runID: runID, registration: registration)
+            var child = try await ContextBuilderMultiRootDiscoveryDriver.openConnection(name: name, purpose: .discoverRun)
+            connection = child
+            if let retry {
+                let edit = try await child.client.callTool(name: "prompt", arguments: ["op": .string("set"), "text": .string("Draft before retry")])
+                XCTAssertNotEqual(edit.isError, true)
+                let firstID = child.connectionID
+                await child.cleanup()
+                XCTAssertEqual((registration.routeOwner?.contextBuilderRuns[registration.runID] as? HostContextBuilderRun)?.detachedConnectionID, firstID)
+                let next = try await retry()
+                XCTAssertNotEqual(registration.policyID, next.policyID)
+                await ServerNetworkManager.shared.registerExpectedAgentPID(getpid(), for: name, runID: runID, registration: next)
+                child = try await ContextBuilderMultiRootDiscoveryDriver.openConnection(name: name, purpose: .discoverRun)
+                connection = child
+                finalRegistration = next
+                await ServerNetworkManager.shared.clearExpectedAgentPID(getpid(), for: name, runID: runID, registration: registration)
+                await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: registration)
+                let read = try await child.client.callTool(name: "prompt", arguments: ["op": .string("get")])
+                XCTAssertTrue(ContextBuilderMultiRootDiscoveryDriver.text(read).contains("Draft before retry"))
+            }
+            try await explore(child)
+            return AsyncThrowingStream { continuation in
+                if let assistantOutput { continuation.yield(.init(type: "final_content", text: assistantOutput, reasoning: nil, promptTokens: nil, completionTokens: nil, cost: nil)) }
+                continuation.finish()
+            }
+        }
+
+        func dispose() async {
+            await connection?.cleanup()
+            await disposalGate?.enterAndWait()
+            await ServerNetworkManager.shared.clearExpectedAgentPID(getpid(), for: name, runID: registration.runID, registration: finalRegistration ?? registration)
+        }
+    }
+
+    /// An upstream discovery process that has started but has not connected its MCP client yet.
+    /// Disposal releases the stream even when route cancellation races its first event.
+    @MainActor
+    final class ParkedHostDiscovery: HeadlessAgentProvider {
+        private(set) var started = false
+        private(set) var disposed = false
+        private var stream: AsyncThrowingStream<AIStreamResult, Error>.Continuation?
+
+        func streamAgentMessage(_: AgentMessage, runID _: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+            let (events, continuation) = AsyncThrowingStream<AIStreamResult, Error>.makeStream()
+            stream = continuation
+            started = true
+            return events
+        }
+
+        func dispose() async {
+            disposed = true
+            stream?.finish(throwing: CancellationError())
+        }
+    }
+
+    extension AgentSavedSessionRuntimeLoadingTests {
+        func verifyIndependentContextBuilder(
+            host: AgentSessionRuntimeHost,
+            settings: APISettingsViewModel,
+            workspace: WorkspaceModel,
+            witness: URL,
+            transport: ControlledHostOracleTransport, parent: PersistentMCPTestEndpoint,
+            invoke: @escaping @MainActor (String, [String: Value]) async throws -> Value
+        ) async throws {
+            let global = GlobalSettingsStore.shared
+            let prior = global.globalAgentModelsProfile()
+            let originalBehavior = global.contextBuilderBehaviorSettings()
+            var behavior = originalBehavior
+            let wasClaudeConnected = settings.isClaudeCodeConnected
+            let exposed = global.mcpShowModelPresets()
+            let disabled = global.mcpTemporarilyDisablePresets()
+            settings.isClaudeCodeConnected = true
+            settings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode, .openCode])
+            var config = prior
+            config.contextBuilderAgentRaw = AgentProviderKind.claudeCode.rawValue
+            config.planningModelRaw = nil
+            global.setGlobalAgentModelsProfile(config, contextBuilderWriteIntent: .userInitiated)
+            global.setMCPShowModelPresets(false, commit: false)
+            global.setMCPTemporarilyDisablePresets(true, commit: false)
+            defer {
+                global.setContextBuilderBehaviorSettings(originalBehavior, commit: false)
+                global.setGlobalAgentModelsProfile(prior, contextBuilderWriteIntent: .userInitiated)
+                global.setMCPShowModelPresets(exposed, commit: false)
+                global.setMCPTemporarilyDisablePresets(disabled, commit: false)
+                settings.isClaudeCodeConnected = wasClaudeConnected
+                host.discoveryProviderForTesting = nil
+            }
+            let disposalGate = TestReleaseFence()
+            defer { disposalGate.release() }
+            var drainingChild: RoutedDiscoveryProvider.Connection?
+            var question: Task<String, Error>?
+            var launches = 0
+            var checkNestedSurface = true
+            var testedEnabledQuestion = false
+            var parkProvider = false
+            var parked = false
+            let initialPrompt = "<taskname='  Saved   discovery  '/>\nUse the scoped saved context"
+            let promptOverride = "Stale override"
+            var expectedOverride: String? = promptOverride
+            var publishPatch = false
+            var stagedFileTokens: Int?
+            let activation = try XCTUnwrap(host.workspaceActivation)
+            let command = try XCTUnwrap(host.scope.sessions.values.first.flatMap { try? host.scope.admit(session: $0, expectedWorkspaceID: workspace.id) })
+            func carrier() async throws -> ComposeTabState {
+                let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+                return try XCTUnwrap(activation.executionTab(in: XCTUnwrap(snapshot), command: command))
+            }
+            var prompt = initialPrompt
+            host.discoveryProviderForTesting = { authority, registration, replacement in
+                launches += 1
+                let provider = RoutedDiscoveryProvider(registration: registration, name: authority.agentKind.mcpClientNameHint!, disposalGate: authority.configuration.runBehavior.allowClarifyingQuestions ? disposalGate : nil) { child in
+                    @MainActor func call(_ name: String, _ args: [String: Value] = [:]) async throws -> String {
+                        let value = try await child.client.callTool(name: name, arguments: args)
+                        let output = ContextBuilderMultiRootDiscoveryDriver.text(value)
+                        guard value.isError != true else { throw MCPError.invalidRequest("\(name): \(output)") }
+                        return output
+                    }
+                    @MainActor func checkParent() async throws {
+                        let data = try await parent.client.request(method: "tools/list", params: [:])
+                        let object = try MCPExportWatchdogIntegrationTests.responseObject(from: data)
+                        let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                        let names = Set(tools.compactMap { $0["name"] as? String })
+                        XCTAssertTrue(names.contains("context_builder"))
+                        XCTAssertTrue(names.isDisjoint(with: ["prompt", "workspace_context"]))
+                    }
+                    if launches == 1 { try await checkParent() }
+                    let tools = try await child.client.listTools().tools
+                    let promptTool = try XCTUnwrap(tools.first { $0.name == "prompt" })
+                    let snapshotTool = try XCTUnwrap(tools.first { $0.name == "workspace_context" })
+                    let promptFields = try XCTUnwrap(promptTool.inputSchema.objectValue?["properties"]?.objectValue)
+                    XCTAssertEqual(Set(promptFields.keys), ["op", "text"])
+                    XCTAssertEqual(Set(promptFields["op"]?.objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []), ["get", "set", "append", "clear"])
+                    let snapshotFields = try XCTUnwrap(snapshotTool.inputSchema.objectValue?["properties"]?.objectValue)
+                    XCTAssertEqual(Set(snapshotFields.keys), ["op", "include", "path_display"])
+                    XCTAssertEqual(snapshotFields["op"]?.objectValue?["enum"], .array([.string("snapshot")]))
+                    XCTAssertFalse(snapshotTool.inputSchema.objectValue?["required"]?.arrayValue?.contains(.string("op")) ?? false)
+                    XCTAssertEqual(tools.contains { $0.name == "ask_user" }, authority.configuration.runBehavior.allowClarifyingQuestions)
+                    try await checkParent()
+                    _ = try await call(snapshotTool.name)
+                    @MainActor func json(_ name: String, _ args: [String: Value]) async throws -> Value {
+                        var args = args
+                        args["_rawJSON"] = .bool(true)
+                        let raw = try await call(name, args)
+                        return try JSONDecoder().decode(Value.self, from: Data(raw.utf8))
+                    }
+                    if checkNestedSurface {
+                        // Rebind the same child connection and run to a different writer incarnation.
+                        // Neither its previously captured handle nor a new socket call may retain discovery access.
+                        let route = host.route
+                        let metadata = MCPRequestMetadata(connectionID: child.connectionID, clientName: nil, windowID: host.routeID)
+                        let captured = try route.fileReadConnection(metadata: metadata)
+                        let original = try XCTUnwrap(route.runRouteBindings.tabContextByConnectionID[child.connectionID])
+                        let writer = try XCTUnwrap(captured.writerAtBinding)
+                        var rebound = original
+                        rebound.modelWriterAtBinding = .captured(.init(scopeID: writer.scopeID, incarnationID: UUID(), workspaceID: writer.workspaceID, restoration: writer.restoration))
+                        do {
+                            route.runRouteBindings.tabContextByConnectionID[child.connectionID] = rebound
+                            defer { route.runRouteBindings.tabContextByConnectionID[child.connectionID] = original }
+                            XCTAssertNil(route.discoveryRun(captured))
+                            let reboundTools = try await child.client.listTools().tools
+                            XCTAssertFalse(reboundTools.contains { $0.name == promptTool.name || $0.name == snapshotTool.name })
+                            do {
+                                _ = try await call(promptTool.name, ["op": .string("set"), "text": .string("Stale writer")])
+                                XCTFail("The replaced writer retained its discovery prompt")
+                            } catch is MCPError {}
+                        }
+                        let activation = try XCTUnwrap(host.workspaceActivation)
+                        _ = activation.activations.receiveWorkspaceSwitchNotification(WorkspaceModel(name: "Different presented workspace", repoPaths: []))
+                        _ = activation.activations.receiveWorkspaceSwitchNotification(nil)
+                        settings.prepareForWindowClose()
+                        XCTAssertFalse(activation.isPresenterCurrent)
+                        XCTAssertTrue(activation.owns(scope: host.scope, route: host.route))
+                        let read = try await call("read_file", ["path": .string(witness.path)])
+                        XCTAssertTrue(read.contains("savedHostNeedle"), read)
+                        let tree = try await call("get_file_tree", ["type": .string("files")])
+                        XCTAssertTrue(tree.contains("Witness.swift"), tree)
+                        let search = try await call("file_search", ["pattern": .string("savedHostNeedle")])
+                        XCTAssertTrue(search.contains("Witness.swift"), search)
+                        let structure = try await call("get_code_structure", ["paths": .array([.string(witness.path)])])
+                        XCTAssertTrue(structure.contains("Witness.swift"), structure)
+                        let git = try await call("git", ["op": .string("status"), "repo_root": .string(witness.deletingLastPathComponent().path)])
+                        XCTAssertTrue(git.contains("main"), git)
+                        for (name, args): (String, [String: Value]) in [("ask_user", ["question": .string("Disabled"), "timeout_seconds": .int(1)]), ("prompt", ["op": .string("export")]), ("workspace_context", ["copy_preset": .string("manual")]), ("context_builder", [:]), ("ask_oracle", ["message": .string("nested")]), ("apply_edits", ["path": .string(witness.path), "search": .string("42"), "replace": .string("0")])] {
+                            do {
+                                _ = try await call(name, args)
+                                XCTFail("Discovery invoked \(name)")
+                            } catch {}
+                        }
+                        let startingRevision = activation.savedContextRevision
+                        let slice: (String) -> Value = { .array([.object(["path": .string(witness.path), "lines": .string($0)])]) }
+                        for op in ["add", "preview", "remove"] {
+                            let mixed = try await json("manage_selection", ["op": .string(op), "slices": slice("1-4,bad"), "strict": .bool(true)])
+                            XCTAssertTrue(mixed.decode(ToolResultDTOs.SelectionReply.self)?.invalidPaths?.contains(where: { $0.contains("bad") }) == true)
+                            do {
+                                _ = try await call("manage_selection", ["op": .string(op), "slices": slice("bad"), "strict": .bool(true)])
+                                XCTFail("An invalid-only slice was accepted for " + op)
+                            } catch {}
+                        }
+                        let partial = try await json("manage_selection", ["op": .string("add"), "paths": .array([.string("Transient.swift")]), "slices": slice("bad"), "strict": .bool(true)])
+                        XCTAssertTrue(partial.decode(ToolResultDTOs.SelectionReply.self)?.files?.contains(where: { $0.path.hasSuffix("Transient.swift") }) == true)
+                        do {
+                            _ = try await call("manage_selection", ["op": .string("set"), "slices": slice("1-4,bad"), "strict": .bool(true)])
+                            XCTFail("Set accepted a partially invalid slice")
+                        } catch {}
+                        _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path + "#L1-4")])])
+                        _ = try await call("manage_selection", ["op": .string("remove"), "slices": .array([.object(["path": .string(witness.path), "lines": .string("2-3")])])])
+                        do {
+                            _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string("no-such-selected-file")]), "strict": .bool(true)])
+                            XCTFail("Strict set replaced the staged selection")
+                        } catch {}
+                        _ = try await call("manage_selection", ["op": .string("preview"), "paths": .array([.string("Transient.swift")])])
+                        for display in ["relative", "full"] {
+                            let value = try await json("manage_selection", ["op": .string("get"), "view": .string("content"), "path_display": .string(display)])
+                            let dto = try XCTUnwrap(value.decode(ToolResultDTOs.SelectionReply.self))
+                            let file = try XCTUnwrap(dto.files?.first { $0.path.hasSuffix("Witness.swift") })
+                            XCTAssertEqual(file.path.hasPrefix("/"), display == "full")
+                            XCTAssertEqual(file.ranges?.map(\.startLine), [1, 4])
+                            XCTAssertGreaterThan(dto.totalTokens ?? 0, 0)
+                            let blocks = try XCTUnwrap(dto.blocks?.joined(separator: "\n"))
+                            XCTAssertTrue(blocks.contains("savedHostNeedle"))
+                            XCTAssertTrue(blocks.contains("fourth line"))
+                            XCTAssertFalse(blocks.contains("third line"))
+                        }
+                        let tokens = try await json(snapshotTool.name, ["include": .array([.string("tokens")])])
+                        let withTree = try await json(snapshotTool.name, ["include": .array([.string("tokens"), .string("tree")])])
+                        XCTAssertEqual(try XCTUnwrap(tokens.objectValue?["token_stats"]), withTree.objectValue?["token_stats"])
+                        XCTAssertGreaterThan(tokens.objectValue?["token_stats"]?.objectValue?["meta"]?.intValue ?? 0, 0)
+                        XCTAssertNil(tokens.objectValue?["file_tree"])
+                        XCTAssertNotNil(withTree.objectValue?["file_tree"])
+                        XCTAssertEqual(activation.savedContextRevision, startingRevision)
+                        checkNestedSurface = false
+                    }
+                    _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path)])])
+                    _ = try await call("prompt", ["op": .string("set"), "text": .string(prompt)])
+                    let snapshot = try await call("workspace_context", ["include": .array([.string("prompt"), .string("selection"), .string("tokens")])])
+                    let ordinary = try await call("prompt", ["op": .string("get")])
+                    if !prompt.isEmpty { XCTAssertTrue(ordinary.contains(prompt.components(separatedBy: "\n").last!), ordinary) }
+                    if let expectedOverride { XCTAssertTrue(snapshot.contains(expectedOverride), snapshot) }
+                    if prompt == "Provider failure after staging" { throw MCPError.invalidRequest("controlled discovery failure") }
+                    if publishPatch {
+                        let publication = try await json("git", ["op": .string("diff"), "artifacts": .bool(true), "scope": .string("selected")])
+                        let primary = try XCTUnwrap(publication.objectValue?["primary_artifacts"]?.objectValue)
+                        let map = try XCTUnwrap(primary["map"])
+                        let selected = try await json("manage_selection", ["op": .string("get")])
+                        XCTAssertTrue(try String(describing: selected).contains(XCTUnwrap(map.stringValue)))
+                        let preview = try await json("manage_selection", ["op": .string("preview"), "paths": .array([map, .string("_git_data/missing")]), "strict": .bool(true)])
+                        let partial = try XCTUnwrap(preview.decode(ToolResultDTOs.SelectionReply.self))
+                        XCTAssertEqual(partial.files?.map(\.path), try [XCTUnwrap(map.stringValue)])
+                        XCTAssertFalse(partial.invalidPaths?.isEmpty ?? true)
+                        publishPatch = false
+                    }
+                    let totals = try await json("manage_selection", ["op": .string("get")])
+                    let selectionReply = try XCTUnwrap(totals.decode(ToolResultDTOs.SelectionReply.self))
+                    stagedFileTokens = selectionReply.tokenAccounting?.status == "incomplete" ? nil : selectionReply.totalTokens
+                    XCTAssertTrue(snapshot.contains("Witness.swift"), snapshot)
+                    if prompt == "Missing explicit selection fixture" {
+                        let transient = witness.deletingLastPathComponent().appendingPathComponent("Transient.swift")
+                        _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(transient.path)])])
+                        try FileManager.default.removeItem(at: transient)
+                    }
+                    if authority.configuration.runBehavior.allowClarifyingQuestions, !testedEnabledQuestion {
+                        testedEnabledQuestion = true
+                        drainingChild = child
+                        let session = try XCTUnwrap(host.scope.sessions.values.first)
+                        question = Task { @MainActor in try await call("ask_user", ["question": .string("Which file?"), "timeout_seconds": .int(30)]) }
+                        try await AsyncTestWait.waitUntil("question accepted before provider completion", timeout: 20) { session.pendingAskUser != nil }
+                    }
+                    if parkProvider {
+                        parked = true
+                        try await Task.sleep(for: .seconds(60))
+                    }
+                }
+                if launches == 1 { provider.retry = replacement }
+                if prompt.isEmpty { provider.assistantOutput = "Assistant fallback" }
+                return provider
+            }
+            for (name, args): (String, [String: Value]) in [
+                ("prompt", [:]), ("workspace_context", [:]), ("context_builder", ["context_id": .string(UUID().uuidString)]),
+                ("context_builder", ["_tabID": .string(UUID().uuidString)]), ("context_builder", ["context_pack_ref": .string("direct-only")]),
+                ("context_builder", ["export_response": .bool(true)])
+            ] {
+                do {
+                    _ = try await invoke(name, args)
+                    XCTFail("Unexpected admission of \(name) \(args)")
+                } catch {}
+            }
+            do {
+                _ = try await invoke("context_builder", ["response_type": .string("plan")])
+                XCTFail("Unexpected admission of plan without an Oracle model")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, ContextBuilderExecutionService.missingConfiguredOracleModelMessage)
+                XCTAssertTrue(message?.contains("Select an Oracle model in Agent Models") == true)
+                XCTAssertTrue(message?.contains("omit response_type, oracle_preset, and export_response") == true)
+            }
+            XCTAssertEqual(launches, 0)
+            let single = try ModelPreset(name: "Builder single", modelStrings: [AIModel.gpt54Mini.rawValue])
+            let grouped = try ModelPreset(name: "Builder group", modelStrings: [AIModel.gpt54Mini.rawValue, AIModel.gpt54.rawValue])
+            ModelPresetsManager.shared.presets.append(contentsOf: [single, grouped])
+            defer { ModelPresetsManager.shared.presets.removeAll { $0.id == single.id || $0.id == grouped.id } }
+            config.oracleReconciliationGuidance = "Reconcile the successful adviser with the primary status."
+            config.planningModelRaw = AIModel.gpt54Mini.rawValue
+            global.setGlobalAgentModelsProfile(config, contextBuilderWriteIntent: .userInitiated)
+            global.setMCPShowModelPresets(true, commit: false)
+            global.setMCPTemporarilyDisablePresets(false, commit: false)
+            for mode: String? in [nil, "clarify", "question", "plan", "review"] {
+                behavior.allowMCPClarifyingQuestions = mode == "clarify"
+                global.setContextBuilderBehaviorSettings(behavior, commit: false)
+                var args: [String: Value] = ["instructions": .string("Inspect Witness.swift")]
+                args["response_type"] = mode.map(Value.string)
+                if mode == "question" { args["oracle_preset"] = .string(single.id.uuidString) }
+                if mode == "plan" {
+                    args["oracle_preset"] = .string(grouped.name)
+                    args["export_response"] = .bool(true)
+                }
+                if mode == "review" {
+                    let directory = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: host.route.workspaceStorageDirectory)
+                    let gitRoot = await activation.catalogFileLease?.resources.files.exactRootRef(path: directory.appendingPathComponent("_git_data").path, kind: .workspaceGitData)
+                    XCTAssertNil(gitRoot)
+                    let text = try String(contentsOf: witness, encoding: .utf8)
+                    try (text + "// nested review evidence\n").write(to: witness, atomically: true, encoding: .utf8)
+                    publishPatch = true
+                }
+                let revision = try XCTUnwrap(host.workspaceActivation).savedContextRevision
+                if mode == "clarify" { prompt = initialPrompt + " after drain" }
+                let task = Task { @MainActor in try await invoke("context_builder", args) }
+                defer { task.cancel() }
+                if mode == "clarify" {
+                    try await AsyncTestWait.waitUntil("finalizer waiting for the accepted child response", timeout: 20) {
+                        guard let snapshot = await drainingChild?.server.responseDeliverySnapshot() else { return false }
+                        return snapshot.waiterCount > 0 && snapshot.pendingRequestCount > 0
+                    }
+                    XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision)
+                    let session = try XCTUnwrap(host.scope.sessions.values.first)
+                    let command = try host.scope.admit(session: session, expectedWorkspaceID: workspace.id)
+                    let pending = try XCTUnwrap(session.pendingAskUser)
+                    XCTAssertTrue(host.scope.installedInteractions?.skipAskUser(command: command, interactionID: pending.interaction.id) == true)
+                    _ = try await question?.value
+                    _ = await disposalGate.waitUntilEntered()
+                    XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1)
+                    XCTAssertTrue(host.scope.settlement(for: session).blockers.contains(.provider))
+                    XCTAssertNil(host.route.discoveryRun(.init(connectionID: drainingChild?.connectionID, clientName: nil, windowID: host.routeID)))
+                    disposalGate.release()
+                }
+                let result = try await task.value
+                if mode == nil { XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1) }
+                let fields = try XCTUnwrap(result.objectValue)
+                XCTAssertEqual(fields["status"], .string("completed"))
+                XCTAssertEqual(fields["prompt"], .string(promptOverride))
+                let committedTab = try await carrier()
+                XCTAssertEqual(committedTab.promptText, prompt)
+                XCTAssertEqual(committedTab.name, "Saved discovery")
+                XCTAssertTrue(committedTab.contextOverrides.useOverridePrompt)
+                XCTAssertEqual(fields["total_tokens"]?.intValue, stagedFileTokens)
+                if mode == "review" {
+                    XCTAssertGreaterThan(try XCTUnwrap(fields["file_count"]?.intValue), 1)
+                    let evidence = await transport.lastPromptEvidence
+                    XCTAssertTrue(evidence.contains("nested review evidence"), evidence)
+                    XCTAssertTrue(evidence.contains("_git_data"), evidence)
+                } else { XCTAssertEqual(fields["file_count"], .int(1)) }
+                if let mode, mode != "clarify" {
+                    let response = try XCTUnwrap(fields[mode == "review" ? "review" : "plan"]?.objectValue)
+                    XCTAssertTrue(response["response"]?.stringValue?.contains("Controlled Oracle reply") == true)
+                    let chatID = try XCTUnwrap(response["chat_id"])
+                    XCTAssertTrue(fields["follow_up_hint"]?.stringValue?.contains(chatID.stringValue ?? "") == true)
+                    let log = try await invoke("oracle_chat_log", ["chat_id": chatID])
+                    XCTAssertFalse(log.objectValue?["messages"]?.arrayValue?.isEmpty ?? true)
+                    let continuation = try await invoke("ask_oracle", ["chat_id": chatID, "message": .string("Continue this Context Builder conversation")])
+                    XCTAssertEqual(continuation.objectValue?["chat_id"], chatID)
+                    if mode == "plan" {
+                        XCTAssertEqual(response["oracle_results"]?.arrayValue?.count, 2)
+                        let path = try XCTUnwrap(fields["oracle_export_path"])
+                        let exported = try await invoke("read_file", ["path": path])
+                        XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+                    }
+                } else {
+                    XCTAssertNil(fields["plan"])
+                    XCTAssertNil(fields["review"])
+                }
+            }
+            prompt = "Provider failure after staging"
+            let beforeFailure = try await carrier()
+            let failed = try await invoke("context_builder", ["response_type": .string("review")])
+            XCTAssertTrue(failed.objectValue?["status"]?.stringValue?.contains("failed: ") == true)
+            XCTAssertTrue(failed.objectValue?["status"]?.stringValue?.contains("controlled discovery failure") == true)
+            XCTAssertEqual(failed.objectValue?["prompt"], .string(promptOverride))
+            XCTAssertEqual(failed.objectValue?["file_count"], .int(beforeFailure.selection.selectedPaths.count))
+            XCTAssertNil(failed.objectValue?["review"])
+            let afterFailure = try await carrier()
+            XCTAssertEqual(beforeFailure, afterFailure)
+
+            let beforeCancel = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+            let baseline = try XCTUnwrap(beforeCancel)
+            let committed = try XCTUnwrap(activation.executionTab(in: baseline, command: command))
+            prompt = "Cancelled draft"
+            parkProvider = true
+            let cancelled = Task { try await invoke("context_builder", [:]) }
+            defer { cancelled.cancel() }
+            try await AsyncTestWait.waitUntil("nested discovery staged a prompt", timeout: 20) { parked }
+            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.promptText, committed.promptText)
+            XCTAssertTrue(host.scope.settlement(for: command.writer.session).blockers.contains(.provider))
+            cancelled.cancel()
+            do { _ = try await cancelled.value
+                XCTFail("Cancelled discovery committed")
+            } catch {}
+            XCTAssertTrue(host.route.contextBuilderRuns.isEmpty)
+            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.promptText, committed.promptText)
+            XCTAssertEqual(activation.executionTab(in: baseline, command: command)?.contextOverrides, committed.contextOverrides)
+            XCTAssertTrue(committed.contextOverrides.useOverridePrompt)
+            parkProvider = false
+            prompt = ""
+            let fallback = try await invoke("context_builder", [:])
+            XCTAssertEqual(fallback.objectValue?["prompt"], .string("Assistant fallback"))
+            let afterFallback = try await carrier()
+            XCTAssertEqual(afterFallback.promptText, "Assistant fallback")
+            XCTAssertFalse(afterFallback.contextOverrides.useOverridePrompt)
+            expectedOverride = nil
+            prompt = "Missing explicit selection fixture"
+            let missing = try await invoke("context_builder", [:])
+            XCTAssertTrue(missing.objectValue?["token_note"]?.stringValue?.contains("Transient.swift") == true)
+            XCTAssertTrue(missing.objectValue?["selection"]?.stringValue?.contains("Transient.swift") == true)
+            XCTAssertNil(missing.objectValue?["total_tokens"])
+            for (mode, status) in [("plan", "failed"), ("review", "cancelled")] {
+                prompt = status + " primary fixture"
+                let result = try await invoke("context_builder", ["response_type": .string(mode), "oracle_preset": .string(grouped.name), "export_response": .bool(true)])
+                let fields = try XCTUnwrap(result.objectValue)
+                let group = try XCTUnwrap(fields[mode]?.objectValue)
+                XCTAssertNil(group["response"]?.stringValue)
+                XCTAssertEqual(group["oracle_reconciliation_guidance"]?.stringValue, config.oracleReconciliationGuidance)
+                let lanes = try XCTUnwrap(group["oracle_results"]?.arrayValue)
+                XCTAssertEqual(lanes.map { $0.objectValue?["status"]?.stringValue }, [status, "completed"])
+                let ids = try lanes.map { try XCTUnwrap($0.objectValue?["chat_id"]?.stringValue) }
+                XCTAssertEqual(group["chat_id"]?.stringValue, ids.first)
+                XCTAssertTrue(fields["follow_up_hint"]?.stringValue?.contains(ids[0]) == true)
+                XCTAssertEqual(group["errors"]?.arrayValue?.count, 1)
+                let exported = try await invoke("read_file", ["path": XCTUnwrap(fields["oracle_export_path"])])
+                let markdown = try XCTUnwrap(exported.objectValue?["content"]?.stringValue)
+                XCTAssertTrue(markdown.contains("Controlled Oracle reply"))
+                XCTAssertTrue(markdown.contains(status))
+            }
+            XCTAssertTrue(testedEnabledQuestion)
+            prompt = "Hold the Context Builder review"
+            let review = Task { try await invoke("context_builder", ["response_type": .string("review")]) }
+            defer { review.cancel() }
+            try await AsyncTestWait.waitUntil("review transport received the authorized selection", timeout: 20) { await transport.isWaitingForSwitch }
+            _ = try await invoke("manage_selection", ["op": .string("clear")])
+            await transport.finishSwitch()
+            do {
+                _ = try await review.value
+                XCTFail("Review accepted an obsolete selection revision")
+            } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
+            _ = try await invoke("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path)])])
         }
     }
 #endif

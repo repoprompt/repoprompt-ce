@@ -770,7 +770,7 @@ import XCTest
             )
             var inactive = loadedInactive
             inactive.repoPaths = ["   ", "  \(rootURL.path)  ", "file:///ignored/root", rootURL.path]
-            try MCPContextBuilderToolProvider.validateInactiveWorkspaceProjection(
+            try MCPPhysicalContextBuilderToolService.validateInactiveWorkspaceProjection(
                 workspace: inactive,
                 scopedRoots: allRoots,
                 lookupContext: lookupContext
@@ -780,7 +780,7 @@ import XCTest
             let missingURL = try makeTemporaryRoot(name: "MissingContextBuilderRoot")
             unloadedWorkspace.repoPaths = ["  \(missingURL.path)  "]
             do {
-                try MCPContextBuilderToolProvider.validateInactiveWorkspaceProjection(
+                try MCPPhysicalContextBuilderToolService.validateInactiveWorkspaceProjection(
                     workspace: unloadedWorkspace,
                     scopedRoots: allRoots,
                     lookupContext: lookupContext
@@ -793,7 +793,7 @@ import XCTest
             var systemWorkspace = inactive
             systemWorkspace.isSystemWorkspace = true
             do {
-                try MCPContextBuilderToolProvider.validateInactiveWorkspaceProjection(
+                try MCPPhysicalContextBuilderToolService.validateInactiveWorkspaceProjection(
                     workspace: systemWorkspace,
                     scopedRoots: allRoots,
                     lookupContext: lookupContext

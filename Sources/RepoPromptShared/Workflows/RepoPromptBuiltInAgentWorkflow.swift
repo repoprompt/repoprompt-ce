@@ -124,7 +124,11 @@ public enum RepoPromptBuiltInAgentWorkflow: String, Codable, CaseIterable, Hasha
     }
 
     public func wrapUserText(_ text: String, includeSessionCleanupGuidance: Bool = true) -> String {
-        let rendered = template(includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+        wrapUserText(text, housekeeping: .init(enabled: includeSessionCleanupGuidance))
+    }
+
+    public func wrapUserText(_ text: String, housekeeping: RepoPromptWorkflowPrompts.Housekeeping) -> String {
+        let rendered = RepoPromptWorkflowPrompts.render(id: promptID, variant: .agent, housekeeping: housekeeping)
         return Self.stripYAMLFrontmatter(rendered)
             .replacingOccurrences(of: "$ARGUMENTS", with: text)
     }

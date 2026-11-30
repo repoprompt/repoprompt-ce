@@ -104,6 +104,8 @@ struct PromptContextPreAssemblyResult {
     let gitDiff: String?
     let gitDiffResolution: PromptGitDiffResolution
     let selectedGitArtifactDispositions: [SelectedGitArtifactDisposition]
+    var artifactDisplayAliases: [String: String] = [:]
+    var rejectedArtifactDiagnostics: [String] = []
     let lookupContext: WorkspaceLookupContext
     let filePathDisplay: FilePathDisplay
     let roots: [WorkspaceRootRef]
@@ -360,6 +362,8 @@ enum PromptContextPreAssemblyService {
             gitDiff: gitDiffResolution.text,
             gitDiffResolution: gitDiffResolution,
             selectedGitArtifactDispositions: prepared.artifactAuthorization.dispositions,
+            artifactDisplayAliases: prepared.artifactAuthorization.displayAliasesByAbsolutePath,
+            rejectedArtifactDiagnostics: prepared.artifactAuthorization.rejectedDisplayDiagnostics,
             lookupContext: request.lookupContext,
             filePathDisplay: request.filePathDisplay,
             roots: roots,

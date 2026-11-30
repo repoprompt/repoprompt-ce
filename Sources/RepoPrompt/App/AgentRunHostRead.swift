@@ -575,7 +575,7 @@ extension AgentRunHostAdmission {
                       id: UUID(), target: programmatic, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
                   )) else { throw MCPFileToolAuthorityFailure.superseded }
             let providerText = workflow?.wrapUserText(
-                text, includeBuiltInSessionCleanupGuidance: targetHost.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance()
+                text, housekeeping: targetHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: targetHost.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance())
             ) ?? text
             let outcome = await executor.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: command.identity.workspaceID,

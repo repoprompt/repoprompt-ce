@@ -38,7 +38,9 @@ extension MCPHostRouteResources {
         // Capture exactly once, before preparation or provider work can suspend.
         let context = try service.captureInvocationContext(toolName: name, expectedWindowID: identity.routeID)
         if identity.kind == .independent {
-            guard name == MCPWindowToolName.history || independentFileReads.contains(name) || independentHostTools.contains(name) else {
+            let discovery = discoveryRun(context.metadata)
+            if let discovery, !discovery.toolSupport.supports(toolName: name) { throw MCPError.invalidRequest("Tool \(name) is unavailable during discovery") }
+            guard discovery?.toolSupport.supports(toolName: name) == true || name == MCPWindowToolName.history || independentFileReads.contains(name) || independentHostTools.contains(name) else {
                 throw MCPError.invalidRequest("Tool \(name) is not supported by the independent Agent session route")
             }
             // Only explicitly migrated read capabilities may use route-owned preparation.
@@ -47,7 +49,7 @@ extension MCPHostRouteResources {
                 throw MCPError.internalError("Independent reads require their provider-managed freshness contract")
             }
             let origin = captureIndependentOrigin?(context)
-            if captureIndependentOrigin != nil, independentHostTools.contains(name) || independentFileReads.contains(name), origin == nil {
+            if discovery == nil, captureIndependentOrigin != nil, independentHostTools.contains(name) || independentFileReads.contains(name), origin == nil {
                 throw ServerNetworkManager.ToolDispatchAdmissionError.windowTerminal
             }
             // Freeze the observer's input generation at the same synchronous origin snapshot,

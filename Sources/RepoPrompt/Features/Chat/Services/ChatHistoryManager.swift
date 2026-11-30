@@ -630,6 +630,12 @@ actor ChatDataService {
         }
     }
 
+    func activeOraclePromptSelection(chatID: UUID, tabID: UUID, workspace: WorkspaceModel) async throws -> [UUID]? {
+        guard let session = try await oracleSession(id: chatID, workspace: workspace),
+              session.workspaceID == workspace.id, session.composeTabID == tabID else { return nil }
+        return session.selectedPromptIDs
+    }
+
     func oracleSession(id: UUID, workspace: WorkspaceModel) async throws -> ChatSession? {
         let url = workspaceFolder(for: workspace).appendingPathComponent("Chats/ChatSession-\(id.uuidString).json")
         try AppProfileLocations.current.validateMetadataFile(url)

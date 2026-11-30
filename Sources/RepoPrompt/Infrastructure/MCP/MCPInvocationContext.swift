@@ -24,7 +24,7 @@ struct MCPTabContextSnapshot {
     var savedCarrierSessionID: UUID?
     /// A canonical policy issued during an active attempt never follows another attempt.
     var runAttemptIDAtBinding: UUID?
-    enum ModelWriterAtBinding {
+    enum ModelWriterAtBinding: Equatable {
         case unrecorded
         case unavailable
         case captured(AgentSessionRuntimeStore.WriterIdentity)

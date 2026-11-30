@@ -7,7 +7,7 @@ import RepoPromptWorkspaceCore
 /// This value deliberately carries no live view-model references. Later packaging stages may
 /// consume it, but must not reacquire repository, comparison, workspace, or tab identity.
 struct FrozenPromptGitReviewContext: Equatable {
-    let artifactCapability: SelectedGitArtifactCapability?
+    var artifactCapability: SelectedGitArtifactCapability?
     let artifactDelegationConsumer: SelectedGitArtifactDelegationConsumer?
     let completeDiffRootPath: String?
     let compareIntent: ReviewGitCompareIntent
@@ -55,6 +55,7 @@ struct SelectedGitArtifactCapability: Equatable {
     let boundCheckouts: [FrozenBoundCheckoutIdentity]
     let visibleRootCheckouts: [FrozenVisibleGitCheckoutIdentity]
     let canonicalWorkspaceRootPaths: [String]
+    var permittedCheckouts: [SelectedGitArtifactCheckoutProvenance]?
     let access: SelectedGitArtifactAccess
 
     init(
@@ -84,7 +85,7 @@ struct SelectedGitArtifactCapability: Equatable {
     }
 
     func delegated(_ delegation: SelectedGitArtifactDelegation) -> SelectedGitArtifactCapability {
-        SelectedGitArtifactCapability(
+        var result = SelectedGitArtifactCapability(
             workspaceID: workspaceID,
             workspaceDirectoryPath: workspaceDirectoryPath,
             gitDataRoot: gitDataRoot,
@@ -95,6 +96,8 @@ struct SelectedGitArtifactCapability: Equatable {
             canonicalWorkspaceRootPaths: canonicalWorkspaceRootPaths,
             access: .delegated(delegation)
         )
+        result.permittedCheckouts = permittedCheckouts
+        return result
     }
 }
 

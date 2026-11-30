@@ -128,7 +128,7 @@ enum AgentRunHostStartTransaction {
                                   id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
                               )) else { throw MCPFileToolAuthorityFailure.superseded }
                         let providerText = workflow?.wrapUserText(
-                            message, includeBuiltInSessionCleanupGuidance: host.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance()
+                            message, housekeeping: host.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: host.modelRouterSettingsStore.showBuiltInWorkflowCleanupGuidance())
                         ) ?? message
                         let outcome = await executor.persistAndStartNoncomposerTurn(
                             session: session, tabID: session.tabID, workspaceID: configured.identity.workspaceID,

@@ -203,6 +203,7 @@ final class CodexExecAgentProviderTests: XCTestCase {
         XCTAssertEqual(results.count(where: { $0.text?.contains("Retrying with fallback") == true }), 1)
         XCTAssertEqual(host.events.count(where: { $0 == "preflight" }), 3)
         XCTAssertEqual(host.events.count(where: { $0 == "tracking-stop" }), 3)
+        XCTAssertEqual(host.events.filter { $0.hasPrefix("routing-") }, ["routing-initial", "routing-replacement", "routing-replacement"])
         XCTAssertEqual(host.events.filter { $0 == "pid-start" || $0 == "pid-clear" }, [
             "pid-start", "pid-clear", "pid-start", "pid-clear", "pid-start", "pid-clear"
         ])
@@ -487,7 +488,12 @@ private final class ExecHost: CodexExecAgentHost, CodexExecToolTracking {
         "fixture login guidance"
     }
 
-    func registerExpectedPID(_ pid: Int32, runID: UUID) async {
+    func pidCallbacks(runID: UUID, replacingProcess: Bool) async throws -> CodexExecPIDCallbacks {
+        record(replacingProcess ? "routing-replacement" : "routing-initial")
+        return (started: { await self.registerExpectedPID($0, runID: runID) }, terminated: { await self.clearExpectedPID($0, runID: runID) })
+    }
+
+    private func registerExpectedPID(_ pid: Int32, runID: UUID) async {
         lock.withLock {
             registeredPIDs.append(pid)
             recorded.append("pid-start")

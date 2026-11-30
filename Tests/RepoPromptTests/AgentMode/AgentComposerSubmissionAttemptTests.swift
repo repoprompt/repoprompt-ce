@@ -2294,13 +2294,23 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         for builtin in AgentWorkflow.allCases {
             XCTAssertEqual(builtin.requirements, expected[builtin])
             XCTAssertEqual(AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: .unrestricted, disabledToolNames: [], isMCPEnabled: true), .available)
-            guard case let .unavailable(.missingRouteCapabilities(tools)) = AgentWorkflowAvailability.evaluate(
-                builtin, routeToolSupport: support, disabledToolNames: [], isMCPEnabled: true
-            ) else { return XCTFail("Missing route reason for \(builtin)") }
-            XCTAssertTrue(tools.contains("context_builder"))
+            let expectedOnPR3: AgentWorkflowAvailability = switch builtin {
+            case .deepPlan: .unavailable(.missingRouteCapabilities(["file_actions"]))
+            case .oracleExport: .unavailable(.missingRouteCapabilities(["prompt"]))
+            default: .available
+            }
+            XCTAssertEqual(
+                AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: support, disabledToolNames: [], isMCPEnabled: true),
+                expectedOnPR3
+            )
+            let expectedWhenBuilderDisabled: AgentWorkflowAvailability = switch builtin {
+            case .deepPlan: .unavailable(.missingRouteCapabilities(["file_actions"]))
+            case .oracleExport: .unavailable(.missingRouteCapabilities(["prompt"]))
+            default: .unavailable(.disabledTools(["context_builder"]))
+            }
             XCTAssertEqual(
                 AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: support, disabledToolNames: ["context_builder"], isMCPEnabled: true),
-                .unavailable(.missingRouteCapabilities(tools))
+                expectedWhenBuilderDisabled
             )
             XCTAssertEqual(
                 AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: .unrestricted, disabledToolNames: ["context_builder"], isMCPEnabled: true),
@@ -2308,7 +2318,7 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
             )
         }
         let custom = AgentWorkflowDefinition(customID: UUID(), displayName: "custom", template: "Use context_builder and ask_oracle")
-        let list = AgentManageMCPToolService.listWorkflows([AgentWorkflow.review.definition, custom], routeToolSupport: support, disabledToolNames: [])
+        let list = AgentManageMCPToolService.listWorkflows([AgentWorkflow.oracleExport.definition, custom], routeToolSupport: support, disabledToolNames: [])
         XCTAssertEqual(list.objectValue?["workflows"]?.arrayValue, [.object([
             "id": .string(custom.id), "name": .string(custom.displayName), "source": .string("custom"),
             "icon": .string(custom.iconName), "description": .null, "tooltip": .null
@@ -2317,6 +2327,13 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
     }
 
     func testWorkflowHousekeepingRespectsPreferenceAndIndividualCapabilities() {
+        let support = MCPIndependentHostCapabilities.independentRouteToolSupport.workflowHousekeeping(enabled: true)
+        let hosted = AgentWorkflow.orchestrate.definition.wrapUserText("Task", housekeeping: support)
+        XCTAssertFalse(hosted.contains("agent_manage list_sessions"))
+        XCTAssertFalse(hosted.contains("cleanup_sessions"))
+        XCTAssertFalse(hosted.contains("file_actions.delete"))
+        XCTAssertTrue(hosted.contains("do not replay the mutation"))
+
         for enabled in [false, true] {
             for sessions in [false, true] {
                 for files in [false, true] {
@@ -2325,6 +2342,10 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
                         variant: .agent,
                         housekeeping: .init(enabled: enabled, sessionCleanupAvailable: sessions, fileDeletionAvailable: files)
                     )
+                    XCTAssertEqual(text.contains("Before a paid agent or Oracle call"), enabled)
+                    XCTAssertEqual(text.contains("do not replay the mutation"), enabled)
+                    XCTAssertEqual(text.contains("stop retrying"), enabled)
+                    XCTAssertEqual(text.contains("agent_manage list_sessions"), enabled && sessions)
                     XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
                     XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
                 }

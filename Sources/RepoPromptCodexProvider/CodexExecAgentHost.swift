@@ -27,8 +27,7 @@ package protocol CodexExecAgentHost {
     func isRepoPromptToolName(_ name: String) -> Bool
     func isRepoPromptServerIdentifier(_ name: String) -> Bool
     var manualLoginGuidanceMessage: String { get }
-    func registerExpectedPID(_ pid: Int32, runID: UUID) async
-    func clearExpectedPID(_ pid: Int32, runID: UUID) async
+    func pidCallbacks(runID: UUID, replacingProcess: Bool) async throws -> CodexExecPIDCallbacks
 }
 
 /// Uses the original continuation and the existing App tracking controller.
@@ -36,3 +35,5 @@ package protocol CodexExecToolTracking {
     func startTracking(runID: UUID, clientNameHint: String, continuation: AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error>.Continuation)
     func stopTracking() async
 }
+
+package typealias CodexExecPIDCallbacks = (started: @Sendable (Int32) async -> Void, terminated: @Sendable (Int32) async -> Void)

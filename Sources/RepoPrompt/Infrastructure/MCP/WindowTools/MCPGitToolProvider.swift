@@ -229,8 +229,10 @@ final class MCPGitToolProvider {
         let selection: StoredSelection
         let lookup: WorkspaceLookupContext
         let bindingSource: AgentWorkspaceLookupContextSource
+        var reviewTarget: ContextBuilderReviewTargetResolution?
         let files: WorkspaceFileContextStore
         let requireCurrent: @MainActor @Sendable () async throws -> Void
+        let validateArtifactSelection: @MainActor @Sendable (ContextBuilderReviewTarget) async throws -> Void
         let ensureGitDataRoot: @MainActor @Sendable () async throws -> WorkspaceRootRef
         let commitArtifacts: @MainActor @Sendable ([GitDiffPublishedArtifact]) async throws -> GitArtifactCommitProjection
         let advertiseArtifacts: @MainActor @Sendable ([GitDiffPublishedArtifact], UInt64?) async throws -> Void
@@ -610,7 +612,7 @@ final class MCPGitToolProvider {
         let requestsArtifactPublication = args["artifacts"]?.boolValue == true
         let frozenResolution = if let dependencies, let metadata {
             try await dependencies.context.resolveImplicitContextBuilderGitTarget(metadata)
-        } else { nil as ContextBuilderReviewTargetResolution? }
+        } else { host?.reviewTarget }
         let contextBuilderPolicy = MCPContextBuilderGitReviewPolicy()
         let contextBuilderOperation: MCPContextBuilderGitReviewOperation = switch op {
         case .status: .status
@@ -710,8 +712,11 @@ final class MCPGitToolProvider {
             } catch let error as MCPContextBuilderGitReviewPolicyError {
                 throw MCPError.invalidParams(error.localizedDescription)
             }
-            guard let dependencies, let metadata else { throw MCPFileToolAuthorityFailure.unavailable }
-            try await dependencies.context.validateContextBuilderGitArtifactSelection(metadata, publicationFence.target)
+            if let host {
+                try await host.validateArtifactSelection(publicationFence.target)
+            } else if let dependencies, let metadata {
+                try await dependencies.context.validateContextBuilderGitArtifactSelection(metadata, publicationFence.target)
+            } else { throw MCPFileToolAuthorityFailure.unavailable }
         }
 
         // Tool-level admission is keyed by every repository touched by this request. WI-9's

@@ -1838,16 +1838,6 @@ final class MCPServerViewModel: ObservableObject {
                     reviewGitContext: reviewGitContext
                 )
             },
-            buildManageSelectionSetSelection: { [weak self] inputs, mode, existing, hasFullFileArtifactInputs, lookupRootScope in
-                guard let self else { return MCPServerViewModel.BuildStoredSelectionResult(selection: existing, invalidPaths: [], codemapUnavailable: []) }
-                return await buildManageSelectionSetSelection(
-                    from: inputs,
-                    mode: mode,
-                    existing: existing,
-                    hasFullFileArtifactInputs: hasFullFileArtifactInputs,
-                    lookupRootScope: lookupRootScope
-                )
-            },
             resolveManageSelectionArtifactInputs: { [weak self] request in
                 guard let self else {
                     return MCPManageSelectionArtifactResolution(
@@ -1867,14 +1857,6 @@ final class MCPServerViewModel: ObservableObject {
                 guard let self else { return false }
                 return await validateManageSelectionArtifactFence(fence)
             },
-            mutatePreResolvedFullFilePaths: { [weak self] base, absolutePaths, mode in
-                guard let self else { return base }
-                return mutatePreResolvedFullFilePaths(
-                    base: base,
-                    absolutePaths: absolutePaths,
-                    mode: mode
-                )
-            },
             commitManageSelectionArtifactMutation: { [weak self] resolvedContext, metadata, expectedPhysicalSelection, requestedPhysicalSelection, lookupContext, fence in
                 guard let self else {
                     return .unavailable(reason: "window deallocated during selection commit")
@@ -1888,36 +1870,6 @@ final class MCPServerViewModel: ObservableObject {
                     lookupContext: lookupContext,
                     fence: fence
                 )
-            },
-            addStoredSelectionPaths: { [weak self] existing, paths, rawPaths, mode, lookupRootScope in
-                guard let self else { return MCPServerViewModel.AddStoredSelectionResult(selection: existing, invalidPaths: [], resolvedMap: [:], mutated: false, codemapUnavailable: []) }
-                return await addStoredSelectionPaths(existing: existing, paths: paths, rawPaths: rawPaths, mode: mode, lookupRootScope: lookupRootScope)
-            },
-            removeStoredSelectionPaths: { [weak self] existing, paths, rawPaths, mode, lookupRootScope in
-                guard let self else { return (existing, [], [:], false) }
-                return await removeStoredSelectionPaths(existing: existing, paths: paths, rawPaths: rawPaths, mode: mode, lookupRootScope: lookupRootScope)
-            },
-            promoteStoredSelectionPaths: { [weak self] existing, paths, rawPaths, strict, lookupRootScope in
-                guard let self else { return (existing, [], false, 0) }
-                return await promoteStoredSelectionPaths(existing: existing, paths: paths, rawPaths: rawPaths, strict: strict, lookupRootScope: lookupRootScope)
-            },
-            demoteStoredSelectionPaths: { [weak self] existing, paths, rawPaths, strict, lookupRootScope in
-                guard let self else {
-                    return MCPServerViewModel.DemoteStoredSelectionResult(
-                        selection: existing,
-                        invalidPaths: [],
-                        codemapUnavailable: [],
-                        mutated: false,
-                        validCandidateCount: 0
-                    )
-                }
-                return await demoteStoredSelectionPaths(existing: existing, paths: paths, rawPaths: rawPaths, strict: strict, lookupRootScope: lookupRootScope)
-            },
-            computeSelectionSlicesVirtual: { [weak self] base, entries, mode, lookupRootScope in
-                guard let self else {
-                    return (base, MCPServerViewModel.MCPSelectionSlicesMutationResult(invalidPaths: [], resolvedMap: [:], snapshot: [:]), false)
-                }
-                return await computeSelectionSlicesVirtual(base: base, entries: entries, mode: mode, lookupRootScope: lookupRootScope)
             },
             persistResolvedTabContextSnapshot: { [weak self] resolvedContext, metadata, mutated in
                 guard let self else { return nil }
@@ -2319,6 +2271,7 @@ final class MCPServerViewModel: ObservableObject {
             execution: execution,
             fileProvider: MCPFileToolProvider(runtime: runtime, context: context, selection: selection, files: files),
             oracleProvider: MCPOracleToolProvider(runtime: runtime, execution: execution),
+            contextBuilderProvider: MCPContextBuilderToolProvider(runtime: runtime, execute: MCPPhysicalContextBuilderToolService.handler((execution, context, files))),
             sharedBindings: sharedBindings,
             resolveSpawnParentSessionID: { [weak self] metadata, targetWindow in
                 guard let self else { return nil }

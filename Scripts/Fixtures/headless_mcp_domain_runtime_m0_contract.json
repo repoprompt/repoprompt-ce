@@ -348,7 +348,7 @@
     "presenter_loss": "default_deny"
   },
   "main_actor": {
-    "mcp_local_declaration_count": 44,
+    "mcp_local_declaration_count": 46,
     "mcp_local_declaration_sites": [
       {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentExploreMCPToolService.swift",
@@ -415,6 +415,16 @@
         "symbol": "MCPExternalEventsMonitor"
       },
       {
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources.swift",
+        "kind": "protocol",
+        "symbol": "MCPDiscoveryRegistration"
+      },
+      {
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalContextBuilderToolService.swift",
+        "kind": "enum",
+        "symbol": "MCPPhysicalContextBuilderToolService"
+      },
+      {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
         "kind": "struct",
         "symbol": "MCPPhysicalOracleToolService"
@@ -445,7 +455,7 @@
         "symbol": "StoredSelectionSource"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+TabContext.swift",
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/AppShared/ContextBuilderTeardownPublication.swift",
         "kind": "class",
         "symbol": "ContextBuilderTeardownPublicationCoordinator"
       },
@@ -667,7 +677,7 @@
         "ask_oracle": ["MCPPhysicalOracleToolService"],
         "oracle_send": ["MCPPhysicalOracleToolService"],
         "oracle_chat_log": ["MCPPhysicalOracleToolService"],
-        "context_builder": ["ContextBuilderAgentViewModel"],
+        "context_builder": ["MCPPhysicalContextBuilderToolService", "ContextBuilderAgentViewModel"],
         "agent_explore": ["AgentExploreMCPToolService"],
         "agent_run": ["AgentRunMCPToolService", "AgentExternalMCPRunStarter", "AgentMCPStartWorktreeCoordinator"],
         "agent_manage": ["AgentManageMCPToolService"],

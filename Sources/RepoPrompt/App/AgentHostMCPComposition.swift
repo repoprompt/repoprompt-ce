@@ -87,6 +87,9 @@ extension MCPHostRouteResources {
                 let name = definition.name
                 guard let self else { throw MCPFileToolAuthorityFailure.superseded }
                 let invocation = try MCPInvocationContextBridge.require(toolName: name, expectedWindowID: identity.routeID)
+                if let discovery = await discoveryRun(invocation.metadata) {
+                    return try await discovery.execute(name: name, args: args, invocation: invocation)
+                }
                 if name == MCPWindowToolName.history { return try await history.execute(args: args) }
                 guard let origin = await canonicalHostInvocation(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
                 let host = origin.host
@@ -103,6 +106,8 @@ extension MCPHostRouteResources {
                 switch tool {
                 case .manageSelection:
                     return try await host.executeHostSelection(args: args, invocation: invocation)
+                case .contextBuilder:
+                    return try await host.executeHostContextBuilder(args, invocation: invocation)
                 case .askOracle, .oracleChatLog:
                     return try await host.executeHostOracle(name: name, args: args, invocation: invocation)
                 case .git:
@@ -142,6 +147,9 @@ extension MCPHostRouteResources {
                 else {
                     throw MCPError.invalidParams("The originating Agent question owner is unavailable")
                 }
+                if let timeout = await (self?.discoveryRun(invocation.metadata) as? AppHostContextBuilderRun)?.authority.configuration.runBehavior.questionTimeoutSeconds {
+                    return timeout
+                }
                 return await host.hostQuestionTimeout()
             }, cancel: { requestID in
                 await MCPAskUserPresentationCoordinator.shared.cancel(requestID: requestID)
@@ -163,6 +171,9 @@ extension MCPHostRouteResources {
     }
 
     private func hostQuestionOwner(_ metadata: MCPRequestMetadata) async -> AgentSessionRuntimeHost? {
+        if let discovery = discoveryRun(metadata) as? AppHostContextBuilderRun {
+            return discovery.toolSupport.supports(toolName: MCPWindowToolName.askUser) ? discovery.host : nil
+        }
         guard let origin = canonicalHostInvocation(metadata),
               await origin.host.hostInteractionCommand(metadata) != nil else { return nil }
         return origin.host
@@ -236,8 +247,10 @@ extension AgentSessionRuntimeHost {
     }
 }
 
-private extension AgentSessionRuntimeHost {
+extension AgentSessionRuntimeHost {
     func hostInteractionCommand(_ metadata: MCPRequestMetadata) async -> AgentSessionRuntimeStore.Command? {
+        if let discovery = route.discoveryRun(metadata) as? AppHostContextBuilderRun, discovery.host === self, discovery.toolSupport.supports(toolName: MCPWindowToolName.askUser),
+           await (try? discovery.origin.requireCurrent()) != nil { return discovery.origin.command }
         guard let connectionID = metadata.connectionID,
               let connection = try? route.fileReadConnection(metadata: metadata),
               let original = hostFileCommand(connection),

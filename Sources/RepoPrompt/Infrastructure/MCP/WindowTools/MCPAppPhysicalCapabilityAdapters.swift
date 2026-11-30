@@ -247,24 +247,12 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ reviewGitContext: FrozenPromptGitReviewContext?
     ) async throws -> ToolResultDTOs.SelectionReply
-    typealias BuildManageSelectionSetSelection = @MainActor @Sendable (
-        _ inputs: MCPSelectionArguments.Inputs,
-        _ mode: String,
-        _ existing: StoredSelection,
-        _ hasFullFileArtifactInputs: Bool,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> MCPServerViewModel.BuildStoredSelectionResult
     typealias ResolveManageSelectionArtifactInputs = @MainActor @Sendable (
         _ request: MCPManageSelectionArtifactResolutionRequest
     ) async -> MCPManageSelectionArtifactResolution
     typealias ValidateManageSelectionArtifactFence = @MainActor @Sendable (
         _ fence: MCPManageSelectionArtifactAuthorizationFence
     ) async -> Bool
-    typealias MutatePreResolvedFullFilePaths = @MainActor @Sendable (
-        _ base: StoredSelection,
-        _ absolutePaths: [String],
-        _ mode: WorkspacePreResolvedFullFileMutationMode
-    ) -> StoredSelection
     typealias CommitManageSelectionArtifactMutation = @MainActor @Sendable (
         _ resolvedContext: MCPResolvedTabContextSnapshot,
         _ metadata: MCPRequestMetadata,
@@ -273,40 +261,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ fence: MCPManageSelectionArtifactAuthorizationFence
     ) async -> MCPServerViewModel.MCPManageSelectionArtifactCommitResult
-    typealias AddStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ mode: String,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> MCPServerViewModel.AddStoredSelectionResult
-    typealias RemoveStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ mode: String,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> (StoredSelection, [String], [String: String], Bool)
-    typealias PromoteStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ strict: Bool,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> (selection: StoredSelection, invalidPaths: [String], mutated: Bool, validCandidateCount: Int)
-    typealias DemoteStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ strict: Bool,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> MCPServerViewModel.DemoteStoredSelectionResult
-    typealias ComputeSelectionSlicesVirtual = @MainActor @Sendable (
-        _ base: StoredSelection,
-        _ entries: [WorkspaceSelectionSliceInput],
-        _ mode: SliceMutationMode,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> (selection: StoredSelection, result: MCPServerViewModel.MCPSelectionSlicesMutationResult, mutated: Bool)
     typealias PersistResolvedTabContextSnapshot = @MainActor @Sendable (
         _ resolvedContext: MCPResolvedTabContextSnapshot,
         _ metadata: MCPRequestMetadata,
@@ -464,16 +418,9 @@ enum MCPAppPhysicalCapabilityAdapters {
         let buildCurrentSelectionReply: BuildCurrentSelectionReply
         let buildSelectionPreviewReply: BuildSelectionPreviewReply
         let buildSelectionMutationReply: BuildSelectionMutationReply
-        let buildManageSelectionSetSelection: BuildManageSelectionSetSelection
         let resolveManageSelectionArtifactInputs: ResolveManageSelectionArtifactInputs
         let validateManageSelectionArtifactFence: ValidateManageSelectionArtifactFence
-        let mutatePreResolvedFullFilePaths: MutatePreResolvedFullFilePaths
         let commitManageSelectionArtifactMutation: CommitManageSelectionArtifactMutation
-        let addStoredSelectionPaths: AddStoredSelectionPaths
-        let removeStoredSelectionPaths: RemoveStoredSelectionPaths
-        let promoteStoredSelectionPaths: PromoteStoredSelectionPaths
-        let demoteStoredSelectionPaths: DemoteStoredSelectionPaths
-        let computeSelectionSlicesVirtual: ComputeSelectionSlicesVirtual
         let persistResolvedTabContextSnapshot: PersistResolvedTabContextSnapshot
         let selectCreatedFile: SelectCreatedFile
         let makeSelectionHintError: MakeSelectionHintError

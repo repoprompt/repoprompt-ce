@@ -10,6 +10,57 @@ import XCTest
 #if DEBUG
     @MainActor
     final class ContextBuilderMultiRootDiscoveryTests: XCTestCase {
+        func testCapturedAccountingMatchesPhysicalSelectionAcrossCopyPresets() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(readmeContent: "prefix\nselected line of text\nsuffix") { driver in
+                let store = driver.files.workspaceFileContextStore
+                let context = try await driver.resolve()
+                let roots = await store.rootRefs(scope: context.lookupContext.rootScope)
+                let root = try XCTUnwrap(roots.first)
+                let content = root.standardizedFullPath + "/README.md"
+                let selection = StoredSelection(selectedPaths: [content], slices: [content: [.init(start: 2, end: 2)]], codemapAutoEnabled: false)
+                var snapshot = context.frozenTabContext
+                snapshot.selection = selection
+                let vm = driver.window.promptManager
+                let includes: Set = ["selection", "tokens", "files"]
+                var withoutMaps = BuiltInCopyPresets.standard
+                withoutMaps.codeMapUsage = CodeMapUsage.none
+                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp, withoutMaps] {
+                    let config = vm.resolvePromptContext(preset, custom: .init())
+                    let capture = CapturedSelectionContext(codeMapsGloballyDisabled: vm.codeMapsGloballyDisabled, config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
+                    let host = try await capture.render(selection: selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: includes, display: .relative)
+                    func physical() async throws -> ToolResultDTOs.PromptContextDTO {
+                        try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: includes, display: .relative, copyPresetOverride: preset)
+                    }
+                    _ = try await physical()
+                    for task in driver.window.mcpServer.mcpVirtualTokenRefreshTasksByTabID[driver.tabID]?.values.map(\.self) ?? [] {
+                        await task.value
+                    }
+                    let window = try await physical()
+                    let rows = try XCTUnwrap(host.selection?.files)
+                    XCTAssertEqual(rows.map(\.tokens), window.selection?.files.map(\.tokens))
+                    XCTAssertEqual(rows.map(\.renderMode), ["slice"])
+                    XCTAssertEqual(host.selection?.totalTokens, window.selection?.totalTokens)
+                    XCTAssertEqual(host.tokenStats?.files, window.tokenStats?.files)
+                    XCTAssertEqual(host.userTokenStats?.files, window.userTokenStats?.files)
+                    XCTAssertEqual(host.selection?.copyPresetProjection, window.selection?.copyPresetProjection)
+                }
+            }
+        }
+
+        func testCodemapViewFiltersRowsSlicesAndTotalsOnMixedSelection() {
+            let rows = ["slice", "full", "codemap"].enumerated().map { index, mode in
+                ToolResultDTOs.SelectedFileInfo(path: mode, tokens: index + 1, renderMode: mode, ranges: nil, isAuto: false, codemapOrigin: nil, copyPreset: nil)
+            }
+            let reply = ToolResultDTOs.SelectionReply(files: rows, totalTokens: 6, status: "ok", blocks: ["body"], fileSlices: [.init(path: "slice", ranges: [])], tokenStats: .init(total: 16, files: 6))
+            let filtered = reply.filtered(view: "codemaps")
+            XCTAssertEqual(filtered.files, [rows[2]])
+            XCTAssertEqual(filtered.totalTokens, 3)
+            XCTAssertEqual(filtered.summary?.codemapCount, 1)
+            XCTAssertEqual(filtered.fileSlices, [])
+            XCTAssertNil(filtered.blocks)
+            XCTAssertEqual(filtered.tokenStats, reply.tokenStats)
+        }
+
         func testMissingOracleRejectsPlanBeforeDiscoveryAndOffersContextOnlyFallback() async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
                 let settings = GlobalSettingsStore.shared

@@ -11,7 +11,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
     func testOraclePresetAcceptsGeneratingResponseTypesAndRejectsContextOnlyRuns() throws {
         for responseType in [ContextBuilderResponseType.plan, .question, .review] {
             XCTAssertEqual(
-                try MCPContextBuilderToolProvider.parseOraclePreset(
+                try MCPContextBuilderRequest.parseOraclePreset(
                     .string("  Deep Review  "),
                     responseType: responseType
                 ),
@@ -21,7 +21,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
 
         for responseType in [ContextBuilderResponseType?.none, .some(.clarify)] {
             XCTAssertThrowsError(
-                try MCPContextBuilderToolProvider.parseOraclePreset(
+                try MCPContextBuilderRequest.parseOraclePreset(
                     .string("Deep Review"),
                     responseType: responseType
                 )
@@ -33,7 +33,7 @@ final class ContextBuilderOraclePresetTests: XCTestCase {
         let oversized = String(repeating: "x", count: OracleRosterContract.maximumModelIdentifierLength + 1)
         for value in [Value.int(1), .string("   "), .string(oversized)] {
             XCTAssertThrowsError(
-                try MCPContextBuilderToolProvider.parseOraclePreset(value, responseType: .plan)
+                try MCPContextBuilderRequest.parseOraclePreset(value, responseType: .plan)
             )
         }
     }

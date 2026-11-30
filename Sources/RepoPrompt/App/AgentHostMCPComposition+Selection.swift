@@ -31,7 +31,9 @@ extension AgentSessionRuntimeHost {
                 return try await applyHostReadSelection(connection, snapshot: snapshot, validateResources: validateResources, lookup: lookup, files: paths, slices: slices)
             }
         ), hostExecutionTab: { [weak self] snapshot, connection in
-            guard let self, let command = hostFileCommand(connection) else { return nil }
+            guard let self else { return nil }
+            if let discovery = route.discoveryRun(connection) as? AppHostContextBuilderRun, discovery.host === self { return discovery.tab }
+            guard let command = hostFileCommand(connection) else { return nil }
             return workspaceActivation?.executionTab(in: snapshot, command: command)
         })
     }
@@ -51,13 +53,14 @@ extension AgentSessionRuntimeHost {
         }
         guard let activation = workspaceActivation else { throw MCPFileToolAuthorityFailure.unavailable }
         let origin = try await captureHostFileInvocation(invocation)
+        let advertisements = origin.discovery?.gitArtifactAdvertisements ?? activation.gitArtifactAdvertisements
         let tab = origin.tab
         let store = origin.lease.resources.files
         let lookup = origin.lookup
         if op != "get" { _ = await store.awaitAppliedIngress(rootScope: lookup.rootScope) }
         try Task.checkCancellation()
         let physical = lookup.physicalizeSelection(tab.selection)
-        var input = MCPSelectionArguments.parse(
+        let input = MCPSelectionArguments.parse(
             rawPaths: args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? [], slicesValue: args["slices"]
         )
         let isArtifact = { (path: String) in path == "_git_data" || path.hasPrefix("_git_data/") }
@@ -66,38 +69,23 @@ extension AgentSessionRuntimeHost {
            input.paths.contains(where: isArtifact) || input.sliceInputs.contains(where: { isArtifact($0.path) })
         {
             let capability = try await hostGitArtifactCapability(for: origin)
-            let resolved = await MCPManageSelectionArtifactResolver(store: store, registry: activation.gitArtifactAdvertisements).resolve(.init(
+            let resolved = await MCPManageSelectionArtifactResolver(store: store, registry: advertisements).resolve(.init(
                 paths: input.paths, sliceInputs: input.sliceInputs, use: op == "remove" ? .remove : .insert, mode: mode,
                 physicalSelection: physical, identity: .init(workspaceID: origin.command.identity.workspaceID, tabID: tab.id),
                 capability: capability
             ))
             artifacts = resolved
-            input = .init(paths: resolved.ordinaryPaths, sliceInputs: resolved.ordinarySliceInputs, sliceErrors: input.sliceErrors, hadExplicitSliceSpec: input.hadExplicitSliceSpec)
         } else { artifacts = nil }
-        let paths = lookup.translateInputPaths(input.paths)
-        let slices = input.sliceInputs.map { WorkspaceSelectionSliceInput(path: lookup.translateInputPath($0.path), ranges: $0.ranges) }
-        let selectionService = WorkspaceSelectionMutationService(store: store, codemapsGloballyDisabled: codeMapsDisabled)
-        var selection = try await computeHostSelection(
-            op: op, mode: mode, physical: physical, paths: paths, input: input, slices: slices,
-            service: selectionService, rootScope: lookup.rootScope
-        )
-        if let artifacts {
-            selection.invalid += artifacts.invalidDiagnostics
-            if !artifacts.absolutePaths.isEmpty {
-                selection.selection = Self.applyHostArtifactSelection(paths: artifacts.absolutePaths, removing: op == "remove", to: selection.selection)
-            } else if paths.isEmpty, slices.isEmpty, !artifacts.invalidDiagnostics.isEmpty {
-                selection.selection = physical
-            }
-        }
-        if args["strict"]?.boolValue == true, selection.selection == physical, !selection.invalid.isEmpty {
-            throw MCPSelectionToolProvider.invalidOnlySelectionError(invalidPaths: selection.invalid, fallback: "No selection inputs resolved")
-        }
+        let selection = try await MCPSelectionArguments.applying(
+            op: op, mode: mode, strict: args["strict"]?.boolValue == true, to: physical, inputs: input,
+            artifacts: artifacts, lookup: lookup, service: .init(store: store, codemapsGloballyDisabled: codeMapsDisabled)
+        ) { paths, _ in "No selection inputs resolved: " + paths.joined(separator: ", ") }
         let validatesOrigin: @MainActor @Sendable () async -> Bool = {
             if let fence = artifacts?.fence {
                 let root = fence.capability.gitDataRoot
                 guard await store.exactRootRef(path: root.standardizedFullPath, kind: .workspaceGitData) == root,
                       await SelectedGitDiffArtifactAuthorizationService().visibleRootCheckoutsAreCurrent(capability: fence.capability, store: store),
-                      fence.grantSnapshot.map({ activation.gitArtifactAdvertisements.isCurrent($0) }) ?? true
+                      fence.grantSnapshot.map({ advertisements.isCurrent($0) }) ?? true
                 else { return false }
             }
             do { try await origin.requireCurrent()
@@ -106,73 +94,50 @@ extension AgentSessionRuntimeHost {
         }
         guard await validatesOrigin() else { throw MCPFileToolAuthorityFailure.superseded }
         let next = lookup.logicalizeSelection(selection.selection)
+        let view = args["view"]?.stringValue?.lowercased() ?? "summary"
+        var include: Set = ["selection", "tokens"]
+        if view == "content" { include.insert("files") }
+        if view == "codemaps" { include.insert("code") }
+        let display: FilePathDisplay = args["path_display"]?.stringValue == "full" ? .full : .relative
+        let rendered: ToolResultDTOs.PromptContextDTO
+        if let discovery = origin.discovery {
+            rendered = try await discovery.render(selection: next, include: include, display: display)
+        } else {
+            let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
+            let source = try await origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: route.workspaceStorageDirectory)
+            rendered = try await origin.copyContext(workspace: workspace).render(
+                selection: next,
+                prompt: tab.contextOverrides.useOverridePrompt ? tab.contextOverrides.overridePromptText : tab.promptText,
+                tabID: tab.id,
+                files: store,
+                lookup: lookup,
+                reviewGitContext: source.reviewGitContext,
+                include: include,
+                display: display
+            )
+        }
+        guard await validatesOrigin() else { throw MCPFileToolAuthorityFailure.superseded }
         if op != "preview", op != "get", next != tab.selection {
             let current = try await origin.currentWorkspace()
-            _ = try await activation.commitHostSelection(
-                next, replacing: tab.selection, in: current, command: origin.command,
-                connectionID: origin.connection.connectionID, validatesOrigin: validatesOrigin
+            _ = try await commitToolSelection(
+                next, origin: origin, in: current, validatesOrigin: validatesOrigin
             )
         }
-        let files = next.selectedPaths.map { path in
-            let ranges = next.slices[path]?.map(ToolResultDTOs.LineRangeDTO.init(range:))
-            return ToolResultDTOs.SelectedFileInfo(path: path, tokens: 0, renderMode: ranges == nil ? "full" : "slice", ranges: ranges, isAuto: false, codemapOrigin: nil, copyPreset: nil)
-        } + next.manualCodemapPaths.map { path in
-            ToolResultDTOs.SelectedFileInfo(path: path, tokens: 0, renderMode: "codemap", ranges: nil, isAuto: false, codemapOrigin: "manual", copyPreset: nil)
-        }
-        return try Value(ToolResultDTOs.SelectionReply(
-            files: files, totalTokens: nil, status: op == "preview" ? "preview" : "ok",
-            invalidPaths: selection.invalid.isEmpty ? nil : selection.invalid, codemapAutoEnabled: next.codemapAutoEnabled
-        ))
+        return try Value(rendered.selectionReply(status: op == "preview" ? "preview" : "ok", invalid: selection.invalid, autoEnabled: next.codemapAutoEnabled).filtered(view: view))
     }
 
-    private static func applyHostArtifactSelection(paths: [String], removing: Bool, to selection: StoredSelection) -> StoredSelection {
-        var selected = selection.selectedPaths
-        let artifactPaths = Set(paths)
-        if removing { selected.removeAll(where: artifactPaths.contains) }
-        else { selected.append(contentsOf: paths.filter { !selection.selectedPaths.contains($0) }) }
-        return .init(
-            selectedPaths: selected, manualCodemapPaths: selection.manualCodemapPaths,
-            slices: selection.slices.filter { !artifactPaths.contains($0.key) }, codemapAutoEnabled: selection.codemapAutoEnabled
-        )
-    }
-
-    private func computeHostSelection(
-        op: String, mode: String, physical: StoredSelection, paths: [String], input: MCPSelectionArguments.Inputs,
-        slices: [WorkspaceSelectionSliceInput], service: WorkspaceSelectionMutationService, rootScope: WorkspaceLookupRootScope
-    ) async throws -> (selection: StoredSelection, invalid: [String]) {
-        switch op {
-        case "get": return (physical, [])
-        case "clear":
-            return mode == "codemap_only" ? (.init(selectedPaths: physical.selectedPaths, slices: physical.slices, codemapAutoEnabled: false), []) : (.init(), [])
-        case "set", "preview":
-            let result = await service.buildManageSelectionSet(
-                paths: paths, slices: slices, sliceErrors: input.sliceErrors, mode: mode, existing: physical, rootScope: rootScope
-            )
-            return (result.selection, result.invalidPaths)
-        case "add":
-            let slicePaths = Set(slices.map(\.path))
-            let fullPaths = paths.filter { !slicePaths.contains($0) }
-            let result = await service.addPaths(existing: physical, paths: fullPaths, rawPaths: fullPaths, mode: mode, rootScope: rootScope)
-            if slices.isEmpty { return (result.selection, result.invalidPaths + input.sliceErrors) }
-            let sliced = await service.mutateSlices(base: result.selection, entries: slices, mode: .add, rootScope: rootScope)
-            return (sliced.selection, result.invalidPaths + sliced.invalidPaths + input.sliceErrors)
-        case "remove":
-            let result = await service.removePaths(existing: physical, paths: paths, rawPaths: input.paths, mode: mode, rootScope: rootScope)
-            return (result.selection, result.invalidPaths)
-        case "promote":
-            guard !paths.isEmpty, slices.isEmpty else {
-                throw MCPError.invalidParams("promote requires paths and does not support slices")
-            }
-            let result = await service.promotePaths(existing: physical, paths: paths, rawPaths: input.paths, rootScope: rootScope)
-            return (result.selection, result.invalidPaths)
-        case "demote":
-            guard !paths.isEmpty, slices.isEmpty else {
-                throw MCPError.invalidParams("demote requires paths and does not support slices")
-            }
-            let result = await service.demotePaths(existing: physical, paths: paths, rawPaths: input.paths, rootScope: rootScope)
-            return (result.selection, result.invalidPaths)
-        default: throw MCPError.invalidParams("Unsupported op '\(op)' for manage_selection when tab context is active")
+    func commitToolSelection(
+        _ selection: StoredSelection,
+        origin: HostFileInvocation, in snapshot: DomainWorkspaceSnapshot,
+        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+    ) async throws -> DomainWorkspaceSnapshot? {
+        guard let activation = workspaceActivation else { throw MCPFileToolAuthorityFailure.superseded }
+        if let discovery = origin.discovery {
+            guard await validatesOrigin(), discovery.accepts(origin.connection.connectionID), discovery.tab.selection == origin.tab.selection else { throw MCPFileToolAuthorityFailure.superseded }
+            discovery.tab.selection = selection
+            return nil
         }
+        return try await activation.commitHostSelection(selection, replacing: origin.tab.selection, in: snapshot, command: origin.command, connectionID: origin.connection.connectionID, validatesOrigin: validatesOrigin)
     }
 
     private func hostSelectionOriginIsCurrent(
@@ -190,6 +155,7 @@ extension AgentSessionRuntimeHost {
         validateResources: MCPFileReadResources.ReadResourceCheck, lookup: WorkspaceLookupContext,
         files: [String], slices additions: [String: [LineRange]]
     ) async throws -> DomainWorkspaceSnapshot? {
+        if route.discoveryRun(connection) != nil { return nil }
         guard let invocation = MCPInvocationContextBridge.current,
               invocation.connectionID == connection.connectionID,
               let original = hostFileCommand(connection), let activation = workspaceActivation

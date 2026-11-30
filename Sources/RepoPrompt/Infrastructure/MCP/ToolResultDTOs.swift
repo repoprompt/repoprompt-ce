@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptFileSystem
 import RepoPromptFoundation
+import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
 /// Namespace for MCP Tool result DTOs.
@@ -2763,5 +2764,119 @@ enum ToolResultDTOs {
             case copyPresets = "copy_presets"
             case worktreeScope = "worktree_scope"
         }
+    }
+}
+
+extension ToolResultDTOs.SelectionReply {
+    /// Post-filter a SelectionReply for "codemaps" view.
+    func filtered(view: String) -> ToolResultDTOs.SelectionReply {
+        guard view == "codemaps", let files else { return self }
+
+        let filteredFiles = files.filter { $0.renderMode == "codemap" }
+        let filteredPaths = Set(filteredFiles.map(\.path))
+        let filteredSlices = fileSlices?.filter { filteredPaths.contains($0.path) }
+        let totalTokens = filteredFiles.reduce(0) { $0 + $1.tokens }
+
+        // Recompute a minimal summary for the filtered view to avoid confusing totals
+        let summary = ToolResultDTOs.SelectionSummary(
+            fullCount: 0,
+            sliceCount: 0,
+            codemapCount: filteredFiles.count,
+            fullTokens: 0,
+            sliceTokens: 0,
+            codemapTokens: totalTokens
+        )
+
+        return ToolResultDTOs.SelectionReply(
+            files: filteredFiles,
+            totalTokens: totalTokens,
+            status: status,
+            invalidPaths: invalidPaths,
+            // No content blocks for codemaps view
+            blocks: nil,
+            codeStructure: codeStructure,
+            fileSlices: filteredSlices,
+            codemapAutoEnabled: codemapAutoEnabled,
+            summary: summary,
+            codeMapUsage: codeMapUsage,
+            // Preserve user preset state indicators
+            userCopyCodeMapUsage: userCopyCodeMapUsage,
+            userChatCodeMapUsage: userChatCodeMapUsage,
+            userCopyTokens: userCopyTokens,
+            userChatTokens: userChatTokens,
+            normalizedCodeMapUsage: normalizedCodeMapUsage,
+            // Preserve workspace token stats (total breakdown stays the same even for filtered view)
+            tokenStats: tokenStats,
+            tokenAccounting: tokenAccounting,
+            copyPresetProjection: copyPresetProjection
+        )
+    }
+}
+
+extension ToolResultDTOs.SelectedFileInfo.CopyPresetProjection {
+    static func copyProjection(renderMode: String, usage: CodeMapUsage, codemapTokens: Int) -> Self? {
+        if renderMode == "codemap" {
+            return usage == .none || usage == .selected ? .init(tokens: 0, renderMode: "hidden", ranges: nil, codemapOrigin: nil) : nil
+        }
+        guard codemapTokens > 0, usage == .selected || usage == .complete else { return nil }
+        return .init(tokens: codemapTokens, renderMode: "codemap", ranges: nil, codemapOrigin: usage == .selected ? "selected_mode" : "complete_mode")
+    }
+}
+
+extension ToolResultDTOs.SelectedFilesReply {
+    static func accounted(files: [ToolResultDTOs.SelectedFileInfo], slices: [ToolResultDTOs.FileSliceDTO], usage: CodeMapUsage, copyUsage: CodeMapUsage?) -> Self {
+        var full = (count: 0, tokens: 0), sliced = full, maps = full
+        var copyContent = 0, copyMaps = 0
+        for file in files {
+            switch file.renderMode {
+            case "codemap": maps.count += 1
+                maps.tokens += file.tokens
+            case "slice": sliced.count += 1
+                sliced.tokens += file.tokens
+            default: full.count += 1
+                full.tokens += file.tokens
+            }
+            let tokens = file.copyPreset?.tokens ?? file.tokens
+            switch file.copyPreset?.renderMode ?? file.renderMode {
+            case "codemap": copyMaps += tokens
+            case "hidden": break
+            default: copyContent += tokens
+            }
+        }
+        let summary = ToolResultDTOs.SelectionSummary(fullCount: full.count, sliceCount: sliced.count, codemapCount: maps.count, fullTokens: full.tokens, sliceTokens: sliced.tokens, codemapTokens: maps.tokens)
+        var reply = Self(files: files, totalTokens: full.tokens + sliced.tokens + maps.tokens, fileSlices: slices.isEmpty ? nil : slices, summary: summary, codeMapUsage: usage.rawValue)
+        if let copyUsage {
+            reply.userCopyCodeMapUsage = copyUsage.rawValue
+            reply.userCopyTokens = copyContent + copyMaps
+            reply.userCopyContentTokens = copyContent
+            reply.userCopyCodemapTokens = copyMaps
+        }
+        return reply
+    }
+
+    mutating func projectCopyPreset(includeFiles: Bool, usage: CodeMapUsage) {
+        let projected = includeFiles ? userCopyTokens ?? totalTokens : usage == .none ? 0 : summary?.codemapTokens ?? 0
+        copyPresetProjection = .init(codeMapUsage: usage.rawValue, includesFiles: includeFiles, totalTokens: projected)
+    }
+}
+
+extension ToolResultDTOs.TokenStats {
+    static func from(breakdown: TokenComponentBreakdown, files filesTokens: Int, content filesContentTokens: Int?, codemaps codemapsTokens: Int?) -> Self {
+        let promptTokens = breakdown.promptDisplay
+        let metaTokens = breakdown.instructions
+        let treeTokens = breakdown.fileTree
+        let gitTokens = breakdown.gitDiff
+        let otherTokens = breakdown.other
+        return .init(
+            total: filesTokens + breakdown.totalNonFile,
+            files: filesTokens,
+            prompt: promptTokens > 0 ? promptTokens : nil,
+            fileTree: treeTokens > 0 ? treeTokens : nil,
+            meta: metaTokens > 0 ? metaTokens : nil,
+            git: gitTokens > 0 ? gitTokens : nil,
+            other: otherTokens > 0 ? otherTokens : nil,
+            filesContent: filesContentTokens,
+            codemaps: codemapsTokens
+        )
     }
 }
