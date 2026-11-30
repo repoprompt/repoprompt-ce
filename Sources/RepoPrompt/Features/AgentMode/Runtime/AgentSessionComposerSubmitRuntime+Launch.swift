@@ -347,7 +347,12 @@ extension AgentSessionComposerSubmitRuntime {
         claim.cancellation.admitProducer()
         return command.writer.scope.retainMessageEffect(for: session) { [self, host] in
             defer { claim.cancellation.releaseProducer() }
-            defer { session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained) }
+            var runnerOwnsComposerOrigin = false
+            defer {
+                if !runnerOwnsComposerOrigin {
+                    session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained)
+                }
+            }
             if let ticket, await !session.codexDispatchSerialGate.awaitTurn(ticket) {
                 let message = "The input queue stopped before sending this message."
                 receipt.settle(.notDispatched(message))
@@ -365,7 +370,9 @@ extension AgentSessionComposerSubmitRuntime {
                 receipt.settle(.notDispatched(message))
                 return .preDispatchRejected(message: message)
             }
-            return await launchCanonicalTurn(turn, host: host, stop: stop, fallback: fallback, receipt: receipt)
+            let launch = await launchCanonicalTurn(turn, host: host, stop: stop, fallback: fallback, receipt: receipt)
+            runnerOwnsComposerOrigin = launch.runnerOwnsComposerOrigin
+            return launch.outcome
         }
     }
 
@@ -403,7 +410,7 @@ extension AgentSessionComposerSubmitRuntime {
     private func launchCanonicalTurn(
         _ turn: PreparedTurn, host: AgentSessionRuntimeHost, stop: AgentRunStartStopFence,
         fallback: AgentTabSession.CodexFallbackSubmissionContext?, receipt: AgentSessionMessageDelivery.Receipt
-    ) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+    ) async -> (outcome: CodexAgentModeCoordinator.NativeSendOutcome?, runnerOwnsComposerOrigin: Bool) {
         var options = turn.options
         options.stopFence = stop
         let startup = AgentRunStartOutcomeRecorder()
@@ -442,7 +449,8 @@ extension AgentSessionComposerSubmitRuntime {
                 receipt.settle(.notDispatched(message ?? "The provider could not start this message."))
             }
         }
-        return outcome
+        // Stamping provenance here would change the exact row that an unwritten handover can still restore.
+        return (outcome, outcome == nil && recoversUnwrittenProviderSwitch && startup.outcome.didStart)
     }
 
     private func restoreUnsentInput(
