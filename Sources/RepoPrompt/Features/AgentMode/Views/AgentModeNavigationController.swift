@@ -57,7 +57,7 @@ final class AgentModeNavigationController: ObservableObject {
             if await MainActor.run(body: { agentModeVM.shouldSwallowNewSessionClick(for: activeTabID) }) {
                 return
             }
-            await agentModeVM.createAndActivateSessionTab()
+            await agentModeVM.openNewAgentComposer()
         }
     }
 }

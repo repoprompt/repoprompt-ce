@@ -111,7 +111,7 @@ final class AgentSessionRuntimeHost {
     }
 
     func captureStartupResources(
-        for command: AgentSessionRuntimeStore.Command, rootIDs: [UUID]
+        for command: AgentSessionRuntimeStore.Command
     ) async throws -> AgentSessionHostStartupResources {
         try command.requireCurrent()
         guard command.writer.scope === scope, let activation = workspaceActivation,
@@ -119,7 +119,7 @@ final class AgentSessionRuntimeHost {
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        let captured = try await activation.capture(command: command, rootIDs: rootIDs, route: route)
+        let captured = try await activation.capture(command: command, route: route)
         try Task.checkCancellation()
         try command.requireCurrent()
         guard activation.isCurrent, !route.isClosing else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }

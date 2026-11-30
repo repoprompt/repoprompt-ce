@@ -551,7 +551,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
     func testPinDuringRunStartDoesNotAbortFirstMessage() async throws {
         let harness = try await makeHarness(boundCanonicalCarrier: true)
         let command = try harness.host.scope.admit(session: harness.session)
-        let resources = try await harness.host.captureStartupResources(for: command, rootIDs: [])
+        let resources = try await harness.host.captureStartupResources(for: command)
         let gate = PinRaceGate()
         var validationCalls = 0
         resources.test_beforeValidation = {
@@ -628,7 +628,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         // 2. Run start fails closed when execution-relevant tab content changes concurrently.
         let runHarness = try await makeHarness(boundCanonicalCarrier: true)
         let command = try runHarness.host.scope.admit(session: runHarness.session)
-        let resources = try await runHarness.host.captureStartupResources(for: command, rootIDs: [])
+        let resources = try await runHarness.host.captureStartupResources(for: command)
         let runGate = PinRaceGate()
         var validations = 0
         resources.test_beforeValidation = {
@@ -669,7 +669,7 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         //    even when validate() is never called while B is active.
         let runHarness = try await makeHarness(boundCanonicalCarrier: true)
         let command = try runHarness.host.scope.admit(session: runHarness.session)
-        let resources = try await runHarness.host.captureStartupResources(for: command, rootIDs: [])
+        let resources = try await runHarness.host.captureStartupResources(for: command)
         let rawOriginalSnapshot = await runHarness.authority.canonicalWorkspaceSnapshot(runHarness.workspaceID)
         let originalSnapshot = try XCTUnwrap(rawOriginalSnapshot)
         let originalWorkspace = try JSONDecoder().decode(
@@ -916,17 +916,19 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         let activations = AgentWorkspaceSessionIndexStore()
         activations.receiveWorkspaceSwitchNotification(workspace)
         authority.commandWillExecuteForTesting = commandWillExecute
+        let activation = try AgentSessionHostWorkspaceActivation(
+            windowID: host.routeID,
+            authority: authority,
+            activations: activations,
+            resources: .init(files: files, contexts: domain.contextStore),
+            settings: settingsLease
+        )
         try await host.installWorkspaceActivation(
-            .init(
-                windowID: host.routeID,
-                authority: authority,
-                activations: activations,
-                resources: .init(files: files, contexts: domain.contextStore),
-                settings: settingsLease
-            ),
+            activation,
             attachmentWorkspaceDirectory: directory,
             suppressesAttachmentPersistence: false
         )
+        _ = try await activation.prepareVisibleWorkspace(fileSystemSettings: GlobalSettingsStore.shared.fileSystemSettingsSnapshot())
 
         let links = try host.installCanonicalLinkExecution(
             skillCatalog: AgentSkillCatalog(),

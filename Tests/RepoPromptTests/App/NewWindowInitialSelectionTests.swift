@@ -2837,6 +2837,41 @@ import XCTest
             }
         }
 
+        func testDeletedWorkspaceFolderLeavesChooserAndStaleRowCannotOpenIt() async throws {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Chooser-root-\(UUID())")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            var project = Fixture.model(id: UUID(), name: "Temporary project saved to the library")
+            project.repoPaths = [folder.path]
+            project.isSavedWorkspace = true
+
+            try await Fixture.run(seeds: Fixture.standardSeeds + [project]) { f in
+                let (window, manager, chooser, _) = await f.makeWindowWithHeldInitialProjection()
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.awaitCaughtUpWithCatalogBaseline(window)
+                await manager.awaitWorkspaceOpeningAvailabilityForTesting()
+                let query = WorkspaceChooserQuery.expanded(collection: .saved, searchText: project.name)
+                XCTAssertEqual(try chooser.consume(query).orderedIDs, [project.id])
+                let staleRow = try XCTUnwrap(manager.workspace(withID: project.id))
+                let currentSelection = manager.activeWorkspaceID
+
+                try FileManager.default.removeItem(at: folder)
+                let result = await manager.openWorkspaceFromLibrary(staleRow)
+                let message = try XCTUnwrap(WorkspaceOpeningAvailability.foldersUnavailable.errorDescription)
+                XCTAssertEqual(result, .blocked(message))
+                await manager.awaitWorkspaceOpeningAvailabilityForTesting()
+                XCTAssertEqual(manager.activeWorkspaceID, currentSelection)
+                XCTAssertFalse(manager.isSwitchingWorkspace)
+                XCTAssertEqual(try chooser.consume(query).orderedIDs, [])
+                XCTAssertNotNil(manager.workspace(withID: project.id), "The saved workspace remains available for recovery")
+
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                manager.refreshWorkspaceOpeningAvailability()
+                await manager.awaitWorkspaceOpeningAvailabilityForTesting()
+                XCTAssertEqual(try chooser.consume(query).orderedIDs, [project.id])
+            }
+        }
+
         func testOffscreenLandingLayoutsInvalidateFromLoadingToAcceptedRows() async throws {
             for layout in [WorkspaceLandingView.LayoutStyle.compact, .expanded] {
                 try await Fixture.run { f in
@@ -2890,8 +2925,13 @@ import XCTest
         func testActualResultsQueriesPreserveIncompleteWarningEvenWithNoVisibleRows() async throws {
             let temporaryID = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000005"))
             let hiddenID = try XCTUnwrap(UUID(uuidString: "F0000000-0000-0000-0000-000000000006"))
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Chooser-results-\(UUID())")
+            let folder = directory.appendingPathComponent("Folder-Path")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
             var saved = Fixture.model(id: Fixture.aardvarkID, name: "Z Alpha saved")
-            saved.repoPaths = ["/isolated/Folder-Path"]
+            saved.repoPaths = [folder.path]
+            saved.isSavedWorkspace = true
             saved.lastUsed = Date(timeIntervalSince1970: 100)
             var temporary = Fixture.model(id: temporaryID, name: "Temporary project")
             temporary.isSavedWorkspace = false
@@ -2907,6 +2947,7 @@ import XCTest
                 let receipt = try XCTUnwrap(try manager.applyDomainWorkspaceCatalog(
                     snapshot, projection: .full(f.decoded(snapshot)), preferredActiveWorkspaceID: nil, rootMapPolicy: .decodedModels
                 ).receipt)
+                await manager.awaitWorkspaceOpeningAvailabilityForTesting()
                 let failure = try XCTUnwrap(receipt.completeness.failure)
                 let cases: [(WorkspaceChooserQuery, [UUID], String)] = [
                     (.compact(maxRecent: 1), [Fixture.aardvarkID], ""),
@@ -3115,7 +3156,9 @@ import XCTest
                     unavailable: [Fixture.aardvarkID]
                 )
                 let (r13, c13, refresh13) = try accept(missingAardvark)
-                XCTAssertEqual(c13, c12, "retained last-complete rows and stamp")
+                XCTAssertEqual(c13.workspaces, c12.workspaces, "retain known members for recovery")
+                XCTAssertEqual(c13.source, c12.source)
+                XCTAssertFalse(c13.selectableWorkspaces.contains { $0.id == Fixture.aardvarkID })
                 XCTAssertTrue(manager.workspaces.contains { $0.id == Fixture.aardvarkID }, "unknown decode is not removal")
                 let failure13 = try XCTUnwrap(r13.completeness.failure)
                 XCTAssertEqual(refresh13, .failed(failure13))
@@ -3405,10 +3448,11 @@ import XCTest
                 guard case let .ready(previous, _) = acceptedChooser,
                       case let .ready(rows, .failed(failure)) = manager.workspaceChooserPresentation
                 else { return XCTFail("last complete rows must remain degraded") }
-                XCTAssertEqual(rows, previous)
+                XCTAssertEqual(rows.workspaces, previous.workspaces)
+                XCTAssertEqual(rows.source, previous.source)
                 for query in [WorkspaceChooserQuery.compact(maxRecent: 5), .expanded(collection: .saved, searchText: "")] {
                     let value = try chooser.consume(query)
-                    XCTAssertTrue(value.orderedIDs.contains(retained.id))
+                    XCTAssertFalse(value.orderedIDs.contains(retained.id))
                     XCTAssertEqual(value.failureID, failure.id)
                 }
                 let beforeRetry = attempts
@@ -6055,7 +6099,12 @@ import XCTest
             alphaLow.lastUsed = Date(timeIntervalSince1970: 1_780_000_010)
             alphaHigh.lastUsed = alphaLow.lastUsed
             beta.lastUsed = alphaLow.lastUsed
-            beta.repoPaths = ["/isolated/CaseNeedle"]
+            let parent = FileManager.default.temporaryDirectory.appendingPathComponent("Chooser-search-\(UUID())")
+            let folder = parent.appendingPathComponent("CaseNeedle")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: parent) }
+            beta.repoPaths = [folder.path]
+            beta.isSavedWorkspace = true
             var hidden = Fixture.model(id: UUID(), name: "Hidden")
             hidden.isHiddenInMenus = true
             hidden.lastUsed = Date(timeIntervalSince1970: 1_780_000_050)
@@ -6067,6 +6116,7 @@ import XCTest
                 let (window, manager, chooser, _) = await f.makeWindowWithHeldInitialProjection()
                 window.restartDomainWorkspaceProjectionForTesting()
                 try await f.awaitCaughtUpWithCatalogBaseline(window)
+                await manager.awaitWorkspaceOpeningAvailabilityForTesting()
                 let saved = WorkspaceChooserQuery.expanded(collection: .saved, searchText: "")
                 let temp = WorkspaceChooserQuery.expanded(collection: .temporary, searchText: "")
                 let ranked = [newest.id, alphaLow.id, alphaHigh.id, beta.id]
@@ -6124,7 +6174,7 @@ import XCTest
                     let failure = try XCTUnwrap(receipt.completeness.failure)
                     let saved = WorkspaceChooserQuery.expanded(collection: .saved, searchText: "")
                     let compact = WorkspaceChooserQuery.compact(maxRecent: 10)
-                    let expected = retainsComplete ? [Fixture.aardvarkID, Fixture.requestedID] : [Fixture.aardvarkID, introduced.id]
+                    let expected = retainsComplete ? [Fixture.aardvarkID] : [Fixture.aardvarkID, introduced.id]
                     let before = try chooser.consume(saved)
                     XCTAssertEqual(before.orderedIDs, expected)
                     XCTAssertEqual(before.failureID, failure.id)
@@ -6151,10 +6201,13 @@ import XCTest
                     let c = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == introduced.id })
                     manager.workspaces[c].currentPromptText = "local edit to partial row"
                     manager.workspaces.removeAll { $0.id == Fixture.aardvarkID }
-                    let remaining = retainsComplete ? [Fixture.requestedID] : [introduced.id]
+                    let remaining = retainsComplete ? [] : [introduced.id]
+                    if case let .ready(catalog, _) = manager.workspaceChooserPresentation {
+                        XCTAssertEqual(catalog.workspaces.contains { $0.id == Fixture.requestedID }, retainsComplete)
+                    }
                     for query in [saved, compact] {
                         let consumed = try chooser.consume(query)
-                        XCTAssertEqual(consumed.orderedIDs, remaining, "remove only touched ID; preserve absent untouched retained row")
+                        XCTAssertEqual(consumed.orderedIDs, remaining, "a local removal leaves only available, accepted rows")
                         XCTAssertEqual(consumed.source, before.source)
                         XCTAssertEqual(consumed.failure, failure)
                     }
@@ -6453,11 +6506,15 @@ import XCTest
                     let row = try XCTUnwrap(catalog.workspaces.first { $0.id == Fixture.aardvarkID })
                     XCTAssertEqual(row.repoPaths, expectedRoots)
                     XCTAssertEqual(row.composeTabs.first, protectedTab)
+                    await manager.awaitWorkspaceOpeningAvailabilityForTesting()
                     for query in [WorkspaceChooserQuery.compact(maxRecent: 10), .expanded(collection: .saved, searchText: "")] {
-                        XCTAssertEqual(try chooser.consume(query).orderedIDs, [Fixture.aardvarkID, Fixture.requestedID])
+                        XCTAssertEqual(
+                            try chooser.consume(query).orderedIDs,
+                            policy == .snapshotMetadata ? [Fixture.aardvarkID, Fixture.requestedID] : [Fixture.requestedID]
+                        )
                     }
                     let pathMatch = try chooser.consume(.expanded(collection: .saved, searchText: " cached-overlay "))
-                    XCTAssertEqual(pathMatch.orderedIDs, policy == .snapshotMetadata ? [] : [Fixture.aardvarkID])
+                    XCTAssertEqual(pathMatch.orderedIDs, [])
                 }
             }
         }
@@ -6495,7 +6552,7 @@ import XCTest
                 ).rejection, .fullProjectionRequired, "metadata cannot repair an import baseline")
                 for query in [saved, compact] {
                     let consumed = try chooser.consume(query)
-                    XCTAssertEqual(consumed.orderedIDs, before.orderedIDs)
+                    XCTAssertEqual(consumed.orderedIDs, [Fixture.requestedID])
                     XCTAssertEqual(consumed.source, before.source)
                     XCTAssertEqual(consumed.failureID, failure.id)
                 }

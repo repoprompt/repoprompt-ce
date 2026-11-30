@@ -482,8 +482,7 @@ final class AgentSessionRunStartRuntime {
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingClaudeSteeringInstructions.count)")
             return true
         }
-        Task { [owner, service] in
-            defer { withExtendedLifetime(owner) {} }
+        owner.retainMessageEffect(for: session) {
             _ = await service.submitQueuedClaudeSteeringIfSupported(session: session)
         }
         return true

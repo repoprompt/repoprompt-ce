@@ -9419,12 +9419,14 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             actions.storeDraft(tabID, "rejected from CC", 0)
             let blockedTarget = try XCTUnwrap(vm.makeComposerSubmitTarget(tabID: tabID, session: session))
             let attempt = AgentComposerSubmitAttempt(id: UUID(), target: blockedTarget, inputRevision: 1, noticeRevision: 0, rawDraftSnapshot: "rejected from CC")
-            guard case let .claimed(claim) = actions.claimSubmit(attempt) else { return XCTFail("Exact inactive claim refused") }
+            guard case let .accepted(submission) = actions.send(attempt, "rejected from CC") else {
+                return XCTFail("Exact inactive send refused")
+            }
             XCTAssertTrue(ccStore.hasPendingSubmission(tabID: tabID))
             XCTAssertFalse(vm.ui.composer.hasPendingSubmission(tabID: tab))
             actions.storeDraft(tabID, "newer typing", 0)
             window.apiSettingsViewModel.isClaudeCodeConnected = false
-            let blocked = await actions.executeSubmit(claim, "rejected from CC")
+            let blocked = await submission.value
             guard case .blocked = blocked else { return XCTFail("Disconnected provider must reject before dispatch") }
             XCTAssertEqual(vm.draftRuntime.text(for: tabID), "rejected from CC\nnewer typing")
             XCTAssertFalse(ccStore.hasPendingSubmission(tabID: tabID))

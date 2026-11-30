@@ -826,7 +826,7 @@ extension AgentSessionLinkExecutionRuntime {
         receipt.isRevoked = true
         session.linkStartedAttempt = nil
         guard let ownership = receipt.ownership, session.activeRunOwnership == ownership else { return }
-        executor.retainInputEffect(session: session, owner: writer.scope) {
+        writer.scope.retainMessageEffect(for: session) {
             guard writer.ownsPersistentClaim, session.activeRunOwnership == ownership else { return }
             await execution.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
         }
