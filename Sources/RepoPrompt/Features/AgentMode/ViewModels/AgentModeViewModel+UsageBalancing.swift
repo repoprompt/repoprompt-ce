@@ -21,17 +21,19 @@ extension AgentModeViewModel {
         autoWorkflow: AutoWorkflowTurnSelection? = nil,
         repromptedText: String? = nil
     ) async -> UserTurnSubmissionResult {
+        let host = claim.canonicalHost
+        let policy = taskRoutingPolicy(for: host)
         let baseline = executableTarget(for: session)
         let effectiveEffort: String? = switch session.selectedAgent {
-        case .codexExec: codexCoordinator.effectiveCodexSelection(for: session).reasoningEffort
-        case .claudeCode: claudeCoordinator.currentClaudeEffortLevel(for: session).rawValue
+        case .codexExec: (host?.codexCoordinator ?? codexCoordinator).effectiveCodexSelection(for: session).reasoningEffort
+        case .claudeCode: (host?.claudeCoordinator ?? claudeCoordinator).currentClaudeEffortLevel(for: session).rawValue
         default: baseline.reasoningEffortRaw
         }
         let balancingBaseline = AgentRoutingExecutableTarget(agentRaw: baseline.agentRaw, modelRaw: baseline.modelRaw, reasoningEffortRaw: effectiveEffort, modelParameters: baseline.modelParameters)
         guard freshTaskRoutingEligibility(session: session, text: text),
-              composerSubmitRuntime.isCurrent(claim),
-              let decision = localUsageDecision(basedOn: balancingBaseline, scope: .primarySession, surface: .general),
-              applyRoutingTarget(decision.candidate, to: session)
+              claim.ownsInput(to: session),
+              let decision = policy.localUsageDecision(basedOn: balancingBaseline, scope: .primarySession, surface: .general),
+              applyRoutingTarget(decision.candidate, to: session, policy: policy)
         else {
             return await submitUserTurnAfterAutoEffort(text: text, claim: claim, session: session, destinationTabID: destinationTabID, routerAudit: routerAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText)
         }
@@ -45,7 +47,7 @@ extension AgentModeViewModel {
             restoreUsageStartingTarget(baseline, on: session)
         } else if result == .submitted {
             session.isDirty = true
-            persistenceRuntime.scheduleSave(for: session.tabID)
+            claim.scope.persistence.scheduleSave(for: session)
         }
         return result
     }

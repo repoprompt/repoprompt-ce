@@ -19,7 +19,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct AgentComposerActions {
-    /// Only unbound human drafts use this. Existing sessions always use canonical claim/execute.
+    enum Submission {
+        case accepted(Task<AgentModeViewModel.UserTurnSubmissionResult, Never>)
+        case rejected(AgentSessionComposerSubmitClaimRejection)
+    }
+
+    /// Only unbound human drafts use this. Existing sessions send through their writer.
     var submitDraft: ((String) async -> AgentModeViewModel.UserTurnSubmissionResult)?
     var sendTitle: String?
     /// Retained closures must refresh when an unbound draft changes destination without changing ID.
@@ -28,8 +33,7 @@ struct AgentComposerActions {
     var toggleComputerUse: (UUID, ObjectIdentifier) async -> Void = { _, _ in }
     let storeDraft: (_ tabID: UUID, _ text: String, _ acknowledgedSequence: UInt64) -> Void
     let loadDraft: (_ tabID: UUID) -> AgentComposerDraftSnapshot
-    let claimSubmit: (_ attempt: AgentComposerSubmitAttempt) -> AgentModeViewModel.AgentComposerSubmitClaimResult
-    let executeSubmit: (_ claim: AgentModeViewModel.AgentComposerSubmitClaim, _ text: String) async -> AgentModeViewModel.UserTurnSubmissionResult
+    let send: (_ attempt: AgentComposerSubmitAttempt, _ text: String) -> Submission
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
     let cancelBackground: (_ target: OracleBackgroundCancelTarget) async -> Void
     let cancelRouting: (_ tabID: UUID) async -> Void
@@ -1938,19 +1942,14 @@ struct AgentComposerView: View, Equatable {
             return
         }
 
-        actions.storeDraft(
-            attempt.sourceTabID,
-            rawDraftSnapshot,
-            acknowledgedDraftRestorationSequenceByTab[attempt.sourceTabID] ?? 0
-        )
-        switch actions.claimSubmit(attempt) {
-        case let .claimed(claim):
-            // Admission owns this snapshot now; routing must not leave a duplicate in the editor.
+        switch actions.send(attempt, trimmed) {
+        case let .accepted(submission):
+            // The editor only observes this submission after handing off its input.
             setLocalInputText("", isExternalUpdate: true)
             resetTextFieldTrigger.toggle()
             if restoreFocus { composerFocusRestoreRequest = UUID() }
             Task { @MainActor in
-                let submissionResult = await actions.executeSubmit(claim, trimmed)
+                let submissionResult = await submission.value
                 let effects = submissionLatch.complete(
                     attempt,
                     result: submissionResult,

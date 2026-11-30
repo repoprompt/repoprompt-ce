@@ -1180,6 +1180,7 @@ class WindowState: ObservableObject {
                 guard let self else { return }
                 let appIsActive = NSApplication.shared.isActive
                 scheduleFocusUpdate(appIsActive)
+                if appIsActive { workspaceManager.refreshWorkspaceOpeningAvailability() }
             }
             .store(in: &focusCancellables)
 
@@ -1195,6 +1196,7 @@ class WindowState: ObservableObject {
             .sink { [weak self, weak window] _ in
                 guard let self, let window else { return }
                 scheduleFocusUpdate(window.isKeyWindow)
+                if window.isKeyWindow { workspaceManager.refreshWorkspaceOpeningAvailability() }
             }
             .store(in: &focusCancellables)
 
@@ -1371,7 +1373,7 @@ class WindowState: ObservableObject {
             if await MainActor.run(body: { agentModeViewModel.shouldSwallowNewSessionClick(for: activeTabID) }) {
                 return
             }
-            await agentModeViewModel.createAndActivateSessionTab()
+            await agentModeViewModel.openNewAgentComposer()
         }
     }
 
