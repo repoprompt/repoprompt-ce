@@ -53,12 +53,12 @@ extension FileSystemService {
             }
 
             let childRel = relFolder.isEmpty ? name : "\(relFolder)/\(name)"
-            let isDirEntry = entry.isDir
 
             // Skip all symlinks if configured
             if entry.isSym, skipSymlinks {
                 continue
             }
+            let isDirEntry = try entry.checkedIsDirectory(in: absFolder)
 
             // Apply ignore rules - but preserve tracked files for this folder
             let requiresTraversal = isDirEntry && rules.requiresTraversal(for: childRel)
@@ -449,10 +449,10 @@ extension FileSystemService {
             } else {
                 stagedPathCompsCache.components(for: childRel)
             }
-            let isDirEntry = entry.isDir
             if entry.isSym, skipSymlinks {
                 continue
             }
+            let isDirEntry = try entry.checkedIsDirectory(in: absFolder)
             var ignoredAsDir = false
             if isDirEntry {
                 ignoredAsDir = IgnoreCacheStore.isIgnored(
@@ -952,6 +952,9 @@ extension FileSystemService {
             if Self.isRepoPromptTempFilename(name) {
                 continue
             }
+            if entry.isSym, skipSymlinks {
+                continue
+            }
             let relativePath = context.relPath.isEmpty ? name : "\(context.relPath)/\(name)"
             let relativePathBytes = Self.joinRelativePathBytes(
                 base: context.relPathBytes,
@@ -960,7 +963,7 @@ extension FileSystemService {
             guard !relativePath.isEmpty else { continue }
             let hierarchy = context.hierarchy + 1
             let comps = componentsCache.components(for: relativePath)
-            let isDirEntry = entry.isDir
+            let isDirEntry = try entry.checkedIsDirectory(in: context.absPath)
             let absolutePath = Self.joinRootAndRelative(root: context.absPath, relative: name)
 
             var ignoredAsDir = false
@@ -987,10 +990,6 @@ extension FileSystemService {
             let requiresTraversal = isDirEntry && effectiveRulesSnapshot.requiresTraversal(for: relativePath)
 
             if ignoredForItem, !requiresTraversal {
-                continue
-            }
-
-            if entry.isSym, skipSymlinks {
                 continue
             }
 

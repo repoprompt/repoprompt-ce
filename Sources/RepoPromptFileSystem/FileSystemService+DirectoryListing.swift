@@ -56,19 +56,30 @@ package extension FileSystemService {
         package let isDir: Bool
         package let isSym: Bool
         package let fileSystemMode: UInt16
+        private let fileTypeStatError: Int32?
 
         package init(
             name: String,
             nameBytes: Data? = nil,
             isDir: Bool,
             isSym: Bool,
-            fileSystemMode: UInt16 = 0
+            fileSystemMode: UInt16 = 0,
+            fileTypeStatError: Int32? = nil
         ) {
             self.name = name
             self.nameBytes = nameBytes ?? Data(name.utf8)
             self.isDir = isDir
             self.isSym = isSym
             self.fileSystemMode = fileSystemMode
+            self.fileTypeStatError = fileTypeStatError
+        }
+
+        func checkedIsDirectory(in parentPath: String) throws -> Bool {
+            if let fileTypeStatError {
+                let path = FileSystemService.joinRootAndRelative(root: parentPath, relative: name)
+                throw DirectoryListingError.statFailed(path, posixCode: fileTypeStatError)
+            }
+            return isDir
         }
     }
 
@@ -344,33 +355,31 @@ package extension FileSystemService {
     private static func fileTypeFallback(
         dir: UnsafeMutablePointer<DIR>,
         name: [CChar]
-    ) -> (isDir: Bool, isSym: Bool) {
+    ) -> (isDir: Bool, isSym: Bool, statError: Int32?) {
         let fd = dirfd(dir)
-        guard fd >= 0 else { return (false, false) }
+        guard fd >= 0 else { return (false, false, EBADF) }
 
-        var st = stat()
-        let noFollowResult = name.withUnsafeBufferPointer { buffer -> Int32 in
-            guard let base = buffer.baseAddress else { return -1 }
-            return fstatat(fd, base, &st, AT_SYMLINK_NOFOLLOW)
-        }
-
-        guard noFollowResult == 0 else { return (false, false) }
-        let noFollowType = st.st_mode & S_IFMT
-        let isSym = (noFollowType == S_IFLNK)
-
-        if isSym {
-            let followResult = name.withUnsafeBufferPointer { buffer -> Int32 in
-                guard let base = buffer.baseAddress else { return -1 }
-                return fstatat(fd, base, &st, 0)
+        return name.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return (false, false, EINVAL) }
+            var status = stat()
+            guard fstatat(fd, base, &status, AT_SYMLINK_NOFOLLOW) == 0 else {
+                let code = errno
+                return (false, false, code == ENOENT || code == ENOTDIR ? nil : code)
             }
-            if followResult == 0 {
-                let followType = st.st_mode & S_IFMT
-                return (followType == S_IFDIR, true)
-            }
-            return (false, true)
-        }
+            let entryType = status.st_mode & S_IFMT
+            guard entryType == S_IFLNK else { return (entryType == S_IFDIR, false, nil) }
 
-        return (noFollowType == S_IFDIR, false)
+            guard fstatat(fd, base, &status, 0) == 0 else {
+                let code = errno
+                switch code {
+                case ENOENT, ENOTDIR, ELOOP:
+                    return (false, true, nil)
+                default:
+                    return (false, true, code)
+                }
+            }
+            return ((status.st_mode & S_IFMT) == S_IFDIR, true, nil)
+        }
     }
 
     #if DEBUG
@@ -479,6 +488,7 @@ package extension FileSystemService {
             let dType = decoded.dType
             var isDir = false
             var isSym = false
+            var fileTypeStatError: Int32?
 
             switch Int32(dType) {
             case DT_DIR:
@@ -490,6 +500,7 @@ package extension FileSystemService {
                 )
                 isDir = fallback.isDir
                 isSym = true
+                fileTypeStatError = fallback.statError
             case DT_UNKNOWN:
                 let fallback = fileTypeFallback(
                     dir: dir,
@@ -497,6 +508,7 @@ package extension FileSystemService {
                 )
                 isDir = fallback.isDir
                 isSym = fallback.isSym
+                fileTypeStatError = fallback.statError
             default:
                 break // Regular files and other types don't set isDir or isSym
             }
@@ -510,7 +522,8 @@ package extension FileSystemService {
                 fileSystemMode: descriptorRelativeMode(
                     dir: dir,
                     name: decoded.nullTerminatedName
-                )
+                ),
+                fileTypeStatError: fileTypeStatError
             ))
         }
 

@@ -440,6 +440,42 @@ final class DirectoryScanFailClosedTests: XCTestCase {
         XCTAssertTrue(recovered.visitedPaths.contains("parent/sub/file.txt"))
     }
 
+    func testDirectorySymlinkTargetStatFailurePreservesTrackedSubtree() async throws {
+        // Keep the target outside normal traversal so only the symlink exposes the stat failure.
+        try writeFiles([".git/locked/target/file.txt", "keep.txt"])
+        try FileManager.default.createSymbolicLink(
+            atPath: absolutePath("linked"),
+            withDestinationPath: ".git/locked/target"
+        )
+        let following = try await makeLoadedService(skipSymlinks: false)
+        let baseline = await captureState(following)
+        XCTAssertTrue(baseline.visitedPaths.contains("linked/file.txt"))
+        try lockPermissions(".git/locked", mode: 0o000, probing: "linked")
+        let expectedError = DirectoryListingError.statFailed(absolutePath("linked"), posixCode: EACCES)
+
+        do {
+            _ = try await following.scanOneLevelAndDiff("")
+            XCTFail("The incremental scan accepted an unverified symlink type")
+        } catch {
+            XCTAssertEqual(error as? DirectoryListingError, expectedError)
+        }
+        await assertStateUnchanged(following, baseline)
+
+        do {
+            _ = try await following.reconcileEntireTreeAfterRecoveryFailure()
+            XCTFail("Full-tree recovery accepted an unverified symlink type")
+        } catch {
+            XCTAssertEqual(error as? DirectoryListingError, expectedError)
+        }
+        await assertStateUnchanged(following, baseline)
+
+        let skipping = try await makeLoadedService()
+        let skippedDeltas = try await skipping.reconcileEntireTreeAfterRecoveryFailure()
+        XCTAssertTrue(Self.removedPaths(skippedDeltas).isEmpty)
+        let skipped = await skipping.getTestState()
+        XCTAssertEqual(skipped.visitedPaths, ["keep.txt"])
+    }
+
     func testParentAndDeletedChildInSameBatchEmitsNoDuplicateRemovals() async throws {
         for batchOrder in [["parent", "parent/child"], ["parent/child", "parent"]] {
             let subRoot = root.appendingPathComponent("order-\(UUID())")
