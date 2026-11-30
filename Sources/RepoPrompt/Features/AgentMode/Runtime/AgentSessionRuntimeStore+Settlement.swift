@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentSessionRuntimeStore.Scope {
     /// Subscribe before checking settlement. Buffered invalidations cannot be lost between a
@@ -89,7 +90,7 @@ extension AgentSessionRuntimeStore.Scope {
         if session.activeAgentSessionID.map({ saveQueue.inFlightSessionIDs.contains($0) }) == true
             || attachments.hasPendingRetention(for: session) || installedInteractions?.hasPendingEffects(for: session) == true
             || linkExecution?.pendingSendEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
-            || linkExecution?.pendingInputEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
+            || messageDelivery.hasPending(for: identity)
             || linkExecution?.pendingStopEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
         {
             blockers.insert(.effects)
@@ -106,5 +107,19 @@ extension AgentSessionRuntimeStore.Scope {
             legacyDrainCanRelease: !session.runState.isActive && !session.isComposerSubmissionInFlight
                 && !session.terminalCommitInProgress && (!session.isDirty || deleted)
         )
+    }
+}
+
+extension AgentSessionRuntimeStore.Scope {
+    /// The producer retains the exact session and scope while the headless delivery owner
+    /// tracks its join, even when the session is no longer in the live map.
+    @discardableResult
+    func retainMessageEffect<Outcome: Sendable>(
+        for session: AgentTabSession, operation: @escaping @MainActor () async -> Outcome
+    ) -> Task<Outcome, Never> {
+        messageDelivery.retain(for: ObjectIdentifier(session), onSettled: { [self, session] in
+            noteSettlementChanged()
+            withExtendedLifetime(session) {}
+        }, operation: operation)
     }
 }

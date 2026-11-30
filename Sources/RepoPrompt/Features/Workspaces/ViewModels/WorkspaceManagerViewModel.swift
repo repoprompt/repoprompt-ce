@@ -1289,6 +1289,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The chooser's Retry: delegates to the Bridge's sole refresh task (`reloadExternalChanges`).
     func retryWorkspaceChooser() {
         guard !isPreparingForWindowClose, workspaceChooserPresentation.failure != nil else { return }
+        refreshWorkspaceOpeningAvailability()
         domainCatalogRefreshRequest?(true)
     }
 
@@ -5082,7 +5083,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         #endif
         workspaces = loaded
         if domainWorkspaceAuthorityClient == nil {
-            workspaceChooserPresentation = .ready(.init(workspaces: loaded, source: .local), refresh: .current)
+            publishChooserRows(.init(workspaces: loaded, source: .local), refresh: .current)
         }
         corpusLoadSpan.end(extraFields: ["entries": indexEntries.count, "loaded": loaded.count])
         recordRepoPathBaselines(for: loaded)
@@ -5183,6 +5184,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         isPreparingForWindowClose = true
+        chooserOpeningCheck?.task.cancel()
+        chooserOpeningCheck = nil
         domainCatalogRefreshCancellation?()
         // Revoke and cancel startup; its handle stays retained so teardown can join it.
         markInitialDefaultActivationSuperseded()
@@ -9415,6 +9418,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var hasAcceptedCompleteChooserCatalog = false
     /// Incomplete accepted row sets (last-complete when available) receive only local deltas.
     private var chooserRetainsLastCompleteRows = false
+
+    private var chooserOpeningCheck: (
+        id: UUID, targets: Set<WorkspaceOpeningAvailability.Target>, task: Task<Void, Never>
+    )?
+
     /// Set by unaccepted bulk replacement or an uncertain save; only an accepted complete full
     /// reconciliation clears it, so metadata/self-echo cannot certify unresolved retained state.
     private(set) var requiresFullCatalogReconciliation = false
@@ -9563,13 +9571,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         if stamp.isComplete {
             hasAcceptedCompleteChooserCatalog = true
             chooserRetainsLastCompleteRows = false
-            workspaceChooserPresentation = .ready(accepted, refresh: refresh)
+            publishChooserRows(accepted, refresh: refresh)
         } else if hasAcceptedCompleteChooserCatalog, case let .ready(retained, _) = workspaceChooserPresentation {
             chooserRetainsLastCompleteRows = true
-            workspaceChooserPresentation = .ready(retained, refresh: refresh)
+            // An incomplete read can retain a known member whose document could not be read.
+            // An absent member of that same accepted catalog has no opening target.
+            let knownIDs = Set(accepted.workspaces.map(\.id)).union(unavailableWorkspaceIDs)
+            var qualified = retained
+            qualified.workspaces.removeAll { !knownIDs.contains($0.id) }
+            publishChooserRows(qualified, refresh: refresh)
         } else {
             chooserRetainsLastCompleteRows = true
-            workspaceChooserPresentation = .ready(accepted, refresh: refresh)
+            publishChooserRows(accepted, refresh: refresh)
         }
     }
 
@@ -9584,8 +9597,68 @@ class WorkspaceManagerViewModel: ObservableObject {
         } else {
             catalog.workspaces = workspaces
         }
-        workspaceChooserPresentation = .ready(catalog, refresh: refresh)
+        publishChooserRows(catalog, refresh: refresh)
     }
+
+    private func openingTarget(for workspace: WorkspaceModel, checkingDocument: Bool = false) -> WorkspaceOpeningAvailability.Target {
+        .init(
+            folders: workspace.isSystemWorkspace ? [] : workspace.repoPaths,
+            document: checkingDocument && !workspace.isEphemeral ? domainWorkspaceFileURLsByID[workspace.id] : nil
+        )
+    }
+
+    private func publishChooserRows(_ rows: WorkspaceChooserCatalog, refresh: WorkspaceChooserRefresh) {
+        var catalog = rows
+        let members = Set(catalog.workspaces.map(\.id))
+        catalog.unavailableDocuments = members.filter { id in
+            acceptedCatalogMembership?.unavailable.contains(id) == true
+                || domainWorkspaceHealthByID[id]?.acceptsMutations == false
+        }
+        catalog.openingTargets = Dictionary(
+            catalog.workspaces.compactMap { workspace in
+                let target = openingTarget(for: workspace)
+                return target.requiresFolder ? (workspace.id, target) : nil
+            },
+            uniquingKeysWith: { _, newest in newest }
+        )
+        if case let .ready(previous, _) = workspaceChooserPresentation {
+            let currentTargets = Set(catalog.openingTargets.values)
+            catalog.openingEvidence = previous.openingEvidence.filter { currentTargets.contains($0.key) }
+        }
+        workspaceChooserPresentation = .ready(catalog, refresh: refresh)
+        refreshWorkspaceOpeningAvailability(recheck: false)
+    }
+
+    /// Revalidate on entry and focus. Metadata-only catalog updates reuse matching path evidence.
+    func refreshWorkspaceOpeningAvailability(recheck: Bool = true) {
+        guard !isPreparingForWindowClose,
+              case let .ready(catalog, _) = workspaceChooserPresentation else { return }
+        let targets = Set(catalog.openingTargets.values)
+        if chooserOpeningCheck?.targets == targets { return }
+        if let previous = chooserOpeningCheck {
+            chooserOpeningCheck = nil
+            previous.task.cancel()
+        }
+        guard !targets.isEmpty, recheck || targets.contains(where: { catalog.openingEvidence[$0] == nil }) else { return }
+        let id = UUID()
+        let task = Task { [weak self] in
+            let evidence = try? await WorkspaceOpeningAvailability.inspect(targets)
+            guard let self, chooserOpeningCheck?.id == id else { return }
+            chooserOpeningCheck = nil
+            guard !isPreparingForWindowClose, let evidence,
+                  case .ready(var current, let refresh) = workspaceChooserPresentation
+            else { return }
+            current.openingEvidence.merge(evidence) { _, latest in latest }
+            workspaceChooserPresentation = .ready(current, refresh: refresh)
+        }
+        chooserOpeningCheck = (id, targets, task)
+    }
+
+    #if DEBUG
+        func awaitWorkspaceOpeningAvailabilityForTesting() async {
+            await chooserOpeningCheck?.task.value
+        }
+    #endif
 
     /// Read admission precedes decoding and ordinary failure reporting; exhaustion is reported separately.
     func catalogReadRejection(_ snapshot: DomainWorkspaceCatalogSnapshot, attempt: DomainCatalogAttempt) -> DomainCatalogRejection? {
@@ -18595,13 +18668,38 @@ class WorkspaceManagerViewModel: ObservableObject {
     @MainActor
     func workspacesForMenu(_ query: WorkspaceMenuQuery = .init()) -> [WorkspaceModel] {
         guard case let .ready(catalog, _) = workspaceChooserPresentation else { return [] }
-        return WorkspaceMenuPolicy.items(in: catalog.workspaces, query: query)
+        return WorkspaceMenuPolicy.items(in: catalog.selectableWorkspaces, query: query)
     }
 
     /// Only explicit UI opens advance library recency; autosave and MCP activity do not.
     @discardableResult
     func openWorkspaceFromLibrary(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
-        let result = await requestWorkspaceSwitch(to: workspace, reason: "user")
+        let unavailable = WorkspaceOpeningAvailability.documentUnavailable
+        func refuse(_ reason: WorkspaceOpeningAvailability) -> WorkspaceSwitchResult {
+            refreshWorkspaceOpeningAvailability()
+            return userVisibleWorkspaceSwitchResult(.blocked(reason.errorDescription ?? "This workspace is unavailable."))
+        }
+
+        guard acceptedCatalogMembership?.unavailable.contains(workspace.id) != true,
+              let current = self.workspace(withID: workspace.id)
+        else { return refuse(unavailable) }
+        var target = openingTarget(for: current, checkingDocument: true)
+        if let authority = domainWorkspaceAuthorityClient, !current.isEphemeral {
+            guard let snapshot = await authority.canonicalWorkspaceSnapshot(current.id),
+                  snapshot.health.acceptsMutations else { return refuse(unavailable) }
+            target = .init(snapshot)
+        }
+        do {
+            let availability = try await WorkspaceOpeningAvailability.inspect(target)
+            if availability != .available { return refuse(availability) }
+        } catch {
+            return .cancelled("Workspace opening was cancelled.")
+        }
+        guard let latest = self.workspace(withID: workspace.id),
+              openingTarget(for: latest).folders == target.folders,
+              !isPreparingForWindowClose else { return refuse(unavailable) }
+
+        let result = await requestWorkspaceSwitch(to: latest, reason: "user")
         if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
             workspaces[index].lastUsed = Date()
             bumpStateVersion(for: workspace.id)

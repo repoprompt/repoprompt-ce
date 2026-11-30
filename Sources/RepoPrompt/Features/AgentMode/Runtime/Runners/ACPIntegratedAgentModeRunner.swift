@@ -1664,7 +1664,7 @@ final class ACPIntegratedAgentModeRunner {
             } else {
                 await hooks.providerInput.recoverUnwrittenProviderSwitch(session, oversightDispatch)
             }
-            return .unwrittenProviderSwitch(errorText: "Too long to send with the handover.")
+            return .unwrittenProviderSwitch(errorText: AgentProviderHandover.antigravityBudgetRefusalMessage)
         } catch {
             await recordPromptFailure(session: session, controller: controller, carry: carry, oversightDispatch: oversightDispatch)
             let normalizedError = await controller.normalizeError(error)

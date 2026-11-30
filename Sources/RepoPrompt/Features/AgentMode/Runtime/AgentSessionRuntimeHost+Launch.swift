@@ -35,13 +35,7 @@ extension AgentSessionRuntimeHost {
                   let activation = workspaceActivation, activation.isCurrent,
                   let links = scope.linkExecution, requestIsCurrent(), !route.isClosing
             else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            let rootIDs = try await activation.loadedRootIDs(for: command, route: route)
-            try Task.checkCancellation()
-            try command.requireCurrent()
-            guard requestIsCurrent() else {
-                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-            }
-            let resources = try await captureStartupResources(for: command, rootIDs: rootIDs)
+            let resources = try await captureStartupResources(for: command)
             try Task.checkCancellation()
             try command.requireCurrent()
             guard requestIsCurrent(), resources.isCurrent else {
@@ -62,7 +56,8 @@ extension AgentSessionRuntimeHost {
             }
             return result
         } catch {
-            let message = "The originating session or its canonical launch resources are no longer available."
+            let message = (error as? AgentHostWorkspaceResources.Failure)?.errorDescription
+                ?? "The originating session or its canonical launch resources are no longer available."
             outcome?.recordStartFailure(message: message)
             return .preDispatchRejected(message: message)
         }

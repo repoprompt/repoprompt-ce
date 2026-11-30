@@ -1051,8 +1051,8 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         let row = try XCTUnwrap(f.session.items.first { $0.id == delivery.targetItemID })
         XCTAssertEqual(row.text, request.message)
         XCTAssertEqual(row.crossSessionAttribution, request.attribution)
-        await f.links.drainPendingInputEffects(for: f.session)
-        XCTAssertTrue(f.links.pendingInputEffects.isEmpty)
+        await f.scope.messageDelivery.drain(for: ObjectIdentifier(f.session))
+        XCTAssertFalse(f.scope.messageDelivery.hasPending())
     }
 
     func testResourceRevocationAtLastSecurityAwaitLeavesNoRowOrProviderEffect() async throws {
@@ -1067,7 +1067,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         )
         XCTAssertEqual(outcome, .blocked(.endpointReadiness))
         XCTAssertTrue(f.session.items.isEmpty)
-        XCTAssertTrue(f.links.pendingInputEffects.isEmpty)
+        XCTAssertFalse(f.scope.messageDelivery.hasPending())
         XCTAssertNotNil(f.session.instructionContinuation)
         f.session.instructionContinuation?.resume(throwing: CancellationError())
         f.session.instructionWait = nil
@@ -1096,11 +1096,11 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         let f = try fixture()
         var sibling: AgentTabSession? = f.scope.makeSession(tabID: UUID())
         let retainedSibling = { [weak sibling] in sibling }
-        let join = AgentSessionHostDrainRuntime.EffectJoin.managedInput(f.links)
+        let join = AgentSessionHostDrainRuntime.EffectJoin.messageInput(f.scope)
         let firstGate = AgentSessionLinkStopSignal<Void>()
         let siblingGate = AgentSessionLinkStopSignal<Void>()
-        f.links.retainInputEffect(session: f.session, owner: f.scope) { await firstGate.value() }
-        try f.links.retainInputEffect(session: XCTUnwrap(sibling), owner: f.scope) { await siblingGate.value() }
+        f.scope.retainMessageEffect(for: f.session) { await firstGate.value() }
+        try f.scope.retainMessageEffect(for: XCTUnwrap(sibling)) { await siblingGate.value() }
         XCTAssertTrue(join.hasPending(f.session))
         XCTAssertTrue(try join.hasPending(XCTUnwrap(sibling)))
         XCTAssertTrue(join.hasPendingInScope())
@@ -1143,7 +1143,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         }
         try await AsyncTestWait.waitUntil("managed row before provider gate") { await MainActor.run { f.session.items.contains { $0.kind == .user } } }
         observer.cancel()
-        let join = AgentSessionHostDrainRuntime.EffectJoin.managedInput(f.links)
+        let join = AgentSessionHostDrainRuntime.EffectJoin.messageInput(f.scope)
         XCTAssertTrue(join.hasPending(f.session))
         let (observationID, changes) = f.scope.observeSettlement()
         defer { f.scope.removeSettlementObserver(observationID) }
@@ -1186,7 +1186,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         f.session.codexDispatchSerialGate.finish(ticket)
         let outcome = await observer.value
         XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
-        await f.links.drainPendingInputEffects(for: f.session)
+        await f.scope.messageDelivery.drain(for: ObjectIdentifier(f.session))
         XCTAssertTrue(f.session.items.isEmpty)
         XCTAssertNotNil(f.session.instructionContinuation, "Stale prepared input must not consume the provider wait")
         f.session.instructionContinuation?.resume(throwing: CancellationError())
@@ -1233,7 +1233,7 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         gate.finish(())
         let outcome = await observer.value
         XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
-        await f.links.drainPendingInputEffects(for: f.session)
+        await f.scope.messageDelivery.drain(for: ObjectIdentifier(f.session))
         XCTAssertTrue(f.session.items.isEmpty)
         XCTAssertNotNil(f.session.instructionContinuation, "An async resource receipt must not consume a revoked instruction wait")
     }

@@ -289,8 +289,14 @@ extension AgentSessionLinkExecutionRuntime {
         let readySave = await flushSaveRequired(writer: writer, observingSavePhase: {
             if case .writeReturned = $0 { readySaverReturned = true }
         })
+        let hasOriginalAttempt = if let proof = sending.providerSwitchDispatch, let ownership = proof.runOwnership, let runID = proof.runID {
+            session.isCurrentRunAttempt(ownership, expectedRunID: runID)
+        } else {
+            false
+        }
+        let isIdle = !session.runState.isActive && session.activeRunOwnership == nil
         if case .failure = readySave, writer.isCurrent,
-           !(readySaverReturned && !session.runState.isActive && session.activeRunOwnership == nil),
+           !(readySaverReturned && (isIdle || hasOriginalAttempt)),
            sessions[session.tabID] === session, session.currentRestorationBindingToken == binding,
            session.pendingHandoff == ready
         {
@@ -859,7 +865,7 @@ extension AgentSessionLinkExecutionRuntime {
         receipt.isRevoked = true
         session.linkStartedAttempt = nil
         guard let ownership = receipt.ownership, session.activeRunOwnership == ownership else { return }
-        executor.retainInputEffect(session: session, owner: writer.scope) {
+        writer.scope.retainMessageEffect(for: session) {
             guard writer.ownsPersistentClaim, session.activeRunOwnership == ownership else { return }
             await execution.cancelRun(tabID: session.tabID, session: session, completion: .terminalTeardownCompleted)
         }

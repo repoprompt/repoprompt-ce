@@ -32,7 +32,7 @@ struct AgentTranscriptUISnapshot: Equatable {
         runtimeFooterByItemID: [:],
         fallbackFollowArmingState: .armed,
         archivedBlocks: [],
-        panePresentation: .restoring,
+        panePresentation: .resolving,
         paneTarget: .unresolved
     )
 

@@ -142,7 +142,7 @@ extension AgentModeViewModel {
         // Withdraw ownership before backend cancellation suspends, so a cancelled route cannot
         // dispatch or block a fresh local send while the coordinator settles.
         owned.task.cancel()
-        clearFreshTaskRoutingOwnership(owned)
+        clearFreshTaskRoutingOwnership(owned, submissions: composerSubmitRuntime)
         await runtime.coordinator.cancel(requestID: owned.cancellationRequestID ?? owned.requestID)
     }
 
@@ -188,7 +188,7 @@ extension AgentModeViewModel {
         repromptedText: String? = nil,
         precomputedRouting: RepromptSpeculation? = nil
     ) async -> UserTurnSubmissionResult {
-        guard composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session else {
+        guard claim.ownsInput(to: session) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         let configuration = modelRouterSettingsStore.modelRouterConfiguration()
@@ -210,12 +210,14 @@ extension AgentModeViewModel {
             )
         }
 
+        let routing = taskRoutingPolicy(for: claim.canonicalHost)
+        let submissions = claim.scope.submissions
         let providers = AgentTaskRoutingCandidateBuilder.providers(
-            for: .primarySession, configuration: configuration, availability: modelRouterAvailabilityContext, surface: .general
+            for: .primarySession, configuration: configuration, availability: routing.availability(), surface: .general
         )
         let reusable = reusableRepromptRouting(precomputedRouting, approved: repromptedText, configuration: configuration, backendID: backendID, runtime: runtime)
         let routeTask = reusable?.routingTask ?? Task {
-            await routeModelThenEffort(
+            await routing.routeModelThenEffort(
                 requestID: claim.attempt.id,
                 text: repromptedText ?? text,
                 scope: .primarySession,
@@ -235,22 +237,22 @@ extension AgentModeViewModel {
                 task: routeTask,
                 cancellationRequestID: reusable?.requestID
             )
-            guard freshTaskRoutingByTabID[ownership.sourceTabID] == nil,
-                  freshTaskRoutingByTabID[ownership.destinationTabID] == nil
+            guard submissions.freshTaskRoutingByTabID[ownership.sourceTabID] == nil,
+                  submissions.freshTaskRoutingByTabID[ownership.destinationTabID] == nil
             else {
                 routeTask.cancel()
                 await runtime.coordinator.cancel(requestID: reusable?.requestID ?? claim.attempt.id)
                 return .blocked(message: "Model routing is already in progress for this task.")
             }
-            freshTaskRoutingByTabID[ownership.sourceTabID] = ownership
-            freshTaskRoutingByTabID[ownership.destinationTabID] = ownership
+            submissions.freshTaskRoutingByTabID[ownership.sourceTabID] = ownership
+            submissions.freshTaskRoutingByTabID[ownership.destinationTabID] = ownership
             syncComposerUIState()
             ui.statusPills.update(makeStatusPillsSnapshot())
             stagedResult = await routeTask.value
-            guard ownsFreshTaskRouting(ownership) else {
+            guard ownsFreshTaskRouting(ownership, submissions: submissions) else {
                 return .blocked(message: "Model routing was cancelled.")
             }
-            clearFreshTaskRoutingOwnership(ownership)
+            clearFreshTaskRoutingOwnership(ownership, submissions: submissions)
         }
         if let reusable, reusableRepromptRouting(reusable, approved: repromptedText, configuration: configuration, backendID: backendID, runtime: runtime) == nil {
             return await submitUserTurnAfterFreshTaskRouting(text: text, claim: claim, session: session, destinationTabID: destinationTabID, autoWorkflow: autoWorkflow, repromptedText: repromptedText)
@@ -274,8 +276,7 @@ extension AgentModeViewModel {
         )
 
         let currentConfiguration = modelRouterSettingsStore.modelRouterConfiguration()
-        guard composerSubmitRuntime.isCurrent(claim),
-              sessions[destinationTabID] === session,
+        guard claim.ownsInput(to: session),
               currentConfiguration.revision == configuration.revision,
               currentConfiguration.selectedBackendID == backendID,
               freshTaskRoutingEligibility(session: session, text: text)
@@ -292,7 +293,7 @@ extension AgentModeViewModel {
                 )
             }
             let baseline = RoutedSelectionRollback(target: executableTarget(for: session))
-            guard applyRoutingTarget(selected, to: session) else {
+            guard applyRoutingTarget(selected, to: session, policy: routing) else {
                 return await submitUserTurnAfterAutoEffort(
                     text: text, claim: claim, session: session, destinationTabID: destinationTabID,
                     routerAudit: fallbackAudit, autoWorkflow: autoWorkflow, repromptedText: repromptedText
@@ -300,8 +301,7 @@ extension AgentModeViewModel {
             }
             routedAudit.chosenModelRaw = selected.target.modelRaw
             routedAudit.chosenEffortRaw = selected.target.reasoningEffortRaw
-            guard composerSubmitRuntime.isCurrent(claim),
-                  sessions[destinationTabID] === session,
+            guard claim.ownsInput(to: session),
                   modelRouterSettingsStore.modelRouterConfiguration().revision == configuration.revision,
                   freshTaskRoutingEligibility(session: session, text: text)
             else {
@@ -320,7 +320,7 @@ extension AgentModeViewModel {
                 restoreRoutingSelection(baseline, on: session)
             } else {
                 session.isDirty = true
-                persistenceRuntime.scheduleSave(for: session.tabID)
+                claim.scope.persistence.scheduleSave(for: session)
                 if currentTabID == session.tabID {
                     ui.statusPills.update(makeStatusPillsSnapshot())
                 }
@@ -347,7 +347,7 @@ extension AgentModeViewModel {
         autoWorkflow: AutoWorkflowTurnSelection? = nil,
         repromptedText: String? = nil
     ) async -> UserTurnSubmissionResult {
-        guard composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session else {
+        guard claim.ownsInput(to: session) else {
             return .blocked(message: Self.staleComposerSubmitTargetMessage)
         }
         guard modelRouterSettingsStore.autoEffortEnabled() else {
@@ -360,6 +360,7 @@ extension AgentModeViewModel {
                 repromptAudit: repromptAuditForClaim(claim, judgedText: routerAudit?.judgmentRequested == true ? (repromptedText == nil ? .originalFallback : .approved) : nil)
             )
         }
+        let effortPolicy = autoEffortTurnPolicy(for: claim.canonicalHost)
         let judgingText = Self.automationJudgingText(original: repromptDispatchOriginals[claim.attempt.id] ?? claim.attempt.rawDraftSnapshot, reprompted: repromptedText)
         let judgedWorkflow = effectiveWorkflow(session: session, autoWorkflow: autoWorkflow)
         let choice: (selection: AutoEffortTurnSelection?, audit: AgentAutomationTurnAudit.Feature)
@@ -370,13 +371,13 @@ extension AgentModeViewModel {
             if let staged, reusableRepromptEffort(claim: claim, approved: repromptedText, session: session, autoWorkflow: autoWorkflow) != nil {
                 choice = staged
             } else {
-                choice = await chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: judgedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
-                    composerSubmitRuntime.isCurrent(claim) && sessions[destinationTabID] === session
+                choice = await effortPolicy.chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: judgedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
+                    claim.ownsInput(to: session)
                 })
             }
         } else {
-            choice = await chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: judgedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
-                composerSubmitRuntime.isCurrent(claim) && sessions[destinationTabID] === session
+            choice = await effortPolicy.chooseAutoEffortForUserTurn(text: judgingText, session: session, workflow: judgedWorkflow, isRepromptReplacement: repromptedText != nil, isCurrent: {
+                claim.ownsInput(to: session)
             })
         }
         var selection = choice.selection
@@ -388,7 +389,7 @@ extension AgentModeViewModel {
                 effortAudit.fallbackApplied = true
             }
         }
-        guard composerSubmitRuntime.isCurrent(claim), sessions[destinationTabID] === session
+        guard claim.ownsInput(to: session)
         else { return .blocked(message: Self.staleComposerSubmitTargetMessage) }
         if let routerAudit, routerAudit.usageBalancingReason != nil {
             guard modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled,
@@ -415,7 +416,7 @@ extension AgentModeViewModel {
             )
         )
         if result == .submitted, let selection {
-            recordSubmittedAutoEffort(selection, for: session)
+            effortPolicy.recordSubmittedAutoEffort(selection, for: session)
         }
         return result
     }
@@ -425,28 +426,43 @@ extension AgentModeViewModel {
         requestID: UUID = UUID(), isSpeculative: Bool = false, isRepromptReplacement: Bool = false,
         isCurrent: @MainActor () -> Bool
     ) async -> (selection: AutoEffortTurnSelection?, audit: AgentAutomationTurnAudit.Feature) {
-        await autoEffortTurnPolicy.chooseAutoEffortForUserTurn(
+        await autoEffortTurnPolicy().chooseAutoEffortForUserTurn(
             text: text, session: session, workflow: workflow, requestID: requestID,
             isSpeculative: isSpeculative, isRepromptReplacement: isRepromptReplacement, isCurrent: isCurrent
         )
     }
 
     func recordSubmittedAutoEffort(_ selection: AutoEffortTurnSelection, for session: TabSession) {
-        autoEffortTurnPolicy.recordSubmittedAutoEffort(selection, for: session)
+        autoEffortTurnPolicy().recordSubmittedAutoEffort(selection, for: session)
     }
 
-    private var autoEffortTurnPolicy: AgentAutoEffortTurnPolicy {
-        .init(
+    func autoEffortTurnPolicy(for host: AgentSessionRuntimeHost? = nil) -> AgentAutoEffortTurnPolicy {
+        let owner = host?.scope ?? runtimeSessionStore
+        return .init(
             modelRouterSettingsStore: modelRouterSettingsStore, modelRouterRuntime: modelRouterRuntime,
-            codexCoordinator: codexCoordinator, claudeCoordinator: claudeCoordinator,
-            ownsSession: { self.sessions[$0.tabID] === $0 }, didChange: { session in
-                if self.currentTabID == session.tabID { self.ui.statusPills.update(self.makeStatusPillsSnapshot()) }
+            codexCoordinator: host?.codexCoordinator ?? codexCoordinator,
+            claudeCoordinator: host?.claudeCoordinator ?? claudeCoordinator,
+            ownsSession: { owner.sessions[$0.tabID] === $0 }, didChange: { session in
+                if owner === self.runtimeSessionStore, self.currentTabID == session.tabID {
+                    self.ui.statusPills.update(self.makeStatusPillsSnapshot())
+                }
             }
         )
     }
 
     var taskRoutingPolicy: AgentTaskRoutingPolicy {
-        .init(
+        taskRoutingPolicy(for: nil)
+    }
+
+    func taskRoutingPolicy(for host: AgentSessionRuntimeHost?) -> AgentTaskRoutingPolicy {
+        if let activation = host?.workspaceActivation {
+            return .init(
+                modelRouterSettingsStore: modelRouterSettingsStore, modelRouterRuntime: modelRouterRuntime,
+                availability: { activation.providerSettings?.modelRouterAvailabilityContext ?? .current },
+                workspaceID: { activation.key.owner.workspaceID }
+            )
+        }
+        return .init(
             modelRouterSettingsStore: modelRouterSettingsStore, modelRouterRuntime: modelRouterRuntime,
             availability: { self.modelRouterAvailabilityContext },
             workspaceID: { self.workspaceManager?.activeWorkspaceID }
@@ -533,15 +549,15 @@ extension AgentModeViewModel {
         )
     }
 
-    private func routingCandidateIsCurrent(_ candidate: AgentTaskRoutingCandidateBuilder.Candidate) -> Bool {
-        taskRoutingPolicy.routingCandidateIsCurrent(candidate)
-    }
-
-    func applyRoutingTarget(_ candidate: AgentTaskRoutingCandidateBuilder.Candidate, to session: TabSession) -> Bool {
+    func applyRoutingTarget(
+        _ candidate: AgentTaskRoutingCandidateBuilder.Candidate, to session: TabSession,
+        policy: AgentTaskRoutingPolicy? = nil
+    ) -> Bool {
         let target = candidate.target
-        guard routingCandidateIsCurrent(candidate),
+        let policy = policy ?? taskRoutingPolicy
+        guard policy.routingCandidateIsCurrent(candidate),
               let agent = AgentProviderKind(rawValue: target.agentRaw),
-              AgentModelCatalog.isAgentAvailable(agent, availability: modelRouterAvailabilityContext)
+              AgentModelCatalog.isAgentAvailable(agent, availability: policy.availability())
         else { return false }
         session.selectedAgent = agent
         session.selectedModelRaw = target.modelRaw
@@ -568,18 +584,19 @@ extension AgentModeViewModel {
         }
     }
 
-    private func ownsFreshTaskRouting(_ ownership: FreshTaskRoutingOwnership) -> Bool {
-        freshTaskRoutingByTabID[ownership.sourceTabID]?.requestID == ownership.requestID
-            && freshTaskRoutingByTabID[ownership.destinationTabID]?.requestID == ownership.requestID
+    private func ownsFreshTaskRouting(_ ownership: FreshTaskRoutingOwnership, submissions: AgentSessionComposerSubmitRuntime) -> Bool {
+        submissions.freshTaskRoutingByTabID[ownership.sourceTabID]?.requestID == ownership.requestID
+            && submissions.freshTaskRoutingByTabID[ownership.destinationTabID]?.requestID == ownership.requestID
     }
 
-    private func clearFreshTaskRoutingOwnership(_ ownership: FreshTaskRoutingOwnership) {
-        if freshTaskRoutingByTabID[ownership.sourceTabID]?.requestID == ownership.requestID {
-            freshTaskRoutingByTabID.removeValue(forKey: ownership.sourceTabID)
+    private func clearFreshTaskRoutingOwnership(_ ownership: FreshTaskRoutingOwnership, submissions: AgentSessionComposerSubmitRuntime) {
+        if submissions.freshTaskRoutingByTabID[ownership.sourceTabID]?.requestID == ownership.requestID {
+            submissions.freshTaskRoutingByTabID.removeValue(forKey: ownership.sourceTabID)
         }
-        if freshTaskRoutingByTabID[ownership.destinationTabID]?.requestID == ownership.requestID {
-            freshTaskRoutingByTabID.removeValue(forKey: ownership.destinationTabID)
+        if submissions.freshTaskRoutingByTabID[ownership.destinationTabID]?.requestID == ownership.requestID {
+            submissions.freshTaskRoutingByTabID.removeValue(forKey: ownership.destinationTabID)
         }
+        guard submissions === composerSubmitRuntime else { return }
         syncComposerUIState()
         ui.statusPills.update(makeStatusPillsSnapshot())
         requestUIRefresh(tabID: ownership.sourceTabID, urgent: true)

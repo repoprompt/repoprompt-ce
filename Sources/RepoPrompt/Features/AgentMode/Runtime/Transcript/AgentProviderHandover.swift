@@ -20,6 +20,7 @@ enum AgentProviderHandover {
 
     /// agy ACP 1.5.17 truncates the model-facing prompt text after 192,000 UTF-8 bytes.
     static let antigravityMaximumPromptBytes = 192_000
+    static let antigravityBudgetRefusalMessage = "Too long to send with the handover."
 
     static func antigravityCarrierAllowance(composedInput: String, instructions: [String]) -> Int {
         // The final instruction slot is the current oversight supplement. Reserve its maximum

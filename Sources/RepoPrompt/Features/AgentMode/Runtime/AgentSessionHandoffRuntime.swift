@@ -180,7 +180,7 @@ final class AgentSessionHandoffRuntime {
         let row = AgentChatItem(id: request.rowID, kind: .user, text: text, sequenceIndex: session.nextSequenceIndex)
         session.appendItem(row)
         session.isDirty = true
-        let work = links.retainInputEffect(session: session, owner: owner) { [self] () -> ProviderSwitchSummaryStart in
+        let work = owner.retainMessageEffect(for: session) { [self] () -> ProviderSwitchSummaryStart in
             guard case .success = await owner.persistence.flushSaveRequired(writer: command.writer),
                   command.isCurrent, request.stopFence.permitsStart(of: session),
                   providerSwitchSummary(for: session)?.requestRowID == request.rowID

@@ -152,20 +152,20 @@ enum WindowStateCompositionFactory {
             try Task.checkCancellation()
             stage = "check installed presenter currency"
             guard activation.isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            stage = "retain visible file resources"
-            let originalRoots = try await activation.retainVisibleFileResources(
+            stage = "prepare Agent workspace resources"
+            let workspaceLease = try await activation.prepareVisibleWorkspace(
                 fileSystemSettings: settingsStore.fileSystemSettingsSnapshot()
             )
             stage = "install execution and model catalog"
-            try await installExecutionAndCatalog(host, originalRoots)
+            try await installExecutionAndCatalog(host, workspaceLease)
             stage = "validate composed host"
             let current = await authority.canonicalWorkspaceSnapshot(workspace.id)
             try Task.checkCancellation()
             let checks = [
                 ("workspace present", current.map { $0.health != .removed } == true),
-                ("workspace paths match", current?.document.metadata.canonicalLoadableRepoPaths == originalRoots.snapshot.document.metadata.canonicalLoadableRepoPaths),
+                ("workspace paths match", current?.document.metadata.canonicalLoadableRepoPaths == workspaceLease.snapshot.document.metadata.canonicalLoadableRepoPaths),
                 ("presenter current", activation.isPresenterCurrent),
-                ("roots current", originalRoots.rootsAreCurrent),
+                ("workspace resources current", workspaceLease.rootsAreCurrent),
                 ("no sessions admitted", host.scope.sessions.isEmpty),
                 ("execution installed", host.scope.execution != nil),
                 ("link execution installed", host.scope.linkExecution != nil),
@@ -192,11 +192,11 @@ enum WindowStateCompositionFactory {
     }
 
     private static func installVisibleExecution(
-        _ host: AgentSessionRuntimeHost, roots: AgentHostWorkspaceResources.Lease,
+        _ host: AgentSessionRuntimeHost, workspaceLease: AgentHostWorkspaceResources.Lease,
         settings: GlobalSettingsStore, service: MCPService
     ) async throws {
-        guard let activation = host.workspaceActivation, activation.catalogFileLease === roots,
-              let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: roots.snapshot.document.documentBytes)
+        guard let activation = host.workspaceActivation, activation.workspaceLease === workspaceLease,
+              let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: workspaceLease.snapshot.document.documentBytes)
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let storage = AgentSessionStorageInputs(
             workspaceID: workspace.id, workspaceWithID: { $0 == workspace.id ? workspace : nil },
@@ -456,7 +456,7 @@ enum WindowStateCompositionFactory {
                     resources: workspaceResources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
                     runtime: domainRuntime, providerResources: visibleAgentProviderResources
                 ) { host, roots in
-                    try await installVisibleExecution(host, roots: roots, settings: settingsStore, service: sharedMCPService)
+                    try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
                 }
             }
         }
