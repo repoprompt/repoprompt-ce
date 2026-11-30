@@ -8659,8 +8659,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// Maximum entries in toolSchemaCache to prevent unbounded growth
     private let maxToolSchemaCacheEntries = 256
 
+    private typealias BindingCandidate = (binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)
+
     @MainActor
-    private static func bindingSnapshots(for connectionID: UUID) async -> [(binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)] {
+    private static func bindingSnapshots(for connectionID: UUID) async -> [BindingCandidate] {
         let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
         let windows = WindowStatesManager.shared.allWindows.map { window in
             window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID)
@@ -8678,6 +8680,29 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     @MainActor
+    private static func resolvedBinding(_ candidate: BindingCandidate, for connectionID: UUID) async -> MCPConnectionBindingSnapshot? {
+        let binding = candidate.binding
+        guard let owner = candidate.independentOwner else { return binding }
+        let app = AppDomainRuntimeComposition.shared
+        let routeID = owner.identity.routeID
+        let metadata: DomainWorkspaceMetadata? = if let workspaceID = binding.workspaceID {
+            await app.runtime.contextStore.workspaceSnapshot(workspaceID)?.document.metadata
+        } else {
+            nil
+        }
+        guard case let .available(current) = await app.independentRouteResources(routeID: routeID), current === owner,
+              let context = owner.runRouteBindings.tabContextByConnectionID[connectionID],
+              context.routeOwnerIdentity == ObjectIdentifier(owner), context.windowID == routeID,
+              context.tabID == binding.tabID, context.workspaceID == binding.workspaceID, context.runID == binding.runID,
+              context.explicitlyBound == binding.explicitlyBound
+        else { return nil }
+        return MCPConnectionBindingSnapshot(
+            windowID: routeID, tabID: context.tabID, workspaceID: context.workspaceID, workspaceName: metadata?.name,
+            tabName: context.tabName, repoPaths: metadata?.repoPaths ?? [], explicitlyBound: context.explicitlyBound, runID: context.runID
+        )
+    }
+
+    @MainActor
     static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID) async -> [MCPContextBindingMatch] {
         let snapshots = await bindingSnapshots(for: connectionID)
         let authoritative = snapshots.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
@@ -8685,21 +8710,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         if let authoritative, authoritative.binding.tabID == contextID,
            let workspaceID = authoritative.binding.workspaceID, let routeID = authoritative.binding.windowID
         {
-            var name = authoritative.binding.workspaceName
-            var paths = authoritative.binding.repoPaths
-            if let owner = authoritative.independentOwner {
-                let app = AppDomainRuntimeComposition.shared
-                let metadata = await app.runtime.contextStore.workspaceSnapshot(workspaceID)?.document.metadata
-                guard case let .available(current) = await app.independentRouteResources(routeID: routeID), current === owner,
-                      let context = owner.runRouteBindings.tabContextByConnectionID[connectionID],
-                      context.tabID == contextID, context.workspaceID == workspaceID, context.runID == authoritative.binding.runID,
-                      context.windowID == routeID, context.routeOwnerIdentity == ObjectIdentifier(owner)
-                else { return [] }
-                name = metadata?.name
-                paths = metadata?.repoPaths ?? []
-            }
-            if let name {
-                return [.init(windowID: routeID, tabID: contextID, workspaceID: workspaceID, workspaceName: name, repoPaths: paths)]
+            guard let binding = await resolvedBinding(authoritative, for: connectionID) else { return [] }
+            if let name = binding.workspaceName {
+                return [.init(windowID: routeID, tabID: contextID, workspaceID: workspaceID, workspaceName: name, repoPaths: binding.repoPaths)]
             }
         }
         return WindowStatesManager.shared.allWindows.compactMap { window in
@@ -10395,15 +10408,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
             @MainActor
             func debugBindingSnapshot(for connectionID: UUID, selectedWindowID: Int?) async -> MCPServerViewModel.ConnectionBindingSnapshot {
-                let snapshots = await Self.bindingSnapshots(for: connectionID).map(\.binding)
-                if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {
-                    return explicit
-                }
-                if let runScoped = snapshots.first(where: { $0.bindingKind == .tabContext && $0.runID != nil }) {
-                    return runScoped
-                }
-                if let context = snapshots.first(where: { $0.bindingKind == .tabContext }) {
-                    return context
+                let contexts = await Self.bindingSnapshots(for: connectionID).filter { $0.binding.bindingKind == .tabContext }
+                let candidate = contexts.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
+                    ?? contexts.first { $0.binding.runID != nil }
+                    ?? contexts.first
+                if let candidate, let binding = await Self.resolvedBinding(candidate, for: connectionID) {
+                    return binding
                 }
                 if let selectedWindowID,
                    let selectedWindow = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == selectedWindowID })

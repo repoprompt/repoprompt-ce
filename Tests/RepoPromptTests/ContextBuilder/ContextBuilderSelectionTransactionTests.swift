@@ -566,13 +566,37 @@ final class MCPHostRouteResourceTests: XCTestCase {
             XCTAssertEqual(binding.windowID, routeID)
             XCTAssertEqual(binding.tabID, tab.id)
             XCTAssertEqual(binding.runID, run)
+            XCTAssertEqual(binding.workspaceName, workspace.name)
+            XCTAssertEqual(binding.repoPaths, workspace.repoPaths)
+            let payload = await manager.debugRoutingSnapshotPayload(
+                currentConnectionID: connection, requestedConnectionID: nil, clientNameFilter: nil, includeRecords: false, includeWindows: false
+            )
+            let serialized = try XCTUnwrap(payload["binding"] as? [String: Any])
+            XCTAssertEqual(serialized["workspace_name"] as? String, workspace.name)
+            XCTAssertEqual(serialized["repo_paths"] as? [String], workspace.repoPaths)
             XCTAssertEqual(matches.map(\.windowID), [routeID])
             XCTAssertEqual(matches.first?.workspaceName, workspace.name)
             XCTAssertEqual(matches.first?.repoPaths, workspace.repoPaths)
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let window = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: false)
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            WindowStatesManager.shared.registerWindowState(window)
+            let windowRuntime = window.mcpServer.routeResources.toolExecutionRuntime
+            let windowExecution = UUID()
+            var windowCancellations = 0
+            windowRuntime.registerToolExecution(
+                executionID: windowExecution, runID: run, connectionID: connection, toolName: "read_file"
+            ) { windowCancellations += 1 }
             let cancelled = await manager.debugCancelActiveToolsOwnedByConnection(connection)
-            XCTAssertEqual(cancelled, 1)
+            XCTAssertEqual(cancelled, 2)
+            XCTAssertEqual(windowCancellations, 1)
+            XCTAssertFalse(windowRuntime.containsExecution(windowExecution))
             XCTAssertEqual(cancellations, 1)
             XCTAssertFalse(owner.toolExecutionRuntime.containsExecution(execution))
+
+            WindowStatesManager.shared.unregisterWindowState(window)
+            await window.tearDown()
 
             // Supersede only the domain generation, leaving a non-closing weak owner in the index.
             _ = await runtime.routingCoordinator.openWindow(
