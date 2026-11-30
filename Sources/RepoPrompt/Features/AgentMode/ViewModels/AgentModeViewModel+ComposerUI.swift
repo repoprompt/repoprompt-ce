@@ -199,6 +199,9 @@ extension AgentModeViewModel {
             return "Wait for this workspace to finish loading."
         }
         let resolvedSession = session ?? sessions[tabID]
+        if resolvedSession?.composerStartCancellation != nil {
+            return nil
+        }
         if let message = resolvedSession?.operationAdmissionFailureMessage {
             return message
         }

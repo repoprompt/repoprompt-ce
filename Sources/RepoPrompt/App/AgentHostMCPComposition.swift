@@ -10,7 +10,7 @@ extension AgentSessionRuntimeHost {
     /// each other's lease or run adapter.
     func registerHostCatalog(service: MCPService) async throws {
         guard let activation = workspaceActivation, activation.owns(scope: scope, route: route),
-              let workspaceID = activation.key.owner.workspaceID, activation.catalogFileLease?.rootsAreCurrent == true
+              let workspaceID = activation.key.owner.workspaceID, activation.workspaceLease?.rootsAreCurrent == true
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         try await route.registerHostCapabilities(service: service, workspaceID: workspaceID)
         guard activation.owns(scope: scope, route: route), !Task.isCancelled else {
@@ -98,7 +98,7 @@ extension MCPHostRouteResources {
                     return try await host.executeHostSelection(args: args, invocation: invocation)
                 }
                 if fileTools.contains(name) {
-                    guard let lease = await host.workspaceActivation?.catalogFileLease else { throw MCPFileToolAuthorityFailure.superseded }
+                    guard let lease = await host.workspaceActivation?.catalogFileLease else { throw MCPFileToolAuthorityFailure.unavailable }
                     guard let binding = await host.makeHostFileReadResources(lease).binding(named: name, route: self) else {
                         throw MCPFileToolAuthorityFailure.unavailable
                     }
@@ -256,12 +256,9 @@ private extension AgentSessionRuntimeHost {
         } else { rolesOnly = false }
         guard let command = await hostInteractionCommand(invocation.metadata), let activation = workspaceActivation,
               let availability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
-        let rootIDs = try await activation.loadedRootIDs(for: command, route: route)
-        let captured = try await captureStartupResources(for: command, rootIDs: rootIDs)
+        let captured = try await captureStartupResources(for: command)
         let workspaceID = command.identity.workspaceID
-        let root = try AgentWorktreeRuntimeWorkspaceResolver.effectiveWorkspacePath(
-            bindings: command.writer.session.worktreeBindings, fallbackWorkspacePath: captured.workspacePaths.first
-        )
+        let root = try captured.workspace.resolve(bindings: command.writer.session.worktreeBindings)
         let reply = try await AgentManageMCPToolService.listAgents(
             availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: root,
             rolesOnly: rolesOnly, restrictedDiscovery: GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels

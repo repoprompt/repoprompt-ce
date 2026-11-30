@@ -1,8 +1,23 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
 extension AgentSessionRuntimeHost {
+    /// Checks the command's own workspace before it can publish any input.
+    func requireComposerWorkspace(_ claim: AgentSessionComposerSubmitClaim) async throws {
+        guard scope.submissions.isCurrent(claim),
+              let activation = workspaceActivation, activation.isCurrent,
+              let workspaceID = activation.key.owner.workspaceID,
+              let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspaceID)
+        else { throw WorkspaceOpeningAvailability.documentUnavailable }
+        try await WorkspaceOpeningAvailability.requireAvailable(snapshot)
+        guard let current = await activation.authority.canonicalWorkspaceSnapshot(workspaceID),
+              current.isInSameExecutionLineage(as: snapshot), current.health.acceptsMutations,
+              activation.isCurrent, workspaceActivation === activation, scope.submissions.isCurrent(claim)
+        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+    }
+
     /// Input may be captured by the originating creation command before its first save. This
     /// does not authorize startup, which still requires restored admission and its own resources.
     func captureCanonicalInput(
@@ -14,10 +29,7 @@ extension AgentSessionRuntimeHost {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         try command.requireCurrent()
-        let rootIDs = try await activation.loadedRootIDs(for: command, route: route)
-        try command.requireCurrent()
-        guard activation.isCurrent, !route.isClosing else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let input = try await activation.captureInput(command: command, rootIDs: rootIDs, route: route)
+        let input = try await activation.captureInput(command: command, route: route)
         try command.requireCurrent()
         guard input.workspace.isCurrent() else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         return input
@@ -109,11 +121,10 @@ extension AgentSessionRuntimeHost {
                 } catch { return false }
             },
             captureProviderLaunchInput: { [weak self] command in
-                guard let self, command.writer.session === session, let activation = workspaceActivation else {
+                guard let self, command.writer.session === session else {
                     throw AgentHostWorkspaceResources.Failure.authorityUnavailable
                 }
-                let rootIDs = try await activation.loadedRootIDs(for: command, route: route)
-                let resources = try await captureStartupResources(for: command, rootIDs: rootIDs)
+                let resources = try await captureStartupResources(for: command)
                 return try await resources.captureProviderLaunchInput(for: command)
             }
         )

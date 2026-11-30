@@ -3159,6 +3159,7 @@ class PromptViewModel: ObservableObject {
     func createBlankComposeTab(
         createAgentSession: Bool = false,
         schedulesWorkspaceSave: Bool = true,
+        onBlankTabCreated: (@MainActor (ComposeTabState) -> Bool)? = nil,
         onAgentSessionCreated: (@MainActor (ComposeTabState, AgentSessionCreationClaim) -> Bool)? = nil
     ) async -> ForegroundComposeTabCreationResult {
         let creation: AgentSessionCreationClaim?
@@ -3172,7 +3173,7 @@ class PromptViewModel: ObservableObject {
             strategy: .blank, freshAgentSessionID: creation?.sessionID, schedulesWorkspaceSave: schedulesWorkspaceSave
         ) { tab in
             if let creation { return onAgentSessionCreated?(tab, creation) ?? false }
-            return true
+            return onBlankTabCreated?(tab) ?? true
         }
     }
 

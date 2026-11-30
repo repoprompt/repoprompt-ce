@@ -4,69 +4,6 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 
-/// Qualifies transcript presentation facts by owner, tab, session object, binding
-/// incarnation and transition. Presentation-only; never an authorization token.
-struct AgentSessionPresentationScope: Equatable {
-    let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier?
-    let binding: AgentPersistentSessionBindingIdentity?
-    let bindingTransitionGeneration: UInt64
-}
-
-struct AgentPersistedLoadAttempt: Equatable {
-    let scope: AgentSessionPresentationScope
-    let attemptID: UUID
-    let sourceItemsRevision: Int
-    /// The loader's existing commit fence for this bound attempt (never a new authority).
-    let commitToken: AgentModeViewModel.PersistedHydrationCommitToken?
-    /// The settled attempt an explicit Retry admitted this replacement for.
-    let retriedAttemptID: UUID?
-
-    init(
-        scope: AgentSessionPresentationScope,
-        attemptID: UUID,
-        sourceItemsRevision: Int,
-        commitToken: AgentModeViewModel.PersistedHydrationCommitToken? = nil,
-        retriedAttemptID: UUID? = nil
-    ) {
-        self.scope = scope
-        self.attemptID = attemptID
-        self.sourceItemsRevision = sourceItemsRevision
-        self.commitToken = commitToken
-        self.retriedAttemptID = retriedAttemptID
-    }
-}
-
-enum AgentPersistedLoadExit: Equatable {
-    case payloadApplied
-    case missingPayload
-    case loadFailed
-    case cancelled
-    case sourceRevisionSuperseded
-    case persistenceSuppressed
-}
-
-struct AgentSessionPresentationRecord: Equatable {
-    enum Origin: Equatable {
-        case fresh
-        case saved
-    }
-
-    enum Phase: Equatable {
-        /// Saved load is scheduled/deferred for this scope but has not installed an attempt.
-        case notStarted
-        case loading(AgentPersistedLoadAttempt)
-        case settled(AgentPersistedLoadAttempt, AgentPersistedLoadExit)
-        /// Local state owns the scope (fresh creation, already-loaded or competing local transaction).
-        case settledLocal
-    }
-
-    let scope: AgentSessionPresentationScope
-    let origin: Origin
-    let phase: Phase
-}
-
 enum AgentSidebarThreadKey: Hashable, Equatable {
     case session(UUID)
     case tab(UUID)
@@ -137,11 +74,6 @@ extension AgentModeViewModel {
     }
 
     typealias PersistentBindingTransitionToken = AgentPersistentBindingTransitionToken
-
-    struct PersistedHydrationCommitToken: Equatable {
-        let transition: PersistentBindingTransitionToken
-        let requestedSessionID: UUID
-    }
 
     struct RemovalPreflightSessionClaim: Equatable {
         let tabID: UUID

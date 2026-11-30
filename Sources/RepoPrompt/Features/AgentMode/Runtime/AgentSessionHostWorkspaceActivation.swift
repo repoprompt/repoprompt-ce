@@ -30,9 +30,13 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private var savedSelection: StoredSelection?
-    private var rootLeases: [Set<UUID>: AgentHostWorkspaceResources.Lease] = [:]
-    private(set) var catalogFileLease: AgentHostWorkspaceResources.Lease?
-    private var retainedRoots: [AgentHostWorkspaceResources.Lease] = []
+    private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
+
+    var catalogFileLease: AgentHostWorkspaceResources.Lease? {
+        guard let workspaceLease, workspaceLease.fileAccess.permitsWorkspaceFiles else { return nil }
+        return workspaceLease
+    }
+
     private(set) var isReleased = false
     private(set) weak var lifecycleProjectionOwner: AgentWorkspaceSessionIndexStore?
     private struct HostBinding {
@@ -184,79 +188,54 @@ final class AgentSessionHostWorkspaceActivation {
         return true
     }
 
-    /// A visible activation pins the originating workspace roots before registering its route.
-    /// No compose tab or saved carrier is required until a request captures its writer receipt.
-    func retainVisibleFileResources(
+    /// The workspace lease authorizes chat and saved state. File-capable invocations
+    /// separately require a retained project catalog.
+    func prepareVisibleWorkspace(
         fileSystemSettings: FileSystemSettingsSnapshot
     ) async throws -> AgentHostWorkspaceResources.Lease {
-        guard savedTarget == nil, isPresenterCurrent, retainedRoots.isEmpty,
+        guard savedTarget == nil, isPresenterCurrent, workspaceLease == nil,
               let workspaceID = key.owner.workspaceID,
               let original = await authority.canonicalWorkspaceSnapshot(workspaceID), original.health != .removed,
               isPresenterCurrent
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let loadablePaths = original.document.metadata.canonicalLoadableRepoPaths
-        var rootIDs: [UUID] = []
-        rootIDs.reserveCapacity(loadablePaths.count)
-        var pendingRetentions: [WorkspaceFileContextStore.RootRetention] = []
-        pendingRetentions.reserveCapacity(loadablePaths.count)
-        let admission: Result<AgentHostWorkspaceResources.Lease, Error>
-        do {
-            for path in loadablePaths {
-                try Task.checkCancellation()
-                guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-                let loaded = try await resources.files.loadOrJoinAndRetainPrimaryRoot(
-                    path: path,
-                    fileSystemSettings: fileSystemSettings
-                )
-                rootIDs.append(loaded.root.id)
-                pendingRetentions.append(loaded.retention)
-            }
-            guard isPresenterCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-            admission = try await .success(retainHostFileResources(rootIDs: rootIDs))
-        } catch {
-            admission = .failure(error)
+        let lease = try await resources.prepareVisibleWorkspace(original, fileSystemSettings: fileSystemSettings) {
+            self.isPresenterCurrent
         }
-        // A successful activation already owns its full lease. Releasing the temporary leases
-        // can prune a departed presentation only when no other activation or consumer needs it.
-        for retention in pendingRetentions {
-            await resources.files.releaseRootRetention(retention)
-        }
-        let lease = try admission.get()
-        guard lease.snapshot.document.metadata.canonicalLoadableRepoPaths == loadablePaths,
-              isPresenterCurrent, lease.rootsAreCurrent, !Task.isCancelled
-        else { throw AgentHostWorkspaceResources.Failure.contextChanged }
-        return lease
+        return try await installWorkspaceLease(lease) { self.isPresenterCurrent }
     }
 
-    /// Lease the exact activation's workspace roots, before any tab or writer is selected.
-    /// A saved activation additionally proves its historical carrier against canonical bytes.
+    /// Saved and child hosts can retain only complete project resources. The saved
+    /// activator additionally proves its historical carrier against canonical bytes.
     @discardableResult
     func retainHostFileResources(rootIDs: [UUID]) async throws -> AgentHostWorkspaceResources.Lease {
-        guard let workspaceID = key.owner.workspaceID, isCurrent, catalogFileLease == nil else {
+        guard let workspaceID = key.owner.workspaceID, isCurrent, workspaceLease == nil else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        let admits: (DomainWorkspaceSnapshot) -> Bool = { snapshot in
-            guard let savedTarget = self.savedTarget else { return true }
-            guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes) else { return false }
-            return savedTarget.carrier(in: workspace) != nil
-        }
         let lease = try await resources.acquire(
-            workspaceID: workspaceID, rootIDs: rootIDs, authority: .canonical, admits: admits
+            workspaceID: workspaceID, rootIDs: rootIDs, authority: .canonical, admits: admitsWorkspace
         )
-        let retainedPaths = Set(lease.roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
+        return try await installWorkspaceLease(lease) { self.isCurrent }
+    }
+
+    private func admitsWorkspace(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
+        guard let savedTarget else { return true }
+        guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes) else { return false }
+        return savedTarget.carrier(in: workspace) != nil
+    }
+
+    private func installWorkspaceLease(
+        _ lease: AgentHostWorkspaceResources.Lease, isCurrent: () -> Bool
+    ) async throws -> AgentHostWorkspaceResources.Lease {
+        let workspaceID = lease.snapshot.document.workspaceID
         guard let current = await authority.canonicalWorkspaceSnapshot(workspaceID),
               current.health != .removed,
               current.isInSameExecutionLineage(as: lease.snapshot),
-              admits(current),
-              current.document.metadata.canonicalLoadableRepoPathSet == retainedPaths,
-              isCurrent, lease.rootsAreCurrent, !Task.isCancelled, catalogFileLease == nil
+              admitsWorkspace(current), isCurrent(), lease.rootsAreCurrent, !Task.isCancelled, workspaceLease == nil
         else {
             await lease.release()
             throw AgentHostWorkspaceResources.Failure.contextChanged
         }
-        catalogFileLease = lease
-        rootLeases[Set(rootIDs)] = lease
-        retainedRoots.append(lease)
+        workspaceLease = lease
         return lease
     }
 
@@ -313,7 +292,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     func capture(
-        command: AgentSessionRuntimeStore.Command, rootIDs: [UUID], route: MCPHostRouteResources
+        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionHostStartupResources {
         try command.requireCurrent()
         guard case .restored = command.requirement, isCurrent, command.identity.workspaceID == key.owner.workspaceID,
@@ -322,7 +301,7 @@ final class AgentSessionHostWorkspaceActivation {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         let lease = try await captureLease(
-            command: command, rootIDs: rootIDs, route: route, snapshotAuthority: executionInputAuthority
+            command: command, route: route, snapshotAuthority: executionInputAuthority
         )
         do {
             let captured = try AgentSessionHostStartupResources(
@@ -343,10 +322,10 @@ final class AgentSessionHostWorkspaceActivation {
     /// original creation command while a transition is in progress; it must not fabricate a
     /// restored command or replace its captured document when validating rendered input.
     func captureInput(
-        command: AgentSessionRuntimeStore.Command, rootIDs: [UUID], route: MCPHostRouteResources
+        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput {
         let lease = try await captureLease(
-            command: command, rootIDs: rootIDs, route: route, snapshotAuthority: executionInputAuthority
+            command: command, route: route, snapshotAuthority: executionInputAuthority
         )
         let session = command.writer.session
         guard let tab = executionTab(in: lease.snapshot, command: command)
@@ -354,6 +333,7 @@ final class AgentSessionHostWorkspaceActivation {
             throw AgentHostWorkspaceResources.Failure.contextUnavailable
         }
         let bindings = session.worktreeBindings
+        _ = try lease.executionDirectory(for: bindings)
         let current: @MainActor () -> Bool = {
             !Task.isCancelled && command.isCurrent && self.isCurrent && !route.isClosing
                 && lease.rootsAreCurrent && session.worktreeBindings == bindings
@@ -362,7 +342,7 @@ final class AgentSessionHostWorkspaceActivation {
         return .init(workspace: .init(
             store: resources.files,
             lookupSource: .init(activeAgentSessionID: command.identity.sessionID, worktreeBindings: bindings),
-            workspacePaths: lease.snapshot.document.metadata.canonicalLoadableRepoPaths,
+            workspacePaths: lease.projectPaths,
             retainedRoots: lease, isCurrent: current,
             validate: {
                 guard current(), await self.validateExecutionInput(lease: lease, command: command) else { return false }
@@ -371,38 +351,14 @@ final class AgentSessionHostWorkspaceActivation {
         ), selection: tab.selection, promptText: tab.promptText)
     }
 
-    /// Resolve loaded roots from this request's canonical workspace, not the selected window.
-    /// The subsequent lease acquisition proves coverage and rechecks the document/root receipts.
-    func loadedRootIDs(for command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources) async throws -> [UUID] {
-        try command.requireCurrent()
-        guard owns(scope: command.writer.scope, route: route), command.identity.workspaceID == key.owner.workspaceID,
-              !route.isClosing, authority.windowID == route.identity.routeID,
-              let snapshot = await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID)
-        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        try Task.checkCancellation()
-        try command.requireCurrent()
-        guard isCurrent, !route.isClosing else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let roots = await resources.files.rootRefs()
-        try Task.checkCancellation()
-        try command.requireCurrent()
-        guard isCurrent, !route.isClosing else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        let paths = snapshot.document.metadata.canonicalLoadableRepoPathSet
-        let selected = roots.filter {
-            StandardizedPath.canonicalWorkspaceRootPath($0.fullPath).map(paths.contains) == true
-        }
-        guard Set(selected.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) }) == paths else {
-            throw AgentHostWorkspaceResources.Failure.rootsChanged
-        }
-        return selected.map(\.id)
-    }
-
     func captureWorktreeAdmission(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionWorktreeRuntime.Admission {
         try command.requireCurrent()
-        guard owns(scope: command.writer.scope, route: route), !route.isClosing, let base = catalogFileLease else {
+        guard owns(scope: command.writer.scope, route: route), !route.isClosing else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
+        guard let base = catalogFileLease else { throw AgentHostWorkspaceResources.Failure.workspaceFilesUnavailable }
         let bindings = command.writer.session.worktreeBindings
         let lease = try await base.capture(workspaceID: command.identity.workspaceID, authority: .canonical) {
             self.executionTab(in: $0, command: command) != nil
@@ -445,12 +401,12 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private func captureLease(
-        command: AgentSessionRuntimeStore.Command, rootIDs: [UUID], route: MCPHostRouteResources,
+        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources,
         snapshotAuthority: AgentHostWorkspaceResources.SnapshotAuthority
     ) async throws -> AgentHostWorkspaceResources.Lease {
         try command.requireCurrent()
         guard owns(scope: command.writer.scope, route: route), command.identity.workspaceID == key.owner.workspaceID,
-              !route.isClosing, authority.windowID == route.identity.routeID
+              !route.isClosing, authority.windowID == route.identity.routeID, let base = workspaceLease
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
@@ -459,18 +415,12 @@ final class AgentSessionHostWorkspaceActivation {
         let matchesSnapshot: (DomainWorkspaceSnapshot, DomainWorkspaceSnapshot) -> Bool = {
             self.executionInputMatches($0, $1, command: command)
         }
-        let roots = Set(rootIDs)
-        let existing = rootLeases[roots].flatMap { $0.rootsAreCurrent ? $0 : nil }
-        let lease: AgentHostWorkspaceResources.Lease = if let existing {
-            try await existing.capture(
-                workspaceID: workspaceID, authority: snapshotAuthority, matchesSnapshot: matchesSnapshot, admits: admits
-            )
-        } else {
-            try await resources.acquire(
-                workspaceID: workspaceID, rootIDs: rootIDs, authority: snapshotAuthority, matchesSnapshot: matchesSnapshot, admits: admits
-            )
-        }
+        let lease = try await base.capture(
+            workspaceID: workspaceID, authority: snapshotAuthority, matchesSnapshot: matchesSnapshot, admits: admits
+        )
         do {
+            try await WorkspaceOpeningAvailability.requireAvailable(lease.snapshot)
+            guard await lease.isCurrent() else { throw AgentHostWorkspaceResources.Failure.contextChanged }
             if savedTarget != nil {
                 guard let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID),
                       executionInputMatches(lease.snapshot, canonical, command: command), lease.rootsAreCurrent
@@ -482,10 +432,6 @@ final class AgentSessionHostWorkspaceActivation {
             try command.requireCurrent()
             guard isCurrent, lease.rootsAreCurrent, !route.isClosing else {
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
-            }
-            if existing == nil {
-                rootLeases[roots] = lease
-                retainedRoots.append(lease)
             }
             return lease
         } catch {
@@ -499,13 +445,9 @@ final class AgentSessionHostWorkspaceActivation {
     func release() async {
         guard !isReleased else { return }
         isReleased = true
-        let retained = retainedRoots
-        catalogFileLease = nil
-        rootLeases.removeAll()
-        retainedRoots.removeAll()
-        for lease in retained {
-            await lease.release()
-        }
+        let lease = workspaceLease
+        workspaceLease = nil
+        await lease?.release()
         if savedTarget != nil {
             // Saved composition created this private store, including roots loaded before a failed lease acquisition.
             let rootIDs = await resources.files.rootRefs().map(\.id)

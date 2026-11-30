@@ -32,10 +32,16 @@ extension AgentSessionLinkExecutionRuntime {
         managedTurn: AgentNoncomposerTurn? = nil,
         localComposerCandidate: UUID? = nil,
         skipsSlashExpansion: Bool = false,
-        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil
+        providerTaggedFiles: [AgentTaggedFileAttachment]? = nil,
+        originatingCommand: AgentSessionRuntimeStore.Command? = nil
     ) -> Bool {
         guard let owner = scope, owner.sessions[session.tabID] === session,
               let service = owner.execution else { return false }
+        if let originatingCommand,
+           originatingCommand.writer.scope !== owner || originatingCommand.writer.session !== session || !originatingCommand.isCurrent
+        {
+            return false
+        }
         // Steering recovery restores a queued instruction's draft into the composer. A managed
         // steer carries none, so a withdrawn one can never reappear as the target user's draft.
         let restorableDraftText = managedTurn == nil ? trimmedText : ""
@@ -68,7 +74,7 @@ extension AgentSessionLinkExecutionRuntime {
                 skipsSlashExpansion: skipsSlashExpansion,
                 providerTaggedFileAttachments: providerTaggedFiles
             )
-            let command = instructionCommand(for: session)
+            let command = originatingCommand ?? instructionCommand(for: session)
             return enqueueACPSteering(
                 steering, session: session, owner: owner, service: service, localComposerCandidate: localComposerCandidate,
                 admitted: { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
@@ -80,7 +86,16 @@ extension AgentSessionLinkExecutionRuntime {
                 draftText: restorableDraftText, userItem: userItem,
                 localComposerCandidate: localComposerCandidate, skipsSlashExpansion: skipsSlashExpansion,
                 providerTaggedFiles: providerTaggedFiles,
-                accepted: { managedTurn?.sink.resolve(.delivered(.queuedInterrupt)) }
+                accepted: { managedTurn?.sink.resolve(.delivered(.queuedInterrupt)) },
+                inputAdmission: originatingCommand.flatMap(AgentSessionRuntimeStore.WriterReceipt.init).map { writer in
+                    .init(isCurrent: { [weak session] in
+                        guard let session else { return false }
+                        return writer.disposition(for: session) == .current
+                    }, ownsCleanup: { [weak session] in
+                        guard let session else { return false }
+                        return writer.disposition(for: session) != .claimLost
+                    })
+                }
             )
         }
     }
@@ -213,7 +228,7 @@ extension AgentSessionLinkExecutionRuntime {
         session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
         guard !session.isMCPInstructionDispatchInProgress else { return true }
         let stopFence = AgentRunStartStopFence(session: session)
-        retainInputEffect(session: session, owner: owner) {
+        owner.retainMessageEffect(for: session) {
             guard membership.isCurrent, stopFence.permitsStart(of: session) else { return }
             guard admitted() else {
                 service.withdrawQueuedManagedACPSteering(id: instruction.id, session: session, stopFence: stopFence)
@@ -246,31 +261,6 @@ extension AgentSessionLinkExecutionRuntime {
         return text.isEmpty ? nil : text
     }
 
-    @discardableResult
-    func retainInputEffect<Outcome: Sendable>(
-        session: TabSession, owner: AgentSessionRuntimeStore.Scope, operation: @escaping @MainActor () async -> Outcome
-    ) -> Task<Outcome, Never> {
-        let id = UUID()
-        let task = Task { @MainActor [self, owner, session] in
-            defer {
-                pendingInputEffects.removeValue(forKey: id)
-                owner.noteSettlementChanged()
-                withExtendedLifetime(session) {}
-            }
-            return await operation()
-        }
-        pendingInputEffects[id] = PendingInputEffect(sessionIdentity: ObjectIdentifier(session), join: { _ = await task.value })
-        return task
-    }
-
-    /// Provider submission may itself await terminal work.
-    func drainPendingInputEffects(for session: TabSession? = nil) async {
-        let identity = session.map(ObjectIdentifier.init)
-        while let effect = pendingInputEffects.values.first(where: { identity == nil || $0.sessionIdentity == identity }) {
-            await effect.join()
-        }
-    }
-
     private func withdrawManagedInput(
         command: AgentSessionRuntimeStore.Command, session: TabSession, row: AgentChatItem,
         rollback: AgentTurnUserAnchorRollbackState, turn: AgentNoncomposerTurn
@@ -300,7 +290,7 @@ extension AgentSessionLinkExecutionRuntime {
         let controllerID = session.codexController.map(ObjectIdentifier.init)
         let receipt = AgentSessionRuntimeStore.WriterReceipt(command)
         session.codexSteerAckTracker.authorizeDispatch(attemptID: attemptID)
-        retainInputEffect(session: session, owner: owner) { [self] in
+        owner.retainMessageEffect(for: session) { [self] in
             guard await session.codexSteerAckTracker.awaitDispatchAuthorization(attemptID: attemptID) else {
                 session.codexDispatchSerialGate.cancel(ticket)
                 withdrawManagedInput(command: command, session: session, row: row, rollback: rollback, turn: turn)
@@ -403,6 +393,20 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    func enqueueCanonicalWaitingInstruction(
+        command: AgentSessionRuntimeStore.Command, text: String, row: AgentChatItem,
+        providerTaggedFiles: [AgentTaggedFileAttachment], stop: AgentRunStartStopFence,
+        localComposerCandidate: UUID?, skipsSlashExpansion: Bool, receipt: AgentSessionMessageDelivery.Receipt
+    ) {
+        dispatchWaitingInstruction(
+            command: command, text: text, attachments: row.attachments, taggedFiles: providerTaggedFiles,
+            skipsSlashExpansion: skipsSlashExpansion, localComposerCandidate: localComposerCandidate,
+            environment: commands.managedInputEnvironment(command.writer.session), stop: stop,
+            rejectInput: { receipt.settle(.notDispatched($0)) },
+            acceptInput: { receipt.settle(.accepted) }
+        )
+    }
+
     func dispatchLocalWaitingInstruction(
         session: TabSession, text: String, row: AgentChatItem, providerTaggedFiles: [AgentTaggedFileAttachment],
         rollback: AgentTurnUserAnchorRollbackState, draftText: String, workflow: AgentWorkflowDefinition?, workflowGeneration: UInt64?,
@@ -459,7 +463,7 @@ extension AgentSessionLinkExecutionRuntime {
     private func dispatchWaitingInstruction(
         command: AgentSessionRuntimeStore.Command, text: String, attachments: [AgentFileAttachment] = [],
         taggedFiles: [AgentTaggedFileAttachment] = [], skipsSlashExpansion: Bool = false,
-        localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?,
+        localComposerCandidate: UUID? = nil, environment: ManagedInputEnvironment?, stop: AgentRunStartStopFence? = nil,
         rejectInput: @escaping (String) -> Void, acceptInput: @escaping () -> Void
     ) {
         let owner = command.writer.scope
@@ -469,7 +473,7 @@ extension AgentSessionLinkExecutionRuntime {
         let controllerID = session.codexController.map(ObjectIdentifier.init)
         let dispatchID = AgentSessionLinkPromptDispatchID.waitingContinuation(waitID: waitID ?? session.tabID)
         let ticket = session.codexDispatchSerialGate.issueTicket()
-        retainInputEffect(session: session, owner: owner) { [self] in
+        owner.retainMessageEffect(for: session) { [self] in
             defer { session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained) }
             guard await session.codexDispatchSerialGate.awaitTurn(ticket) else {
                 rejectInput("The input queue closed before delivering this reply.")
@@ -479,7 +483,7 @@ extension AgentSessionLinkExecutionRuntime {
             var capturedWorkspace: AgentSessionProviderInputRuntime.WorkspaceSource?
             @MainActor func isCurrent() -> Bool {
                 guard let waitID else { return false }
-                return command.isCurrent && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
+                return command.isCurrent && (stop?.permitsStart(of: session) ?? true) && (environment?.resourcesAreCurrent() ?? true) && (capturedWorkspace?.isCurrent() ?? true)
                     && ownsInstructionWait(command: command, waitID: waitID)
                     && (
                         ownership.map { session.isCurrentRunAttemptForCurrentBinding($0) && session.quietLedger.isOpen(owner: $0) }
@@ -582,7 +586,7 @@ extension AgentSessionLinkExecutionRuntime {
         if let runID,
            session.selectedAgent != .codexExec || codexCoordinator?.isCodexCompactionInFlight(session: session) == true
         {
-            retainInputEffect(session: session, owner: owner) {
+            owner.retainMessageEffect(for: session) {
                 await environment.tools.wakeAgentRunWaitersOwnedByActiveRun(
                     runID: runID, source: isManaged ? "managed-active-submit-parent-run" : "manual-active-submit-parent-run", steeringMessage: message,
                     steeringOriginRunID: currentOrigin,
@@ -591,7 +595,7 @@ extension AgentSessionLinkExecutionRuntime {
             }
         }
         if let (snapshot, context) = owner.mcp.currentSteeringSnapshot(for: session, operation: isManaged ? "managed steer" : "active composer input") {
-            retainInputEffect(session: session, owner: owner) {
+            owner.retainMessageEffect(for: session) {
                 guard owner.mcp.mcpControlContextMatches(
                     tabID: session.tabID,
                     sessionID: snapshot.sessionID,
