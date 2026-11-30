@@ -38,6 +38,27 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(events.failures, 0)
     }
 
+    func testPresenterClosedToAdmissionStillReceivesTerminalActivityUntilDetach() {
+        let runtime = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID())
+        let events = Events()
+        var closing = false
+        var sink = events.sink
+        sink.admitsNewWork = { !closing }
+        let attachment = runtime.attach(session, sink: sink)
+        XCTAssertEqual(runtime.admissionAttachment(for: session), attachment)
+        runtime.setAgentRunActive(session, isActive: true)
+
+        closing = true
+        XCTAssertNil(runtime.admissionAttachment(for: session))
+        XCTAssertTrue(runtime.hasPresenter(for: session))
+        runtime.setAgentRunActive(session, isActive: false)
+        XCTAssertEqual(events.activity, [true, false])
+
+        runtime.detach(attachment)
+        XCTAssertFalse(runtime.hasPresenter(for: session))
+    }
+
     func testOldDetachCannotDisconnectNewAttachmentAndRecycledTabCannotReceiveCallbacks() {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID())

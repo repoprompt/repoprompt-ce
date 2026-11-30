@@ -2029,7 +2029,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     private func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
         guard CodexComputerUseWorkflow.isEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
-              presentationRuntime.hasPresenter(for: session),
+              presentationRuntime.admissionAttachment(for: session) != nil,
               session.codexComputerUseOwnershipTransitionHolds.isEmpty,
               codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse != true else { return CodexComputerUseWorkflow.ineligibleMessage }
         #if DEBUG

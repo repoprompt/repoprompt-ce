@@ -2290,12 +2290,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 },
                 isAvailable: { [weak self, weak host, weak session] in
                     guard let self, let host, let session, runtimeHost === host,
-                          !hasPreparedForWindowClose, !hasDetachedClosingPresentation,
+                          !hasDetachedClosingPresentation,
                           host.scope.sessions[tabID] === session else { return false }
                     guard let activation = host.workspaceActivation else { return true }
                     guard let workspaceOwner, workspaceOwner.workspaceID == activation.key.owner.workspaceID else { return false }
-                    return sessionIndexStore.isOwnerCurrent(workspaceOwner) && activation.owns(scope: host.scope, route: host.route)
-                }
+                    return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
+                        && activation.owns(scope: host.scope, route: host.route)
+                },
+                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false }
             )
             let identity = ObjectIdentifier(session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
@@ -3689,7 +3691,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let host = runtimeHost
         let presentation = host.scope.presentation
         guard let attachment = runPresentationAttachments[ObjectIdentifier(session)],
-              presentation.currentAttachment(for: session) == attachment else { return CodexComputerUseWorkflow.ineligibleMessage }
+              presentation.admissionAttachment(for: session) == attachment else { return CodexComputerUseWorkflow.ineligibleMessage }
         let requestID = UUID()
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
@@ -3704,7 +3706,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             requestUIRefresh(tabID: session.tabID, urgent: true)
         }
         func originIsCurrent() -> Bool {
-            inputIsCurrent() && presentation.currentAttachment(for: session) == attachment
+            inputIsCurrent() && presentation.admissionAttachment(for: session) == attachment
                 && !Task.isCancelled && runtimeHost === host && !host.scope.isRetiring
                 && (host.workspaceActivation == nil || !isAwaitingWorkspaceAdoption)
                 && sessions[session.tabID] === session && currentTabID == session.tabID
