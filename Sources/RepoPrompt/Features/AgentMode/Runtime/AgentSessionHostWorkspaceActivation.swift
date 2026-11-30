@@ -30,6 +30,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private var savedSelection: StoredSelection?
+    private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
 
     var catalogFileLease: AgentHostWorkspaceResources.Lease? {
@@ -239,6 +240,14 @@ final class AgentSessionHostWorkspaceActivation {
         return lease
     }
 
+    /// An advertised alias stays usable for the bound host after a window detaches its root.
+    /// Only the first successful publication for an exact lifetime transfers its receipt.
+    func adoptAdvertisedGitRoot(id: UUID, retention: WorkspaceFileContextStore.RootRetention) -> Bool {
+        guard isCurrent, advertisedGitRootRetentions[id] == nil else { return false }
+        advertisedGitRootRetentions[id] = retention
+        return true
+    }
+
     func commitHostSelection(
         _ selection: StoredSelection, replacing previous: StoredSelection,
         in snapshot: DomainWorkspaceSnapshot, command: AgentSessionRuntimeStore.Command,
@@ -446,8 +455,13 @@ final class AgentSessionHostWorkspaceActivation {
         guard !isReleased else { return }
         isReleased = true
         let lease = workspaceLease
+        let gitRetentions = advertisedGitRootRetentions
         workspaceLease = nil
+        advertisedGitRootRetentions.removeAll()
         await lease?.release()
+        for retention in gitRetentions.values {
+            await resources.files.releaseRootRetention(retention)
+        }
         if savedTarget != nil {
             // Saved composition created this private store, including roots loaded before a failed lease acquisition.
             let rootIDs = await resources.files.rootRefs().map(\.id)

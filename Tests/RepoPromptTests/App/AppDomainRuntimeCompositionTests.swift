@@ -169,6 +169,69 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testHostGitArtifactRemainsReadableAfterTheWindowDetachesItsRoot() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let repository = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
+        try repository.initializeRepository(at: fixture.root)
+        try repository.stage("note.txt", at: fixture.root)
+        try repository.commit("Initial commit", at: fixture.root)
+        try repository.write("retained Git artifact witness", to: "note.txt", at: fixture.root)
+
+        let settings = fixture.settingsStore
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: settings,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(host, roots: roots, settings: settings, service: fixture.mcpService)
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let (_, _, metadata) = try await bindAgentRun(
+            host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+        )
+        let connectionID = try XCTUnwrap(metadata.connectionID)
+
+        func invoke(_ name: String, _ arguments: [String: Value]) async throws -> Value {
+            let invocation = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+            let security = await ServerNetworkManager.shared.debugDomainInvocationSecurityContextForTesting(
+                connectionID: connectionID, toolName: name
+            )
+            let registered = await fixture.runtime.toolRegistry.resolve(toolName: name, scope: .window(id: host.routeID))
+            let tool = try XCTUnwrap(registered)
+            return try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                try await MCPInvocationContextBridge.withInvocation(invocation) { try await tool.binding(arguments) }
+            }
+        }
+
+        let gitDataPath = try XCTUnwrap(fixture.workspace.customStoragePath)
+            .appendingPathComponent("_git_data", isDirectory: true)
+        try FileManager.default.createDirectory(at: gitDataPath, withIntermediateDirectories: true)
+        let incumbent = try await fixture.files.loadOrJoinGitDataRoot(
+            path: gitDataPath.path, fileSystemSettings: settings.fileSystemSettingsSnapshot()
+        )
+        addTeardownBlock { await fixture.files.releaseRootRetention(incumbent.retention) }
+        await fixture.files.detachRootPresentations(ids: [incumbent.root.id])
+
+        let diff = try await invoke(MCPWindowToolName.git, ["op": .string("diff"), "artifacts": .bool(true)])
+        let aliases = diff.objectValue?["primary_artifacts"]?.objectValue?["auto_selected"]?.arrayValue
+        let alias = try XCTUnwrap(aliases?.first?.stringValue, "\(diff)")
+        await fixture.files.releaseRootRetention(incumbent.retention)
+
+        let exactRoot = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
+        XCTAssertEqual(exactRoot, incumbent.root)
+        let visibleRoots = await fixture.files.rootRefs(scope: .visibleWorkspacePlusGitData)
+        XCTAssertFalse(visibleRoots.contains(incumbent.root))
+        let read = try await invoke(MCPWindowToolName.readFile, ["path": .string(alias)])
+        XCTAssertFalse(read.objectValue?["content"]?.stringValue?.isEmpty ?? true, "\(read)")
+
+        await retireVisibleHost(host)
+        let afterDrain = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
+        XCTAssertNil(afterDrain)
+    }
+
+    @MainActor
     func testRegisteredAskUserResolvesTimeoutForTheRequestingHost() async throws {
         var requests: [(timeout: TimeInterval, invoke: @MainActor () async throws -> Value)] = []
         for timeout in [127.0, 193.0] {
