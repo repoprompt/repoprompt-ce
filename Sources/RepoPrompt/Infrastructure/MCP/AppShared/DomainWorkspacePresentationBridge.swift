@@ -802,6 +802,9 @@ final class DomainWorkspacePresentationBridge {
         // Manager acceptance proves this canonical document belongs to the local edit lineage.
         // Preserve a newer local edit without treating an unrelated newer canonical snapshot as
         // its write baseline. Cached overlays remain subject to the same per-record witness.
+        if projectedDigests[workspaceID] != workspace.document.contentDigest {
+            WindowStatesManager.shared.publishCanonicalOversightMetadata([workspace])
+        }
         projectedModels[workspaceID] = model
         projectedDigests[workspaceID] = workspace.document.contentDigest
         projectedAdoptionGenerations[workspaceID] = generation
@@ -983,6 +986,9 @@ final class DomainWorkspacePresentationBridge {
         )
         guard case let .accepted(receipt) = result else { return result.rejection }
         guard isCurrentRun(runID) else { return nil }
+        WindowStatesManager.shared.publishCanonicalOversightMetadata(available.workspaces.filter {
+            projectedDigests[$0.document.workspaceID] != $0.document.contentDigest
+        })
         // Accepted chooser publication can synchronously adopt another model for the same digest.
         // Read each model and its witness together after those callbacks; never stamp an older
         // pre-application overlay with a newly observed owner generation.

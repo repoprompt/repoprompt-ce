@@ -178,6 +178,7 @@ enum WindowStateCompositionFactory {
                 stage = "validate composed host: \(failedChecks.joined(separator: ", "))"
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
+            if let current { _ = activation.acceptOversightMetadata(current) }
             return host
         } catch {
             let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }

@@ -94,7 +94,7 @@ extension AgentWorktreeIndicator {
         }
     }
 
-    private static func resolvedDisplayLabel(
+    fileprivate static func resolvedDisplayLabel(
         for summary: AgentSessionWorktreeBindingSummary,
         resolvedIdentity: WorktreeVisualIdentity
     ) -> String {
@@ -222,6 +222,14 @@ extension AgentWorktreeIndicator {
 /// worktree-path availability check.
 @MainActor
 enum AgentWorktreeIndicatorResolver {
+    /// The label does not depend on whether the checkout is available on disk.
+    static func label(for summary: AgentSessionWorktreeBindingSummary) -> String {
+        let identity = GlobalSettingsStore.shared.resolvedWorktreeVisualIdentity(
+            repositoryID: summary.repositoryID, worktreeID: summary.worktreeID, fallbackLabel: summary.visualLabel
+        )
+        return AgentWorktreeIndicator.resolvedDisplayLabel(for: summary, resolvedIdentity: identity)
+    }
+
     static func indicator(
         for summary: AgentSessionWorktreeBindingSummary,
         settings: GlobalSettingsStore? = nil,

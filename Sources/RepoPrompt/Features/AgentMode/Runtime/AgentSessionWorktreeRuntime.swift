@@ -450,7 +450,9 @@ final class AgentSessionWorktreeRuntime {
             try await revalidate()
             try Task.checkCancellation()
             guard !executionRootsChanged || !session.runState.isActive else { throw TransitionError.stale }
-            let previousLocation = presentation?.location(session)
+            let links = scope.linkExecution
+            let previousCanonicalLocation = links?.canonicalOversightLocationProjection(forTabID: session.tabID)
+            let previousLocation = previousCanonicalLocation == nil ? presentation?.location(session) : nil
             let publish: @MainActor () throws -> Void = {
                 try requireCurrent()
                 try Task.checkCancellation()
@@ -462,6 +464,12 @@ final class AgentSessionWorktreeRuntime {
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
             presentation?.bindingsChanged(session, previousLocation)
+            if let before = previousCanonicalLocation,
+               let after = links?.canonicalOversightLocationProjection(forTabID: session.tabID),
+               before.endpoint == after.endpoint, before.label != after.label
+            {
+                AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
+            }
             afterCommit?()
             if requiresAcknowledgedSave {
                 switch await saveOrigin() {
