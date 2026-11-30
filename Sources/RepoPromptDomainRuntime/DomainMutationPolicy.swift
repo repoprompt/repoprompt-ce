@@ -146,7 +146,7 @@ package enum DomainMutationPolicyError: Error, Equatable, LocalizedError, Custom
 
 package actor DomainMutationPolicyStore {
     private let persistence: DomainPersistenceCoordinator
-    private let identity: DomainRuntimeIdentity
+    let identity: DomainRuntimeIdentity
     private let profileIdentifier: String
     private var document: DomainMutationPolicyDocument
     private var documentDigest: String?

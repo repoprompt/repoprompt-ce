@@ -85,13 +85,20 @@ extension MCPHostRouteResources {
         let bindings = definitions.map { definition in
             MCPDomainToolBinding(definition: definition) { [weak self] args in
                 let name = definition.name
-                guard let self else { throw MCPFileToolAuthorityFailure.superseded }
+                func refuseSupersededOrigin() async throws -> Value {
+                    guard name == MCPWindowToolName.fileActions else { throw MCPFileToolAuthorityFailure.superseded }
+                    // Preserve the same pre-effect receipt when the route disappears before host dispatch.
+                    return try await MCPFileActionExecution.reply(args: args) { _, _, _, _, _, _ in
+                        throw MCPFileToolAuthorityFailure.superseded
+                    }
+                }
+                guard let self else { return try await refuseSupersededOrigin() }
                 let invocation = try MCPInvocationContextBridge.require(toolName: name, expectedWindowID: identity.routeID)
                 if let discovery = await discoveryRun(invocation.metadata) {
                     return try await discovery.execute(name: name, args: args, invocation: invocation)
                 }
                 if name == MCPWindowToolName.history { return try await history.execute(args: args) }
-                guard let origin = await canonicalHostInvocation(invocation.metadata) else { throw MCPFileToolAuthorityFailure.superseded }
+                guard let origin = await canonicalHostInvocation(invocation.metadata) else { return try await refuseSupersededOrigin() }
                 let host = origin.host
                 if fileTools.contains(name) {
                     guard let lease = await host.workspaceActivation?.catalogFileLease else { throw MCPFileToolAuthorityFailure.unavailable }
@@ -112,6 +119,8 @@ extension MCPHostRouteResources {
                     return try await host.executeHostOracle(name: name, args: args, invocation: invocation)
                 case .git:
                     return try await host.executeHostGit(args, invocation: invocation)
+                case .fileActions:
+                    return try await host.executeHostFileActions(args, invocation: invocation)
                 case .applyEdits:
                     return try await host.executeHostApplyEdits(args, invocation: invocation)
                 case .askUser:

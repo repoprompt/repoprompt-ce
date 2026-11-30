@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 @testable import RepoPromptApp
@@ -650,7 +651,7 @@ import XCTest
             witness: URL,
             transport: ControlledHostOracleTransport, parent: PersistentMCPTestEndpoint,
             invoke: @escaping @MainActor (String, [String: Value]) async throws -> Value
-        ) async throws {
+        ) async throws -> String {
             let global = GlobalSettingsStore.shared
             let prior = global.globalAgentModelsProfile()
             let originalBehavior = global.contextBuilderBehaviorSettings()
@@ -759,6 +760,10 @@ import XCTest
                         settings.prepareForWindowClose()
                         XCTAssertFalse(activation.isPresenterCurrent)
                         XCTAssertTrue(activation.owns(scope: host.scope, route: host.route))
+                        let catalog = try await child.client.listTools()
+                        let advertised = Set(catalog.tools.map(\.name))
+                        XCTAssertTrue(advertised.isSuperset(of: ["prompt", "workspace_context", "manage_selection"]))
+                        XCTAssertTrue(advertised.isDisjoint(with: ["file_actions", "context_builder", "ask_oracle"]))
                         let read = try await call("read_file", ["path": .string(witness.path)])
                         XCTAssertTrue(read.contains("savedHostNeedle"), read)
                         let tree = try await call("get_file_tree", ["type": .string("files")])
@@ -769,7 +774,7 @@ import XCTest
                         XCTAssertTrue(structure.contains("Witness.swift"), structure)
                         let git = try await call("git", ["op": .string("status"), "repo_root": .string(witness.deletingLastPathComponent().path)])
                         XCTAssertTrue(git.contains("main"), git)
-                        for (name, args): (String, [String: Value]) in [("ask_user", ["question": .string("Disabled"), "timeout_seconds": .int(1)]), ("prompt", ["op": .string("export")]), ("workspace_context", ["copy_preset": .string("manual")]), ("context_builder", [:]), ("ask_oracle", ["message": .string("nested")]), ("apply_edits", ["path": .string(witness.path), "search": .string("42"), "replace": .string("0")])] {
+                        for (name, args): (String, [String: Value]) in [("ask_user", ["question": .string("Disabled"), "timeout_seconds": .int(1)]), ("prompt", ["op": .string("export")]), ("workspace_context", ["copy_preset": .string("manual")]), ("file_actions", ["action": .string("delete"), "path": .string(witness.path)]), ("context_builder", [:]), ("ask_oracle", ["message": .string("nested")]), ("apply_edits", ["path": .string(witness.path), "search": .string("42"), "replace": .string("0")])] {
                             do {
                                 _ = try await call(name, args)
                                 XCTFail("Discovery invoked \(name)")
@@ -891,11 +896,13 @@ import XCTest
             global.setGlobalAgentModelsProfile(config, contextBuilderWriteIntent: .userInitiated)
             global.setMCPShowModelPresets(true, commit: false)
             global.setMCPTemporarilyDisablePresets(false, commit: false)
-            for mode: String? in [nil, "clarify", "question", "plan", "review"] {
+            var reviewExport: String?
+            for mode: String? in [nil, "clarify", "question", "review", "plan"] {
                 behavior.allowMCPClarifyingQuestions = mode == "clarify"
                 global.setContextBuilderBehaviorSettings(behavior, commit: false)
                 var args: [String: Value] = ["instructions": .string("Inspect Witness.swift")]
                 args["response_type"] = mode.map(Value.string)
+                if mode == "review" { args["export_response"] = .bool(true) }
                 if mode == "question" { args["oracle_preset"] = .string(single.id.uuidString) }
                 if mode == "plan" {
                     args["oracle_preset"] = .string(grouped.name)
@@ -955,11 +962,57 @@ import XCTest
                     XCTAssertFalse(log.objectValue?["messages"]?.arrayValue?.isEmpty ?? true)
                     let continuation = try await invoke("ask_oracle", ["chat_id": chatID, "message": .string("Continue this Context Builder conversation")])
                     XCTAssertEqual(continuation.objectValue?["chat_id"], chatID)
+                    if mode == "review" { reviewExport = try XCTUnwrap(fields["oracle_export_path"]?.stringValue) }
+                    if mode == "question" {
+                        _ = try await invoke("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path)])])
+                        let fresh = try await invoke("ask_oracle", ["message": .string("Independently investigate the finding"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])])
+                        XCTAssertNotEqual(try XCTUnwrap(fresh.objectValue?["chat_id"]), chatID)
+                        let synthesis = try XCTUnwrap(fresh.objectValue?["response"]?.stringValue)
+                        XCTAssertEqual(synthesis, "Witness.swift defines savedHostNeedle.")
+                        let report = witness.deletingLastPathComponent().appendingPathComponent("investigation.md")
+                        _ = try await invoke("file_actions", ["action": .string("create"), "path": .string(report.path), "content": .string("# Conclusions\n" + synthesis)])
+                        XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), "# Conclusions\n" + synthesis)
+                    }
                     if mode == "plan" {
                         XCTAssertEqual(response["oracle_results"]?.arrayValue?.count, 2)
                         let path = try XCTUnwrap(fields["oracle_export_path"])
                         let exported = try await invoke("read_file", ["path": path])
                         XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+                        let complete = try XCTUnwrap(exported.objectValue)
+                        XCTAssertEqual(complete["first_line"], .int(1))
+                        XCTAssertEqual(complete["last_line"], complete["total_lines"])
+                        let baseline = try XCTUnwrap(complete["content"]?.stringValue)
+                        let critique = try await invoke("ask_oracle", ["message": .string("Critique the proposed plan"), "attachments": .array([.object(["path": path])]), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])])
+                        let feedback = try XCTUnwrap(critique.objectValue?["response"]?.stringValue)
+                        XCTAssertTrue(feedback.contains("both Oracle recommendations"))
+                        let final = witness.deletingLastPathComponent().appendingPathComponent("plans/plan.md")
+                        let plan = baseline + "\n## Verification\n" + feedback
+                        _ = try await invoke("file_actions", ["action": .string("create"), "path": .string(final.path), "content": .string(plan), "if_exists": .string("overwrite")])
+                        let retained = try await invoke("read_file", ["path": .string(final.path)])
+                        XCTAssertEqual(retained.objectValue?["content"]?.stringValue, plan)
+                        let absolute = try XCTUnwrap(path.stringValue)
+                        XCTAssertTrue(absolute.hasPrefix(witness.deletingLastPathComponent().path + "/"))
+                        let lease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+                        let rootID = try XCTUnwrap(lease.roots.first?.id)
+                        let serviceValue = await lease.resources.files.fileSystemServiceForTesting(rootID: rootID)
+                        let service = try XCTUnwrap(serviceValue)
+                        let trashReceipt = OSAllocatedUnfairLock<URL?>(initialState: nil)
+                        defer { if let url = trashReceipt.withLock({ $0 }) { try? FileManager.default.removeItem(at: url) } }
+                        await service.setMoveItemToTrashIOForTesting { url in
+                            var trashed: NSURL?
+                            try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+                            let item = try XCTUnwrap(trashed) as URL
+                            trashReceipt.withLock { $0 = item }
+                            return item
+                        }
+                        let deleted = try await invoke("file_actions", ["action": .string("delete"), "path": path])
+                        XCTAssertEqual(deleted.objectValue?["mutation_state"], .string("applied"))
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: absolute))
+                        XCTAssertEqual(try String(contentsOf: final, encoding: .utf8), plan)
+                        XCTAssertTrue(try FileManager.default.fileExists(atPath: XCTUnwrap(trashReceipt.withLock { $0 }).path))
+                        await service.setMoveItemToTrashIOForTesting(nil)
+                        let selected = try await invoke("manage_selection", ["op": .string("get"), "path_display": .string("full")])
+                        XCTAssertFalse(try XCTUnwrap(selected.objectValue?["files"]?.arrayValue).contains { $0.objectValue?["path"] == path })
                     }
                 } else {
                     XCTAssertNil(fields["plan"])
@@ -1038,6 +1091,7 @@ import XCTest
                 XCTFail("Review accepted an obsolete selection revision")
             } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
             _ = try await invoke("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path)])])
+            return try XCTUnwrap(reviewExport)
         }
     }
 #endif

@@ -10,7 +10,7 @@ import RepoPromptInstrumentation
 @testable import RepoPromptMCPServer
 import RepoPromptRemoteProtocol
 import RepoPromptSettingsCore
-import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContext
 import XCTest
 
 private actor AutoWakeCatalogAuthorityGate {
@@ -1953,6 +1953,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: true, heldTool: .fileEdit)
     }
 
+    func testLastWindowCloseDuringFileActionKeepsOriginatingRootAndSelection() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, heldTool: .fileAction)
+    }
+
+    func testWorkspaceSwitchDuringFileActionKeepsOriginatingRootAndSelection() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: true, heldTool: .fileAction)
+    }
+
     func testLastWindowCloseKeepsOriginatingOracleAndHistory() async throws {
         try await runVisibleLifetimeWitness(switchWorkspace: false, heldTool: .oracle)
     }
@@ -1962,7 +1970,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     private enum VisibleHeldTool: Equatable {
-        case question, fileEdit, oracle
+        case question, fileEdit, fileAction, oracle
 
         static let uneditedSource = "func visibleHostWitness() -> Int { 42 }\n"
         static let editedSource = "func visibleHostWitness() -> Int { 43 }\n"
@@ -2195,7 +2203,11 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             otherRoot = try gitFixture.makeRepository(named: "other-root", files: ["Witness.swift": VisibleHeldTool.uneditedSource])
         } else {
             root = directory.appendingPathComponent("original-root")
-            otherRoot = nil
+            if heldTool == .fileAction {
+                let other = directory.appendingPathComponent("other-root")
+                try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+                otherRoot = other
+            } else { otherRoot = nil }
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         }
         let runtime = MCPDomainRuntime(configuration: .init(
@@ -2715,6 +2727,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(try XCTUnwrap(saved?.transcript).turns.compactMap { $0.request?.text }, [prompt])
 
             incoming = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+            await incoming.workspaceManager.awaitInitialized()
             try await activateVisibleLifetimeWorkspace(workspace, in: incoming)
         }
         let routed = await incoming.navigateAgentDeepLinkTab(tab.id, sessionID: sessionID, workspaceID: workspace.id)
@@ -2799,6 +2812,38 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 let history = try await invoke("oracle_chat_log", ["chat_id": XCTUnwrap(result.objectValue?["chat_id"])])
                 XCTAssertEqual(history.objectValue?["context_id"], .string(session.tabID.uuidString))
                 XCTAssertEqual(history.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"], .string("Workspace A"))
+            }
+        }
+        if heldTool == .fileAction {
+            let lease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+            let rootID = try XCTUnwrap(lease.roots.first?.id)
+            let loaded = await lease.resources.files.fileSystemServiceForTesting(rootID: rootID)
+            let service = try XCTUnwrap(loaded)
+            let gate = AutoWakeCatalogAuthorityGate()
+            let entered = expectation(description: "file action admitted on the original root")
+            await service.setMutationIOWillBeginHandlerForTesting { operation in
+                guard operation == .create else { return }
+                entered.fulfill()
+                _ = await gate.requirement()
+            }
+            let path = root.appendingPathComponent("scaffold.md").path
+            let task = Task { try await invoke("file_actions", ["action": .string("create"), "path": .string(path), "content": .string("workspace A")]) }
+            addTeardownBlock {
+                await gate.open()
+                await service.setMutationIOWillBeginHandlerForTesting(nil)
+                _ = await task.result
+            }
+            await fulfillment(of: [entered], timeout: 10)
+            return {
+                XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
+                await gate.open()
+                let result = try await task.value
+                XCTAssertEqual(result.objectValue?["mutation_state"], .string("applied"))
+                XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "workspace A")
+                let other = try XCTUnwrap(otherRoot).appendingPathComponent("scaffold.md")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: other.path))
+                let selected = try await invoke("manage_selection", ["op": .string("get"), "path_display": .string("full")])
+                XCTAssertTrue(try XCTUnwrap(selected.objectValue?["files"]?.arrayValue).contains { $0.objectValue?["path"] == .string(path) })
             }
         }
         if heldTool == .fileEdit {

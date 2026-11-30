@@ -452,7 +452,7 @@ package actor FileSystemService {
         package var createFileFallbackPOSIXFailureAfterOpenForTesting: (@Sendable (String) -> Int32)?
 
         /// Test-only replacement for the real Finder Trash operation.
-        package var moveItemToTrashIOForTesting: (@Sendable (URL) throws -> Void)?
+        package var moveItemToTrashIOForTesting: (@Sendable (URL) throws -> URL?)?
 
         package enum WatcherActivationFailurePoint {
             case streamCreation
@@ -757,7 +757,7 @@ package actor FileSystemService {
             createFileFallbackPOSIXFailureAfterOpenForTesting = handler
         }
 
-        package func setMoveItemToTrashIOForTesting(_ operation: (@Sendable (URL) throws -> Void)?) {
+        package func setMoveItemToTrashIOForTesting(_ operation: (@Sendable (URL) throws -> URL?)?) {
             moveItemToTrashIOForTesting = operation
         }
 

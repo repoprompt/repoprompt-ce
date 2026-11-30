@@ -6,6 +6,7 @@ enum MCPIndependentHostCapabilities {
         case git
         case askOracle = "ask_oracle"
         case oracleChatLog = "oracle_chat_log"
+        case fileActions = "file_actions"
         case applyEdits = "apply_edits"
         case askUser = "ask_user"
         case agentSelf = "self_compact"
@@ -28,7 +29,10 @@ enum MCPIndependentHostCapabilities {
     static let fileTools = MCPFileReadResources.contentToolNames.union(MCPFileReadResources.toolNames)
     static let independentRouteToolSupport = MCPRouteToolSupport.restricted(
         supportedToolNames: hostTools.union(fileTools).union([MCPWindowToolName.history]),
-        projections: [HostTool.agentManage.rawValue: .init(operations: Set(HostAgentManageOperation.allCases.map(\.rawValue)), allowedParameters: ["op", "roles_only"])],
+        projections: [
+            HostTool.fileActions.rawValue: .init(operations: ["create", "move", "delete"]),
+            HostTool.agentManage.rawValue: .init(operations: Set(HostAgentManageOperation.allCases.map(\.rawValue)), allowedParameters: ["op", "roles_only"])
+        ],
         contextBuilderCapabilities: .init(responseTypes: [.clarify, .plan, .question, .review], supportsExport: true)
     )
 }

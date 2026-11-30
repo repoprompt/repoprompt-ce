@@ -2255,6 +2255,26 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         if case .available = availability(.explore, parented: false, controlled: true) { XCTFail("Explore has no external-control exception") }
     }
 
+    func testIndependentWorkflowPromptsKeepFileHousekeepingWithoutSessionManagement() {
+        let support = MCPIndependentHostCapabilities.independentRouteToolSupport
+        for workflow in AgentWorkflow.allCases {
+            let rendered = workflow.definition.wrapUserText("Task", housekeeping: support.workflowHousekeeping(enabled: true))
+            XCTAssertFalse(rendered.contains("cleanup_sessions"), workflow.rawValue)
+            XCTAssertFalse(rendered.contains("agent_manage list_sessions"), workflow.rawValue)
+            if [.deepPlan, .orchestrate, .optimize].contains(workflow) {
+                XCTAssertTrue(rendered.contains("file_actions.delete"), workflow.rawValue)
+                XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("cleanup_sessions"))
+            }
+            if workflow == .investigate {
+                XCTAssertTrue(rendered.contains("if its route offers `agent_explore`. Otherwise it performs those checks itself."))
+            }
+            if workflow == .optimize {
+                XCTAssertFalse(rendered.contains("Same session-cleanup hygiene as Phase 3."))
+                XCTAssertTrue(workflow.definition.wrapUserText("Task").contains("Same session-cleanup hygiene as Phase 3."))
+            }
+        }
+    }
+
     func testWorkflowAvailabilityUsesDeclaredCapabilities() {
         let expected: [AgentWorkflow: [AgentWorkflow.Requirement]] = [
             .deepPlan: [.contextBuilder([.plan], export: true), .fileActions(["create", "delete"]), .agentRun(["start", "wait"]), .askUser, .readFile],
@@ -2294,23 +2314,14 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         for builtin in AgentWorkflow.allCases {
             XCTAssertEqual(builtin.requirements, expected[builtin])
             XCTAssertEqual(AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: .unrestricted, disabledToolNames: [], isMCPEnabled: true), .available)
-            let expectedOnPR3: AgentWorkflowAvailability = switch builtin {
-            case .deepPlan: .unavailable(.missingRouteCapabilities(["file_actions"]))
-            case .oracleExport: .unavailable(.missingRouteCapabilities(["prompt"]))
-            default: .available
-            }
+            let missingPrompt = AgentWorkflowAvailability.unavailable(.missingRouteCapabilities(["prompt"]))
             XCTAssertEqual(
                 AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: support, disabledToolNames: [], isMCPEnabled: true),
-                expectedOnPR3
+                builtin == .oracleExport ? missingPrompt : .available
             )
-            let expectedWhenBuilderDisabled: AgentWorkflowAvailability = switch builtin {
-            case .deepPlan: .unavailable(.missingRouteCapabilities(["file_actions"]))
-            case .oracleExport: .unavailable(.missingRouteCapabilities(["prompt"]))
-            default: .unavailable(.disabledTools(["context_builder"]))
-            }
             XCTAssertEqual(
                 AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: support, disabledToolNames: ["context_builder"], isMCPEnabled: true),
-                expectedWhenBuilderDisabled
+                builtin == .oracleExport ? missingPrompt : .unavailable(.disabledTools(["context_builder"]))
             )
             XCTAssertEqual(
                 AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: .unrestricted, disabledToolNames: ["context_builder"], isMCPEnabled: true),
@@ -2331,23 +2342,25 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         let hosted = AgentWorkflow.orchestrate.definition.wrapUserText("Task", housekeeping: support)
         XCTAssertFalse(hosted.contains("agent_manage list_sessions"))
         XCTAssertFalse(hosted.contains("cleanup_sessions"))
-        XCTAssertFalse(hosted.contains("file_actions.delete"))
+        XCTAssertTrue(hosted.contains("file_actions.delete"))
         XCTAssertTrue(hosted.contains("do not replay the mutation"))
 
         for enabled in [false, true] {
             for sessions in [false, true] {
                 for files in [false, true] {
-                    let text = RepoPromptWorkflowPrompts.render(
-                        id: .orchestrate,
-                        variant: .agent,
-                        housekeeping: .init(enabled: enabled, sessionCleanupAvailable: sessions, fileDeletionAvailable: files)
-                    )
-                    XCTAssertEqual(text.contains("Before a paid agent or Oracle call"), enabled)
-                    XCTAssertEqual(text.contains("do not replay the mutation"), enabled)
-                    XCTAssertEqual(text.contains("stop retrying"), enabled)
-                    XCTAssertEqual(text.contains("agent_manage list_sessions"), enabled && sessions)
-                    XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
-                    XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
+                    for id: RepoPromptWorkflowID in [.orchestrate, .optimize] {
+                        let text = RepoPromptWorkflowPrompts.render(
+                            id: id,
+                            variant: .agent,
+                            housekeeping: .init(enabled: enabled, sessionCleanupAvailable: sessions, fileDeletionAvailable: files)
+                        )
+                        XCTAssertEqual(text.contains("Before a paid agent or Oracle call"), enabled)
+                        XCTAssertEqual(text.contains("do not replay the mutation"), enabled)
+                        XCTAssertEqual(text.contains("stop retrying"), enabled)
+                        XCTAssertEqual(text.contains("agent_manage list_sessions"), enabled && sessions)
+                        XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
+                        XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
+                    }
                 }
             }
         }

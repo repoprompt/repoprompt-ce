@@ -122,6 +122,10 @@ package struct MCPDomainProtectedMutationToolProvider {
         }
     }
 
+    package static func fileActionCancellationWarning(operationID: String) -> String {
+        "Reply delivery was cancelled after the durable mutation. Inspect the filesystem and use operation ID \(operationID) only to correlate this result; do not blindly replay."
+    }
+
     package static func isProtectedFamily(_ toolName: String) -> Bool {
         [
             "manage_selection", "prompt", "workspace_context", "bind_context", "manage_workspaces",
@@ -163,7 +167,7 @@ package struct MCPDomainProtectedMutationToolProvider {
                 "select_tab", "create_tab", "close_tab"
             ].contains(action) ? .init(toolName: toolName, action: action) : nil
         case "file_actions":
-            let action = arguments["action"]?.stringValue ?? ""
+            let action = arguments["action"]?.stringValue?.lowercased() ?? ""
             return action.isEmpty ? nil : .init(toolName: toolName, action: action)
         case "apply_edits":
             let action = if arguments["rewrite"] != nil {
@@ -203,7 +207,6 @@ package struct MCPDomainProtectedMutationToolProvider {
         policyStore: DomainMutationPolicyStore,
         journal: DomainMutationJournal
     ) async throws -> Value {
-        let effectiveArguments = arguments
         let suppliedOperationID = arguments["operation_id"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // Public operation_id is correlation-only. Journal ownership is keyed exclusively by
@@ -225,7 +228,7 @@ package struct MCPDomainProtectedMutationToolProvider {
                 workspaceID: securityContext.workspaceID,
                 canonicalRoots: Self.canonicalRoots(
                     operation: operation,
-                    arguments: effectiveArguments,
+                    arguments: arguments,
                     securityContext: securityContext,
                     includeAuthoritativeRoots: false
                 )
@@ -233,7 +236,7 @@ package struct MCPDomainProtectedMutationToolProvider {
             try Task.checkCancellation()
             fingerprint = try mutationFingerprint(
                 operation: operation,
-                arguments: effectiveArguments,
+                arguments: arguments,
                 workspaceID: securityContext.workspaceID,
                 pathFence: nil
             )
@@ -293,17 +296,29 @@ package struct MCPDomainProtectedMutationToolProvider {
                 }
             )
             do {
-                let result = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
-                    try await binding(effectiveArguments)
+                var result = try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+                    var backendArguments = arguments
+                    if operation.toolName == "file_actions" { backendArguments["operation_id"] = .string(operationID) }
+                    return try await binding(backendArguments)
                 }
                 let didBeginCommit = await commitState.hasBegunCommit()
                 if Task.isCancelled, didBeginCommit {
-                    try await finishIndeterminateAfterCommitAndThrow(
-                        journal: journal,
-                        ticket: ticket,
-                        operationID: operationID,
-                        underlyingError: CancellationError()
-                    )
+                    if operation.toolName == "file_actions", case var .object(reply) = result,
+                       reply["status"] == .string("ok"), reply["mutation_state"] == .string("applied") {
+                        let warning = fileActionCancellationWarning(operationID: operationID)
+                        let existing = reply["warning"]?.stringValue ?? ""
+                        if !existing.contains(warning) {
+                            reply["warning"] = .string(existing.isEmpty ? warning : existing + " " + warning)
+                        }
+                        result = .object(reply)
+                    } else {
+                        try await finishIndeterminateAfterCommitAndThrow(
+                            journal: journal,
+                            ticket: ticket,
+                            operationID: operationID,
+                            underlyingError: CancellationError()
+                        )
+                    }
                 }
                 try await detachedFinishApplied(journal: journal, ticket: ticket, result: result)
                 MCPDomainProtectedMutationSettlementContext.report(.applied, operationID: operationID)
@@ -323,6 +338,7 @@ package struct MCPDomainProtectedMutationToolProvider {
                         "No backend effects occurred, but durable refusal settlement could not be confirmed. Inspect operation ID \(operationID) before retrying."
                     )
                 }
+                if let reply = refusal.reply { return try reply() }
                 throw refusal.underlying
             } catch {
                 let didBeginCommit = await commitState.hasBegunCommit()
@@ -530,7 +546,7 @@ private actor DomainMutationPhysicalAdmissionState {
     ) async throws {
         try Task.checkCancellation()
         guard !paths.isEmpty else { throw DomainMutationPathFenceError.scopeUnavailable }
-        guard Self.supportsPhysicalCapability(operation)
+        guard supportsPhysicalCapability(operation)
             || Self.supportsPathFenceOnly(operation)
             || !requiresPhysicalAdmission
         else {
@@ -566,7 +582,7 @@ private actor DomainMutationPhysicalAdmissionState {
             authorizedRoots: physicalRoots
         )
         let combinedFence = Self.combinedPathFence(pathFence, fence)
-        let capability: DomainMutationPhysicalCapability? = if Self.supportsPhysicalCapability(operation) {
+        let capability: DomainMutationPhysicalCapability? = if supportsPhysicalCapability(operation) {
             try DomainMutationPhysicalCapability.open(snapshot: combinedFence)
         } else {
             nil
@@ -625,10 +641,10 @@ private actor DomainMutationPhysicalAdmissionState {
         operation.toolName == "manage_worktree"
     }
 
-    private static func supportsPhysicalCapability(_ operation: DomainProtectedMutationOperation) -> Bool {
+    private func supportsPhysicalCapability(_ operation: DomainProtectedMutationOperation) -> Bool {
         switch operation.toolName {
         case "file_actions":
-            ["create", "move", "rename"].contains(operation.action)
+            ["create", "move", "rename"].contains(operation.action) || (operation.action == "delete" && policyStore.identity.mode == .app)
         case "apply_edits":
             true
         case "prompt", "workspace_context":

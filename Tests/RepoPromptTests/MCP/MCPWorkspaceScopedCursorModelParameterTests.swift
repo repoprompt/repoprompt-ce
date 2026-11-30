@@ -893,7 +893,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         let catalog = try await makeManageService(window: window).execute(args: ["op": .string("list_workflows")])
         let workflows = try XCTUnwrap(catalog.objectValue?["workflows"]?.arrayValue)
         let expectedWorkflowIDs = Set(AgentWorkflowStore.shared.allWorkflows.filter {
-            $0.builtInWorkflow != .deepPlan && $0.builtInWorkflow != .oracleExport
+            $0.builtInWorkflow != .oracleExport
         }.map(\.id))
         XCTAssertEqual(Set(workflows.compactMap { $0.objectValue?["id"]?.stringValue }), expectedWorkflowIDs)
         let vm = window.agentModeViewModel

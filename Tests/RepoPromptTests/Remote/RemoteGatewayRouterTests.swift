@@ -1394,7 +1394,7 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         XCTAssertTrue(upload.accepted)
         let catalog = await DesktopRemoteCatalogService(agentModes: [agentMode]).remoteCatalog()
         let expectedWorkflowIDs = Set(AgentWorkflowStore.shared.allWorkflows.filter {
-            $0.builtInWorkflow != .deepPlan && $0.builtInWorkflow != .oracleExport
+            $0.builtInWorkflow != .oracleExport
         }.map(\.id))
         XCTAssertEqual(Set(catalog.workflows.map(\.id)), expectedWorkflowIDs)
         let priorSessions = Set(agentMode.sessions.keys)
