@@ -2146,6 +2146,39 @@ final class AgentTabSession: ObservableObject {
         return restorationAdmissionFailureMessage ?? pendingHandoff.executionLocationFailure
     }
 
+    enum LocalConversationOrigin: Equatable {
+        case unbound
+        case foregroundDraft
+        case createdBinding
+    }
+
+    private var unboundConversationOrigin: LocalConversationOrigin?
+
+    /// New Session opens a draft that the first accepted input binds in place.
+    var isUnsentForegroundComposer: Bool {
+        unboundConversationOrigin == .foregroundDraft
+    }
+
+    func initializeUnboundConversation(isForegroundDraft: Bool = false) {
+        precondition(currentRestorationBindingToken == nil)
+        unboundConversationOrigin = isForegroundDraft ? .foregroundDraft : .unbound
+        hasLoadedPersistedState = true
+    }
+
+    /// Creation provenance for the current binding survives the first configured save.
+    var localConversationOrigin: LocalConversationOrigin? {
+        switch qualifiedRestorationReadiness {
+        case .unbound: unboundConversationOrigin
+        case .creating, .authoritative(_, .freshBindingDurablyCreated): .createdBinding
+        case .pending, .interrupted, .authoritative, .terminal: nil
+        }
+    }
+
+    var isComposerStartPending: Bool {
+        guard let receipt = composerStartCancellation else { return false }
+        return !receipt.isWithdrawn && !receipt.isFinalized
+    }
+
     var creationState: AgentSessionRestorationReadiness.CreationState? {
         qualifiedRestorationReadiness.creationState
     }

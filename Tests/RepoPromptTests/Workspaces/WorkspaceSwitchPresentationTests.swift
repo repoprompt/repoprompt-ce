@@ -6,6 +6,29 @@ import XCTest
 
 @MainActor
 final class WorkspaceSwitchPresentationTests: XCTestCase {
+    func testValidFolderAliasAndMissingWorkspaceDocumentUseFreshEvidence() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Workspace-opening-\(UUID())")
+        let folder = root.appendingPathComponent("Folder")
+        let alias = root.appendingPathComponent("Alias")
+        let document = root.appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: folder)
+        try Data("{}".utf8).write(to: document)
+        let target = WorkspaceOpeningAvailability.Target(folders: [alias.path], document: document)
+
+        let available = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(available, .available)
+        try FileManager.default.removeItem(at: folder)
+        let folderRemoved = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(folderRemoved, .foldersUnavailable)
+
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.removeItem(at: document)
+        let documentRemoved = try await WorkspaceOpeningAvailability.inspect(target)
+        XCTAssertEqual(documentRemoved, .documentUnavailable)
+    }
+
     func testConfirmationDistinguishesRetainedAgentExecutionFromCancelledChat() {
         let confirmation = WorkspaceSwitchConfirmation(
             targetWorkspaceName: "Other",

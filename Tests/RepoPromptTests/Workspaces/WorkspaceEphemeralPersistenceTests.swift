@@ -443,15 +443,15 @@ import XCTest
         }
 
         func testLibraryRecencyIgnoresBackgroundSavesAndGroupsTemporaryWork() throws {
-            let manager = makeManager(windowID: -799)
             let recent = WorkspaceModel(dateModified: .distantPast, name: "Recent project", repoPaths: ["/projects/recent"], lastUsed: Date(timeIntervalSince1970: 200))
             let background = WorkspaceModel(dateModified: .distantFuture, name: "Background save", repoPaths: ["/projects/background"], lastUsed: Date(timeIntervalSince1970: 100))
             let automation = WorkspaceModel(name: "Agent review", repoPaths: ["/projects/recent"], isSavedWorkspace: false)
             let scratch = WorkspaceModel(name: "Old scratch", repoPaths: ["/tmp/review-checkout"])
             let deliberatelySaved = WorkspaceModel(name: "Saved scratch", repoPaths: ["/tmp/my-project"], lastUsed: .distantPast, isSavedWorkspace: true)
-            manager.workspaces = [background, automation, scratch, deliberatelySaved, recent]
-            XCTAssertEqual(manager.workspacesForMenu().map(\.id), [recent.id, background.id, deliberatelySaved.id])
-            XCTAssertEqual(Set(manager.workspacesForMenu(.init(includeTemporary: true)).map(\.id)), Set(manager.workspaces.map(\.id)))
+            let workspaces = [background, automation, scratch, deliberatelySaved, recent]
+            XCTAssertEqual(WorkspaceMenuPolicy.items(in: workspaces).map(\.id), [recent.id, background.id, deliberatelySaved.id])
+            let allItems = WorkspaceMenuPolicy.items(in: workspaces, query: .init(includeTemporary: true))
+            XCTAssertEqual(Set(allItems.map(\.id)), Set(workspaces.map(\.id)))
             let decoded = try JSONDecoder().decode(WorkspaceModel.self, from: JSONEncoder().encode(deliberatelySaved))
             XCTAssertEqual(decoded.isSavedWorkspace, true)
             XCTAssertFalse(decoded.isTemporaryWorkspace)

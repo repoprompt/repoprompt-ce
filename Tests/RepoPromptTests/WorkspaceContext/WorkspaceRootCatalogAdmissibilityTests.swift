@@ -1493,11 +1493,11 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.id), [sentinel.id], "Double-cancelled flight must not leave an unretained root loaded")
     }
 
-    func testRetainVisibleFileResourcesFailurePrunesUnretainedDeferredRoots() async throws {
+    func testConversationOnlyFallbackPrunesUnretainedDeferredRoots() async throws {
         let storageRoot = try directory()
         let rootA = try directory()
-        let invalidRootB = storageRoot.appendingPathComponent("not-a-directory.txt")
-        try "file".write(to: invalidRootB, atomically: true, encoding: .utf8)
+        let rootB = storageRoot.appendingPathComponent("second-root")
+        try FileManager.default.createDirectory(at: rootB, withIntermediateDirectories: true)
         let canonicalA = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(rootA.path))
 
         let runtime = MCPDomainRuntime(configuration: .init(
@@ -1515,7 +1515,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -910)
         let workspace = WorkspaceModel(
             name: "AbandonedAdoption",
-            repoPaths: [rootA.path, invalidRootB.path]
+            repoPaths: [rootA.path, rootB.path]
         )
         let workspaceURL = storageRoot.appendingPathComponent("workspace.json")
         let created = try await authority.create(workspace, fileURL: workspaceURL)
@@ -1548,6 +1548,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             resources: .init(files: store, contexts: runtime.contextStore),
             settings: settingsLease
         )
+        addTeardownBlock { await activation.release() }
 
         // Have a presentation load start for rootA and depart before rootA commits, while activation joins rootA.
         let gate = InFlightRootLoadGate()
@@ -1578,7 +1579,7 @@ final class WorkspaceRootRetentionTests: XCTestCase {
         await gate.waitUntilEntered()
 
         let retainTask = Task { @MainActor in
-            try await activation.retainVisibleFileResources(fileSystemSettings: snapshot)
+            try await activation.prepareVisibleWorkspace(fileSystemSettings: snapshot)
         }
         await waiterBarrier.waitUntil(owning: 1, shared: 1)
 
@@ -1590,16 +1591,16 @@ final class WorkspaceRootRetentionTests: XCTestCase {
             // Expected.
         }
 
+        // The acquisition started with both directories available. Break the second
+        // root while the first one is still being delivered to the Agent host.
+        try FileManager.default.removeItem(at: rootB)
+        try "file".write(to: rootB, atomically: true, encoding: .utf8)
         await gate.release()
-        do {
-            _ = try await retainTask.value
-            XCTFail("retainVisibleFileResources must fail when second root is not a directory")
-        } catch {
-            // Expected: invalidRootB fails after rootA was loaded as a deferred presentation root.
-        }
-
+        let lease = try await retainTask.value
+        XCTAssertFalse(lease.fileAccess.permitsWorkspaceFiles)
+        XCTAssertTrue(lease.roots.isEmpty, "A partially acquired workspace grants only conversation access")
         let remainingRoots = await store.rootRefs()
-        XCTAssertTrue(remainingRoots.isEmpty, "Failed retainVisibleFileResources must prune unretained deferred rootA")
+        XCTAssertTrue(remainingRoots.isEmpty, "Conversation-only fallback must release the deferred root")
     }
 
     func testProvisionalPublicationBeforeObserveRepositoryExcludesRejectsPrematureRetentionAndJoinsActiveFlight() async throws {

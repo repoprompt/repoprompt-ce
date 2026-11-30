@@ -130,6 +130,43 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testMissingProjectRootDoesNotPreventAgentWorkspaceActivation() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture { root in
+            [root.path, root.appendingPathComponent("removed-directory").path]
+        }
+        let loaded = try await fixture.files.loadRoot(
+            path: fixture.root.path, fileSystemSettings: fixture.settingsStore.fileSystemSettingsSnapshot()
+        )
+        addTeardownBlock { await fixture.files.unloadRoot(id: loaded.id) }
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, lease in
+            try await self.installTestVisibleExecution(
+                host, roots: lease, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let activation = try XCTUnwrap(host.workspaceActivation)
+        let lease = try XCTUnwrap(activation.workspaceLease)
+        XCTAssertNil(activation.catalogFileLease)
+        XCTAssertTrue(lease.projectPaths.isEmpty)
+        XCTAssertTrue(lease.roots.isEmpty)
+        XCTAssertTrue(host.route.hasCurrentModelCatalogRoute)
+        let directory = try XCTUnwrap(lease.executionDirectory(for: []))
+        XCTAssertNotEqual(directory, fixture.root.path)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+        let current = await lease.isCurrent()
+        XCTAssertTrue(current)
+
+        await retireVisibleHost(host)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory))
+    }
+
+    @MainActor
     func testPrepareVisibleAgentHostSucceedsWhenReadOverlayExistsAndKeepsCanonicalRunRouting() async throws {
         let fixture = try await makeVisibleHostPreparationFixture()
         let canonicalBeforeValue = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspace.id)
@@ -945,14 +982,13 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertEqual(preparedRoot, canonicalRoot)
 
         let activation = try XCTUnwrap(host.workspaceActivation)
-        let rootIDs = try await activation.loadedRootIDs(for: command, route: host.route)
-        let startupResources = try await host.captureStartupResources(for: command, rootIDs: rootIDs)
+        let startupResources = try await host.captureStartupResources(for: command)
         XCTAssertEqual(startupResources.workspacePaths, [canonicalRoot])
         let launchInput = try await startupResources.captureProviderLaunchInput(for: command)
         XCTAssertEqual(try launchInput.claudeWorkspacePath(for: session), canonicalRoot)
         XCTAssertEqual(try launchInput.codexWorkspacePaths(for: session), .uniform(canonicalRoot))
 
-        let initialInput = try await activation.captureInput(command: command, rootIDs: rootIDs, route: host.route)
+        let initialInput = try await activation.captureInput(command: command, route: host.route)
         XCTAssertEqual(initialInput.workspace.workspacePaths, [canonicalRoot])
 
         let worktreeAdmission = try await activation.captureWorktreeAdmission(command: command, route: host.route)
@@ -1147,7 +1183,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         settings: GlobalSettingsStore,
         service: MCPService
     ) async throws {
-        guard let activation = host.workspaceActivation, activation.catalogFileLease === roots,
+        guard let activation = host.workspaceActivation, activation.workspaceLease === roots,
               let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: roots.snapshot.document.documentBytes)
         else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         let storage = AgentSessionStorageInputs(

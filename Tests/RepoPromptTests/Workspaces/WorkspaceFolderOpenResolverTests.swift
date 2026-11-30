@@ -1,6 +1,5 @@
 import Foundation
 @testable import RepoPromptApp
-import RepoPromptSettingsCore
 import XCTest
 
 final class WorkspaceFolderOpenResolverTests: XCTestCase {
@@ -129,8 +128,7 @@ final class WorkspaceFolderOpenResolverTests: XCTestCase {
         )
     }
 
-    @MainActor
-    func testMenuOrderingUsesLibraryRecencyIndependentlyOfModificationTime() async {
+    func testMenuOrderingUsesLibraryRecencyIndependentlyOfModificationTime() {
         var fixtures = [
             makeWorkspace(id: 4, name: "beta", paths: ["/tmp/four"], modified: 10),
             makeWorkspace(id: 2, name: "alpha", paths: ["/tmp/two"], modified: 10),
@@ -141,11 +139,9 @@ final class WorkspaceFolderOpenResolverTests: XCTestCase {
             fixtures[index].isSavedWorkspace = true
         }
         fixtures[0].lastUsed = Date(timeIntervalSince1970: 30)
-        let manager = makeComposition().workspaceManager
-        await manager.awaitInitialized()
-        manager.workspaces = fixtures
 
-        XCTAssertEqual(ids(manager.workspacesForMenu()), [fixtures[0].id, fixtures[1].id, fixtures[2].id, fixtures[3].id])
+        let menu = WorkspaceMenuPolicy.items(in: fixtures)
+        XCTAssertEqual(ids(menu), [fixtures[0].id, fixtures[1].id, fixtures[2].id, fixtures[3].id])
     }
 
     private func ids(_ workspaces: [WorkspaceModel]) -> [UUID] {
@@ -173,18 +169,6 @@ final class WorkspaceFolderOpenResolverTests: XCTestCase {
             ephemeralFlag: ephemeral,
             isHiddenInMenus: hidden,
             consolidatedIntoWorkspaceID: consolidatedIntoWorkspaceID
-        )
-    }
-
-    @MainActor
-    private func makeComposition() -> WindowStateComposition {
-        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
-        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
-        return WindowStateCompositionFactory.make(
-            windowID: -1200 - Int.random(in: 1 ... 99),
-            deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
         )
     }
 }

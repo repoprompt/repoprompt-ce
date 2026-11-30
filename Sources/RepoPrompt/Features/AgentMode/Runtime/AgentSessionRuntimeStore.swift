@@ -436,6 +436,7 @@ final class AgentSessionRuntimeStore {
 
         let usage = AgentSessionUsageRuntime()
         lazy var turnTiming = AgentSessionTurnTimingRuntime(presentation: presentation)
+        let messageDelivery = AgentSessionMessageDelivery()
         lazy var submissions = AgentSessionComposerSubmitRuntime(scope: self)
         private var interactionRuntime: AgentSessionInteractionRuntime?
 
@@ -529,7 +530,7 @@ final class AgentSessionRuntimeStore {
             !saveQueue.inFlightSessionIDs.isEmpty || attachments.hasPendingRetention
                 || worktrees.pendingTransitions != 0 || continuation.hasPendingStarts
                 || installedInteractions?.hasPendingEffects == true || !sessionDeletionDrains.isEmpty
-                || linkExecution?.pendingInputEffects.isEmpty == false
+                || messageDelivery.hasPending()
                 || linkExecution?.pendingSendEffects.isEmpty == false
                 || linkExecution?.pendingStopEffects.isEmpty == false
                 || linkExecution?.pendingSelfCompactEffects.isEmpty == false
