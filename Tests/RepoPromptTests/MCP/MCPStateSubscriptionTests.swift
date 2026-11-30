@@ -2629,6 +2629,7 @@ final class MCPIndependentRouteToolExecutionTests: XCTestCase {
         let binder = route.makeToolBinder(
             service: service, validateInvocation: validateInvocation, independentHostTools: Self.hostTools,
             captureIndependentOrigin: { _ in origin },
+            captureIndependentWaitInput: { AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: $0) },
             windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
         )
         let bindings = try MCPAppToolGroup.orderedToolNames.map { name in

@@ -12,6 +12,7 @@ extension MCPHostRouteResources {
         independentFileReads: Set<String> = [],
         independentHostTools: Set<String> = [],
         captureIndependentOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)? = nil,
+        captureIndependentWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)? = nil,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool
     ) -> MCPAppToolBinder {
         MCPAppToolBinder(windowID: identity.routeID) { [self] name, freshness, arguments, implementation in
@@ -19,6 +20,7 @@ extension MCPHostRouteResources {
                 service: service, name: name, freshness: freshness, arguments: arguments,
                 validateInvocation: validateInvocation, independentFileReads: independentFileReads,
                 independentHostTools: independentHostTools, captureIndependentOrigin: captureIndependentOrigin,
+                captureIndependentWaitInput: captureIndependentWaitInput,
                 windowExecution: windowExecution, implementation: implementation
             )
         }
@@ -29,6 +31,7 @@ extension MCPHostRouteResources {
         arguments: [String: Value], validateInvocation: @escaping MCPToolInvocationValidator,
         independentFileReads: Set<String>, independentHostTools: Set<String>,
         captureIndependentOrigin: (@MainActor (ToolInvocationContext) -> AgentSelfMCPCallOrigin?)?,
+        captureIndependentWaitInput: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> DomainAgentSessionLinkWaitInput)?,
         windowExecution: @escaping MCPAppToolBinder.ExecuteTool,
         implementation: @escaping MCPAppToolBinder.ProviderImplementation
     ) async throws -> Value {
@@ -52,7 +55,7 @@ extension MCPHostRouteResources {
             let waitCallOrigin: DomainAgentSessionLinkWaitInput? = if name == MCPWindowToolName.agentSessionLink,
                                                                       let endpoint = origin?.endpoint
             {
-                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
+                captureIndependentWaitInput?(endpoint)
             } else {
                 nil
             }

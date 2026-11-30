@@ -75,6 +75,8 @@ extension MCPHostRouteResources {
                 guard let endpoint = origin.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
                       let runID = session.runID, let attemptID = session.activeRunAttemptID else { return nil }
                 return .init(endpoint: endpoint, runID: runID, runAttemptID: attemptID)
+            }, captureIndependentWaitInput: { endpoint in
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
             }, windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
         )
         let worktrees = MCPWorktreeToolProvider(runtime: binder, canonicalCommand: { [weak self] invocation in
