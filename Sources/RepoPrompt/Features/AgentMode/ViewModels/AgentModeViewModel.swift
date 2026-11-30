@@ -9699,21 +9699,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 freshSession: capturedFreshSession
             )
         case let .rejected(receipt, reason), let .recoveryRequired(_, receipt, reason, _):
-            let retainedAdmission: AgentSessionLaneAdmissionFailure.RetainedAdmission?
-            if case let .recoveryRequired(identity, _, _, recovery) = admissionResult {
-                let recoveryValue: AgentSessionLaneAdmissionFailure.RetainedAdmission.Recovery = switch recovery {
-                case .recovered: .recovered
-                case .alreadyRecovered: .alreadyRecovered
-                case .localOnly: .localOnly
-                case .ownershipChanged: .ownershipChanged
-                case .retryablePartial: .retryablePartial
-                case let .failed(category): .failed(category.rawValue)
-                case let .blockedManual(category): .blockedManual(category.rawValue)
-                }
-                retainedAdmission = .init(identity: identity, recovery: recoveryValue)
-            } else {
-                retainedAdmission = nil
-            }
+            let failure = AgentSessionLaneAdmissionFailure(result: admissionResult)
+            let retainedAdmission = failure?.retainedAdmission
             let retainedLifecycleIdentity = retainedAdmission.map {
                 AgentSessionLifecycleAuthority.Identity(
                     workspaceID: $0.identity.workspaceID,
@@ -9738,17 +9725,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 workspaceSaveResult: receipt.outcome.diagnosticCategory,
                 reason: reason.rawValue
             ))
-            if creationKind.retainsPublishedSession {
-                throw AgentSessionLaneAdmissionFailure(
-                    reason: reason.rawValue,
-                    saveResult: receipt.outcome.diagnosticCategory,
-                    category: receipt.outcome.normalizedFailureCategory?.rawValue ?? "none",
-                    domainDiagnostic: receipt.outcome.domainDiagnostic,
-                    domainErrorCode: receipt.outcome.domainErrorCode?.rawValue,
-                    workingCommitted: receipt.outcome.workingCommitted || receipt.commitEvidence != .none,
-                    retainedAdmission: retainedAdmission
-                )
-            }
+            if creationKind.retainsPublishedSession, let failure { throw failure }
             if retainedAdmission != nil, Task.isCancelled {
                 throw CancellationError()
             }

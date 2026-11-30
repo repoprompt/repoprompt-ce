@@ -874,32 +874,6 @@ enum WorkspacePersistenceOutcome: Equatable {
     }
 }
 
-enum AgentAdmissionPersistenceCommitEvidence: Equatable {
-    case none
-    case canonicalWorking(revision: UInt64, digest: String)
-    case saved(revision: UInt64?, digest: String)
-}
-
-struct AgentAdmissionPersistenceReceipt: Equatable {
-    let outcome: WorkspacePersistenceOutcome
-    let commitEvidence: AgentAdmissionPersistenceCommitEvidence
-}
-
-struct AgentAdmissionRecoveryWorkingCommit: Equatable {
-    let revision: UInt64
-    let digest: String
-}
-
-enum AgentAdmissionRecoveryOutcome: Equatable {
-    case recovered(revision: UInt64?, digest: String?)
-    case alreadyRecovered(revision: UInt64?, digest: String?)
-    case localOnly
-    case ownershipChanged
-    case retryablePartial(AgentAdmissionRecoveryWorkingCommit)
-    case failed(WorkspacePersistenceFailureCategory)
-    case blockedManual(WorkspacePersistenceFailureCategory)
-}
-
 enum AgentAdmissionCanonicalRefreshError: LocalizedError, Equatable {
     case duplicateTabID(UUID)
 
@@ -12442,30 +12416,15 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    /// `NSError.userInfo` keys on Code 2 admission rejections. Values are fixed enum strings only.
-    static let agentAdmissionCanonicalOwnershipKey = "RepoPromptAgentAdmissionCanonicalOwnership"
-    static let agentAdmissionConvergenceFailureCategoryKey = "RepoPromptAgentAdmissionConvergenceFailureCategory"
-
-    enum AgentAdmissionDirtyOwnership: Equatable {
-        /// Dirty canonical state is not exactly this window's last own commit.
-        case notOwnedByWindow
-        /// This window's own interrupted save could not be finished.
-        case ownedConvergenceFailed(WorkspacePersistenceFailureCategory)
-
-        var userInfoValue: String {
-            switch self {
-            case .notOwnedByWindow: "not_owned_by_window"
-            case .ownedConvergenceFailed: "owned_convergence_failed"
-            }
-        }
-    }
+    static let agentAdmissionCanonicalOwnershipKey = WorkspaceAgentAdmissionReadiness.agentAdmissionCanonicalOwnershipKey
+    static let agentAdmissionConvergenceFailureCategoryKey = WorkspaceAgentAdmissionReadiness.agentAdmissionConvergenceFailureCategoryKey
 
     /// One bounded attempt, no loop: prove ownership of the dirty canonical revision, finish that
     /// save with a revision-pinned fail-closed command, then return a fresh admission read.
     private func resolveDirtyCanonicalForAgentAdmission(
         workspaceID: UUID,
         client: DomainWorkspaceAuthorityClient
-    ) async -> (ownership: AgentAdmissionDirtyOwnership?, refreshed: DomainWorkspaceAdmissionSnapshot?) {
+    ) async -> (ownership: WorkspaceAgentAdmissionReadiness.DirtyOwnership?, refreshed: DomainWorkspaceAdmissionSnapshot?) {
         // Like an explicit save, this supersedes a queued capture: a delayed working commit must not
         // land between the ownership proof and the pinned save. The capture stays unsaved locally
         // and is persisted by the next ordinary save.
@@ -12513,39 +12472,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private static func agentAdmissionCanonicalRejection(
-        snapshot: DomainWorkspaceSnapshot?,
-        diagnostic: DomainWorkspaceTransitionDiagnostic?,
-        ownership: AgentAdmissionDirtyOwnership?
-    ) -> NSError {
-        var userInfo: [String: Any] = [:]
-        let isDirtyAndWritable = snapshot?.health.acceptsMutations == true
-            && snapshot?.revisions.dirtyRevision != nil
-        let description = switch ownership {
-        case .notOwnedByWindow where isDirtyAndWritable:
-            "Canonical workspace has unsaved changes that are not owned by this window (they were written by another window, an agent tool, or an earlier app session) and no save is in flight; Agent admission remains blocked so they are never overwritten. Save or discard them where they were made, then retry."
-        case let .ownedConvergenceFailed(category) where isDirtyAndWritable:
-            "Canonical workspace has unsaved changes from this window whose interrupted save could not be completed (category=\(category.rawValue)); Agent admission remains blocked. Retry once the workspace persistence failure is resolved."
-        default:
-            diagnostic?.rejectionDescription
-                ?? (
-                    snapshot == nil ? "Canonical workspace snapshot is unavailable for Agent admission."
-                        : snapshot?.health.acceptsMutations != true
-                        ? "Canonical workspace authority is not mutation-safe for Agent admission."
-                        : "Canonical workspace has unsaved changes; Agent admission remains blocked."
-                )
-        }
-        if isDirtyAndWritable, let ownership {
-            userInfo[agentAdmissionCanonicalOwnershipKey] = ownership.userInfoValue
-            if case let .ownedConvergenceFailed(category) = ownership {
-                userInfo[agentAdmissionConvergenceFailureCategoryKey] = category.rawValue
-            }
-        }
-        let evidence = diagnostic.map { " Canonical diagnostic: \($0.encodedEvidence)" } ?? ""
-        userInfo[NSLocalizedDescriptionKey] = description + evidence
-        return NSError(domain: "RepoPrompt.AgentAdmission", code: 2, userInfo: userInfo)
-    }
-
     private func refreshCanonicalWorkspaceForAgentAdmission(
         workspaceID: UUID,
         timing: WorkspaceAgentAdmissionTiming? = nil
@@ -12560,73 +12486,37 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !initialWorkspace.isEphemeral, let domainWorkspaceAuthorityClient else { return }
         timing?.begin(.refresh)
         defer { timing?.end() }
-        var admissionSnapshot: DomainWorkspaceSnapshot?
-        var admissionDiagnostic: DomainWorkspaceTransitionDiagnostic?
+        let initial: WorkspaceAgentAdmissionReadiness.Sample
         #if DEBUG
             if let agentAdmissionCanonicalSnapshotHandlerForTesting {
-                admissionSnapshot = await agentAdmissionCanonicalSnapshotHandlerForTesting(workspaceID)
+                initial = await .init(snapshot: agentAdmissionCanonicalSnapshotHandlerForTesting(workspaceID))
             } else {
-                let admission = await domainWorkspaceAuthorityClient.agentAdmissionSnapshot(workspaceID)
-                admissionSnapshot = admission.snapshot
-                admissionDiagnostic = admission.diagnostic
+                initial = await .init(domainWorkspaceAuthorityClient.agentAdmissionSnapshot(workspaceID))
             }
         #else
-            let admission = await domainWorkspaceAuthorityClient.agentAdmissionSnapshot(workspaceID)
-            admissionSnapshot = admission.snapshot
-            admissionDiagnostic = admission.diagnostic
+            initial = await .init(domainWorkspaceAuthorityClient.agentAdmissionSnapshot(workspaceID))
         #endif
-        try Task.checkCancellation()
-        if let state = admissionDiagnostic?.admissionState,
-           state == .dirtySaveInFlight || state == .dirtyWithoutLiveSave
-        {
-            // The live or pending save may be this window's own (e.g. the save a background tab
-            // creation scheduled just before this agent start). Await exactly those tasks once, not
-            // any foreign save, then decide from a fresh read instead of rejecting a save that is
-            // about to clean canonical state.
-            let ownSaves = ownTrackedSaveTasks(workspaceID: workspaceID)
-            if !ownSaves.isEmpty {
-                do {
-                    timing?.begin(.save)
-                    defer { timing?.end() }
-                    #if DEBUG
-                        agentAdmissionWillAwaitOwnSavesHandlerForTesting?(workspaceID, ownSaves.count)
-                    #endif
-                    for task in ownSaves {
-                        try await Self.awaitOwnSaveCompletion(task)
-                    }
+        let snapshot = try await WorkspaceAgentAdmissionReadiness.requireClean(
+            initial: initial,
+            refresh: { await domainWorkspaceAuthorityClient.agentAdmissionSnapshot(workspaceID) },
+            awaitOwnedSave: {
+                let ownSaves = self.ownTrackedSaveTasks(workspaceID: workspaceID)
+                guard !ownSaves.isEmpty else { return false }
+                timing?.begin(.save)
+                defer { timing?.end() }
+                #if DEBUG
+                    self.agentAdmissionWillAwaitOwnSavesHandlerForTesting?(workspaceID, ownSaves.count)
+                #endif
+                for task in ownSaves {
+                    try await Self.awaitOwnSaveCompletion(task)
                 }
-                let refreshed = await domainWorkspaceAuthorityClient.agentAdmissionSnapshot(workspaceID)
-                admissionSnapshot = refreshed.snapshot
-                admissionDiagnostic = refreshed.diagnostic
-            }
-        }
-        var dirtyOwnership: AgentAdmissionDirtyOwnership?
-        if admissionDiagnostic?.admissionState == .dirtyWithoutLiveSave {
-            // Dirty with no live save may be this window's own interrupted save (#1089). Finish it
-            // once, under this admission lease, then admit only from a fresh clean read.
-            timing?.begin(.save)
-            let resolution = await resolveDirtyCanonicalForAgentAdmission(
-                workspaceID: workspaceID,
-                client: domainWorkspaceAuthorityClient
-            )
-            timing?.end()
-            try Task.checkCancellation()
-            dirtyOwnership = resolution.ownership
-            if let refreshed = resolution.refreshed {
-                admissionSnapshot = refreshed.snapshot
-                admissionDiagnostic = refreshed.diagnostic
-            }
-        }
-        guard let snapshot = admissionSnapshot,
-              snapshot.health.acceptsMutations,
-              snapshot.revisions.dirtyRevision == nil
-        else {
-            throw Self.agentAdmissionCanonicalRejection(
-                snapshot: admissionSnapshot,
-                diagnostic: admissionDiagnostic,
-                ownership: dirtyOwnership
-            )
-        }
+                return true
+            },
+            finishOwnedWorkingSave: {
+                await self.resolveDirtyCanonicalForAgentAdmission(workspaceID: workspaceID, client: domainWorkspaceAuthorityClient)
+            },
+            timing: timing
+        )
         let canonicalIdentityEnvelope = try JSONDecoder().decode(
             WorkspaceTabIdentityEnvelope.self,
             from: snapshot.document.documentBytes

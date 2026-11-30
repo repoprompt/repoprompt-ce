@@ -77,102 +77,29 @@ enum AgentRunHostChildComposition {
     }
 }
 
-/// Exact receipts for the two stages of a new child: durable carrier, then configured first
-/// save on the same writer. Neither the carrier alone nor tab presentation admits execution.
-@MainActor
-final class AgentRunHostChildCreation {
-    private final class PendingWriter {
-        var command: AgentSessionRuntimeStore.Command?
-        var stopFence: AgentRunStartStopFence?
-    }
-
+extension AgentHostSessionCreation {
     private final class CarrierTitle {
         var value = "Agent Session"
     }
 
-    let host: AgentSessionRuntimeHost
-    let command: AgentSessionRuntimeStore.Command
-    let creation: AgentSessionCreationHandle
-    let stopFence: AgentRunStartStopFence
-    private let publication: WorkspaceAgentCanonicalFreshAdmission
-    private let claim: AgentProvisionalAdmissionClaim
-    private var attemptedConfiguredSave = false
-    private var configuredSaveWaiters: [CheckedContinuation<Void, Never>]?
-
-    private init(
-        host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, creation: AgentSessionCreationHandle,
-        stopFence: AgentRunStartStopFence, publication: WorkspaceAgentCanonicalFreshAdmission, claim: AgentProvisionalAdmissionClaim
-    ) {
-        self.host = host
-        self.command = command
-        self.creation = creation
-        self.stopFence = stopFence
-        self.publication = publication
-        self.claim = claim
-    }
-
     static func publish(
         from source: AgentRunHostAdmission, name: String? = nil, bindingEmptyTabID: UUID? = nil
-    ) async throws -> AgentRunHostChildCreation {
+    ) async throws -> AgentHostSessionCreation {
         try source.requireSpawnSource()
         let allocation = AgentSessionCreationClaim(workspaceID: source.workspaceID)
-        let pending = PendingWriter()
         let title = CarrierTitle()
         let host = try await AgentRunHostChildComposition.compose(from: source, childSessionID: allocation.sessionID) { _ in title.value }
-        guard let activation = host.workspaceActivation else {
-            host.beginRetirement().startIfNeeded()
-            throw MCPFileToolAuthorityFailure.unavailable
-        }
-        let publisher = WorkspaceAgentCanonicalFreshAdmission(
-            authority: activation.authority, connectionID: source.connection.connectionID, bindingEmptyTabID: bindingEmptyTabID
-        )
-        let onRecovery: @MainActor (AgentAdmissionRecoveryOutcome) async -> Void = { outcome in
-            switch outcome {
-            case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
-                await retireProvisionalHost(host, writer: pending.command?.writer)
-            default: break
-            }
-        }
         do {
-            let result = try await publisher.publish(workspaceID: source.workspaceID, sessionID: allocation.sessionID, adapters: .init(
-                makeTab: { workspace in
-                    ComposeTabState(
-                        name: name ?? ComposeTabState.nextDefaultName(in: workspace.composeTabs), activeAgentSessionID: allocation.sessionID
-                    )
-                }, prepareWriter: { tab in
-                    title.value = tab.name
-                    let scope = host.scope
-                    guard scope.sessions.isEmpty, activation.isCurrent else { return false }
-                    let session = scope.makeSession(tabID: tab.id)
-                    guard scope.permitsBinding(allocation.sessionID, on: session) else { return false }
-                    session.beginPersistentBindingTransition()
-                    session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: allocation.sessionID, workspaceID: source.workspaceID))
-                    guard let creation = session.acceptFreshCreation(allocation, workspaceID: source.workspaceID) else { return false }
-                    session.parentSessionID = source.source.identity.sessionID
-                    pending.stopFence = AgentRunStartStopFence(session: session)
-                    scope.replaceSessions([tab.id: session])
-                    guard let command = try? scope.admit(session: session, expectedWorkspaceID: source.workspaceID, requirement: .creation(creation)) else {
-                        scope.replaceSessions([:])
-                        return false
-                    }
-                    pending.command = command
-                    return true
-                }, ownsWriter: { pending.command?.writer.ownsPersistentClaim == true },
-                validateSource: { await (try? source.canonicalWorkspace()) != nil },
-                sourceIsCurrent: { source.sourceIsCurrent }, provesSourceInSnapshot: source.provesCanonicalCarrier(in:),
-                retainedRecoveryDidSettle: onRecovery
-            ))
-            guard case let .created(_, _, claim) = result, let command = pending.command,
-                  let creation = allocation.creationHandle, let stopFence = pending.stopFence
-            else {
-                throw MCPError.invalidParams("The child carrier could not be saved by the originating workspace authority.")
-            }
-            return .init(host: host, command: command, creation: creation, stopFence: stopFence, publication: publisher, claim: claim)
-        } catch {
-            if !publisher.hasRetainedRecovery {
-                await retireProvisionalHost(host, writer: pending.command?.writer)
-            }
-            throw error
+            return try await publish(
+                on: host, allocation: allocation, kind: .child(parentID: source.source.identity.sessionID),
+                name: name, bindingEmptyTabID: bindingEmptyTabID, connectionID: source.connection.connectionID,
+                validateSource: { await (try? source.canonicalSnapshot()) != nil },
+                sourceIsCurrent: { source.sourceIsCurrent }, provesSource: source.provesCanonicalCarrier(in:),
+                didPrepareTab: { title.value = $0.name }
+            )
+        } catch let failure as PublicationFailure {
+            let detail = AgentSessionLaneAdmissionFailure(result: failure.result)
+            throw MCPError.invalidParams("The workspace could not record the child session (\(detail?.category ?? "workspace_changed")). No provider was started.")
         }
     }
 
@@ -183,85 +110,9 @@ final class AgentRunHostChildCreation {
         try await AgentRunHostStartTransaction.prepareWorktree(
             request, from: source, host: host, command: command, stopFence: stopFence, expiry: expiry,
             requireTarget: {
-                guard self.claim.state == .provisional else { throw MCPFileToolAuthorityFailure.superseded }
+                try self.requireProvisionalPlacement()
             }
         )
-    }
-
-    /// After durable acknowledgement recovery may not remove the carrier. A Stop or lost
-    /// parent after acknowledgement prevents launch but does not uncommit the saved child.
-    func commitConfiguredCreation() async throws -> AgentSessionRuntimeStore.Command {
-        try command.requireCurrent()
-        let writer = command.writer
-        guard claim.state == .provisional, !attemptedConfiguredSave,
-              stopFence.permitsStart(of: writer.session), !Task.isCancelled else { throw MCPFileToolAuthorityFailure.superseded }
-        attemptedConfiguredSave = true
-        configuredSaveWaiters = []
-        defer {
-            let waiters = configuredSaveWaiters ?? []
-            configuredSaveWaiters = nil
-            for waiter in waiters {
-                waiter.resume()
-            }
-        }
-        guard case .durablySaved = await host.scope.persistence.commitConfiguredCreation(creation, writer: writer),
-              publication.acceptConfiguredCreation(claim, writer: writer)
-        else { throw MCPFileToolAuthorityFailure.superseded }
-        return try writer.admitCommand().get()
-    }
-
-    func discardIfProvisional() async {
-        // The workspace rollback must never race the sidecar's acknowledgement. Keep the
-        // save in its original caller task so cancellation admission is not changed.
-        if configuredSaveWaiters != nil {
-            await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
-                guard configuredSaveWaiters != nil else { waiter.resume()
-                    return
-                }
-                configuredSaveWaiters?.append(waiter)
-            }
-        }
-        guard claim.state == .provisional else { return }
-        let writer = command.writer
-        // A durable acknowledgement can precede requester cancellation. Never compensate that
-        // successful save even when the command no longer has authority to start a provider.
-        guard writer.session.qualifiedRestorationReadiness != .authoritative(writer.restoration, .freshBindingDurablyCreated) else { return }
-        let host = host
-        let outcome = await publication.discard(claim, ownsWriter: { writer.ownsPersistentClaim }, retainedRecoveryDidSettle: { outcome in
-            switch outcome {
-            case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
-                await Self.retireProvisionalHost(host, writer: writer)
-            default: break
-            }
-        })
-        switch outcome {
-        case .recovered, .alreadyRecovered, .localOnly, .ownershipChanged:
-            await Self.retireProvisionalHost(host, writer: writer)
-        default: break
-        }
-    }
-
-    private static func retireProvisionalHost(_ host: AgentSessionRuntimeHost, writer: AgentSessionRuntimeStore.Writer?) async {
-        if let writer, writer.ownsPersistentClaim {
-            let session = writer.session
-            guard !session.runState.isActive, session.agentTask == nil,
-                  session.qualifiedRestorationReadiness != .authoritative(writer.restoration, .freshBindingDurablyCreated)
-            else { return }
-            if let context = session.mcpControlContext, let interactions = host.scope.installedInteractions {
-                _ = await host.scope.mcp.deactivateControlContext(
-                    session: session, expectedContext: context, approvalStore: interactions.approvalStore, cleanupRegistration: true
-                )
-            }
-            // There is no transcript to flush after exact provisional compensation. Only
-            // remove the blocked writer after its control registration and effects settled.
-            guard writer.ownsPersistentClaim, session.mcpControlContext == nil, !session.runState.isActive,
-                  host.scope.saveQueue.inFlightSessionIDs.isEmpty, host.scope.worktrees.pendingTransitions == 0,
-                  !host.scope.continuation.hasPendingStarts, host.scope.installedInteractions?.hasPendingEffects != true
-            else { return }
-            host.scope.replaceSessions([:])
-        }
-        guard host.scope.sessions.isEmpty else { return }
-        host.beginRetirement().startIfNeeded()
     }
 }
 

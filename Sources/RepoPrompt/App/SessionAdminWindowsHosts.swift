@@ -87,7 +87,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
     /// Outcome of preparing a saved or never-visited session without opening its tab.
     enum ForkPreparation {
         case loaded(AgentSessionRuntimeStore.Writer)
-        case ready, missing, ambiguous, changed, unreadable, providerSettingsUnavailable
+        case ready, missing, ambiguous, changed, unreadable, catalogIncomplete, providerSettingsUnavailable
         case restorationInterrupted(String)
         case rootsUnavailable(WorkspaceRootReadinessFailure.Availability)
     }
@@ -105,6 +105,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .failure(.ambiguous): .ambiguous
         case .failure(.changed): .changed
         case .failure(.unreadable): .unreadable
+        case .failure(.catalogIncomplete): .catalogIncomplete
         case .failure(.providerSettingsUnavailable): .providerSettingsUnavailable
         case let .failure(.restorationInterrupted(message)): .restorationInterrupted(message)
         case let .failure(.rootsUnavailable(reason)): .rootsUnavailable(reason)
@@ -154,6 +155,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .missing: "target_missing"
         case .ambiguous: "target_ambiguous"
         case .unreadable: "target_unreadable"
+        case .catalogIncomplete: "workspace_catalog_incomplete"
         case .providerSettingsUnavailable: "provider_settings_unavailable"
         case .restorationInterrupted: "target_restoration_interrupted"
         case .rootsUnavailable: "workspace_not_ready"
@@ -171,6 +173,7 @@ final class SessionAdminWindowsStructureHost: SessionAdminStructureHost {
         case .ambiguous: "The source session is open in more than one place. Close the duplicate tab, then retry."
         case .changed: "The source session moved or changed while being prepared. Retry fork."
         case .unreadable: "The source session's saved transcript could not be read."
+        case .catalogIncomplete: "Some workspace records are unavailable, so the app cannot verify a unique fork source."
         case .providerSettingsUnavailable: "The target's provider settings did not become ready. Retry after confirming that the provider is connected."
         case let .restorationInterrupted(message): message
         case let .rootsUnavailable(reason): "The target session's workspace roots are not ready (\(reason.rawValue)). Reconcile the workspace roots and retry."

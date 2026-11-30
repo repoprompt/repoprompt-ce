@@ -164,6 +164,59 @@ extension WindowStatesManager {
         workspaceActivityCoordinator.releaseLaneRetirement(workspaceID: endpoint.workspaceID, claimID: claimID)
     }
 
+    /// Capture an existing workspace authority by its runtime route. A retained saved/child
+    /// host owns a single carrier and cannot become a general destination for future lanes.
+    func canonicalLaneHost(routeID: Int, workspaceID: UUID) -> AgentSessionRuntimeHost? {
+        guard !isTerminating else { return nil }
+        let hosts = agentRuntimeStore.retainedExecutionHosts.filter { host in
+            guard host.routeID == routeID, let activation = host.workspaceActivation,
+                  activation.key.owner.workspaceID == workspaceID, activation.retainedCarrierSessionID == nil,
+                  activation.workspaceLease?.snapshot.document.metadata.isEphemeral == false,
+                  activation.owns(scope: host.scope, route: host.route), !host.scope.isRetiring
+            else { return false }
+            return true
+        }
+        return hosts.count == 1 ? hosts.first : nil
+    }
+
+    func agentSessionLinkCreateLane(
+        destinationWindowID: Int,
+        workspaceID: UUID,
+        creatorSessionID: UUID,
+        sessionName: String?,
+        selection: AgentSessionLanePolicy.RoleSelection,
+        authorizesPublication: @escaping @MainActor () async -> Bool
+    ) async throws -> AgentSessionLaneHostCreationOutcome {
+        guard !isTerminating else { throw AgentSessionLaneHostUnavailable.unavailable }
+        if let host = canonicalLaneHost(routeID: destinationWindowID, workspaceID: workspaceID) {
+            return try await host.createManagedLane(
+                workspaceID: workspaceID, creatorSessionID: creatorSessionID, sessionName: sessionName,
+                selection: selection, authorizesPublication: authorizesPublication
+            )
+        }
+        // Named destinations may still come from the compatibility window list. Capture that
+        // workspace's host once; model transactions need only the retained activation after this.
+        guard let window = window(withID: destinationWindowID), !window.isClosing,
+              window.workspaceManager.activeWorkspaceID == workspaceID,
+              let workspace = window.workspaceManager.activeWorkspace, workspace.id == workspaceID
+        else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        let host = window.agentModeViewModel.runtimeHost
+        if !workspace.isEphemeral, host.workspaceActivation != nil {
+            return try await host.createManagedLane(
+                workspaceID: workspaceID, creatorSessionID: creatorSessionID, sessionName: sessionName,
+                selection: selection, authorizesPublication: authorizesPublication
+            )
+        }
+        // Standalone temporary projects still have projection-only storage.
+        guard workspace.isEphemeral, await authorizesPublication(), !window.isClosing,
+              window.workspaceManager.activeWorkspaceID == workspaceID
+        else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        return try await agentSessionLinkCreateLane(
+            destinationWindowID: destinationWindowID, workspaceID: workspaceID, creatorSessionID: creatorSessionID,
+            sessionName: sessionName, selection: selection
+        )
+    }
+
     /// Route only to a registered, non-closing window whose requested workspace is already active.
     /// No window focus or workspace switch is performed on the overseer's behalf.
     func agentSessionLinkCreateLane(

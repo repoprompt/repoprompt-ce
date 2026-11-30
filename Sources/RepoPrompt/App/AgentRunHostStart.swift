@@ -78,7 +78,7 @@ extension AgentRunHostAdmission {
 
     private func performCanonicalNewChild(
         _ args: [String: Value], request: AgentRunMCPToolService.StartRequest,
-        bindingEmptyTabID: UUID?, expiry: AgentRunStartExpiry, didPublish: (AgentRunHostChildCreation) -> Void,
+        bindingEmptyTabID: UUID?, expiry: AgentRunStartExpiry, didPublish: (AgentHostSessionCreation) -> Void,
         didActivate: @escaping @MainActor (AgentMCPControlContext) -> Void
     ) async throws -> AgentRunMCPToolService.StartResult {
         try expiry.throwIfExpired()
@@ -94,7 +94,7 @@ extension AgentRunHostAdmission {
         try requireSpawnSource()
         let admission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: source.identity.sessionID)
         defer { DelegationSpawnAdmission.finish(admission) }
-        let child = try await AgentRunHostChildCreation.publish(
+        let child = try await AgentHostSessionCreation.publish(
             from: self, name: AgentMCPToolHelpers.normalizedString(args["session_name"]),
             bindingEmptyTabID: bindingEmptyTabID
         )
@@ -151,7 +151,7 @@ extension AgentRunHostAdmission {
         defer { manager.endPreparedOversightPreparation(sessionID) }
         let environment = try captureContinuationProviderEnvironment()
         let prepared = await manager.prepareSavedOversightTarget(
-            sessionID, providerEnvironment: environment, isStillAuthorized: { sourceIsCurrent }
+            sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
         )
         let writer: AgentSessionRuntimeStore.Writer
         switch prepared {

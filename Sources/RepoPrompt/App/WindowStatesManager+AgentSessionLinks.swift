@@ -227,7 +227,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     func prepareSavedOversightTarget(
         _ target: UUID, providerEnvironment: AppSavedAgentSessionExecution.ProviderEnvironment? = nil,
-        isStillAuthorized: @escaping @MainActor () -> Bool
+        workspaceID: UUID? = nil, isStillAuthorized: @escaping @MainActor () -> Bool
     ) async -> Result<AgentSessionRuntimeStore.Writer, SavedOversightPreparationFailure> {
         let authorized: @MainActor () -> Bool = { [self] in
             !Task.isCancelled && !isTerminating && isStillAuthorized()
@@ -238,7 +238,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         let originalColdWriter: AgentSessionRuntimeStore.Writer?
         switch agentRuntimeStore.resolveWriter(sessionID: target) {
         case let .unique(writer):
-            guard let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil,
+            guard workspaceID == nil || writer.identity.workspaceID == workspaceID,
+                  let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil,
                   host.route.identity.kind != .independent || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
             if (try? writer.admitCommand().get()) != nil { return .success(writer) }
             if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: writer.session) {
@@ -252,7 +253,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
         let domain = AppDomainRuntimeComposition.shared.runtime
         do {
-            let lookup = try await AppSavedAgentSessionExecution.resolve(target, domain: domain, isStillAuthorized: authorized)
+            let lookup = try await AppSavedAgentSessionExecution.resolve(target, domain: domain, workspaceID: workspaceID, isStillAuthorized: authorized)
             if let originalColdWriter {
                 let loaded = try await AppSavedAgentSessionExecution.hydrateOriginal(originalColdWriter, lookup: lookup, isStillAuthorized: authorized)
                 guard authorized(), loaded.writer.isCurrent else { return .failure(.changed) }

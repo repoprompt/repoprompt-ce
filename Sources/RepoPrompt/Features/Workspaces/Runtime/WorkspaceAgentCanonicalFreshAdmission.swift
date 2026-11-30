@@ -32,7 +32,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
 
     init(
         authority: DomainWorkspaceAuthorityClient,
-        connectionID: UUID,
+        connectionID: UUID?,
         bindingEmptyTabID: UUID? = nil,
         coordinator: WorkspaceAgentAdmissionCoordinator = .shared
     ) {
@@ -55,7 +55,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         ) {
             guard await adapters.validateSource(), claim == nil,
                   let baseline = await authority.canonicalWorkspaceSnapshot(workspaceID),
-                  baseline.health.acceptsMutations, baseline.revisions.dirtyRevision == nil,
+                  baseline.health.acceptsMutations,
                   let workspace = try? Self.decode(baseline.document), workspace.id == workspaceID, !workspace.isEphemeral,
                   !Task.isCancelled, adapters.sourceIsCurrent(), adapters.provesSourceInSnapshot(baseline)
             else { return WorkspaceAgentFreshAdmission.rejected("workspace_changed", reason: .workspaceChanged) }
@@ -87,6 +87,13 @@ final class WorkspaceAgentCanonicalFreshAdmission {
               expected.markAccepted() else { return false }
         releaseReservation(expected.identity)
         return true
+    }
+
+    /// Lane allocation is externally real once its carrier is published. Configuration failure
+    /// releases admission without issuing a configured-creation acknowledgement.
+    func retainPublishedPlacement(_ expected: AgentProvisionalAdmissionClaim) {
+        guard claim === expected, expected.markAccepted() else { return }
+        releaseReservation(expected.identity)
     }
 
     /// Compensation may outlive requester cancellation, but may never acquire a new writer.
@@ -132,17 +139,6 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         baseline: DomainWorkspaceSnapshot, adapters: Adapters, timing: WorkspaceAgentAdmissionTiming
     ) async throws -> WorkspaceAgentFreshAdmission.Result {
         let identity = claim.identity
-        var proposed = workspace
-        if let bindingEmptyTabID {
-            guard let index = proposed.composeTabs.firstIndex(where: { $0.id == bindingEmptyTabID }),
-                  proposed.composeTabs[index].activeAgentSessionID == nil, tab.id == bindingEmptyTabID
-            else { return WorkspaceAgentFreshAdmission.rejected("target_tab_binding_changed", reason: .sessionIdentityChanged) }
-            proposed.composeTabs[index] = tab
-        } else {
-            proposed.composeTabs.append(tab)
-        }
-        proposed.dateModified = tab.lastModified
-        let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: baseline.document.fileURL)
         guard await adapters.validateSource(), !Task.isCancelled, adapters.sourceIsCurrent(), self.claim == nil,
               coordinator.reserveProvisionalSession(workspaceID: identity.workspaceID, sessionID: identity.sessionID, ownerID: identity.recoveryID)
         else { return WorkspaceAgentFreshAdmission.rejected("creation_preparation_changed", reason: .sessionIdentityChanged) }
@@ -154,21 +150,19 @@ final class WorkspaceAgentCanonicalFreshAdmission {
             return WorkspaceAgentFreshAdmission.rejected("creation_preparation_changed", reason: .sessionIdentityChanged)
         }
         ownsPreparedWriter = adapters.ownsWriter
-        timing.begin(.save)
-        timing.recordSaveAttempt()
-        let write = try? await authority.saveFailClosed(
-            document, expectedWorkspaceRevision: baseline.revisions.workingRevision,
-            expectedContentDigest: baseline.document.contentDigest, origin: origin
+        let publication = try await persist(
+            tab: tab, in: workspace, baseline: baseline, adapters: adapters, timing: timing
         )
-        timing.end()
         let sourceUnchanged = await adapters.validateSource()
         let after = await authority.canonicalWorkspaceSnapshot(identity.workspaceID)
         let isCancelled = Task.isCancelled
         let containsCarrier = after.flatMap { try? Self.decode($0.document) }.map {
             WorkspaceAgentAdmissionDocument.recoveryProjection(in: $0, identity: identity, mutation: recoveryMutation).containsIdentity
         } == true
-        let sourceSharesSnapshot = after.map(adapters.provesSourceInSnapshot) == true
-        let receipt = Self.receipt(write: write, snapshot: containsCarrier ? after : nil, proposed: document)
+        let sourceSharesSnapshot = after.map {
+            $0.health.acceptsMutations && $0.hasSamePlacement(as: baseline) && adapters.provesSourceInSnapshot($0)
+        } == true
+        let receipt = Self.receipt(publication: publication, snapshot: containsCarrier ? after : nil)
         let result = try await WorkspaceAgentFreshAdmission.settle(
             tab: tab, claim: claim, receipt: receipt,
             bindingStillCurrent: sourceUnchanged && adapters.sourceIsCurrent() && adapters.ownsWriter() && containsCarrier && sourceSharesSnapshot,
@@ -183,42 +177,126 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         return result
     }
 
-    private static func receipt(
-        write: DomainWorkspaceFailClosedSaveOutcome?, snapshot: DomainWorkspaceSnapshot?,
-        proposed: DomainWorkspaceDocument
-    ) -> AgentAdmissionPersistenceReceipt {
-        func acceptedRevision(_ result: DomainCommandOutcome?) -> DomainRevisionState? {
-            guard let result, result.errorCode == nil, [.applied, .unchanged, .deduplicated].contains(result.disposition),
-                  (result.resultingDigest ?? result.workspace?.document.contentDigest) == proposed.contentDigest
-            else { return nil }
-            return result.after ?? result.workspace?.revisions
+    private struct Publication {
+        let document: DomainWorkspaceDocument
+        let write: DomainWorkspaceFailClosedSaveOutcome
+        let journaled: Bool
+    }
+
+    /// Rebuild the proposed document on a newer revision only if the previous write
+    /// lost its CAS before publication. Keep the blocked writer and original binding.
+    private func persist(
+        tab: ComposeTabState, in workspace: WorkspaceModel, baseline: DomainWorkspaceSnapshot,
+        adapters: Adapters, timing: WorkspaceAgentAdmissionTiming
+    ) async throws -> Publication? {
+        let initialTab = bindingEmptyTabID.flatMap { id in workspace.composeTabs.first { $0.id == id } }
+        let validateOrigin: @MainActor @Sendable () async -> Bool = {
+            await adapters.validateSource() && adapters.sourceIsCurrent() && adapters.ownsWriter() && !Task.isCancelled
         }
-        let saved = acceptedRevision(write?.saved).flatMap { $0.dirtyRevision == nil ? $0 : nil }
-        let evidence: AgentAdmissionPersistenceCommitEvidence = if let snapshot {
+        var current = baseline
+        var model = workspace
+        var last: Publication?
+        timing.begin(.save)
+        defer { timing.end() }
+        for _ in 0 ..< 4 {
+            guard adapters.provesSourceInSnapshot(current),
+                  let proposed = Self.inserting(tab, replacing: initialTab, in: model) else { break }
+            let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: current.document.fileURL)
+            guard await validateOrigin() else { break }
+            timing.recordSaveAttempt()
+            let working = await authority.store.replaceWorkingAgentCarrier(
+                document: document, workspaceRevision: current.revisions.workingRevision,
+                origin: origin, operationID: UUID(), validatesOrigin: validateOrigin
+            )
+            var useJournal = current.revisions.dirtyRevision != nil
+            var saved: DomainCommandOutcome?
+            if !useJournal, let revision = Self.acceptedRevision(working, for: document) {
+                // Promote the carrier to the workspace file while this command is still the
+                // exact owner of the working bytes. A newer working edit keeps its own save
+                // schedule and the already committed carrier remains recoverable in the journal.
+                saved = try? await authority.saveFailClosed(
+                    document, expectedWorkspaceRevision: revision.workingRevision,
+                    expectedContentDigest: document.contentDigest, origin: origin
+                ).saved
+                useJournal = saved?.errorCode == .stateConflict && saved?.diagnostic == "workspace_revision_mismatch"
+            }
+            let write = DomainWorkspaceFailClosedSaveOutcome(working: working, saved: saved)
+            last = Publication(document: document, write: write, journaled: useJournal)
+            guard !write.workingCommitted, write.finalOutcome?.errorCode == .stateConflict,
+                  let latest = await authority.canonicalWorkspaceSnapshot(workspace.id),
+                  latest.revisions.workingRevision > current.revisions.workingRevision,
+                  latest.health.acceptsMutations, latest.hasSamePlacement(as: baseline),
+                  let decoded = try? Self.decode(latest.document)
+            else { break }
+            current = latest
+            model = decoded
+        }
+        return last
+    }
+
+    private static func inserting(_ tab: ComposeTabState, replacing original: ComposeTabState?, in workspace: WorkspaceModel) -> WorkspaceModel? {
+        let carriers = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
+        guard !carriers.contains(where: { $0.activeAgentSessionID == tab.activeAgentSessionID }) else { return nil }
+        var proposed = workspace
+        if let original {
+            guard original.id == tab.id, original.activeAgentSessionID == nil,
+                  carriers.count(where: { $0.id == tab.id }) == 1,
+                  let index = workspace.composeTabs.firstIndex(of: original) else { return nil }
+            proposed.composeTabs[index] = tab
+        } else {
+            guard !carriers.contains(where: { $0.id == tab.id }) else { return nil }
+            proposed.composeTabs.append(tab)
+        }
+        proposed.dateModified = max(workspace.dateModified, tab.lastModified)
+        return proposed
+    }
+
+    private static func acceptedRevision(
+        _ result: DomainCommandOutcome?, for proposed: DomainWorkspaceDocument
+    ) -> DomainRevisionState? {
+        guard let result, result.errorCode == nil, [.applied, .unchanged, .deduplicated].contains(result.disposition),
+              (result.resultingDigest ?? result.workspace?.document.contentDigest) == proposed.contentDigest
+        else { return nil }
+        return result.after ?? result.workspace?.revisions
+    }
+
+    private static func receipt(
+        publication: Publication?, snapshot: DomainWorkspaceSnapshot?
+    ) -> AgentAdmissionPersistenceReceipt {
+        guard let publication else {
+            return .init(outcome: .rejected(reason: "workspace_changed", category: .workspaceChanged), commitEvidence: .none)
+        }
+        let write = publication.write
+        let proposed = publication.document
+        let saved = acceptedRevision(write.saved, for: proposed).flatMap { $0.dirtyRevision == nil ? $0 : nil }
+        let journaled = publication.journaled ? acceptedRevision(write.working, for: proposed) : nil
+        let evidence: AgentAdmissionPersistenceCommitEvidence = if let saved {
+            // A later unrelated working edit cannot erase the completed save. Launch still
+            // requires the originating binding and the exact carrier in the current snapshot.
+            .saved(revision: saved.savedRevision, digest: proposed.contentDigest)
+        } else if let snapshot {
             if snapshot.revisions.dirtyRevision == nil {
                 .saved(revision: snapshot.revisions.savedRevision, digest: snapshot.document.contentDigest)
+            } else if let journaled, snapshot.revisions.workingRevision >= journaled.workingRevision {
+                .journaled(revision: journaled.workingRevision, digest: proposed.contentDigest)
             } else {
                 .canonicalWorking(revision: snapshot.revisions.workingRevision, digest: snapshot.document.contentDigest)
             }
-        } else if let saved {
-            // A missing or superseded read does not erase an accepted command. The caller
-            // must still prove the current carrier before this receipt can authorize launch.
-            .saved(revision: saved.savedRevision, digest: proposed.contentDigest)
-        } else if let working = acceptedRevision(write?.working) {
+        } else if let working = acceptedRevision(write.working, for: proposed) {
             .canonicalWorking(revision: working.workingRevision, digest: proposed.contentDigest)
         } else { .none }
         let outcome: WorkspacePersistenceOutcome
-        if let saved {
-            outcome = .persisted(workspaceID: proposed.workspaceID, stateVersion: Int(clamping: saved.savedRevision))
+        if let revision = saved?.savedRevision ?? journaled?.workingRevision {
+            outcome = .persisted(workspaceID: proposed.workspaceID, stateVersion: Int(clamping: revision))
         } else {
-            let final = write?.finalOutcome
+            let final = write.finalOutcome
             let category = WorkspacePersistenceFailureCategory.classify(domainErrorCode: final?.errorCode)
             outcome = .rejected(
                 reason: category.rawValue,
                 category: category,
                 domainDiagnostic: final?.diagnostic,
                 domainErrorCode: final?.errorCode,
-                workingCommitted: write?.workingCommitted == true
+                workingCommitted: write.workingCommitted
             )
         }
         return .init(outcome: outcome, commitEvidence: evidence)
@@ -266,7 +344,8 @@ final class WorkspaceAgentCanonicalFreshAdmission {
     ) async -> AgentAdmissionRecoveryOutcome {
         guard ownsWriter() else { return .ownershipChanged }
         return await WorkspaceAgentAdmissionRecovery.recover(
-            identity: identity, mutation: recoveryMutation, store: authority.store, origin: origin, decode: Self.decode,
+            identity: identity, mutation: recoveryMutation, store: authority.store, origin: origin,
+            preservePendingWorkingChanges: true, decode: Self.decode,
             workingCommit: .init(
                 read: { self.workingRecoveryCommit },
                 record: { self.workingRecoveryCommit = $0 },

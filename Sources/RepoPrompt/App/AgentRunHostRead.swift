@@ -123,7 +123,7 @@ extension AgentRunHostAdmission {
         }
         guard absent(),
               let lookup = try? await AppSavedAgentSessionExecution.resolve(
-                  sessionID, store: activation.authority.store, isStillAuthorized: absent
+                  sessionID, store: activation.authority.store, workspaceID: workspaceID, isStillAuthorized: absent
               ), lookup.target.workspace.id == workspaceID else { throw denial }
         let target = lookup.target
         let workspace = try await canonicalWorkspace()
@@ -367,7 +367,7 @@ extension AgentRunHostAdmission {
             holdingPreparation = true
             let environment = try captureContinuationProviderEnvironment()
             let prepared = await manager.prepareSavedOversightTarget(
-                sessionID, providerEnvironment: environment, isStillAuthorized: { sourceIsCurrent }
+                sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
             )
             let restored: AgentSessionRuntimeStore.Writer
             switch prepared {

@@ -7,7 +7,7 @@ import RepoPromptWorkspaceContext
 @MainActor
 enum AgentSavedSessionTargetLoader {
     enum Failure: Error, Equatable {
-        case missing, ambiguous, changed, unreadable, providerSettingsUnavailable
+        case missing, ambiguous, changed, unreadable, catalogIncomplete, providerSettingsUnavailable
         case restorationInterrupted(String)
         case rootsUnavailable(WorkspaceRootReadinessFailure.Availability)
 
@@ -17,6 +17,7 @@ enum AgentSavedSessionTargetLoader {
             case .ambiguous: "target_ambiguous"
             case .changed: "target_binding_changed"
             case .unreadable: "target_saved_state_unreadable"
+            case .catalogIncomplete: "workspace_catalog_incomplete"
             case .providerSettingsUnavailable: "provider_settings_unavailable"
             case .restorationInterrupted: "target_restoration_interrupted"
             case .rootsUnavailable: "workspace_not_ready"
@@ -24,10 +25,11 @@ enum AgentSavedSessionTargetLoader {
         }
 
         var userFacingMessage: String? {
-            if case let .restorationInterrupted(message) = self {
-                return message
+            switch self {
+            case let .restorationInterrupted(message): message
+            case .catalogIncomplete: "Some workspace records are unavailable, so the app cannot verify a unique saved target across workspaces."
+            default: nil
             }
-            return nil
         }
     }
 

@@ -60,6 +60,21 @@ package struct DomainWorkspaceStore: Sendable {
         ), validatesOrigin: validatesOrigin)
     }
 
+    /// Agent carriers in the working journal are recoverable after restart. Require the
+    /// saved workspace to still be the same disk document before publishing or removing one.
+    package func replaceWorkingAgentCarrier(
+        document: DomainWorkspaceDocument, workspaceRevision: UInt64, origin: DomainCommandOrigin,
+        operationID: UUID, validatesOrigin: @escaping @Sendable () async -> Bool
+    ) async -> DomainCommandOutcome {
+        let envelope = DomainWorkspaceCommandEnvelope(
+            operationID: operationID, expectedWorkspaceRevision: workspaceRevision,
+            conflictRecoveryPolicy: .failClosed, origin: origin, command: .replaceWorkingDocument(document)
+        )
+        let first = await authority.executeContextMutation(envelope, requiresMatchingSavedDocument: true, validatesOrigin: validatesOrigin)
+        guard first.disposition == .failed, first.errorCode == .lockTimedOut, !Task.isCancelled else { return first }
+        return await authority.executeContextMutation(envelope, requiresMatchingSavedDocument: true, validatesOrigin: validatesOrigin)
+    }
+
     @discardableResult
     package func reloadExternalChanges() async -> DomainExternalReloadActivity {
         await authority.reloadExternalChanges()
@@ -778,14 +793,15 @@ actor DomainWorkspaceContextAuthority {
     }
 
     func executeContextMutation(
-        _ envelope: DomainWorkspaceCommandEnvelope, validatesOrigin: @escaping @Sendable () async -> Bool
+        _ envelope: DomainWorkspaceCommandEnvelope, requiresMatchingSavedDocument: Bool = false,
+        validatesOrigin: @escaping @Sendable () async -> Bool
     ) async -> DomainCommandOutcome {
-        await executeCommand(envelope, validatesOrigin: validatesOrigin)
+        await executeCommand(envelope, requiresMatchingSavedDocument: requiresMatchingSavedDocument, validatesOrigin: validatesOrigin)
     }
 
     private func executeCommand(
         _ envelope: DomainWorkspaceCommandEnvelope, diagnosticSaveGeneration: UInt64? = nil,
-        validatesOrigin: (@Sendable () async -> Bool)? = nil
+        requiresMatchingSavedDocument: Bool = false, validatesOrigin: (@Sendable () async -> Bool)? = nil
     ) async -> DomainCommandOutcome {
         await bootstrap()
         let fingerprint = envelope.fingerprint
@@ -866,7 +882,10 @@ actor DomainWorkspaceContextAuthority {
                 fingerprint: fingerprint
             )
         case let .replaceWorkingDocument(document):
-            await replaceWorkingDocument(document, envelope: envelope, fingerprint: fingerprint, validatesOrigin: validatesOrigin)
+            await replaceWorkingDocument(
+                document, envelope: envelope, fingerprint: fingerprint,
+                requiresMatchingSavedDocument: requiresMatchingSavedDocument, validatesOrigin: validatesOrigin
+            )
         case let .saveWorkspaceDocument(workspaceID):
             await saveWorkspace(
                 workspaceID,
@@ -2197,6 +2216,7 @@ actor DomainWorkspaceContextAuthority {
         _ document: DomainWorkspaceDocument,
         envelope: DomainWorkspaceCommandEnvelope,
         fingerprint: String,
+        requiresMatchingSavedDocument: Bool,
         validatesOrigin: (@Sendable () async -> Bool)?
     ) async -> DomainCommandOutcome {
         await acquireCatalogMutation()
@@ -2320,8 +2340,8 @@ actor DomainWorkspaceContextAuthority {
                     contextRevisions: contextUpdate.revisions,
                     contextTombstones: record.contextTombstones.merging(contextUpdate.tombstones) { _, new in new },
                     operations: operations,
-                    requiresMatchingConsolidationLifecycle: isDurableReplay || requiresDirtyLifecycleFence,
-                    requiresMatchingSavedDigest: isDurableReplay,
+                    requiresMatchingConsolidationLifecycle: requiresMatchingSavedDocument || isDurableReplay || requiresDirtyLifecycleFence,
+                    requiresMatchingSavedDigest: requiresMatchingSavedDocument || isDurableReplay,
                     now: recorded.recordedAt
                 )
                 catalogRevision = max(catalogRevision, persisted.catalogRevision)

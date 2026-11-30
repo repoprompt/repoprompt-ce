@@ -297,7 +297,7 @@ final class AgentSessionLifecycleAuthority {
     ) -> DurableAdmissionDecision {
         let hasCanonicalCommit = switch receipt.commitEvidence {
         case .none: false
-        case .canonicalWorking, .saved: true
+        case .canonicalWorking, .journaled, .saved: true
         }
         let durabilityRequiresRecovery = hasCanonicalCommit || {
             if case .persisted = receipt.outcome { return true }
@@ -323,8 +323,8 @@ final class AgentSessionLifecycleAuthority {
         }
 
         switch receipt.commitEvidence {
-        case .saved:
-            // Exact canonical/disk evidence wins over a lost or cancelled save response.
+        case .saved, .journaled:
+            // The publisher proved durable placement of this exact carrier.
             return .commit
         case .canonicalWorking:
             return .recoverWorkspace(.workspacePersistenceRejected)

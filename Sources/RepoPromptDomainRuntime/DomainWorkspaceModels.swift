@@ -245,6 +245,17 @@ package struct DomainWorkspaceSnapshot: Codable, Equatable {
     package let health: DomainAuthorityHealth
     package let contexts: [DomainContextSnapshot]
 
+    /// Identity and storage facts borrowed by a workspace operation. Revisions, compose
+    /// contents and display choices can advance independently of the placement.
+    package func hasSamePlacement(as baseline: DomainWorkspaceSnapshot) -> Bool {
+        let before = baseline.document.metadata
+        let after = document.metadata
+        return document.fileURL == baseline.document.fileURL
+            && after.workspaceID == before.workspaceID && after.repoPaths == before.repoPaths
+            && after.customStoragePath == before.customStoragePath && after.isSystemWorkspace == before.isSystemWorkspace
+            && after.isEphemeral == before.isEphemeral && after.consolidatedIntoWorkspaceID == before.consolidatedIntoWorkspaceID
+    }
+
     package init(
         document: DomainWorkspaceDocument,
         revisions: DomainRevisionState,

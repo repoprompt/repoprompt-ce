@@ -48,6 +48,59 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), before, "Metadata lookup must not rewrite the payload.")
     }
 
+    func testExactWorkspaceLookupSurvivesAnUnavailableCatalogMember() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspaceRoot = directory.appendingPathComponent("workspaces")
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        let missingID = UUID()
+        let missing = WorkspaceIndexEntry(
+            id: missingID, name: "Unavailable workspace", customStoragePath: nil, isSystemWorkspace: false, isHiddenInMenus: false
+        )
+        try JSONEncoder().encode([missing]).write(to: workspaceRoot.appendingPathComponent("workspacesIndex.json"))
+
+        let parentID = UUID()
+        let sessionID = UUID()
+        let tab = ComposeTabState(activeAgentSessionID: sessionID)
+        let storage = directory.appendingPathComponent("exact")
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        let workspace = WorkspaceModel(name: "Exact workspace", repoPaths: [], customStoragePath: storage, composeTabs: [tab])
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "exact-workspace-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: workspaceRoot, eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock { _ = await runtime.shutdown() }
+        let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
+        let created = try await client.create(workspace, fileURL: storage.appendingPathComponent("workspace.json"))
+        XCTAssertEqual(created.disposition, .applied)
+        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+            id: sessionID, workspaceID: workspace.id, composeTabID: tab.id,
+            name: "Saved child", itemCount: 0, parentSessionID: parentID
+        ), for: workspace)
+        let catalog = await runtime.workspaceStore.snapshot()
+        XCTAssertEqual(catalog.unavailableWorkspaceIDs, [missingID])
+
+        let exact = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: workspace.id) { true }
+        XCTAssertEqual(exact.target.entry.id, sessionID)
+        XCTAssertEqual(exact.target.entry.parentSessionID, parentID)
+        XCTAssertEqual(exact.target.tab.id, tab.id)
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime) { true }
+            XCTFail("An unscoped lookup cannot establish uniqueness across an incomplete catalog")
+        } catch let failure as AgentSavedSessionTargetLoader.Failure {
+            XCTAssertEqual(failure, .catalogIncomplete)
+        }
+
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: missingID) { true }
+            XCTFail("A missing origin must not fall back to another workspace")
+        } catch let failure as AgentSavedSessionTargetLoader.Failure {
+            XCTAssertEqual(failure, .changed)
+        }
+    }
+
     func testReadResamplesLiveEvidenceAndAuthoritativeRuntimeDoesNotNeedDisk() async throws {
         let id = UUID(), tab = ComposeTabState()
         var workspace = WorkspaceModel(name: "Live", repoPaths: [])
@@ -533,7 +586,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertNotNil(models.objectValue)
 
                     let spawn = try await AgentRunHostAdmission(host: host, invocation: .trustedLocal(toolName: "agent_run", metadata: metadata))
-                    let provisional = try await AgentRunHostChildCreation.publish(from: spawn, name: "Provisional child")
+                    let provisional = try await AgentHostSessionCreation.publish(from: spawn, name: "Provisional child")
                     let childID = provisional.command.identity.sessionID
                     let child = provisional.command.writer.session
                     XCTAssertEqual(child.parentSessionID, fixture.sessionID)
@@ -572,7 +625,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let recoveredWorkspace = try await spawn.canonicalWorkspace()
                     XCTAssertEqual(recoveredWorkspace.composeTabs, [visible, unparented, emptyTab])
                     XCTAssertEqual(recoveredWorkspace.lastSearchQuery, "flushed while leaving A")
-                    let emptyAdmission = try await AgentRunHostChildCreation.publish(
+                    let emptyAdmission = try await AgentHostSessionCreation.publish(
                         from: spawn, name: "Do not rename the existing tab", bindingEmptyTabID: emptyTab.id
                     )
                     do {

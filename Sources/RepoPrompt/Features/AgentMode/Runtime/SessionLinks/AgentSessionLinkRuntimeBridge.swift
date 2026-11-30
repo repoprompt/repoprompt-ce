@@ -254,6 +254,15 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         selection: AgentSessionLanePolicy.RoleSelection
     ) async throws -> AgentSessionLaneHostCreationOutcome
 
+    func agentSessionLinkCreateLane(
+        destinationWindowID: Int,
+        workspaceID: UUID,
+        creatorSessionID: UUID,
+        sessionName: String?,
+        selection: AgentSessionLanePolicy.RoleSelection,
+        authorizesPublication: @escaping @MainActor () async -> Bool
+    ) async throws -> AgentSessionLaneHostCreationOutcome
+
     /// `commit: false` runs the full non-mutating retirement preflight (required flush, stash
     /// cascade claims, save admission); `true` stashes under the supplied CAS fence.
     func agentSessionLinkRetireLane(
@@ -637,6 +646,18 @@ extension AgentSessionLinkEndpointHost {
         sessionName _: String?, selection _: AgentSessionLanePolicy.RoleSelection
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         throw AgentSessionLaneHostUnavailable.unavailable
+    }
+
+    func agentSessionLinkCreateLane(
+        destinationWindowID: Int, workspaceID: UUID, creatorSessionID: UUID,
+        sessionName: String?, selection: AgentSessionLanePolicy.RoleSelection,
+        authorizesPublication: @escaping @MainActor () async -> Bool
+    ) async throws -> AgentSessionLaneHostCreationOutcome {
+        guard await authorizesPublication() else { throw AgentSessionLaneHostUnavailable.unavailable }
+        return try await agentSessionLinkCreateLane(
+            destinationWindowID: destinationWindowID, workspaceID: workspaceID, creatorSessionID: creatorSessionID,
+            sessionName: sessionName, selection: selection
+        )
     }
 
     func agentSessionLinkRetireLane(
@@ -8881,7 +8902,10 @@ final class AgentSessionLinkRuntimeBridge {
                 workspaceID: workspaceID,
                 creatorSessionID: observerEndpoint.sessionID,
                 sessionName: request.sessionName,
-                selection: selection
+                selection: selection,
+                authorizesPublication: { [weak self] in
+                    await self?.laneCreationCallerIsCurrent(observerEndpoint, basis: callerBasis) == true
+                }
             )
         } catch is AgentSessionLaneHostUnavailable {
             return .refused(.hostUnavailable)

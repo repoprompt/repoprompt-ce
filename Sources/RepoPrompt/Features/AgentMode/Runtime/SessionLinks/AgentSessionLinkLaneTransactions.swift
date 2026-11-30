@@ -72,6 +72,37 @@ struct AgentSessionLaneAdmissionFailure: Error, Equatable {
         self.retainedAdmission = retainedAdmission
     }
 
+    @MainActor
+    init?(result: WorkspaceAgentFreshAdmission.Result) {
+        let receipt: AgentAdmissionPersistenceReceipt
+        let reason: AgentSessionLifecycleAuthority.RejectionReason
+        let retained: RetainedAdmission?
+        switch result {
+        case .created: return nil
+        case let .rejected(failed, rejection):
+            (receipt, reason, retained) = (failed, rejection, nil)
+        case let .recoveryRequired(identity, failed, rejection, recovery):
+            receipt = failed
+            reason = rejection
+            let disposition: RetainedAdmission.Recovery = switch recovery {
+            case .recovered: .recovered
+            case .alreadyRecovered: .alreadyRecovered
+            case .localOnly: .localOnly
+            case .ownershipChanged: .ownershipChanged
+            case .retryablePartial: .retryablePartial
+            case let .failed(category): .failed(category.rawValue)
+            case let .blockedManual(category): .blockedManual(category.rawValue)
+            }
+            retained = .init(identity: identity, recovery: disposition)
+        }
+        self.init(
+            reason: reason.rawValue, saveResult: receipt.outcome.diagnosticCategory,
+            category: receipt.outcome.normalizedFailureCategory?.rawValue ?? "none",
+            domainDiagnostic: receipt.outcome.domainDiagnostic, domainErrorCode: receipt.outcome.domainErrorCode?.rawValue,
+            workingCommitted: receipt.outcome.workingCommitted || receipt.commitEvidence != .none, retainedAdmission: retained
+        )
+    }
+
     var detail: String {
         "Lane admission did not complete (reason=\(reason), save=\(saveResult), category=\(category)). No provider was started."
     }

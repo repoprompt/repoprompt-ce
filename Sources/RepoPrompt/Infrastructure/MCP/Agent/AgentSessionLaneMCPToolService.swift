@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 
 /// Flat, bounded lane receipts. Failed durable admission never starts a provider.
 enum AgentSessionLaneMCPToolService {
@@ -15,16 +16,33 @@ enum AgentSessionLaneMCPToolService {
     }
 
     @MainActor
-    static func resolveDestination(workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?) -> AgentSessionLaneDestinationResolution {
-        let candidates = WindowStatesManager.shared.allWindows.compactMap { window -> Destination? in
-            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace else { return nil }
+    static func resolveDestination(
+        workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,
+        observer: DomainAgentSessionLinkEndpointIdentity? = nil
+    ) -> AgentSessionLaneDestinationResolution {
+        let owners = WindowStatesManager.shared
+        let requiredWorkspaceID: UUID?
+        if let observer, workspaceSelector == nil || workspaceSelector.flatMap(UUID.init(uuidString:)) == observer.workspaceID,
+           owners.independentLinkRuntime(for: observer) != nil
+        {
+            if let host = owners.canonicalLaneHost(routeID: observer.windowID, workspaceID: observer.workspaceID),
+               let workspace = host.workspaceActivation?.workspaceLease?.snapshot.document.metadata
+            {
+                return .available(.init(windowID: host.routeID, workspaceID: workspace.workspaceID, workspaceName: workspace.name))
+            }
+            // A single-session host can use a general host for its own project when one exists.
+            requiredWorkspaceID = observer.workspaceID
+        } else {
+            requiredWorkspaceID = nil
+        }
+        let candidates = owners.allWindows.compactMap { window -> Destination? in
+            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace,
+                  requiredWorkspaceID == nil || workspace.id == requiredWorkspaceID else { return nil }
             return Destination(windowID: window.windowID, workspaceID: workspace.id, workspaceName: workspace.name)
         }
         return selectDestinationResult(
-            candidates: candidates,
-            workspaceSelector: workspaceSelector,
-            callerWindowID: callerWindowID,
-            callerWorkspaceID: callerWorkspaceID
+            candidates: candidates, workspaceSelector: workspaceSelector,
+            callerWindowID: callerWindowID, callerWorkspaceID: callerWorkspaceID
         )
     }
 
