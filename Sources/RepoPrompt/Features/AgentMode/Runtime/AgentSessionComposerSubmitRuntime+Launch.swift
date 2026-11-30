@@ -407,6 +407,16 @@ extension AgentSessionComposerSubmitRuntime {
         var options = turn.options
         options.stopFence = stop
         let startup = AgentRunStartOutcomeRecorder()
+        if turn.providerSwitchPreparation?.agent == .antigravity, let links = host.scope.linkExecution {
+            startup.recoverUnwrittenProviderSwitch = { dispatchID in
+                await links.providerSwitchRecoverUnwrittenDispatch(
+                    session: turn.publication.command.writer.session, dispatchID: dispatchID, inputID: turn.userItemID
+                ) {
+                    receipt.settle(.notDispatched(AgentProviderHandover.antigravityBudgetRefusalMessage))
+                }
+            }
+        }
+        let recoversUnwrittenProviderSwitch = startup.recoverUnwrittenProviderSwitch != nil
         let outcome = await host.startCanonicalRequest(
             command: turn.publication.command, message: turn.message, attachments: turn.attachments,
             taggedFileAttachments: turn.providerTaggedFiles, codexFallbackContext: fallback,
@@ -425,7 +435,9 @@ extension AgentSessionComposerSubmitRuntime {
             }
         case nil:
             switch startup.outcome {
-            case .accepted: receipt.settle(.accepted)
+            case .accepted:
+                // ACP startup has taken the input. The late byte check may still prove no write.
+                if !recoversUnwrittenProviderSwitch { receipt.settle(.accepted) }
             case let .startFailed(message):
                 receipt.settle(.notDispatched(message ?? "The provider could not start this message."))
             }
