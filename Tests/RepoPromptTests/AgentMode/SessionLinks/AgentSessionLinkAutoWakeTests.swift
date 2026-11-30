@@ -3793,8 +3793,8 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         let gate = try makeResponseGate?(directory)
-        let provider = AgentSessionLinkCapturingACPProvider(
-            providerID: try XCTUnwrap(agent.acpProviderID), commandPath: script.path,
+        let provider = try AgentSessionLinkCapturingACPProvider(
+            providerID: XCTUnwrap(agent.acpProviderID), commandPath: script.path,
             environment: gate.map { ["ACP_HOLD_METHOD": "session/prompt", "ACP_RESPONSE_GATE": $0.path] } ?? [:]
         )
         let routeIdentity = MCPRouteIdentityAllocator.allocateHost()
