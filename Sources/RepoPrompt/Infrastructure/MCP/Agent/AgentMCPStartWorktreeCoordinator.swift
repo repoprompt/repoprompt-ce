@@ -24,6 +24,11 @@ struct AgentMCPStartWorktreeCoordinator {
             case create
         }
 
+        enum Target: Equatable {
+            case newSession
+            case existingSession
+        }
+
         static let argumentKeys: Set<String> = [
             "worktree",
             "worktree_id",
@@ -46,7 +51,13 @@ struct AgentMCPStartWorktreeCoordinator {
         let label: String?
         let color: String?
         let allowExternalPath: Bool
-        let inheritParentWorktreeBindings: Bool
+        let requestedParentInheritance: Bool?
+
+        /// A start can populate a new child from its parent. A restart keeps the existing
+        /// execution location unless the caller explicitly requests inheritance.
+        func inheritsParentWorktreeBindings(for target: Target) -> Bool {
+            !hasExplicitWorktreeArgs && (requestedParentInheritance ?? (target == .newSession))
+        }
 
         var hasExplicitWorktreeArgs: Bool {
             switch mode {
@@ -112,10 +123,10 @@ struct AgentMCPStartWorktreeCoordinator {
         let label = AgentMCPToolHelpers.normalizedString(args["worktree_label"])
         let color = AgentMCPToolHelpers.normalizedString(args["worktree_color"])
         let allowExternalPath = AgentMCPToolHelpers.parseBool(args["allow_external_worktree_path"]) ?? false
-        let inheritParentWorktreeBindings = try parseOptionalBool(
+        let requestedParentInheritance = try parseOptionalBool(
             args["inherit_worktree"],
             name: "inherit_worktree"
-        ) ?? true
+        )
         if let color, !GlobalSettingsStore.isValidWorktreeColorHex(color) {
             throw MCPError.invalidParams("worktree_color must be a valid #RRGGBB value.")
         }
@@ -155,7 +166,7 @@ struct AgentMCPStartWorktreeCoordinator {
             label: label,
             color: color,
             allowExternalPath: allowExternalPath,
-            inheritParentWorktreeBindings: inheritParentWorktreeBindings
+            requestedParentInheritance: requestedParentInheritance
         )
     }
 

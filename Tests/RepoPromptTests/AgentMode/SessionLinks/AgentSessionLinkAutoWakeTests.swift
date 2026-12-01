@@ -331,7 +331,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let coordinator = ClaudeAgentModeCoordinator(windowID: 401, workspacePathProvider: { _ in nil })
             let task = Task {
                 await f.scope.startup.start(
-                    session: session, initialMessage: "Stale augmented input", startOutcome: outcome,
+                    session: session, initialMessage: "/writer-proof Stale augmented input", startOutcome: outcome,
                     claudeCoordinator: coordinator, links: f.runtime, environment: environment
                 )
             }
@@ -1864,6 +1864,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.send))
     }
 
+    func testNewChatKeepsSelectionThroughRepromptAndFirstSaveProjection() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.repromptRefresh))
+    }
+
     func testPinningDuringFirstSaveKeepsTheFirstMessageAndWriter() async throws {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .firstMessage(.pin))
     }
@@ -1961,8 +1965,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     private enum FirstSaveAction: Equatable {
-        case send, pin, switchTabs, stop
+        case send, repromptRefresh, pin, switchTabs, stop
     }
+
+    private static let newChatReply = "Reply in the new chat."
 
     private enum VisibleSubmission: Equatable {
         case composer, composerWithHiddenRow, remoteFollowUp, composerWhileSwitchingTabs
@@ -2203,6 +2209,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let backgroundReply = "Completed while another chat is selected."
         if submission.switchesDuringStartup {
             provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = backgroundReply
+            provider.usesDefaultNormalizer = true
+        } else if submission == .firstMessage(.repromptRefresh) {
+            provider.environment["ACP_ASSISTANT_TEXT_ON_PROMPT"] = Self.newChatReply
             provider.usesDefaultNormalizer = true
         }
         defer { gate.release() }
@@ -2628,9 +2637,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 let siblingWriter = try host.scope.admit(session: sibling).identity
                 let deletion = Task { try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace) }
                 try await AsyncTestWait.waitUntil("commit deletion and capture the detached drain") {
-                    host.scope.sessionDeletionDrains[ObjectIdentifier(session)] != nil
+                    host.scope.sessionRemovalDrains[ObjectIdentifier(session)] != nil
                 }
-                let drain = try XCTUnwrap(host.scope.sessionDeletionDrains[ObjectIdentifier(session)])
+                let drain = try XCTUnwrap(host.scope.sessionRemovalDrains[ObjectIdentifier(session)])
                 gate.release()
                 try await deletion.value
                 let acknowledgement = await drain.wait(until: ContinuousClock.now.advanced(by: .seconds(2)))
@@ -2638,7 +2647,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 XCTAssertEqual(session.runState, .cancelled)
                 XCTAssertEqual(session.lastTerminalCommitRevision?.ownership.attemptID, attemptID)
                 XCTAssertFalse(command.writer.ownsPersistentClaim)
-                XCTAssertTrue(host.scope.sessionDeletionDrains.isEmpty)
+                XCTAssertTrue(host.scope.sessionRemovalDrains.isEmpty)
                 XCTAssertFalse(host.scope.isRetiring)
                 XCTAssertTrue(host.route.hasCurrentModelCatalogRoute)
                 XCTAssertTrue(rootLease.rootsAreCurrent)
@@ -3016,17 +3025,27 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let agent = window.agentModeViewModel
         let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
         navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
-        let source = await agent.ensureSessionReady(tabID: sourceTabID)
+        let openedNewChat = action == .repromptRefresh
+        if openedNewChat { await agent.openNewAgentComposer() }
+        let editorTabID = try XCTUnwrap(agent.currentTabID)
+        if openedNewChat { XCTAssertNotEqual(editorTabID, sourceTabID) }
+        let source = await agent.ensureSessionReady(tabID: editorTabID)
         source.selectedAgent = .openCode
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("present the unlinked composer") {
-            guard agent.currentTabID == sourceTabID else { return false }
+            guard agent.currentTabID == editorTabID else { return false }
             presentedTarget = AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget
             return presentedTarget != nil
         }
         let target = try XCTUnwrap(presentedTarget)
         XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
         let prompt = "Run this first message once"
+        if openedNewChat {
+            try await prepareNewChatReprompt(agent: agent, workspace: workspace, target: target, approved: prompt)
+        }
+        var selectionHistory: [UUID?] = []
+        let selections = window.promptManager.$activeComposeTabID.sink { selectionHistory.append($0) }
+        defer { selections.cancel() }
         let saveGate = AutoWakeCatalogAuthorityGate()
         let originalSaver = host.scope.persistence.saver
         var saving = false
@@ -3043,9 +3062,12 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
             return XCTFail("The visible composer did not claim its input")
         }
+        if openedNewChat {
+            XCTAssertEqual(agent.repromptAudits[claim.attempt.id]?.outcome, .approved)
+        }
         let send = Task { await agent.executePresentedComposerSubmitAttempt(text: prompt, claim: claim) }
         try await AsyncTestWait.waitUntil("hold the destination's first save") { saving }
-        let destinationTabID = try XCTUnwrap(agent.currentTabID)
+        let destinationTabID = openedNewChat ? editorTabID : try XCTUnwrap(agent.currentTabID)
         XCTAssertNotEqual(destinationTabID, sourceTabID)
         let destination = try XCTUnwrap(host.scope.sessions[destinationTabID])
         let sessionID = try XCTUnwrap(destination.activeAgentSessionID)
@@ -3055,6 +3077,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         switch action {
         case .send:
             break
+        case .repromptRefresh:
+            XCTAssertEqual(destinationTabID, editorTabID)
+            let authority = try XCTUnwrap(host.workspaceActivation?.authority)
+            let canonical = await authority.canonicalWorkspaceSnapshot(workspace.id)
+            XCTAssertEqual(canonical?.document.metadata.activeContextID, sourceTabID)
+            try await AsyncTestWait.waitUntil("the window accepts the new carrier from workspace authority") {
+                window.workspaceManager.modelRoutingTab(workspaceID: workspace.id, tabID: destinationTabID)?.activeAgentSessionID == sessionID
+            }
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, destinationTabID)
+            XCTAssertEqual(agent.currentTabID, destinationTabID)
         case .pin:
             window.promptManager.setComposeTabPinned(true, for: destinationTabID)
             XCTAssertEqual(window.workspaceManager.composeTab(with: destinationTabID)?.isPinned, true)
@@ -3092,6 +3124,40 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await host.scope.persistence.flushSaveRequired(writer: writer).get()
         let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
         XCTAssertEqual(saved?.transcript?.turns.compactMap { $0.request?.text }, [prompt])
+        if openedNewChat {
+            XCTAssertTrue(saved?.toLiveItems().contains { $0.kind == .assistant && $0.text == Self.newChatReply } == true)
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.activeComposeTabID, destinationTabID)
+            XCTAssertEqual(agent.currentTabID, destinationTabID)
+            XCTAssertTrue(selectionHistory.allSatisfy { $0 == destinationTabID })
+        }
+    }
+
+    private func prepareNewChatReprompt(
+        agent: AgentModeViewModel, workspace: WorkspaceModel, target: AgentComposerSubmitTarget, approved: String
+    ) async throws {
+        let suite = "FirstSendReprompt-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let url = try XCTUnwrap(workspace.customStoragePath).appendingPathComponent("reprompt-settings.json")
+        let settings = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
+        let previous = agent.modelRouterSettingsStore
+        addTeardownBlock { @MainActor in
+            agent.modelRouterSettingsStore = previous
+            defaults.removePersistentDomain(forName: suite)
+        }
+        var profile = settings.globalAgentModelsProfile()
+        profile.agentRepromptModelRaw = AIModel.gpt61SolLow.rawValue
+        settings.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        agent.modelRouterSettingsStore = settings
+        agent.repromptEnabled = true
+        agent.repromptAvailability = { $0 == .gpt61SolLow }
+        agent.repromptService = .init(transport: { _, _, publish in try await publish(approved) })
+        let draft = "Run my first message in this chat"
+        agent.storeDraftText(for: target.tabID, draft)
+        XCTAssertTrue(agent.prepareRepromptForComposerSend(target: target, text: draft))
+        try await AsyncTestWait.waitUntil("the new chat has a prepared rewrite") {
+            agent.repromptOperation?.phase == .completed
+        }
+        XCTAssertFalse(agent.prepareRepromptForComposerSend(target: target, text: approved))
     }
 
     private func assertSupersededVisibleAdoption(

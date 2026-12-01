@@ -35,12 +35,8 @@ final class AgentQuietMarkerProducerLifetime: @unchecked Sendable {
 
 // MARK: - Agent Tab Session
 
-/// Per-tab session state for agent mode.
-///
-/// Extracted from `AgentModeViewModel` nesting so Agent Mode runtime contracts can
-/// name the session type without the view-model namespace. This remains the single
-/// session authority; `AgentModeViewModel.TabSession` is a source-compatibility
-/// alias to exactly this class.
+/// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
+/// Presentation observes this state through the existing session observation callbacks.
 @MainActor
 final class AgentTabSession: ObservableObject {
     let tabID: UUID
@@ -711,7 +707,7 @@ final class AgentTabSession: ObservableObject {
     var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
     /// when MCP control is active, `.userConfigured` otherwise.
-    var permissionProfile: AgentModeViewModel.AgentPermissionProfile = .userConfigured
+    var permissionProfile: AgentProviderPermissionProfile = .userConfigured
 
     typealias PendingInstruction = AgentRunPendingInstruction
 
@@ -1260,7 +1256,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     var pendingNonCodexUserInputTokenQueue: [Int] = []
-    var activeNonCodexTurnTokenAccumulator: AgentModeViewModel.NonCodexTurnTokenAccumulator?
+    var activeNonCodexTurnTokenAccumulator: AgentNonCodexTurnTokenAccumulator?
 
     func beginProviderInitiatedTurnAccounting() {
         invalidateClaudeWakeUsage()
@@ -1297,7 +1293,7 @@ final class AgentTabSession: ObservableObject {
         let window: ContextUsageVouch?
         let confidence: ContextUsageSnapshotConfidence?
         let pendingTokens: [Int]
-        let accumulator: AgentModeViewModel.NonCodexTurnTokenAccumulator?
+        let accumulator: AgentNonCodexTurnTokenAccumulator?
     }
 
     func captureProviderSwitchContext() -> ProviderSwitchContextSnapshot {
@@ -1659,7 +1655,7 @@ final class AgentTabSession: ObservableObject {
 
     /// The permission profile the current Codex controller was created with.
     /// Used to detect when MCP control changes require controller recycling.
-    var codexControllerPermissionProfile: AgentModeViewModel.AgentPermissionProfile?
+    var codexControllerPermissionProfile: AgentProviderPermissionProfile?
     /// The task label kind the current Codex controller was created with.
     /// Used to detect when role-specific native tool overrides require controller recycling.
     var codexControllerTaskLabelKind: AgentModelCatalog.TaskLabelKind?
@@ -2392,7 +2388,7 @@ final class AgentTabSession: ObservableObject {
 
     private func currentQuietBaseline() -> AgentRunQuietLedger.Baseline? {
         guard !runState.isActive,
-              derivedTranscriptSyncState == AgentModeViewModel.makeDerivedTranscriptSyncState(
+              derivedTranscriptSyncState == AgentSessionTranscriptRuntime.syncState(
                   for: self, projectionProtection: transcriptProjectionProtection
               ),
               let turn = transcript.turns.last, turn.retentionTier == .full else { return nil }
@@ -3122,7 +3118,7 @@ final class AgentTabSession: ObservableObject {
                 test_fullRetentionPayloadMapScannedItemCount += items.count
             #endif
             replaceEphemeralToolResultPayloadMap(
-                AgentModeViewModel.rebuildEphemeralToolResultPayloadMap(
+                AgentSessionTranscriptBuilder.rebuildEphemeralToolResultPayloadMap(
                     from: items,
                     diagnosticContext: "tab_session tab_id=\(tabID.uuidString) rebuildSourceItemDerivedState"
                 ),
@@ -3952,9 +3948,4 @@ final class AgentSessionCreationClaim {
               session.qualifiedRestorationReadiness == .pending(token) else { return nil }
         return token
     }
-}
-
-extension AgentModeViewModel {
-    /// Source-compatibility alias for the extracted per-tab session type.
-    typealias TabSession = AgentTabSession
 }

@@ -1191,6 +1191,46 @@ import XCTest
             XCTAssertEqual(reopened.copyPresetId, copyPresetID)
         }
 
+        func testReopeningCurrentFolderPreservesVisibleTabOverSavedSelection() async throws {
+            let runtime = try await makeDomainRuntime()
+            let manager = makeManager(domainRuntime: runtime)
+            let bridge = try XCTUnwrap(domainBridges.last)
+            await manager.awaitInitialized()
+            await manager.awaitInitialWorkspaceActivationCompletion()
+            let folder = try makeFolder(named: "KeepSelectedTab")
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1919)
+            let older = ComposeTabState(name: "Saved selection", promptText: "Older prompt")
+            let visible = ComposeTabState(name: "Window selection", promptText: "Current prompt")
+            let workspace = WorkspaceModel(
+                name: "Existing workspace", repoPaths: [folder.path],
+                composeTabs: [older, visible], activeComposeTabID: older.id
+            )
+            try await createAuthorityWorkspace(workspace, using: client)
+            try await waitUntil { manager.workspace(withID: workspace.id) != nil }
+            let projected = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            let switched = await manager.switchWorkspace(to: projected, saveState: false)
+            XCTAssertTrue(switched.didSwitch)
+            await manager.promptViewModel.switchComposeTab(visible.id)
+            await manager.debugDrainScheduledSaves()
+            XCTAssertEqual(manager.promptViewModel.activeComposeTabID, visible.id)
+            await bridge.stopAndJoinForTesting()
+
+            let latest = await client.canonicalWorkspaceSnapshot(workspace.id)
+            let snapshot = try XCTUnwrap(latest)
+            var peer = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+            peer.activeComposeTabID = older.id
+            peer.dateModified = Date()
+            try await saveAuthoritativeWorkspace(peer, using: client)
+            try await manager.openWorkspace(fromFolderURL: folder, behavior: .createNewWorkspace)
+
+            XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, visible.id)
+            XCTAssertEqual(manager.promptViewModel.activeComposeTabID, visible.id)
+            XCTAssertEqual(manager.promptViewModel.promptText, visible.promptText)
+            let canonical = await client.canonicalWorkspaceSnapshot(workspace.id)
+            XCTAssertEqual(canonical?.document.metadata.activeContextID, older.id)
+        }
+
         func testInteractiveReuseReloadsStaleActiveAuthorityProjection() async throws {
             try await assertInteractiveStaleActivation(metadataPublished: false, refreshBlocked: false)
         }

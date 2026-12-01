@@ -123,7 +123,7 @@ final class AgentSessionHostStartupResources {
         }
         return .init(store: lease.resources.files, lookupSource: .init(
             activeAgentSessionID: origin.writer.identity.sessionID, worktreeBindings: worktreeBindings
-        ), workspacePaths: workspacePaths, retainedRoots: lease, isCurrent: { self.isCurrent }, validate: { await self.validate() })
+        ), workspacePaths: workspacePaths, retainedRoots: lease, validation: .startup(self))
     }
 
     func initialThreadInput(for session: AgentTabSession) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput? {
@@ -133,7 +133,9 @@ final class AgentSessionHostStartupResources {
         return .init(workspace: workspace, selection: selection, promptText: promptText)
     }
 
-    func captureProviderLaunchInput(for command: AgentSessionRuntimeStore.Command) async throws -> AgentProviderLaunchInput {
+    func captureProviderLaunchInput(
+        for command: AgentSessionRuntimeStore.Command, inputSources: [AgentSessionProviderInputRuntime.WorkspaceSource] = []
+    ) async throws -> AgentProviderLaunchInput {
         try command.requireCurrent()
         guard command.writer.scope === origin.writer.scope, command.writer.session === origin.writer.session,
               command.writer.identity == origin.writer.identity, isCurrent
@@ -141,12 +143,23 @@ final class AgentSessionHostStartupResources {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
         guard await validate() else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        // Input rendered from this exact startup receipt shares its validation. Independently
+        // captured bytes, including provider-switch context, keep their own authority checks.
+        let independentSources = inputSources.filter { !$0.sharesValidation(with: self) }
         try command.requireCurrent()
-        guard isCurrent else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
-        return try .init(
+        let launch = try AgentProviderLaunchInput(
             origin: command, workspace: workspace, bindings: worktreeBindings,
-            resourcesAreCurrent: { self.isCurrent }, validateResources: { await self.validate() }
+            resourcesAreCurrent: { self.isCurrent }, validateResources: { await self.validate() },
+            inputSources: independentSources
         )
+        let session = command.writer.session
+        guard launch.isCurrent(for: session) else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        for source in independentSources {
+            guard await source.validate(), launch.isCurrent(for: session) else {
+                throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+            }
+        }
+        return launch
     }
 
     func availabilityFailure(_ agent: AgentProviderKind) -> String? {

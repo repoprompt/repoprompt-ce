@@ -618,7 +618,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 try await withFixture { fixture in
                     let vm = fixture.viewModel
                     let catalog = vm.test_providerSwitchSkillCatalog
-                    vm.storeDraftText(for: fixture.sourceSession.tabID, "preview lookup requires skill discovery")
+                    vm.storeDraftText(for: fixture.sourceSession.tabID, "/fixture-skill preview lookup requires skill discovery")
                     let discovery = SwitchGate()
                     let deadline = SwitchGate()
                     catalog.test_beforePublish = { await discovery.wait() }
@@ -1015,7 +1015,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     defer { gate.open()
                         catalog.test_beforePublish = nil
                     }
-                    let task = Task { await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "ordinary switched input") }
+                    let task = Task { await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "/fixture-skill switched input") }
                     do {
                         try await AsyncTestWait.waitUntil("runtime input reaches real skill discovery") { gate.entered }
                     } catch {
@@ -1336,7 +1336,8 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let session = fixture.sourceSession
                     session.selectedAgent = .openCode
                     try installSwitch(fixture)
-                    fixture.viewModel.storeDraftText(for: session.tabID, "keep draft")
+                    let draft = "/fixture-skill keep draft"
+                    fixture.viewModel.storeDraftText(for: session.tabID, draft)
                     var didEnterAugmentation = false
                     let release = AgentSessionLinkStopSignal<Void>()
                     defer { release.finish(()) }
@@ -1347,10 +1348,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     }
                     defer { catalog.test_beforePublish = nil }
                     let rows = session.items.map(\.id)
-                    let claim = try composerClaim(fixture, text: "keep draft")
+                    let claim = try composerClaim(fixture, text: draft)
                     var completed: AgentModeViewModel.UserTurnSubmissionResult?
                     let submission = Task {
-                        let result = await fixture.viewModel.executeComposerSubmitAttempt(text: "keep draft", claim: claim)
+                        let result = await fixture.viewModel.executeComposerSubmitAttempt(text: draft, claim: claim)
                         completed = result
                         return result
                     }
@@ -1358,7 +1359,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     try await AsyncTestWait.waitUntil("composition enters its gate or refuses") { didEnterAugmentation || completed != nil }
                     guard didEnterAugmentation else { return XCTFail("Expected asynchronous composition, received \(String(describing: completed))") }
                     XCTAssertNotNil(session.activeComposerSubmitAttempt)
-                    XCTAssertEqual(session.draftText, "keep draft")
+                    XCTAssertEqual(session.draftText, draft)
                     if drift == "stop" {
                         session.stopState.invalidateScheduledStarts()
                     } else if drift == "binding" {
@@ -1370,7 +1371,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     let result = await submission.value
                     guard case .blocked = result else { return XCTFail("Drift during composition must refuse") }
                     XCTAssertEqual(session.items.map(\.id), rows)
-                    XCTAssertEqual(session.draftText, "keep draft")
+                    XCTAssertEqual(session.draftText, draft)
                     XCTAssertNil(session.agentTask)
                     XCTAssertNil(session.acpController)
                     XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)

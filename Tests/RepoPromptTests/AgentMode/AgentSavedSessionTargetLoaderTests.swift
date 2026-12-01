@@ -7,6 +7,7 @@ import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import XCTest
 
 private actor SavedHostCatalogConnection: MCPServerConnection {
@@ -88,6 +89,62 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         XCTAssertEqual(target.tab.activeAgentSessionID, tab.activeAgentSessionID)
         XCTAssertEqual(reads, 1)
         XCTAssertEqual(try Data(contentsOf: file), before, "Metadata lookup must not rewrite the payload.")
+    }
+
+    func testExactWorkspaceLookupSurvivesAnUnavailableCatalogMember() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspaceRoot = directory.appendingPathComponent("workspaces")
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        let missingID = UUID()
+        let missing = WorkspaceIndexEntry(
+            id: missingID, name: "Unavailable workspace", customStoragePath: nil, isSystemWorkspace: false, isHiddenInMenus: false
+        )
+        try JSONEncoder().encode([missing]).write(to: workspaceRoot.appendingPathComponent("workspacesIndex.json"))
+
+        let parentID = UUID()
+        let sessionID = UUID()
+        let tab = ComposeTabState(activeAgentSessionID: sessionID)
+        let storage = directory.appendingPathComponent("exact")
+        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        let workspace = WorkspaceModel(name: "Exact workspace", repoPaths: [], customStoragePath: storage, composeTabs: [tab])
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "exact-workspace-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: workspaceRoot, eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock { _ = await runtime.shutdown() }
+        let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 101)
+        let created = try await client.create(workspace, fileURL: storage.appendingPathComponent("workspace.json"))
+        XCTAssertEqual(created.disposition, .applied)
+        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+            id: sessionID, workspaceID: workspace.id, composeTabID: tab.id,
+            name: "Saved child", itemCount: 0, parentSessionID: parentID
+        ), for: workspace)
+        let catalog = await runtime.workspaceStore.snapshot()
+        XCTAssertEqual(catalog.unavailableWorkspaceIDs, [missingID])
+
+        let exact = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: workspace.id) { true }
+        XCTAssertEqual(exact.target.entry.id, sessionID)
+        XCTAssertEqual(exact.target.entry.parentSessionID, parentID)
+        XCTAssertEqual(exact.target.tab.id, tab.id)
+        XCTAssertTrue(AgentRunHostAdmission.allowsBoundStart(callerSessionID: parentID, parentSessionID: exact.target.entry.parentSessionID))
+        XCTAssertFalse(AgentRunHostAdmission.allowsBoundStart(callerSessionID: UUID(), parentSessionID: exact.target.entry.parentSessionID))
+        XCTAssertTrue(AgentRunHostAdmission.allowsBoundStart(callerSessionID: parentID, parentSessionID: nil))
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime) { true }
+            XCTFail("An unscoped lookup cannot establish uniqueness across an incomplete catalog")
+        } catch let failure as AgentSavedSessionTargetLoader.Failure {
+            XCTAssertEqual(failure, .catalogIncomplete)
+        }
+
+        do {
+            _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime, workspaceID: missingID) { true }
+            XCTFail("A missing origin must not fall back to another workspace")
+        } catch let failure as AgentSavedSessionTargetLoader.Failure {
+            XCTAssertEqual(failure, .changed)
+        }
     }
 
     func testReadResamplesLiveEvidenceAndAuthoritativeRuntimeDoesNotNeedDisk() async throws {
@@ -275,12 +332,28 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
     }
 
     func testProductionSavedTargetRunsProviderAndRegisteredToolsAndPersistsWithoutWindow() async throws {
+        try await exerciseProductionSavedTarget(useManuallyAddedWorktree: false)
+    }
+
+    func testProductionChildStartsInExistingLinkedWorktreeWithDirtyWorkspace() async throws {
+        try await exerciseProductionSavedTarget(useManuallyAddedWorktree: true)
+    }
+
+    private func exerciseProductionSavedTarget(useManuallyAddedWorktree: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SavedHost-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let git = try ReviewGitRepositoryFixture(name: "SavedHost", parentDirectory: directory)
         let root = try git.makeRepository(named: "repo", files: ["Witness.swift": "func savedHostNeedle() -> Int { 42 }\n"])
         let file = root.appendingPathComponent("Witness.swift")
+        let manuallyAddedWorktree: URL?
+        if useManuallyAddedWorktree {
+            let checkout = git.sandbox.appendingPathComponent("manual-child", isDirectory: true)
+            try git.runGit(["worktree", "add", "-b", "manual-child", checkout.path], at: root)
+            manuallyAddedWorktree = checkout.resolvingSymlinksInPath().standardizedFileURL
+        } else {
+            manuallyAddedWorktree = nil
+        }
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         let assistantText = "The saved host completed this controlled turn."
         let preferences = GlobalSettingsStore.shared
@@ -476,7 +549,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let structure = try await invoke("get_code_structure", ["paths": .array([.string(file.path)])])
                     XCTAssertTrue(String(describing: structure).contains("Witness.swift"), "\(structure)")
                     let worktrees = try await invoke("manage_worktree", ["op": .string("list")])
-                    XCTAssertEqual(worktrees.objectValue?["total_count"]?.intValue, 1, "\(worktrees)")
+                    XCTAssertEqual(worktrees.objectValue?["total_count"]?.intValue, useManuallyAddedWorktree ? 2 : 1, "\(worktrees)")
+                    if let manuallyAddedWorktree {
+                        XCTAssertTrue(String(describing: worktrees).contains(manuallyAddedWorktree.path), "\(worktrees)")
+                    }
                     let history = try await invoke("history", [
                         "op": .string("list_sessions"), "workspace": .string(workspace.id.uuidString)
                     ])
@@ -599,7 +675,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertNotNil(models.objectValue)
 
                     let spawn = try await AgentRunHostAdmission(host: host, invocation: .trustedLocal(toolName: "agent_run", metadata: metadata))
-                    let provisional = try await AgentRunHostChildCreation.publish(from: spawn, name: "Provisional child")
+                    let provisional = try await AgentHostSessionCreation.publish(from: spawn, name: "Provisional child")
                     let childID = provisional.command.identity.sessionID
                     let child = provisional.command.writer.session
                     XCTAssertEqual(child.parentSessionID, fixture.sessionID)
@@ -638,7 +714,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let recoveredWorkspace = try await spawn.canonicalWorkspace()
                     XCTAssertEqual(recoveredWorkspace.composeTabs, [visible, unparented, emptyTab])
                     XCTAssertEqual(recoveredWorkspace.lastSearchQuery, "flushed while leaving A")
-                    let emptyAdmission = try await AgentRunHostChildCreation.publish(
+                    let emptyAdmission = try await AgentHostSessionCreation.publish(
                         from: spawn, name: "Do not rename the existing tab", bindingEmptyTabID: emptyTab.id
                     )
                     do {
@@ -697,10 +773,28 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     } catch {
                         XCTAssertEqual(error.localizedDescription, AgentSessionTargetOperationGuard.denialError(sessionID: unparentedID).localizedDescription)
                     }
-                    let childOutcome = try await invoke(MCPWindowToolName.agentRun, [
+                    var childStartArgs: [String: Value] = [
                         "op": .string("start"), "message": .string(childMessage), "model_id": .string(modelID),
                         "session_name": .string("Accepted child"), "timeout": .int(10), "detach": .bool(true)
-                    ])
+                    ]
+                    let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+                    let beforeChild = try XCTUnwrap(snapshot)
+                    let savedWorkspace = try Data(contentsOf: beforeChild.document.fileURL)
+                    let peerSelection = StoredSelection(selectedPaths: [file.path])
+                    if let manuallyAddedWorktree {
+                        childStartArgs["worktree"] = .string(manuallyAddedWorktree.path)
+                        childStartArgs["worktree_repo_root"] = .string(root.path)
+                        var working = try JSONDecoder().decode(WorkspaceModel.self, from: beforeChild.document.documentBytes)
+                        let peerIndex = try XCTUnwrap(working.composeTabs.firstIndex { $0.id == unparented.id })
+                        working.composeTabs[peerIndex].selection = peerSelection
+                        let pending = try await authority.replaceWorkingFailClosed(
+                            working, fileURL: beforeChild.document.fileURL, expectedWorkspaceRevision: beforeChild.revisions.workingRevision
+                        )
+                        XCTAssertEqual(pending.disposition, .applied)
+                        XCTAssertNotNil(pending.after?.dirtyRevision)
+                        XCTAssertEqual(try Data(contentsOf: beforeChild.document.fileURL), savedWorkspace)
+                    }
+                    let childOutcome = try await invoke(MCPWindowToolName.agentRun, childStartArgs)
                     let launchedRawID = try XCTUnwrap(childOutcome.objectValue?["session_id"]?.stringValue)
                     let launchedID = try XCTUnwrap(UUID(uuidString: launchedRawID))
                     guard case let .unique(launchedWriter) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: launchedID),
@@ -709,6 +803,20 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     acceptedChild = launchedHost
                     XCTAssertEqual(childOutcome.objectValue?["status"], .string("running"))
                     XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
+                    if let manuallyAddedWorktree {
+                        XCTAssertEqual(launchedWriter.session.worktreeBindings.count, 1)
+                        let binding = try XCTUnwrap(launchedWriter.session.worktreeBindings.first)
+                        let checkout = URL(fileURLWithPath: binding.worktreeRootPath).resolvingSymlinksInPath().standardizedFileURL
+                        XCTAssertEqual(checkout.path, manuallyAddedWorktree.path)
+                        let afterChildRead = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
+                        let afterChild = try XCTUnwrap(afterChildRead)
+                        let working = try JSONDecoder().decode(WorkspaceModel.self, from: afterChild.document.documentBytes)
+                        XCTAssertEqual(afterChild.revisions.savedRevision, beforeChild.revisions.savedRevision)
+                        XCTAssertNotNil(afterChild.revisions.dirtyRevision)
+                        XCTAssertEqual(try Data(contentsOf: afterChild.document.fileURL), savedWorkspace)
+                        XCTAssertEqual(working.composeTabs.first(where: { $0.id == unparented.id })?.selection, peerSelection)
+                        XCTAssertEqual(working.composeTabs.first(where: { $0.id == launchedWriter.session.tabID })?.activeAgentSessionID, launchedID)
+                    }
                     XCTAssertTrue(spawn.sourceIsCurrent, "Starting the child does not rebind its caller")
                     /// The scripted ACP provider does not connect its own MCP client. Complete
                     /// the child's handshake independently, with its issued policy and route.
@@ -927,11 +1035,24 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     try await assertReadOnlySubscriptionRefusesCanonicalInput(childSession) { arguments in
                         try await invoke(MCPWindowToolName.agentRun, arguments)
                     }
-                    let restarted = try await invoke(MCPWindowToolName.agentRun, [
+                    var restartArgs: [String: Value] = [
                         "op": .string("start"), "_tabID": .string(childSession.tabID.uuidString), "message": .string(cancelledMessage),
                         "model_id": .string(modelID), "timeout": .int(10), "detach": .bool(true)
-                    ])
+                    ]
+                    let originalBindings = childSession.worktreeBindings
+                    if manuallyAddedWorktree != nil {
+                        restartArgs["inherit_worktree"] = .bool(true)
+                        do {
+                            _ = try await invoke(MCPWindowToolName.agentRun, restartArgs)
+                            XCTFail("An explicit inheritance request must refuse conflicting bindings")
+                        } catch let MCPError.invalidParams(detail) {
+                            XCTAssertTrue(detail?.contains("child worktree bindings conflict") == true, detail ?? "Missing worktree refusal")
+                        }
+                        restartArgs.removeValue(forKey: "inherit_worktree")
+                    }
+                    let restarted = try await invoke(MCPWindowToolName.agentRun, restartArgs)
                     XCTAssertEqual(restarted.objectValue?["session_id"], reference, "An explicit bound tab must retain its exact existing session")
+                    XCTAssertEqual(childSession.worktreeBindings, originalBindings)
                     _ = try await connectChild()
                     try await cancelledGate.waitUntilEntered()
                     XCTAssertNotEqual(childSession.mcpControlContext?.registration, previousCursor.registration)

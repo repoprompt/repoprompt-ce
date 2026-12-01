@@ -429,7 +429,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         guard !writer.isClosing, manager.activeWorkspaceID == workspaceID, let published = manager.activeWorkspace else {
             return .init(failure: "group_projection_changed", localChanges: true)
         }
-        writer.promptManager.loadComposeTabsFromWorkspace(published)
+        writer.promptManager.refreshComposeTabsFromWorkspace(published)
         manager.markWorkspaceDirty()
         let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
         let workingCommitted: Bool = if case let .rejected(rejection) = persistence { rejection.workingCommitted } else { false }
@@ -490,7 +490,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 tab.sidebarGroupOrder = value
             }
             if let workspace = peer.workspaceManager.activeWorkspace {
-                peer.promptManager.loadComposeTabsFromWorkspace(workspace)
+                peer.promptManager.refreshComposeTabsFromWorkspace(workspace)
             }
         }
         guard let settled = currentProjection(), settled.rows.allSatisfy({ row in
@@ -725,7 +725,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 }
                 continue
             }
-            window.promptManager.loadComposeTabsFromWorkspace(published.workspace)
+            window.promptManager.refreshComposeTabsFromWorkspace(published.workspace)
             manager.markWorkspaceDirty()
             let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
             guard persistence.acceptedForLifecycleAdmission, persistence.workspaceID == workspaceID else {
@@ -959,7 +959,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             _ = mutate(&tab)
         }
         guard !changed.isEmpty, let workspace = manager.activeWorkspace else { return [] }
-        window.promptManager.loadComposeTabsFromWorkspace(workspace)
+        window.promptManager.refreshComposeTabsFromWorkspace(workspace)
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         return changed

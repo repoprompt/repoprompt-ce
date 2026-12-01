@@ -2986,12 +2986,20 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: owner)
         let relativePath = "reports/export.md"
         let target = owner.appendingPathComponent(relativePath)
-        let saved = owner.appendingPathComponent("saved.md")
-        // A file replaced by a symlink after the write is excluded from catalog materialization.
-        await store.setCreateFilePostDiskWriteHandlerForTesting { _, _ in
+        let saved = peer.appendingPathComponent("saved.md")
+        await store.setCreateFilePostDiskWriteHandlerForTesting { writtenRootID, _ in
+            // Drain accepted filesystem events before moving the regular file and reconciling its removal.
+            await store.stopWatchingRoot(id: writtenRootID)
+            let ingress = await store.publisherIngressDebugSnapshotForTesting(rootID: writtenRootID)
+            await store.waitUntilPublisherIngressAppliedForTesting(
+                rootID: writtenRootID, servicePublicationSequence: ingress.acceptedServicePublicationSequence
+            )
             try FileManager.default.moveItem(at: target, to: saved)
+            await store.reconcileLoadedRootCatalogWithDisk(rootID: writtenRootID)
+            // The replacement points outside the admitted root and cannot be cataloged there.
             try FileManager.default.createSymbolicLink(at: target, withDestinationURL: saved)
         }
+        addTeardownBlock { await store.setCreateFilePostDiskWriteHandlerForTesting(nil) }
 
         let destination = try await server.writePromptExportFile(path: relativePath, content: "export", mutationRootMappings: [])
         XCTAssertEqual(destination.rootID, root.id)
@@ -3000,6 +3008,8 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "export")
         let file = await store.file(rootID: root.id, relativePath: relativePath)
         XCTAssertNil(file)
+        let watcherIsActive = try await store.rootWatcherIsActiveForTesting(rootID: root.id)
+        XCTAssertFalse(watcherIsActive)
     }
 
     @MainActor
