@@ -29,8 +29,8 @@ final class AgentSessionUsageRuntime {
             addUserInputTokensToActiveNonCodexTurn: { [self] tokens, session in
                 addUserInputTokensToActiveNonCodexTurn(tokens, for: session)
             },
-            startNonCodexTurnAccountingIfNeeded: { [self] session, message in
-                if startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: message) {
+            startNonCodexTurnAccountingIfNeeded: { [self] session, message, consumesQueuedEstimate in
+                if startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: message, consumesQueuedEstimate: consumesQueuedEstimate) {
                     scheduleSave(session)
                 }
             },
@@ -174,16 +174,25 @@ final class AgentSessionUsageRuntime {
         session.contextCompactedAt = nil
     }
 
+    func enqueueUserTurnEstimate(message: String, attachments: [AgentFileAttachment], for session: AgentTabSession) {
+        let provider = session.selectedAgent
+        nonCodexContextUsageEstimator(for: provider)?.enqueueUserTurnEstimate(
+            messageForProvider: AgentSessionProviderInputRuntime.renderProviderMessage(text: message, attachments: attachments, agent: provider),
+            session: session
+        )
+    }
+
     func dequeuePendingNonCodexUserTokens(for session: AgentTabSession) -> Int? {
         guard !session.pendingNonCodexUserInputTokenQueue.isEmpty else { return nil }
         return session.pendingNonCodexUserInputTokenQueue.removeFirst()
     }
 
-    func startNonCodexTurnAccountingIfNeeded(for session: AgentTabSession, initialMessage: String) -> Bool {
+    func startNonCodexTurnAccountingIfNeeded(for session: AgentTabSession, initialMessage: String, consumesQueuedEstimate: Bool = true) -> Bool {
         guard let estimator = nonCodexContextUsageEstimator(for: session.selectedAgent) else { return false }
         let didAppend = session.activeNonCodexTurnTokenAccumulator != nil
             && finalizeNonCodexTurnUsageIfNeeded(for: session, promptTokens: nil, completionTokens: nil, contextUsedTokens: nil)
-        estimator.beginTurn(session: session, initialMessage: initialMessage)
+        let queuedTokens = consumesQueuedEstimate ? estimator.dequeueQueuedUserTurnEstimate(session: session) : nil
+        estimator.beginTurn(session: session, initialMessage: initialMessage, queuedTokens: queuedTokens)
         return didAppend
     }
 

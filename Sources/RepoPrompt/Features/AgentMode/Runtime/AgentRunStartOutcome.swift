@@ -227,6 +227,8 @@ final class AgentRunStartOutcomeRecorder {
         didSet { hasRecordedOutcome = true }
     }
 
+    var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+
     let allowsStartup: () -> Bool
     private let attemptStarted: ((AgentRunOwnership) -> Void)?
 

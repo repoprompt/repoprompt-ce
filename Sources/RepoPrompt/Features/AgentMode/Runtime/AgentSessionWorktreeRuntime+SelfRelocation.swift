@@ -182,16 +182,28 @@ extension AgentSessionWorktreeRuntime {
                 row: "The requested worktree switch was not applied because the runtime continuation or tool-drain capability was unavailable. The session remains in its previous location."
             )
         }
-        guard let admission = try? admit(command) else {
-            return settleSelfWorktreeRelocation(
-                pending, session: session,
-                row: "The requested worktree switch was not applied because the session's execution workspace was unavailable."
-            )
-        }
         func isCurrent() -> Bool {
             command.isCurrent
                 && session.activeAgentSessionID == pending.writer.sessionID
                 && session.pendingSelfWorktreeRelocation?.id == pending.id
+        }
+        // Canonical hosts borrow their own activation; the admission await can observe
+        // supersession or Stop, which settle exactly as they do inside the idle loop below.
+        let admission: Admission
+        do {
+            admission = try await admitForExecution(command)
+        } catch {
+            guard isCurrent() else { return settleSelfWorktreeRelocation(pending, session: session, row: nil) }
+            guard stopFence.permitsQueuedDelivery(to: session) else {
+                return settleSelfWorktreeRelocation(
+                    pending, session: session,
+                    row: "The requested worktree switch was cancelled by Stop. The session remains in its previous location."
+                )
+            }
+            return settleSelfWorktreeRelocation(
+                pending, session: session,
+                row: "The requested worktree switch was not applied because the session's execution workspace was unavailable."
+            )
         }
         var lastRefusal: String?
         let clock = ContinuousClock()

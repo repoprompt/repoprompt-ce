@@ -312,6 +312,17 @@ public class AIQueriesService {
         )
     }
 
+    /// Count-only end-of-stream facts for strict lanes; no text, no terminal outcome.
+    static func streamEndDiagnosticsOutput(for result: AIStreamResult) -> ChatStreamOutput? {
+        guard let diagnostics = result.streamEndDiagnostics else { return nil }
+        return ChatStreamOutput(
+            text: "",
+            reasoning: nil,
+            tokens: ChatTokenInfo(),
+            streamEndDiagnostics: diagnostics
+        )
+    }
+
     static func terminalOutcome(for result: AIStreamResult) throws -> ChatStreamTerminalOutcome? {
         switch result.type {
         case "message_stop":
@@ -421,6 +432,10 @@ public class AIQueriesService {
 
                             if let activityOutput = Self.transportActivityOutput(for: result) {
                                 continuation.yield(activityOutput)
+                                continue streamLoop
+                            }
+                            if let diagnosticsOutput = Self.streamEndDiagnosticsOutput(for: result) {
+                                continuation.yield(diagnosticsOutput)
                                 continue streamLoop
                             }
 

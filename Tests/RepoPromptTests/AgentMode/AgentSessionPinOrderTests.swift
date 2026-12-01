@@ -575,7 +575,18 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         }
         await gate.waitUntilEntered()
 
-        // Simulate pinning the initializing tab while RunStart is awaiting resource validation.
+        let captured = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        let canonical = try XCTUnwrap(captured)
+        var overlay = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
+        let overlayTab = try XCTUnwrap(overlay.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
+        overlay.composeTabs[overlayTab].promptText = "Transient read overlay prompt"
+        let overlayDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(overlay), fileURL: canonical.document.fileURL
+        )
+        let registration = await harness.authority.store.registerReadDocument(overlayDocument)
+        XCTAssertGreaterThan(registration.executionRevision, canonical.executionRevision)
+
+        // Pin the initializing tab while RunStart awaits validation after a transient read registration.
         try await mutateCanonicalWorkspace(in: harness) { workspace in
             let index = try XCTUnwrap(workspace.composeTabs.firstIndex(where: { $0.id == harness.tabID }))
             workspace.composeTabs[index].isPinned = true
@@ -584,6 +595,11 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
             workspace.composeTabs[index].sidebarGroupOrder = 0
             workspace.dateModified = Date().addingTimeInterval(5)
         }
+
+        let pinned = await harness.authority.canonicalWorkspaceSnapshot(harness.workspaceID)
+        XCTAssertEqual(pinned?.executionRevision, canonical.executionRevision)
+        let routed = await harness.authority.store.workspaceSnapshot(harness.workspaceID)
+        XCTAssertGreaterThanOrEqual(routed?.executionRevision ?? 0, registration.executionRevision)
 
         await gate.open()
         await runTask.value

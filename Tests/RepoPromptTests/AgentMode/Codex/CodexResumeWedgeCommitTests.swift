@@ -975,6 +975,34 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await assertComputerUseProviderStart(fixture, session: session)
     }
 
+    func testStoppedComputerUseComposerCannotArmAfterFinalPreflight() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let gate = AgentSessionLinkStopSignal<Void>()
+        var preflights = 0
+        let fixture = try makeSubmissionFixture(runtimePreflight: {
+            preflights += 1
+            if preflights == 2 { await gate.value() }
+            return nil
+        })
+        let vm = fixture.viewModel
+        let session = fixture.session
+        _ = try installRestoredBinding(fixture)
+        let text = "/computer-use inspect the screen"
+        let claim = try claimLocalComposerTurn(text, session: session, viewModel: vm)
+        let submission = Task { await vm.executeComposerSubmitAttempt(text: text, claim: claim) }
+        defer { gate.finish(())
+            submission.cancel()
+        }
+        try await AsyncTestWait.waitUntil("suspend the final Computer Use preflight", timeout: 3) { preflights == 2 }
+        await vm.cancelAgentRun(tabID: session.tabID)
+        XCTAssertTrue(claim.cancellation.isWithdrawn)
+        gate.finish(())
+        _ = await submission.value
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        XCTAssertTrue(fixture.factory.controllers.isEmpty)
+    }
+
     func testLocallyArmedChatRunsRemoteSessionLinkSendWithComputerUse() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }

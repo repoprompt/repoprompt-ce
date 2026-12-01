@@ -75,6 +75,8 @@ extension MCPHostRouteResources {
                 guard let endpoint = origin.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: session.tabID),
                       let runID = session.runID, let attemptID = session.activeRunAttemptID else { return nil }
                 return .init(endpoint: endpoint, runID: runID, runAttemptID: attemptID)
+            }, captureIndependentWaitInput: { endpoint in
+                AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: endpoint)
             }, windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
         )
         let worktrees = MCPWorktreeToolProvider(runtime: binder, canonicalCommand: { [weak self] invocation in
@@ -136,15 +138,15 @@ extension MCPHostRouteResources {
             isAvailable: { [weak self] request in
                 guard let invocation = try? MCPInvocationContextBridge.require(toolName: MCPWindowToolName.askUser),
                       let connectionID = invocation.connectionID, request.clientID == connectionID else { return false }
-                return await self?.hostQuestionIsAvailable(invocation.metadata) == true
+                return await self?.hostQuestionOwner(invocation.metadata) != nil
             }, resolveDefaultTimeoutSeconds: { [weak self] request in
                 let invocation = try MCPInvocationContextBridge.require(toolName: MCPWindowToolName.askUser)
                 guard let connectionID = invocation.connectionID, request.clientID == connectionID,
-                      await self?.hostQuestionIsAvailable(invocation.metadata) == true
+                      let host = await self?.hostQuestionOwner(invocation.metadata)
                 else {
                     throw MCPError.invalidParams("The originating Agent question owner is unavailable")
                 }
-                return await AgentSessionRuntimeHost.hostQuestionTimeout()
+                return await host.hostQuestionTimeout()
             }, cancel: { requestID in
                 await MCPAskUserPresentationCoordinator.shared.cancel(requestID: requestID)
             }
@@ -164,9 +166,10 @@ extension MCPHostRouteResources {
         }
     }
 
-    private func hostQuestionIsAvailable(_ metadata: MCPRequestMetadata) async -> Bool {
-        guard let origin = canonicalHostInvocation(metadata) else { return false }
-        return await origin.host.hostInteractionCommand(metadata) != nil
+    private func hostQuestionOwner(_ metadata: MCPRequestMetadata) async -> AgentSessionRuntimeHost? {
+        guard let origin = canonicalHostInvocation(metadata),
+              await origin.host.hostInteractionCommand(metadata) != nil else { return nil }
+        return origin.host
     }
 }
 
@@ -186,13 +189,37 @@ extension AgentSessionRuntimeHost {
         forwarded["message"] = args["message"]
         return try await executeHostSessionLink(forwarded, invocation: invocation)
     }
+
+    func executeHostAgentManage(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
+        guard AgentMCPToolHelpers.normalizedString(args["op"])?.lowercased() == "list_agents" else {
+            throw MCPError.invalidRequest("This route supports model discovery through agent_manage list_agents, but cannot manage presentation sessions")
+        }
+        let rolesOnly: Bool
+        if let value = args["roles_only"] {
+            guard let parsed = AgentMCPToolHelpers.parseBool(value) else { throw MCPError.invalidParams("roles_only must be a boolean value.") }
+            rolesOnly = parsed
+        } else { rolesOnly = false }
+        guard let command = await hostInteractionCommand(invocation.metadata), let activation = workspaceActivation,
+              let availability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
+        let captured = try await captureStartupResources(for: command)
+        let workspaceID = command.identity.workspaceID
+        let root = try captured.workspace.resolve(bindings: command.writer.session.worktreeBindings)
+        let reply = try await AgentManageMCPToolService.listAgents(
+            availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: root,
+            rolesOnly: rolesOnly, restrictedDiscovery: modelRouterSettingsStore.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
+        )
+        guard await captured.validate(), await hostInteractionCommand(invocation.metadata)?.identity == command.identity else {
+            throw MCPFileToolAuthorityFailure.superseded
+        }
+        return reply
+    }
+
+    func hostQuestionTimeout() -> TimeInterval {
+        modelRouterSettingsStore.contextBuilderBehaviorSettings().questionTimeoutSeconds
+    }
 }
 
 private extension AgentSessionRuntimeHost {
-    static func hostQuestionTimeout() -> TimeInterval {
-        GlobalSettingsStore.shared.contextBuilderBehaviorSettings().questionTimeoutSeconds
-    }
-
     func hostInteractionCommand(_ metadata: MCPRequestMetadata) async -> AgentSessionRuntimeStore.Command? {
         guard let connectionID = metadata.connectionID,
               let connection = try? route.fileReadConnection(metadata: metadata),
@@ -231,7 +258,7 @@ private extension AgentSessionRuntimeHost {
             throw MCPError.invalidParams("The originating Agent question owner is unavailable")
         }
         let parsed = try MCPAskUserToolProvider.parseAskUserInteraction(
-            args: args, defaultTimeout: DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds ?? Self.hostQuestionTimeout()
+            args: args, defaultTimeout: DomainInteractionPresentationContext.deadline?.originalTimeoutSeconds ?? hostQuestionTimeout()
         )
         let result = try await MCPAskUserToolProvider.withAgentQuestionPresentation(
             requestID: DomainInteractionPresentationContext.requestID
@@ -243,30 +270,6 @@ private extension AgentSessionRuntimeHost {
             return try await interactions.askUser(command: command, interaction: parsed.interaction)
         }
         return MCPAskUserToolProvider.askUserResponseValue(result, includeLegacyResponse: parsed.includeLegacyResponse)
-    }
-
-    func executeHostAgentManage(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
-        guard AgentMCPToolHelpers.normalizedString(args["op"])?.lowercased() == "list_agents" else {
-            throw MCPError.invalidRequest("This route supports model discovery through agent_manage list_agents, but cannot manage presentation sessions")
-        }
-        let rolesOnly: Bool
-        if let value = args["roles_only"] {
-            guard let parsed = AgentMCPToolHelpers.parseBool(value) else { throw MCPError.invalidParams("roles_only must be a boolean value.") }
-            rolesOnly = parsed
-        } else { rolesOnly = false }
-        guard let command = await hostInteractionCommand(invocation.metadata), let activation = workspaceActivation,
-              let availability = activation.modelAvailability else { throw MCPFileToolAuthorityFailure.superseded }
-        let captured = try await captureStartupResources(for: command)
-        let workspaceID = command.identity.workspaceID
-        let root = try captured.workspace.resolve(bindings: command.writer.session.worktreeBindings)
-        let reply = try await AgentManageMCPToolService.listAgents(
-            availability: availability, workspaceID: workspaceID, openCodeWorkspacePath: root,
-            rolesOnly: rolesOnly, restrictedDiscovery: GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
-        )
-        guard await captured.validate(), await hostInteractionCommand(invocation.metadata)?.identity == command.identity else {
-            throw MCPFileToolAuthorityFailure.superseded
-        }
-        return reply
     }
 
     func executeHostSessionAdmin(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

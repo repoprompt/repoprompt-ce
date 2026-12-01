@@ -147,6 +147,20 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
         struct Choice: Codable {
             struct Delta: Codable {
                 let content: String?
+                /// Diagnostics only: reasoning is not forwarded on this path. Decoded
+                /// leniently so an unexpected shape never drops the chunk's content.
+                let reasoningContent: String?
+
+                private enum CodingKeys: String, CodingKey {
+                    case content
+                    case reasoningContent = "reasoning_content"
+                }
+
+                init(from decoder: Decoder) throws {
+                    let container = try decoder.container(keyedBy: CodingKeys.self)
+                    content = try container.decodeIfPresent(String.self, forKey: .content)
+                    reasoningContent = try? container.decodeIfPresent(String.self, forKey: .reasoningContent)
+                }
             }
 
             let delta: Delta
@@ -461,6 +475,9 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
                 var currentDelay: TimeInterval = 1.0
                 let maxAttempts = 3
                 let maxDelay: TimeInterval = 10.0
+                // Once content reaches the consumer, replaying the request would duplicate
+                // output; later failures end the stream instead of retrying.
+                var yieldedContent = false
 
                 for attempt in 1 ... maxAttempts {
                     if Task.isCancelled {
@@ -476,6 +493,7 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
                             maxTokens: maxTokens,
                             temperature: host.effectiveTemperature(for: aiMessage, model: model)
                         )
+                        let startedAt = ContinuousClock.now
                         let (bytes, httpResponse) = try await self.streamingHttpClient.bytes(for: request)
 
                         // Handle non-200 status codes by reading error body from stream
@@ -495,10 +513,15 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
 
                         // Successfully connected - process the stream
                         var transportActivity = ProviderTransportActivityThrottle()
-                        for try await line in bytes.lines {
+                        var diagnostics = ProviderStreamEndDiagnosticsRecorder(startedAt: startedAt)
+                        var events = ProviderSSEEventState()
+                        let byteCounter = ProviderStreamByteCounter()
+                        var sawCompletionMarker = false
+                        for try await line in ProviderSSELines(base: bytes, counter: byteCounter) {
                             if Task.isCancelled {
                                 throw CancellationError()
                             }
+                            diagnostics.noteLine(line, isSSEField: ProviderSSELine.isField(line))
 
                             // Keepalive comments and content-less deltas are dropped below;
                             // any received line still proves the response is alive (#803).
@@ -506,48 +529,59 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
                                 continuation.yield(ProviderTransportActivity.result())
                             }
 
-                            // Check for SSE error events
-                            if line.hasPrefix("event: error") {
-                                continue // Next line will contain the error data
-                            }
-
-                            guard line.hasPrefix("data: ") else { continue }
-
-                            let payload = String(line.dropFirst(6))
+                            // Blank lines end an SSE event; `event: error` applies to the
+                            // next data line of the same event only.
+                            if events.consumeNonDataLine(line) { continue }
+                            guard let payload = ProviderSSELine.value(of: "data", in: line) else { continue }
+                            let isErrorEvent = events.takeIsErrorEvent()
 
                             // Handle [DONE] signal
                             if payload == "[DONE]" {
+                                diagnostics.noteDoneMarker()
+                                sawCompletionMarker = true
                                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: nil, completionTokens: nil))
                                 break
                             }
 
-                            guard let data = payload.data(using: .utf8) else { continue }
-
-                            // Try to decode as error response first
-                            if let errorJson = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                               let error = errorJson["error"] as? [String: Any]
-                            {
-                                let errorMessage = self.parseErrorBody(data) ?? "Stream error"
-                                throw CustomOpenAIProviderError.serverError(message: errorMessage)
+                            diagnostics.noteDataEvent()
+                            if let streamError = ProviderInBandStreamError.parse(payload: payload, isErrorEvent: isErrorEvent) {
+                                throw Self.providerError(for: streamError)
                             }
 
                             // Decode normal stream response
-                            guard let streamResponse = try? JSONDecoder().decode(StreamResponse.self, from: data),
-                                  let choice = streamResponse.choices.first
-                            else {
+                            guard let streamResponse = try? JSONDecoder().decode(StreamResponse.self, from: Data(payload.utf8)) else {
+                                diagnostics.noteUndecodableEvent()
+                                continue
+                            }
+                            guard let choice = streamResponse.choices.first else {
+                                diagnostics.noteDecodedEvent(isKeepalive: false)
                                 continue
                             }
 
+                            let hasContent = !(choice.delta.content?.isEmpty ?? true)
+                            let hasReasoning = !(choice.delta.reasoningContent?.isEmpty ?? true)
+                            diagnostics.noteDecodedEvent(isKeepalive: !hasContent && !hasReasoning && choice.finish_reason == nil)
+                            if hasContent || hasReasoning {
+                                diagnostics.noteContent()
+                            }
+
                             if let content = choice.delta.content {
+                                yieldedContent = yieldedContent || !content.isEmpty
                                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "content", text: content, reasoning: nil, promptTokens: nil, completionTokens: nil))
                             }
 
                             if choice.finish_reason != nil {
+                                diagnostics.noteFinishReason()
+                                sawCompletionMarker = true
                                 continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: "message_stop", text: nil, reasoning: nil, promptTokens: nil, completionTokens: nil))
                                 break
                             }
                         }
 
+                        if !sawCompletionMarker, !Task.isCancelled {
+                            // No outcome is invented; callers keep their own completion policy.
+                            continuation.yield(.streamEnd(diagnostics.diagnostics(byteCount: byteCounter.count)))
+                        }
                         continuation.finish()
                         return // Success - exit retry loop
 
@@ -559,8 +593,8 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
                             return
                         }
 
-                        // Check if error is retryable and we have attempts left
-                        guard self.isRetryableError(error), attempt < maxAttempts else {
+                        // Retry only transient failures, and only before any content was yielded.
+                        guard !yieldedContent, self.isRetryableError(error), attempt < maxAttempts else {
                             continuation.finish(throwing: error)
                             return
                         }
@@ -586,6 +620,26 @@ package class CustomOpenAIProvider: AIProvider, AIModelGetter {
             continuation.onTermination = { _ in
                 task.cancel()
             }
+        }
+    }
+
+    /// Maps an in-band stream error to a provider error whose retryability matches the
+    /// payload: only transient failures use the retried cases. The status is the
+    /// payload's HTTP-like code when present, otherwise the response's 200.
+    private static func providerError(for streamError: ProviderInBandStreamError) -> CustomOpenAIProviderError {
+        let message = streamError.detail
+        guard streamError.isTransient else {
+            return .requestFailed(statusCode: streamError.httpStatus ?? 200, message: message)
+        }
+        switch streamError.httpStatus {
+        case 429:
+            return .rateLimitExceeded(message: message)
+        case 503:
+            return .serviceUnavailable(message: message)
+        case let status?:
+            return .serverError(statusCode: status, message: message)
+        case nil:
+            return .serverError(message: message)
         }
     }
 

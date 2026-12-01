@@ -40,6 +40,7 @@ extension MCPToolExecutionRuntime {
         _ invocation: MCPAppToolInvocation,
         ownerIdentity: ObjectIdentifier,
         indexedRunID: UUID?,
+        owningRunID: UUID? = nil,
         waitCallOrigin: DomainAgentSessionLinkWaitInput? = nil,
         selfCallOrigin: AgentSelfMCPCallOrigin? = nil,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
@@ -117,7 +118,8 @@ extension MCPToolExecutionRuntime {
         )
         presentation.registered(toolToken) { task.cancel() }
         registerToolExecution(
-            executionID: toolToken, runID: indexedRunID, connectionID: capturedConnectionID,
+            executionID: toolToken, runID: indexedRunID, owningRunID: owningRunID ?? indexedRunID,
+            connectionID: capturedConnectionID,
             toolName: name, lifecycleCorrelation: lifecycleCorrelation,
             runRoutingRegistrationID: invocationContext.dispatchAuthorization?.runRoutingRegistrationID,
             cancel: { task.cancel() }

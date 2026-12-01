@@ -327,6 +327,11 @@ final class MCPHostRouteResourceTests: XCTestCase {
             connectionID: connectionID, runID: runID, windowID: identity.routeID, cleanupReceipt: newReceipt
         ), .registered(displacedConnectionID: nil))
         await manager.debugSeedConnectionRunRouting(connectionID: connectionID, runID: runID, windowID: identity.routeID, registration: newReceipt)
+        let refusedReconnect = await manager.mapConnectionToRunID(UUID(), runID: runID)
+        XCTAssertFalse(refusedReconnect)
+        let ownedReconnect = await manager.mapConnectionToRunID(connectionID, runID: runID, signalRouting: false)
+        XCTAssertTrue(ownedReconnect)
+        XCTAssertEqual(successor.runRouteBindings.connectionID(forRunID: runID), connectionID)
         let newTracker = AgentToolTracker()
         _ = await newTracker.registerEnhancedObserver(runID: runID, onCalled: { _, _, _ in }, onCompleted: { _, _, _, _, _ in })
         await oldTracker.stop()
@@ -504,6 +509,8 @@ final class MCPHostRouteResourceTests: XCTestCase {
                 XCTAssertTrue(stillValid)
                 XCTAssertEqual(WindowState.windowCounter, before)
                 successor.closeDomainAdmission()
+                let live = await app.liveIndependentRouteOwners()
+                XCTAssertFalse(live.contains { $0 === successor })
                 let closedDispatch = await network.captureWindowToolDispatchIdentity(windowID: routeID, catalogRegistrationHandle: successorHandle)
                 XCTAssertNil(closedDispatch)
                 if case .unavailable = await app.independentRouteResources(routeID: routeID) {} else {
@@ -519,6 +526,140 @@ final class MCPHostRouteResourceTests: XCTestCase {
             if case .unregistered = await app.independentRouteResources(routeID: routeID) {} else {
                 XCTFail("Closed owner remained registered")
             }
+        }
+    }
+
+    func testConnectionScansRecoverIndependentRouteWithoutPresentation() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let manager = ServerNetworkManager.shared
+            let owner = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime)
+            let routeID = owner.identity.routeID
+            let run = UUID(), connection = UUID(), execution = UUID()
+            func makeReceipt(generation: UInt64) -> MCPRunRoutingCleanupReceipt {
+                .init(
+                    managerIdentity: ObjectIdentifier(manager), policyID: UUID(), runID: run, routeID: routeID,
+                    routingAuthorityGeneration: generation, routingWaitGeneration: nil, routeOwner: owner
+                )
+            }
+            let receipt = makeReceipt(generation: 1)
+            let tab = ComposeTabState()
+            var workspace = WorkspaceModel(name: "Independent route", repoPaths: ["/test/host"])
+            workspace.composeTabs = [tab]
+            let document = try DomainWorkspaceDocument.decode(
+                documentBytes: JSONEncoder().encode(workspace), fileURL: FileManager.default.temporaryDirectory.appendingPathComponent("workspace.json")
+            )
+            _ = await runtime.workspaceStore.registerReadDocument(document)
+            _ = await owner.ensureRegistered(workspaceID: workspace.id, contextID: tab.id, revision: 0)
+            var context = MCPTabContextSnapshot(
+                tabID: tab.id, windowID: routeID, workspaceID: workspace.id, promptText: "",
+                selection: .init(), selectedMetaPromptIDs: [], tabName: "Host", runID: run, explicitlyBound: true
+            )
+            context.routeOwnerIdentity = ObjectIdentifier(owner)
+            owner.runRouteBindings.tabContextByConnectionID[connection] = context
+            _ = owner.runRouteBindings.register(
+                connectionID: connection, runID: run, windowID: routeID, cleanupReceipt: receipt
+            )
+            var cancellations = 0
+            owner.toolExecutionRuntime.registerToolExecution(
+                executionID: execution, runID: run, connectionID: connection, toolName: "read_file"
+            ) { cancellations += 1 }
+
+            XCTAssertNil(WindowStatesManager.shared.window(withID: routeID))
+            let resolvedRoute = await manager.windowIDForRunID(run)
+            let resolvedRun = await manager.runIDForConnection(connection)
+            let binding = await manager.debugBindingSnapshot(for: connection, selectedWindowID: nil)
+            let matches = await ServerNetworkManager.collectMatchesForContextID(connection, contextID: tab.id)
+            XCTAssertEqual(resolvedRoute, routeID)
+            XCTAssertEqual(resolvedRun, run)
+            XCTAssertEqual(binding.windowID, routeID)
+            XCTAssertEqual(binding.tabID, tab.id)
+            XCTAssertEqual(binding.runID, run)
+            XCTAssertEqual(binding.workspaceName, workspace.name)
+            XCTAssertEqual(binding.repoPaths, workspace.repoPaths)
+            let payload = await manager.debugRoutingSnapshotPayload(
+                currentConnectionID: connection, requestedConnectionID: nil, clientNameFilter: nil, includeRecords: false, includeWindows: false
+            )
+            let serialized = try XCTUnwrap(payload["binding"] as? [String: Any])
+            XCTAssertEqual(serialized["workspace_name"] as? String, workspace.name)
+            XCTAssertEqual(serialized["repo_paths"] as? [String], workspace.repoPaths)
+            XCTAssertEqual(matches.map(\.windowID), [routeID])
+            XCTAssertEqual(matches.first?.workspaceName, workspace.name)
+            XCTAssertEqual(matches.first?.repoPaths, workspace.repoPaths)
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let window = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: false)
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            WindowStatesManager.shared.registerWindowState(window)
+            let windowRuntime = window.mcpServer.routeResources.toolExecutionRuntime
+            let windowExecution = UUID()
+            var windowCancellations = 0
+            windowRuntime.registerToolExecution(
+                executionID: windowExecution, runID: run, connectionID: connection, toolName: "read_file"
+            ) { windowCancellations += 1 }
+            let cancelled = await manager.debugCancelActiveToolsOwnedByConnection(connection)
+            XCTAssertEqual(cancelled, 2)
+            XCTAssertEqual(windowCancellations, 1)
+            XCTAssertFalse(windowRuntime.containsExecution(windowExecution))
+            XCTAssertEqual(cancellations, 1)
+            XCTAssertFalse(owner.toolExecutionRuntime.containsExecution(execution))
+
+            WindowStatesManager.shared.unregisterWindowState(window)
+            await window.tearDown()
+
+            // Cleanup consumes ownership before it crosses actors to remove retained mappings.
+            receipt.markConsumed()
+            XCTAssertEqual(owner.runRouteBindings.connectionID(forRunID: run), connection)
+            let retiringRoute = await manager.windowIDForRunID(run)
+            let retiringRun = await manager.runIDForConnection(connection)
+            let retiringBinding = await manager.debugBindingSnapshot(for: connection, selectedWindowID: nil)
+            let retiringMatches = await ServerNetworkManager.collectMatchesForContextID(connection, contextID: tab.id)
+            XCTAssertNil(retiringRoute)
+            XCTAssertNil(retiringRun)
+            XCTAssertNil(retiringBinding.tabID)
+            XCTAssertTrue(retiringMatches.isEmpty)
+
+            let successor = makeReceipt(generation: 2)
+            _ = owner.runRouteBindings.register(
+                connectionID: connection, runID: run, windowID: routeID, cleanupReceipt: successor
+            )
+            let successorRoute = await manager.windowIDForRunID(run)
+            let successorRun = await manager.runIDForConnection(connection)
+            XCTAssertEqual(successorRoute, routeID)
+            XCTAssertEqual(successorRun, run)
+
+            // Supersede only the domain generation, leaving a non-closing weak owner in the index.
+            _ = await runtime.routingCoordinator.openWindow(
+                windowID: routeID,
+                activeWorkspaceID: nil,
+                activeContextID: nil,
+                presentationRevision: 0,
+                operationID: UUID()
+            )
+            let staleRun = await manager.runIDForConnection(connection)
+            let staleRoute = await manager.windowIDForRunID(run)
+            let staleBinding = await manager.debugBindingSnapshot(for: connection, selectedWindowID: nil)
+            XCTAssertNil(staleRoute)
+            XCTAssertNil(staleRun)
+            XCTAssertNil(staleBinding.tabID)
+            await owner.close()
+        }
+    }
+
+    func testEnumeratingIndependentOwnersPrunesReleasedResources() async throws {
+        let runtime = try await makeRuntime()
+        let app = AppDomainRuntimeComposition.shared
+        try await app.withRuntimeForTesting(runtime) {
+            let identity = MCPRouteIdentityAllocator.allocateHost()
+            do {
+                let owner = MCPHostRouteResources(identity: identity, coordinator: runtime.routingCoordinator, runtime: runtime)
+                _ = await owner.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
+            }
+            let key = ObjectIdentifier(runtime)
+            XCTAssertNotNil(app.independentRouteOwners[key]?[identity.routeID])
+            let owners = await app.liveIndependentRouteOwners()
+            XCTAssertTrue(owners.isEmpty)
+            XCTAssertNil(app.independentRouteOwners[key])
         }
     }
 
