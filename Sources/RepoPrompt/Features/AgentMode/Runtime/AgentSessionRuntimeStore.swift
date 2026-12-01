@@ -721,6 +721,10 @@ final class AgentSessionRuntimeStore {
             bindingRejection(sessionID, on: session) == nil
         }
 
+        func hasLaneArchiveClaim(_ target: AgentSessionLaneArchiveTarget) -> Bool {
+            store.hasLaneArchiveClaim(target)
+        }
+
         func resolveWriter(workspaceID: UUID, sessionID: UUID) -> WriterResolution {
             store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID)
         }
