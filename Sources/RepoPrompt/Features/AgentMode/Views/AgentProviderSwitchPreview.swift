@@ -7,6 +7,7 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
     let viewModel: AgentModeViewModel?
     let tabID: UUID?
     let content: Content
+    let composerBubbleTopOverflow: CGFloat
     @Binding var bannerHeight: CGFloat
 
     var body: some View {
@@ -20,9 +21,20 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
                         Color.clear.onAppear { bannerHeight = geometry.size.height }
                             .onChange(of: geometry.size.height) { _, height in bannerHeight = height }
                     })
+                    .zIndex(2)
+            } else {
+                Color.clear.frame(height: 0)
+                    .onAppear { bannerHeight = 0 }
             }
-            content
+            if bannerHeight >= AgentProviderSwitchComposerGeometry.bannerVisibilityThreshold {
+                Color.clear
+                    .frame(height: max(0, composerBubbleTopOverflow.isFinite ? composerBubbleTopOverflow : 0))
+                    .allowsHitTesting(false)
+            }
+            content.zIndex(1)
         }
+        .onChange(of: tabID) { _, _ in bannerHeight = 0 }
+        .onChange(of: viewModel == nil) { _, isDraft in if isDraft { bannerHeight = 0 } }
     }
 }
 

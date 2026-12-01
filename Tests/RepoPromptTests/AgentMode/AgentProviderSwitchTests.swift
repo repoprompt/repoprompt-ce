@@ -12,6 +12,33 @@
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
         @MainActor
+        func testProviderSwitchGeometryKeepsStatusPillsComposerRelative() {
+            let single = AgentProviderSwitchComposerGeometry(bannerHeight: 48, rawOverflow: 45, composerOnlyInset: 45, composerOnlyClearance: 65)
+            let multi = AgentProviderSwitchComposerGeometry(bannerHeight: 48, rawOverflow: 69, composerOnlyInset: 61, composerOnlyClearance: 81)
+            XCTAssertEqual(single.bannerGap, 45)
+            XCTAssertEqual(single.effectiveComposerInset, 93)
+            XCTAssertEqual(single.effectiveTranscriptClearance, 113)
+            XCTAssertEqual(multi.bannerGap, 69)
+            XCTAssertEqual(multi.effectiveComposerInset, 117)
+            XCTAssertEqual(multi.effectiveTranscriptClearance, 137)
+            XCTAssertEqual(single.statusPillBottomPadding, 125)
+            XCTAssertEqual(multi.statusPillBottomPadding, 141)
+        }
+
+        @MainActor
+        func testProviderSwitchGeometryHiddenBannerResetsToComposerOnlyValues() {
+            let hidden = AgentProviderSwitchComposerGeometry(bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129)
+            XCTAssertFalse(hidden.hasBanner)
+            XCTAssertEqual(hidden.bannerGap, 0)
+            XCTAssertEqual(hidden.effectiveComposerInset, 109)
+            XCTAssertEqual(hidden.effectiveTranscriptClearance, 129)
+            let invalid = AgentProviderSwitchComposerGeometry(bannerHeight: .infinity, rawOverflow: -.infinity, composerOnlyInset: .nan, composerOnlyClearance: 10)
+            XCTAssertFalse(invalid.hasBanner)
+            XCTAssertEqual(invalid.effectiveComposerInset, 0)
+            XCTAssertEqual(invalid.effectiveTranscriptClearance, 10)
+        }
+
+        @MainActor
         func testTokenEstimateOmitsWindowForCatalogAndAssumedBudgets() {
             for window in [1_050_000, nil] as [Int?] {
                 let budget = Handover.Budget(catalogWindow: window, instructions: ["abcd"], composedInput: "", isPreview: true)

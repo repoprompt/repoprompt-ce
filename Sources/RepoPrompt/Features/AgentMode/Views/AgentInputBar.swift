@@ -61,6 +61,31 @@ struct AgentComposerActions {
     let openCLIProvidersSettings: () -> Void
 }
 
+struct AgentProviderSwitchComposerGeometry: Equatable {
+    static let bannerVisibilityThreshold: CGFloat = 0.5
+    let bannerHeight: CGFloat
+    let rawOverflow: CGFloat
+    let composerOnlyInset: CGFloat
+    let composerOnlyClearance: CGFloat
+
+    var hasBanner: Bool { bannerHeight >= Self.bannerVisibilityThreshold }
+    var effectiveComposerInset: CGFloat { hasBanner ? bannerHeight + rawOverflow : composerOnlyInset }
+    var effectiveTranscriptClearance: CGFloat {
+        hasBanner ? bannerHeight + rawOverflow + AgentComposerView.transcriptBottomExtraPadding : composerOnlyClearance
+    }
+    var bannerGap: CGFloat { hasBanner ? rawOverflow : 0 }
+    var statusPillBottomPadding: CGFloat {
+        AgentInputBar.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerOnlyInset - 8
+    }
+
+    init(bannerHeight: CGFloat, rawOverflow: CGFloat, composerOnlyInset: CGFloat, composerOnlyClearance: CGFloat) {
+        self.bannerHeight = max(0, bannerHeight.isFinite ? bannerHeight : 0)
+        self.rawOverflow = max(0, rawOverflow.isFinite ? rawOverflow : 0)
+        self.composerOnlyInset = max(0, composerOnlyInset.isFinite ? composerOnlyInset : 0)
+        self.composerOnlyClearance = max(0, composerOnlyClearance.isFinite ? composerOnlyClearance : 0)
+    }
+}
+
 struct AgentInputBar: View {
     @Environment(\.agentModePerfRecorder) private var perfRecorder
     let agentModeVM: AgentModeViewModel?
@@ -89,6 +114,7 @@ struct AgentInputBar: View {
     @State private var providerSwitchBannerHeight: CGFloat = 0
     @State private var composerOnlyBottomInset: CGFloat = 0
     @State private var composerOnlyBottomClearance: CGFloat = 0
+    @State private var composerBubbleTopOverflow: CGFloat = 0
 
     /// Height of the footer spacing below the composer chrome
     static let footerHeight: CGFloat = 28
@@ -119,20 +145,38 @@ struct AgentInputBar: View {
         #if DEBUG
             let _ = perfRecorder.increment("ui.body.inputBar")
         #endif
-        AgentProviderSwitchPresentation(viewModel: subject.isDraft ? nil : agentModeVM, tabID: currentTabID, content: composer, bannerHeight: $providerSwitchBannerHeight)
+        AgentProviderSwitchPresentation(
+            viewModel: subject.isDraft ? nil : agentModeVM,
+            tabID: currentTabID,
+            content: composer,
+            composerBubbleTopOverflow: composerBubbleTopOverflow,
+            bannerHeight: $providerSwitchBannerHeight
+        )
             .disabled(composerUI.isConfiguring)
             .onChange(of: providerSwitchBannerHeight) { _, _ in syncProviderSwitchGeometry() }
             .onChange(of: composerOnlyBottomInset) { _, _ in syncProviderSwitchGeometry() }
             .onChange(of: composerOnlyBottomClearance) { _, _ in syncProviderSwitchGeometry() }
+            .onChange(of: composerBubbleTopOverflow) { _, _ in syncProviderSwitchGeometry() }
             .overlay(alignment: .bottom) {
                 statusPills
-                    .padding(.bottom, Self.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerOnlyBottomInset - 8)
+                    .padding(.bottom, AgentProviderSwitchComposerGeometry(
+                        bannerHeight: providerSwitchBannerHeight,
+                        rawOverflow: composerBubbleTopOverflow,
+                        composerOnlyInset: composerOnlyBottomInset,
+                        composerOnlyClearance: composerOnlyBottomClearance
+                    ).statusPillBottomPadding)
             }
     }
 
     private func syncProviderSwitchGeometry() {
-        composerBottomInset = composerOnlyBottomInset + providerSwitchBannerHeight
-        transcriptBottomClearance = composerOnlyBottomClearance + providerSwitchBannerHeight
+        let geometry = AgentProviderSwitchComposerGeometry(
+            bannerHeight: providerSwitchBannerHeight,
+            rawOverflow: composerBubbleTopOverflow,
+            composerOnlyInset: composerOnlyBottomInset,
+            composerOnlyClearance: composerOnlyBottomClearance
+        )
+        composerBottomInset = geometry.effectiveComposerInset
+        transcriptBottomClearance = geometry.effectiveTranscriptClearance
     }
 
     private var composer: some View {
@@ -152,6 +196,7 @@ struct AgentInputBar: View {
             resetTextFieldTrigger: $resetTextFieldTrigger,
             composerBottomInset: $composerOnlyBottomInset,
             transcriptBottomClearance: $composerOnlyBottomClearance,
+            bubbleTopOverflow: $composerBubbleTopOverflow,
             isFocused: _isFocused
         )
         .equatable()
@@ -256,6 +301,7 @@ struct AgentComposerView: View, Equatable {
     @Binding var resetTextFieldTrigger: Bool
     @Binding var composerBottomInset: CGFloat
     @Binding var transcriptBottomClearance: CGFloat
+    @Binding var bubbleTopOverflow: CGFloat
 
     @FocusState var isFocused: Bool
 
@@ -570,7 +616,7 @@ struct AgentComposerView: View, Equatable {
     /// the in-transcript running indicator when we restore/scroll to the bottom.
     /// The pills sit 8pt into the transcript area and are 28pt tall, so we need
     /// 20pt beyond the composer's own occlusion to keep the spinner fully visible.
-    private static let transcriptBottomExtraPadding: CGFloat = 20
+    static let transcriptBottomExtraPadding: CGFloat = 20
 
     /// Agent mode uses ComposerChrome's upward counter-shift behavior.
     /// Chrome occlusion includes that half-shift, which can over-push transcript/pills.
@@ -590,6 +636,7 @@ struct AgentComposerView: View, Equatable {
     }
 
     private func syncTranscriptGeometry() {
+        assignGeometryValue(chromeOcclusion, to: $bubbleTopOverflow)
         assignGeometryValue(adjustedOcclusion, to: $composerBottomInset)
         assignGeometryValue(currentTranscriptBottomClearance, to: $transcriptBottomClearance)
     }
