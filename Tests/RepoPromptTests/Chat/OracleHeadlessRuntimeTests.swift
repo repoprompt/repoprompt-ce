@@ -113,6 +113,36 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         XCTAssertEqual(interactive.text, "partial answer")
     }
 
+    @MainActor
+    func testTransportActivityOnlyChunksDoNotInvokeProgress() async throws {
+        var progressCalls: [(String, String?)] = []
+        let runtime = OracleHeadlessRuntime(
+            sendPrompt: { _, _ in
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                    continuation.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), isTransportActivity: true))
+                    continuation.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), isTransportActivity: true))
+                    continuation.yield(ChatStreamOutput(text: "answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                    continuation.finish()
+                }
+                return (UUID(), stream)
+            },
+            cancelStream: { _ in },
+            cleanupConversation: { _, _ in }
+        )
+
+        let output = try await runtime.execute(
+            message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
+            model: .claude4Sonnet,
+            tabID: UUID(),
+            completionPolicy: .contextBuilderStrict,
+            onProgress: { text, reasoning in progressCalls.append((text, reasoning)) }
+        )
+
+        XCTAssertEqual(output.text, "answer")
+        XCTAssertEqual(progressCalls.count, 1)
+        XCTAssertEqual(progressCalls[0].0, "answer")
+    }
+
     /// Issue #26: aborting the owning task (an Agent Mode thread stop during a context_builder
     /// follow-up) must terminate the provider stream explicitly, clear the tab registration, and
     /// ignore any late chunks — not merely drop the iterator.

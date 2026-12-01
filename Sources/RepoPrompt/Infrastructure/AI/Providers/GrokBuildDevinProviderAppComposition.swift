@@ -171,25 +171,15 @@ extension DevinCLIProvider {
             includeRepoPromptMCPServer: false
         ),
         launchResolver: DevinACPLaunchResolver = DevinACPLaunchResolver(),
-        requestTimeout: TimeInterval = 6000,
-        headlessProviderFactory: @escaping HeadlessProviderFactory = { config, workspacePath in
-            DevinACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
-        }
+        requestTimeout: TimeInterval = 6000
     ) {
         self.init(
             host: DevinCLIAppHost(),
             config: config,
             launchResolver: launchResolver,
-            requestTimeout: requestTimeout,
-            headlessProviderFactory: headlessProviderFactory
+            requestTimeout: requestTimeout
         )
     }
-
-    #if DEBUG
-        static func test_arguments(modelName: String?, promptFilePath: String) -> [String] {
-            test_arguments(modelName: modelName, promptFilePath: promptFilePath, isDefaultModel: DevinCLIAppHost().isDefaultModel)
-        }
-    #endif
 }
 
 struct DevinCLIAppHost: DevinCLIHost {
@@ -206,24 +196,30 @@ struct DevinCLIAppHost: DevinCLIHost {
         modelName.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) == .orderedSame
     }
 
-    func prepareIsolatedIntegration(
-        workingDirectory: String,
-        sourceEnvironment: [String: String]
-    ) throws -> (environment: [String: String], cleanupArtifact: ACPLaunchCleanupArtifact) {
-        let prepared = try DevinIntegrationConfiguration.prepare(
-            workingDirectory: workingDirectory,
-            mcpServers: .disableAll,
-            sourceEnvironment: sourceEnvironment
+    func makeOracleProvider(
+        config: DevinAgentConfig,
+        launchResolver: DevinACPLaunchResolver,
+        sessionsDirectory: URL
+    ) -> DevinACPAgentProvider {
+        DevinACPAgentProvider(
+            config: config,
+            launchResolver: launchResolver,
+            isolateForeignMCPImports: true,
+            isolatedSessionsDirectory: sessionsDirectory
         )
-        return (prepared.environment, prepared.cleanupArtifact)
     }
 
-    func cleanupIntegration(artifact: ACPLaunchCleanupArtifact) {
-        DevinIntegrationConfiguration.cleanupReportingFailures(artifact: artifact)
-    }
-
-    func environmentFilter(explicitOverrides: [String: String]) -> CLIProcessConfiguration.EnvironmentFilter {
-        ProviderEnvironmentFiltering.cliFilter(for: .devin, explicitOverrides: explicitOverrides)
+    func makeOracleController(
+        provider: DevinACPAgentProvider,
+        request: ACPRunRequest,
+        context: ACPAgentSessionController.OracleRequestContext
+    ) throws -> ACPAgentSessionController {
+        try ACPAgentSessionController(
+            provider: provider,
+            runRequest: request,
+            host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false),
+            oracleRequestContext: context
+        )
     }
 }
 

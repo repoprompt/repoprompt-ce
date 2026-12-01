@@ -293,9 +293,31 @@ package actor ACPAgentSessionController {
         eventsStream
     }
 
+    /// Opt-in fencing for private, non-agent Oracle ACP requests. Default-nil for all
+    /// Agent Mode and shared headless callers, leaving their behavior unchanged.
+    package struct OracleRequestContext {
+        package let heartbeat: ProviderTransportHeartbeat?
+        package let expectedSessionsDirectory: String?
+        package let admitBeforeMutation: (@Sendable () -> Error?)?
+        package let suppressSensitiveDiagnostics: Bool
+
+        package init(
+            heartbeat: ProviderTransportHeartbeat? = nil,
+            expectedSessionsDirectory: String? = nil,
+            admitBeforeMutation: (@Sendable () -> Error?)? = nil,
+            suppressSensitiveDiagnostics: Bool = true
+        ) {
+            self.heartbeat = heartbeat
+            self.expectedSessionsDirectory = expectedSessionsDirectory
+            self.admitBeforeMutation = admitBeforeMutation
+            self.suppressSensitiveDiagnostics = suppressSensitiveDiagnostics
+        }
+    }
+
     private let provider: any ACPAgentProvider
     private let host: any ACPAgentSessionHost
     private let allowsProviderProcessLaunchForTesting: Bool
+    private let oracleRequestContext: OracleRequestContext?
     private let runRequest: ACPRunRequest
     private let launchConfiguration: ACPLaunchConfiguration
     private let launchedPermissionMode: String?
@@ -451,11 +473,13 @@ package actor ACPAgentSessionController {
         host: any ACPAgentSessionHost,
         diagnosticSink: DiagnosticSink? = nil,
         requestTimeouts: RequestTimeouts = .default,
-        allowsProviderProcessLaunchForTesting: Bool = false
+        allowsProviderProcessLaunchForTesting: Bool = false,
+        oracleRequestContext: OracleRequestContext? = nil
     ) throws {
         self.provider = provider
         self.host = host
         self.allowsProviderProcessLaunchForTesting = allowsProviderProcessLaunchForTesting
+        self.oracleRequestContext = oracleRequestContext
         providerSessionIdentity = ACPProviderSessionIdentity(
             providerID: provider.providerID,
             loadSessionID: runRequest.resumeSessionID,
@@ -478,7 +502,9 @@ package actor ACPAgentSessionController {
         self.diagnosticSink = diagnosticSink
         self.requestTimeouts = requestTimeouts
         #if DEBUG
-            rawACPCaptureURL = Self.resolveRawACPCaptureURL(for: provider.providerID)
+            rawACPCaptureURL = (oracleRequestContext?.suppressSensitiveDiagnostics == true)
+                ? nil
+                : Self.resolveRawACPCaptureURL(for: provider.providerID)
         #endif
 
         let stream = Self.makeEventsStream()
@@ -664,6 +690,21 @@ package actor ACPAgentSessionController {
         log("Launching ACP transport")
         diagnose(.phaseStarted("launch"))
         var environment = await resolvedEnvironment()
+        if state == .closing || state == .closed || Task.isCancelled {
+            throw CancellationError()
+        }
+        if let denial = oracleRequestContext?.admitBeforeMutation?() {
+            state = .failed
+            throw denial
+        }
+        if let expectedSessionsDirectory = oracleRequestContext?.expectedSessionsDirectory,
+           environment["DEVIN_SESSIONS_DIR"] != expectedSessionsDirectory
+        {
+            state = .failed
+            throw AIProviderError.invalidConfiguration(
+                detail: "Devin Oracle child environment did not preserve isolated DEVIN_SESSIONS_DIR."
+            )
+        }
         if openCodeLimitGrace != nil {
             // OpenCode v1 only writes its structured halt diagnostic to stderr with this opt-in.
             environment["OPENCODE_PRINT_LOGS"] = "1"
@@ -733,7 +774,11 @@ package actor ACPAgentSessionController {
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
         }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
+        guard state != .closing, state != .closed, process != nil else {
+            throw CancellationError()
+        }
         startProcessWaitTask(for: spawned)
+        oracleRequestContext?.heartbeat?.start()
         await recordRunLaunchContract(
             event: "acp_launch_contract_resolved",
             resolvedCommand: resolvedCommand,
@@ -972,6 +1017,10 @@ package actor ACPAgentSessionController {
             // A provider command is admitted against the current request before the write above.
             if case .message = payload {
                 try validatePromptModelParameterSelections(promptRequest)
+            }
+            if Task.isCancelled { throw CancellationError() }
+            if let denial = oracleRequestContext?.admitBeforeMutation?() {
+                throw denial
             }
             response = try await sendRequest(
                 method: "session/prompt",
@@ -1932,6 +1981,7 @@ package actor ACPAgentSessionController {
     }
 
     private func performShutdown() async {
+        await oracleRequestContext?.heartbeat?.stop()
         recentDevinToolCalls.removeAll()
         recentDevinToolCallIDs.removeAll()
         promptImagesSupported = false
@@ -2077,9 +2127,11 @@ package actor ACPAgentSessionController {
         }
         let disposition = provider.stderrLineDisposition(text)
         guard disposition != .discard else { return }
-        lastStderrPreview = Self.truncatedDiagnosticPreview(text)
-        recordActivePromptStderrLine(text)
-        diagnose(.stderrLine(text))
+        if oracleRequestContext?.suppressSensitiveDiagnostics != true {
+            lastStderrPreview = Self.truncatedDiagnosticPreview(text)
+            recordActivePromptStderrLine(text)
+            diagnose(.stderrLine(text))
+        }
         guard disposition == .transcript else { return }
         emit(.stream(AIStreamResult(type: "system", text: text)))
     }
@@ -2119,16 +2171,23 @@ package actor ACPAgentSessionController {
 
     private func handleJSONLine(_ lineData: Data) {
         guard let trimmed = trimmedASCIIWhitespace(lineData), !trimmed.isEmpty else { return }
-        let rawLine = String(data: trimmed, encoding: .utf8) ?? "<non-utf8>"
+        let suppressSensitive = oracleRequestContext?.suppressSensitiveDiagnostics == true
         stdoutLineCount += 1
-        lastStdoutPreview = Self.truncatedDiagnosticPreview(rawLine)
-        diagnose(.inboundJSON(rawLine))
+        if !suppressSensitive {
+            let rawLine = String(data: trimmed, encoding: .utf8) ?? "<non-utf8>"
+            lastStdoutPreview = Self.truncatedDiagnosticPreview(rawLine)
+            diagnose(.inboundJSON(rawLine))
+        }
         guard let json = try? JSONSerialization.jsonObject(with: trimmed) as? [String: Any] else {
-            let preview = String(data: trimmed.prefix(300), encoding: .utf8) ?? "<non-utf8>"
             invalidACPLineCount += 1
-            lastInvalidACPLinePreview = Self.truncatedDiagnosticPreview(preview)
-            diagnose(.invalidJSON(preview))
-            handleProtocolViolation("Invalid ACP JSON line: \(preview)")
+            if suppressSensitive {
+                handleProtocolViolation("Invalid ACP JSON line (\(trimmed.count) bytes).")
+            } else {
+                let preview = String(data: trimmed.prefix(300), encoding: .utf8) ?? "<non-utf8>"
+                lastInvalidACPLinePreview = Self.truncatedDiagnosticPreview(preview)
+                diagnose(.invalidJSON(preview))
+                handleProtocolViolation("Invalid ACP JSON line: \(preview)")
+            }
             return
         }
         #if DEBUG
@@ -2183,7 +2242,10 @@ package actor ACPAgentSessionController {
                 log("Ignored provider-recognized unmatched ACP response provider=\(provider.providerID.rawValue) id=\(id.displayValue).")
                 return
             }
-            diagnose(.unmatchedResponse(id: id.displayValue, line: rawLine))
+            if !suppressSensitive {
+                let rawLine = String(data: trimmed, encoding: .utf8) ?? "<non-utf8>"
+                diagnose(.unmatchedResponse(id: id.displayValue, line: rawLine))
+            }
             handleProtocolViolation("Received unmatched ACP response id \(id.displayValue).")
         }
 
@@ -2501,6 +2563,7 @@ package actor ACPAgentSessionController {
     }
 
     private func handleProcessExit(_ exitCode: Int32, timedOut: Bool) async {
+        await oracleRequestContext?.heartbeat?.stop()
         if state != .closing, state != .closed, let stderrConsumerTask {
             // Process termination can overtake the final pipe data. Drain through the
             // existing reader, but do not hang if a descendant inherited the stderr FD.
@@ -2550,6 +2613,7 @@ package actor ACPAgentSessionController {
     }
 
     private func handleProcessWaitFailure(_ error: Error) async {
+        await oracleRequestContext?.heartbeat?.stop()
         guard state != .closing, state != .closed else {
             finishEventsIfNeeded()
             return
@@ -2743,7 +2807,9 @@ package actor ACPAgentSessionController {
         let data = try JSONSerialization.data(withJSONObject: payload, options: [])
         var frame = data
         frame.append(0x0A)
-        if let line = String(data: data, encoding: .utf8) {
+        if oracleRequestContext?.suppressSensitiveDiagnostics != true,
+           let line = String(data: data, encoding: .utf8)
+        {
             diagnose(.outboundJSON(line))
         }
         try FDWriteSupport.writeAll(frame, to: stdinDescriptor)

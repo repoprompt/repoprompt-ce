@@ -27,10 +27,14 @@ package protocol GrokBuildOneShotHost: Sendable {
 package protocol DevinCLIHost: Sendable {
     func modelName(for model: AIModel) -> String?
     func isDefaultModel(_ modelName: String) -> Bool
-    func prepareIsolatedIntegration(
-        workingDirectory: String,
-        sourceEnvironment: [String: String]
-    ) throws -> (environment: [String: String], cleanupArtifact: ACPLaunchCleanupArtifact)
-    func cleanupIntegration(artifact: ACPLaunchCleanupArtifact)
-    func environmentFilter(explicitOverrides: [String: String]) -> CLIProcessConfiguration.EnvironmentFilter
+    func makeOracleProvider(
+        config: DevinAgentConfig,
+        launchResolver: DevinACPLaunchResolver,
+        sessionsDirectory: URL
+    ) -> DevinACPAgentProvider
+    func makeOracleController(
+        provider: DevinACPAgentProvider,
+        request: ACPRunRequest,
+        context: ACPAgentSessionController.OracleRequestContext
+    ) throws -> ACPAgentSessionController
 }
