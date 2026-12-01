@@ -48,15 +48,19 @@ package final class DevinCLIProvider: AIProvider {
         }
 
         package func test_makeOracleConfig(modelName: String?) -> DevinAgentConfig {
-            DevinAgentConfig(
-                commandName: config.commandName,
-                additionalPathHints: config.additionalPathHints,
-                enableDebugLogging: config.enableDebugLogging,
-                includeRepoPromptMCPServer: false,
-                modelString: modelName
-            )
+            Self.makeOracleConfig(from: config, modelName: modelName)
         }
     #endif
+
+    static func makeOracleConfig(from base: DevinAgentConfig, modelName: String?) -> DevinAgentConfig {
+        DevinAgentConfig(
+            commandName: base.commandName,
+            additionalPathHints: base.additionalPathHints,
+            enableDebugLogging: base.enableDebugLogging,
+            includeRepoPromptMCPServer: false,
+            modelString: modelName
+        )
+    }
 
     package func streamMessage(
         _ aiMessage: RepoPromptDomainRuntime.AIMessage,
@@ -67,11 +71,6 @@ package final class DevinCLIProvider: AIProvider {
         let handle = DevinOracleRequestHandle(requestTimeout: requestTimeout)
         let modelName = host.modelName(for: model)
         return AsyncThrowingStream { continuation in
-            guard registry.register(handle, id: requestID) else {
-                continuation.finish(throwing: CancellationError())
-                return
-            }
-
             let request = DevinOracleACPRequest(
                 requestID: requestID,
                 message: aiMessage,
@@ -86,11 +85,16 @@ package final class DevinCLIProvider: AIProvider {
                 continuation: continuation
             )
 
-            let worker = Task { [registry] in
-                defer { registry.unregister(id: requestID) }
-                await request.run()
+            let admitted = registry.start(id: requestID, handle: handle) { [registry] in
+                Task {
+                    defer { registry.unregister(id: requestID) }
+                    await request.run()
+                }
             }
-            handle.setWorker(worker)
+            guard admitted else {
+                continuation.finish(throwing: CancellationError())
+                return
+            }
 
             continuation.onTermination = { termination in
                 guard case .cancelled = termination else { return }
@@ -133,6 +137,9 @@ package final class DevinCLIProvider: AIProvider {
             throw AIProviderError.invalidResponse(detail: "Devin stream ended without reporting completion")
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if case let .incomplete(reason) = outcome {
+                throw AIProviderError.invalidResponse(detail: "Devin returned no completion (\(reason))")
+            }
             throw AIProviderError.invalidResponse(detail: "Devin returned no completion")
         }
         return RepoPromptDomainRuntime.AICompletionResult(

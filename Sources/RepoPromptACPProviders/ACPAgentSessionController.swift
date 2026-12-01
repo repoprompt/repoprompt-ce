@@ -297,19 +297,16 @@ package actor ACPAgentSessionController {
     /// Agent Mode and shared headless callers, leaving their behavior unchanged.
     package struct OracleRequestContext {
         package let heartbeat: ProviderTransportHeartbeat?
-        package let expectedSessionsDirectory: String?
-        package let admitBeforeMutation: (@Sendable () -> Error?)?
+        package let requiredEnvironment: [String: String]
         package let suppressSensitiveDiagnostics: Bool
 
         package init(
             heartbeat: ProviderTransportHeartbeat? = nil,
-            expectedSessionsDirectory: String? = nil,
-            admitBeforeMutation: (@Sendable () -> Error?)? = nil,
+            requiredEnvironment: [String: String] = [:],
             suppressSensitiveDiagnostics: Bool = true
         ) {
             self.heartbeat = heartbeat
-            self.expectedSessionsDirectory = expectedSessionsDirectory
-            self.admitBeforeMutation = admitBeforeMutation
+            self.requiredEnvironment = requiredEnvironment
             self.suppressSensitiveDiagnostics = suppressSensitiveDiagnostics
         }
     }
@@ -690,20 +687,21 @@ package actor ACPAgentSessionController {
         log("Launching ACP transport")
         diagnose(.phaseStarted("launch"))
         var environment = await resolvedEnvironment()
-        if state == .closing || state == .closed || Task.isCancelled {
-            throw CancellationError()
-        }
-        if let denial = oracleRequestContext?.admitBeforeMutation?() {
-            state = .failed
-            throw denial
-        }
-        if let expectedSessionsDirectory = oracleRequestContext?.expectedSessionsDirectory,
-           environment["DEVIN_SESSIONS_DIR"] != expectedSessionsDirectory
-        {
-            state = .failed
-            throw AIProviderError.invalidConfiguration(
-                detail: "Devin Oracle child environment did not preserve isolated DEVIN_SESSIONS_DIR."
-            )
+        if let oracleRequestContext {
+            if state == .closing || state == .closed || Task.isCancelled {
+                if state != .closing, state != .closed {
+                    state = .failed
+                }
+                throw CancellationError()
+            }
+            for (key, expectedValue) in oracleRequestContext.requiredEnvironment.sorted(by: { $0.key < $1.key })
+                where environment[key] != expectedValue
+            {
+                state = .failed
+                throw AIProviderError.invalidConfiguration(
+                    detail: "ACP child environment did not preserve required variable \(key)."
+                )
+            }
         }
         if openCodeLimitGrace != nil {
             // OpenCode v1 only writes its structured halt diagnostic to stderr with this opt-in.
@@ -774,7 +772,10 @@ package actor ACPAgentSessionController {
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
         }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
-        guard state != .closing, state != .closed, process != nil else {
+        if oracleRequestContext != nil, state == .closing || state == .closed || process == nil {
+            if state != .closing, state != .closed {
+                state = .failed
+            }
             throw CancellationError()
         }
         startProcessWaitTask(for: spawned)
@@ -1017,10 +1018,6 @@ package actor ACPAgentSessionController {
             // A provider command is admitted against the current request before the write above.
             if case .message = payload {
                 try validatePromptModelParameterSelections(promptRequest)
-            }
-            if Task.isCancelled { throw CancellationError() }
-            if let denial = oracleRequestContext?.admitBeforeMutation?() {
-                throw denial
             }
             response = try await sendRequest(
                 method: "session/prompt",
@@ -2219,7 +2216,11 @@ package actor ACPAgentSessionController {
                     let message = Self.responseErrorMessage(from: error)
                     let code = Self.responseErrorCode(from: error)
                     let codeText = code.map { " code=\($0)" } ?? ""
-                    diagnose(.info("ACP request \(pendingRequest.method) failed\(codeText): \(message)"))
+                    if oracleRequestContext?.suppressSensitiveDiagnostics == true {
+                        diagnose(.info("ACP request \(pendingRequest.method) failed\(codeText)."))
+                    } else {
+                        diagnose(.info("ACP request \(pendingRequest.method) failed\(codeText): \(message)"))
+                    }
                     if pendingRequest.method == "session/prompt",
                        let preserved = provider.sessionPreservingPromptFailure(forResponseError: error)
                     {

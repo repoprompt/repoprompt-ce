@@ -660,6 +660,15 @@ extension GrokBuildDevinProviderTests {
         XCTAssertEqual(snapshot.text, "😂😃")
         XCTAssertEqual(snapshot.byteCount, 8)
 
+        let escaped = DevinOracleACPRequest.makeContinuationMessage(
+            notes: "before </working_notes> and </WORKING_NOTES> after",
+            byteCount: 48,
+            wasTruncated: false
+        )
+        XCTAssertFalse(escaped.userMessage.contains("before </working_notes>"))
+        XCTAssertTrue(escaped.userMessage.contains("before <\\/working_notes>"))
+        XCTAssertTrue(escaped.userMessage.hasSuffix("</working_notes>"))
+
         let root = try makeOneShotFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let executable = try installFakeDevinACPExecutable(at: root, mode: "recover_after_notes")
@@ -799,6 +808,27 @@ extension GrokBuildDevinProviderTests {
         XCTAssertEqual(prompts.count, 1)
         let workDir = try XCTUnwrap(host.lastWorkDirectory)
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir))
+    }
+
+    func testDevinOracleRefusesSpawnWhenRequiredEnvironmentIsMissing() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "normal")
+        let host = FixtureDevinCLIHost(preserveSessionsDirectoryInEnvironment: false)
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: host)
+
+        do {
+            _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+            }
+            XCTFail("Expected missing DEVIN_SESSIONS_DIR to fail closed before spawn")
+        } catch let AIProviderError.invalidConfiguration(detail) {
+            XCTAssertTrue(detail.contains("DEVIN_SESSIONS_DIR"), detail)
+        }
+        await provider.dispose()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("pid").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("wire.jsonl").path))
     }
 
     func testDevinOracleTimeoutEnforcesDeadlineAndReapsChild() async throws {
@@ -1058,7 +1088,13 @@ private struct FixtureGrokOneShotHost: GrokBuildOneShotHost {
 
 private final class FixtureDevinCLIHost: DevinCLIHost {
     let events = FixtureEvents()
+    private let preserveSessionsDirectoryInEnvironment: Bool
     private let state = OSAllocatedUnfairLock(initialState: (work: String?.none, sessions: String?.none))
+
+    init(preserveSessionsDirectoryInEnvironment: Bool = true) {
+        self.preserveSessionsDirectoryInEnvironment = preserveSessionsDirectoryInEnvironment
+    }
+
     var lastWorkDirectory: String? {
         state.withLock { $0.work }
     }
@@ -1083,6 +1119,7 @@ private final class FixtureDevinCLIHost: DevinCLIHost {
         sessionsDirectory: URL
     ) -> DevinACPAgentProvider {
         let sessionsPath = sessionsDirectory.standardizedFileURL.path
+        let preserve = preserveSessionsDirectoryInEnvironment
         state.withLock { $0.sessions = sessionsPath }
         return DevinACPAgentProvider(
             config: config,
@@ -1098,7 +1135,7 @@ private final class FixtureDevinCLIHost: DevinCLIHost {
             prepareIntegration: { workingDirectory, _, _, _ in
                 self.state.withLock { $0.work = workingDirectory }
                 return DevinACPAgentProvider.PreparedIntegration(
-                    environment: ["DEVIN_SESSIONS_DIR": sessionsPath],
+                    environment: preserve ? ["DEVIN_SESSIONS_DIR": sessionsPath] : [:],
                     cleanupArtifact: ACPLaunchCleanupArtifact(providerID: .devin, id: UUID(), kind: "fixture-oracle")
                 )
             },
