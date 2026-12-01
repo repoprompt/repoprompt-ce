@@ -68,6 +68,15 @@ package final class AgentACPModelRegistry {
         lock.lock()
         let didChange = liveSignaturesByProvider[providerID] != providerRecord
         if didChange {
+            let previous = liveSignaturesByProvider[providerID]
+                ?? persistedSnapshotsByProvider[providerID].flatMap {
+                    ACPDynamicModelCanonicalization.canonicalProviderRecord(from: $0, providerID: providerID)
+                }
+            // Parameter choices can synthesize model IDs. Current model and effort cannot.
+            // Fence old producers before publishing changes to either catalog input.
+            if previous?.options != providerRecord.options || previous?.modelParameterSets != providerRecord.modelParameterSets {
+                invalidateAdvertisedModels(for: providerID)
+            }
             liveSnapshotsByProvider[providerID] = normalizedSnapshot
             liveSignaturesByProvider[providerID] = providerRecord
         }
@@ -76,7 +85,6 @@ package final class AgentACPModelRegistry {
         lock.unlock()
 
         guard didChange else { return false }
-        invalidateAdvertisedModels(for: providerID)
         dependencies.save(normalizedSnapshot, providerID)
         return true
     }

@@ -353,39 +353,39 @@ final class MCPPromptContextToolProvider {
             )
         }
 
-        let resolvedPath = try await withPromptExportPhase(.promptExportDurableWrite) {
+        let written = try await withPromptExportPhase(.promptExportDurableWrite) {
             await dependencies.prompt.reachExportPhaseHook(.beforeDurableWrite)
             try Task.checkCancellation()
             try await validateExportAuthority(exportAuthority)
-            let path = try await dependencies.prompt.writePromptExportFile(
+            let receipt = try await dependencies.prompt.writePromptExportFile(
                 destination.physicalPath,
                 text,
                 destination.lookupRootScope,
                 destination.mutationRootMappings
             )
             await dependencies.prompt.reachExportPhaseHook(.afterDurableWrite)
-            return path
+            return receipt
         }
 
         try await withPromptExportPhase(.promptExportIngressWait) {
-            _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngressForExplicitRequest(
-                userPath: resolvedPath,
-                fallbackScope: destination.lookupRootScope
-            )
+            let store = try dependencies.context.requirePromptVM().workspaceFileContextStore
+            let scopedRoots = await store.rootRefs(scope: destination.lookupRootScope)
+            // An alias can write through a parent root that also contains a separately loaded root.
+            // Wait for the root that accepted the write, even when the absolute path is in both.
+            if let writtenRoot = scopedRoots.first(where: { $0.id == written.rootID }) {
+                _ = await store.awaitAppliedIngress(rootRefs: [writtenRoot])
+            }
         }
 
         return try await withPromptExportPhase(.promptExportReplyAssembly) {
             let exportPath: String
             if exportMetadata.pathDisplay == .full {
-                exportPath = resolvedPath
+                exportPath = written.absolutePath
             } else {
                 let rootRefs = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.rootRefs(
                     scope: destination.lookupRootScope
                 )
-                exportPath = MCPWindowWorkspaceToolHelpers.prefixedRelativePath(
-                    forPath: resolvedPath,
-                    rootRefs: rootRefs
-                )
+                exportPath = await Self.formattedRelativeExportPath(for: written, rootRefs: rootRefs)
             }
             let envelope = ToolResultDTOs.PromptToolEnvelope.forExport(ToolResultDTOs.PromptExportReply(
                 path: exportPath,
@@ -396,6 +396,31 @@ final class MCPPromptContextToolProvider {
             ))
             return try Value(envelope)
         }
+    }
+
+    @concurrent
+    private static func formattedRelativeExportPath(
+        for written: WorkspaceFileWriteDestination,
+        rootRefs: [WorkspaceRootRef]
+    ) async -> String {
+        guard let root = rootRefs.first(where: { $0.id == written.rootID }) else { return written.absolutePath }
+        let candidate = ClientPathFormatter.displayPath(root: root, relativePath: written.relativePath, visibleRoots: rootRefs)
+        guard (try? WorkspaceExactFileInput.parse(candidate)) == .relative(candidate) else { return written.absolutePath }
+        guard rootRefs.count > 1 else { return candidate }
+
+        // Exact reads and edits try the complete literal path in every root before interpreting an alias.
+        guard case let .prefixed(matchedRoot, _, remainder) = WorkspaceAliasResolver.resolve(
+            userPath: candidate, roots: rootRefs, options: RootAliasOptions(requireRemainder: true)
+        ), matchedRoot.id == root.id, StandardizedPath.relative(remainder) == StandardizedPath.relative(written.relativePath)
+        else { return written.absolutePath }
+
+        for scopedRoot in rootRefs {
+            let path = StandardizedPath.join(standardizedRoot: scopedRoot.standardizedFullPath, standardizedRelativePath: candidate)
+            if FileManager.default.fileExists(atPath: path) || (try? FileManager.default.attributesOfItem(atPath: path)) != nil {
+                return written.absolutePath
+            }
+        }
+        return candidate
     }
 
     private func withPromptExportPhase<T>(

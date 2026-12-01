@@ -128,6 +128,10 @@ import Foundation
             return (state.paths, state.items)
         }
 
+        func cachedPathComponentsKeysForTesting() -> Set<String> {
+            pathCompsCache.cachedPathsForTesting
+        }
+
         /// Test-only method to get event ID coalescing state
         func getCoalescingState() -> (
             pendingScanTargets: [String: FSEventStreamEventId],

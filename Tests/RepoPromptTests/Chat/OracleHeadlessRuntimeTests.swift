@@ -54,6 +54,65 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         XCTAssertFalse(runtime.hasActiveStream(for: tabID))
     }
 
+    /// A stream without a completion marker still fails a strict lane; the provider's
+    /// count-only diagnostics make the failure actionable. Interactive use is unchanged.
+    @MainActor
+    func testMarkerlessStreamFailsStrictLaneWithDiagnosticsAndKeepsInteractiveText() async throws {
+        let diagnostics = ProviderStreamEndDiagnostics(
+            elapsedSeconds: 1210,
+            byteCount: 41912,
+            lineCount: 361,
+            dataEventCount: 120,
+            decodedEventCount: 120,
+            keepaliveEventCount: 120,
+            undecodableEventCount: 0,
+            commentLineCount: 120,
+            unrecognizedLineCount: 0,
+            sawFinishReason: false,
+            sawDoneMarker: false,
+            receivedContent: false,
+            secondsSinceLastContent: nil
+        )
+        func runtime(text: String) -> OracleHeadlessRuntime {
+            OracleHeadlessRuntime(
+                sendPrompt: { _, _ in
+                    let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                        if !text.isEmpty {
+                            continuation.yield(ChatStreamOutput(text: text, reasoning: nil, tokens: ChatTokenInfo()))
+                        }
+                        continuation.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), streamEndDiagnostics: diagnostics))
+                        continuation.finish()
+                    }
+                    return (UUID(), stream)
+                },
+                cancelStream: { _ in },
+                cleanupConversation: { _, _ in }
+            )
+        }
+        let message = AIMessage(systemPrompt: "system", userMessage: "prompt")
+
+        do {
+            _ = try await runtime(text: "").execute(message: message, model: .claude4Sonnet, tabID: UUID(), completionPolicy: .contextBuilderStrict)
+            XCTFail("A strict lane must not succeed without a provider completion marker")
+        } catch let error as OracleContextBuilderCompletionError {
+            XCTAssertEqual(error, .streamEndedWithoutProviderCompletion(diagnostics: diagnostics))
+            XCTAssertEqual(
+                error.localizedDescription,
+                "The provider stream ended before reporting completion (received only keep-alive events for 1210 s; "
+                    + "no content, no finish reason; 41912 bytes in 361 lines (120 data events: 120 keep-alive, 0 undecodable; "
+                    + "120 comment lines, 0 non-SSE lines))."
+            )
+        }
+
+        let interactive = try await runtime(text: "partial answer").execute(
+            message: message,
+            model: .claude4Sonnet,
+            tabID: UUID(),
+            completionPolicy: .interactive
+        )
+        XCTAssertEqual(interactive.text, "partial answer")
+    }
+
     /// Issue #26: aborting the owning task (an Agent Mode thread stop during a context_builder
     /// follow-up) must terminate the provider stream explicitly, clear the tab registration, and
     /// ignore any late chunks — not merely drop the iterator.

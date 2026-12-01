@@ -370,7 +370,51 @@ package class OpenAIProvider: AIProvider {
         }
 
         let service = try getService()
-        let stream = try await service.startStreamedChat(parameters: parameters)
+        let request = try buildChatStreamRequest(parameters)
+        return try await chatCompletionStream(service: service, request: request)
+    }
+
+    /// The streaming chat request SwiftOpenAI would build for the service `getService()`
+    /// configures. The no-base-URL branch uses the factory defaults (`v1`, usage included).
+    func buildChatStreamRequest(_ parameters: ChatCompletionParameters) throws -> URLRequest {
+        let usesCustomBaseURL = cachedBaseURL != nil
+        return try OpenAIChatStreamRequest.make(
+            parameters: parameters,
+            apiKey: cachedApiKey ?? "",
+            baseURL: cachedBaseURL?.absoluteString ?? "https://api.openai.com",
+            version: (usesCustomBaseURL ? overrideVersion : nil) ?? "v1",
+            includeUsage: usesCustomBaseURL ? includeUsageInStream : true
+        )
+    }
+
+    /// Sends `request` on the service's shared session and bridges the SSE body.
+    ///
+    /// Same transport and HTTP-status handling as SwiftOpenAI `fetchStream`, but parsed
+    /// here so in-band errors (`event: error`, `{"error": …}`) fail the stream with the
+    /// upstream message, and so an end-of-file without a finish reason reports
+    /// count-only `ProviderStreamEndDiagnostics`.
+    private func chatCompletionStream(
+        service: OpenAIService,
+        request: URLRequest
+    ) async throws -> AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error> {
+        let startedAt = ContinuousClock.now
+        let session = service.session
+        let decoder = service.decoder
+        let (bytes, response) = try await session.bytes(for: request, delegate: session.delegate as? URLSessionTaskDelegate)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.requestFailed(description: "invalid response unable to get a valid HTTPURLResponse")
+        }
+        guard httpResponse.statusCode == 200 else {
+            var errorMessage = "status code \(httpResponse.statusCode)"
+            do {
+                let data = try await bytes.reduce(into: Data()) { $0.append($1) }
+                let error = try decoder.decode(OpenAIErrorResponse.self, from: data)
+                errorMessage += " \(error.error.message ?? "NO ERROR MESSAGE PROVIDED")"
+            } catch {
+                errorMessage = "status code \(httpResponse.statusCode)"
+            }
+            throw APIError.responseUnsuccessful(description: errorMessage, statusCode: httpResponse.statusCode)
+        }
 
         return AsyncThrowingStream { continuation in
             let bridgeTask = Task {
@@ -378,12 +422,34 @@ package class OpenAIProvider: AIProvider {
                     var promptTokens: Int? = nil
                     var completionTokens: Int? = nil
                     var observedCompletionOutcome: RepoPromptDomainRuntime.AIProviderCompletionOutcome?
+                    var diagnostics = ProviderStreamEndDiagnosticsRecorder(startedAt: startedAt)
+                    var events = ProviderSSEEventState()
+                    let byteCounter = ProviderStreamByteCounter()
+                    var sawDoneMarker = false
 
-                    for try await result in stream {
+                    for try await line in ProviderSSELines(base: bytes, counter: byteCounter) {
                         // Check cancellation to exit promptly when consumer stops reading
                         if Task.isCancelled { break }
+                        diagnostics.noteLine(line, isSSEField: ProviderSSELine.isField(line))
 
-                        if Self.isTransportActivityChunk(result) {
+                        if events.consumeNonDataLine(line) { continue }
+                        guard let payload = ProviderSSELine.value(of: "data", in: line) else { continue }
+                        let isErrorEvent = events.takeIsErrorEvent()
+                        if payload == "[DONE]" {
+                            // Terminal: a server may keep the connection open after it.
+                            diagnostics.noteDoneMarker()
+                            sawDoneMarker = true
+                            break
+                        }
+                        diagnostics.noteDataEvent()
+                        if let streamError = ProviderInBandStreamError.parse(payload: payload, isErrorEvent: isErrorEvent) {
+                            throw AIProviderError.invalidResponse(detail: "The provider reported a stream error: \(streamError.detail)")
+                        }
+
+                        let result = try Self.decodeChatChunk(payload, decoder: decoder)
+                        let isKeepalive = Self.isTransportActivityChunk(result)
+                        diagnostics.noteDecodedEvent(isKeepalive: isKeepalive)
+                        if isKeepalive {
                             continuation.yield(
                                 RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.transportActivityType, text: nil)
                             )
@@ -402,13 +468,18 @@ package class OpenAIProvider: AIProvider {
                         }
 
                         if !content.isEmpty || !reasoning.isEmpty {
+                            diagnostics.noteContent()
                             continuation.yield(
                                 RepoPromptDomainRuntime.AIStreamResult(type: "content", text: content, reasoning: reasoning, promptTokens: promptTokens, completionTokens: completionTokens)
                             )
                         }
                         if let completionOutcome = openAIChatCompletionOutcome(finishReason) {
+                            diagnostics.noteFinishReason()
                             observedCompletionOutcome = completionOutcome
                         }
+                    }
+                    if sawDoneMarker {
+                        bytes.task.cancel()
                     }
                     switch observedCompletionOutcome {
                     case .completed:
@@ -416,7 +487,10 @@ package class OpenAIProvider: AIProvider {
                     case let .incomplete(reason):
                         continuation.yield(RepoPromptDomainRuntime.AIStreamResult(type: RepoPromptDomainRuntime.AIStreamResult.incompleteType, text: nil, promptTokens: promptTokens, completionTokens: completionTokens, stopReason: reason))
                     case nil:
-                        break
+                        // No outcome is invented; callers keep their own completion policy.
+                        if !Task.isCancelled {
+                            continuation.yield(.streamEnd(diagnostics.diagnostics(byteCount: byteCounter.count)))
+                        }
                     }
                     continuation.finish()
                 } catch {
@@ -425,6 +499,17 @@ package class OpenAIProvider: AIProvider {
             }
             // Propagate cancellation when consumer stops reading the stream
             continuation.onTermination = { _ in bridgeTask.cancel() }
+        }
+    }
+
+    /// Decodes one chunk with the error mapping SwiftOpenAI `fetchStream` uses.
+    private static func decodeChatChunk(_ payload: Substring, decoder: JSONDecoder) throws -> ChatCompletionChunkObject {
+        do {
+            return try decoder.decode(ChatCompletionChunkObject.self, from: Data(payload.utf8))
+        } catch let DecodingError.keyNotFound(key, context) {
+            throw APIError.dataCouldNotBeReadMissingData(
+                description: "Key '\(key.stringValue)' not found: \(context.debugDescription)codingPath: \(context.codingPath)"
+            )
         }
     }
 

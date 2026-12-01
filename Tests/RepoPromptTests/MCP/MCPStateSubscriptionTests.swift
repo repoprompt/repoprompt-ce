@@ -2276,3 +2276,456 @@ private final class ExecutionCounter: @unchecked Sendable {
         }
     }
 #endif
+
+/// Records what each provider body observed and optionally parks it until released or cancelled.
+private actor IndependentRouteProviderProbe {
+    struct Entry {
+        let waitOrigin: DomainAgentSessionLinkWaitInput?
+        let selfOrigin: AgentSelfMCPCallOrigin?
+    }
+
+    private let autoRelease: Bool
+    private var entries: [String: Entry] = [:]
+    private var released: Set<String> = []
+    private var cancelled: Set<String> = []
+    private var entryWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var releaseWaiters: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
+
+    init(autoRelease: Bool) {
+        self.autoRelease = autoRelease
+    }
+
+    func enter(_ key: String, entry: Entry) async throws {
+        entries[key] = entry
+        entryWaiters.removeValue(forKey: key)?.forEach { $0.resume() }
+        guard !autoRelease, !released.contains(key) else {
+            try Task.checkCancellation()
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cancelled.insert(key)
+                    continuation.resume(throwing: CancellationError())
+                } else if released.contains(key) {
+                    continuation.resume()
+                } else {
+                    releaseWaiters[key, default: [:]][waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(key: key, waiterID: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(key: String, waiterID: UUID) {
+        cancelled.insert(key)
+        if let continuation = releaseWaiters[key]?.removeValue(forKey: waiterID) {
+            continuation.resume(throwing: CancellationError())
+        }
+        if releaseWaiters[key]?.isEmpty == true {
+            releaseWaiters.removeValue(forKey: key)
+        }
+    }
+
+    func waitUntilEntered(_ key: String) async {
+        guard entries[key] == nil else { return }
+        await withCheckedContinuation { entryWaiters[key, default: []].append($0) }
+    }
+
+    func release(_ key: String) {
+        released.insert(key)
+        releaseWaiters.removeValue(forKey: key)?.values.forEach { $0.resume() }
+    }
+
+    func entry(_ key: String) -> Entry? {
+        entries[key]
+    }
+
+    func wasCancelled(_ key: String) -> Bool {
+        cancelled.contains(key)
+    }
+}
+
+/// Accepts one local composer input after the route's synchronous origin snapshot, so a provider
+/// body can prove it received the generation frozen at admission instead of a later one.
+@MainActor
+private final class LocalInputAfterAdmission {
+    private let endpoint: DomainAgentSessionLinkEndpointIdentity
+    private(set) var release: Task<Void, Never>?
+
+    init(endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        self.endpoint = endpoint
+    }
+
+    func acceptOnce() {
+        guard release == nil else { return }
+        release = AgentSessionLinkRuntimeBridge.shared.acceptLocalInput(for: endpoint)
+    }
+}
+
+/// Regression coverage for #1896: the independent Agent session route must apply the same
+/// run-indexing, receipt-cancellation ownership, and `agent_session_link` wait-origin contract
+/// as the physical-window route.
+final class MCPIndependentRouteToolExecutionTests: XCTestCase {
+    /// Synthetic binder allowlist for generic independent-route filtering coverage. Production
+    /// `AgentHostMCPComposition` currently exposes `agent_run` and `agent_manage` (not
+    /// `agent_explore`); including `agent_explore` here exercises `.agentExploreControl` filtering
+    /// if admitted by a binder.
+    private static let hostTools: Set<String> = [
+        MCPWindowToolName.agentRun, MCPWindowToolName.agentManage, MCPWindowToolName.agentExplore,
+        MCPWindowToolName.agentSessionLink, MCPWindowToolName.git
+    ]
+
+    func testRunOwnedPredicateExcludesOnlyExternalControlPlaneTools() {
+        for name in [MCPWindowToolName.agentRun, MCPWindowToolName.agentManage, MCPWindowToolName.agentExplore] {
+            XCTAssertFalse(MCPToolCapabilities.registersRunOwnedToolExecution(toolName: name), name)
+        }
+        for name in [MCPWindowToolName.git, MCPWindowToolName.readFile, MCPWindowToolName.agentSessionLink, MCPWindowToolName.history] {
+            XCTAssertTrue(MCPToolCapabilities.registersRunOwnedToolExecution(toolName: name), name)
+        }
+    }
+
+    @MainActor
+    func testExternalControlToolsDoNotIndexUnderTheCallerRun() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: false)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: makeOrigin(), validateInvocation: { _, _, _ in true }
+            )
+            let connectionID = UUID(), runID = UUID()
+            let installed = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-index-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let cleanup = try XCTUnwrap(installed)
+            XCTAssertEqual(route.runRouteBindings.register(
+                connectionID: connectionID, runID: runID, windowID: route.identity.routeID, cleanupReceipt: cleanup
+            ), .registered(displacedConnectionID: nil))
+
+            let expectations: [(name: String, indexesRun: Bool)] = [
+                (MCPWindowToolName.agentRun, false),
+                (MCPWindowToolName.agentManage, false),
+                (MCPWindowToolName.agentExplore, false),
+                (MCPWindowToolName.git, true),
+                (MCPWindowToolName.agentSessionLink, true)
+            ]
+            for (name, indexesRun) in expectations {
+                let pending = Task { try await self.invoke(name, route: route, runtime: runtime, connectionID: connectionID) }
+                await probe.waitUntilEntered(name)
+                XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1, name)
+                XCTAssertEqual(
+                    route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID), indexesRun,
+                    "\(name) run indexing must match the physical-window route"
+                )
+                await probe.release(name)
+                let value = try await pending.value
+                XCTAssertEqual(value, .string(name))
+                XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0, name)
+                XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID), name)
+            }
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: cleanup)
+        }
+    }
+
+    @MainActor
+    func testAgentSessionLinkReceivesWaitOriginCapturedBeforeAdmissionAwaits() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: true)
+            let origin = makeOrigin()
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+            // Establish a non-zero generation before dispatch so the provider proves it received
+            // the live bridge snapshot rather than a default zero or a post-await generation.
+            await bridge.acceptLocalInput(for: origin.endpoint).value
+            let admitted = bridge.captureWaitInput(for: origin.endpoint)
+            XCTAssertGreaterThan(admitted.generation, 0)
+
+            let laterInput = LocalInputAfterAdmission(endpoint: origin.endpoint)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: origin, validateInvocation: { _, _, _ in
+                    await laterInput.acceptOnce()
+                    return true
+                }
+            )
+
+            let value = try await invoke(MCPWindowToolName.agentSessionLink, route: route, runtime: runtime, connectionID: UUID())
+            XCTAssertEqual(value, .string(MCPWindowToolName.agentSessionLink))
+            XCTAssertNotNil(laterInput.release, "Local input must be accepted after the synchronous snapshot")
+            XCTAssertEqual(bridge.captureWaitInput(for: origin.endpoint).generation, admitted.generation + 1)
+            let linkEntry = await probe.entry(MCPWindowToolName.agentSessionLink)
+            let entry = try XCTUnwrap(linkEntry)
+            XCTAssertEqual(entry.waitOrigin, admitted, "The provider must observe the generation frozen at admission")
+            XCTAssertEqual(entry.selfOrigin, origin)
+
+            _ = try await invoke(MCPWindowToolName.git, route: route, runtime: runtime, connectionID: UUID())
+            let gitEntry = await probe.entry(MCPWindowToolName.git)
+            XCTAssertNil(try XCTUnwrap(gitEntry).waitOrigin, "Only agent_session_link carries a wait origin")
+            await laterInput.release?.value
+        }
+    }
+
+    @MainActor
+    func testRetiringOriginatingReceiptCancelsUnindexedControlToolWithoutAffectingSuccessor() async throws {
+        let runtime = try await makeRuntime()
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
+            let probe = IndependentRouteProviderProbe(autoRelease: false)
+            let route = try await registerRoute(
+                runtime: runtime, probe: probe, origin: makeOrigin(), validateInvocation: { _, _, _ in true }
+            )
+            let otherRoute = MCPHostRouteResources(
+                identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+            )
+            addTeardownBlock { await otherRoute.close() }
+
+            let handle = try XCTUnwrap(route.catalogHandle)
+            let capturedDispatch = await ServerNetworkManager.shared.captureWindowToolDispatchIdentity(
+                windowID: route.identity.routeID, catalogRegistrationHandle: handle
+            )
+            let dispatch = try XCTUnwrap(capturedDispatch)
+            let connectionID = UUID(), runID = UUID()
+            let connectionAnchor = NSObject()
+            let connectionIdentity = ObjectIdentifier(connectionAnchor)
+
+            let installedA = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-receipt-a-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let receiptA = try XCTUnwrap(installedA)
+            addTeardownBlock { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptA) }
+            XCTAssertEqual(route.runRouteBindings.register(
+                connectionID: connectionID, runID: runID, windowID: route.identity.routeID, cleanupReceipt: receiptA
+            ), .registered(displacedConnectionID: nil))
+
+            let predecessorArgs: [String: Value] = [
+                "probe_key": .string("predecessor"),
+                "wait_scope_parent_run_id": .string(runID.uuidString)
+            ]
+            let predecessorTask = Task {
+                try await self.invokeNetwork(
+                    MCPWindowToolName.agentRun, route: route, runtime: runtime, connectionID: connectionID,
+                    connectionIdentity: connectionIdentity, dispatch: dispatch, runRoutingRegistrationID: receiptA.policyID,
+                    arguments: predecessorArgs
+                )
+            }
+            defer { predecessorTask.cancel() }
+            await probe.waitUntilEntered("predecessor")
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID))
+            XCTAssertTrue(route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 1)
+            #endif
+
+            // Install a successor registration reusing the same (runID, connectionID, route),
+            // matching ACP process-refresh ownership transfer.
+            let installedB = await ServerNetworkManager.shared.installClientConnectionPolicy(
+                for: "independent-receipt-b-\(UUID())", windowID: route.identity.routeID,
+                restrictedTools: [], runID: runID, purpose: .agentModeRun, routingOwner: route
+            )
+            let receiptB = try XCTUnwrap(installedB)
+            addTeardownBlock { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptB) }
+            XCTAssertNotEqual(receiptA.policyID, receiptB.policyID)
+            XCTAssertTrue(route.runRouteBindings.transferProcessConnection(connectionID, from: receiptA, to: receiptB))
+
+            let successorArgs: [String: Value] = [
+                "probe_key": .string("successor"),
+                "wait_scope_parent_run_id": .string(runID.uuidString)
+            ]
+            let successorTask = Task {
+                try await self.invokeNetwork(
+                    MCPWindowToolName.agentRun, route: route, runtime: runtime, connectionID: connectionID,
+                    connectionIdentity: connectionIdentity, dispatch: dispatch, runRoutingRegistrationID: receiptB.policyID,
+                    arguments: successorArgs
+                )
+            }
+            defer { successorTask.cancel() }
+            await probe.waitUntilEntered("successor")
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 2)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 2)
+            #endif
+
+            // Run-wide idle/cancel queries stay strictly keyed on indexedRunID, and a mismatched
+            // route owner must never cancel executions on another route's runtime.
+            XCTAssertEqual(route.toolExecutionRuntime.cancelActiveToolsForRun(runID: runID, reason: "run_cancel"), 0)
+            XCTAssertEqual(otherRoute.toolExecutionRuntime.cancelActiveTools(ownedBy: receiptA, reason: "wrong_route"), 0)
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 2)
+
+            // Retiring receiptA (twice for idempotency) must cancel only predecessor and settle
+            // its wait scope, leaving the successor sharing (runID, connectionID) intact.
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptA)
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptA)
+            do {
+                _ = try await predecessorTask.value
+                XCTFail("Retiring the originating receipt must cancel its in-flight control tool")
+            } catch is MCPToolExecutionCancelledError {}
+            let predecessorWasCancelled = await probe.wasCancelled("predecessor")
+            XCTAssertTrue(predecessorWasCancelled, "Provider task must observe cancellation, not merely unregister bookkeeping")
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 1)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveToolExecutions(runID: runID))
+            XCTAssertTrue(route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 1)
+            #endif
+            let successorWasCancelled = await probe.wasCancelled("successor")
+            XCTAssertFalse(successorWasCancelled, "Predecessor cleanup must not cancel the successor registration")
+
+            await probe.release("successor")
+            let successorResult = try await successorTask.value
+            XCTAssertEqual(successorResult, .string(MCPWindowToolName.agentRun))
+            XCTAssertEqual(route.toolExecutionRuntime.activeExecutionCount, 0)
+            XCTAssertFalse(route.toolExecutionRuntime.hasActiveChildAgentRunWaits(runID: runID))
+            #if DEBUG
+                XCTAssertEqual(route.toolExecutionRuntime.waitScopeCount(parentRunID: runID), 0)
+            #endif
+            await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receiptB)
+        }
+    }
+
+    // MARK: - Fixture
+
+    private func makeOrigin() -> AgentSelfMCPCallOrigin {
+        AgentSelfMCPCallOrigin(
+            endpoint: DomainAgentSessionLinkEndpointIdentity(
+                windowID: Int.random(in: 1_000_000 ... 9_000_000), workspaceID: UUID(), tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            ),
+            runID: UUID(), runAttemptID: UUID()
+        )
+    }
+
+    private func makeRuntime() async throws -> MCPDomainRuntime {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("independent-route-\(UUID())")
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: UUID().uuidString, storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return runtime
+    }
+
+    /// Registers a complete canonical catalog whose provider bodies are probes, bound through the
+    /// production independent-route binder the Agent host composition uses.
+    @MainActor
+    private func registerRoute(
+        runtime: MCPDomainRuntime, probe: IndependentRouteProviderProbe, origin: AgentSelfMCPCallOrigin,
+        validateInvocation: @escaping MCPToolInvocationValidator
+    ) async throws -> MCPHostRouteResources {
+        let route = MCPHostRouteResources(
+            identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime
+        )
+        addTeardownBlock { await route.close() }
+        let service = MCPService(hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {})
+        let binder = route.makeToolBinder(
+            service: service, validateInvocation: validateInvocation, independentHostTools: Self.hostTools,
+            captureIndependentOrigin: { _ in origin },
+            captureIndependentWaitInput: { AgentSessionLinkRuntimeBridge.shared.captureWaitInput(for: $0) },
+            windowExecution: { _, _, _, _ in throw MCPError.invalidRequest("This Agent route has no presenter") }
+        )
+        let bindings = try MCPAppToolGroup.orderedToolNames.map { name in
+            let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
+            return MCPDomainToolBinding(definition: definition) { [weak route] args in
+                let key = args["probe_key"]?.stringValue ?? name
+                let scope: AgentRunWaitScopeRegistration? = if let route,
+                                                               let parentRunIDString = args["wait_scope_parent_run_id"]?.stringValue,
+                                                               let parentRunID = UUID(uuidString: parentRunIDString)
+                {
+                    await MainActor.run {
+                        route.toolExecutionRuntime.beginAgentRunWaitScope(
+                            parentRunID: parentRunID,
+                            metadata: .init(connectionID: nil, clientName: nil, windowID: route.identity.routeID),
+                            sessionIDs: [UUID()],
+                            timeoutSeconds: 60
+                        )
+                    }
+                } else {
+                    nil
+                }
+                do {
+                    try await probe.enter(key, entry: .init(
+                        waitOrigin: AgentSessionLinkWaitCallOrigin.current, selfOrigin: AgentSelfMCPCallOrigin.current
+                    ))
+                    if let route, let scope {
+                        await MainActor.run {
+                            route.toolExecutionRuntime.endAgentRunWaitScope(
+                                scope.token,
+                                completion: .init(
+                                    reason: .snapshotReady, result: "ok", winnerSessionID: nil,
+                                    pendingSessionIDs: [], errorDescription: nil
+                                )
+                            )
+                        }
+                    }
+                    return .string(name)
+                } catch {
+                    if let route, let scope {
+                        let reason: AgentRunWaitScopeCompletion.Reason = error is CancellationError ? .cancelled : .error
+                        await MainActor.run {
+                            route.toolExecutionRuntime.endAgentRunWaitScope(
+                                scope.token,
+                                completion: .init(
+                                    reason: reason, result: reason.rawValue, winnerSessionID: nil,
+                                    pendingSessionIDs: [], errorDescription: String(describing: error)
+                                )
+                            )
+                        }
+                    }
+                    throw error
+                }
+            }
+        }
+        _ = await route.ensureRegistered(workspaceID: nil, contextID: nil, revision: 0)
+        _ = try await route.registerCatalog(MCPAppToolCatalogRegistration(
+            windowID: route.identity.routeID, providers: [], sharedBindings: bindings, runtime: binder
+        ))
+        return route
+    }
+
+    @MainActor
+    private func invoke(
+        _ name: String, route: MCPHostRouteResources, runtime: MCPDomainRuntime, connectionID: UUID,
+        arguments: [String: Value] = [:]
+    ) async throws -> Value {
+        let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: route.identity.routeID))
+        let tool = try XCTUnwrap(resolved, "\(name) must resolve from the route's registered catalog")
+        let invocation = ToolInvocationContext.trustedLocal(
+            toolName: name, metadata: .init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID)
+        )
+        return try await MCPInvocationContextBridge.withInvocation(invocation) {
+            try await tool.binding(arguments)
+        }
+    }
+
+    @MainActor
+    private func invokeNetwork(
+        _ name: String, route: MCPHostRouteResources, runtime: MCPDomainRuntime, connectionID: UUID,
+        connectionIdentity: ObjectIdentifier, dispatch: MCPWindowToolDispatchIdentity,
+        runRoutingRegistrationID: UUID?, arguments: [String: Value] = [:]
+    ) async throws -> Value {
+        let resolved = await runtime.toolRegistry.resolve(toolName: name, scope: .window(id: route.identity.routeID))
+        let tool = try XCTUnwrap(resolved, "\(name) must resolve from the route's registered catalog")
+        let invocationID = UUID()
+        let invocation = ToolInvocationContext(
+            origin: .network, invocationID: invocationID, requestID: nil, toolName: name,
+            metadata: .init(connectionID: connectionID, clientName: nil, windowID: route.identity.routeID, invocationID: invocationID),
+            dispatchAuthorization: .init(
+                connectionID: connectionID, connectionIdentity: connectionIdentity,
+                lifecycleGeneration: 1, windowIdentity: dispatch,
+                runRoutingRegistrationID: runRoutingRegistrationID
+            )
+        )
+        return try await MCPInvocationContextBridge.withInvocation(invocation) {
+            try await tool.binding(arguments)
+        }
+    }
+}

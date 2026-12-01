@@ -14,7 +14,7 @@ final class AgentSessionUsageRuntimeTests: XCTestCase {
         let hooks = try XCTUnwrap(runtime).makeRunHooks { savedObjects.append(ObjectIdentifier($0)) }
         runtime = nil
         XCTAssertNotNil(retained, "Run hooks own the service, not a presentation lifetime")
-        hooks.startNonCodexTurnAccountingIfNeeded(session, "A user request")
+        hooks.startNonCodexTurnAccountingIfNeeded(session, "A user request", false)
         XCTAssertTrue(savedObjects.isEmpty)
         hooks.addUserInputTokensToActiveNonCodexTurn(7, session)
         hooks.finalizeNonCodexTurnUsage(session, nil, nil, nil)
@@ -23,6 +23,17 @@ final class AgentSessionUsageRuntimeTests: XCTestCase {
         XCTAssertNil(session.activeNonCodexTurnTokenAccumulator)
         hooks.finalizeNonCodexTurnUsage(session, nil, nil, nil)
         XCTAssertEqual(savedObjects.count, 1, "No new report must not schedule another save")
+    }
+
+    func testDirectClaudeStartUsesPreparedMessageAndPreservesQueuedEstimate() {
+        let runtime = AgentSessionUsageRuntime()
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .claudeCode
+        let queued = runtime.claudeContextUsageEstimator.enqueueUserTurnEstimate(messageForProvider: "Next", session: session)
+        let direct = "Prepared provider message with additional context"
+        _ = runtime.startNonCodexTurnAccountingIfNeeded(for: session, initialMessage: direct, consumesQueuedEstimate: false)
+        XCTAssertEqual(session.activeNonCodexTurnTokenAccumulator?.estimatedUserInputTokens, AgentSessionUsageRuntime.estimateRuntimeTokens(for: direct))
+        XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [queued])
     }
 
     func testOccupancyAndBilledUsageRemainDistinctWithoutViewModel() {

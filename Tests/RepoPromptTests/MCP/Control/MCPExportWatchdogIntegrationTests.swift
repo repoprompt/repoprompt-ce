@@ -2543,6 +2543,134 @@ import XCTest
             }
         }
 
+        /// A window-exclusive call queued behind a stalled holder gives up at the pre-write wait
+        /// budget, both in the connection lane (same connection) and on the window lease (sibling
+        /// connection bound to the same window). Neither starts; the holder keeps its lease.
+        func testQueuedWindowMutationsTimeOutBehindStalledHolderWithoutStartingOrDisturbingIt() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let manager = fixture.networkManager
+                let endpoint = try fixture.endpointA()
+                let clock = MCPExportWatchdogManualClock()
+                let holderGate = MCPExecutionIgnoringCancellationGate()
+                let providerEntries = MCPProviderEntryCounter()
+                var sibling: PersistentMCPTestEndpoint?
+                var pending: [Task<PersistentMCPTestRPCResponse, Error>] = []
+                let arguments: [String: Any] = [
+                    "path": fixture.contextA.fileURL.path,
+                    "search": "queued-mutation-probe",
+                    "replace": "unused",
+                    "_rawJSON": true
+                ]
+
+                func cleanUp() async {
+                    await holderGate.release()
+                    for task in pending {
+                        task.cancel()
+                        _ = try? await task.value
+                    }
+                    await manager.debugSetResolvedToolOperationOverride(
+                        toolName: MCPWindowToolName.applyEdits,
+                        operation: nil
+                    )
+                    for connectionID in [endpoint.connectionID] + [sibling?.connectionID].compactMap(\.self) {
+                        await manager.debugSetDomainPeerIdentityForTesting(connectionID: connectionID, identity: nil)
+                    }
+                    if let sibling { await Self.cleanupEndpoint(sibling, manager: manager) }
+                    await manager.debugResetToolExecutionWatchdogEnvironment()
+                    await fixture.cleanup()
+                }
+
+                await manager.debugSetToolExecutionWatchdogEnvironment(clock.environment)
+                await manager.debugSetResolvedToolOperationOverride(toolName: MCPWindowToolName.applyEdits) {
+                    if providerEntries.increment() == 1 {
+                        await holderGate.enterAndWait()
+                    }
+                    return .object(["status": .string("success")])
+                }
+                do {
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let createdSibling = try await PersistentMCPTestEndpoint.make(
+                        label: "window-lease-follower",
+                        networkManager: manager,
+                        requiredToolNames: [MCPWindowToolName.applyEdits, "bind_context"]
+                    )
+                    sibling = createdSibling
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: createdSibling)
+
+                    let holder = Task { try await endpoint.callTool(name: MCPWindowToolName.applyEdits, arguments: arguments) }
+                    pending.append(holder)
+                    try await holderGate.waitUntilEntered(count: 1)
+
+                    // Same connection: queues in the connection lane behind the holder.
+                    let laneFollower = Task {
+                        try await endpoint.callTool(name: MCPWindowToolName.applyEdits, arguments: arguments)
+                    }
+                    pending.append(laneFollower)
+                    try await clock.waitForSleeperCount(1)
+                    // Sibling connection, same window: passes its own lane, queues on the window lease.
+                    let leaseFollower = Task {
+                        try await createdSibling.callTool(name: MCPWindowToolName.applyEdits, arguments: arguments)
+                    }
+                    pending.append(leaseFollower)
+                    let domainHost = AppDomainRuntimeComposition.shared.runtime.domainHost
+                    let leaseWaiterQueued = await Self.waitUntil {
+                        await domainHost.snapshot().resourceAdmissionWaiterCount == 1
+                    }
+                    XCTAssertTrue(leaseWaiterQueued)
+                    try await clock.waitForSleeperCount(2)
+                    try await clock.advanceSleeper(expected: MCPTimeoutPolicy.mutationPreWriteWaitBudget)
+                    try await clock.advanceSleeper(expected: MCPTimeoutPolicy.mutationPreWriteWaitBudget)
+
+                    for follower in [laneFollower, leaseFollower] {
+                        let object = try await Self.toolResultObject(follower.value)
+                        XCTAssertEqual(object["code"] as? String, "tool_execution_admission_timeout")
+                        XCTAssertEqual(object["error"] as? String, MCPMutationRetryableFailure.admissionTimeout().errorMessage)
+                        XCTAssertEqual(object["retryable"] as? Bool, true)
+                        XCTAssertEqual((object["retry_after_ms"] as? NSNumber)?.intValue, 1000)
+                        XCTAssertEqual(object["mutation_state"] as? String, "not_applied")
+                        XCTAssertEqual(object["settlement"] as? String, "admission_timeout")
+                        XCTAssertEqual((object["edits_applied"] as? NSNumber)?.intValue, 0)
+                        XCTAssertEqual(object["tool"] as? String, MCPWindowToolName.applyEdits)
+                    }
+                    XCTAssertEqual(providerEntries.value, 1, "queued calls never reach the provider")
+
+                    await holderGate.release()
+                    let holderText = try await Self.toolResultText(holder.value)
+                    XCTAssertFalse(holderText.contains("admission_timeout"), holderText)
+
+                    let next = try await createdSibling.callTool(name: MCPWindowToolName.applyEdits, arguments: arguments)
+                    XCTAssertFalse(try Self.toolResultText(next).contains("admission_timeout"))
+                    XCTAssertEqual(providerEntries.value, 2, "the window lease is free again once the holder settles")
+
+                    await manager.debugSetResolvedToolOperationOverride(toolName: MCPWindowToolName.applyEdits) {
+                        throw WorkspaceSeededAuthorityWaitTimeout()
+                    }
+                    let freshnessResponse = try await createdSibling.callTool(
+                        name: MCPWindowToolName.applyEdits,
+                        arguments: arguments
+                    )
+                    let freshness = try Self.toolResultObject(freshnessResponse)
+                    XCTAssertEqual(freshness["code"] as? String, "workspace_freshness_timeout")
+                    XCTAssertEqual(freshness["settlement"] as? String, "workspace_freshness_timeout")
+                    XCTAssertEqual(freshness["mutation_state"] as? String, "not_applied")
+                    XCTAssertEqual(freshness["retryable"] as? Bool, true)
+                    XCTAssertEqual((freshness["edits_applied"] as? NSNumber)?.intValue, 0)
+                    XCTAssertEqual(freshness["suggestion"] as? String, MCPMutationRetryableFailure.workspaceFreshnessUnavailable().suggestion)
+
+                    pending.removeAll()
+                    await cleanUp()
+                    try await fixture.assertCleanedUp()
+                } catch {
+                    await cleanUp()
+                    throw error
+                }
+            }
+        }
+
         func testRealManageSelectionDrainTimeoutSettlesDuringGraceAndKeepsQueuedCallUsable() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(lease: lease)
@@ -4501,6 +4629,167 @@ import XCTest
             }
         }
 
+        func testRelativePromptExportReportsResolvedMultiRootDestination() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let context = fixture.contextA
+                let window = context.window
+                let owner = fixture.rootURL.appendingPathComponent("ExportRoot", isDirectory: true)
+                do {
+                    let previousDisplay = window.promptManager.filePathDisplayOption
+                    defer { window.promptManager.filePathDisplayOption = previousDisplay }
+                    let endpoint = try fixture.endpointA()
+                    try FileManager.default.createDirectory(at: owner.appendingPathComponent("reports"), withIntermediateDirectories: true)
+                    try "*.ignored.md\n".write(to: owner.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+                    try "seed".write(to: owner.appendingPathComponent("reports/seed.txt"), atomically: true, encoding: .utf8)
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths.append(owner.path)
+                    window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let roots = await window.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
+                    let root = try XCTUnwrap(roots.first { $0.standardizedFullPath == owner.standardizedFileURL.path })
+                    XCTAssertEqual(roots.count, 2)
+                    let loadedService = await window.workspaceFileContextStore.fileSystemServiceForTesting(rootID: root.id)
+                    let service = try XCTUnwrap(loadedService)
+
+                    for display in [FilePathDisplay.full, .relative] {
+                        window.promptManager.filePathDisplayOption = display
+                        for (toolName, isIgnored) in [(MCPWindowToolName.prompt, false), (MCPWindowToolName.workspaceContext, true)] {
+                            let suffix = isIgnored ? ".ignored.md" : ".md"
+                            let relativePath = "reports/\(display.rawValue)\(suffix)"
+                            let target = owner.appendingPathComponent(relativePath)
+                            let expected = display == .full ? target.standardizedFileURL.path : "\(root.name)/\(relativePath)"
+                            try await Self.assertExportReadback(
+                                endpoint, tool: toolName, input: relativePath, target: target, expectedPath: expected
+                            )
+                            let eligibility = await service.catalogRegularFileEligibility(relativePath: relativePath)
+                            XCTAssertEqual(eligibility, isIgnored ? .ineligible(.ignored) : .eligible)
+                        }
+                    }
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+            }
+        }
+
+        func testRelativePromptExportFallsBackWhenLiteralPathShadowsRootAlias() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let context = fixture.contextA
+                let window = context.window
+                let owner = fixture.rootURL.appendingPathComponent("App")
+                let peer = context.rootURL
+                do {
+                    let previousDisplay = window.promptManager.filePathDisplayOption
+                    defer { window.promptManager.filePathDisplayOption = previousDisplay }
+                    let fm = FileManager.default
+                    for directory in ["reports", "App/reports/dir_collision.md"] {
+                        try fm.createDirectory(at: owner.appendingPathComponent(directory), withIntermediateDirectories: true)
+                    }
+                    try fm.createDirectory(at: peer.appendingPathComponent("App/App"), withIntermediateDirectories: true)
+                    try "seed".write(to: owner.appendingPathComponent("reports/seed.txt"), atomically: true, encoding: .utf8)
+                    try "seed".write(to: owner.appendingPathComponent("App/seed.txt"), atomically: true, encoding: .utf8)
+                    try "/App/reports/export.md\n".write(to: owner.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+                    try "WRONG_SAME_ROOT".write(to: owner.appendingPathComponent("App/reports/export.md"), atomically: true, encoding: .utf8)
+                    try fm.createSymbolicLink(atPath: owner.appendingPathComponent("App/reports/link.md").path, withDestinationPath: "missing")
+                    try "WRONG_PEER_ROOT".write(to: peer.appendingPathComponent("App/App/out.md"), atomically: true, encoding: .utf8)
+
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths.append(owner.path)
+                    window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
+                    let endpoint = try fixture.endpointA()
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    window.promptManager.filePathDisplayOption = .relative
+                    for (tool, input) in [
+                        (MCPWindowToolName.prompt, "reports/export.md"),
+                        (MCPWindowToolName.workspaceContext, "reports/dir_collision.md"),
+                        (MCPWindowToolName.workspaceContext, "reports/link.md"),
+                        (MCPWindowToolName.prompt, "App/out.md")
+                    ] {
+                        let target = owner.appendingPathComponent(input)
+                        try await Self.assertExportReadback(
+                            endpoint, tool: tool, input: input, target: target, expectedPath: target.standardizedFileURL.path
+                        )
+                    }
+                } catch {
+                    await fixture.cleanup()
+                    throw error
+                }
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+            }
+        }
+
+        func testPromptExportWaitsForTheRootChosenByAnAliasAcrossNestedRoots() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                let context = fixture.contextA
+                let window = context.window
+                let store = window.workspaceFileContextStore
+                let parent = fixture.rootURL.appendingPathComponent("ExportParent")
+                let nested = parent.appendingPathComponent("Nested")
+                let target = nested.appendingPathComponent("receipt.md")
+                let ingress = MCPPromptExportPhaseProbe()
+                do {
+                    let previousDisplay = window.promptManager.filePathDisplayOption
+                    defer { window.promptManager.filePathDisplayOption = previousDisplay }
+                    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths.append(contentsOf: [parent.path, nested.path])
+                    window.workspaceManager.workspaces[index].composeTabs[0].promptText = Self.exportReadbackPrompt
+                    let endpoint = try fixture.endpointA()
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let roots = await store.rootRefs(scope: .visibleWorkspace)
+                    let parentRoot = try XCTUnwrap(roots.first { $0.standardizedFullPath == parent.standardizedFileURL.path })
+                    XCTAssertTrue(roots.contains { $0.standardizedFullPath == nested.standardizedFileURL.path })
+                    let parentID = parentRoot.id
+                    window.promptManager.filePathDisplayOption = .full
+                    MCPAppPhysicalCapabilityAdapters.setPromptExportPhaseHookForTesting { phase in
+                        guard phase == .afterDurableWrite else { return }
+                        await store.setAppliedIngressDidCaptureWatermarksHandler { watermarks in
+                            XCTAssertEqual(Set(watermarks.keys), [parentID])
+                            await ingress.recordEntry()
+                        }
+                    }
+                    defer { MCPAppPhysicalCapabilityAdapters.setPromptExportPhaseHookForTesting(nil) }
+                    let response = try await endpoint.callTool(
+                        name: MCPWindowToolName.prompt,
+                        arguments: ["op": "export", "path": "\(parentRoot.name)/Nested/receipt.md", "_rawJSON": true]
+                    )
+                    let exported = try XCTUnwrap(Self.toolResultObject(response)["export"] as? [String: Any], response.rawJSON)
+                    XCTAssertEqual(exported["path"] as? String, target.standardizedFileURL.path)
+                    let ingressCount = await ingress.entryCount()
+                    XCTAssertEqual(ingressCount, 1)
+                    XCTAssertTrue(try String(contentsOf: target, encoding: .utf8).contains(Self.exportReadbackPrompt))
+                    await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
+                } catch {
+                    await store.setAppliedIngressDidCaptureWatermarksHandler(nil)
+                    await fixture.cleanup()
+                    throw error
+                }
+                await fixture.cleanup()
+                try await fixture.assertCleanedUp()
+            }
+        }
+
+        private static let exportReadbackPrompt = "Verify the exported prompt can be read using its receipt path."
+
+        private static func assertExportReadback(
+            _ endpoint: PersistentMCPTestEndpoint, tool: String, input: String, target: URL, expectedPath: String
+        ) async throws {
+            let response = try await endpoint.callTool(name: tool, arguments: ["op": "export", "path": input, "_rawJSON": true])
+            let exported = try XCTUnwrap(toolResultObject(response)["export"] as? [String: Any], response.rawJSON)
+            let path = try XCTUnwrap(exported["path"] as? String)
+            XCTAssertEqual(path, expectedPath)
+            let content = try String(contentsOf: target, encoding: .utf8)
+            XCTAssertTrue(content.contains(exportReadbackPrompt), content)
+            let read = try await endpoint.callTool(name: "read_file", arguments: ["path": path, "_rawJSON": true])
+            XCTAssertEqual(try toolResultObject(read)["content"] as? String, content, read.rawJSON)
+        }
+
         func testExportFailsClosedForStaleBoundRootAndDetachedCollidingRootViaPublicProviders() async throws {
             for toolName in [MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext] {
                 try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -5241,6 +5530,22 @@ import XCTest
 
     private enum MCPQueuedPolicyFixtureError: Error {
         case admissionNotReached
+    }
+
+    final class MCPProviderEntryCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        func increment() -> Int {
+            lock.withLock {
+                count += 1
+                return count
+            }
+        }
+
+        var value: Int {
+            lock.withLock { count }
+        }
     }
 
     actor MCPExecutionIgnoringCancellationGate {

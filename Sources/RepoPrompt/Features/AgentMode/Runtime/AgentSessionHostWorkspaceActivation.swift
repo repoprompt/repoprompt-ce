@@ -9,6 +9,10 @@ import RepoPromptWorkspaceCore
 @MainActor
 final class AgentSessionHostWorkspaceActivation {
     let gitArtifactAdvertisements = MCPGitArtifactAdvertisementRegistry()
+    #if DEBUG
+        var test_beforeGitArtifactAdvertisement: (@MainActor () async -> Void)?
+    #endif
+
     struct Key: Equatable {
         let windowID: Int
         let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
@@ -30,6 +34,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private var savedSelection: StoredSelection?
+    private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
 
     var catalogFileLease: AgentHostWorkspaceResources.Lease? {
@@ -239,6 +244,14 @@ final class AgentSessionHostWorkspaceActivation {
         return lease
     }
 
+    /// An advertised alias stays usable for the bound host after a window detaches its root.
+    /// Only the first successful publication for an exact lifetime transfers its receipt.
+    func adoptAdvertisedGitRoot(id: UUID, retention: WorkspaceFileContextStore.RootRetention) -> Bool {
+        guard isCurrent, advertisedGitRootRetentions[id] == nil else { return false }
+        advertisedGitRootRetentions[id] = retention
+        return true
+    }
+
     func commitHostSelection(
         _ selection: StoredSelection, replacing previous: StoredSelection,
         in snapshot: DomainWorkspaceSnapshot, command: AgentSessionRuntimeStore.Command,
@@ -287,10 +300,6 @@ final class AgentSessionHostWorkspaceActivation {
         }
     #endif
 
-    private var executionInputAuthority: AgentHostWorkspaceResources.SnapshotAuthority {
-        savedTarget == nil ? .readOverlay : .canonical
-    }
-
     func capture(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionHostStartupResources {
@@ -300,9 +309,7 @@ final class AgentSessionHostWorkspaceActivation {
         else {
             throw AgentHostWorkspaceResources.Failure.authorityUnavailable
         }
-        let lease = try await captureLease(
-            command: command, route: route, snapshotAuthority: executionInputAuthority
-        )
+        let lease = try await captureLease(command: command, route: route)
         do {
             let captured = try AgentSessionHostStartupResources(
                 origin: command, lease: lease, settings: settings, activations: activations,
@@ -324,9 +331,7 @@ final class AgentSessionHostWorkspaceActivation {
     func captureInput(
         command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput {
-        let lease = try await captureLease(
-            command: command, route: route, snapshotAuthority: executionInputAuthority
-        )
+        let lease = try await captureLease(command: command, route: route)
         let session = command.writer.session
         guard let tab = executionTab(in: lease.snapshot, command: command)
         else {
@@ -399,8 +404,7 @@ final class AgentSessionHostWorkspaceActivation {
     }
 
     private func captureLease(
-        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources,
-        snapshotAuthority: AgentHostWorkspaceResources.SnapshotAuthority
+        command: AgentSessionRuntimeStore.Command, route: MCPHostRouteResources
     ) async throws -> AgentHostWorkspaceResources.Lease {
         try command.requireCurrent()
         guard owns(scope: command.writer.scope, route: route), command.identity.workspaceID == key.owner.workspaceID,
@@ -414,7 +418,7 @@ final class AgentSessionHostWorkspaceActivation {
             self.executionInputMatches($0, $1, command: command)
         }
         let lease = try await base.capture(
-            workspaceID: workspaceID, authority: snapshotAuthority, matchesSnapshot: matchesSnapshot, admits: admits
+            workspaceID: workspaceID, authority: .canonical, matchesSnapshot: matchesSnapshot, admits: admits
         )
         do {
             try await WorkspaceOpeningAvailability.requireAvailable(lease.snapshot)
@@ -444,8 +448,13 @@ final class AgentSessionHostWorkspaceActivation {
         guard !isReleased else { return }
         isReleased = true
         let lease = workspaceLease
+        let gitRetentions = advertisedGitRootRetentions
         workspaceLease = nil
+        advertisedGitRootRetentions.removeAll()
         await lease?.release()
+        for retention in gitRetentions.values {
+            await resources.files.releaseRootRetention(retention)
+        }
         if savedTarget != nil {
             // Saved composition created this private store, including roots loaded before a failed lease acquisition.
             let rootIDs = await resources.files.rootRefs().map(\.id)

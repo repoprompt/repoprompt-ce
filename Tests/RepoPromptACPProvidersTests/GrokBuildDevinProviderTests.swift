@@ -540,6 +540,291 @@ extension GrokBuildDevinProviderTests {
         XCTAssertTrue(arguments.contains(directory + "/prompt.md"))
     }
 
+    func testDevinTextExecutionReportsLivenessWhileSilentChildRunsThenCompletes() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let go = root.appendingPathComponent("go")
+        let executable = root.appendingPathComponent("devin")
+        try installFixtureScript(Self.waitingDevinScript(root: root, go: go, finish: "printf 'final answer'"), at: executable)
+        let host = FixtureDevinCLIHost()
+        let provider = makeLivenessProvider(executable: executable, root: root, host: host)
+        let collector = StreamCollector()
+
+        let consumer = Task {
+            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+                for try await result in stream {
+                    collector.append(result.type)
+                }
+            }
+        }
+        try await waitUntil { collector.types.count(where: { $0 == AIStreamResult.transportActivityType }) >= 2 }
+        XCTAssertEqual(collector.types.filter { $0 != AIStreamResult.transportActivityType }, [], "A silent child must produce liveness only")
+        try "go".write(to: go, atomically: true, encoding: .utf8)
+        try await consumer.value
+        await provider.dispose()
+
+        let types = collector.types
+        XCTAssertEqual(Array(types.suffix(2)), ["content", "message_stop"])
+        XCTAssertTrue(types.dropLast(2).allSatisfy { $0 == AIStreamResult.transportActivityType })
+        let pid = try XCTUnwrap(pid_t(String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertNotEqual(kill(pid, 0), 0, "Child must be reaped before the stream finishes")
+        try XCTAssertFalse(FileManager.default.fileExists(atPath: XCTUnwrap(host.directory)))
+    }
+
+    func testDevinTextFailureKeepsProviderMessageAfterLiveness() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let go = root.appendingPathComponent("go")
+        let executable = root.appendingPathComponent("devin")
+        try installFixtureScript(Self.waitingDevinScript(root: root, go: go, finish: "printf 'devin exploded: model refused' >&2; exit 7"), at: executable)
+        let provider = makeLivenessProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+        let collector = StreamCollector()
+
+        let consumer = Task {
+            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+                for try await result in stream {
+                    collector.append(result.type)
+                }
+            }
+        }
+        try await waitUntil { collector.types.count >= 1 }
+        try "go".write(to: go, atomically: true, encoding: .utf8)
+        do {
+            try await consumer.value
+            XCTFail("Expected the failing child to throw")
+        } catch let AIProviderError.apiError(source) {
+            let error = try XCTUnwrap(source as NSError?)
+            XCTAssertEqual(error.domain, "DevinCLI")
+            XCTAssertEqual(error.code, 7)
+            XCTAssertEqual(error.localizedDescription, "devin exploded: model refused")
+        }
+        await provider.dispose()
+        XCTAssertEqual(Set(collector.types), [AIStreamResult.transportActivityType])
+    }
+
+    private static let emptyResponsePrefix =
+        "Error: Agent error: The model ended its turn without a response. Send a message to continue.: "
+
+    /// Devin's print-mode error with its pretty-printed data object, as `devin -p` writes it.
+    private static func emptyResponseOutput(errorKind: String = #""empty_response""#, retryable: String = "true") -> String {
+        emptyResponsePrefix + """
+        {
+          "cognition.ai/errorKind": \(errorKind),
+          "cognition.ai/retryable": \(retryable)
+        }
+        """
+    }
+
+    /// The message for a run that `FixedElapsedClock` measures at 601.6 s.
+    private static let emptyResponseMessage =
+        "Devin ended this one-shot request without a response after running for 602 s "
+            + "(it reported a retryable empty_response). Nothing was returned; run the request again."
+
+    /// Writes `stderr` and `stdout` (each newline-terminated), then exits 1.
+    private static func failingBody(stderr: String, stdout: String = "") -> String {
+        "printf '%s\\n' '\(stderr)' >&2; printf '%s\\n' '\(stdout)'; exit 1"
+    }
+
+    func testDevinTextRetryableEmptyResponseReportsMeasuredRunWithoutRetrying() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provider = try makeScriptedDevinProvider(root: root, body: Self.failingBody(stderr: Self.emptyResponseOutput()))
+
+        let error = try await oneShotFailure(provider)
+        await provider.dispose()
+
+        XCTAssertEqual(error.domain, "DevinCLI")
+        XCTAssertEqual(error.code, 1)
+        XCTAssertEqual(error.localizedDescription, Self.emptyResponseMessage)
+        XCTAssertEqual(try spawnCount(root: root), 1, "A retryable empty response must not be replayed")
+    }
+
+    func testDevinTextRetryableEmptyResponseIsFoundAmongOtherOutput() async throws {
+        let output = Self.emptyResponseOutput()
+        let cases: [(label: String, stderr: String, stdout: String)] = [
+            ("on stdout beside an unrelated stderr diagnostic", "2026-11-29T07:40:33Z WARN devin: telemetry disabled", output),
+            ("after a diagnostic containing braces", #"warning: ignoring legacy config {profile: "old"}"# + "\n" + output, ""),
+            ("before a trailing log line", output + "\n2026-11-29T07:40:33Z INFO run_repl_once close idle=602s", ""),
+            ("with CRLF line endings", output.replacingOccurrences(of: "\n", with: "\r\n"), "")
+        ]
+        for (label, stderr, stdout) in cases {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let provider = try makeScriptedDevinProvider(root: root, body: Self.failingBody(stderr: stderr, stdout: stdout))
+
+            let error = try await oneShotFailure(provider)
+            await provider.dispose()
+
+            XCTAssertEqual(error.code, 1, label)
+            XCTAssertEqual(error.localizedDescription, Self.emptyResponseMessage, label)
+        }
+    }
+
+    func testDevinTextFailureKeepsRawOutputUnlessItIsTheExactRetryableEmptyResponse() async throws {
+        let diagnostic = "2026-11-29T07:40:33Z WARN devin: telemetry disabled"
+        let cases: [(label: String, stderr: String, stdout: String, shown: String)] = [
+            ("retryable false", Self.emptyResponseOutput(retryable: "false"), "", Self.emptyResponseOutput(retryable: "false")),
+            ("retryable number 1", Self.emptyResponseOutput(retryable: "1"), "", Self.emptyResponseOutput(retryable: "1")),
+            ("retryable string", Self.emptyResponseOutput(retryable: #""true""#), "", Self.emptyResponseOutput(retryable: #""true""#)),
+            ("other error kind", Self.emptyResponseOutput(errorKind: #""unavailable""#), "", Self.emptyResponseOutput(errorKind: #""unavailable""#)),
+            // Drops the closing "\n}".
+            ("truncated JSON", String(Self.emptyResponseOutput().dropLast(2)), "", String(Self.emptyResponseOutput().dropLast(2))),
+            ("free text only", "Error: Agent error: empty_response, cognition.ai/retryable: true", "", "Error: Agent error: empty_response, cognition.ai/retryable: true"),
+            ("stderr shown over non-matching stdout", diagnostic, Self.emptyResponseOutput(retryable: "false"), diagnostic)
+        ]
+        for (label, stderr, stdout, shown) in cases {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let provider = try makeScriptedDevinProvider(root: root, body: Self.failingBody(stderr: stderr, stdout: stdout))
+
+            let error = try await oneShotFailure(provider)
+            await provider.dispose()
+
+            XCTAssertEqual(error.code, 1, label)
+            XCTAssertEqual(error.localizedDescription, shown, label)
+        }
+    }
+
+    func testDevinTextSuccessReturnsEmptyResponseLookalikeOutputVerbatim() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let output = Self.emptyResponseOutput()
+        let provider = try makeScriptedDevinProvider(root: root, body: "printf '%s' '\(output)'")
+
+        let completion = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+        }
+        await provider.dispose()
+
+        XCTAssertEqual(completion.text, output)
+    }
+
+    func testDevinTextTimeoutWinsOverRetryableEmptyResponseOutput() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provider = try makeScriptedDevinProvider(
+            root: root,
+            body: "printf '%s\\n' '\(Self.emptyResponseOutput())' >&2; exec sleep 30",
+            requestTimeout: 1
+        )
+
+        let error = try await oneShotFailure(provider)
+        await provider.dispose()
+
+        XCTAssertEqual(error.localizedDescription, "Devin timed out after 1s.")
+    }
+
+    /// A `devin` stand-in that records each one-shot spawn, then runs `body`.
+    private func makeScriptedDevinProvider(root: URL, body: String, requestTimeout: TimeInterval = 6000) throws -> DevinCLIProvider {
+        let executable = root.appendingPathComponent("devin")
+        try installFixtureScript("""
+        #!/bin/sh
+        if [ "$1" = acp ] && [ "$2" = --help ]; then
+            printf 'Run as an ACP server over stdio\\n'
+            exit 0
+        fi
+        printf 'spawn\\n' >> '\(root.appendingPathComponent("spawns").path)'
+        \(body)
+        """, at: executable)
+        return DevinCLIProvider(
+            host: FixtureDevinCLIHost(),
+            config: DevinAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false),
+            launchResolver: makeDevinResolver(environment: ["PATH": "/usr/bin:/bin", "HOME": root.path]),
+            requestTimeout: requestTimeout,
+            now: FixedElapsedClock().now,
+            headlessProviderFactory: { _, _ in preconditionFailure("Text requests must not construct ACP") }
+        )
+    }
+
+    private func oneShotFailure(_ provider: DevinCLIProvider) async throws -> NSError {
+        do {
+            _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+            }
+        } catch let AIProviderError.apiError(source) {
+            return try XCTUnwrap(source as NSError?)
+        }
+        XCTFail("Expected the one-shot request to fail")
+        throw CocoaError(.featureUnsupported)
+    }
+
+    private func spawnCount(root: URL) throws -> Int {
+        try String(contentsOf: root.appendingPathComponent("spawns"), encoding: .utf8)
+            .split(separator: "\n").count
+    }
+
+    func testDevinTextCancellationStopsLivenessAndReapsChild() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let go = root.appendingPathComponent("go")
+        let executable = root.appendingPathComponent("devin")
+        try installFixtureScript(Self.waitingDevinScript(root: root, go: go, finish: "printf 'never'"), at: executable)
+        let host = FixtureDevinCLIHost()
+        let provider = makeLivenessProvider(executable: executable, root: root, host: host)
+        let collector = StreamCollector()
+
+        let consumer = Task {
+            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+                for try await result in stream {
+                    collector.append(result.type)
+                }
+            }
+        }
+        try await waitUntil { collector.types.count >= 1 }
+        consumer.cancel()
+        _ = await consumer.result
+        await provider.dispose()
+
+        let countAfterCancel = collector.types.count
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(collector.types.count, countAfterCancel, "No liveness may be reported after cancellation")
+        let pid = try XCTUnwrap(pid_t(String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        try await waitUntil { kill(pid, 0) != 0 }
+        try XCTAssertFalse(FileManager.default.fileExists(atPath: XCTUnwrap(host.directory)))
+    }
+
+    private func makeLivenessProvider(executable: URL, root: URL, host: FixtureDevinCLIHost) -> DevinCLIProvider {
+        DevinCLIProvider(
+            host: host,
+            config: DevinAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false),
+            launchResolver: makeDevinResolver(environment: ["PATH": "/usr/bin:/bin", "HOME": root.path]),
+            livenessHeartbeatInterval: 0.05,
+            headlessProviderFactory: { _, _ in preconditionFailure("Text requests must not construct ACP") }
+        )
+    }
+
+    /// A `devin` stand-in that is silent until `go` exists, then runs `finish`. Self-exits after ~30s.
+    private static func waitingDevinScript(root: URL, go: URL, finish: String) -> String {
+        """
+        #!/bin/sh
+        if [ "$1" = acp ] && [ "$2" = --help ]; then
+            printf 'Run as an ACP server over stdio\\n'
+            exit 0
+        fi
+        printf '%s' "$$" > '\(root.appendingPathComponent("pid").path)'
+        i=0
+        while [ ! -f '\(go.path)' ] && [ $i -lt 600 ]; do
+            sleep 0.05
+            i=$((i + 1))
+        done
+        \(finish)
+        """
+    }
+
+    private func waitUntil(timeout: TimeInterval = 10, _ condition: @escaping () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() >= deadline {
+                XCTFail("Timed out waiting for condition")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     func testDevinImageFailureUsesACPAndRemovesPrivateDirectoryWithoutTextIntegration() async throws {
         let host = FixtureDevinCLIHost()
         let factoryEvents = FixtureEvents()
@@ -581,6 +866,17 @@ extension GrokBuildDevinProviderTests {
 
 private enum FixtureProviderError: Error, Equatable {
     case selection, image, unexpectedController
+}
+
+private final class StreamCollector: Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: [String]())
+    func append(_ value: String) {
+        state.withLock { $0.append(value) }
+    }
+
+    var types: [String] {
+        state.withLock { $0 }
+    }
 }
 
 private final class FixtureEvents: Sendable {
@@ -696,6 +992,20 @@ private func makeDevinResolver(environment: [String: String]) -> DevinACPLaunchR
         environmentFilter: { environment, overrides in environment.merging(overrides) { _, runtime in runtime } },
         failureRecorder: { _, _ in XCTFail("Synthetic Devin resolution should succeed") }
     )
+}
+
+/// Reports a fixed start, then 601.6 s later for every later read, so elapsed time is exact.
+private final class FixedElapsedClock: Sendable {
+    private let start = ContinuousClock.now
+    private let reads = OSAllocatedUnfairLock(initialState: 0)
+
+    func now() -> ContinuousClock.Instant {
+        let read = reads.withLock { count in
+            defer { count += 1 }
+            return count
+        }
+        return read == 0 ? start : start.advanced(by: .milliseconds(601_600))
+    }
 }
 
 private func installFixtureScript(_ script: String, at executable: URL) throws {

@@ -98,9 +98,9 @@ extension AgentSessionRuntimeHost {
     }
 
     func makeCanonicalInputEnvironment() -> @MainActor (AgentTabSession) -> AgentSessionLinkExecutionRuntime.ManagedInputEnvironment {
-        { [weak self, tools = route.toolExecutionRuntime] session in
+        { [weak self, modelRouterSettingsStore, tools = route.toolExecutionRuntime] session in
             guard let self else {
-                return .init(workspaceID: nil, resourcesAreCurrent: { false }, settings: .shared, tools: tools)
+                return .init(workspaceID: nil, resourcesAreCurrent: { false }, settings: modelRouterSettingsStore, tools: tools)
             }
             return canonicalInputEnvironment(for: session)
         }
@@ -112,7 +112,7 @@ extension AgentSessionRuntimeHost {
             resourcesAreCurrent: { [weak self] in
                 guard let self else { return false }
                 return workspaceActivation?.isCurrent == true && !route.isClosing && scope.sessions[session.tabID] === session
-            }, settings: .shared, tools: route.toolExecutionRuntime,
+            }, settings: modelRouterSettingsStore, tools: route.toolExecutionRuntime,
             validateResources: { [weak self] command in
                 guard let self else { return false }
                 do {
