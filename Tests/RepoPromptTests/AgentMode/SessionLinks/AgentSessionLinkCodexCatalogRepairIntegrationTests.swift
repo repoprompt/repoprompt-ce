@@ -1019,14 +1019,47 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(satisfied["changed_count"] as? Int, 0)
             let cleared = try await call(MCPWindowToolName.sessionAdmin, ["op": "set_group", "targets": laneIDs, "group": ""])
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
+            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            let peerPrompt = "Peer draft edited during retirement"
+            let firstLaneID = try XCTUnwrap(laneIDs.first.flatMap(UUID.init(uuidString:)))
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: firstLaneID, expectedWorkspaceID: workspaceID)
+            else { return XCTFail("Retirement must start with an exact lane writer") }
+            let persistence = writer.scope.persistence
+            let saver = persistence.saver
+            var peerEditCommitted = false
+            defer { persistence.saver = saver }
+            if activeWorkspace.isSystemWorkspace {
+                let peer = DomainWorkspaceAuthorityClient(store: store, windowID: -1473)
+                persistence.saver = { payload, workspace, count in
+                    if payload.id == firstLaneID, !peerEditCommitted {
+                        let snapshot = await peer.canonicalWorkspaceSnapshot(workspaceID)
+                        let baseline = try XCTUnwrap(snapshot)
+                        var changed = try JSONDecoder().decode(WorkspaceModel.self, from: baseline.document.documentBytes)
+                        let sentinelIndex = try XCTUnwrap(changed.composeTabs.firstIndex { $0.id == sentinel.id })
+                        changed.composeTabs[sentinelIndex].promptText = peerPrompt
+                        let written = try await peer.replaceWorkingFailClosed(
+                            changed, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: baseline.revisions.workingRevision
+                        )
+                        XCTAssertEqual(written.disposition, .applied)
+                        peerEditCommitted = written.disposition == .applied
+                    }
+                    return try await saver(payload, workspace, count)
+                }
+                writer.session.isDirty = true
+            }
             for id in laneIDs {
                 let retired = try await call(MCPWindowToolName.agentSessionLink, ["op": "retire_lane", "session_id": id])
                 XCTAssertEqual(retired["result"] as? String, "retired", "Retirement receipt: \(retired)")
             }
-            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
             let canonical = await store.canonicalWorkspaceSnapshot(workspaceID)
             let archivedIDs = canonical?.document.metadata.agentIdentityClaims.filter { $0.location == .stashed }.map(\.tabID) ?? []
             XCTAssertTrue(Set(laneTabs).isSubset(of: archivedIDs), "The authority commits archive placement independently of the window")
+            if activeWorkspace.isSystemWorkspace {
+                XCTAssertTrue(peerEditCommitted, "The required lane save must cross a peer workspace write")
+                let document = try XCTUnwrap(canonical?.document.documentBytes)
+                let model = try JSONDecoder().decode(WorkspaceModel.self, from: document)
+                XCTAssertEqual(model.composeTabs.first { $0.id == sentinel.id }?.promptText, peerPrompt)
+            }
             let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             XCTAssertTrue(laneTabs.allSatisfy { id in active.stashedTabs.contains { $0.tab.id == id } })
             XCTAssertTrue(laneTabs.allSatisfy { id in !active.composeTabs.contains { $0.id == id } })
@@ -1039,9 +1072,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(window.promptManager.activeComposeTabID, foregroundTab)
             XCTAssertEqual(window.promptManager.promptText, foregroundDraft)
             XCTAssertNil(window.nsWindow, "The tool journey must not attach a presentation window")
+            if activeWorkspace.isSystemWorkspace {
+                try await AsyncTestWait.waitUntil("project the surviving peer draft") {
+                    window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == sentinel.id }?.promptText == peerPrompt
+                }
+            }
             let finalSentinel = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == sentinel.id })
             XCTAssertEqual(finalSentinel.name, sentinel.name)
-            XCTAssertEqual(finalSentinel.promptText, sentinel.promptText)
+            XCTAssertEqual(finalSentinel.promptText, activeWorkspace.isSystemWorkspace ? peerPrompt : sentinel.promptText)
             XCTAssertEqual(finalSentinel.activeAgentSessionID, sentinel.activeAgentSessionID)
             XCTAssertNil(vm.sessions[sentinel.id], "The unrelated sentinel must remain unhydrated")
         }
