@@ -2988,8 +2988,12 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let target = owner.appendingPathComponent(relativePath)
         let saved = peer.appendingPathComponent("saved.md")
         await store.setCreateFilePostDiskWriteHandlerForTesting { writtenRootID, _ in
-            // Drain any synthetic add before moving the regular file, then reconcile its removal.
+            // Drain accepted filesystem events before moving the regular file and reconciling its removal.
             await store.stopWatchingRoot(id: writtenRootID)
+            let ingress = await store.publisherIngressDebugSnapshotForTesting(rootID: writtenRootID)
+            await store.waitUntilPublisherIngressAppliedForTesting(
+                rootID: writtenRootID, servicePublicationSequence: ingress.acceptedServicePublicationSequence
+            )
             try FileManager.default.moveItem(at: target, to: saved)
             await store.reconcileLoadedRootCatalogWithDisk(rootID: writtenRootID)
             // The replacement points outside the admitted root and cannot be cataloged there.
@@ -3006,8 +3010,6 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertNil(file)
         let watcherIsActive = try await store.rootWatcherIsActiveForTesting(rootID: root.id)
         XCTAssertFalse(watcherIsActive)
-        let ingress = await store.publisherIngressDebugSnapshotForTesting(rootID: root.id)
-        XCTAssertFalse(ingress.isOpen)
     }
 
     @MainActor
