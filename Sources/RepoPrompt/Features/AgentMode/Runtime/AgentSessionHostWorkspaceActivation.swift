@@ -404,11 +404,10 @@ final class AgentSessionHostWorkspaceActivation {
             store: resources.files,
             lookupSource: .init(activeAgentSessionID: command.identity.sessionID, worktreeBindings: bindings),
             workspacePaths: lease.projectPaths,
-            retainedRoots: lease, isCurrent: current,
-            validate: {
+            retainedRoots: lease, validation: .captured(isCurrent: current, validate: {
                 guard current(), await self.validateExecutionInput(lease: lease, command: command) else { return false }
                 return current()
-            }
+            })
         ), selection: tab.selection, promptText: tab.promptText)
     }
 

@@ -331,7 +331,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             let coordinator = ClaudeAgentModeCoordinator(windowID: 401, workspacePathProvider: { _ in nil })
             let task = Task {
                 await f.scope.startup.start(
-                    session: session, initialMessage: "Stale augmented input", startOutcome: outcome,
+                    session: session, initialMessage: "/writer-proof Stale augmented input", startOutcome: outcome,
                     claudeCoordinator: coordinator, links: f.runtime, environment: environment
                 )
             }

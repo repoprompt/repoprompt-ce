@@ -1362,11 +1362,14 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
         let f = try fixture(inputWorkspace: { _ in
             captures += 1
             let captured = generation
-            return .init(store: WorkspaceFileContextStore(), lookupSource: nil, workspacePaths: [], validate: {
-                entered = true
-                await gate.value()
-                return captured == generation
-            })
+            return .init(
+                store: WorkspaceFileContextStore(), lookupSource: nil, workspacePaths: [],
+                validation: .captured(isCurrent: { true }, validate: {
+                    entered = true
+                    await gate.value()
+                    return captured == generation
+                })
+            )
         })
         let environment = environment(f)
         let pending = Task { @MainActor in

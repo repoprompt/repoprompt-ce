@@ -189,8 +189,13 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         try "---\ndescription: Runtime skill\n---\nInspect $ARGUMENTS".write(to: commands.appendingPathComponent("compact.md"), atomically: true, encoding: .utf8)
         let catalog = AgentSkillCatalog(homeDirectoryURL: root.appendingPathComponent("home"))
         let input = AgentSessionProviderInputRuntime(skillCatalog: catalog)
+        let plain = "Inspect a file and explain /compact in plain text."
+        let ordinary = await input.expandSlashSkillInvocationIfNeeded(plain, agentKind: .claudeCode, workspacePaths: [root.path])
+        XCTAssertEqual(ordinary, plain)
+        XCTAssertNil(catalog.resolve(name: "compact"), "A plain message should not wait on skill discovery")
         let native = await input.expandSlashSkillInvocationIfNeeded("/compact retain this", agentKind: .claudeCode, workspacePaths: [root.path])
         XCTAssertEqual(native, "/compact retain this")
+        XCTAssertNil(catalog.resolve(name: "compact"), "The native maintenance command does not need local skill discovery")
         let expanded = await input.expandSlashSkillInvocationIfNeeded("/skill:compact retain this", agentKind: .claudeCode, workspacePaths: [root.path])
         XCTAssertTrue(expanded.contains("<selected_skill_context name=\"compact\""), expanded)
         XCTAssertTrue(expanded.contains("<user_instructions>\nretain this\n</user_instructions>"), expanded)

@@ -397,14 +397,16 @@ final class AgentSessionRunStartRuntime {
         guard runInputIsCurrent() else { return nil }
         let providerLaunchInput: AgentProviderLaunchInput?
         do {
-            providerLaunchInput = try await environment.hostResources?.captureProviderLaunchInput(for: command).retainingInputSources(inputSources)
+            providerLaunchInput = try await environment.hostResources?.captureProviderLaunchInput(for: command, inputSources: inputSources)
         } catch {
             startOutcome?.recordStartFailure(message: "The originating provider launch resources are no longer available.")
             return nil
         }
-        guard await admitHostResources(stopFence), runInputIsCurrent() else { return nil }
-        for source in inputSources {
-            guard await source.validate(), runInputIsCurrent() else { return nil }
+        guard isCurrent(), runInputIsCurrent() else { return nil }
+        if providerLaunchInput == nil {
+            for source in inputSources {
+                guard await source.validate(), runInputIsCurrent() else { return nil }
+            }
         }
         guard preparedClaudeEvents?.listener.isCurrent() != false else {
             recordClaudeStartRefusal()

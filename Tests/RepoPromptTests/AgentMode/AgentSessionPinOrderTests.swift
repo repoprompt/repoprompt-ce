@@ -611,6 +611,38 @@ final class AgentSessionPinDuringInitTests: XCTestCase {
         XCTAssertTrue(harness.provider.promptedMessages.first?.userMessage.contains("First message while pinning") == true)
     }
 
+    func testProviderLaunchSharesOnlyTheExactStartupValidation() async throws {
+        let harness = try await makeHarness(boundCanonicalCarrier: true)
+        let command = try harness.host.scope.admit(session: harness.session)
+        let resources = try await harness.host.captureStartupResources(for: command)
+        let borrowedSource = try await resources.inputWorkspace(for: harness.session)
+        let borrowed = try XCTUnwrap(borrowedSource)
+        var startupChecks = 0
+        resources.test_beforeValidation = { startupChecks += 1 }
+        var independentChecks = 0
+        var independentAllowsDispatch = true
+        let independent = AgentSessionProviderInputRuntime.WorkspaceSource(
+            store: harness.files, lookupSource: nil,
+            validation: .captured(isCurrent: { true }, validate: {
+                independentChecks += 1
+                return independentAllowsDispatch
+            })
+        )
+
+        let launch = try await resources.captureProviderLaunchInput(for: command, inputSources: [borrowed, borrowed, independent])
+        XCTAssertEqual(startupChecks, 1)
+        XCTAssertEqual(independentChecks, 1)
+
+        let validated = await launch.validate(for: harness.session)
+        XCTAssertTrue(validated)
+        XCTAssertEqual(startupChecks, 2)
+        XCTAssertEqual(independentChecks, 2)
+
+        independentAllowsDispatch = false
+        let rejected = await launch.validate(for: harness.session)
+        XCTAssertFalse(rejected)
+    }
+
     func testRealConflictDuringFreshCreationAndRunStartStillFailsClosed() async throws {
         // 1. Fresh creation fails closed when execution-relevant tab content changes concurrently.
         let creationGate = PinRaceGate()
