@@ -758,6 +758,7 @@ final class DomainWorkspacePresentationBridge {
         let digests = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
             ($0.document.workspaceID, $0.document.contentDigest)
         })
+        publishChangedMetadata(snapshot.workspaces)
         cacheAcceptedModels(snapshot.workspaces, availableModelIDs: Set(digests.keys))
         commitAccepted(receipt, digests: digests, runID: runID)
         return true
@@ -808,9 +809,7 @@ final class DomainWorkspacePresentationBridge {
         // Manager acceptance proves this canonical document belongs to the local edit lineage.
         // Preserve a newer local edit without treating an unrelated newer canonical snapshot as
         // its write baseline. Cached overlays remain subject to the same per-record witness.
-        if projectedDigests[workspaceID] != workspace.document.contentDigest {
-            publishAcceptedMetadata([workspace])
-        }
+        publishChangedMetadata([workspace])
         projectedModels[workspaceID] = model
         projectedDigests[workspaceID] = workspace.document.contentDigest
         projectedAdoptionGenerations[workspaceID] = generation
@@ -880,6 +879,7 @@ final class DomainWorkspacePresentationBridge {
             case let .accepted(receipt):
                 guard isCurrentRun(runID) else { return nil }
                 if coveredMetadataIsQualified {
+                    publishChangedMetadata(records)
                     cacheAcceptedModels(records, availableModelIDs: Set(nextDigests.keys))
                 }
                 commitAccepted(receipt, digests: nextDigests, runID: runID)
@@ -992,15 +992,18 @@ final class DomainWorkspacePresentationBridge {
         )
         guard case let .accepted(receipt) = result else { return result.rejection }
         guard isCurrentRun(runID) else { return nil }
-        publishAcceptedMetadata(available.workspaces.filter {
-            projectedDigests[$0.document.workspaceID] != $0.document.contentDigest
-        })
+        publishChangedMetadata(available.workspaces)
         // Accepted chooser publication can synchronously adopt another model for the same digest.
         // Read each model and its witness together after those callbacks; never stamp an older
         // pre-application overlay with a newly observed owner generation.
         cacheAcceptedModels(records, availableModelIDs: Set(nextModels.keys))
         commitAccepted(receipt, digests: nextDigests, runID: runID)
         return nil
+    }
+
+    private func publishChangedMetadata(_ records: [DomainWorkspaceSnapshot]) {
+        let changed = records.filter { projectedDigests[$0.document.workspaceID] != $0.document.contentDigest }
+        if !changed.isEmpty { publishAcceptedMetadata(changed) }
     }
 
     private func cacheAcceptedModels(_ records: [DomainWorkspaceSnapshot], availableModelIDs: Set<UUID>) {
