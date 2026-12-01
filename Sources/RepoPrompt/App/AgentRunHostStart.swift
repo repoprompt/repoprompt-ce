@@ -120,6 +120,11 @@ extension AgentRunHostAdmission {
         }
     }
 
+    /// A parentless target can accept its first bound start. An existing child belongs to its spawn parent.
+    static func allowsBoundStart(callerSessionID: UUID, parentSessionID: UUID?) -> Bool {
+        parentSessionID.map { $0 == callerSessionID } ?? true
+    }
+
     private func performCanonicalBoundStart(
         _ args: [String: Value], request: AgentRunMCPToolService.StartRequest, tabID: UUID, sessionID: UUID,
         expiry: AgentRunStartExpiry, didAdmit: (AgentSessionRuntimeStore.Command, AgentSessionRuntimeHost) -> Void,
@@ -130,6 +135,9 @@ extension AgentRunHostAdmission {
         let creator = source.identity.sessionID
         guard sessionID != creator, host.route.domainRuntimeIdentity == AppDomainRuntimeComposition.shared.runtime.identity else {
             throw MCPError.invalidParams("The explicit Agent tab is not a valid child destination.")
+        }
+        func allowsParent(_ parentSessionID: UUID?) -> Bool {
+            Self.allowsBoundStart(callerSessionID: creator, parentSessionID: parentSessionID)
         }
         func matchesCarrier(_ snapshot: DomainWorkspaceSnapshot) -> Bool {
             guard let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
@@ -151,12 +159,15 @@ extension AgentRunHostAdmission {
         defer { manager.endPreparedOversightPreparation(sessionID) }
         let environment = try captureContinuationProviderEnvironment()
         let prepared = await manager.prepareSavedOversightTarget(
-            sessionID, providerEnvironment: environment, workspaceID: workspaceID, isStillAuthorized: { sourceIsCurrent }
+            sessionID, providerEnvironment: environment, workspaceID: workspaceID,
+            allowsParent: allowsParent, isStillAuthorized: { sourceIsCurrent }
         )
         let writer: AgentSessionRuntimeStore.Writer
         switch prepared {
         case let .success(resolvedWriter):
             writer = resolvedWriter
+        case .failure(.missing):
+            throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
         case let .failure(.restorationInterrupted(message)):
             throw MCPError.invalidParams(message)
         case let .failure(failure):
@@ -164,6 +175,9 @@ extension AgentRunHostAdmission {
         }
         let target = try writer.admitCommand().get()
         let session = writer.session
+        guard allowsParent(session.parentSessionID) else {
+            throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+        }
         guard writer.identity.workspaceID == workspaceID, session.tabID == tabID, !session.runState.isActive,
               !session.mcpFollowUpRunPending, let targetHost = writer.scope.executableHost,
               targetHost.route.domainRuntimeIdentity == host.route.domainRuntimeIdentity,

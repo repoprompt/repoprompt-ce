@@ -156,16 +156,22 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         let sourceUnchanged = await adapters.validateSource()
         let after = await authority.canonicalWorkspaceSnapshot(identity.workspaceID)
         let isCancelled = Task.isCancelled
-        let containsCarrier = after.flatMap { try? Self.decode($0.document) }.map {
-            WorkspaceAgentAdmissionDocument.recoveryProjection(in: $0, identity: identity, mutation: recoveryMutation).containsIdentity
-        } == true
+        let currentCarrier = after.flatMap { snapshot -> ComposeTabState? in
+            guard let workspace = try? Self.decode(snapshot.document),
+                  WorkspaceAgentAdmissionDocument.recoveryProjection(
+                      in: workspace, identity: identity, mutation: recoveryMutation
+                  ).containsIdentity
+            else { return nil }
+            return workspace.composeTabs.first { $0.id == identity.tabID }
+        }
         let sourceSharesSnapshot = after.map {
             $0.health.acceptsMutations && $0.hasSamePlacement(as: baseline) && adapters.provesSourceInSnapshot($0)
         } == true
-        let receipt = Self.receipt(publication: publication, snapshot: containsCarrier ? after : nil)
+        let receipt = Self.receipt(publication: publication, snapshot: currentCarrier != nil ? after : nil)
         let result = try await WorkspaceAgentFreshAdmission.settle(
-            tab: tab, claim: claim, receipt: receipt,
-            bindingStillCurrent: sourceUnchanged && adapters.sourceIsCurrent() && adapters.ownsWriter() && containsCarrier && sourceSharesSnapshot,
+            tab: currentCarrier ?? tab, claim: claim, receipt: receipt,
+            bindingStillCurrent: sourceUnchanged && adapters.sourceIsCurrent() && adapters.ownsWriter()
+                && currentCarrier != nil && sourceSharesSnapshot,
             isCancelled: isCancelled, lifecycleAuthority: lifecycleAuthority, rollbackProjection: {}, recover: {
                 // Cancellation of the publication waiter does not cancel compensation.
                 await Task { @MainActor in
@@ -189,7 +195,6 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         tab: ComposeTabState, in workspace: WorkspaceModel, baseline: DomainWorkspaceSnapshot,
         adapters: Adapters, timing: WorkspaceAgentAdmissionTiming
     ) async throws -> Publication? {
-        let initialTab = bindingEmptyTabID.flatMap { id in workspace.composeTabs.first { $0.id == id } }
         let validateOrigin: @MainActor @Sendable () async -> Bool = {
             await adapters.validateSource() && adapters.sourceIsCurrent() && adapters.ownsWriter() && !Task.isCancelled
         }
@@ -200,7 +205,7 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         defer { timing.end() }
         for _ in 0 ..< 4 {
             guard adapters.provesSourceInSnapshot(current),
-                  let proposed = Self.inserting(tab, replacing: initialTab, in: model) else { break }
+                  let proposed = Self.inserting(tab, bindingEmptyTabID: bindingEmptyTabID, in: model) else { break }
             let document = try await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: current.document.fileURL)
             guard await validateOrigin() else { break }
             timing.recordSaveAttempt()
@@ -234,20 +239,26 @@ final class WorkspaceAgentCanonicalFreshAdmission {
         return last
     }
 
-    private static func inserting(_ tab: ComposeTabState, replacing original: ComposeTabState?, in workspace: WorkspaceModel) -> WorkspaceModel? {
+    private static func inserting(_ tab: ComposeTabState, bindingEmptyTabID: UUID?, in workspace: WorkspaceModel) -> WorkspaceModel? {
         let carriers = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
-        guard !carriers.contains(where: { $0.activeAgentSessionID == tab.activeAgentSessionID }) else { return nil }
+        guard let sessionID = tab.activeAgentSessionID, !carriers.contains(where: { $0.activeAgentSessionID == sessionID }) else { return nil }
         var proposed = workspace
-        if let original {
-            guard original.id == tab.id, original.activeAgentSessionID == nil,
+        var carrier = tab
+        if let bindingEmptyTabID {
+            guard tab.id == bindingEmptyTabID,
                   carriers.count(where: { $0.id == tab.id }) == 1,
-                  let index = workspace.composeTabs.firstIndex(of: original) else { return nil }
-            proposed.composeTabs[index] = tab
+                  let index = workspace.composeTabs.firstIndex(where: { $0.id == tab.id && $0.activeAgentSessionID == nil })
+            else { return nil }
+            // Rebase the binding onto the latest tab; the prepared tab only identifies the writer.
+            carrier = workspace.composeTabs[index]
+            carrier.activeAgentSessionID = sessionID
+            carrier.lastModified = max(carrier.lastModified, tab.lastModified)
+            proposed.composeTabs[index] = carrier
         } else {
             guard !carriers.contains(where: { $0.id == tab.id }) else { return nil }
             proposed.composeTabs.append(tab)
         }
-        proposed.dateModified = max(workspace.dateModified, tab.lastModified)
+        proposed.dateModified = max(workspace.dateModified, carrier.lastModified)
         return proposed
     }
 

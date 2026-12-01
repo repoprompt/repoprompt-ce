@@ -431,6 +431,42 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
+    func testCanonicalLaneRetirementKeepsLinkWhileWorkspaceHasPresenter() async throws {
+        let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
+        OverseerGlobalAutoApprove.isEnabled = { true }
+        defer { OverseerGlobalAutoApprove.isEnabled = previousFullAccess }
+        try await withFixture(ephemeral: false, runtimeBacked: true) { fixture in
+            let host = WindowStatesManager.shared
+            let linked = try await makeLinkedOverseer(fixture: fixture)
+            defer { host.attachAgentSessionLinkBridge() }
+            let lane = try await createLinkedLane(
+                fixture: fixture, overseer: linked,
+                name: "Presented lane", idempotencyKey: "presented-lane-retirement", omitWorkspaceSelector: true
+            )
+            let candidates = host.agentSessionLinkCandidates(forSessionIDs: [lane.sessionID], includeLocation: false)
+            let endpoint = try XCTUnwrap(candidates[lane.sessionID]?.first).domainEndpoint
+            let command = try XCTUnwrap(host.independentLinkRuntime(for: endpoint)?.admit(endpoint: endpoint))
+            XCTAssertTrue(AgentSessionLaneRetirement.isQuiescent(command.writer.session, in: command.writer.scope))
+            XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, endpoint.workspaceID)
+
+            let result = await linked.bridge.retireLane(observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID)
+
+            XCTAssertEqual(result, .notRetired(sessionID: lane.sessionID, reason: .laneInUse))
+            let inbound = await linked.authority.links(forTarget: lane.sessionID)
+            XCTAssertEqual(inbound.items.count, 1)
+            let runtime = try XCTUnwrap(fixture.runtime)
+            let snapshot = await runtime.workspaceStore.canonicalWorkspaceSnapshot(endpoint.workspaceID)
+            let document = try XCTUnwrap(snapshot?.document)
+            let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: document.documentBytes)
+            XCTAssertTrue(canonical.composeTabs.contains { $0.id == lane.tabID && $0.activeAgentSessionID == lane.sessionID })
+
+            fixture.window.beginClose()
+            XCTAssertTrue(host.workspaceActivityCoordinator.hasInteractivePresentation(workspaceID: endpoint.workspaceID))
+            await fixture.window.workspaceManager.awaitOwnSavesForWindowClose()
+            XCTAssertFalse(host.workspaceActivityCoordinator.hasInteractivePresentation(workspaceID: endpoint.workspaceID))
+        }
+    }
+
     private actor SavedPhaseInterposition {
         private var claimed = false
 

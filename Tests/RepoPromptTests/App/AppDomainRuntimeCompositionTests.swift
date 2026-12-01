@@ -193,11 +193,14 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertEqual(record?.id, sessionID)
         XCTAssertEqual(record?.createdByOverseerSessionID, creatorID)
         let observer = try XCTUnwrap(host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID))
-        let destination = AgentSessionLaneMCPToolService.resolveDestination(
-            workspaceSelector: nil, callerWindowID: host.routeID, callerWorkspaceID: working.id, observer: observer
-        )
-        XCTAssertEqual(destination.destination?.windowID, host.routeID)
-        XCTAssertEqual(destination.destination?.workspaceID, working.id)
+        let selectors: [String?] = [nil, working.id.uuidString, working.name.uppercased()]
+        for selector in selectors {
+            let destination = AgentSessionLaneMCPToolService.resolveDestination(
+                workspaceSelector: selector, callerWindowID: host.routeID, callerWorkspaceID: working.id, observer: observer
+            )
+            XCTAssertEqual(destination.destination?.windowID, host.routeID)
+            XCTAssertEqual(destination.destination?.workspaceID, working.id)
+        }
     }
 
     @MainActor

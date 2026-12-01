@@ -129,6 +129,9 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
         XCTAssertEqual(exact.target.entry.id, sessionID)
         XCTAssertEqual(exact.target.entry.parentSessionID, parentID)
         XCTAssertEqual(exact.target.tab.id, tab.id)
+        XCTAssertTrue(AgentRunHostAdmission.allowsBoundStart(callerSessionID: parentID, parentSessionID: exact.target.entry.parentSessionID))
+        XCTAssertFalse(AgentRunHostAdmission.allowsBoundStart(callerSessionID: UUID(), parentSessionID: exact.target.entry.parentSessionID))
+        XCTAssertTrue(AgentRunHostAdmission.allowsBoundStart(callerSessionID: parentID, parentSessionID: nil))
         do {
             _ = try await AppSavedAgentSessionExecution.resolve(sessionID, domain: runtime) { true }
             XCTFail("An unscoped lookup cannot establish uniqueness across an incomplete catalog")

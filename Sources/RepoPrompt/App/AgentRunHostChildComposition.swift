@@ -95,7 +95,7 @@ extension AgentHostSessionCreation {
                 name: name, bindingEmptyTabID: bindingEmptyTabID, connectionID: source.connection.connectionID,
                 validateSource: { await (try? source.canonicalSnapshot()) != nil },
                 sourceIsCurrent: { source.sourceIsCurrent }, provesSource: source.provesCanonicalCarrier(in:),
-                didPrepareTab: { title.value = $0.name }
+                didPublishTab: { title.value = $0.name }
             )
         } catch let failure as PublicationFailure {
             let detail = AgentSessionLaneAdmissionFailure(result: failure.result)

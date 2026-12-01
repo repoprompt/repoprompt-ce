@@ -30,8 +30,12 @@ struct AgentSessionLaneRetirement {
     let command: AgentSessionRuntimeStore.Command
     let host: AgentSessionRuntimeHost
     private let activation: AgentSessionHostWorkspaceActivation
+    private let hasNoPresenter: @MainActor () -> Bool
 
-    init?(runtime: AgentSessionLinkExecutionRuntime, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+    init?(
+        runtime: AgentSessionLinkExecutionRuntime, endpoint: DomainAgentSessionLinkEndpointIdentity,
+        hasNoPresenter: @escaping @MainActor () -> Bool
+    ) {
         guard let command = runtime.admit(endpoint: endpoint),
               let host = command.writer.scope.executableHost,
               let activation = host.workspaceActivation,
@@ -40,6 +44,7 @@ struct AgentSessionLaneRetirement {
         self.command = command
         self.host = host
         self.activation = activation
+        self.hasNoPresenter = hasNoPresenter
     }
 
     var isReady: Bool {
@@ -48,6 +53,7 @@ struct AgentSessionLaneRetirement {
 
     private var ownsWorkspace: Bool {
         activation.owns(scope: host.scope, route: host.route) && !host.scope.isRetiring && !Task.isCancelled
+            && hasNoPresenter()
     }
 
     static func isQuiescent(_ session: AgentTabSession, in scope: AgentSessionRuntimeStore.Scope) -> Bool {
@@ -77,12 +83,16 @@ struct AgentSessionLaneRetirement {
     func run(
         commit: Bool, live: @escaping @MainActor () -> [AgentSessionLaneChildRetirementRecord],
         isStillRetirable: @escaping @MainActor () -> Bool,
-        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void
+        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void,
+        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
     ) async -> Bool {
         for _ in 0 ..< 3 {
             guard isReady, isStillRetirable(), let plan = await prepare(live: live, isStillRetirable: isStillRetirable) else { return false }
             guard commit else { return true }
-            switch await archive(plan, live: live, isStillRetirable: isStillRetirable, didArchive: didArchive) {
+            switch await archive(
+                plan, live: live, isStillRetirable: isStillRetirable,
+                didArchive: didArchive, retireDedicatedHost: retireDedicatedHost
+            ) {
             case .archived: return true
             case .refused: return false
             case .newerWorkspaceRevision: continue
@@ -165,7 +175,8 @@ struct AgentSessionLaneRetirement {
     private func archive(
         _ plan: Plan, live: @escaping @MainActor () -> [AgentSessionLaneChildRetirementRecord],
         isStillRetirable: @escaping @MainActor () -> Bool,
-        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void
+        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void,
+        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
     ) async -> ArchiveOutcome {
         let tabIDs = Set(plan.targets.map(\.tabID))
         var projected = plan.workspace
@@ -209,7 +220,7 @@ struct AgentSessionLaneRetirement {
         for writer in plan.writers where writer.ownsPersistentClaim {
             guard let runtimeHost = writer.scope.executableHost else { continue }
             await runtimeHost.workspaceActivation?.releaseArchivedSessionWorktreeOwnership(writer)
-            runtimeHost.beginCommittedLaneArchive(writer)
+            runtimeHost.beginCommittedLaneArchive(writer, retireDedicatedHost: retireDedicatedHost)
         }
         // The working journal already owns the archive. If the workspace was dirty, leave the
         // unrelated working edits on their original save schedule.

@@ -141,7 +141,11 @@ extension WindowStatesManager {
     #endif
 
     private func canonicalLaneRetirement(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLaneRetirement? {
-        independentLinkRuntime(for: endpoint).flatMap { AgentSessionLaneRetirement(runtime: $0, endpoint: endpoint) }
+        independentLinkRuntime(for: endpoint).flatMap { runtime in
+            AgentSessionLaneRetirement(runtime: runtime, endpoint: endpoint) { [workspaceActivityCoordinator] in
+                !workspaceActivityCoordinator.hasInteractivePresentation(workspaceID: endpoint.workspaceID)
+            }
+        }
     }
 
     func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
@@ -168,7 +172,7 @@ extension WindowStatesManager {
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
         if let retirement = canonicalLaneRetirement(for: endpoint) {
             guard retirement.isReady else { return nil }
-            return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID, fencesPresentation: false)
+            return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
         }
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),
@@ -274,13 +278,17 @@ extension WindowStatesManager {
         isStillRetirable: @escaping @MainActor () -> Bool
     ) async -> Bool {
         if let retirement = canonicalLaneRetirement(for: endpoint) {
+            guard workspaceActivityCoordinator.hasLaneRetirementClaim(workspaceID: endpoint.workspaceID) else { return false }
             return await retirement.run(
-                commit: commit, live: agentRuntimeStore.liveLaneChildRetirementRecords, isStillRetirable: isStillRetirable
-            ) { canonical, archived, revision in
-                for window in allWindows where !window.isClosing {
-                    window.workspaceManager.projectCommittedLaneArchive(canonical: canonical, archived: archived, revision: revision)
+                commit: commit, live: agentRuntimeStore.liveLaneChildRetirementRecords, isStillRetirable: isStillRetirable,
+                didArchive: { canonical, archived, revision in
+                    for window in allWindows where !window.isClosing {
+                        window.workspaceManager.projectCommittedLaneArchive(canonical: canonical, archived: archived, revision: revision)
+                    }
+                }, retireDedicatedHost: { host, sessionID in
+                    _ = startSavedHostRetirement(host, sessionID: sessionID, destructive: false, committedLaneArchive: true)
                 }
-            }
+            )
         }
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),

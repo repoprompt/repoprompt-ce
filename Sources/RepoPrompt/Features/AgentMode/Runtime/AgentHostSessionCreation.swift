@@ -61,7 +61,7 @@ final class AgentHostSessionCreation {
         on host: AgentSessionRuntimeHost, allocation: AgentSessionCreationClaim, kind: Kind, name: String?,
         bindingEmptyTabID: UUID? = nil, connectionID: UUID?, validateSource: @escaping @MainActor () async -> Bool,
         sourceIsCurrent: @escaping @MainActor () -> Bool, provesSource: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool,
-        didPrepareTab: @escaping @MainActor (ComposeTabState) -> Void = { _ in }
+        didPublishTab: @MainActor (ComposeTabState) -> Void = { _ in }
     ) async throws -> AgentHostSessionCreation {
         guard let activation = host.workspaceActivation else {
             if kind.usesDedicatedHost { host.beginRetirement().startIfNeeded() }
@@ -109,15 +109,15 @@ final class AgentHostSessionCreation {
                         return false
                     }
                     pending.command = command
-                    didPrepareTab(tab)
                     return true
                 }, ownsWriter: { pending.command?.writer.ownsPersistentClaim == true },
                 validateSource: validateSource, sourceIsCurrent: sourceIsCurrent, provesSourceInSnapshot: provesSource,
                 retainedRecoveryDidSettle: onRecovery
             ))
-            guard case let .created(_, _, claim) = result, let command = pending.command,
+            guard case let .created(carrier, _, claim) = result, let command = pending.command,
                   let creation = allocation.creationHandle, let stopFence = pending.stopFence
             else { throw PublicationFailure(result: result) }
+            didPublishTab(carrier)
             return .init(
                 host: host, command: command, creation: creation, stopFence: stopFence,
                 publication: publisher, claim: claim, cleanupUnpublishedWriter: cleanup

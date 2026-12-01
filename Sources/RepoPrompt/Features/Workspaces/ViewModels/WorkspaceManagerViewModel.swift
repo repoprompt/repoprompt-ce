@@ -5174,7 +5174,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         markInitialDefaultActivationSuperseded()
         initialDefaultActivationTask?.cancel()
         beginRootReconciliationShutdown()
-        workspaceActivityCoordinator.unregister(ownerID: instanceID)
         stopPollTimer()
         reloadWorkspacesTask?.cancel()
         reloadWorkspacesTask = nil
@@ -5376,6 +5375,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// finish instead of abandoning them mid-write. Bounded: saves scheduled while awaiting are
     /// picked up for at most a few passes; nothing new is scheduled once teardown runs.
     func awaitOwnSavesForWindowClose() async {
+        defer {
+            // The final capture can still publish this workspace while the window is closing.
+            if isPreparingForWindowClose { workspaceActivityCoordinator.unregister(ownerID: instanceID) }
+        }
         for _ in 0 ..< 3 {
             var tasks = scheduledWorkspaceSaveTasks.values.flatMap(\.values)
             if pollTimerSaveTaskID != nil, let pollTimerSaveTask {
@@ -6330,6 +6333,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             {
                 return .switched
             }
+            guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: recoveryTarget.id) else {
+                failures.append("Workspace \"\(recoveryTarget.name)\" cannot be activated during recovery.")
+                continue
+            }
+            defer { workspaceActivityCoordinator.endActivation(activationLease) }
 
             let recoveryReason = explicitlyReturnToSystem
                 ? "returnToSystemAfterCancellation"
@@ -10175,19 +10183,23 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Apply the window's tab selection after document and carrier reconciliation. This is a
     /// presentation overlay and never a reason to repair or publish a canonical document.
     private func applyVisibleComposeTabSelection(to projection: inout [WorkspaceModel]) {
-        guard !isSwitchingWorkspace, let selection = promptViewModel.presentedComposeTabSelection,
-              selection.workspaceID == activeWorkspaceID,
-              let index = projection.firstIndex(where: { $0.id == selection.workspaceID })
-        else { return }
+        guard let activeWorkspaceID, let index = projection.firstIndex(where: { $0.id == activeWorkspaceID }) else { return }
         let workspace = projection[index]
-        let selected = WorkspaceComposeTabSelection.resolve(in: workspace, preserving: selection)
+        let selected = projectedComposeTabSelection(in: workspace)
         if workspace.activeComposeTabID != selected { projection[index].activeComposeTabID = selected }
     }
 
-    /// Mirror the exact archived rows already written by workspace authority. A window can be
-    /// absent or have a newer projection. Neither condition affects the committed archive.
+    private func projectedComposeTabSelection(in workspace: WorkspaceModel) -> UUID? {
+        guard !isSwitchingWorkspace, workspace.id == activeWorkspaceID,
+              let selection = promptViewModel.presentedComposeTabSelection,
+              selection.workspaceID == workspace.id else { return workspace.activeComposeTabID }
+        return WorkspaceComposeTabSelection.resolve(in: workspace, preserving: selection)
+    }
+
+    /// Mirror the exact archived rows in inactive workspace copies before activation can resume.
     func projectCommittedLaneArchive(canonical: WorkspaceModel, archived: [StashedTab], revision: UInt64) {
-        guard !isPreparingForWindowClose, let index = workspaceIndex(for: canonical.id),
+        guard !isPreparingForWindowClose, activeWorkspaceID != canonical.id,
+              let index = workspaceIndex(for: canonical.id),
               (domainWorkspaceRevisionsByID[canonical.id]?.workingRevision ?? 0) <= revision else { return }
         var local = workspaces[index]
         let byTabID = Dictionary(uniqueKeysWithValues: archived.map { ($0.tab.id, $0) })
@@ -10202,12 +10214,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         local.stashedTabs.removeAll { ids.contains($0.tab.id) }
         local.stashedTabs.append(contentsOf: moving)
         if local.composeTabs.isEmpty { local.composeTabs = canonical.composeTabs }
-        let visible = activeWorkspaceID == canonical.id ? promptViewModel.presentedComposeTabSelection : nil
-        local.activeComposeTabID = WorkspaceComposeTabSelection.resolve(in: local, preserving: visible)
+        local.activeComposeTabID = WorkspaceComposeTabSelection.resolve(in: local)
         workspaces[index] = local
-        if activeWorkspaceID == canonical.id, let current = workspace(withID: canonical.id) {
-            promptViewModel.refreshComposeTabsFromWorkspace(current)
-        }
     }
 
     /// Rejects before any mutation: closing, cancelled, older publication, or a catalog revision below
@@ -18754,10 +18762,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         let provenance = resolved.provenance
         applyDomainAuthorityOutcome(outcome, workspaceID: canonical.id)
         domainWorkspaceFileURLsByID[canonical.id] = outcomeWorkspace.document.fileURL
+        var projected = canonical
+        projected.activeComposeTabID = projectedComposeTabSelection(in: canonical)
         if let index = workspaceIndex(for: canonical.id) {
-            workspaces[index] = canonical
+            workspaces[index] = projected
         } else {
-            workspaces.append(canonical)
+            workspaces.append(projected)
         }
         recordRepoPathBaseline(for: canonical)
 
@@ -18769,7 +18779,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             )
         }
         return PersistentFolderOpenResolutionDetails(
-            workspace: canonical,
+            workspace: projected,
             provenance: provenance,
             operationID: operationID,
             creationCommitted: provenance == .created,

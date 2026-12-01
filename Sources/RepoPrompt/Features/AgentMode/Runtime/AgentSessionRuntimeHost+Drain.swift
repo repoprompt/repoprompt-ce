@@ -60,12 +60,19 @@ extension AgentSessionRuntimeHost {
         return host.beginCommittedSessionRemoval(.deletion, writer: writer)
     }
 
-    func beginCommittedLaneArchive(_ writer: AgentSessionRuntimeStore.Writer) {
+    func beginCommittedLaneArchive(
+        _ writer: AgentSessionRuntimeStore.Writer,
+        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
+    ) {
         guard writer.scope === scope, writer.ownsPersistentClaim,
               AgentSessionRuntimeStore.shared.hasLaneArchiveClaim(.init(
                   workspaceID: writer.identity.workspaceID, tabID: writer.session.tabID, sessionID: writer.identity.sessionID
               ))
         else { return }
+        if workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID {
+            retireDedicatedHost(self, writer.identity.sessionID)
+            return
+        }
         _ = beginCommittedSessionRemoval(.archive, writer: writer)
     }
 
@@ -81,7 +88,9 @@ extension AgentSessionRuntimeHost {
         return drain
     }
 
-    private func beginCancellationRetirement() -> AgentSessionHostDrainRuntime {
+    /// Fence the host and prepare its cancellation producers. The caller starts the drain after
+    /// publishing any route retirement and observer updates it owns.
+    func beginCancellationRetirement() -> AgentSessionHostDrainRuntime {
         let drain = beginRetirement()
         prepareCancellation(drain: drain, sessions: scope.sessions.values.filter {
             scope.sessionRemovalDrains[ObjectIdentifier($0)] == nil

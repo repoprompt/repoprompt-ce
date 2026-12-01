@@ -227,7 +227,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     func prepareSavedOversightTarget(
         _ target: UUID, providerEnvironment: AppSavedAgentSessionExecution.ProviderEnvironment? = nil,
-        workspaceID: UUID? = nil, isStillAuthorized: @escaping @MainActor () -> Bool
+        workspaceID: UUID? = nil, allowsParent: @MainActor (UUID?) -> Bool = { _ in true },
+        isStillAuthorized: @escaping @MainActor () -> Bool
     ) async -> Result<AgentSessionRuntimeStore.Writer, SavedOversightPreparationFailure> {
         let authorized: @MainActor () -> Bool = { [self] in
             !Task.isCancelled && !isTerminating && isStillAuthorized()
@@ -241,6 +242,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             guard workspaceID == nil || writer.identity.workspaceID == workspaceID,
                   let host = writer.scope.executableHost, !host.route.isClosing, writer.scope.linkExecution != nil,
                   host.route.identity.kind != .independent || host.workspaceActivation?.isCurrent == true else { return .failure(.changed) }
+            guard allowsParent(writer.session.parentSessionID) else { return .failure(.missing) }
             if (try? writer.admitCommand().get()) != nil { return .success(writer) }
             if let interrupted = AgentSavedSessionTargetLoader.interruptedFailure(for: writer.session) {
                 return .failure(interrupted)
@@ -254,6 +256,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         let domain = AppDomainRuntimeComposition.shared.runtime
         do {
             let lookup = try await AppSavedAgentSessionExecution.resolve(target, domain: domain, workspaceID: workspaceID, isStillAuthorized: authorized)
+            guard allowsParent(lookup.target.entry.parentSessionID) else { return .failure(.missing) }
             if let originalColdWriter {
                 let loaded = try await AppSavedAgentSessionExecution.hydrateOriginal(originalColdWriter, lookup: lookup, isStillAuthorized: authorized)
                 guard authorized(), loaded.writer.isCurrent else { return .failure(.changed) }
@@ -331,11 +334,11 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return host
     }
 
-    private func startSavedHostRetirement(
-        _ host: AgentSessionRuntimeHost, sessionID: UUID, destructive: Bool
+    func startSavedHostRetirement(
+        _ host: AgentSessionRuntimeHost, sessionID: UUID, destructive: Bool, committedLaneArchive: Bool = false
     ) -> AgentSessionHostDrainRuntime {
         if let drain = host.scope.retainedDrain { return drain }
-        let drain = destructive ? host.beginFinalShutdown() : host.beginRetirement()
+        let drain = destructive || committedLaneArchive ? host.beginCancellationRetirement() : host.beginRetirement()
         let bridge = AgentSessionLinkRuntimeBridge.shared
         if !destructive { bridge.noteOversightWindowClosing(windowID: host.routeID) }
         if let visit = preparedOversightPendingVisits.removeValue(forKey: sessionID), !destructive {

@@ -9648,6 +9648,115 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         }
     }
 
+    func testRetiringManagedSavedLaneKeepsItsHostThroughArchiveAndReleasesIt() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            let observerID = UUID(), targetID = UUID()
+            let observerTab = ComposeTabState(name: "Observer", activeAgentSessionID: observerID)
+            let targetTab = ComposeTabState(name: "Managed lane", activeAgentSessionID: targetID)
+            var workspace = WorkspaceModel(name: "Saved lane archive", repoPaths: [])
+            workspace.composeTabs = [observerTab, targetTab]
+            workspace.activeComposeTabID = observerTab.id
+            try await CanonicalSavedWorkspaceFixture.run(workspace) { canonical in
+                let manager = WindowStatesManager.shared
+                let host = SessionAdminWindowsStructureHost()
+                let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+                let workspaceID = canonical.id
+                manager.attachAgentSessionLinkBridge()
+                manager.beginPreparedOversightPreparation(observerID)
+                let cleanup: @MainActor () async -> Void = {
+                    await store.testSetBeforeWorkingPersistence(nil)
+                    await store.testSetBeforeSavedPersistence(nil)
+                    _ = await host.stopLink(observer: observerID, target: targetID, isStillAuthorized: { true })
+                    manager.endPreparedOversightPreparation(observerID)
+                    await manager.preparedOversightCleanupTask?.value
+                    let sessionIDs = Set([observerID, targetID])
+                    let owners = AgentSessionRuntimeStore.shared.retainedExecutionHosts.filter { owner in
+                        owner.workspaceActivation?.retainedCarrierSessionID.map(sessionIDs.contains) == true
+                    }
+                    for owner in owners {
+                        guard let id = owner.workspaceActivation?.retainedCarrierSessionID else { continue }
+                        _ = manager.startSavedHostRetirement(owner, sessionID: id, destructive: false)
+                    }
+                    try? await AsyncTestWait.waitUntil("saved lane fixture releases both hosts", timeout: 5) {
+                        owners.allSatisfy { $0.scope.hasReleasedWriterClaims && $0.scope.retainedDrain == nil }
+                    }
+                }
+                do {
+                    for (id, tab) in [(observerID, observerTab), (targetID, targetTab)] {
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: id, workspaceID: workspaceID, composeTabID: tab.id, name: tab.name,
+                            agentKind: AgentProviderKind.claudeCode.rawValue, lastRunState: AgentSessionRunState.idle.rawValue,
+                            createdByOverseerSessionID: id == targetID ? observerID : nil
+                        ), for: canonical)
+                    }
+                    let observer = try await manager.prepareSavedOversightTarget(observerID, isStillAuthorized: { true }).get()
+                    let endpoint = try XCTUnwrap(observer.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: observerTab.id))
+                    let linked = await host.addLink(observer: observerID, target: targetID, isStillAuthorized: { true })
+                    guard case .linked = linked else { throw SessionAdminHostError.invalid("Managed saved link failed: \(linked)") }
+                    let command = try XCTUnwrap(SessionAdminWindows.command(for: targetID))
+                    let executable = try XCTUnwrap(command.writer.scope.executableHost)
+                    XCTAssertEqual(executable.workspaceActivation?.savedCarrierSessionID, targetID)
+                    let initialSnapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
+                    XCTAssertNil(try XCTUnwrap(initialSnapshot).revisions.dirtyRevision)
+
+                    // The link is gone when the archive reaches its journal write. Let ordinary
+                    // unlinked-host cleanup finish a pass before authorizing that write.
+                    await store.testSetBeforeWorkingPersistence { id in
+                        guard id == workspaceID else { return }
+                        await MainActor.run {
+                            let activity = manager.workspaceActivityCoordinator
+                            if let lease = activity.beginActivation(workspaceID: id) {
+                                activity.endActivation(lease)
+                                XCTFail("The canonical archive must fence activation through its journal write")
+                            }
+                            manager.schedulePreparedOversightCleanup()
+                        }
+                        await manager.preparedOversightCleanupTask?.value
+                    }
+                    let savedCheckpoint = expectation(description: "Archive reached its final workspace file write")
+                    let targetTabID = targetTab.id
+                    await store.testSetBeforeSavedPersistence { id in
+                        guard id == workspaceID else { return }
+                        defer { savedCheckpoint.fulfill() }
+                        let claimHeld = await MainActor.run {
+                            AgentSessionRuntimeStore.shared.hasLaneArchiveClaim(.init(workspaceID: workspaceID, tabID: targetTabID, sessionID: targetID))
+                        }
+                        XCTAssertTrue(claimHeld)
+                        do {
+                            try await AsyncTestWait.waitUntil("archive releases its dedicated route before the file write", timeout: 5) {
+                                await MainActor.run {
+                                    executable.scope.hasReleasedWriterClaims && executable.scope.retainedDrain == nil && executable.route.isClosing
+                                }
+                            }
+                        } catch {
+                            XCTFail(error.localizedDescription)
+                        }
+                    }
+                    let retired = await AgentSessionLinkRuntimeBridge.shared.retireLane(observerEndpoint: endpoint, targetSessionID: targetID)
+                    guard retired == .retired(sessionID: targetID) else {
+                        throw SessionAdminHostError.invalid("Managed saved lane archive failed: \(retired)")
+                    }
+                    let activity = manager.workspaceActivityCoordinator
+                    let lease = try XCTUnwrap(activity.beginActivation(workspaceID: workspaceID))
+                    activity.endActivation(lease)
+                    await fulfillment(of: [savedCheckpoint], timeout: 1)
+                    XCTAssertTrue(executable.scope.isRetiring, "Committed archive starts the dedicated host drain")
+                    let snapshot = await store.canonicalWorkspaceSnapshot(workspaceID)
+                    let document = try XCTUnwrap(snapshot?.document)
+                    let archived = try JSONDecoder().decode(WorkspaceModel.self, from: document.documentBytes)
+                    XCTAssertEqual(archived.stashedTabs.map(\.tab.id), [targetTab.id])
+                    XCTAssertEqual(archived.composeTabs.map(\.id), [observerTab.id])
+                    XCTAssertFalse(command.isCurrent)
+                    XCTAssertTrue(observer.isCurrent)
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
+        }
+    }
+
     func testPreparedOwnerRetirementBlocksAdmissionAndResumesLatestVisitAfterDrain() async throws {
         try await assertExactTargetFlow(placement: "historical", retirement: "retire-during-visit")
     }

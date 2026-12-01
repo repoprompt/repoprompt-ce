@@ -9157,7 +9157,15 @@ final class AgentSessionLinkRuntimeBridge {
         guard let retirementClaim = host.agentSessionLinkClaimLaneRetirement(endpoint: endpoint) else {
             return .notRetired(sessionID: targetSessionID, reason: .laneInUse)
         }
-        defer { host.agentSessionLinkReleaseLaneRetirement(endpoint: endpoint, claimID: retirementClaim) }
+        let preparedOwner = (host as? any PreparedAgentSessionRuntimeRegistry).flatMap { registry in
+            registry.hasPreparedRuntime(targetSessionID) ? registry : nil
+        }
+        // Unlinking the last relationship must not retire a saved host before the archive settles.
+        preparedOwner?.beginPreparedOversightPreparation(targetSessionID)
+        defer {
+            host.agentSessionLinkReleaseLaneRetirement(endpoint: endpoint, claimID: retirementClaim)
+            preparedOwner?.endPreparedOversightPreparation(targetSessionID)
+        }
         guard host.agentSessionLinkRetirementBindingIsUnique(endpoint: endpoint) else {
             return .notRetired(sessionID: targetSessionID, reason: .laneInUseBindings)
         }

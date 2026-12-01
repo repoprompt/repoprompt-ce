@@ -666,7 +666,9 @@ final class AgentSessionRuntimeStore {
             let previous = sessions
             sessions = replacement.filter { !releasedSessionTabIDs.contains($0.key) }
             if !sessionRemovalDrains.isEmpty || !store.laneArchiveTargets.isEmpty {
-                for (tabID, session) in previous where ObjectIdentifier(session) != acknowledgingRemoval {
+                // An archive may still fence new admission while the full host drain acknowledges
+                // this writer. Retain only participants whose release has not been acknowledged.
+                for (tabID, session) in previous where !releasedSessionTabIDs.contains(tabID) && ObjectIdentifier(session) != acknowledgingRemoval {
                     let archiving = session.activeAgentSessionID.map { store.laneArchiveTargets[$0] != nil } == true
                     if archiving || sessionRemovalDrains[ObjectIdentifier(session)] != nil {
                         sessions[tabID] = session
