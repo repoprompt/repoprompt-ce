@@ -371,7 +371,7 @@ final class AgentSessionHostWorkspaceActivation {
         let current: @MainActor () -> Bool = {
             self.owns(scope: command.writer.scope, route: route) && !route.isClosing && base.rootsAreCurrent
         }
-        let readPlacement: @MainActor () async throws -> DomainWorkspaceSnapshot = {
+        let readPlacement: @MainActor () async throws -> DomainWorkspaceSnapshot? = {
             try Task.checkCancellation()
             try command.requireCurrent()
             guard current(), await base.retainedRootsAreCurrent(), current(),
@@ -381,16 +381,16 @@ final class AgentSessionHostWorkspaceActivation {
             guard current(), snapshot.document.fileURL == base.snapshot.document.fileURL, !metadata.isSystemWorkspace,
                   metadata.canonicalLoadableRepoPathSet == base.snapshot.document.metadata.canonicalLoadableRepoPathSet,
                   self.executionTab(in: snapshot, command: command) != nil
-            else { throw AgentSessionWorktreeRuntime.TransitionError.stale }
+            else { return nil }
             try command.requireCurrent()
             return snapshot
         }
-        let initial = try await readPlacement()
+        guard let initial = try await readPlacement() else { throw AgentHostWorkspaceResources.Failure.contextUnavailable }
         let metadata = initial.document.metadata
         let repoPaths = metadata.canonicalLoadableRepoPaths
         let validatePlacement: @MainActor () async throws -> Void = {
-            let latest = try await readPlacement()
-            guard latest.document.metadata.canonicalLoadableRepoPaths == repoPaths,
+            guard let latest = try await readPlacement(),
+                  latest.document.metadata.canonicalLoadableRepoPaths == repoPaths,
                   latest.document.metadata.customStoragePath == metadata.customStoragePath
             else { throw AgentSessionWorktreeRuntime.TransitionError.stale }
         }
