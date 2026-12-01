@@ -2984,6 +2984,11 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         _ = try await store.loadRoot(path: peer.path)
         let root = try await store.loadRoot(path: owner.path)
         let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: owner)
+        // The file service can publish its synthetic add before the post-write hook replaces the file.
+        // Disconnect the change stream so this test exercises the export's explicit materialization.
+        await store.stopWatchingRoot(id: root.id)
+        let watcherIsActive = try await store.rootWatcherIsActiveForTesting(rootID: root.id)
+        XCTAssertFalse(watcherIsActive)
         let relativePath = "reports/export.md"
         let target = owner.appendingPathComponent(relativePath)
         let saved = owner.appendingPathComponent("saved.md")
