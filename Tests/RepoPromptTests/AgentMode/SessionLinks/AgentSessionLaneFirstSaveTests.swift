@@ -366,7 +366,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         try await exerciseActivatedFirstLaneFromAnotherWindow(toolbar: false)
     }
 
-    func testFirstLaneAwaitsFullDocumentAdoptionBeforeProvisionalBinding() async throws {
+    func testCanonicalLanePreservesPeerDocumentWhilePresentationIsParked() async throws {
         let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
         OverseerGlobalAutoApprove.isEnabled = { true }
         defer { OverseerGlobalAutoApprove.isEnabled = previousFullAccess }
@@ -385,17 +385,15 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let peerDocument = try DomainWorkspaceAuthorityClient.document(for: peer, fileURL: before.document.fileURL)
 
             let projectionParked = expectation(description: "Peer document decoded before local adoption")
-            var allowPreparation = false
             var releasePreparation: CheckedContinuation<Void, Never>?
             bridge.catalogPreparationDidFinishForTesting = { _ in
-                guard !allowPreparation, releasePreparation == nil else { return }
+                guard releasePreparation == nil else { return }
                 await withCheckedContinuation { continuation in
                     releasePreparation = continuation
                     projectionParked.fulfill()
                 }
             }
             defer {
-                allowPreparation = true
                 bridge.catalogPreparationDidFinishForTesting = nil
                 releasePreparation?.resume()
                 releasePreparation = nil
@@ -408,31 +406,22 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             XCTAssertEqual(peerSave.saved?.disposition, .applied)
             await fulfillment(of: [projectionParked], timeout: 10)
 
-            var awaitedBeforeBinding = false
-            let admissionWorkspaceID = fixture.workspaceID
             manager.installDomainCatalogRefresh(
                 request: { [weak bridge] in bridge?.requestCatalogRefresh(isRetry: $0) },
                 cancel: { [weak bridge] in bridge?.cancelCatalogRefresh() },
-                awaitRefresh: { [weak bridge, weak manager] in
-                    guard let manager else { return false }
-                    awaitedBeforeBinding = true
-                    XCTAssertFalse(manager.hasAdoptedFullDocumentBaseline(
-                        workspaceID: admissionWorkspaceID, contentDigest: peerDocument.contentDigest
-                    ))
-                    XCTAssertFalse(manager.workspace(withID: admissionWorkspaceID)?.composeTabs.contains {
-                        $0.name == "Initial witness lane"
-                    } ?? false, "Complete adoption must precede the provisional binding")
-                    allowPreparation = true
-                    releasePreparation?.resume()
-                    releasePreparation = nil
-                    return await bridge?.refreshForAgentAdmission() ?? false
+                awaitRefresh: {
+                    XCTFail("Canonical lane publication must proceed while presentation is parked")
+                    return false
                 }
             )
             let lane = try await createLinkedLane(
                 fixture: fixture, overseer: linked, name: "Initial witness lane",
                 idempotencyKey: "initial-document-witness", omitWorkspaceSelector: true
             )
-            XCTAssertTrue(awaitedBeforeBinding)
+            XCTAssertNotNil(releasePreparation)
+            XCTAssertFalse(manager.hasAdoptedFullDocumentBaseline(
+                workspaceID: fixture.workspaceID, contentDigest: peerDocument.contentDigest
+            ))
             let savedValue = await runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspaceID)
             let saved = try XCTUnwrap(savedValue)
             XCTAssertNil(saved.revisions.dirtyRevision)
@@ -442,88 +431,66 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
-    func testSameWorkspacePeerSaveReconcilesAndCreatesTheSameProvisionalLane() async throws {
-        let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
-        OverseerGlobalAutoApprove.isEnabled = { true }
-        defer { OverseerGlobalAutoApprove.isEnabled = previousFullAccess }
+    func testCanonicalLaneRetainsProvisionalBindingAcrossPeerSave() async throws {
         try await withFixture(ephemeral: false, runtimeBacked: true) { fixture in
             let runtime = try XCTUnwrap(fixture.runtime)
-            let linked = try await makeLinkedOverseer(fixture: fixture)
-            defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
-            try await withSecondRegisteredWindow(domainRuntime: runtime) { peer in
-                let peerBridge = try XCTUnwrap(peer.domainWorkspacePresentationBridgeForTesting)
-                let peerObserver = DomainWorkspaceProjectionObserver(bridge: peerBridge)
-                let catalog = await runtime.workspaceStore.snapshot()
-                let peerReady = await peerObserver.waitForProjection(
-                    afterGeneration: 0, through: catalog.publicationSequence, requireCatalogApplication: true
-                )
-                _ = try XCTUnwrap(peerReady)
-                let shared = try XCTUnwrap(peer.workspaceManager.workspace(withID: fixture.workspaceID))
-                let switched = await peer.workspaceManager.switchWorkspace(to: shared, saveState: false, reason: "laneAdmissionPeer")
-                XCTAssertTrue(switched.didSwitch)
-                let peerBaseline = await peer.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: shared.id)
-                XCTAssertTrue(peerBaseline.acceptedForLifecycleAdmission, "\(peerBaseline)")
-
-                let manager = fixture.window.workspaceManager
-                let ownerBridge = try XCTUnwrap(fixture.window.domainWorkspacePresentationBridgeForTesting)
-                let ownerObserver = DomainWorkspaceProjectionObserver(bridge: ownerBridge)
-                var provisional: (tabID: UUID, sessionID: UUID)?
-                var interposed = false
-                let peerTab = ComposeTabState(name: "Peer ordinary edit", promptText: "Keep the peer's saved draft")
-                let interpose: @MainActor @Sendable (UUID) async -> Void = { workspaceID in
-                    guard workspaceID == fixture.workspaceID, !interposed,
-                          let fresh = manager.workspace(withID: workspaceID)?.composeTabs.first(where: { $0.name == "Contended first lane" }),
-                          let sessionID = fresh.activeAgentSessionID,
-                          let peerIndex = peer.workspaceManager.workspaces.firstIndex(where: { $0.id == workspaceID })
-                    else { return }
-                    interposed = true
-                    provisional = (fresh.id, sessionID)
-                    let beforeProjection = ownerBridge.projectionObservationStateForTesting.generation
-                    peer.workspaceManager.workspaces[peerIndex].name = "Peer saved workspace name"
-                    peer.workspaceManager.workspaces[peerIndex].composeTabs.append(peerTab)
-                    peer.workspaceManager.markWorkspaceDirty(workspaceID: workspaceID)
-                    let peerSave = await peer.workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
-                    XCTAssertTrue(peerSave.acceptedForLifecycleAdmission, "\(peerSave)")
-                    let published = await runtime.workspaceStore.snapshot()
-                    let applied = await ownerObserver.waitForProjection(
-                        afterGeneration: beforeProjection, through: published.publicationSequence,
-                        requireCatalogApplication: true
-                    )
-                    XCTAssertNotNil(applied, "The stale save must resume after the real peer projection wins")
-                    let peerRecord = published.workspaces.first { $0.document.workspaceID == workspaceID }
-                    let peerDocument = peerRecord.flatMap { try? JSONDecoder().decode(WorkspaceModel.self, from: $0.document.documentBytes) }
-                    XCTAssertNotNil(peerDocument)
-                    XCTAssertEqual(
-                        peerDocument?.composeTabs.contains { $0.id == fresh.id || $0.activeAgentSessionID == sessionID },
-                        false,
-                        "The peer must not publish the initiating transaction's provisional carrier"
-                    )
+            let host = fixture.window.agentModeViewModel.runtimeHost
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -990)
+            let snapshot = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            let before = try XCTUnwrap(snapshot)
+            let peerTab = ComposeTabState(name: "Peer ordinary edit", promptText: "Keep the peer's saved draft")
+            var peer = try JSONDecoder().decode(WorkspaceModel.self, from: before.document.documentBytes)
+            peer.name = "Peer saved workspace name"
+            peer.composeTabs.append(peerTab)
+            let document = try DomainWorkspaceAuthorityClient.document(for: peer, fileURL: before.document.fileURL)
+            let creatorID = UUID()
+            var provisional: AgentTabSession?
+            let result = try await host.createManagedLane(
+                workspaceID: fixture.workspaceID, creatorSessionID: creatorID, sessionName: "Contended first lane",
+                selection: fixture.selection, authorizesPublication: {
+                    // The first validation after writer preparation runs before the canonical
+                    // CAS. Commit the peer's complete document at that exact boundary.
+                    if provisional == nil, let writer = host.scope.sessions.values.first(where: { $0.createdByOverseerSessionID == creatorID }) {
+                        provisional = writer
+                        let current = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+                        XCTAssertEqual(current?.document.contentDigest, before.document.contentDigest)
+                        do {
+                            let outcome = try await authority.saveFailClosed(
+                                document, expectedWorkspaceRevision: before.revisions.workingRevision,
+                                expectedContentDigest: before.document.contentDigest
+                            )
+                            guard outcome.saved?.disposition == .applied else {
+                                XCTFail("Expected peer commit before the lane's first CAS: \(outcome)")
+                                return false
+                            }
+                        } catch {
+                            XCTFail("Peer save failed: \(error)")
+                            return false
+                        }
+                    }
+                    return true
                 }
-                manager.setWorkspaceSaveAfterAuthoritySnapshotHandlerForTesting(interpose)
-                defer { manager.setWorkspaceSaveAfterAuthoritySnapshotHandlerForTesting(nil) }
+            )
+            guard case let .created(sessionID, tabID, token) = result else {
+                return XCTFail("Expected the original lane to reach its configured first save: \(result)")
+            }
+            let original = try XCTUnwrap(provisional)
+            XCTAssertTrue(host.scope.sessions[tabID] === original)
+            XCTAssertEqual(original.activeAgentSessionID, sessionID)
+            XCTAssertEqual(original.qualifiedRestorationReadiness, .authoritative(token, .freshBindingDurablyCreated))
+            XCTAssertNil(original.runID)
+            XCTAssertTrue(original.items.isEmpty)
 
-                let lane = try await createLinkedLane(
-                    fixture: fixture, overseer: linked, name: "Contended first lane",
-                    idempotencyKey: "same-workspace-conflict", omitWorkspaceSelector: true
-                )
-                let original = try XCTUnwrap(provisional)
-                XCTAssertTrue(interposed)
-                XCTAssertEqual(lane.tabID, original.tabID)
-                XCTAssertEqual(lane.sessionID, original.sessionID, "Convergence must not allocate a replacement identity")
-                let savedValue = await runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspaceID)
-                let saved = try XCTUnwrap(savedValue)
-                XCTAssertNil(saved.revisions.dirtyRevision)
-                let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: saved.document.documentBytes)
-                let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: saved.document.fileURL))
-                for document in [canonical, disk] {
-                    XCTAssertEqual(document.name, "Peer saved workspace name")
-                    XCTAssertEqual(document.composeTabs.first { $0.id == peerTab.id }?.promptText, peerTab.promptText)
-                    XCTAssertEqual(document.composeTabs.filter { $0.activeAgentSessionID == lane.sessionID }.map(\.id), [lane.tabID])
-                    XCTAssertEqual(document.composeTabs.count(where: { $0.name == "Contended first lane" }), 1)
-                }
-                let session = try XCTUnwrap(fixture.window.agentModeViewModel.sessions[lane.tabID])
-                XCTAssertNil(session.runID)
-                XCTAssertTrue(session.items.isEmpty)
+            let published = await authority.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            let saved = try XCTUnwrap(published)
+            XCTAssertNil(saved.revisions.dirtyRevision)
+            let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: saved.document.documentBytes)
+            let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: saved.document.fileURL))
+            for workspace in [canonical, disk] {
+                XCTAssertEqual(workspace.name, peer.name)
+                XCTAssertEqual(workspace.composeTabs.first { $0.id == peerTab.id }?.promptText, peerTab.promptText)
+                XCTAssertEqual(workspace.composeTabs.filter { $0.activeAgentSessionID == sessionID }.map(\.id), [tabID])
+                XCTAssertEqual(workspace.composeTabs.count(where: { $0.name == "Contended first lane" }), 1)
             }
         }
     }

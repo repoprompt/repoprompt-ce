@@ -3848,6 +3848,13 @@ class WorkspaceManagerViewModel: ObservableObject {
     let workspaceSearchService: WorkspaceSearchService
     /// Non-nil only in production composition; nil is the isolated legacy test owner.
     private let domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient?
+
+    /// Local storage owns temporary workspaces and standalone managers without a domain client.
+    func ownsLocalPersistence(forActiveWorkspace workspaceID: UUID) -> Bool {
+        guard activeWorkspaceID == workspaceID, let workspace = activeWorkspace, workspace.id == workspaceID else { return false }
+        return workspace.isEphemeral || domainWorkspaceAuthorityClient == nil
+    }
+
     let workspaceActivityCoordinator: WorkspaceActivityCoordinator
     private let workspaceAgentAdmissionCoordinator: WorkspaceAgentAdmissionCoordinator
     private var agentSessionProjectionReconciler: ((

@@ -207,9 +207,10 @@ extension WindowStatesManager {
                 selection: selection, authorizesPublication: authorizesPublication
             )
         }
-        // Standalone temporary projects still have projection-only storage.
-        guard workspace.isEphemeral, await authorizesPublication(), !window.isClosing,
-              window.workspaceManager.activeWorkspaceID == workspaceID
+        // Only workspaces explicitly owned by the local store can use this route. An
+        // unavailable runtime activation never grants a second writer for a canonical workspace.
+        guard await authorizesPublication(), !window.isClosing,
+              window.workspaceManager.ownsLocalPersistence(forActiveWorkspace: workspaceID)
         else { throw AgentSessionLaneDestinationFailure.destinationChanged }
         return try await agentSessionLinkCreateLane(
             destinationWindowID: destinationWindowID, workspaceID: workspaceID, creatorSessionID: creatorSessionID,
