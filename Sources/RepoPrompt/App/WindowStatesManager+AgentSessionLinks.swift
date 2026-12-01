@@ -279,7 +279,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             let writer = result.writer
             if result.source == .savedPayload, let runtime = writer.scope.linkExecution,
                let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: writer.session.tabID),
-               let candidate = runtime.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: lookup.target.entry.name)
+               let candidate = runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false)
             {
                 preparedOversightRunObservations[target] = agentSessionLinkInstallObservation(for: candidate) { [weak self] in
                     self?.schedulePreparedOversightCleanup()
@@ -307,9 +307,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         guard command.isCurrent, command.writer.scope === host.scope, canonicalRetainedHost(id) === host,
               let control = session.mcpControlContext, control.sessionID == id,
               let runtime = host.scope.linkExecution, let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
-              let candidate = runtime.agentSessionLinkRuntimeCandidate(
-                  for: endpoint, displayName: host.scope.persistence.composition?.displayName(session.tabID) ?? "Agent Session"
-              ) else { return }
+              let candidate = runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: false) else { return }
         host.retainControlRegistration(control.registration) { [weak self] in
             self?.schedulePreparedOversightCleanup()
         }
@@ -431,22 +429,53 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         return runtime
     }
 
-    private func independentLinkCandidates(sessionIDs: Set<UUID>? = nil) -> [AgentSessionLinkEndpointCandidate] {
+    func publishCanonicalOversightMetadata(_ records: [DomainWorkspaceSnapshot]) {
+        guard !records.isEmpty, !isTerminating else { return }
+        let byWorkspace = Dictionary(records.map { ($0.document.workspaceID, $0) }, uniquingKeysWith: { first, _ in first })
+        var renamedEndpoints = Set<DomainAgentSessionLinkEndpointIdentity>()
+        var changedLocationWorkspaces = Set<UUID>()
+        for host in agentRuntimeStore.retainedExecutionHosts {
+            guard let activation = host.workspaceActivation, activation.isCurrent,
+                  let workspaceID = activation.key.owner.workspaceID, let record = byWorkspace[workspaceID],
+                  let runtime = host.scope.linkExecution else { continue }
+            let delta = activation.acceptOversightMetadata(record)
+            for tabID in delta.tabs {
+                if let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: tabID) {
+                    renamedEndpoints.insert(endpoint)
+                }
+            }
+            if delta.locationInputsChanged { changedLocationWorkspaces.insert(workspaceID) }
+        }
+        if !renamedEndpoints.isEmpty {
+            AgentSessionLinkRuntimeBridge.shared.noteCanonicalOversightTitlesChanged(renamedEndpoints)
+        }
+        for workspaceID in changedLocationWorkspaces {
+            AgentSessionLinkLocationInvalidationSink.locationLabelsChanged(inWorkspace: workspaceID)
+        }
+    }
+
+    private func independentLinkCandidate(sessionID: UUID, includeLocation: Bool) -> AgentSessionLinkEndpointCandidate? {
+        guard case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
+              let runtime = writer.scope.linkExecution,
+              let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: writer.session.tabID),
+              independentLinkRuntime(for: endpoint) === runtime else { return nil }
+        return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
+    }
+
+    private func independentLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate] {
         agentRuntimeStore.retainedExecutionHosts.flatMap { host -> [AgentSessionLinkEndpointCandidate] in
             guard host.route.identity.kind == .independent, let runtime = host.scope.linkExecution else { return [] }
             return host.scope.sessions.values.compactMap { session in
-                guard let id = session.activeAgentSessionID, sessionIDs?.contains(id) != false,
-                      let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+                guard let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID),
                       independentLinkRuntime(for: endpoint) === runtime else { return nil }
-                let title = host.scope.persistence.composition?.displayName(session.tabID) ?? "Agent Session"
-                return runtime.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: title)
+                return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
             }
         }
     }
 
     /// Lookout gets a value-only read of saved runs, without promoting them to presenters.
     func savedHostStatusSamples() -> [AgentSessionStatusCensus.Sample] {
-        independentLinkCandidates().compactMap { candidate in
+        independentLinkCandidates(includeLocation: false).compactMap { candidate in
             guard let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
                   let command = runtime.admit(candidate), let host = command.writer.scope.executableHost,
                   let activation = host.workspaceActivation, activation.retainedCarrierSessionID == candidate.sessionID
@@ -472,7 +501,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             }
         #endif
         guard !isTerminating else { return [] }
-        var candidates = independentLinkCandidates()
+        var candidates = independentLinkCandidates(includeLocation: includeLocation)
         for window in sessionRuntimeWindows where !window.isClosing {
             guard modelRoutingWindow(withID: window.windowID) === window else { continue }
             candidates.append(
@@ -496,15 +525,16 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkCandidate(
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
-        if let runtime = independentLinkRuntime(for: endpoint) {
-            return independentLinkCandidates(sessionIDs: [endpoint.sessionID]).first { $0.domainEndpoint == endpoint }
-                ?? runtime.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: "Agent Session")
-        }
-        guard let window = modelRoutingWindow(withID: endpoint.windowID) else { return nil }
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled, includeLocation { AgentSessionLinkCatalogReadProbe.record(1) }
         #endif
-        return window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation)
+        if let runtime = independentLinkRuntime(for: endpoint) {
+            return runtime.agentSessionLinkOversightCandidate(for: endpoint, includeLocation: includeLocation)
+        }
+        guard let window = modelRoutingWindow(withID: endpoint.windowID),
+              let candidate = window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation),
+              !isCanonicalPresentationAlias(candidate, in: window) else { return nil }
+        return candidate
     }
 
     func agentSessionLinkCandidates(
@@ -518,8 +548,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
         var result = Dictionary(uniqueKeysWithValues: sessionIDs.map { ($0, [AgentSessionLinkEndpointCandidate]()) })
         guard !isTerminating else { return result }
-        for candidate in independentLinkCandidates(sessionIDs: sessionIDs) {
-            result[candidate.sessionID, default: []].append(candidate)
+        for sessionID in sessionIDs {
+            if let candidate = independentLinkCandidate(sessionID: sessionID, includeLocation: includeLocation) {
+                result[sessionID, default: []].append(candidate)
+            }
         }
         for window in sessionRuntimeWindows where !window.isClosing {
             guard modelRoutingWindow(withID: window.windowID) === window else { continue }

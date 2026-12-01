@@ -242,7 +242,7 @@ import XCTest
                     }
                     let active = try XCTUnwrap(latest.workspaceManager.activeWorkspace)
                     let file = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
-                        id: targetID, workspaceID: workspace.id, composeTabID: carrier.id, name: carrier.name,
+                        id: targetID, workspaceID: workspace.id, composeTabID: carrier.id, name: "Saved payload title",
                         items: [AgentChatItemPersist(from: AgentChatItem(kind: .assistant, text: "Original durable transcript", sequenceIndex: 0))]
                     ), for: active)
                     manager.beginPreparedOversightPreparation(targetID)
@@ -256,6 +256,12 @@ import XCTest
                     defer { releasePreparation() }
                     let writer = try await manager.prepareSavedOversightTarget(targetID, isStillAuthorized: { true }).get()
                     let host = try XCTUnwrap(writer.scope.executableHost)
+                    let links = try XCTUnwrap(host.scope.linkExecution)
+                    let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: carrier.id))
+                    let candidate = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                    XCTAssertEqual(candidate.displayName, "Saved payload title")
+                    XCTAssertEqual(candidate.locationLabel, "\(workspace.name) (main)")
+                    XCTAssertNil(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: false)?.locationLabel)
                     let parent = UUID()
                     do {
                         let firstVisit = await first.navigateAgentDeepLinkTab(carrier.id, sessionID: targetID, workspaceID: workspace.id)
@@ -6388,6 +6394,193 @@ import XCTest
                 }
                 try await assertCarrier(archived: false)
             }
+        }
+
+        func testCanonicalOversightDisplaySurvivesRestoreRenameAndPresenterDeparture() async throws {
+            var seeds = Fixture.standardSeeds
+            let index = try XCTUnwrap(seeds.firstIndex { $0.id == Fixture.aardvarkID })
+            let sessionID = UUID()
+            let tab = ComposeTabState(name: "Restored oversight lane", activeAgentSessionID: sessionID)
+            seeds[index].composeTabs.append(tab)
+            try await Fixture.run(seeds: seeds) { fixture in
+                let window = fixture.makeWindow()
+                let workspaceManager = window.workspaceManager
+                let vm = window.agentModeViewModel
+                await workspaceManager.awaitInitialized()
+                await workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                let workspace = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
+                let payload = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tab.id, name: tab.name)
+                _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
+                let opened = await workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(opened.didSwitch)
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                let host = try XCTUnwrap(adopted ? vm.runtimeHost : nil)
+                fixture.ownAgentHostForCleanup(host)
+                let restored = await vm.ensureSessionReady(tabID: tab.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                XCTAssertEqual(restored.activeAgentSessionID, sessionID)
+                let links = try XCTUnwrap(host.scope.linkExecution)
+                let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
+                let manager = WindowStatesManager.shared
+                let restoredCandidate = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                XCTAssertEqual(restoredCandidate.displayName, tab.name)
+                XCTAssertEqual(restoredCandidate.locationLabel, "\(workspace.name) (main)")
+
+                window.promptManager.renameComposeTab(tab.id, to: "Renamed oversight lane")
+                workspaceManager.renameWorkspace(workspace, newName: "Renamed oversight workspace")
+                await workspaceManager.debugDrainScheduledSaves()
+                try await AsyncTestWait.waitUntil("local renames reached canonical workspace metadata") {
+                    let metadata = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)?.document.metadata
+                    return metadata?.name == "Renamed oversight workspace"
+                        && metadata?.contexts.first(where: { $0.identity.contextID == tab.id })?.name == "Renamed oversight lane"
+                }
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+                let candidates = manager.agentSessionLinkCandidates(forSessionIDs: [sessionID], includeLocation: true)[sessionID]
+                XCTAssertEqual(candidates?.count, 1)
+                let renamed = try XCTUnwrap(candidates?.first)
+                XCTAssertEqual(renamed.domainEndpoint, endpoint)
+                XCTAssertEqual(renamed.displayName, "Renamed oversight lane")
+                XCTAssertEqual(renamed.locationLabel, "Renamed oversight workspace (main)")
+
+                // Labels come from the live binding, even when its checkout is not on disk.
+                let worktreeID = UUID().uuidString
+                vm.test_commitWorktreeBindings([.init(
+                    id: worktreeID, repositoryID: worktreeID, repoKey: "test",
+                    logicalRootPath: workspace.repoPaths.first ?? "/nonexistent/test-root", worktreeID: worktreeID,
+                    worktreeRootPath: "/nonexistent/oversight-test-worktree", visualLabel: "Review checkout", source: "test"
+                )], to: restored)
+                let bound = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                XCTAssertEqual(bound.locationLabel, "Review checkout")
+                try assertNewLaneUpdate(target: bound, label: "Review checkout: Renamed oversight lane")
+                vm.test_commitWorktreeBindings([], to: restored)
+
+                let other = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.requestedID))
+                let switched = await workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+                XCTAssertTrue(switched.didSwitch)
+                let otherReady = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                XCTAssertTrue(otherReady)
+                XCTAssertFalse(host.scope.presentation.hasPresenter(for: restored))
+                let retained = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                XCTAssertEqual(retained.displayName, renamed.displayName)
+                XCTAssertEqual(retained.locationLabel, renamed.locationLabel)
+
+                await workspaceManager.debugDrainScheduledSaves()
+                let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -1828)
+                let snapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                let record = try XCTUnwrap(snapshot)
+                var changed = try JSONDecoder().decode(WorkspaceModel.self, from: record.document.documentBytes)
+                changed.name = "Canonical workspace name"
+                let tabIndex = try XCTUnwrap(changed.composeTabs.firstIndex { $0.id == tab.id })
+                changed.composeTabs[tabIndex].name = "Canonical lane name"
+                let saved = try await authority.save(
+                    changed, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(saved.disposition, .applied)
+                try await fixture.awaitCatalogProjection(window)
+                let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                XCTAssertEqual(reloaded.displayName, "Canonical lane name")
+                XCTAssertEqual(reloaded.locationLabel, "Canonical workspace name (main)")
+
+                try await assertCanonicalOversightLabelsThroughCoveredReconciliations(
+                    window: window, endpoint: endpoint, authority: authority, fixture: fixture
+                )
+            }
+        }
+
+        private func assertCanonicalOversightLabelsThroughCoveredReconciliations(
+            window: WindowState, endpoint: DomainAgentSessionLinkEndpointIdentity,
+            authority: DomainWorkspaceAuthorityClient, fixture: Fixture
+        ) async throws {
+            let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+            let workspaceManager = window.workspaceManager
+            let manager = WindowStatesManager.shared
+            for coveringPreparation in [1, 2] {
+                await window.joinDomainWorkspaceBridgeForTesting()
+                let previous = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                let snapshot = await authority.canonicalWorkspaceSnapshot(endpoint.workspaceID)
+                let record = try XCTUnwrap(snapshot)
+                let workspaceName = "Covered workspace \(coveringPreparation)"
+                let laneName = "Covered lane \(coveringPreparation)"
+                var changed = try JSONDecoder().decode(WorkspaceModel.self, from: record.document.documentBytes)
+                changed.name = workspaceName
+                let tabIndex = try XCTUnwrap(changed.composeTabs.firstIndex { $0.id == endpoint.tabID })
+                changed.composeTabs[tabIndex].name = laneName
+                let saved = try await authority.save(
+                    changed, fileURL: record.document.fileURL, expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(saved.disposition, .applied)
+
+                let catalog = await fixture.runtime.workspaceStore.snapshot()
+                let gate = fixture.makeGate()
+                let entered = Signal("preparation held before covering oversight metadata")
+                var preparations = 0
+                bridge.catalogPreparationDidFinishForTesting = { _ in
+                    preparations += 1
+                    if preparations < coveringPreparation {
+                        XCTAssertTrue(workspaceManager.reportDomainCatalogFailure(
+                            .modelProjection("competing attempt before final preparation"), snapshot: catalog,
+                            attempt: workspaceManager.beginDomainCatalogAttempt()
+                        ))
+                        return
+                    }
+                    entered.fire()
+                    await gate.wait()
+                }
+                defer {
+                    bridge.catalogPreparationDidFinishForTesting = nil
+                    gate.release()
+                }
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await fixture.wait(entered)
+                let covering = try XCTUnwrap(try workspaceManager.applyDomainWorkspaceCatalog(
+                    catalog, projection: .full(fixture.decoded(catalog)), preferredActiveWorkspaceID: workspaceManager.activeWorkspaceID,
+                    rootMapPolicy: .snapshotMetadata
+                ).receipt)
+                XCTAssertEqual(covering.kind, .full)
+                let stillRetained = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                XCTAssertEqual(stillRetained.displayName, previous.displayName)
+                XCTAssertEqual(stillRetained.locationLabel, previous.locationLabel)
+                gate.release()
+
+                let accepted = try await fixture.awaitCatalogProjection(window)
+                XCTAssertEqual(preparations, coveringPreparation)
+                XCTAssertEqual(accepted.catalogReceipt?.kind, .metadata)
+                let reloaded = try XCTUnwrap(manager.agentSessionLinkCandidate(for: endpoint, includeLocation: true))
+                XCTAssertEqual(reloaded.displayName, laneName)
+                XCTAssertEqual(reloaded.locationLabel, "\(workspaceName) (main)")
+            }
+        }
+
+        private func assertNewLaneUpdate(target: AgentSessionLinkEndpointCandidate, label: String) throws {
+            let observer = DomainAgentSessionLinkEndpointIdentity(
+                windowID: target.windowID, workspaceID: target.workspaceID, tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            let ref = DomainAgentSessionLinkReference(linkID: UUID(), generation: 1)
+            let observation = WindowStatesManager.shared.agentSessionLinkObservationSnapshot(for: target)
+            let inventory = AgentSessionLinkPromptInventory(observerSessionID: observer.sessionID, linkSetRevision: 1, items: [
+                .init(targetSessionID: target.sessionID, displayName: observation.displayName, capabilityNames: ["poll", "read", "wait"])
+            ])
+            let pending = AgentSessionLinkPassiveStatusNotices.Snapshot(
+                observerEndpoint: observer, queueEpoch: UUID(), queueRevision: 1, linkSetRevision: 1,
+                isEnabled: true, isDeliverable: true, entries: [.init(
+                    reference: ref, targetEndpoint: target.domainEndpoint, targetSessionID: target.sessionID,
+                    displayName: observation.displayName, fromStatus: .running, toStatus: .idle, changeSequence: 1
+                )], unacknowledgedOverflowCount: 0, overflowProduced: 0
+            )
+            let wakeID = UUID()
+            let claim = try XCTUnwrap(AgentSessionLinkOutboundPromptClaimStore().claim(
+                dispatchID: .autoWake(wakeID: wakeID), epoch: .init(endpoint: observer, allowsSupplement: true),
+                inventory: inventory, passiveNotices: pending,
+                locationLabelsByReference: target.locationLabel.map { [ref: $0] } ?? [:], render: AgentSessionLinkPrompts.rendered
+            ))
+            let row = AgentChatItem.laneUpdateAutoWake(
+                wakeID: wakeID, acceptedAt: .now, sequenceIndex: 0, displayAttribution: claim.passive?.displayAttribution
+            )
+            XCTAssertEqual(row.laneUpdateDisplayAttribution?.labels, [label])
+            XCTAssertFalse(claim.fragment.contains("Review checkout"))
         }
 
         func testProductionLifecycleClaimsStillProtectOwnedPinsAndInactiveLiveSessions() async throws {
