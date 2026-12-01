@@ -68,12 +68,22 @@ struct AgentProviderSwitchComposerGeometry: Equatable {
     let composerOnlyInset: CGFloat
     let composerOnlyClearance: CGFloat
 
-    var hasBanner: Bool { bannerHeight >= Self.bannerVisibilityThreshold }
-    var effectiveComposerInset: CGFloat { hasBanner ? bannerHeight + rawOverflow : composerOnlyInset }
+    var hasBanner: Bool {
+        bannerHeight >= Self.bannerVisibilityThreshold
+    }
+
+    var effectiveComposerInset: CGFloat {
+        hasBanner ? bannerHeight + rawOverflow : composerOnlyInset
+    }
+
     var effectiveTranscriptClearance: CGFloat {
         hasBanner ? bannerHeight + rawOverflow + AgentComposerView.transcriptBottomExtraPadding : composerOnlyClearance
     }
-    var bannerGap: CGFloat { hasBanner ? rawOverflow : 0 }
+
+    var bannerGap: CGFloat {
+        hasBanner ? rawOverflow : 0
+    }
+
     var statusPillBottomPadding: CGFloat {
         AgentInputBar.footerHeight + ComposerChrome<EmptyView, EmptyView>.baseBarHeight + composerOnlyInset - 8
     }
@@ -152,20 +162,20 @@ struct AgentInputBar: View {
             composerBubbleTopOverflow: composerBubbleTopOverflow,
             bannerHeight: $providerSwitchBannerHeight
         )
-            .disabled(composerUI.isConfiguring)
-            .onChange(of: providerSwitchBannerHeight) { _, _ in syncProviderSwitchGeometry() }
-            .onChange(of: composerOnlyBottomInset) { _, _ in syncProviderSwitchGeometry() }
-            .onChange(of: composerOnlyBottomClearance) { _, _ in syncProviderSwitchGeometry() }
-            .onChange(of: composerBubbleTopOverflow) { _, _ in syncProviderSwitchGeometry() }
-            .overlay(alignment: .bottom) {
-                statusPills
-                    .padding(.bottom, AgentProviderSwitchComposerGeometry(
-                        bannerHeight: providerSwitchBannerHeight,
-                        rawOverflow: composerBubbleTopOverflow,
-                        composerOnlyInset: composerOnlyBottomInset,
-                        composerOnlyClearance: composerOnlyBottomClearance
-                    ).statusPillBottomPadding)
-            }
+        .disabled(composerUI.isConfiguring)
+        .onChange(of: providerSwitchBannerHeight) { _, _ in syncProviderSwitchGeometry() }
+        .onChange(of: composerOnlyBottomInset) { _, _ in syncProviderSwitchGeometry() }
+        .onChange(of: composerOnlyBottomClearance) { _, _ in syncProviderSwitchGeometry() }
+        .onChange(of: composerBubbleTopOverflow) { _, _ in syncProviderSwitchGeometry() }
+        .overlay(alignment: .bottom) {
+            statusPills
+                .padding(.bottom, AgentProviderSwitchComposerGeometry(
+                    bannerHeight: providerSwitchBannerHeight,
+                    rawOverflow: composerBubbleTopOverflow,
+                    composerOnlyInset: composerOnlyBottomInset,
+                    composerOnlyClearance: composerOnlyBottomClearance
+                ).statusPillBottomPadding)
+        }
     }
 
     private func syncProviderSwitchGeometry() {
