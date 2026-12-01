@@ -12,7 +12,6 @@ extension AgentSessionRuntimeHost {
     ) async throws -> AgentSessionLaneHostCreationOutcome {
         guard let activation = workspaceActivation, let workspace = activation.workspaceLease?.snapshot,
               activation.retainedCarrierSessionID == nil, workspace.document.workspaceID == workspaceID,
-              !workspace.document.metadata.isSystemWorkspace,
               !AppLaunchConfiguration.current.suppressesAgentSessionPersistence,
               let models = activation.modelAvailability
         else { throw AgentSessionLaneDestinationFailure.destinationChanged }

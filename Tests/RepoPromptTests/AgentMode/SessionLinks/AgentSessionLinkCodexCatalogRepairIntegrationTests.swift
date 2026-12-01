@@ -927,11 +927,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     "op": "create_lane", "role": "explore", "idempotency_key": "wire-contract-\(index)",
                     "message": "Return exactly LANE_OK."
                 ])
-                XCTAssertEqual(created["result"] as? String, "created")
+                XCTAssertEqual(created["result"] as? String, "created", String(describing: created))
                 XCTAssertTrue(["delivered", "queued"].contains(created["first_task"] as? String ?? ""))
                 let id = try XCTUnwrap(created["session_id"] as? String)
                 let sessionID = try XCTUnwrap(UUID(uuidString: id))
                 laneCreated(sessionID)
+                try await AsyncTestWait.waitUntil("the created lane reaches the workspace projection") {
+                    window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.activeAgentSessionID == sessionID } == true
+                }
                 let tab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.activeAgentSessionID == sessionID })
                 laneIDs.append(id)
                 laneTabs.append(tab.id)
@@ -954,8 +957,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             for controller in nativeControllers {
                 await controller.completeLastTurn(text: "LANE_OK")
             }
-            // The controlled lane providers have no socket peers. Their real bootstrap lease
-            // must settle before the runner consumes the buffered native events.
+            // Let both admitted lanes settle after the controlled providers finish their turns.
             try await AsyncTestWait.waitUntil("both native replies settle through the production runner", timeout: 25) {
                 laneTabs.allSatisfy { vm.sessions[$0]?.runState.isActive == false }
             }
@@ -1053,30 +1055,35 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let manager = ServerNetworkManager.shared
             let provider = HeldDiscoveryProvider()
             var laneControllers: [UUID: MonitorFakeNativeController] = [:]
+            var laneConnections: [PersistentMCPTestEndpoint] = []
+            let runtime = AppDomainRuntimeComposition.shared.runtime
             let window = if contractJourney {
                 WindowState(
-                    agentModeViewModelFactory: { windowID, prompt, workspaceManager, server in
-                        let vm = AgentModeViewModel(
-                            testWindowID: windowID, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-                            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Contract must not launch Codex") },
-                            claudeControllerFactory: { _, tabID, _, _ in
-                                let controller = MonitorFakeNativeController()
-                                laneControllers[tabID] = controller
-                                return controller
-                            },
-                            mcpServerEnabler: { true }, testMCPServer: server,
-                            testWorkspaceFileContextStore: prompt.workspaceFileContextStore
-                        )
-                        vm.promptManager = prompt
-                        vm.workspaceManager = workspaceManager
-                        vm.test_setupObservers()
-                        return vm
-                    },
-                    contextBuilderProviderFactory: { _, _, _, _ in fatalError("No Context Builder in this contract") },
-                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                    domainRuntime: runtime, visibleAgentProviderResources: .live(),
+                    mcpTransport: WindowState.sharedMCPService, visibleClaudeControllerFactory: { _, tabID, _, _ in
+                        let controller = MonitorFakeNativeController { receipt in
+                            let clientName = AgentProviderKind.claudeMCPClientID
+                            let peerPID = getpid()
+                            await manager.registerExpectedAgentPID(peerPID, for: clientName, runID: receipt.runID, registration: receipt)
+                            let connection = try await PersistentMCPTestEndpoint.make(
+                                label: "lane-\(tabID)", networkManager: manager,
+                                clientName: clientName, useProductionAgentAdmission: true,
+                                requiredToolNames: [MCPWindowToolName.readFile]
+                            )
+                            laneConnections.append(connection)
+                            guard await manager.isRunRouteAuthoritativelyCommitted(
+                                runID: receipt.runID, windowID: receipt.routeID, tabID: tabID,
+                                expectedAgentPID: peerPID, registration: receipt
+                            ) else {
+                                throw MCPError.internalError("Lane provider connected without its exact run route")
+                            }
+                        }
+                        laneControllers[tabID] = controller
+                        return controller
+                    }
                 )
             } else {
-                WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                WindowState(domainRuntime: runtime)
             }
             WindowStatesManager.shared.registerWindowState(window)
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
@@ -1122,6 +1129,11 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 await provider.shutdown()
                 for controller in laneControllers.values {
                     await controller.shutdown()
+                }
+                for connection in laneConnections {
+                    connection.client.close()
+                    await connection.connectionManager.stop()
+                    await manager.debugRemoveConnection(connection.connectionID)
                 }
                 if productionWireAdmission {
                     await manager.clearExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: heldPolicy)
@@ -1360,8 +1372,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 // Install the ordinary restricted Agent policy BEFORE initialize/tools/list. This
                 // transport is never an external unrestricted caller that is converted after the fact.
                 let origin = vm.runtimeHost
-                // The older two-lane harness injects a window-scoped VM to control its lane
-                // providers. The production-composed cases use the independent host receipt.
                 let routingOwner = origin.workspaceActivation == nil ? nil : origin.route
                 let policyReceipt = await manager.installClientConnectionPolicy(
                     for: clientName, windowID: runRouteID,

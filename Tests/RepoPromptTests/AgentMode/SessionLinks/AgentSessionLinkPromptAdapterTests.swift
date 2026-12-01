@@ -4580,10 +4580,10 @@ private actor MonitorRemovalConnection: MCPServerConnection {
 actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingCleanupRetaining {
     private var ownedRouting: MCPRunRoutingCleanupReceipt?
     private var routeInstallation: Task<Void, Error>?
-    private var connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)?
+    private let connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)?
 
-    func installOwnedRouteConnector(_ connect: @escaping @MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void) {
-        connectOwnedRoute = connect
+    init(connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)? = nil) {
+        self.connectOwnedRoute = connectOwnedRoute
     }
 
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
