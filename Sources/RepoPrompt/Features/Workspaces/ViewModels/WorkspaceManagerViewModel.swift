@@ -1407,6 +1407,7 @@ class WorkspaceManagerViewModel: ObservableObject {
               workspaces[publication.index] == publication.replacement
         else {
             rebuildSessionCarrierIndexes()
+            pruneUnpublishedComposeTabEdits()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
@@ -1421,6 +1422,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             refreshAgentCreatorNames(workspaceID: publication.replacement.id, tabIDs: tabIDs)
         case .carriers:
             replaceSessionCarrierIndexes(publication)
+            pruneUnpublishedComposeTabEdits()
             refreshSelectionMirrorContextRevision()
             refreshChooserRowsAfterLocalMutation(from: previous)
             refreshAgentCreatorNameSource()
@@ -1477,7 +1479,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     func updateActiveComposeTabSelection(
         workspaceID: UUID, activeComposeTabID: UUID?, dateModified: Date? = nil
     ) -> Bool {
-        guard let index = uniqueWorkspaceIndexForCarrierPublication(workspaceID) else { return false }
+        guard canPresentComposeTab(workspaceID: workspaceID, tabID: activeComposeTabID),
+              let index = uniqueWorkspaceIndexForCarrierPublication(workspaceID)
+        else { return false }
         if workspaces[index].activeComposeTabID == activeComposeTabID,
            dateModified == nil || workspaces[index].dateModified == dateModified { return true }
         var replacement = workspaces[index]
@@ -1713,7 +1717,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         var updates: [(Int, ComposeTabPresentation)] = []
         var changed: Set<UUID> = []
         for id in tabIDs {
-            guard let tabIndex = modelRoutingTabIndexes[workspaceID]?[id],
+            guard canPresentComposeTab(workspaceID: workspaceID, tabID: id),
+                  let tabIndex = modelRoutingTabIndexes[workspaceID]?[id],
                   workspaces[index].composeTabs.indices.contains(tabIndex) else { continue }
             let tab = workspaces[index].composeTabs[tabIndex]
             guard tab.id == id else { continue }
@@ -1726,7 +1731,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !updates.isEmpty else { return [] }
         var workspace = workspaces[index]
         for (tabIndex, value) in updates {
+            let previous = workspace.composeTabs[tabIndex]
             value.apply(to: &workspace.composeTabs[tabIndex])
+            recordUnpublishedComposeTabEdit(workspace.composeTabs[tabIndex], replacing: previous, workspaceID: workspaceID)
         }
         composeTabPresentationPublication = (workspaceID, changed)
         workspaces[index] = workspace
@@ -1737,7 +1744,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// identity cannot invalidate any routing/carrier index. Identity edits still take the full path.
     @discardableResult
     func updateStoredComposeTabSnapshot(_ tab: ComposeTabState, workspaceID: UUID) -> Bool {
-        guard let index = workspaceIndexMap[workspaceID], workspaces.indices.contains(index),
+        guard canPresentComposeTab(workspaceID: workspaceID, tabID: tab.id),
+              let index = workspaceIndexMap[workspaceID], workspaces.indices.contains(index),
               let tabIndex = modelRoutingTabIndexes[workspaceID]?[tab.id],
               workspaces[index].composeTabs.indices.contains(tabIndex) else { return false }
         let previous = workspaces[index].composeTabs[tabIndex]
@@ -1746,6 +1754,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         if previous.activeAgentSessionID == tab.activeAgentSessionID {
             composeTabPresentationPublication = (workspaceID, [tab.id])
         }
+        recordUnpublishedComposeTabEdit(tab, replacing: previous, workspaceID: workspaceID)
         workspaces[index].composeTabs[tabIndex] = tab
         return true
     }
@@ -1950,11 +1959,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         let contentDigest: String
         /// An unpublished explicit proposal is not an ancestor of unrelated local edits.
         let requiredLocalProposal: WorkspaceModel?
+        let acknowledgedComposeTabEdits: [UUID: ComposeTabState]
     }
 
     private var fullDocumentWriteBaselines: [UUID: FullDocumentWriteBaseline] = [:]
     private var fullDocumentAdoptionGenerations: [UUID: UInt64] = [:]
     private var pendingFullDocumentWrites: [UUID: PendingFullDocumentWrite] = [:]
+    private var unpublishedComposeTabEdits: [WorkspaceSelectionIdentity: ComposeTabState] = [:]
     private var workspaceRenameIntentByID: [UUID: UUID] = [:]
     private var workspaceHiddenIntentByID: [UUID: UUID] = [:]
     /// For each field with a pending choice in this window: the values observed before each of
@@ -4002,6 +4013,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var composeTabApplyTask: Task<Void, Never>?
     private var composeTabApplyTaskID = UUID()
     private var composeTabApplyTaskTabID: UUID?
+    private var inFlightComposeTabPresentations: [UUID: WorkspaceSelectionIdentity] = [:]
 
     func composeTabSnapshotPublisher() -> AnyPublisher<ComposeTabState, Never> {
         composeTabSnapshotSubject.eraseToAnyPublisher()
@@ -8442,11 +8454,23 @@ class WorkspaceManagerViewModel: ObservableObject {
             throw WorkspacePersistenceFailure(category: .workspaceChanged)
         }
         let digest = try preparedDigest ?? DomainWorkspaceAuthorityClient.documentDigest(for: workspace)
+        var acknowledgedComposeTabEdits: [UUID: ComposeTabState] = [:]
+        if !unpublishedComposeTabEdits.isEmpty {
+            for tab in workspace.composeTabs {
+                let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tab.id)
+                if let edit = unpublishedComposeTabEdits[identity],
+                   !Self.composeTabSnapshotHasMeaningfulChanges(tab, comparedTo: edit, touchModified: false)
+                {
+                    acknowledgedComposeTabEdits[tab.id] = edit
+                }
+            }
+        }
         let pending = PendingFullDocumentWrite(
             workspaceID: workspace.id, baseline: baseline,
             resultingRevision: baseline.workingRevision &+ (digest == baseline.contentDigest ? 0 : 1),
             contentDigest: digest,
-            requiredLocalProposal: permitsLocalDescendants ? nil : workspace
+            requiredLocalProposal: permitsLocalDescendants ? nil : workspace,
+            acknowledgedComposeTabEdits: acknowledgedComposeTabEdits
         )
         for operationID in operationIDs {
             pendingFullDocumentWrites[operationID] = pending
@@ -8474,15 +8498,22 @@ class WorkspaceManagerViewModel: ObservableObject {
         return true
     }
 
-    private func acknowledgePendingFullDocumentWrite(_ outcome: DomainCommandOutcome, workspaceID: UUID) {
+    private func acknowledgePendingFullDocumentWrite(
+        _ outcome: DomainCommandOutcome, workspaceID: UUID, adoptsBaseline: Bool = true
+    ) {
         guard Self.isSuccessfulDomainOutcome(outcome),
               let revisions = outcome.workspace?.revisions ?? outcome.after,
               let digest = outcome.workspace?.document.contentDigest ?? outcome.resultingDigest,
-              pendingFullDocumentWriteMatches(
-                  operationID: outcome.operationID, workspaceID: workspaceID,
-                  workingRevision: revisions.workingRevision, digest: digest
-              ),
-              let pending = pendingFullDocumentWrites[outcome.operationID]
+              let pending = pendingFullDocumentWrites[outcome.operationID],
+              pending.workspaceID == workspaceID, pending.resultingRevision == revisions.workingRevision,
+              pending.contentDigest == digest
+        else { return }
+        // This receipt proves the captured bytes were published even after a newer baseline arrives.
+        acknowledgeComposeTabEdits(pending)
+        guard adoptsBaseline, pendingFullDocumentWriteMatches(
+            operationID: outcome.operationID, workspaceID: workspaceID,
+            workingRevision: revisions.workingRevision, digest: digest
+        )
         else { return }
         adoptFullDocumentBaseline(workspaceID: workspaceID, revisions: revisions, digest: digest, fileURL: pending.baseline.fileURL)
     }
@@ -8500,6 +8531,7 @@ class WorkspaceManagerViewModel: ObservableObject {
            let current = domainWorkspaceRevisionsByID[workspaceID],
            revisions.workingRevision < current.workingRevision || revisions.savedRevision < current.savedRevision
         {
+            acknowledgePendingFullDocumentWrite(outcome, workspaceID: workspaceID, adoptsBaseline: false)
             return
         }
         applyDomainAuthorityBaseline(
@@ -9869,6 +9901,7 @@ class WorkspaceManagerViewModel: ObservableObject {
            )
         {
             adoptFullDocumentBaseline(workspaceID: workspaceID, revisions: revisions, digest: digest, fileURL: pending.baseline.fileURL)
+            acknowledgeComposeTabEdits(pending)
         }
         lastDomainProjectionSequence = publicationSequence
         return true
@@ -10190,19 +10223,87 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func projectedComposeTabSelection(in workspace: WorkspaceModel) -> UUID? {
-        guard !isSwitchingWorkspace, workspace.id == activeWorkspaceID,
-              let selection = promptViewModel.presentedComposeTabSelection,
-              selection.workspaceID == workspace.id else { return workspace.activeComposeTabID }
-        return WorkspaceComposeTabSelection.resolve(in: workspace, preserving: selection)
+        if !isSwitchingWorkspace, workspace.id == activeWorkspaceID,
+           let selection = promptViewModel.presentedComposeTabSelection, selection.workspaceID == workspace.id
+        {
+            return resolvePresentableComposeTabSelection(in: workspace, preserving: selection)
+        }
+        if canPresentComposeTab(workspaceID: workspace.id, tabID: workspace.activeComposeTabID) {
+            return workspace.activeComposeTabID
+        }
+        return resolvePresentableComposeTabSelection(in: workspace)
     }
 
-    /// Mirror the exact archived rows in inactive workspace copies before activation can resume.
+    func canPresentComposeTab(workspaceID: UUID, tabID: UUID?) -> Bool {
+        guard let tabID, !isSessionRuntimeProjection else { return true }
+        return !workspaceActivityCoordinator.isComposeTabFencedForRetirement(workspaceID: workspaceID, tabID: tabID)
+    }
+
+    func resolvePresentableComposeTabSelection(
+        in workspace: WorkspaceModel, preserving visible: WorkspaceComposeTabSelection? = nil
+    ) -> UUID? {
+        let excluded = isSessionRuntimeProjection ? [] : workspaceActivityCoordinator.fencedComposeTabIDs(workspaceID: workspace.id)
+        return WorkspaceComposeTabSelection.resolve(in: workspace, preserving: visible, excluding: excluded)
+    }
+
+    func hasPresentedComposeTab(workspaceID: UUID, tabIDs: Set<UUID>) -> Bool {
+        if let selected = promptViewModel.presentedComposeTabSelection,
+           selected.workspaceID == workspaceID, tabIDs.contains(selected.tabID)
+        {
+            return true
+        }
+        return inFlightComposeTabPresentations.values.contains {
+            $0.workspaceID == workspaceID && tabIDs.contains($0.tabID)
+        }
+    }
+
+    func hasUnpublishedArchiveTabEdits(workspaceID: UUID, canonicalTabs: [UUID: ComposeTabState]) -> Bool {
+        for (tabID, canonical) in canonicalTabs {
+            let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+            guard let edit = unpublishedComposeTabEdits[identity],
+                  let local = composeTab(for: identity),
+                  local.activeAgentSessionID == canonical.activeAgentSessionID,
+                  !Self.composeTabSnapshotHasMeaningfulChanges(local, comparedTo: edit, touchModified: false)
+            else { continue }
+            if Self.composeTabSnapshotHasMeaningfulChanges(local, comparedTo: canonical, touchModified: false) { return true }
+            unpublishedComposeTabEdits.removeValue(forKey: identity)
+        }
+        return false
+    }
+
+    private func recordUnpublishedComposeTabEdit(_ tab: ComposeTabState, replacing previous: ComposeTabState, workspaceID: UUID) {
+        guard domainWorkspaceAuthorityClient != nil, !isSessionRuntimeProjection,
+              let sessionID = tab.activeAgentSessionID, sessionID == previous.activeAgentSessionID,
+              Self.composeTabSnapshotHasMeaningfulChanges(tab, comparedTo: previous, touchModified: false)
+        else { return }
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
+        unpublishedComposeTabEdits[identity] = tab
+    }
+
+    private func pruneUnpublishedComposeTabEdits() {
+        unpublishedComposeTabEdits = unpublishedComposeTabEdits.filter { identity, edit in
+            guard let workspaceIndex = workspaceIndexMap[identity.workspaceID],
+                  let tabIndex = modelRoutingTabIndexes[identity.workspaceID]?[identity.tabID],
+                  workspaces[workspaceIndex].composeTabs.indices.contains(tabIndex)
+            else { return false }
+            return workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID == edit.activeAgentSessionID
+        }
+    }
+
+    private func acknowledgeComposeTabEdits(_ write: PendingFullDocumentWrite) {
+        for (tabID, edit) in write.acknowledgedComposeTabEdits {
+            let identity = WorkspaceSelectionIdentity(workspaceID: write.workspaceID, tabID: tabID)
+            if unpublishedComposeTabEdits[identity] == edit { unpublishedComposeTabEdits.removeValue(forKey: identity) }
+        }
+    }
+
+    /// Mirror committed archive rows without changing the editor of a different tab.
     func projectCommittedLaneArchive(canonical: WorkspaceModel, archived: [StashedTab], revision: UInt64) {
-        guard !isPreparingForWindowClose, activeWorkspaceID != canonical.id,
-              let index = workspaceIndex(for: canonical.id),
+        let byTabID = Dictionary(uniqueKeysWithValues: archived.map { ($0.tab.id, $0) })
+        guard !isPreparingForWindowClose, let index = workspaceIndex(for: canonical.id),
+              !hasPresentedComposeTab(workspaceID: canonical.id, tabIDs: Set(byTabID.keys)),
               (domainWorkspaceRevisionsByID[canonical.id]?.workingRevision ?? 0) <= revision else { return }
         var local = workspaces[index]
-        let byTabID = Dictionary(uniqueKeysWithValues: archived.map { ($0.tab.id, $0) })
         let moving = local.composeTabs.compactMap { tab -> StashedTab? in
             guard let stashed = byTabID[tab.id], stashed.tab.activeAgentSessionID == tab.activeAgentSessionID
             else { return nil }
@@ -10214,8 +10315,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         local.stashedTabs.removeAll { ids.contains($0.tab.id) }
         local.stashedTabs.append(contentsOf: moving)
         if local.composeTabs.isEmpty { local.composeTabs = canonical.composeTabs }
-        local.activeComposeTabID = WorkspaceComposeTabSelection.resolve(in: local)
+        let visible = activeWorkspaceID == canonical.id ? promptViewModel.presentedComposeTabSelection : nil
+        local.activeComposeTabID = resolvePresentableComposeTabSelection(in: local, preserving: visible)
         workspaces[index] = local
+        if activeWorkspaceID == canonical.id, let current = workspace(withID: canonical.id) {
+            promptViewModel.refreshComposeTabsFromWorkspace(current)
+        }
     }
 
     /// Rejects before any mutation: closing, cancelled, older publication, or a catalog revision below
@@ -10656,10 +10761,17 @@ class WorkspaceManagerViewModel: ObservableObject {
         markWorkspaceDirtyAfterApply: Bool,
         performFinalRecount: Bool = true
     ) async {
-        guard let initialTab = composeTab(with: tabID) else { return }
+        guard let workspaceID = activeWorkspaceID,
+              canPresentComposeTab(workspaceID: workspaceID, tabID: tabID)
+        else { return }
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+        guard let initialTab = composeTab(for: identity) else { return }
+        let presentationID = UUID()
+        inFlightComposeTabPresentations[presentationID] = identity
         beginApplyingTabContext(forTabID: tabID)
         promptViewModel.tokenCountingViewModel.suspendAutomaticRecounts()
         defer {
+            inFlightComposeTabPresentations.removeValue(forKey: presentationID)
             promptViewModel.tokenCountingViewModel.resumeAutomaticRecounts()
             endApplyingTabContext(forTabID: tabID)
         }
@@ -10669,8 +10781,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             await composeTabFastStateDidApplyHandlerForTesting?(tabID)
         #endif
         await Task.yield()
-        guard !Task.isCancelled else { return }
-        guard let refreshedTab = composeTab(with: tabID) else { return }
+        guard !Task.isCancelled, activeWorkspaceID == workspaceID,
+              let refreshedTab = composeTab(for: identity)
+        else { return }
         await applyComposeTabHeavyFileState(refreshedTab)
         guard !Task.isCancelled else { return }
         if performFinalRecount {
@@ -11188,12 +11301,15 @@ class WorkspaceManagerViewModel: ObservableObject {
     func updateComposeTab(_ tab: ComposeTabState, workspaceID: UUID? = nil, markDirty: Bool = true) {
         for workspaceIndex in workspaces.indices where workspaceID == nil || workspaces[workspaceIndex].id == workspaceID {
             if let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tab.id }) {
-                let oldSelection = workspaces[workspaceIndex].composeTabs[tabIndex].selection
+                let editedWorkspaceID = workspaces[workspaceIndex].id
+                guard canPresentComposeTab(workspaceID: editedWorkspaceID, tabID: tab.id) else { return }
+                let previous = workspaces[workspaceIndex].composeTabs[tabIndex]
+                recordUnpublishedComposeTabEdit(tab, replacing: previous, workspaceID: editedWorkspaceID)
                 workspaces[workspaceIndex].composeTabs[tabIndex] = tab
                 recordSelectionRevisionIfChanged(
                     workspaceIndex: workspaceIndex,
                     tabIndex: tabIndex,
-                    oldSelection: oldSelection,
+                    oldSelection: previous.selection,
                     newSelection: tab.selection,
                     reason: "updateComposeTab"
                 )
@@ -11357,7 +11473,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     @MainActor
     @discardableResult
     func updateComposeTabStoredOnly(_ tab: ComposeTabState, inWorkspaceID workspaceID: UUID) -> Bool {
-        guard let workspaceIndex = workspaces.firstIndex(where: { $0.id == workspaceID }),
+        guard canPresentComposeTab(workspaceID: workspaceID, tabID: tab.id),
+              let workspaceIndex = workspaces.firstIndex(where: { $0.id == workspaceID }),
               let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tab.id })
         else { return false }
 
@@ -11377,6 +11494,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         {
             composeTabPresentationPublication = (workspaceID, [tab.id])
         }
+        recordUnpublishedComposeTabEdit(updatedTab, replacing: previous, workspaceID: workspaceID)
         workspaces[workspaceIndex] = replacement
         // Synchronous publication subscribers can reorder or remove either owner.
         // Reacquire both identities; a removed target must not revise its former neighbor.
@@ -11671,6 +11789,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             guard tabChanged || !workspaceCaptureMirrorsMatch(workspace, promptText: snapshot.promptText, promptIDs: snapshot.selectedMetaPromptIDs)
             else { return nil }
             if !tabChanged { snapshot.lastModified = storedTab.lastModified }
+            recordUnpublishedComposeTabEdit(snapshot, replacing: storedTab, workspaceID: workspace.id)
             workspace.composeTabs[tabIndex] = snapshot
             updateWorkspaceState(
                 &workspace,
@@ -11721,7 +11840,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ workspace: WorkspaceModel,
         capturedSnapshot: ComposeTabState?
     ) {
-        let activeTabID = WorkspaceComposeTabSelection.resolve(in: workspace, preserving: promptViewModel.presentedComposeTabSelection)
+        let activeTabID = resolvePresentableComposeTabSelection(in: workspace, preserving: promptViewModel.presentedComposeTabSelection)
         if capturedSnapshot?.id == activeTabID,
            promptViewModel.activeComposeTabID == activeTabID,
            promptViewModel.currentComposeTabs.map(\.id) == workspace.composeTabs.map(\.id),
@@ -13453,6 +13572,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         // A provisional Agent identity belongs to its leased durable save. Publishing
         // this capture separately can resurrect it after that save refuses and rolls back.
+        // A later tab selection must not release this exact editor while its capture is writing.
+        let presentationID = UUID()
+        if let selected = promptViewModel.presentedComposeTabSelection,
+           selected.workspaceID == wsID, selected.tabID == workspaces[index].activeComposeTabID
+        {
+            inFlightComposeTabPresentations[presentationID] = .init(workspaceID: wsID, tabID: selected.tabID)
+        }
+        defer { inFlightComposeTabPresentations.removeValue(forKey: presentationID) }
         let snapshot = captureActiveTabSnapshotForWorkspaceIndex(
             index, source: source, publishWorkingCapture: publishWorkingCapture
         )
@@ -13559,6 +13686,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             let composeTabsBeforeNormalization = upgraded.composeTabs.count
         #endif
         upgraded.normalizeComposeTabInvariants()
+        if !canPresentComposeTab(workspaceID: wsID, tabID: upgraded.activeComposeTabID) {
+            upgraded.activeComposeTabID = resolvePresentableComposeTabSelection(
+                in: upgraded, preserving: promptViewModel.presentedComposeTabSelection
+            )
+        }
         workspaces[index] = upgraded
         #if DEBUG
             restorePerfRecorder.event(

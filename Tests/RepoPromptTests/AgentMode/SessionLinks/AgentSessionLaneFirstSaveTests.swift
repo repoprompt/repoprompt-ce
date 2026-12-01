@@ -431,7 +431,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         }
     }
 
-    func testCanonicalLaneRetirementKeepsLinkWhileWorkspaceHasPresenter() async throws {
+    func testCanonicalLaneRetirementFencesSelectionAndKeepsLinkWhileLaneIsPresented() async throws {
         let previousFullAccess = OverseerGlobalAutoApprove.isEnabled
         OverseerGlobalAutoApprove.isEnabled = { true }
         defer { OverseerGlobalAutoApprove.isEnabled = previousFullAccess }
@@ -443,6 +443,41 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 fixture: fixture, overseer: linked,
                 name: "Presented lane", idempotencyKey: "presented-lane-retirement", omitWorkspaceSelector: true
             )
+            let prompt = fixture.window.promptManager
+            let manager = fixture.window.workspaceManager
+            let presentation = try XCTUnwrap(fixture.window.domainWorkspacePresentationBridgeForTesting)
+            let refreshed = await presentation.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let foreground = try XCTUnwrap(prompt.activeComposeTabID)
+            XCTAssertNotEqual(foreground, lane.tabID)
+            let activity = host.workspaceActivityCoordinator
+            let workspaceID = fixture.workspaceID
+            do {
+                let claim = try XCTUnwrap(activity.claimLaneRetirement(workspaceID: workspaceID))
+                defer { activity.releaseLaneRetirement(workspaceID: workspaceID, claimID: claim) }
+                XCTAssertTrue(activity.fenceLaneRetirementPresentation(workspaceID: workspaceID, tabIDs: [lane.tabID]))
+                XCTAssertTrue(manager.canPresentComposeTab(workspaceID: workspaceID, tabID: foreground))
+                XCTAssertFalse(manager.updateActiveComposeTabSelection(workspaceID: workspaceID, activeComposeTabID: lane.tabID))
+                var saved = try XCTUnwrap(manager.activeWorkspace)
+                saved.activeComposeTabID = lane.tabID
+                XCTAssertNotEqual(manager.resolvePresentableComposeTabSelection(in: saved), lane.tabID)
+                await prompt.switchComposeTab(lane.tabID)
+                XCTAssertEqual(prompt.activeComposeTabID, foreground)
+            }
+            let publishedTab = try XCTUnwrap(manager.modelRoutingTab(workspaceID: workspaceID, tabID: lane.tabID))
+            var pendingTab = publishedTab
+            pendingTab.promptText = "Unpublished lane editor snapshot"
+            XCTAssertTrue(manager.updateStoredComposeTabSnapshot(pendingTab, workspaceID: workspaceID))
+            let pending = await linked.bridge.retireLane(observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID)
+            XCTAssertEqual(pending, .notRetired(sessionID: lane.sessionID, reason: .laneBusy))
+            XCTAssertEqual(manager.modelRoutingTab(workspaceID: workspaceID, tabID: lane.tabID)?.promptText, pendingTab.promptText)
+            let pendingLink = await linked.authority.links(forTarget: lane.sessionID)
+            XCTAssertEqual(pendingLink.items.count, 1)
+            XCTAssertTrue(manager.updateStoredComposeTabSnapshot(publishedTab, workspaceID: workspaceID))
+            XCTAssertTrue(activity.archiveTabsMatchPublishedEdits(workspaceID: workspaceID, tabs: [lane.tabID: publishedTab]))
+
+            await prompt.switchComposeTab(lane.tabID)
+            XCTAssertEqual(prompt.activeComposeTabID, lane.tabID)
             let candidates = host.agentSessionLinkCandidates(forSessionIDs: [lane.sessionID], includeLocation: false)
             let endpoint = try XCTUnwrap(candidates[lane.sessionID]?.first).domainEndpoint
             let command = try XCTUnwrap(host.independentLinkRuntime(for: endpoint)?.admit(endpoint: endpoint))
@@ -461,9 +496,42 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             XCTAssertTrue(canonical.composeTabs.contains { $0.id == lane.tabID && $0.activeAgentSessionID == lane.sessionID })
 
             fixture.window.beginClose()
-            XCTAssertTrue(host.workspaceActivityCoordinator.hasInteractivePresentation(workspaceID: endpoint.workspaceID))
-            await fixture.window.workspaceManager.awaitOwnSavesForWindowClose()
-            XCTAssertFalse(host.workspaceActivityCoordinator.hasInteractivePresentation(workspaceID: endpoint.workspaceID))
+            XCTAssertTrue(activity.hasPresentedComposeTab(workspaceID: workspaceID, tabIDs: [lane.tabID]))
+            await manager.awaitOwnSavesForWindowClose()
+            XCTAssertFalse(activity.hasPresentedComposeTab(workspaceID: workspaceID, tabIDs: [lane.tabID]))
+        }
+    }
+
+    func testClosingForegroundCreatesBlankBeforeAReservedCarrierIsArchived() async throws {
+        try await withFixture { fixture in
+            let workspaceID = fixture.workspaceID
+            let manager = fixture.window.workspaceManager
+            let prompt = fixture.window.promptManager
+            let foreground = try XCTUnwrap(prompt.activeComposeTabID)
+            let original = try XCTUnwrap(manager.activeWorkspace)
+            let reserved = ComposeTabState(name: "Reserved carrier")
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspaceID })
+            manager.workspaces[index].composeTabs.append(reserved)
+            let withReserved = try XCTUnwrap(manager.activeWorkspace)
+            prompt.refreshComposeTabsFromWorkspace(withReserved)
+            let activity = manager.workspaceActivityCoordinator
+            let claim = try XCTUnwrap(activity.claimLaneRetirement(workspaceID: workspaceID))
+            defer { activity.releaseLaneRetirement(workspaceID: workspaceID, claimID: claim) }
+            XCTAssertTrue(activity.fenceLaneRetirementPresentation(workspaceID: workspaceID, tabIDs: [reserved.id]))
+
+            let closed = await prompt.closeComposeTabs(withIDs: [foreground])
+            XCTAssertEqual(closed.removedComposeTabIDs, [foreground])
+            let blank = try XCTUnwrap(prompt.activeComposeTabID)
+            XCTAssertNotEqual(blank, foreground)
+            XCTAssertNotEqual(blank, reserved.id)
+            XCTAssertTrue(manager.activeWorkspace?.composeTabs.contains { $0.id == reserved.id } == true)
+
+            let archived = StashedTab(tab: reserved)
+            manager.projectCommittedLaneArchive(canonical: original, archived: [archived], revision: 1)
+            XCTAssertEqual(manager.activeWorkspace?.composeTabs.map(\.id), [blank])
+            XCTAssertTrue(manager.activeWorkspace?.stashedTabs.contains { $0.tab.id == reserved.id } == true)
+            XCTAssertEqual(prompt.activeComposeTabID, blank)
+            XCTAssertTrue(prompt.promptText.isEmpty)
         }
     }
 

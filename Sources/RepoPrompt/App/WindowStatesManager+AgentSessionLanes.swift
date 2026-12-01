@@ -142,9 +142,15 @@ extension WindowStatesManager {
 
     private func canonicalLaneRetirement(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLaneRetirement? {
         independentLinkRuntime(for: endpoint).flatMap { runtime in
-            AgentSessionLaneRetirement(runtime: runtime, endpoint: endpoint) { [workspaceActivityCoordinator] in
-                !workspaceActivityCoordinator.hasInteractivePresentation(workspaceID: endpoint.workspaceID)
-            }
+            AgentSessionLaneRetirement(
+                runtime: runtime, endpoint: endpoint,
+                reservePresentation: { [workspaceActivityCoordinator] tabIDs in
+                    workspaceActivityCoordinator.fenceLaneRetirementPresentation(workspaceID: endpoint.workspaceID, tabIDs: tabIDs)
+                },
+                editorsMatch: { [workspaceActivityCoordinator] tabs in
+                    workspaceActivityCoordinator.archiveTabsMatchPublishedEdits(workspaceID: endpoint.workspaceID, tabs: tabs)
+                }
+            )
         }
     }
 
@@ -171,7 +177,9 @@ extension WindowStatesManager {
 
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
         if let retirement = canonicalLaneRetirement(for: endpoint) {
-            guard retirement.isReady else { return nil }
+            guard retirement.isReady, !workspaceActivityCoordinator.hasPresentedComposeTab(
+                workspaceID: endpoint.workspaceID, tabIDs: [endpoint.tabID]
+            ) else { return nil }
             return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
         }
         guard !isTerminating,

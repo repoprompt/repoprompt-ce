@@ -2858,17 +2858,21 @@ class PromptViewModel: ObservableObject {
     /// Install an explicit activation, including the saved selection when entering a workspace.
     @MainActor
     func loadComposeTabsFromWorkspace(_ workspace: WorkspaceModel, syncPromptText: Bool = false) {
-        let tabID = WorkspaceComposeTabSelection.resolve(in: workspace)
+        let tabID = if let workspaceManager {
+            workspaceManager.resolvePresentableComposeTabSelection(in: workspace)
+        } else {
+            WorkspaceComposeTabSelection.resolve(in: workspace)
+        }
         applyComposeTabPresentation(workspace, tabID: tabID, syncPromptTextFor: syncPromptText ? tabID : nil)
     }
 
     /// Reconcile a background change with the selection of the currently presented workspace.
     @MainActor
     func refreshComposeTabsFromWorkspace(_ workspace: WorkspaceModel, syncPromptTextFor tabID: UUID? = nil) {
-        guard workspaceManager?.activeWorkspaceID == workspace.id,
+        guard let workspaceManager, workspaceManager.activeWorkspaceID == workspace.id,
               sidebarWorkspaceSnapshot?.workspaceID == workspace.id
         else { return }
-        let selected = WorkspaceComposeTabSelection.resolve(in: workspace, preserving: presentedComposeTabSelection)
+        let selected = workspaceManager.resolvePresentableComposeTabSelection(in: workspace, preserving: presentedComposeTabSelection)
         applyComposeTabPresentation(workspace, tabID: selected, syncPromptTextFor: tabID)
     }
 
@@ -2934,7 +2938,16 @@ class PromptViewModel: ObservableObject {
         _ removal: ProvisionalAgentAdmissionProjectionRemoval
     ) {
         currentComposeTabs = removal.composeTabs
-        activeComposeTabID = removal.activeComposeTabID
+        if let workspaceManager,
+           let workspaceID = removal.sidebarWorkspaceSnapshot?.workspaceID ?? workspaceManager.activeWorkspaceID,
+           !workspaceManager.canPresentComposeTab(workspaceID: workspaceID, tabID: removal.activeComposeTabID)
+        {
+            activeComposeTabID = removal.composeTabs.first {
+                workspaceManager.canPresentComposeTab(workspaceID: workspaceID, tabID: $0.id)
+            }?.id
+        } else {
+            activeComposeTabID = removal.activeComposeTabID
+        }
         dirtyTabIDs = removal.dirtyTabIDs
         sidebarWorkspaceSnapshot = removal.sidebarWorkspaceSnapshot
     }
@@ -3656,14 +3669,19 @@ class PromptViewModel: ObservableObject {
 
         manager.workspaces[index].composeTabs = plan.composeTabs
         manager.workspaces[index].stashedTabs = plan.stashedTabs
-        manager.workspaces[index].activeComposeTabID = plan.activeComposeTabID
+        if manager.canPresentComposeTab(workspaceID: plan.workspaceID, tabID: plan.activeComposeTabID) {
+            manager.workspaces[index].activeComposeTabID = plan.activeComposeTabID
+        } else {
+            manager.workspaces[index].activeComposeTabID = manager.resolvePresentableComposeTabSelection(in: manager.workspaces[index])
+        }
 
         let restorationTab: ComposeTabState?
         switch plan.restorationAction {
         case .preserveCurrentForeground:
             restorationTab = nil
-        case let .restoreOpenTab(tabID), let .selectOpenFallback(tabID):
-            restorationTab = plan.composeTabs.first(where: { $0.id == tabID })
+        case .restoreOpenTab, .selectOpenFallback:
+            let selected = manager.workspaces[index].activeComposeTabID
+            restorationTab = plan.composeTabs.first(where: { $0.id == selected })
         case .createBlankReplacement:
             let replacement = ComposeTabState(id: plan.replacementTabID)
             manager.workspaces[index].composeTabs = [replacement]
@@ -3741,6 +3759,7 @@ class PromptViewModel: ObservableObject {
         guard
             let manager = workspaceManager,
             let workspace = manager.activeWorkspace,
+            manager.canPresentComposeTab(workspaceID: workspace.id, tabID: id),
             let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id }),
             manager.workspaces[index].composeTabs.contains(where: { $0.id == id })
         else { return }
@@ -4153,7 +4172,9 @@ class PromptViewModel: ObservableObject {
         }
 
         // Required persistence must succeed before any runtime teardown or projection mutation.
-        guard mutationContextIsCurrent() else {
+        guard mutationContextIsCurrent(),
+              tabsBeingClosed.allSatisfy({ manager.canPresentComposeTab(workspaceID: workspace.id, tabID: $0) })
+        else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed before preflight.")
         }
         switch await runComposeTabsRemovalPreflight(
@@ -4206,7 +4227,9 @@ class PromptViewModel: ObservableObject {
         tabsBeforeClose = tabs
         originalCount = tabs.count
         let freshTargets = resolvedIDs.intersection(Set(tabs.map(\.id)))
-        guard freshTargets == tabsBeingClosed else {
+        guard freshTargets == tabsBeingClosed,
+              freshTargets.allSatisfy({ manager.canPresentComposeTab(workspaceID: workspace.id, tabID: $0) })
+        else {
             return rejection(
                 .mutationContextChanged,
                 message: "The active tab targets changed during preflight."
@@ -4283,8 +4306,11 @@ class PromptViewModel: ObservableObject {
               published.workspace.composeTabs == tabs, published.workspace.stashedTabs == stashedTabs,
               published.workspace.activeComposeTabID == previousActiveID
         else { return supersededContinuation() }
-        if tabs.isEmpty {
-            await appendReplacementBlankComposeTabIfNeeded(manager: manager, workspaceIndex: published.index)
+        let presentableTabs = tabs.filter { manager.canPresentComposeTab(workspaceID: workspace.id, tabID: $0.id) }
+        if presentableTabs.isEmpty,
+           let blankTab = appendStoredReplacementBlankComposeTabIfNeeded(manager: manager, workspaceIndex: published.index)
+        {
+            await applyReplacementBlankComposeTab(blankTab, manager: manager, workspaceID: workspace.id)
             guard let current = currentRemovalOwner() else { return supersededContinuation() }
             loadComposeTabsFromWorkspace(current.workspace)
             onProjectionRemovalCommitted?(tabsBeingClosed)
@@ -4315,16 +4341,16 @@ class PromptViewModel: ObservableObject {
         }
 
         var newActiveID = previousActiveID
-        if let preferred = preferredActiveID, tabs.contains(where: { $0.id == preferred }) {
+        if let preferred = preferredActiveID, presentableTabs.contains(where: { $0.id == preferred }) {
             newActiveID = preferred
         } else if let previousActiveID, resolvedIDs.contains(previousActiveID) {
-            if let fallbackActiveID, tabs.contains(where: { $0.id == fallbackActiveID }) {
+            if let fallbackActiveID, presentableTabs.contains(where: { $0.id == fallbackActiveID }) {
                 newActiveID = fallbackActiveID
             } else {
-                newActiveID = tabs.last?.id ?? tabs.first?.id
+                newActiveID = presentableTabs.last?.id
             }
         } else if newActiveID == nil {
-            newActiveID = tabs.first?.id
+            newActiveID = presentableTabs.first?.id
         }
 
         if newActiveID != previousActiveID,
@@ -4417,16 +4443,17 @@ class PromptViewModel: ObservableObject {
         manager: WorkspaceManagerViewModel,
         workspaceIndex: Int
     ) -> ComposeTabState? {
-        guard manager.workspaces[workspaceIndex].composeTabs.isEmpty else { return nil }
+        let workspace = manager.workspaces[workspaceIndex]
+        guard !workspace.composeTabs.contains(where: { manager.canPresentComposeTab(workspaceID: workspace.id, tabID: $0.id) })
+        else { return nil }
         guard let blankTab = makeComposeTab(
             for: .blank,
             explicitName: nil,
             workspaceIndex: workspaceIndex,
             manager: manager
         ) else { return nil }
-        let workspace = manager.workspaces[workspaceIndex]
         guard manager.replaceComposeTabCarriers(
-            workspaceID: workspace.id, composeTabs: [blankTab], stashedTabs: workspace.stashedTabs
+            workspaceID: workspace.id, composeTabs: workspace.composeTabs + [blankTab], stashedTabs: workspace.stashedTabs
         ), manager.activeWorkspaceID == workspace.id,
         manager.modelRoutingTab(workspaceID: workspace.id, tabID: blankTab.id) == blankTab,
         manager.updateActiveComposeTabSelection(workspaceID: workspace.id, activeComposeTabID: blankTab.id),
@@ -4437,19 +4464,12 @@ class PromptViewModel: ObservableObject {
         return blankTab
     }
 
-    @discardableResult
     @MainActor
-    private func appendReplacementBlankComposeTabIfNeeded(
+    private func applyReplacementBlankComposeTab(
+        _ blankTab: ComposeTabState,
         manager: WorkspaceManagerViewModel,
-        workspaceIndex: Int,
-        applyLiveContext: Bool = true
-    ) async -> ComposeTabState? {
-        let workspaceID = manager.workspaces[workspaceIndex].id
-        guard let blankTab = appendStoredReplacementBlankComposeTabIfNeeded(
-            manager: manager,
-            workspaceIndex: workspaceIndex
-        ) else { return nil }
-        guard applyLiveContext else { return blankTab }
+        workspaceID: UUID
+    ) async {
         await withComposeTabActivationSnapshotSuspended(targetTabID: blankTab.id, manager: manager) {
             guard manager.activeWorkspaceID == workspaceID,
                   manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace.activeComposeTabID == blankTab.id,
@@ -4464,7 +4484,6 @@ class PromptViewModel: ObservableObject {
                 await manager.applyComposeTabState(blankTab)
             }
         }
-        return blankTab
     }
 
     /// Deletes git diff snapshots associated with closing tabs (fire-and-forget to avoid UI blocking).
@@ -4826,23 +4845,18 @@ class PromptViewModel: ObservableObject {
               let workspace = manager.activeWorkspace,
               workspace.id == workspaceID,
               let index = manager.workspaces.firstIndex(where: { $0.id == workspaceID }),
-              Set(orderedTabIDs).count == orderedTabIDs.count
+              Set(orderedTabIDs).count == orderedTabIDs.count,
+              orderedTabIDs.allSatisfy({ manager.canPresentComposeTab(workspaceID: workspaceID, tabID: $0) })
         else { return false }
 
         let rankByTabID = Dictionary(uniqueKeysWithValues: orderedTabIDs.enumerated().map { ($0.element, $0.offset) })
         let pinnedIDs = Set(manager.workspaces[index].composeTabs.filter(\.isPinned).map(\.id))
         guard Set(orderedTabIDs).isSubset(of: pinnedIDs) else { return false }
 
-        var changed = false
-        for tabIndex in manager.workspaces[index].composeTabs.indices {
-            let tabID = manager.workspaces[index].composeTabs[tabIndex].id
-            guard let rank = rankByTabID[tabID] else { continue }
-            if manager.workspaces[index].composeTabs[tabIndex].pinnedOrder != rank {
-                manager.workspaces[index].composeTabs[tabIndex].pinnedOrder = rank
-                changed = true
-            }
+        let changed = manager.updateComposeTabPresentation(workspaceID: workspaceID, tabIDs: Set(orderedTabIDs)) { id, tab in
+            tab.pinnedOrder = rankByTabID[id]
         }
-        guard changed else { return true }
+        guard !changed.isEmpty else { return true }
         refreshComposeTabsFromWorkspace(manager.workspaces[index])
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
@@ -4899,13 +4913,17 @@ class PromptViewModel: ObservableObject {
         let activeTabID = manager.workspaces[workspaceIndex].activeComposeTabID ?? manager.workspaces[workspaceIndex].composeTabs.first?.id
         guard
             let tabID = activeTabID,
+            manager.canPresentComposeTab(workspaceID: workspace.id, tabID: tabID),
             let tabIndex = manager.workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tabID })
         else { return }
 
-        guard manager.workspaces[workspaceIndex].composeTabs[tabIndex].contextOverrides != overrides else { return }
-
-        manager.workspaces[workspaceIndex].composeTabs[tabIndex].contextOverrides = overrides
-        manager.workspaces[workspaceIndex].dateModified = Date()
+        var tab = manager.workspaces[workspaceIndex].composeTabs[tabIndex]
+        guard tab.contextOverrides != overrides else { return }
+        tab.contextOverrides = overrides
+        guard manager.updateStoredComposeTabSnapshot(tab, workspaceID: workspace.id),
+              let current = manager.composeTabCarrierWorkspace(workspaceID: workspace.id)
+        else { return }
+        manager.workspaces[current.index].dateModified = Date()
         manager.markWorkspaceDirty()
     }
 

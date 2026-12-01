@@ -2984,19 +2984,18 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         _ = try await store.loadRoot(path: peer.path)
         let root = try await store.loadRoot(path: owner.path)
         let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: owner)
-        // The file service can publish its synthetic add before the post-write hook replaces the file.
-        // Disconnect the change stream so this test exercises the export's explicit materialization.
-        await store.stopWatchingRoot(id: root.id)
-        let watcherIsActive = try await store.rootWatcherIsActiveForTesting(rootID: root.id)
-        XCTAssertFalse(watcherIsActive)
         let relativePath = "reports/export.md"
         let target = owner.appendingPathComponent(relativePath)
-        let saved = owner.appendingPathComponent("saved.md")
-        // A file replaced by a symlink after the write is excluded from catalog materialization.
-        await store.setCreateFilePostDiskWriteHandlerForTesting { _, _ in
+        let saved = peer.appendingPathComponent("saved.md")
+        await store.setCreateFilePostDiskWriteHandlerForTesting { writtenRootID, _ in
+            // Drain any synthetic add before moving the regular file, then reconcile its removal.
+            await store.stopWatchingRoot(id: writtenRootID)
             try FileManager.default.moveItem(at: target, to: saved)
+            await store.reconcileLoadedRootCatalogWithDisk(rootID: writtenRootID)
+            // The replacement points outside the admitted root and cannot be cataloged there.
             try FileManager.default.createSymbolicLink(at: target, withDestinationURL: saved)
         }
+        addTeardownBlock { await store.setCreateFilePostDiskWriteHandlerForTesting(nil) }
 
         let destination = try await server.writePromptExportFile(path: relativePath, content: "export", mutationRootMappings: [])
         XCTAssertEqual(destination.rootID, root.id)
@@ -3005,6 +3004,10 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "export")
         let file = await store.file(rootID: root.id, relativePath: relativePath)
         XCTAssertNil(file)
+        let watcherIsActive = try await store.rootWatcherIsActiveForTesting(rootID: root.id)
+        XCTAssertFalse(watcherIsActive)
+        let ingress = await store.publisherIngressDebugSnapshotForTesting(rootID: root.id)
+        XCTAssertFalse(ingress.isOpen)
     }
 
     @MainActor
