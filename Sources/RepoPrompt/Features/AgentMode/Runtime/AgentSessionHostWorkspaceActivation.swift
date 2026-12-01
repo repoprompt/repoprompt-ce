@@ -46,6 +46,52 @@ final class AgentSessionHostWorkspaceActivation {
     private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
 
+    /// Display data belongs to this activation, not to whichever window presents it now.
+    /// Seed once from canonical metadata and apply point updates at workspace publication.
+    private struct OversightTabTitle: Equatable {
+        let sessionID: UUID?
+        let name: String
+    }
+
+    private var oversightTabTitles: [UUID: OversightTabTitle] = [:]
+
+    func oversightTitle(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> String? {
+        guard let title = oversightTabTitles[endpoint.tabID], title.sessionID == endpoint.sessionID else { return nil }
+        return title.name
+    }
+
+    private(set) var oversightPrimaryRoot: String?
+    private(set) var oversightWorkspaceName: String?
+    private var oversightWorkingRevision: UInt64?
+
+    /// Accepts committed metadata only. An unsaved edit or a lagging presenter's copy cannot
+    /// replace the name used in a newly dispatched Lane update.
+    func acceptOversightMetadata(_ snapshot: DomainWorkspaceSnapshot) -> (tabs: Set<UUID>, locationInputsChanged: Bool) {
+        let metadata = snapshot.document.metadata
+        let revision = snapshot.revisions.workingRevision
+        guard metadata.workspaceID == key.owner.workspaceID, snapshot.health != .removed,
+              oversightWorkingRevision.map({ $0 < revision }) ?? true else { return ([], false) }
+        oversightWorkingRevision = revision
+        let oldName = oversightWorkspaceName
+        let oldRoot = oversightPrimaryRoot
+        oversightWorkspaceName = metadata.name
+        oversightPrimaryRoot = metadata.canonicalLoadableRepoPaths.first
+        var tabs = Set<UUID>()
+        if savedTarget == nil {
+            for context in metadata.contexts {
+                let tabID = context.identity.contextID
+                if let session = hostBinding?.scope?.sessions[tabID],
+                   session.activeAgentSessionID != context.activeAgentSessionID { continue }
+                let title = OversightTabTitle(
+                    sessionID: context.activeAgentSessionID,
+                    name: AgentSessionRestoreSupport.normalizedSessionTitle(context.name)
+                )
+                if oversightTabTitles.updateValue(title, forKey: tabID) != title { tabs.insert(tabID) }
+            }
+        }
+        return (tabs, oldName != oversightWorkspaceName || oldRoot != oversightPrimaryRoot)
+    }
+
     var catalogFileLease: AgentHostWorkspaceResources.Lease? {
         guard let workspaceLease, workspaceLease.fileAccess.permitsWorkspaceFiles else { return nil }
         return workspaceLease
@@ -249,6 +295,7 @@ final class AgentSessionHostWorkspaceActivation {
             await lease.release()
             throw AgentHostWorkspaceResources.Failure.contextChanged
         }
+        _ = acceptOversightMetadata(current)
         workspaceLease = lease
         return lease
     }

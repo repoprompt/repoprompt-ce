@@ -48,7 +48,8 @@ extension AgentWorktreeIndicator {
         resolvedIdentity: WorktreeVisualIdentity,
         isAvailable: Bool
     ) -> AgentWorktreeIndicator {
-        AgentWorktreeIndicator(
+        let rawLabel = AgentWorktreeLabelFormatter.rawLabel(for: summary, resolvedIdentity: resolvedIdentity)
+        return AgentWorktreeIndicator(
             bindingID: summary.id,
             repositoryID: summary.repositoryID,
             worktreeID: summary.worktreeID,
@@ -57,8 +58,8 @@ extension AgentWorktreeIndicator {
             worktreeRootPath: summary.worktreeRootPath,
             worktreeName: summary.worktreeName,
             branch: summary.branch,
-            label: resolvedDisplayLabel(for: summary, resolvedIdentity: resolvedIdentity),
-            rawLabel: resolvedRawLabel(for: summary, resolvedIdentity: resolvedIdentity),
+            label: AgentWorktreeLabelFormatter.displayLabel(rawLabel),
+            rawLabel: rawLabel,
             colorHex: resolvedColorHex(for: summary, resolvedIdentity: resolvedIdentity),
             iconName: resolvedIdentity.iconName,
             markerStyle: resolvedIdentity.markerStyle,
@@ -92,39 +93,6 @@ extension AgentWorktreeIndicator {
         return scalars.dropFirst().allSatisfy { scalar in
             (48 ... 57).contains(scalar.value) || (65 ... 70).contains(scalar.value)
         }
-    }
-
-    private static func resolvedDisplayLabel(
-        for summary: AgentSessionWorktreeBindingSummary,
-        resolvedIdentity: WorktreeVisualIdentity
-    ) -> String {
-        let rawLabel = resolvedRawLabel(for: summary, resolvedIdentity: resolvedIdentity)
-        return GitWorktreeDisplayLabelHumanizer.displayLabel(for: rawLabel) ?? rawLabel
-    }
-
-    private static func resolvedRawLabel(
-        for summary: AgentSessionWorktreeBindingSummary,
-        resolvedIdentity: WorktreeVisualIdentity
-    ) -> String {
-        let candidates = [
-            summary.visualLabel,
-            resolvedIdentity.label,
-            summary.worktreeName,
-            summary.branch
-        ]
-        for candidate in candidates {
-            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !trimmed.isEmpty
-            {
-                return trimmed
-            }
-        }
-        let worktreeID = summary.worktreeID.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !worktreeID.isEmpty {
-            // Durable IDs look like `wt_<hash>`; keep a short, stable tail.
-            return String(worktreeID.suffix(8))
-        }
-        return "worktree"
     }
 }
 

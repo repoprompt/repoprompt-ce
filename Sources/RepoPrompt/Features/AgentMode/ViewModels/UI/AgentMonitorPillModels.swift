@@ -867,35 +867,6 @@ enum AgentMonitorActivityFormatter {
 
 // MARK: - Location and detail line
 
-/// Resolves the **UI-only** execution-location label carried by one oversight row.
-///
-/// A session bound to a worktree on its primary root names that worktree. A session with no
-/// primary-root worktree binding — including one bound only to a secondary root — produces no
-/// indicator at all, and an empty slot in the detail line is indistinguishable from "location
-/// unknown" — which is the exact question this popover exists to answer for a user working across
-/// many windows. It therefore falls back to the workspace name
-/// qualified with `(main)`: the workspace name is what distinguishes rows across windows and
-/// workspaces, and the qualifier keeps it from reading as a worktree that does not exist.
-///
-/// Resolved in the endpoint's **own** window, so a row describing another window names that window's
-/// workspace rather than the viewer's. Like every other location value on this surface it is UI only
-/// and never enters an agent-facing snapshot, inventory, or prompt.
-enum AgentMonitorLocationLabelFormatter {
-    static func label(worktreeLabel: String?, workspaceName: String?) -> String {
-        if let worktree = worktreeLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !worktree.isEmpty
-        {
-            return worktree
-        }
-        guard let workspace = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !workspace.isEmpty
-        else {
-            return "main"
-        }
-        return "\(workspace) (main)"
-    }
-}
-
 /// Builds supporting preview, inbound, and non-layout detail lines.
 ///
 /// The outbound dashboard now promotes location to its primary line and uses

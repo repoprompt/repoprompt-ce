@@ -327,12 +327,9 @@ extension AgentModeViewModel {
             ),
             displayName: tabName,
             providerDisplayName: providerDisplayName,
-            // Resolved here, in the endpoint's own window, because only this window knows both its
-            // worktree bindings and its workspace. UI only; never enters an agent-facing payload.
-            locationLabel: includeLocation ? AgentMonitorLocationLabelFormatter.label(
-                worktreeLabel: primaryExecutionWorktreeIndicator(forTabID: identity.tabID)?.label,
-                workspaceName: workspaceManager?.workspace(withID: identity.workspaceID)?.name
-            ) : nil,
+            // The independent writer owns this label when present; the legacy window adapter
+            // supplies it otherwise. UI only; never enters an agent-facing payload.
+            locationLabel: includeLocation ? oversightLocationLabel(for: session, workspaceID: identity.workspaceID) : nil,
             // Qualified here, in the endpoint's own window, against the binding state read in this
             // same MainActor pass. A proof left over from a superseded binding degrades to pending
             // rather than travelling on the candidate as authoritative.
@@ -350,13 +347,15 @@ extension AgentModeViewModel {
     /// answers "would any Oversee row render differently?" rather than "did some worktree field
     /// change?". A color, icon, or head-only edit therefore compares equal and repaints nothing.
     func agentSessionLinkLocationProjection(forTabID tabID: UUID) -> AgentSessionLinkLocationProjection? {
-        guard let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) else { return nil }
-        return AgentSessionLinkLocationProjection(
-            endpoint: endpoint,
-            label: AgentMonitorLocationLabelFormatter.label(
-                worktreeLabel: primaryExecutionWorktreeIndicator(forTabID: tabID)?.label,
-                workspaceName: workspaceManager?.workspace(withID: endpoint.workspaceID)?.name
-            )
+        guard let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
+              let session = sessions[tabID] else { return nil }
+        return AgentSessionLinkLocationProjection(endpoint: endpoint, label: oversightLocationLabel(for: session, workspaceID: endpoint.workspaceID))
+    }
+
+    private func oversightLocationLabel(for session: TabSession, workspaceID: UUID) -> String {
+        linkExecutionRuntime.canonicalOversightLocationLabel(for: session) ?? AgentMonitorLocationLabelFormatter.label(
+            worktreeLabel: primaryExecutionWorktreeIndicator(forTabID: session.tabID)?.label,
+            workspaceName: workspaceManager?.workspace(withID: workspaceID)?.name
         )
     }
 
