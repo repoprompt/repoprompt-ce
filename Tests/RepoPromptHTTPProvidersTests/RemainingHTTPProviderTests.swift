@@ -260,6 +260,245 @@ final class RemainingHTTPKeepaliveTests: XCTestCase {
     }
 }
 
+/// Manual (non-SDK) Custom path: in-band SSE errors, no replay after output, and
+/// count-only diagnostics when the body ends without `[DONE]` or a finish reason.
+final class CustomOpenAIStreamFailureTests: XCTestCase {
+    private static let partial = #"data: {"choices":[{"delta":{"content":"partial"},"index":0,"finish_reason":null}]}"# + "\n\n"
+
+    func testInBandErrorAfterContentFailsWithoutReplayingTheRequest() async throws {
+        // Transient errors: they would be retried before content, never after it.
+        let tails = [
+            ("error event", "event: error\n" + #"data: {"message":"proxy failed","type":"server_error"}"#),
+            ("error string", #"data: {"error":"proxy failed","code":503}"#),
+            ("error object", #"data: {"error":{"message":"proxy failed","type":"upstream_error","code":"502"}}"#)
+        ]
+        for (label, tail) in tails {
+            let fixture = RemainingWireFixture { _, _ in (200, Self.partial + tail + "\n\n") }
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(Self.provider(fixture) { _ in XCTFail("\(label): must not retry after content") })
+
+            XCTAssertEqual(events.filter { $0.type == "content" }.compactMap(\.text), ["partial"], label)
+            XCTAssertFalse(events.contains { $0.type == "message_stop" }, label)
+            let message = try XCTUnwrap(error as? CustomOpenAIProviderError, label).errorMessage
+            XCTAssertTrue(message.hasPrefix("proxy failed"), "\(label): \(message)")
+            XCTAssertEqual(fixture.requests.count, 1, label)
+        }
+    }
+
+    func testRetryableInBandErrorBeforeAnyContentStillRetries() async {
+        let fixture = RemainingWireFixture { index, _ in
+            index == 0
+                ? (200, #"data: {"error":{"message":"busy","type":"overloaded_error"}}"# + "\n\n")
+                : (200, #"data: {"choices":[{"delta":{"content":"answer"},"index":0,"finish_reason":"stop"}]}"# + "\n\n")
+        }
+        defer { fixture.dispose() }
+        let sleeps = RemainingRetrySleeps()
+        let (events, error) = await Self.collect(Self.provider(fixture) { sleeps.record($0) })
+
+        XCTAssertNil(error)
+        let semantic = events.filter { $0.type != AIStreamResult.transportActivityType }
+        XCTAssertEqual(semantic.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(semantic.first?.text, "answer")
+        XCTAssertEqual(fixture.requests.count, 2)
+        XCTAssertEqual(sleeps.values, [1])
+    }
+
+    func testEndOfFileWithoutCompletionMarkerReportsDiagnostics() async throws {
+        let commentsOnly = ": keep-alive\n\n: keep-alive\n\n"
+        let cases = [("comments only", commentsOnly, false), ("content then EOF", Self.partial, true)]
+        for (label, body, receivedContent) in cases {
+            let fixture = RemainingWireFixture { _, _ in (200, body) }
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(Self.provider(fixture) { _ in XCTFail("\(label): EOF is not retried") })
+
+            XCTAssertNil(error, label)
+            XCTAssertFalse(events.contains { $0.type == "message_stop" }, label)
+            XCTAssertEqual(events.last?.type, AIStreamResult.streamEndDiagnosticsType, label)
+            let diagnostics = try XCTUnwrap(events.last?.streamEndDiagnostics, label)
+            XCTAssertEqual(diagnostics.receivedContent, receivedContent, label)
+            XCTAssertEqual(diagnostics.receivedOnlyKeepalives, !receivedContent, label)
+            XCTAssertFalse(diagnostics.sawFinishReason, label)
+            XCTAssertFalse(diagnostics.sawDoneMarker, label)
+            XCTAssertEqual(diagnostics.byteCount, body.utf8.count, label)
+            XCTAssertEqual(fixture.requests.count, 1, label)
+        }
+    }
+
+    func testSSEFieldsWithoutASpaceAfterTheColonAreParsed() async {
+        let content = #"data:{"choices":[{"delta":{"content":"partial"},"index":0,"finish_reason":null}]}"# + "\n\n"
+        let completes = RemainingWireFixture { _, _ in (200, content + "data:[DONE]\n\n") }
+        defer { completes.dispose() }
+        let (events, error) = await Self.collect(Self.provider(completes) { _ in XCTFail("must not retry") })
+        XCTAssertNil(error)
+        XCTAssertEqual(events.filter { $0.type != AIStreamResult.transportActivityType }.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(events.first { $0.type == "content" }?.text, "partial")
+
+        for (label, tail) in [("data error", #"data:{"error":"proxy failed"}"#), ("event error", "event:error\n" + #"data:{"message":"proxy failed"}"#)] {
+            let fails = RemainingWireFixture { _, _ in (200, content + tail + "\n\n") }
+            defer { fails.dispose() }
+            let (failedEvents, failure) = await Self.collect(Self.provider(fails) { _ in XCTFail("\(label): must not retry after content") })
+            XCTAssertFalse(failedEvents.contains { $0.type == "message_stop" }, label)
+            guard case let .requestFailed(_, message) = failure as? CustomOpenAIProviderError else {
+                XCTFail("\(label): unexpected error \(String(describing: failure))")
+                continue
+            }
+            XCTAssertEqual(message, "proxy failed", label)
+            XCTAssertEqual(fails.requests.count, 1, label)
+        }
+    }
+
+    func testOnlyTransientInBandErrorsAreRetriedBeforeContent() async {
+        let permanent = [
+            #"{"error":{"message":"bad key","type":"authentication_error"}}"#,
+            #"{"error":{"message":"denied","code":401}}"#,
+            #"{"error":{"message":"too long","type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+            #"{"error":{"message":"no credit","type":"insufficient_quota","code":429}}"#,
+            #"{"error":{"message":"missing","code":"404"}}"#,
+            #"{"error":{"unexpected":true}}"#
+        ]
+        let transient = [
+            #"{"error":{"message":"busy","code":503}}"#,
+            #"{"error":{"message":"busy","type":"overloaded_error"}}"#,
+            #"{"error":{"message":"slow down","type":"rate_limit_error"}}"#,
+            #"{"error":{"message":"gateway","status":"502"}}"#,
+            #"{"error":{"message":"boom","code":"500"}}"#
+        ]
+        for (payloads, expectedRequests, expectedSleeps) in [(permanent, 1, [TimeInterval]()), (transient, 3, [1, 2])] {
+            for payload in payloads {
+                let fixture = RemainingWireFixture { _, _ in (200, "data: \(payload)\n\n") }
+                defer { fixture.dispose() }
+                let sleeps = RemainingRetrySleeps()
+                let (events, error) = await Self.collect(Self.provider(fixture) { sleeps.record($0) })
+                XCTAssertNotNil(error as? CustomOpenAIProviderError, payload)
+                XCTAssertFalse(events.contains { $0.type == "content" || $0.type == "message_stop" }, payload)
+                XCTAssertEqual(fixture.requests.count, expectedRequests, payload)
+                XCTAssertEqual(sleeps.values, expectedSleeps, payload)
+            }
+        }
+    }
+
+    func testBlankLineEndsAnErrorEventBeforeTheNextEvent() async {
+        let body = "event: error\n\n"
+            + #"data: {"choices":[{"delta":{"content":"answer"},"index":0,"finish_reason":null}]}"# + "\n\n"
+            + "data: [DONE]\n\n"
+        let fixture = RemainingWireFixture { _, _ in (200, body) }
+        defer { fixture.dispose() }
+        let (events, error) = await Self.collect(Self.provider(fixture) { _ in XCTFail("must not retry") })
+        XCTAssertNil(error)
+        XCTAssertEqual(events.filter { $0.type != AIStreamResult.transportActivityType }.map(\.type), ["content", "message_stop"])
+        XCTAssertEqual(events.first { $0.type == "content" }?.text, "answer")
+    }
+
+    func testInBandErrorMessageUsesOnlyAllowlistedFields() async throws {
+        let hostile = #"{"error":{"message":"denied","type":"permission_error","prompt":"SECRET-PROMPT","#
+            + #""headers":{"Authorization":"Bearer sk-SECRET"},"code":{"echo":"SECRET-CODE"}}}"#
+        let fixture = RemainingWireFixture { _, _ in (200, "data: \(hostile)\n\n") }
+        defer { fixture.dispose() }
+        let (_, error) = await Self.collect(Self.provider(fixture) { _ in XCTFail("permanent errors are not retried") })
+        let providerError = try XCTUnwrap(error as? CustomOpenAIProviderError)
+        XCTAssertEqual(providerError.errorMessage, "denied. Type: permission_error")
+        XCTAssertFalse(providerError.friendlyErrorString.contains("SECRET"))
+        XCTAssertFalse(String(describing: providerError).contains("SECRET"))
+    }
+
+    func testDiagnosticsDistinguishNonSSEAndUndecodableBodiesFromKeepalives() async throws {
+        let cases: [(label: String, body: String, prefix: String, unrecognized: Int, undecodable: Int)] = [
+            ("JSON body", #"{"id":"x","choices":[{"message":{"content":"SECRET-ANSWER"}}]}"#, "received no SSE events for ", 1, 0),
+            ("undecodable data", "data: not json\n\n", "received no content in ", 0, 1)
+        ]
+        for testCase in cases {
+            let fixture = RemainingWireFixture { _, _ in (200, testCase.body) }
+            defer { fixture.dispose() }
+            let (events, error) = await Self.collect(Self.provider(fixture) { _ in XCTFail("EOF is not retried") })
+            XCTAssertNil(error, testCase.label)
+            let diagnostics = try XCTUnwrap(events.last?.streamEndDiagnostics, testCase.label)
+            XCTAssertFalse(diagnostics.receivedOnlyKeepalives, testCase.label)
+            XCTAssertEqual(diagnostics.unrecognizedLineCount, testCase.unrecognized, testCase.label)
+            XCTAssertEqual(diagnostics.undecodableEventCount, testCase.undecodable, testCase.label)
+            XCTAssertTrue(diagnostics.summary.hasPrefix(testCase.prefix), "\(testCase.label): \(diagnostics.summary)")
+            XCTAssertFalse(diagnostics.summary.contains("SECRET"), testCase.label)
+        }
+    }
+
+    private static func provider(
+        _ fixture: RemainingWireFixture,
+        retrySleep: @escaping @Sendable (TimeInterval) async throws -> Void
+    ) -> CustomOpenAIProvider {
+        CustomOpenAIProvider(
+            host: RemainingHTTPTestHost(),
+            retrySleep: retrySleep,
+            baseURL: fixture.url.absoluteString,
+            apiKey: "fixture-key",
+            defaultModel: "fixture",
+            streamingHttpClient: DefaultHTTPClient(configuration: fixture.configuration())
+        )
+    }
+
+    private static func collect(_ provider: CustomOpenAIProvider) async -> ([AIStreamResult], Error?) {
+        var events: [AIStreamResult] = []
+        do {
+            let stream = try await provider.streamMessage(
+                AIMessage(systemPrompt: "system", userMessage: "question"),
+                model: .customProvider(name: "fixture", provider: "fixture", model: "fixture"),
+                maxTokens: nil
+            )
+            for try await event in stream {
+                events.append(event)
+            }
+            return (events, nil)
+        } catch {
+            return (events, error)
+        }
+    }
+}
+
+final class ProviderInBandStreamErrorTests: XCTestCase {
+    func testMessageIsBuiltFromSanitizedAllowlistedFieldsOnly() {
+        let cases: [(payload: String, isErrorEvent: Bool, detail: String)] = [
+            (
+                #"{"error":{"message":"denied","type":"permission_error","code":403,"param":"model","prompt":"SECRET","headers":{"x":"SECRET"}}}"#,
+                false,
+                "denied. Type: permission_error. Code: 403. Param: model"
+            ),
+            (#"{"error":{"echo":"SECRET-PROMPT","authorization":"Bearer sk-SECRET"}}"#, false, ProviderInBandStreamError.unrecognizedMessage),
+            (#"{"error":["SECRET-PROMPT"]}"#, false, ProviderInBandStreamError.unrecognizedMessage),
+            (#"{"error":{"message":{"nested":"SECRET"},"type":"server_error"}}"#, false, ProviderInBandStreamError.missingMessage + ". Type: server_error"),
+            (#"{"error":"line one\n\tline two"}"#, false, "line one line two"),
+            (#"{"detail":"proxy failed","trace":"SECRET"}"#, true, "proxy failed")
+        ]
+        for testCase in cases {
+            let parsed = ProviderInBandStreamError.parse(payload: testCase.payload, isErrorEvent: testCase.isErrorEvent)
+            XCTAssertEqual(parsed?.detail, testCase.detail, testCase.payload)
+            XCTAssertFalse(parsed?.detail.contains("SECRET") ?? true, testCase.payload)
+        }
+        let long = ProviderInBandStreamError.parse(payload: #"{"error":""# + String(repeating: "a", count: 1000) + #""}"#, isErrorEvent: false)
+        XCTAssertEqual(long?.message.count, 303)
+    }
+
+    func testNullFalseAndZeroErrorFieldsAreNotErrors() {
+        for payload in [#"{"error":null,"choices":[]}"#, #"{"error":false}"#, #"{"error":0}"#, #"{"error":""}"#, #"{"error":{}}"#] {
+            XCTAssertNil(ProviderInBandStreamError.parse(payload: payload, isErrorEvent: false), payload)
+        }
+    }
+}
+
+private final class RemainingRetrySleeps: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [TimeInterval] = []
+
+    var values: [TimeInterval] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+
+    func record(_ delay: TimeInterval) {
+        lock.lock()
+        recorded.append(delay)
+        lock.unlock()
+    }
+}
+
 /// Serves a reasoning-model SSE response: a keepalive comment and a reasoning-only
 /// delta (both dropped by the provider) before the answer.
 private final class KeepaliveSSEURLProtocol: URLProtocol {

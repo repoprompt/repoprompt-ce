@@ -178,6 +178,7 @@ enum WindowStateCompositionFactory {
                 stage = "validate composed host: \(failedChecks.joined(separator: ", "))"
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
+            if let current { _ = activation.acceptOversightMetadata(current) }
             return host
         } catch {
             let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }
@@ -224,7 +225,6 @@ enum WindowStateCompositionFactory {
             sessionTitle: { persistence.displayName(for: $0.tabID, in: workspace) }, settings: settings,
             perf: perf, diagnostics: AppAgentSessionLinkCatalogEventSink()
         )
-        host.scope.mcp.installRunRoute(id: host.routeID, bindings: host.route.runRouteBindings)
         host.scope.mcp.codexCoordinator = host.codexCoordinator
         host.scope.mcp.claudeCoordinator = host.claudeCoordinator
         _ = host.scope.interactions(routeID: host.routeID, approvalStore: .shared)
@@ -323,7 +323,9 @@ enum WindowStateCompositionFactory {
             workspaceManager: workspaceManager
         )
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
-            DomainWorkspacePresentationBridge(workspaceManager: workspaceManager, client: $0)
+            DomainWorkspacePresentationBridge(workspaceManager: workspaceManager, client: $0) { records in
+                WindowStatesManager.shared.publishCanonicalOversightMetadata(records)
+            }
         }
         if let bridge = domainWorkspacePresentationBridge {
             // Weak captures: the Bridge already holds the manager weakly; no retain cycle or new owner.

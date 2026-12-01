@@ -407,6 +407,14 @@ actor GitBackend: VCSBackend {
         // Git uses all compare specs as-is
         spec
     }
+
+    #if DEBUG
+        func setWorktreeMutationLockAcquiredHandlerForTesting(
+            _ handler: (@Sendable (UUID?) async -> Void)?
+        ) async {
+            await gitService.setWorktreeMutationLockAcquiredHandlerForTesting(handler)
+        }
+    #endif
 }
 
 // MARK: - Git Backend with Warnings

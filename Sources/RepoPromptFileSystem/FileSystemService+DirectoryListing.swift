@@ -19,6 +19,10 @@ package enum DirectoryListingError: Error, Equatable, LocalizedError {
     case notADirectory(String)
     case accessDenied(String)
     case openFailed(String, posixCode: Int32)
+    /// `readdir` failed after the directory was opened, so the listing is incomplete.
+    case readFailed(String, posixCode: Int32)
+    /// `stat` failed for a reason other than a missing path, so presence is unknown.
+    case statFailed(String, posixCode: Int32)
 
     package var errorDescription: String? {
         switch self {
@@ -30,8 +34,19 @@ package enum DirectoryListingError: Error, Equatable, LocalizedError {
             "Permission denied opening directory: \(path)."
         case let .openFailed(path, posixCode):
             "Failed to open directory (\(String(cString: strerror(posixCode)))): \(path)."
+        case let .readFailed(path, posixCode):
+            "Failed to read directory entries (\(String(cString: strerror(posixCode)))): \(path)."
+        case let .statFailed(path, posixCode):
+            "Failed to inspect directory (\(String(cString: strerror(posixCode)))): \(path)."
         }
     }
+}
+
+/// Definitive presence of a scan target. Only these answers may drive subtree removal.
+package enum DirectoryPresence: Equatable {
+    case directory
+    /// Missing (`ENOENT`), under a non-directory ancestor (`ENOTDIR`), or an existing non-directory.
+    case absent
 }
 
 package extension FileSystemService {
@@ -41,19 +56,30 @@ package extension FileSystemService {
         package let isDir: Bool
         package let isSym: Bool
         package let fileSystemMode: UInt16
+        private let fileTypeStatError: Int32?
 
         package init(
             name: String,
             nameBytes: Data? = nil,
             isDir: Bool,
             isSym: Bool,
-            fileSystemMode: UInt16 = 0
+            fileSystemMode: UInt16 = 0,
+            fileTypeStatError: Int32? = nil
         ) {
             self.name = name
             self.nameBytes = nameBytes ?? Data(name.utf8)
             self.isDir = isDir
             self.isSym = isSym
             self.fileSystemMode = fileSystemMode
+            self.fileTypeStatError = fileTypeStatError
+        }
+
+        func checkedIsDirectory(in parentPath: String) throws -> Bool {
+            if let fileTypeStatError {
+                let path = FileSystemService.joinRootAndRelative(root: parentPath, relative: name)
+                throw DirectoryListingError.statFailed(path, posixCode: fileTypeStatError)
+            }
+            return isDir
         }
     }
 
@@ -329,33 +355,72 @@ package extension FileSystemService {
     private static func fileTypeFallback(
         dir: UnsafeMutablePointer<DIR>,
         name: [CChar]
-    ) -> (isDir: Bool, isSym: Bool) {
+    ) -> (isDir: Bool, isSym: Bool, statError: Int32?) {
         let fd = dirfd(dir)
-        guard fd >= 0 else { return (false, false) }
+        guard fd >= 0 else { return (false, false, EBADF) }
 
-        var st = stat()
-        let noFollowResult = name.withUnsafeBufferPointer { buffer -> Int32 in
-            guard let base = buffer.baseAddress else { return -1 }
-            return fstatat(fd, base, &st, AT_SYMLINK_NOFOLLOW)
-        }
-
-        guard noFollowResult == 0 else { return (false, false) }
-        let noFollowType = st.st_mode & S_IFMT
-        let isSym = (noFollowType == S_IFLNK)
-
-        if isSym {
-            let followResult = name.withUnsafeBufferPointer { buffer -> Int32 in
-                guard let base = buffer.baseAddress else { return -1 }
-                return fstatat(fd, base, &st, 0)
+        return name.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return (false, false, EINVAL) }
+            var status = stat()
+            guard fstatat(fd, base, &status, AT_SYMLINK_NOFOLLOW) == 0 else {
+                let code = errno
+                return (false, false, code == ENOENT || code == ENOTDIR ? nil : code)
             }
-            if followResult == 0 {
-                let followType = st.st_mode & S_IFMT
-                return (followType == S_IFDIR, true)
-            }
-            return (false, true)
-        }
+            let entryType = status.st_mode & S_IFMT
+            guard entryType == S_IFLNK else { return (entryType == S_IFDIR, false, nil) }
 
-        return (noFollowType == S_IFDIR, false)
+            guard fstatat(fd, base, &status, 0) == 0 else {
+                let code = errno
+                switch code {
+                case ENOENT, ENOTDIR, ELOOP:
+                    return (false, true, nil)
+                default:
+                    return (false, true, code)
+                }
+            }
+            return ((status.st_mode & S_IFMT) == S_IFDIR, true, nil)
+        }
+    }
+
+    #if DEBUG
+        /// Test-only `readdir` fault injection, consulted with the directory path and the
+        /// zero-based `readdir` call index. A non-nil POSIX code simulates `readdir` returning
+        /// `NULL` with that `errno`. Task-local so it stays scoped to the calling test and is
+        /// inherited by structured child scan tasks.
+        @TaskLocal static var readdirFaultForTesting: (@Sendable (_ path: String, _ callIndex: Int) -> Int32?)?
+    #endif
+
+    @inline(__always)
+    private static func nextDirectoryEntry(
+        _ dir: UnsafeMutablePointer<DIR>,
+        path: String,
+        callIndex: Int
+    ) -> UnsafeMutablePointer<dirent>? {
+        #if DEBUG
+            if let fault = readdirFaultForTesting, let code = fault(path, callIndex) {
+                errno = code
+                return nil
+            }
+        #endif
+        return readdir(dir)
+    }
+
+    /// Classifies a directory path with `stat` (following symlinks, like
+    /// `FileManager.fileExists(atPath:isDirectory:)`). `ENOENT` / `ENOTDIR` and existing
+    /// non-directories are definitive absences; every other failure (`EACCES`, `EPERM`,
+    /// `EIO`, `ESTALE`, `ELOOP`, ...) leaves presence unknown and throws.
+    static func directoryPresence(atPath path: String) throws -> DirectoryPresence {
+        var status = stat()
+        guard stat(path, &status) == 0 else {
+            let code = errno
+            switch code {
+            case ENOENT, ENOTDIR:
+                return .absent
+            default:
+                throw DirectoryListingError.statFailed(path, posixCode: code)
+            }
+        }
+        return (status.st_mode & S_IFMT) == S_IFDIR ? .directory : .absent
     }
 
     /// Enhanced directory listing that also detects ignore files
@@ -382,16 +447,20 @@ package extension FileSystemService {
         var hasGitignore = false
         var hasRepoIgnore = false
         var hasCursorignore = false
+        var readCallIndex = 0
 
         // Iterate over directory entries
         while true {
             errno = 0 // Reset errno before each readdir call
-            guard let direntPtr = readdir(dir) else {
-                if errno != 0 {
-                    print("Error reading directory entry for path \(path): \(String(cString: strerror(errno)))")
+            guard let direntPtr = nextDirectoryEntry(dir, path: path, callIndex: readCallIndex) else {
+                let code = errno
+                if code != 0 {
+                    // A partial listing would make every unread child look deleted to diffing callers.
+                    throw DirectoryListingError.readFailed(path, posixCode: code)
                 }
-                break // Exit loop on error or end of directory
+                break // End of directory
             }
+            readCallIndex += 1
 
             // Decode and copy the needed bytes before the next readdir call invalidates the record.
             guard let decoded = decodeDirentName(direntPtr) else {
@@ -419,6 +488,7 @@ package extension FileSystemService {
             let dType = decoded.dType
             var isDir = false
             var isSym = false
+            var fileTypeStatError: Int32?
 
             switch Int32(dType) {
             case DT_DIR:
@@ -430,6 +500,7 @@ package extension FileSystemService {
                 )
                 isDir = fallback.isDir
                 isSym = true
+                fileTypeStatError = fallback.statError
             case DT_UNKNOWN:
                 let fallback = fileTypeFallback(
                     dir: dir,
@@ -437,6 +508,7 @@ package extension FileSystemService {
                 )
                 isDir = fallback.isDir
                 isSym = fallback.isSym
+                fileTypeStatError = fallback.statError
             default:
                 break // Regular files and other types don't set isDir or isSym
             }
@@ -450,7 +522,8 @@ package extension FileSystemService {
                 fileSystemMode: descriptorRelativeMode(
                     dir: dir,
                     name: decoded.nullTerminatedName
-                )
+                ),
+                fileTypeStatError: fileTypeStatError
             ))
         }
 
@@ -557,6 +630,29 @@ package extension FileSystemService {
     static func dirID(followingSymlinksAtPath path: String) -> DirID? {
         var st = stat()
         guard stat(path, &st) == 0 else { return nil }
+        return DirID(dev: safeDeviceID(st.st_dev), ino: UInt64(st.st_ino))
+    }
+
+    /// `stat()`-based directory identity probe for authoritative enumeration with cycle tracking.
+    /// Returns `nil` only on definitive absence (`ENOENT`, `ENOTDIR`) or a symlink loop (`ELOOP`
+    /// when `isSymbolicLink` is `true`); throws `DirectoryListingError.statFailed` on every other
+    /// failure (`EACCES`, `EPERM`, `EIO`, `ESTALE`, ...) so recovery never silently omits a subtree.
+    static func directoryIDIfPresent(
+        followingSymlinksAtPath path: String,
+        isSymbolicLink: Bool = false
+    ) throws -> DirID? {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            let code = errno
+            switch code {
+            case ENOENT, ENOTDIR:
+                return nil
+            case ELOOP where isSymbolicLink:
+                return nil
+            default:
+                throw DirectoryListingError.statFailed(path, posixCode: code)
+            }
+        }
         return DirID(dev: safeDeviceID(st.st_dev), ino: UInt64(st.st_ino))
     }
 

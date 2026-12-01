@@ -163,7 +163,13 @@ final class AgentSessionWorktreeRuntime {
             return try admit(command)
         }
         let bindings = command.writer.session.worktreeBindings
+        #if DEBUG
+            await test_beforeCanonicalAdmissionCapture?()
+        #endif
         let admission = try await activation.captureWorktreeAdmission(command: command, route: host.route)
+        #if DEBUG
+            await test_afterCanonicalAdmissionCapture?()
+        #endif
         try admission.requireCurrent()
         guard admission.bindings == bindings else { throw TransitionError.stale }
         return admission
@@ -193,6 +199,10 @@ final class AgentSessionWorktreeRuntime {
     private(set) var pendingTransitions = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     var mergeOwners: [UUID: UUID] = [:]
+    #if DEBUG
+        var test_beforeCanonicalAdmissionCapture: (@MainActor () async -> Void)?
+        var test_afterCanonicalAdmissionCapture: (@MainActor () async -> Void)?
+    #endif
 
     func beginPendingOperation() {
         pendingTransitions += 1
@@ -390,6 +400,14 @@ final class AgentSessionWorktreeRuntime {
                 try Self.requireIdle(session, ownsExecutionLocationGate: ownsExecutionLocationGate)
             }
             if executionRootsChanged {
+                // An unstarted initial-location change has no provider history to recover.
+                // Staging a handoff or marking provider retirement here would itself invalidate
+                // initial-start eligibility on a pre-publish refusal (such as Stop).
+                let needsRecovery = if !changedDuringActiveRun, case .initialSend = intent, session.hasEmptyIdleExecutionLocation {
+                    false
+                } else {
+                    true
+                }
                 if changedDuringActiveRun {
                     // Terminal publication detaches the old runtime: a later failure is already
                     // partial even if this command never reaches the idle-retirement adapter.
@@ -401,13 +419,6 @@ final class AgentSessionWorktreeRuntime {
                 if !changedDuringActiveRun {
                     try commitAuthority? {}
                     try requireCurrent()
-                    // An unstarted initial-location change has no provider history to recover.
-                    // Staging a handoff here would itself invalidate initial-start eligibility.
-                    let needsRecovery = if case .initialSend = intent, session.hasEmptyIdleExecutionLocation {
-                        false
-                    } else {
-                        true
-                    }
                     if needsRecovery {
                         let previousHandoff = session.pendingHandoff
                         switch await effects.stageRecovery(command) {
@@ -424,7 +435,9 @@ final class AgentSessionWorktreeRuntime {
                 try commitAuthority? {}
                 try requireCurrent()
                 guard !session.runState.isActive else { throw TransitionError.stale }
-                providerContextInvalidated = true
+                if needsRecovery {
+                    providerContextInvalidated = true
+                }
                 await effects.retireProvider(session)
                 try requireCurrent()
                 guard !session.runState.isActive else { throw TransitionError.stale }
@@ -450,7 +463,9 @@ final class AgentSessionWorktreeRuntime {
             try await revalidate()
             try Task.checkCancellation()
             guard !executionRootsChanged || !session.runState.isActive else { throw TransitionError.stale }
-            let previousLocation = presentation?.location(session)
+            let links = scope.linkExecution
+            let previousCanonicalLocation = links?.canonicalOversightLocationProjection(forTabID: session.tabID)
+            let previousLocation = previousCanonicalLocation == nil ? presentation?.location(session) : nil
             let publish: @MainActor () throws -> Void = {
                 try requireCurrent()
                 try Task.checkCancellation()
@@ -462,6 +477,12 @@ final class AgentSessionWorktreeRuntime {
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
             presentation?.bindingsChanged(session, previousLocation)
+            if let before = previousCanonicalLocation,
+               let after = links?.canonicalOversightLocationProjection(forTabID: session.tabID),
+               before.endpoint == after.endpoint, before.label != after.label
+            {
+                AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
+            }
             afterCommit?()
             if requiresAcknowledgedSave {
                 switch await saveOrigin() {

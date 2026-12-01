@@ -17,6 +17,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import SwiftUI
 
 #if DEBUG
@@ -638,10 +639,16 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
     #endif
 
+    @MainActor
+    private static func liveRouteOwners() async -> [MCPHostRouteResources] {
+        let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+        return WindowStatesManager.shared.allWindows.map(\.mcpServer.routeResources) + independent
+    }
+
     /// Resolve the window currently associated with a run ID.
     /// Fast path prefers actor-local caches (run routing/policy state) and only falls
-    /// back to scanning live windows when no cached mapping exists.
-    private func windowIDForRunID(_ runID: UUID) async -> Int? {
+    /// back to scanning live routes when no cached mapping exists.
+    func windowIDForRunID(_ runID: UUID) async -> Int? {
         if let cachedWindowID = presentationWindowByRun[runID] {
             return cachedWindowID
         }
@@ -649,13 +656,19 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             presentationWindowByRun[runID] = policyWindowID
             return policyWindowID
         }
-        let resolvedWindowID = await MainActor.run {
-            WindowStatesManager.shared.allWindows.first { $0.mcpServer.runRouteBindings.connectionID(forRunID: runID) != nil }?.windowID
+        let identity = await { @MainActor in
+            await Self.liveRouteOwners().first { owner in
+                let bindings = owner.runRouteBindings
+                guard let connectionID = bindings.connectionID(forRunID: runID) else { return false }
+                return owner.identity.kind != .independent
+                    || bindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
+            }?.identity
+        }()
+        // A discovered independent route can be replaced without a window lifecycle event.
+        if let identity, identity.kind != .independent {
+            presentationWindowByRun[runID] = identity.routeID
         }
-        if let resolvedWindowID {
-            presentationWindowByRun[runID] = resolvedWindowID
-        }
-        return resolvedWindowID
+        return identity?.routeID
     }
 
     static func sanitizedRoutingRestrictedTools(_ names: Set<String>) -> Set<String> {
@@ -2536,17 +2549,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             }
         #endif
 
-        let cancelledCount = await MainActor.run { () -> Int in
-            // The VM API is identity-bound, so it is safe to scan all windows. This avoids
-            // missing tools routed via a per-call _windowID override that differs from the
-            // connection's sticky/default assigned window.
-            WindowStatesManager.shared.allWindows.reduce(into: 0) { partialResult, window in
-                partialResult += window.mcpServer.cancelActiveToolsForConnection(
-                    connectionID: connectionID,
-                    reason: reason
-                )
+        let cancelledCount = await { @MainActor in
+            let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+            // Per-call route overrides may differ from the connection's assigned window.
+            var count = WindowStatesManager.shared.allWindows.reduce(into: 0) { count, window in
+                count += window.mcpServer.cancelActiveToolsForConnection(connectionID: connectionID, reason: reason)
             }
-        }
+            for owner in independent {
+                let runtime = owner.toolExecutionRuntime
+                for id in runtime.executionIDs(connectionID: connectionID) where runtime.cancelToolExecution(executionID: id, reason: reason) {
+                    count += 1
+                }
+            }
+            return count
+        }()
 
         _ = removeActiveToolScopes(capturedScopeIDsByWindow)
         return cancelledCount
@@ -4153,35 +4169,39 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     /// Get the runID associated with a connection (if any)
-    /// Fast path uses actor-local cache; fallback scans all windows for resilient recovery.
+    /// Fast path uses actor-local cache; fallback checks both window and independent routes.
     func runIDForConnection(_ connectionID: UUID) async -> UUID? {
         if let cachedRunID = runIDByConnectionID[connectionID] {
             return cachedRunID
         }
 
-        let resolved = await MainActor.run { () -> (runID: UUID, windowID: Int)? in
-            for window in WindowStatesManager.shared.allWindows {
-                guard let candidateRunID = window.mcpServer.runRouteBindings.connectionIDToRunID[connectionID],
+        let resolved = await { @MainActor () -> (runID: UUID, identity: MCPHostRouteIdentity)? in
+            for owner in await Self.liveRouteOwners() {
+                guard let candidateRunID = owner.runRouteBindings.connectionIDToRunID[connectionID],
                       let runID = Self.validatedLiveRunID(
                           candidateRunID: candidateRunID,
                           connectionID: connectionID,
-                          connectionIDByRunID: window.mcpServer.runRouteBindings.connectionIDByRunID,
-                          connectionIDToRunID: window.mcpServer.runRouteBindings.connectionIDToRunID
-                      )
+                          connectionIDByRunID: owner.runRouteBindings.connectionIDByRunID,
+                          connectionIDToRunID: owner.runRouteBindings.connectionIDToRunID
+                      ),
+                      owner.identity.kind != .independent
+                      || owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID)
                 else {
                     continue
                 }
-                return (runID, window.windowID)
+                return (runID, owner.identity)
             }
             return nil
-        }
+        }()
         guard let resolved else {
             connectionLog("runIDForConnection: no run mapping found for connection \(connectionID)")
             return nil
         }
 
-        setConnectionRunID(resolved.runID, for: connectionID)
-        presentationWindowByRun[resolved.runID] = resolved.windowID
+        if resolved.identity.kind != .independent {
+            setConnectionRunID(resolved.runID, for: connectionID)
+            presentationWindowByRun[resolved.runID] = resolved.identity.routeID
+        }
         return resolved.runID
     }
 
@@ -8647,54 +8667,90 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// Maximum entries in toolSchemaCache to prevent unbounded growth
     private let maxToolSchemaCacheEntries = 256
 
+    private typealias BindingCandidate = (binding: MCPConnectionBindingSnapshot, independentOwner: MCPHostRouteResources?)
+
+    /// A retained snapshot remains available to cleanup after its receipt stops routing.
+    @MainActor
+    private static func currentIndependentBindingContext(
+        for connectionID: UUID,
+        owner: MCPHostRouteResources
+    ) -> MCPTabContextSnapshot? {
+        let bindings = owner.runRouteBindings
+        guard let context = bindings.tabContextByConnectionID[connectionID],
+              context.windowID == owner.identity.routeID,
+              context.routeOwnerIdentity == ObjectIdentifier(owner),
+              let runID = context.runID,
+              bindings.hasCurrentMapping(runID: runID, connectionID: connectionID, expectedTabID: context.tabID)
+        else { return nil }
+        return context
+    }
+
+    @MainActor
+    private static func bindingSnapshots(for connectionID: UUID) async -> [BindingCandidate] {
+        let independent = await AppDomainRuntimeComposition.shared.liveIndependentRouteOwners()
+        let windows = WindowStatesManager.shared.allWindows.map { window in
+            window.mcpServer.connectionBindingSnapshot(route: window.mcpServer.routeResources, forConnection: connectionID)
+        }
+        return windows.map { ($0, nil) } + independent.compactMap { owner in
+            guard let context = currentIndependentBindingContext(for: connectionID, owner: owner) else { return nil }
+            return (MCPConnectionBindingSnapshot(
+                windowID: context.windowID, tabID: context.tabID, workspaceID: context.workspaceID,
+                workspaceName: nil, tabName: context.tabName, repoPaths: [],
+                explicitlyBound: context.explicitlyBound, runID: context.runID
+            ), owner)
+        }
+    }
+
+    @MainActor
+    private static func resolvedBinding(_ candidate: BindingCandidate, for connectionID: UUID) async -> MCPConnectionBindingSnapshot? {
+        let binding = candidate.binding
+        guard let owner = candidate.independentOwner else { return binding }
+        let app = AppDomainRuntimeComposition.shared
+        let routeID = owner.identity.routeID
+        let metadata: DomainWorkspaceMetadata? = if let workspaceID = binding.workspaceID {
+            await app.runtime.contextStore.workspaceSnapshot(workspaceID)?.document.metadata
+        } else {
+            nil
+        }
+        guard case let .available(current) = await app.independentRouteResources(routeID: routeID), current === owner,
+              let context = currentIndependentBindingContext(for: connectionID, owner: owner),
+              context.tabID == binding.tabID, context.workspaceID == binding.workspaceID, context.runID == binding.runID,
+              context.explicitlyBound == binding.explicitlyBound
+        else { return nil }
+        return MCPConnectionBindingSnapshot(
+            windowID: routeID, tabID: context.tabID, workspaceID: context.workspaceID, workspaceName: metadata?.name,
+            tabName: context.tabName, repoPaths: metadata?.repoPaths ?? [], explicitlyBound: context.explicitlyBound, runID: context.runID
+        )
+    }
+
+    @MainActor
+    static func collectMatchesForContextID(_ connectionID: UUID, contextID: UUID) async -> [MCPContextBindingMatch] {
+        let snapshots = await bindingSnapshots(for: connectionID)
+        let authoritative = snapshots.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
+            ?? snapshots.first { $0.binding.runID != nil }
+        if let authoritative, authoritative.binding.tabID == contextID,
+           let workspaceID = authoritative.binding.workspaceID, let routeID = authoritative.binding.windowID
+        {
+            guard let binding = await resolvedBinding(authoritative, for: connectionID) else { return [] }
+            if let name = binding.workspaceName {
+                return [.init(windowID: routeID, tabID: contextID, workspaceID: workspaceID, workspaceName: name, repoPaths: binding.repoPaths)]
+            }
+        }
+        return WindowStatesManager.shared.allWindows.compactMap { window in
+            guard let candidate = window.workspaceManager.bindingCandidate(forContextID: contextID) else { return nil }
+            return .init(
+                windowID: window.windowID,
+                tabID: candidate.tabID,
+                workspaceID: candidate.workspaceID,
+                workspaceName: candidate.workspaceName,
+                repoPaths: candidate.repoPaths
+            )
+        }
+    }
+
     private var bindingResolver: MCPBindingResolver {
         MCPBindingResolver(
-            collectMatchesForContextID: { connectionID, contextID in
-                await MainActor.run {
-                    let windows = WindowStatesManager.shared.allWindows
-                    let bindingSnapshots = windows.map { windowState in
-                        (
-                            windowState: windowState,
-                            binding: windowState.mcpServer.connectionBindingSnapshot(route: windowState.mcpServer.routeResources, forConnection: connectionID)
-                        )
-                    }
-                    let authoritativeBinding = bindingSnapshots.first {
-                        $0.binding.explicitlyBound && $0.binding.runID == nil
-                    } ?? bindingSnapshots.first {
-                        $0.binding.runID != nil
-                    }
-
-                    // Preserve an exact authoritative connection binding before active-workspace discovery
-                    if let authoritativeBinding,
-                       authoritativeBinding.binding.tabID == contextID,
-                       let tabID = authoritativeBinding.binding.tabID,
-                       let workspaceID = authoritativeBinding.binding.workspaceID,
-                       let workspaceName = authoritativeBinding.binding.workspaceName
-                    {
-                        return [MCPContextBindingMatch(
-                            windowID: authoritativeBinding.windowState.windowID,
-                            tabID: tabID,
-                            workspaceID: workspaceID,
-                            workspaceName: workspaceName,
-                            repoPaths: authoritativeBinding.binding.repoPaths
-                        )]
-                    }
-
-                    // Unbound one-shot context IDs share bind_context's active-workspace authority
-                    return windows.compactMap { windowState in
-                        guard let candidate = windowState.workspaceManager.bindingCandidate(forContextID: contextID) else {
-                            return nil
-                        }
-                        return MCPContextBindingMatch(
-                            windowID: windowState.windowID,
-                            tabID: candidate.tabID,
-                            workspaceID: candidate.workspaceID,
-                            workspaceName: candidate.workspaceName,
-                            repoPaths: candidate.repoPaths
-                        )
-                    }
-                }
-            },
+            collectMatchesForContextID: Self.collectMatchesForContextID,
             collectMatchesForWorkingDirs: { workingDirs in
                 await MainActor.run {
                     WindowStatesManager.shared.allWindows.flatMap { windowState in
@@ -10371,45 +10427,40 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 ]
             }
 
-            private func debugBindingSnapshot(for connectionID: UUID, selectedWindowID: Int?) async -> MCPServerViewModel.ConnectionBindingSnapshot {
-                await MainActor.run {
-                    let windows = WindowStatesManager.shared.allWindows
-                    let snapshots = windows.map { $0.mcpServer.connectionBindingSnapshot(route: $0.mcpServer.routeResources, forConnection: connectionID) }
-                    if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {
-                        return explicit
-                    }
-                    if let runScoped = snapshots.first(where: { $0.bindingKind == .tabContext && $0.runID != nil }) {
-                        return runScoped
-                    }
-                    if let context = snapshots.first(where: { $0.bindingKind == .tabContext }) {
-                        return context
-                    }
-                    if let selectedWindowID,
-                       let selectedWindow = windows.first(where: { $0.windowID == selectedWindowID })
-                    {
-                        let workspace = selectedWindow.workspaceManager.activeWorkspace
-                        return MCPServerViewModel.ConnectionBindingSnapshot(
-                            windowID: selectedWindowID,
-                            tabID: nil,
-                            workspaceID: workspace?.id,
-                            workspaceName: workspace?.isSystemWorkspace == true ? "Default (no workspace loaded)" : workspace?.name,
-                            tabName: nil,
-                            repoPaths: workspace.map { WorkspaceManagerViewModel.loadableRepoPaths(for: $0) } ?? [],
-                            explicitlyBound: false,
-                            runID: nil
-                        )
-                    }
+            @MainActor
+            func debugBindingSnapshot(for connectionID: UUID, selectedWindowID: Int?) async -> MCPServerViewModel.ConnectionBindingSnapshot {
+                let contexts = await Self.bindingSnapshots(for: connectionID).filter { $0.binding.bindingKind == .tabContext }
+                let candidate = contexts.first { $0.binding.explicitlyBound && $0.binding.runID == nil }
+                    ?? contexts.first { $0.binding.runID != nil }
+                    ?? contexts.first
+                if let candidate, let binding = await Self.resolvedBinding(candidate, for: connectionID) {
+                    return binding
+                }
+                if let selectedWindowID,
+                   let selectedWindow = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == selectedWindowID })
+                {
+                    let workspace = selectedWindow.workspaceManager.activeWorkspace
                     return MCPServerViewModel.ConnectionBindingSnapshot(
-                        windowID: nil,
+                        windowID: selectedWindowID,
                         tabID: nil,
-                        workspaceID: nil,
-                        workspaceName: nil,
+                        workspaceID: workspace?.id,
+                        workspaceName: workspace?.isSystemWorkspace == true ? "Default (no workspace loaded)" : workspace?.name,
                         tabName: nil,
-                        repoPaths: [],
+                        repoPaths: workspace.map { WorkspaceManagerViewModel.loadableRepoPaths(for: $0) } ?? [],
                         explicitlyBound: false,
                         runID: nil
                     )
                 }
+                return MCPServerViewModel.ConnectionBindingSnapshot(
+                    windowID: nil,
+                    tabID: nil,
+                    workspaceID: nil,
+                    workspaceName: nil,
+                    tabName: nil,
+                    repoPaths: [],
+                    explicitlyBound: false,
+                    runID: nil
+                )
             }
 
             private func debugBindingObject(_ snapshot: MCPServerViewModel.ConnectionBindingSnapshot) -> [String: Any] {
@@ -14430,6 +14481,41 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             // enforced below by explicit window/app/repository resource ownership.
             let admissionClass = preAdmissionDecision.admissionClass
             let callLane = admissionClass.connectionLane
+            // Window-exclusive mutations serialize behind one lease per window. Each gets stage
+            // timings and one pre-write wait deadline; prompt exports keep their own envelope.
+            let mutationCall: MCPDomainMutationCall? = admissionClass == .exclusive
+                && !MCPGlobalToolName.orderedToolNames.contains(toolName)
+                && !isPromptExport
+                ? MCPDomainMutationCall(
+                    invocationID: invocationID,
+                    toolName: toolName,
+                    watchdogEnvironment: executionWatchdogEnvironment
+                )
+                : nil
+            // One absolute deadline bounds both queue waits (connection lane, then window lease).
+            let admissionDeadline = promptExportExecutionEnvelope?.admissionDeadline ?? mutationCall?.preWriteWaitDeadline
+            @Sendable func mutationWaitFailureResult(
+                _ failure: MCPMutationRetryableFailure,
+                settlement: String
+            ) -> CallTool.Result {
+                var metadata: [String: Value] = [
+                    "retryable": .bool(failure.retryable),
+                    "retry_after_ms": .int(failure.retryAfterMilliseconds),
+                    "mutation_state": .string("not_applied"),
+                    "settlement": .string(settlement),
+                    "tool": .string(toolName),
+                    "suggestion": .string(failure.suggestion)
+                ]
+                if toolName == MCPWindowToolName.applyEdits {
+                    metadata["edits_applied"] = .int(0)
+                }
+                return Self.executionContractToolErrorResult(
+                    rawJSON: capturedRawJSON,
+                    code: failure.errorCode,
+                    message: capturedRawJSON ? failure.errorMessage : "\(failure.errorMessage) \(failure.suggestion)",
+                    metadata: metadata
+                )
+            }
             connectionLog("tools/call \(toolName): acquiring limiter lane=\(callLane.rawValue)")
             if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                 return await finishRequestProgress(admissionTimeout)
@@ -14498,15 +14584,23 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     EditFlowPerf.Dimensions(toolName: toolName)
                 )
                 defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.limiterWait, limiterWaitState) }
+                let laneQueueSpan = mutationCall?.begin(.connectionLaneQueue)
+                @Sendable func endLaneQueue(_ outcome: MCPDomainMutationCall.Outcome) {
+                    if let mutationCall, let laneQueueSpan { mutationCall.end(laneQueueSpan, outcome) }
+                }
                 return await self.withConnectionCallPermit(
                     connectionID: connectionID,
                     lane: callLane,
                     resolution: limiterResolution,
                     toolName: toolName,
                     lifecycleCorrelation: lifecycleCorrelation,
-                    admissionDeadline: promptExportExecutionEnvelope?.admissionDeadline,
+                    admissionDeadline: admissionDeadline,
                     admissionTimeoutResult: {
-                        promptExportAdmissionTimeoutResultIfExpired()
+                        endLaneQueue(.expired)
+                        if mutationCall != nil {
+                            return mutationWaitFailureResult(.admissionTimeout(), settlement: "admission_timeout")
+                        }
+                        return promptExportAdmissionTimeoutResultIfExpired()
                             ?? Self.executionContractToolErrorResult(
                                 rawJSON: capturedRawJSON,
                                 code: "tool_execution_admission_timeout",
@@ -14514,6 +14608,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                             )
                     },
                     cancellationResult: {
+                        endLaneQueue(.cancelled)
                         MCPToolConcurrencyEvidenceRecorder.shared.recordLaneWaitAbandoned(classKey: evidenceClass)
                         MCPToolConcurrencyEvidenceRecorder.shared.recordRejection(
                             classKey: evidenceClass,
@@ -14527,6 +14622,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                         )
                     }
                 ) {
+                    endLaneQueue(.completed)
                     if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                         return admissionTimeout
                     }
@@ -14808,25 +14904,41 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                 if let admissionTimeout = promptExportAdmissionTimeoutResultIfExpired() {
                                     return admissionTimeout
                                 }
+                                mutationCall?.setWindowID(chosenID)
+                                let leaseQueueSpan = mutationCall?.begin(.windowLeaseQueue)
                                 let resourceAdmissionLease: MCPDomainToolResourceAdmissionController.Lease?
+                                let leaseHoldSpan: MCPDomainMutationCall.Span?
                                 switch await MCPServerResourceAdmission.acquire(
                                     host: self.domainHost,
                                     toolName: toolName,
                                     admissionClass: admissionClass,
                                     windowID: chosenID,
-                                    deadline: promptExportExecutionEnvelope?.admissionDeadline,
+                                    deadline: admissionDeadline,
                                     evidenceClass: evidenceClass,
                                     operationIdentity: evidenceOperationIdentity
                                 ) {
                                 case let .admitted(lease):
                                     resourceAdmissionLease = lease
+                                    if let mutationCall, let leaseQueueSpan { mutationCall.end(leaseQueueSpan, .completed) }
+                                    leaseHoldSpan = lease == nil ? nil : mutationCall?.begin(.lease)
                                 case let .rejected(code, message, deadlineExpired):
+                                    if let mutationCall, let leaseQueueSpan {
+                                        mutationCall.end(leaseQueueSpan, deadlineExpired ? .expired : .failed)
+                                    }
                                     if deadlineExpired, let result = promptExportAdmissionTimeoutResultIfExpired() {
                                         return result
                                     }
+                                    if deadlineExpired, mutationCall != nil {
+                                        return mutationWaitFailureResult(.admissionTimeout(), settlement: "admission_timeout")
+                                    }
                                     return Self.executionContractToolErrorResult(rawJSON: capturedRawJSON, code: code, message: message)
                                 }
-                                defer { resourceAdmissionLease?.release() }
+                                @Sendable func endLeaseHold() {
+                                    if let mutationCall, let leaseHoldSpan { mutationCall.end(leaseHoldSpan, .completed) }
+                                }
+                                defer {
+                                    if resourceAdmissionLease?.release() == true { endLeaseHold() }
+                                }
 
                                 let resourceAdmissionWindowID = chosenID
                                 let resourceAdmissionOwner = MCPGlobalToolName.orderedToolNames.contains(toolName)
@@ -14834,6 +14946,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                     : resourceAdmissionWindowID.map { "window:\($0)" }
                                 @Sendable func releaseResourceAdmissionLeases(outcome: String) {
                                     guard resourceAdmissionLease?.release() == true else { return }
+                                    endLeaseHold()
                                     EditFlowPerf.lifecycleEvent(
                                         EditFlowPerf.Lifecycle.MCPToolCall.resourceAdmissionReleased,
                                         correlation: lifecycleCorrelation,
@@ -15248,18 +15361,20 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                     )
                                     let resolvedOperation: @Sendable (PromptExportProviderEntryBridge?, ToolInvocationContext) async throws -> Value = { providerEntryBridge, invocationContext in
                                         let diagnosticAdapter = MCPInvocationDiagnosticAdapter()
-                                        return try await resolvedInvocation.invoke(
-                                            context: invocationContext,
-                                            providerEntry: providerEntryBridge,
-                                            diagnosticSink: { diagnosticAdapter.report($0) },
-                                            testOperation: {
-                                                #if DEBUG
-                                                    await self.debugResolvedToolOperationOverrides[toolName]
-                                                #else
-                                                    nil
-                                                #endif
-                                            }
-                                        )
+                                        return try await MCPDomainMutationCall.$current.withValue(mutationCall) {
+                                            try await resolvedInvocation.invoke(
+                                                context: invocationContext,
+                                                providerEntry: providerEntryBridge,
+                                                diagnosticSink: { diagnosticAdapter.report($0) },
+                                                testOperation: {
+                                                    #if DEBUG
+                                                        await self.debugResolvedToolOperationOverrides[toolName]
+                                                    #else
+                                                        nil
+                                                    #endif
+                                                }
+                                            )
+                                        }
                                     }
 
                                     let completionPublisher = MCPToolCompletionPublisher(
@@ -15328,7 +15443,15 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                                 }
                                             #endif
                                         },
-                                        errorResult: { Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \($0)") },
+                                        errorResult: { error in
+                                            if error is WorkspaceSeededAuthorityWaitTimeout {
+                                                return mutationWaitFailureResult(
+                                                    .workspaceFreshnessUnavailable(),
+                                                    settlement: "workspace_freshness_timeout"
+                                                )
+                                            }
+                                            return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Error: \(error)")
+                                        },
                                         logError: { log.error("Error executing tool \(toolName): \($0.localizedDescription)") },
                                         finish: { handlerResult($0, outcome: $1) }
                                     )

@@ -1287,6 +1287,17 @@ final class AgentSessionLinkRuntimeBridge {
         notifyCandidateAvailabilityChanged()
     }
 
+    /// Titles already belong to the observation snapshot. Reuse its exact publication chain so
+    /// the next passive batch can name the lane without rewriting any existing transcript row.
+    func noteCanonicalOversightTitlesChanged(_ endpoints: Set<DomainAgentSessionLinkEndpointIdentity>) {
+        guard !isFrozenForTermination, let host else { return }
+        for endpoint in endpoints {
+            guard let chain = chains[endpoint.sessionID], chain.endpoint == endpoint,
+                  let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false) else { continue }
+            publishTargetSnapshot(endpoint: endpoint, originatingChain: chain, lookup: .resolved(candidate))
+        }
+    }
+
     private func settleCreatorNames(_ candidates: [AgentSessionLinkEndpointCandidate]) {
         creatorNames.replaceLive(candidates.filter {
             !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0.sessionID)

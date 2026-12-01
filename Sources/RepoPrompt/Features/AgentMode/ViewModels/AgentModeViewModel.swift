@@ -2167,6 +2167,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let host = runtimeHost
         host.scope.installDetachedNotificationSink(routeID: host.routeID)
         for (tabID, session) in sessions where previous[tabID] !== session {
+            let workspaceOwner = sessionIndexOwner
             let sink = AgentSessionPresentationRuntime.Sink(
                 activityChanged: { [weak self] session, isActive in
                     guard let self, sessions[session.tabID] === session else { return }
@@ -2287,7 +2288,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                           !hasDetachedClosingPresentation, !hasPreparedForWindowClose else { return }
                     publishSessionSave(session, receipt: receipt, canonicalItemCount: count)
                 },
-                isAvailable: { [weak self] in self != nil }
+                isAvailable: { [weak self, weak host, weak session] in
+                    guard let self, let host, let session, runtimeHost === host,
+                          !hasDetachedClosingPresentation,
+                          host.scope.sessions[tabID] === session else { return false }
+                    guard let activation = host.workspaceActivation else { return true }
+                    guard let workspaceOwner, workspaceOwner.workspaceID == activation.key.owner.workspaceID else { return false }
+                    return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
+                        && activation.owns(scope: host.scope, route: host.route)
+                },
+                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false }
             )
             let identity = ObjectIdentifier(session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
@@ -3667,9 +3677,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// No activation is published until consent and asynchronous eligibility both succeed.
     func armComputerUseForLocalUser(
         session: TabSession,
+        inputIsCurrent: @MainActor () -> Bool = { true },
         confirmOptIn: (() async -> Bool)? = nil
     ) async -> String? {
-        guard sessions[session.tabID] === session, currentTabID == session.tabID,
+        guard inputIsCurrent(), sessions[session.tabID] === session, currentTabID == session.tabID,
               computerUseComposerProps(session: session).isVisible else { return CodexComputerUseWorkflow.ineligibleMessage }
         if session.isCodexComputerUseArmed {
             return nil
@@ -3677,9 +3688,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive else {
             return "Wait for the current Codex operation to finish before enabling Computer Use."
         }
+        let host = runtimeHost
+        let presentation = host.scope.presentation
+        guard let attachment = runPresentationAttachments[ObjectIdentifier(session)],
+              presentation.admissionAttachment(for: session) == attachment else { return CodexComputerUseWorkflow.ineligibleMessage }
         let requestID = UUID()
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
+        let bindingToken = session.currentRestorationBindingToken
+        let focusGeneration = sessionActivationGeneration
         session.codexComputerUseArmingRequestID = requestID
         requestUIRefresh(tabID: session.tabID, urgent: true)
         defer {
@@ -3688,13 +3705,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             requestUIRefresh(tabID: session.tabID, urgent: true)
         }
-        func stillCurrent() -> Bool {
-            !Task.isCancelled && sessions[session.tabID] === session && currentTabID == session.tabID
-                && session.codexComputerUseArmingRequestID == requestID
-                && session.persistentSessionBindingIdentity == binding && session.bindingTransitionGeneration == generation
+        func originIsCurrent() -> Bool {
+            inputIsCurrent() && presentation.admissionAttachment(for: session) == attachment
+                && !Task.isCancelled && runtimeHost === host && !host.scope.isRetiring
+                && (host.workspaceActivation == nil || !isAwaitingWorkspaceAdoption)
+                && sessions[session.tabID] === session && currentTabID == session.tabID
+                && sessionActivationGeneration == focusGeneration && session.codexComputerUseArmingRequestID == requestID
                 && computerUseComposerProps(session: session).isVisible
         }
-        let runtimeMessage = await codexCoordinator.computerUseRuntimeRequirementMessage()
+        func stillCurrent() -> Bool {
+            originIsCurrent() && session.persistentSessionBindingIdentity == binding && session.bindingTransitionGeneration == generation
+        }
+        let coordinator = host.codexCoordinator
+        let runtimeMessage = await coordinator.computerUseRuntimeRequirementMessage()
         guard stillCurrent() else { return CodexComputerUseWorkflow.ineligibleMessage }
         if let runtimeMessage { return runtimeMessage }
         if !CodexComputerUseWorkflow.isEnabled {
@@ -3717,16 +3740,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard ensureSessionBoundToTab(session, onCreated: { creation = $0 }) != nil else {
             return CodexComputerUseWorkflow.ineligibleMessage
         }
-        let armedBindingToken = session.currentRestorationBindingToken
+        // The request may adopt the binding it just created, never a replacement presenter.
+        let armedBindingToken = creation?.bindingToken ?? bindingToken
         if let creation, await !commitConfiguredSessionCreation(handle: creation) {
             return "This session could not be saved before enabling Computer Use. Retry Saving first."
         }
-        guard !Task.isCancelled, sessions[session.tabID] === session, currentTabID == session.tabID,
-              session.codexComputerUseArmingRequestID == requestID,
-              session.currentRestorationBindingToken == armedBindingToken,
-              session.operationAdmissionFailureMessage == nil else { return CodexComputerUseWorkflow.ineligibleMessage }
+        func canCommitActivation() -> Bool {
+            originIsCurrent() && session.currentRestorationBindingToken == armedBindingToken && session.operationAdmissionFailureMessage == nil
+        }
+        guard canCommitActivation() else { return CodexComputerUseWorkflow.ineligibleMessage }
         do {
-            try await codexCoordinator.armCodexComputerUse(session: session, requestID: requestID)
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID, requestIsCurrent: canCommitActivation)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -8532,8 +8556,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             return .blocked("This thread cannot change execution location right now.")
         }
-        guard let admission = admitWorktreeTransition(forSessionID: sessionID) else {
-            return .blocked("This thread has no available execution-location writer.")
+        func presentationIsCurrent() -> Bool {
+            tabID == currentTabID
+                && sessions[tabID] === presentingSession
+                && presentingSession.activeAgentSessionID == sessionID
+                && executionLocationProps(tabID: tabID)?.isEnabled == true
+        }
+        let admission: AgentSessionWorktreeRuntime.Admission
+        do {
+            admission = try await admitWorktreeTransition(forSessionID: sessionID)
+        } catch {
+            guard presentationIsCurrent() else { return .blocked("This thread cannot change execution location right now.") }
+            return .blocked((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+        guard presentationIsCurrent() else {
+            return .blocked("This thread cannot change execution location right now.")
         }
         let session = admission.session
         let previousPrimary = Self.primaryExecutionBinding(in: admission.bindings, fallbackWorkspacePath: admission.resources.fallbackWorkspacePath)
@@ -8602,10 +8639,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    /// Capture without suspension. Callers may defer reporting admission failure until after authorization.
-    func admitWorktreeTransition(forSessionID sessionID: UUID) -> AgentSessionWorktreeRuntime.Admission? {
-        guard let command = try? runtimeCommand(sessionID: sessionID) else { return nil }
-        return try? command.writer.scope.worktrees.admit(command)
+    /// Canonical hosts borrow their own workspace activation; legacy presenters keep the synchronous
+    /// adapter. Admission failures propagate so callers can report the canonical refusal; callers
+    /// must revalidate their own presentation currency after the suspension.
+    func admitWorktreeTransition(forSessionID sessionID: UUID) async throws -> AgentSessionWorktreeRuntime.Admission {
+        guard let command = try runtimeCommand(sessionID: sessionID) else {
+            throw AgentSessionWorktreeRuntime.TransitionError.unavailable("This thread has no available execution-location writer.")
+        }
+        let admission = try await command.writer.scope.worktrees.admitForExecution(command)
+        guard admission.command.writer.scope === runtimeSessionStore else {
+            throw AgentSessionWorktreeRuntime.TransitionError.stale
+        }
+        try admission.requireCurrent()
+        return admission
     }
 
     @discardableResult
@@ -8736,13 +8782,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         admission: AgentSessionWorktreeRuntime.Admission,
         source: String
     ) async throws -> (bindings: [AgentSessionWorktreeBinding], created: GitWorktreeDescriptor?) {
+        func validateOrigin() async throws {
+            try admission.requireCurrent()
+            try await admission.resources.validatePlacement?()
+            try admission.requireCurrent()
+        }
         try admission.requireCurrent()
         let session = admission.session
         let sessionID = admission.command.identity.sessionID
         let previousBindings = admission.bindings
         let context = try await executionLocationContext(admission: admission)
         let existingWorktrees = try await VCSService.shared.listGitWorktrees(at: context.repo.rootURL)
-        try admission.requireCurrent()
+        try await validateOrigin()
         var createdWorktree: GitWorktreeDescriptor?
         let worktree: GitWorktreeDescriptor
         switch choice {
@@ -8752,7 +8803,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let plan = try GitWorktreeDefaultPathPlanner.planAgentStart(repoRoot: context.repo.rootPath, worktrees: existingWorktrees, sessionID: sessionID)
             worktree = try await VCSService.shared.createGitWorktree(
                 request: plan.createRequest, at: context.repo.rootURL,
-                beforeCommit: { try await admission.requireCurrent() }
+                beforeCommit: { @MainActor in try await validateOrigin() }
             )
             createdWorktree = worktree
         case let .existingWorktree(selection):
@@ -15324,7 +15375,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            invocation.command == .computerUse,
            !CodexComputerUseWorkflow.isOffCommand(argumentsText: invocation.argumentsText)
         {
-            if let message = await armComputerUseForLocalUser(session: session) {
+            if let message = await armComputerUseForLocalUser(session: session, inputIsCurrent: { claim.ownsInput(to: session) }) {
                 return .blocked(message: message)
             }
             guard claim.ownsInput(to: session) else {
@@ -15520,12 +15571,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
         }
-        guard let admission = admitWorktreeTransition(forSessionID: sessionID) else {
+        func originIsCurrent() -> Bool {
+            !Task.isCancelled && isReadyForInitialNewWorktreeCommit(session) && operationIsCurrent()
+        }
+        let admission: AgentSessionWorktreeRuntime.Admission
+        do {
+            admission = try await admitWorktreeTransition(forSessionID: sessionID)
+        } catch {
+            guard originIsCurrent() else {
+                throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
+            }
+            throw error
+        }
+        guard originIsCurrent() else {
             throw InitialNewWorktreePreparationError.unavailable(Self.staleComposerSubmitTargetMessage)
         }
         try await admission.command.writer.scope.worktrees.prepareInitialExecutionLocation(
             choice, admission: admission, sessionName: resolvedSessionDisplayName(for: session.tabID),
-            operationIsCurrent: operationIsCurrent, revalidateResources: {}
+            operationIsCurrent: operationIsCurrent,
+            revalidateResources: { try await admission.resources.validatePlacement?() }
         )
     }
 
@@ -16845,15 +16909,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return UserTurnSubmissionResult.submitted
         }
 
-        let providerPreviewText = AgentSessionProviderInputRuntime.renderProviderMessage(
-            text: wrappedText,
-            attachments: attachmentsToSend,
-            agent: session.selectedAgent
-        )
-        let userInputTokenEstimate = usageRuntime.nonCodexContextUsageEstimator(for: session.selectedAgent)?
-            .enqueueUserTurnEstimate(messageForProvider: providerPreviewText, session: session)
-            ?? AgentSessionUsageRuntime.estimateRuntimeTokens(for: providerPreviewText)
-
         if route == .restartClaudeForImages {
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
@@ -16913,7 +16968,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return UserTurnSubmissionResult.submitted
         }
         if route == .waitingInstruction {
-            _ = usageRuntime.dequeuePendingNonCodexUserTokens(for: session) ?? userInputTokenEstimate
             dispatchWaitingInstruction()
             return .submitted
         }
@@ -16964,7 +17018,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 skipsSlashExpansion: providerSkipsSlashExpansion,
                 providerTaggedFiles: providerTaggedFiles
             )
-            if !accepted {
+            if accepted {
+                usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
+            } else {
                 session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
                 if let managedTurn {
                     withdrawAgentSessionLinkManagedTurn(
@@ -16974,6 +17030,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         } else {
+            usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
             // Shared follow-up queue for providers that consume queued instructions at the next turn boundary.
             session.pendingInstructions.append(.init(
                 providerText: wrappedText,

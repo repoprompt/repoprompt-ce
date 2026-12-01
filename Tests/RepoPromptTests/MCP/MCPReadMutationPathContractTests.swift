@@ -2976,6 +2976,33 @@ final class MCPReadMutationPathContractTests: XCTestCase {
     }
 
     @MainActor
+    func testRelativePromptExportRetainsDestinationWhenCatalogCannotMaterializeTheWrite() async throws {
+        let peer = try makeTemporaryDirectory(name: "Peer")
+        let owner = try makeTemporaryDirectory(name: "Owner")
+        try write("seed", to: owner.appendingPathComponent("reports/seed.txt"))
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: peer.path)
+        let root = try await store.loadRoot(path: owner.path)
+        let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: owner)
+        let relativePath = "reports/export.md"
+        let target = owner.appendingPathComponent(relativePath)
+        let saved = owner.appendingPathComponent("saved.md")
+        // A file replaced by a symlink after the write is excluded from catalog materialization.
+        await store.setCreateFilePostDiskWriteHandlerForTesting { _, _ in
+            try FileManager.default.moveItem(at: target, to: saved)
+            try FileManager.default.createSymbolicLink(at: target, withDestinationURL: saved)
+        }
+
+        let destination = try await server.writePromptExportFile(path: relativePath, content: "export", mutationRootMappings: [])
+        XCTAssertEqual(destination.rootID, root.id)
+        XCTAssertEqual(destination.absolutePath, target.standardizedFileURL.path)
+        XCTAssertEqual(destination.relativePath, relativePath)
+        XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "export")
+        let file = await store.file(rootID: root.id, relativePath: relativePath)
+        XCTAssertNil(file)
+    }
+
+    @MainActor
     func testPublicMCPFileActionsCollisionReturnsExistingPathError() async throws {
         let root = try makeTemporaryDirectory(name: "PublicMCPCreateCompetingCreator")
         let destination = root.appendingPathComponent("nested/NewFile.swift")

@@ -292,7 +292,9 @@ final class CodexComputerUseWorkflowTests: XCTestCase {
         let requestID = UUID()
         session.codexComputerUseArmingRequestID = requestID
         do {
-            try await coordinator.armCodexComputerUse(session: session, requestID: requestID)
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID) {
+                viewModel.currentTabID == session.tabID && viewModel.sessions[session.tabID] === session
+            }
             XCTFail("Unverified Codex must be refused before arming")
         } catch {
             XCTAssertEqual(error.localizedDescription, message)

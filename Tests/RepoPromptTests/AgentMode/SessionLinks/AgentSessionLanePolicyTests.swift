@@ -91,6 +91,41 @@ final class AgentSessionLanePolicyTests: XCTestCase {
         )
     }
 
+    func testAntigravityCurrentModelChangePreservesExactAdmissionButRemovalFencesProducers() throws {
+        let catalog = AgentModelCatalogRuntime.shared
+        let registry = catalog.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let availability = AgentModelCatalog.AvailabilityContext.none.assumingAvailable(.antigravity)
+        let low = AgentModelOption(rawValue: "fixture-gemini-low", displayName: "Low", description: nil, isDefault: false)
+        let high = AgentModelOption(rawValue: "fixture-gemini-high", displayName: "High", description: nil, isDefault: false)
+        let id = "antigravity:\(low.rawValue)"
+        XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [low, high], currentModelRaw: low.rawValue), for: .antigravity))
+        let generation = catalog.productionGeneration(for: .antigravity)
+        let options = AgentModelCatalog.options(for: .antigravity, availability: availability)
+        XCTAssertEqual(try AgentSessionLanePolicy.resolveModel(id, availability: availability).modelRaw, low.rawValue)
+
+        XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [low, high], currentModelRaw: high.rawValue), for: .antigravity))
+        XCTAssertEqual(registry.resolvedSnapshot(for: .antigravity)?.currentModelRaw, high.rawValue)
+        XCTAssertEqual(catalog.productionGeneration(for: .antigravity), generation)
+        XCTAssertNoThrow(try AgentSessionLanePolicy.resolveModel(id, availability: availability))
+        XCTAssertTrue(AgentModelCatalog.isValid(rawModel: low.rawValue, for: .antigravity, availability: availability))
+        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveModel(id, availability: .none)) {
+            XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .unavailable)
+        }
+
+        XCTAssertTrue(registry.updateDiscoveredModels(.init(options: [high], currentModelRaw: high.rawValue), for: .antigravity))
+        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveModel(id, availability: availability)) {
+            XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .catalogueUnavailable)
+        }
+        XCTAssertFalse(catalog.record(options, for: .antigravity, generation: generation))
+        _ = AgentModelCatalog.options(for: .antigravity, availability: availability)
+        XCTAssertNoThrow(try AgentSessionLanePolicy.resolveModel("antigravity:\(high.rawValue)", availability: availability))
+        XCTAssertThrowsError(try AgentSessionLanePolicy.resolveModel(id, availability: availability)) {
+            XCTAssertEqual($0 as? AgentModelCatalogRuntime.AdmissionError, .unadvertised)
+        }
+    }
+
     func testACPResetInvalidatesProducerThatReadBeforeMemoryWasCleared() throws {
         let registry = AgentModelCatalogRuntime.shared.acpRegistry
         let catalogue = AgentModelCatalogRuntime.shared
