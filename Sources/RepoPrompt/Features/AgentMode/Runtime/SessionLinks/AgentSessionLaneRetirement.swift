@@ -1,0 +1,222 @@
+import Foundation
+import RepoPromptDomainRuntime
+
+/// Exact carrier identity used by the archive transaction and its presentation subscribers.
+struct AgentSessionLaneArchiveTarget: Hashable {
+    let workspaceID: UUID
+    let tabID: UUID
+    let sessionID: UUID
+}
+
+/// A managed lane can be retired while its workspace has no presenter. A command owns the
+/// live incarnation. The workspace authority owns the active-to-archived carrier transition.
+@MainActor
+struct AgentSessionLaneRetirement {
+    private struct Plan {
+        let baseline: DomainWorkspaceSnapshot
+        let workspace: WorkspaceModel
+        let targets: Set<AgentSessionLaneArchiveTarget>
+        let disk: [AgentSessionLaneChildRetirementRecord]
+        let descendants: Set<UUID>
+        let writers: [AgentSessionRuntimeStore.Writer]
+    }
+
+    let command: AgentSessionRuntimeStore.Command
+    let host: AgentSessionRuntimeHost
+    private let activation: AgentSessionHostWorkspaceActivation
+
+    init?(runtime: AgentSessionLinkExecutionRuntime, endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        guard let command = runtime.admit(endpoint: endpoint),
+              let host = command.writer.scope.executableHost,
+              let activation = host.workspaceActivation,
+              activation.key.owner.workspaceID == endpoint.workspaceID
+        else { return nil }
+        self.command = command
+        self.host = host
+        self.activation = activation
+    }
+
+    var isReady: Bool {
+        command.isCurrent && ownsWorkspace && Self.isQuiescent(command.writer.session, in: host.scope)
+    }
+
+    private var ownsWorkspace: Bool {
+        activation.owns(scope: host.scope, route: host.route) && !host.scope.isRetiring && !Task.isCancelled
+    }
+
+    static func isQuiescent(_ session: AgentTabSession, in scope: AgentSessionRuntimeStore.Scope) -> Bool {
+        scope.settlement(for: session).canJoinHostDrain
+    }
+
+    static func liveChildRecords(in scope: AgentSessionRuntimeStore.Scope) -> [AgentSessionLaneChildRetirementRecord] {
+        scope.sessions.values.compactMap { session in
+            guard let id = session.activeAgentSessionID else { return nil }
+            return .init(
+                sessionID: id, parentSessionID: session.parentSessionID,
+                blocksRetirement: !isQuiescent(session, in: scope),
+                source: session.hasLoadedPersistedState ? .hydratedSession : .unhydratedSession
+            )
+        }
+    }
+
+    func hasBlockingPersistedDescendant(live: @MainActor () -> [AgentSessionLaneChildRetirementRecord]) async -> Bool {
+        let catalog = await activation.authority.snapshot()
+        guard ownsWorkspace, let disk = try? await Self.persistedChildRecords(catalog), ownsWorkspace else { return true }
+        return AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
+            of: command.identity.sessionID,
+            in: AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: disk)
+        )
+    }
+
+    func run(
+        commit: Bool, live: @escaping @MainActor () -> [AgentSessionLaneChildRetirementRecord],
+        isStillRetirable: @escaping @MainActor () -> Bool,
+        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void
+    ) async -> Bool {
+        guard isReady, isStillRetirable(), let plan = await prepare(live: live, isStillRetirable: isStillRetirable) else { return false }
+        guard commit else { return true }
+        return await archive(plan, live: live, isStillRetirable: isStillRetirable, didArchive: didArchive)
+    }
+
+    private func prepare(
+        live: @MainActor () -> [AgentSessionLaneChildRetirementRecord],
+        isStillRetirable: @MainActor () -> Bool
+    ) async -> Plan? {
+        let catalog = await activation.authority.snapshot()
+        let workspaceID = command.identity.workspaceID
+        let sessionID = command.identity.sessionID
+        guard isReady, isStillRetirable(),
+              let baseline = catalog.workspaces.first(where: { $0.document.workspaceID == workspaceID }),
+              baseline.health.acceptsMutations, !baseline.document.metadata.isEphemeral,
+              let disk = try? await Self.persistedChildRecords(catalog),
+              let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation
+              .decode([baseline]).models[workspaceID],
+              workspace.id == workspaceID, !workspace.composeTabsDecodeWasLossy
+        else { return nil }
+        let records = AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: disk)
+        guard !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(of: sessionID, in: records) else { return nil }
+        let descendants = AgentSessionLaneChildRetirementRecord.descendantIDs(of: sessionID, in: records)
+        let ids = descendants.union([sessionID])
+        var targets: Set<AgentSessionLaneArchiveTarget> = []
+        var seen: Set<UUID> = []
+        let exact = AgentSessionLaneArchiveTarget(workspaceID: workspaceID, tabID: command.writer.session.tabID, sessionID: sessionID)
+        for entry in catalog.workspaces {
+            for carrier in entry.document.metadata.agentIdentityClaims where carrier.location == .composed {
+                guard let id = carrier.activeAgentSessionID, ids.contains(id) else { continue }
+                guard entry.document.workspaceID == workspaceID, seen.insert(id).inserted else { return nil }
+                targets.insert(.init(workspaceID: workspaceID, tabID: carrier.tabID, sessionID: id))
+            }
+        }
+        guard targets.contains(exact), Set(targets.map(\.tabID)).count == targets.count else { return nil }
+
+        var writers: [AgentSessionRuntimeStore.Writer] = []
+        let store = AgentSessionRuntimeStore.shared
+        for target in targets {
+            switch store.resolveWriter(sessionID: target.sessionID, expectedWorkspaceID: workspaceID) {
+            case let .unique(writer):
+                guard writer.session.tabID == target.tabID, writer.scope.executableHost != nil,
+                      Self.isQuiescent(writer.session, in: writer.scope),
+                      case .success = await writer.scope.persistence.flushSaveRequired(writer: writer)
+                else { return nil }
+                writers.append(writer)
+            case .unavailable(.absent):
+                guard target != exact else { return nil }
+            case .unavailable, .conflicting:
+                return nil
+            }
+        }
+        guard isReady, isStillRetirable(),
+              await activation.authority.canonicalWorkspaceSnapshot(workspaceID) == baseline,
+              isReady, isStillRetirable()
+        else { return nil }
+        let plan = Plan(baseline: baseline, workspace: workspace, targets: targets, disk: disk, descendants: descendants, writers: writers)
+        return Self.writersStillMatch(plan) ? plan : nil
+    }
+
+    private func archive(
+        _ plan: Plan, live: @escaping @MainActor () -> [AgentSessionLaneChildRetirementRecord],
+        isStillRetirable: @escaping @MainActor () -> Bool,
+        didArchive: @MainActor (WorkspaceModel, [StashedTab], UInt64) -> Void
+    ) async -> Bool {
+        let tabIDs = Set(plan.targets.map(\.tabID))
+        var projected = plan.workspace
+        let archived = projected.composeTabs.filter { tabIDs.contains($0.id) }.map { StashedTab(tab: $0) }
+        guard Set(archived.map(\.tab.id)) == tabIDs, archived.count == tabIDs.count,
+              !projected.stashedTabs.contains(where: { tabIDs.contains($0.tab.id) })
+        else { return false }
+        projected.composeTabs.removeAll { tabIDs.contains($0.id) }
+        projected.stashedTabs.append(contentsOf: archived)
+        projected.normalizeComposeTabInvariants()
+        projected.dateModified = Date()
+        let authority = activation.authority
+        guard let document = try? await WorkspaceFileDecodeCache.shared.documentPreparation.document(
+            for: projected, fileURL: plan.baseline.document.fileURL
+        ) else { return false }
+
+        let admission = AgentSessionRuntimeStore.shared.makeLaneArchiveAdmission(plan.targets)
+        defer { admission.release() }
+        let origin = DomainCommandOrigin.appMCP(connectionID: nil)
+        let working = await authority.store.replaceWorkingAgentCarrier(
+            document: document, workspaceRevision: plan.baseline.revisions.workingRevision,
+            origin: origin, operationID: UUID(), validatesOrigin: { @MainActor in
+                guard ownsWorkspace, Self.writersStillMatch(plan) else { return false }
+                let records = AgentSessionLaneChildRetirementRecord.merge(live: live(), persisted: plan.disk)
+                let sessionID = command.identity.sessionID
+                guard !AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(of: sessionID, in: records),
+                      AgentSessionLaneChildRetirementRecord.descendantIDs(of: sessionID, in: records) == plan.descendants
+                else { return false }
+                if admission.isHeld { return true }
+                return isReady && isStillRetirable() && admission.acquire()
+            }
+        )
+        guard working.errorCode == nil, [.applied, .unchanged, .deduplicated].contains(working.disposition),
+              (working.resultingDigest ?? working.workspace?.document.contentDigest) == document.contentDigest,
+              let revision = working.after ?? working.workspace?.revisions else { return false }
+
+        didArchive(projected, archived, revision.workingRevision)
+        for writer in plan.writers where writer.ownsPersistentClaim {
+            guard let runtimeHost = writer.scope.executableHost else { continue }
+            await runtimeHost.workspaceActivation?.releaseArchivedSessionWorktreeOwnership(writer)
+            runtimeHost.beginCommittedLaneArchive(writer)
+        }
+        // The working journal already owns the archive. If the workspace was dirty, leave the
+        // unrelated working edits on their original save schedule.
+        if plan.baseline.revisions.dirtyRevision == nil {
+            _ = try? await authority.saveFailClosed(
+                document, expectedWorkspaceRevision: revision.workingRevision,
+                expectedContentDigest: document.contentDigest, origin: origin
+            )
+        }
+        return true
+    }
+
+    private static func writersStillMatch(_ plan: Plan) -> Bool {
+        let admitted = Dictionary(uniqueKeysWithValues: plan.writers.map { ($0.identity.sessionID, $0.identity) })
+        return plan.targets.allSatisfy { target in
+            switch AgentSessionRuntimeStore.shared.resolveWriter(sessionID: target.sessionID, expectedWorkspaceID: target.workspaceID) {
+            case let .unique(writer):
+                admitted[target.sessionID] == writer.identity && isQuiescent(writer.session, in: writer.scope)
+            case .unavailable(.absent):
+                admitted[target.sessionID] == nil
+            case .unavailable, .conflicting:
+                false
+            }
+        }
+    }
+
+    private static func persistedChildRecords(_ catalog: DomainWorkspaceCatalogSnapshot) async throws -> [AgentSessionLaneChildRetirementRecord] {
+        guard catalog.isBootstrapped, catalog.unavailableWorkspaceIDs.isEmpty else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        var records: [AgentSessionLaneChildRetirementRecord] = []
+        for entry in catalog.workspaces {
+            let metadata = entry.document.metadata
+            let workspace = WorkspaceModel(
+                id: metadata.workspaceID, name: metadata.name, repoPaths: [],
+                customStoragePath: metadata.customStoragePath, ephemeralFlag: metadata.isEphemeral
+            )
+            try await records.append(contentsOf: AgentSessionDataService.shared.persistedChildRetirementRecords(workspace: workspace))
+        }
+        return records
+    }
+}

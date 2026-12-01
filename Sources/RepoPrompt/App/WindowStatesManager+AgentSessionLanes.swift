@@ -58,9 +58,15 @@ extension WindowStatesManager {
     }
 
     private func agentSessionLinkLiveChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
-        allWindows.filter { !$0.isClosing }.flatMap {
+        let runtimeRecords = agentRuntimeStore.retainedExecutionHosts.flatMap {
+            AgentSessionLaneRetirement.liveChildRecords(in: $0.scope)
+        }
+        let localRecords = allWindows.filter {
+            !$0.isClosing && $0.agentModeViewModel.runtimeHost.route.identity.kind != .independent
+        }.flatMap {
             $0.agentModeViewModel.agentSessionLinkChildRetirementRecords()
         }
+        return runtimeRecords + localRecords
     }
 
     func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool {
@@ -80,23 +86,7 @@ extension WindowStatesManager {
     private func agentSessionLinkMergedChildRetirementRecords(
         persisted: [AgentSessionLaneChildRetirementRecord]
     ) -> [AgentSessionLaneChildRetirementRecord] {
-        var persistedBySessionID: [UUID: [AgentSessionLaneChildRetirementRecord]] = [:]
-        for record in persisted {
-            persistedBySessionID[record.sessionID, default: []].append(record)
-        }
-        var liveBySessionID: [UUID: [AgentSessionLaneChildRetirementRecord]] = [:]
-        for record in agentSessionLinkLiveChildRetirementRecords() {
-            liveBySessionID[record.sessionID, default: []].append(record)
-        }
-        var merged: [AgentSessionLaneChildRetirementRecord] = []
-        for sessionID in Set(persistedBySessionID.keys).union(liveBySessionID.keys) {
-            merged += AgentSessionLaneChildRetirementRecord.merging(
-                sessionID: sessionID,
-                live: liveBySessionID[sessionID] ?? [],
-                persisted: persistedBySessionID[sessionID] ?? []
-            )
-        }
-        return merged
+        AgentSessionLaneChildRetirementRecord.merge(live: agentSessionLinkLiveChildRetirementRecords(), persisted: persisted)
     }
 
     private func agentSessionLinkPersistedChildRetirementRecords() async throws -> [AgentSessionLaneChildRetirementRecord] {
@@ -150,7 +140,36 @@ extension WindowStatesManager {
         }
     #endif
 
+    private func canonicalLaneRetirement(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionLaneRetirement? {
+        independentLinkRuntime(for: endpoint).flatMap { AgentSessionLaneRetirement(runtime: $0, endpoint: endpoint) }
+    }
+
+    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        if canonicalLaneRetirement(for: endpoint) != nil { return true }
+        return agentSessionLinkBindingCount(sessionID: endpoint.sessionID) == 1
+    }
+
+    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        if canonicalLaneRetirement(for: endpoint) != nil {
+            return AgentSessionLaneChildRetirementRecord.hasBlockingDescendant(
+                of: endpoint.sessionID, in: agentRuntimeStore.liveLaneChildRetirementRecords()
+            )
+        }
+        return agentSessionLinkHasActiveChildSessions(parentSessionID: endpoint.sessionID)
+    }
+
+    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+        if let retirement = canonicalLaneRetirement(for: endpoint) {
+            return await retirement.hasBlockingPersistedDescendant(live: agentRuntimeStore.liveLaneChildRetirementRecords)
+        }
+        return await agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: endpoint.sessionID)
+    }
+
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
+        if let retirement = canonicalLaneRetirement(for: endpoint) {
+            guard retirement.isReady else { return nil }
+            return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID, fencesPresentation: false)
+        }
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),
               !window.isClosing,
@@ -254,6 +273,15 @@ extension WindowStatesManager {
         commit: Bool,
         isStillRetirable: @escaping @MainActor () -> Bool
     ) async -> Bool {
+        if let retirement = canonicalLaneRetirement(for: endpoint) {
+            return await retirement.run(
+                commit: commit, live: agentRuntimeStore.liveLaneChildRetirementRecords, isStillRetirable: isStillRetirable
+            ) { canonical, archived, revision in
+                for window in allWindows where !window.isClosing {
+                    window.workspaceManager.projectCommittedLaneArchive(canonical: canonical, archived: archived, revision: revision)
+                }
+            }
+        }
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),
               !window.isClosing,
@@ -335,6 +363,7 @@ extension WindowStatesManager {
     }
 
     func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        if let retirement = canonicalLaneRetirement(for: endpoint) { return retirement.isReady }
         guard !isTerminating,
               let window = window(withID: endpoint.windowID),
               !window.isClosing

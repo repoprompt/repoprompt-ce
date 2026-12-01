@@ -82,7 +82,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         let prefix = Self.agentHostRecoveryWarningPrefix
         guard !isTerminating, warningID.hasPrefix(prefix),
               let recoveryID = UUID(uuidString: String(warningID.dropFirst(prefix.count))),
-              let drain = (agentRuntimeStore.retainedDrains + agentRuntimeStore.retainedSessionDeletionDrains).first(where: { $0.recoveryID == recoveryID }),
+              let drain = (agentRuntimeStore.retainedDrains + agentRuntimeStore.retainedSessionRemovalDrains).first(where: { $0.recoveryID == recoveryID }),
               case .retained? = drain.outcome else { return }
         observeAgentHostDrainRecovery(drain)
         drain.attemptRecovery()

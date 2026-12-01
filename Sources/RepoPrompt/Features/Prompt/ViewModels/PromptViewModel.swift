@@ -2850,23 +2850,44 @@ class PromptViewModel: ObservableObject {
     }
 
     @MainActor
+    var presentedComposeTabSelection: WorkspaceComposeTabSelection? {
+        guard let workspaceID = sidebarWorkspaceSnapshot?.workspaceID, let activeComposeTabID else { return nil }
+        return WorkspaceComposeTabSelection(workspaceID: workspaceID, tabID: activeComposeTabID)
+    }
+
+    /// Install an explicit activation, including the saved selection when entering a workspace.
+    @MainActor
     func loadComposeTabsFromWorkspace(_ workspace: WorkspaceModel, syncPromptText: Bool = false) {
+        let tabID = WorkspaceComposeTabSelection.resolve(in: workspace)
+        applyComposeTabPresentation(workspace, tabID: tabID, syncPromptTextFor: syncPromptText ? tabID : nil)
+    }
+
+    /// Reconcile a background change with the selection of the currently presented workspace.
+    @MainActor
+    func refreshComposeTabsFromWorkspace(_ workspace: WorkspaceModel, syncPromptTextFor tabID: UUID? = nil) {
+        guard workspaceManager?.activeWorkspaceID == workspace.id,
+              sidebarWorkspaceSnapshot?.workspaceID == workspace.id
+        else { return }
+        let selected = WorkspaceComposeTabSelection.resolve(in: workspace, preserving: presentedComposeTabSelection)
+        applyComposeTabPresentation(workspace, tabID: selected, syncPromptTextFor: tabID)
+    }
+
+    @MainActor
+    private func applyComposeTabPresentation(_ workspace: WorkspaceModel, tabID: UUID?, syncPromptTextFor: UUID?) {
         currentComposeTabs = workspace.composeTabs
-        activeComposeTabID = workspace.activeComposeTabID ?? workspace.composeTabs.first?.id
-        let validIDs = Set(workspace.composeTabs.map(\.id))
-        dirtyTabIDs = dirtyTabIDs.intersection(validIDs)
-        updateActiveTabDirtyState()
         currentStashedTabs = workspace.stashedTabs
         sidebarWorkspaceSnapshot = SidebarWorkspaceSnapshot(
             workspaceID: workspace.id,
             composeTabs: workspace.composeTabs,
             stashedTabs: workspace.stashedTabs
         )
+        activeComposeTabID = tabID
+        let validIDs = Set(workspace.composeTabs.map(\.id))
+        dirtyTabIDs = dirtyTabIDs.intersection(validIDs)
+        updateActiveTabDirtyState()
 
-        // Sync promptText from the active tab to the live UI binding (only when explicitly requested)
-        if syncPromptText,
-           let activeID = activeComposeTabID,
-           let activeTab = workspace.composeTabs.first(where: { $0.id == activeID })
+        if let tabID, syncPromptTextFor == tabID,
+           let activeTab = workspace.composeTabs.first(where: { $0.id == tabID })
         {
             promptText = activeTab.promptText
         }
@@ -3263,7 +3284,7 @@ class PromptViewModel: ObservableObject {
         guard onCreated?(newTab) ?? true else { return nil }
         manager.workspaces[index].composeTabs.append(newTab)
         // Keep existing active tab; just sync lists
-        loadComposeTabsFromWorkspace(manager.workspaces[index])
+        refreshComposeTabsFromWorkspace(manager.workspaces[index])
 
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
@@ -3384,7 +3405,7 @@ class PromptViewModel: ObservableObject {
                 )
             }
             manager.workspaces[index].composeTabs.append(newTab)
-            loadComposeTabsFromWorkspace(manager.workspaces[index])
+            refreshComposeTabsFromWorkspace(manager.workspaces[index])
             manager.markWorkspaceDirty(workspaceID: expectedWorkspaceID)
 
             timing.begin(.save)
@@ -3790,7 +3811,7 @@ class PromptViewModel: ObservableObject {
         guard changed.contains(id) else { return }
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
-        if let current = manager.activeWorkspace { loadComposeTabsFromWorkspace(current) }
+        if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
         NotificationCenter.default.post(
             name: .composeTabNameChanged,
             object: nil,
@@ -4478,7 +4499,7 @@ class PromptViewModel: ObservableObject {
         let item = tabs.remove(at: sourceIndex)
         tabs.insert(item, at: clamped)
         manager.workspaces[index].composeTabs = tabs
-        loadComposeTabsFromWorkspace(manager.workspaces[index])
+        refreshComposeTabsFromWorkspace(manager.workspaces[index])
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
     }
@@ -4718,7 +4739,7 @@ class PromptViewModel: ObservableObject {
             }
         }
         manager.workspaces[index].stashedTabs = freshStashedTabs.filter { !stashedTabIDs.contains($0.id) }
-        loadComposeTabsFromWorkspace(manager.workspaces[index])
+        refreshComposeTabsFromWorkspace(manager.workspaces[index])
         onProjectionRemovalCommitted?(tabIDs)
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
@@ -4787,7 +4808,7 @@ class PromptViewModel: ObservableObject {
         guard !updatedTabIDs.isEmpty else {
             return ComposeTabPinMutationReport(updatedTabIDs: [], contextRejected: false)
         }
-        if let current = manager.activeWorkspace { loadComposeTabsFromWorkspace(current) }
+        if let current = manager.activeWorkspace { refreshComposeTabsFromWorkspace(current) }
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         return ComposeTabPinMutationReport(updatedTabIDs: updatedTabIDs, contextRejected: false)
@@ -4822,7 +4843,7 @@ class PromptViewModel: ObservableObject {
             }
         }
         guard changed else { return true }
-        loadComposeTabsFromWorkspace(manager.workspaces[index])
+        refreshComposeTabsFromWorkspace(manager.workspaces[index])
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         return true

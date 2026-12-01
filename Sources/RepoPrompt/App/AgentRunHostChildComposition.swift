@@ -108,7 +108,7 @@ extension AgentHostSessionCreation {
         expiry: AgentRunStartExpiry? = nil
     ) async throws -> String? {
         try await AgentRunHostStartTransaction.prepareWorktree(
-            request, from: source, host: host, command: command, stopFence: stopFence, expiry: expiry,
+            request, for: .newSession, from: source, host: host, command: command, stopFence: stopFence, expiry: expiry,
             requireTarget: {
                 try self.requireProvisionalPlacement()
             }
@@ -119,7 +119,8 @@ extension AgentHostSessionCreation {
 extension AgentRunHostStartTransaction {
     /// The child, whether fresh or restored, receives inherited roots only from this source.
     static func prepareWorktree(
-        _ request: AgentMCPStartWorktreeCoordinator.Request, from source: AgentRunHostAdmission,
+        _ request: AgentMCPStartWorktreeCoordinator.Request,
+        for target: AgentMCPStartWorktreeCoordinator.Request.Target, from source: AgentRunHostAdmission,
         host: AgentSessionRuntimeHost, command: AgentSessionRuntimeStore.Command, stopFence: AgentRunStartStopFence,
         expiry: AgentRunStartExpiry? = nil,
         validatesCarrier: @escaping @MainActor (DomainWorkspaceSnapshot) -> Bool = { _ in true },
@@ -155,7 +156,7 @@ extension AgentRunHostStartTransaction {
             else { throw MCPFileToolAuthorityFailure.superseded }
         }
         try await requireCurrent()
-        if !request.hasExplicitWorktreeArgs, request.inheritParentWorktreeBindings {
+        if request.inheritsParentWorktreeBindings(for: target) {
             let inherited = source.connection.lookupSource.worktreeBindings
             guard (session.parentSessionID ?? proposedParentID) == source.source.identity.sessionID else {
                 throw MCPError.invalidParams("agent_run.start could not confirm the routed parent for worktree inheritance.")

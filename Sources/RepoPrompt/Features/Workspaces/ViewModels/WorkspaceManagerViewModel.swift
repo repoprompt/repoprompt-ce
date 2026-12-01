@@ -10125,7 +10125,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             decodedWorkspaceIDs: decodedWorkspaceIDs,
             projectedDigestsByWorkspaceID: digestsByWorkspaceID
         )
-        let reconciledWorkspaces = recoveryOverlay.workspaces
+        var reconciledWorkspaces = recoveryOverlay.workspaces
+        applyVisibleComposeTabSelection(to: &reconciledWorkspaces)
         for projected in reconciledWorkspaces
             where decodedWorkspaceIDs.contains(projected.id) && !staleWorkspaceIDs.contains(projected.id)
             && !recoveryOverlay.heldWorkspaceIDs.contains(projected.id)
@@ -10169,6 +10170,44 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Projection-issue recovery is scoped by witness at `applyDomainWorkspaceCatalog`.
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
         return true
+    }
+
+    /// Apply the window's tab selection after document and carrier reconciliation. This is a
+    /// presentation overlay and never a reason to repair or publish a canonical document.
+    private func applyVisibleComposeTabSelection(to projection: inout [WorkspaceModel]) {
+        guard !isSwitchingWorkspace, let selection = promptViewModel.presentedComposeTabSelection,
+              selection.workspaceID == activeWorkspaceID,
+              let index = projection.firstIndex(where: { $0.id == selection.workspaceID })
+        else { return }
+        let workspace = projection[index]
+        let selected = WorkspaceComposeTabSelection.resolve(in: workspace, preserving: selection)
+        if workspace.activeComposeTabID != selected { projection[index].activeComposeTabID = selected }
+    }
+
+    /// Mirror the exact archived rows already written by workspace authority. A window can be
+    /// absent or have a newer projection. Neither condition affects the committed archive.
+    func projectCommittedLaneArchive(canonical: WorkspaceModel, archived: [StashedTab], revision: UInt64) {
+        guard !isPreparingForWindowClose, let index = workspaceIndex(for: canonical.id),
+              (domainWorkspaceRevisionsByID[canonical.id]?.workingRevision ?? 0) <= revision else { return }
+        var local = workspaces[index]
+        let byTabID = Dictionary(uniqueKeysWithValues: archived.map { ($0.tab.id, $0) })
+        let moving = local.composeTabs.compactMap { tab -> StashedTab? in
+            guard let stashed = byTabID[tab.id], stashed.tab.activeAgentSessionID == tab.activeAgentSessionID
+            else { return nil }
+            return stashed
+        }
+        guard !moving.isEmpty else { return }
+        let ids = Set(moving.map(\.tab.id))
+        local.composeTabs.removeAll { ids.contains($0.id) }
+        local.stashedTabs.removeAll { ids.contains($0.tab.id) }
+        local.stashedTabs.append(contentsOf: moving)
+        if local.composeTabs.isEmpty { local.composeTabs = canonical.composeTabs }
+        let visible = activeWorkspaceID == canonical.id ? promptViewModel.presentedComposeTabSelection : nil
+        local.activeComposeTabID = WorkspaceComposeTabSelection.resolve(in: local, preserving: visible)
+        workspaces[index] = local
+        if activeWorkspaceID == canonical.id, let current = workspace(withID: canonical.id) {
+            promptViewModel.refreshComposeTabsFromWorkspace(current)
+        }
     }
 
     /// Rejects before any mutation: closing, cancelled, older publication, or a catalog revision below
@@ -11152,9 +11191,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 )
                 workspaces[workspaceIndex].dateModified = Date()
                 if workspaces[workspaceIndex].id == activeWorkspaceID {
-                    // Sync promptText to live UI if updating the active tab
-                    let isActiveTab = workspaces[workspaceIndex].activeComposeTabID == tab.id
-                    promptViewModel.loadComposeTabsFromWorkspace(workspaces[workspaceIndex], syncPromptText: isActiveTab)
+                    promptViewModel.refreshComposeTabsFromWorkspace(workspaces[workspaceIndex], syncPromptTextFor: tab.id)
                 }
                 if markDirty {
                     markWorkspaceDirty()
@@ -11592,6 +11629,13 @@ class WorkspaceManagerViewModel: ObservableObject {
     ) -> ComposeTabState? {
         guard workspaces.indices.contains(index) else { return nil }
         var workspace = workspaces[index]
+        // Live editor contents belong to the presented tab, even if a document publication
+        // has just changed the manager's model. A mismatch cannot be captured into either tab.
+        if let presented = promptViewModel.presentedComposeTabSelection,
+           presented.workspaceID != workspace.id || presented.tabID != workspace.activeComposeTabID
+        {
+            return nil
+        }
         let (name, _) = activeComposeTabContext()
         if let activeTabID = workspace.activeComposeTabID,
            let tabIndex = workspace.composeTabs.firstIndex(where: { $0.id == activeTabID })
@@ -11669,7 +11713,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ workspace: WorkspaceModel,
         capturedSnapshot: ComposeTabState?
     ) {
-        let activeTabID = workspace.activeComposeTabID ?? workspace.composeTabs.first?.id
+        let activeTabID = WorkspaceComposeTabSelection.resolve(in: workspace, preserving: promptViewModel.presentedComposeTabSelection)
         if capturedSnapshot?.id == activeTabID,
            promptViewModel.activeComposeTabID == activeTabID,
            promptViewModel.currentComposeTabs.map(\.id) == workspace.composeTabs.map(\.id),
@@ -11681,7 +11725,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard promptViewModel.currentComposeTabs != workspace.composeTabs
             || promptViewModel.activeComposeTabID != activeTabID
         else { return }
-        promptViewModel.loadComposeTabsFromWorkspace(workspace)
+        promptViewModel.refreshComposeTabsFromWorkspace(workspace)
         #if DEBUG
             savePathComposeTabReloadCountForTesting += 1
         #endif
@@ -12584,7 +12628,9 @@ class WorkspaceManagerViewModel: ObservableObject {
                 workspaces,
                 [workspaceID: .working(revision: snapshot.revisions.workingRevision, digest: snapshot.document.contentDigest)]
             )
-            workspaces = lifecycleProjection?.workspaces ?? projected
+            projected = lifecycleProjection?.workspaces ?? projected
+            applyVisibleComposeTabSelection(to: &projected)
+            workspaces = projected
             if let protectedWorkspaceIDs = lifecycleProjection?.newlyRequiredRepairWorkspaceIDs {
                 for protectedWorkspaceID in protectedWorkspaceIDs {
                     bumpStateVersion(for: protectedWorkspaceID)
@@ -12593,7 +12639,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             if activeWorkspaceID == workspaceID,
                let refreshed = workspace(withID: workspaceID)
             {
-                promptViewModel.loadComposeTabsFromWorkspace(refreshed)
+                promptViewModel.refreshComposeTabsFromWorkspace(refreshed)
             }
             WorkspaceFileDecodeCache.shared.invalidate(url: snapshot.document.fileURL)
         }
@@ -12668,14 +12714,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         {
             throw AgentAdmissionCanonicalRefreshError.duplicateTabID(duplicateID)
         }
-        if let localActiveTabID = local.activeComposeTabID,
-           refreshed.composeTabs.contains(where: { $0.id == localActiveTabID })
-        {
-            refreshed.activeComposeTabID = localActiveTabID
-        } else {
-            refreshed.activeComposeTabID = canonical.activeComposeTabID
-                ?? refreshed.composeTabs.first?.id
-        }
+        refreshed.activeComposeTabID = canonical.activeComposeTabID
+        let selection = local.activeComposeTabID.map { WorkspaceComposeTabSelection(workspaceID: local.id, tabID: $0) }
+        refreshed.activeComposeTabID = WorkspaceComposeTabSelection.resolve(in: refreshed, preserving: selection)
         return refreshed
     }
 

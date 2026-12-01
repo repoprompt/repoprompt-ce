@@ -214,6 +214,14 @@ struct AgentSessionLaneCreateReceipt: Equatable {
 
 /// Retirement may stash a settled subtree, but must preserve every descendant that still owns work.
 struct AgentSessionLaneChildRetirementRecord {
+    static func merge(live: [Self], persisted: [Self]) -> [Self] {
+        let savedByID = Dictionary(grouping: persisted, by: \.sessionID)
+        let liveByID = Dictionary(grouping: live, by: \.sessionID)
+        return Set(savedByID.keys).union(liveByID.keys).flatMap { id in
+            merging(sessionID: id, live: liveByID[id, default: []], persisted: savedByID[id, default: []])
+        }
+    }
+
     /// Which evidence produced the record. Only a hydrated session is newer than its unflushed disk
     /// header, so only it may shadow persisted or index blocking state; the rest can add edges and
     /// blocking evidence but never erase them.

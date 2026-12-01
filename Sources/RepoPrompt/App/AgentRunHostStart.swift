@@ -239,7 +239,7 @@ extension AgentRunHostAdmission {
 
         didAdmit(target, targetHost)
         let workspacePath = try await AgentRunHostStartTransaction.prepareWorktree(
-            request.worktree, from: self, host: targetHost, command: target, stopFence: stopFence,
+            request.worktree, for: .existingSession, from: self, host: targetHost, command: target, stopFence: stopFence,
             expiry: expiry, validatesCarrier: matchesCarrier, proposedParentID: parent, requireTarget: requireAdmission
         )
         let parameters = try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)

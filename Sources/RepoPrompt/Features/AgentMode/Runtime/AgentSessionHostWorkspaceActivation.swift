@@ -33,6 +33,15 @@ final class AgentSessionHostWorkspaceActivation {
         savedTarget?.entry.id
     }
 
+    func releaseArchivedSessionWorktreeOwnership(_ writer: AgentSessionRuntimeStore.Writer) async {
+        guard writer.scope.executableHost?.workspaceActivation === self else { return }
+        let sessionID = writer.identity.sessionID
+        let files = resources.files
+        guard let token = await files.currentSessionWorktreeOwnershipToken(ownerID: sessionID),
+              writer.ownsPersistentClaim else { return }
+        _ = await files.releaseSessionWorktreeOwnership(ifOwnedBy: token)
+    }
+
     private var savedSelection: StoredSelection?
     private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?

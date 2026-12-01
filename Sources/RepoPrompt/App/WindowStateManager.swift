@@ -259,7 +259,7 @@ final class WorkspaceActivityCoordinator {
     private var workspaceManagersByOwnerID: [UUID: WeakWorkspaceManager] = [:]
     private var activationWorkspaceIDByLeaseID: [UUID: UUID] = [:]
     private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:]
-    private var laneRetirementClaimIDByWorkspaceID: [UUID: UUID] = [:]
+    private var laneRetirementClaims: [UUID: (id: UUID, fencesPresentation: Bool)] = [:]
     private let confirmedDeletionTimeout: Duration
 
     init(confirmedDeletionTimeout: Duration = .seconds(15)) {
@@ -276,7 +276,7 @@ final class WorkspaceActivityCoordinator {
 
     func beginActivation(workspaceID: UUID) -> ActivationLease? {
         guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
-              laneRetirementClaimIDByWorkspaceID[workspaceID] == nil
+              laneRetirementClaims[workspaceID]?.fencesPresentation != true
         else { return nil }
         let lease = ActivationLease(id: UUID(), workspaceID: workspaceID)
         activationWorkspaceIDByLeaseID[lease.id] = workspaceID
@@ -288,19 +288,19 @@ final class WorkspaceActivityCoordinator {
         activationWorkspaceIDByLeaseID.removeValue(forKey: lease.id)
     }
 
-    func claimLaneRetirement(workspaceID: UUID) -> UUID? {
+    func claimLaneRetirement(workspaceID: UUID, fencesPresentation: Bool = true) -> UUID? {
         guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
-              laneRetirementClaimIDByWorkspaceID[workspaceID] == nil,
-              !activationWorkspaceIDByLeaseID.values.contains(workspaceID)
+              laneRetirementClaims[workspaceID] == nil,
+              !fencesPresentation || !activationWorkspaceIDByLeaseID.values.contains(workspaceID)
         else { return nil }
         let claimID = UUID()
-        laneRetirementClaimIDByWorkspaceID[workspaceID] = claimID
+        laneRetirementClaims[workspaceID] = (claimID, fencesPresentation)
         return claimID
     }
 
     func releaseLaneRetirement(workspaceID: UUID, claimID: UUID) {
-        guard laneRetirementClaimIDByWorkspaceID[workspaceID] == claimID else { return }
-        laneRetirementClaimIDByWorkspaceID.removeValue(forKey: workspaceID)
+        guard laneRetirementClaims[workspaceID]?.id == claimID else { return }
+        laneRetirementClaims.removeValue(forKey: workspaceID)
     }
 
     func claimDeletion(workspaceIDs: Set<UUID>) -> DeletionClaim {
@@ -320,7 +320,7 @@ final class WorkspaceActivityCoordinator {
                 blockedReasonsByWorkspaceID[workspaceID] = "Workspace is being activated in another window."
             } else if deletionLeaseIDByWorkspaceID[workspaceID] != nil {
                 blockedReasonsByWorkspaceID[workspaceID] = "Workspace deletion is already in progress."
-            } else if laneRetirementClaimIDByWorkspaceID[workspaceID] != nil {
+            } else if laneRetirementClaims[workspaceID] != nil {
                 blockedReasonsByWorkspaceID[workspaceID] = "A lane is being retired in this workspace."
             } else {
                 deletionLeaseIDByWorkspaceID[workspaceID] = leaseID
@@ -354,7 +354,7 @@ final class WorkspaceActivityCoordinator {
         for workspaceID in workspaceIDs {
             if deletionLeaseIDByWorkspaceID[workspaceID] != nil {
                 failures[workspaceID] = "Workspace deletion is already in progress."
-            } else if laneRetirementClaimIDByWorkspaceID[workspaceID] != nil {
+            } else if laneRetirementClaims[workspaceID] != nil {
                 failures[workspaceID] = "A lane is being retired in this workspace."
             } else {
                 deletionLeaseIDByWorkspaceID[workspaceID] = leaseID

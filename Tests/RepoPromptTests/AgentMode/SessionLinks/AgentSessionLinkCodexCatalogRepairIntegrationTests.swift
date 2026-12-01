@@ -1021,8 +1021,12 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
             for id in laneIDs {
                 let retired = try await call(MCPWindowToolName.agentSessionLink, ["op": "retire_lane", "session_id": id])
-                XCTAssertEqual(retired["result"] as? String, "retired")
+                XCTAssertEqual(retired["result"] as? String, "retired", "Retirement receipt: \(retired)")
             }
+            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            let canonical = await store.canonicalWorkspaceSnapshot(workspaceID)
+            let archivedIDs = canonical?.document.metadata.agentIdentityClaims.filter { $0.location == .stashed }.map(\.tabID) ?? []
+            XCTAssertTrue(Set(laneTabs).isSubset(of: archivedIDs), "The authority commits archive placement independently of the window")
             let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             XCTAssertTrue(laneTabs.allSatisfy { id in active.stashedTabs.contains { $0.tab.id == id } })
             XCTAssertTrue(laneTabs.allSatisfy { id in !active.composeTabs.contains { $0.id == id } })

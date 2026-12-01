@@ -3993,6 +3993,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return workspaces.flatMap { workspace in
             workspace.composeTabs.compactMap { tab in
                 let sessionID = tab.activeAgentSessionID
+                if let sessionID, runtimeSessionStore.hasLaneArchiveClaim(
+                    .init(workspaceID: workspace.id, tabID: tab.id, sessionID: sessionID)
+                ) { return nil }
                 if let sessionID, workspaceManager?.hasActiveProvisionalAgentSession(workspaceID: workspace.id, sessionID: sessionID) == true {
                     // A projection observed during first-save cannot repair an unpublished row
                     // after the initiating admission rolls it back.
