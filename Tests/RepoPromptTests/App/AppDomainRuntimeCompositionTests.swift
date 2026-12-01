@@ -1653,7 +1653,6 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             perf: perf,
             diagnostics: AppAgentSessionLinkCatalogEventSink()
         )
-        host.scope.mcp.installRunRoute(id: host.routeID, bindings: host.route.runRouteBindings)
         host.scope.mcp.codexCoordinator = host.codexCoordinator
         host.scope.mcp.claudeCoordinator = host.claudeCoordinator
         _ = host.scope.interactions(routeID: host.routeID, approvalStore: .shared)

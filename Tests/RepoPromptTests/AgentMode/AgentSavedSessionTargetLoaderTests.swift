@@ -6,8 +6,50 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 import XCTest
+
+private actor SavedHostCatalogConnection: MCPServerConnection {
+    nonisolated var isFilesystemBacked: Bool {
+        false
+    }
+
+    nonisolated var connectionFolderURL: URL? {
+        nil
+    }
+
+    nonisolated var capabilityToken: String? {
+        nil
+    }
+
+    func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
+    func stop() async {}
+    func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
+    func notifyToolListChanged() async {}
+    func connectionState() -> ConnectionStateSnapshot {
+        .ready
+    }
+
+    func isViableForRetention() -> Bool {
+        true
+    }
+
+    func secondsSinceLastActivity() async -> TimeInterval {
+        0
+    }
+
+    func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
+        nil
+    }
+
+    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
+        nil
+    }
+
+    func terminate(reason _: TerminationReason, message _: String?) async {}
+    func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
+}
 
 private actor SavedHostListenerProbe {
     private(set) var startCount = 0
@@ -263,6 +305,29 @@ final class AgentSavedSessionTargetLoaderTests: XCTestCase {
 
 @MainActor
 final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
+    private func assertCurrentHostCatalogRoute(
+        host: AgentSessionRuntimeHost, session: AgentTabSession, connectionID: UUID
+    ) async throws {
+        let manager = ServerNetworkManager.shared
+        let baseline = await manager.debugTransportState()
+        addTeardownBlock {
+            await manager.debugRemoveConnection(connectionID)
+            if !baseline.isRunning { await manager.stop() }
+            await manager.setEnabled(baseline.isEnabled)
+        }
+        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: SavedHostCatalogConnection())
+        let connection = await manager.debugDirectAdmissionStateForTesting(connectionID: connectionID)
+        let links = try XCTUnwrap(host.scope.linkExecution)
+        let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
+        let token = try AgentSessionLinkRunCatalogRouteToken(
+            runID: XCTUnwrap(session.runID), observerEndpoint: endpoint, connectionID: connectionID,
+            routingAuthorityGeneration: 1, connectionLifecycleGeneration: XCTUnwrap(connection.connectionLifecycleGeneration)
+        )
+        XCTAssertTrue(host.route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: session.tabID), "Fixture must have a live token on the host route")
+        XCTAssertTrue(links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(token, tabID: session.tabID), "The composed host must expose the live route to quiet-wake qualification")
+        XCTAssertFalse(links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(token, tabID: UUID()))
+    }
+
     func testProductionSavedTargetRunsProviderAndRegisteredToolsAndPersistsWithoutWindow() async throws {
         try await exerciseProductionSavedTarget(useManuallyAddedWorktree: false)
     }
@@ -458,6 +523,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let generation = try XCTUnwrap(receipt.routingWaitGeneration)
                     await MCPRoutingWaiter.notifyRouted(runID: receipt.runID, generation: generation)
                     try await promptGate.waitUntilEntered()
+                    try await assertCurrentHostCatalogRoute(host: host, session: writer.session, connectionID: connectionID)
                     let attemptID = try XCTUnwrap(writer.session.activeRunAttemptID)
                     let connection = try host.route.fileReadConnection(metadata: metadata)
                     XCTAssertFalse(host.route.renewAdoptedProviderAttempt(
@@ -784,6 +850,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         return (childReceipt, childConnectionID)
                     }
                     let (childReceipt, childConnectionID) = try await connectChild()
+                    try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID)
                     let originalChildConnection = try launchedHost.route.fileReadConnection(
                         metadata: .init(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
                     )
