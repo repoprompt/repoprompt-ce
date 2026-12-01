@@ -1020,6 +1020,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let cleared = try await call(MCPWindowToolName.sessionAdmin, ["op": "set_group", "targets": laneIDs, "group": ""])
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
             let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            let presentation = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+            let beforeRetirement = presentation.projectionObservationStateForTesting.generation
             let peerPrompt = "Peer draft edited during retirement"
             let firstLaneID = try XCTUnwrap(laneIDs.first.flatMap(UUID.init(uuidString:)))
             guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: firstLaneID, expectedWorkspaceID: workspaceID)
@@ -1051,7 +1053,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 let retired = try await call(MCPWindowToolName.agentSessionLink, ["op": "retire_lane", "session_id": id])
                 XCTAssertEqual(retired["result"] as? String, "retired", "Retirement receipt: \(retired)")
             }
-            let canonical = await store.canonicalWorkspaceSnapshot(workspaceID)
+            let catalog = await store.snapshot()
+            let canonical = catalog.workspaces.first { $0.document.workspaceID == workspaceID }
             let archivedIDs = canonical?.document.metadata.agentIdentityClaims.filter { $0.location == .stashed }.map(\.tabID) ?? []
             XCTAssertTrue(Set(laneTabs).isSubset(of: archivedIDs), "The authority commits archive placement independently of the window")
             if activeWorkspace.isSystemWorkspace {
@@ -1073,9 +1076,12 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(window.promptManager.promptText, foregroundDraft)
             XCTAssertNil(window.nsWindow, "The tool journey must not attach a presentation window")
             if activeWorkspace.isSystemWorkspace {
-                try await AsyncTestWait.waitUntil("project the surviving peer draft") {
-                    window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == sentinel.id }?.promptText == peerPrompt
-                }
+                let observer = DomainWorkspaceProjectionObserver(bridge: presentation)
+                let checkpoint = await observer.waitForProjection(
+                    afterGeneration: beforeRetirement, through: catalog.publicationSequence,
+                    requireCatalogApplication: true
+                )
+                _ = try XCTUnwrap(checkpoint, "The window must apply the canonical catalog after lane retirement")
             }
             let finalSentinel = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == sentinel.id })
             XCTAssertEqual(finalSentinel.name, sentinel.name)

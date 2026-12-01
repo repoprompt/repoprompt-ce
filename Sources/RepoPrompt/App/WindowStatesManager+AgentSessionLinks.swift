@@ -498,14 +498,16 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
     ) -> AgentSessionLinkEndpointCandidate? {
         if let runtime = independentLinkRuntime(for: endpoint) {
-            return independentLinkCandidates(sessionIDs: [endpoint.sessionID]).first { $0.domainEndpoint == endpoint }
-                ?? runtime.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: "Agent Session")
+            let title = runtime.scope?.persistence.composition?.displayName(endpoint.tabID) ?? "Agent Session"
+            return runtime.agentSessionLinkRuntimeCandidate(for: endpoint, displayName: title)
         }
         guard let window = modelRoutingWindow(withID: endpoint.windowID) else { return nil }
         #if DEBUG
             if AgentSessionLinkCatalogReadProbe.enabled, includeLocation { AgentSessionLinkCatalogReadProbe.record(1) }
         #endif
-        return window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation)
+        guard let candidate = window.agentModeViewModel.agentSessionLinkCandidate(for: endpoint, includeLocation: includeLocation),
+              !isCanonicalPresentationAlias(candidate, in: window) else { return nil }
+        return candidate
     }
 
     func agentSessionLinkCandidates(
@@ -538,7 +540,8 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// session UUID: genuinely distinct writer claims must still fail closed as ambiguous.
     private func isCanonicalPresentationAlias(_ candidate: AgentSessionLinkEndpointCandidate, in window: WindowState) -> Bool {
         let host = window.agentModeViewModel.runtimeHost
-        guard let session = host.scope.sessions[candidate.tabID], session.activeAgentSessionID == candidate.sessionID,
+        guard host.scope.executableHost?.route.identity.kind == .independent,
+              let session = host.scope.sessions[candidate.tabID], session.activeAgentSessionID == candidate.sessionID,
               let runtime = host.scope.linkExecution, let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: candidate.tabID),
               endpoint.workspaceID == candidate.workspaceID, independentLinkRuntime(for: endpoint) === runtime else { return false }
         return true
@@ -921,23 +924,18 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     /// Cross-window liveness for one send, answered in a single synchronous MainActor pass.
     ///
-    /// The transaction itself runs on the target's runtime scope, which does not own the
-    /// observer's presentation or the target presentation's teardown flag. Both facts are read here, from the same
-    /// candidate snapshot, so the two fences the transaction crosses compare like with like. Nothing
-    /// here focuses, activates, or switches a window.
+    /// Read both exact endpoint incarnations and the destination's teardown state without leaving
+    /// the actor. The send transaction uses this same check at its admission and dispatch fences.
     func agentSessionLinkSendLiveness(
         observer: DomainAgentSessionLinkEndpointIdentity,
         target: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkSendLiveness {
         guard !isTerminating else { return .unavailable }
-        // Resolved independently of the candidate sweep: a window with no eligible candidates is not
-        // the same thing as a window that is tearing down.
         let targetWindow = window(withID: target.windowID)
         let targetWindowIsClosing = independentLinkRuntime(for: target) == nil && (targetWindow.map(\.isClosing) ?? true)
-        let live = agentSessionLinkCandidates()
         return AgentSessionLinkSendLiveness(
-            observerEndpointIsLive: live.contains { $0.domainEndpoint == observer },
-            targetEndpointIsLive: live.contains { $0.domainEndpoint == target },
+            observerEndpointIsLive: agentSessionLinkCandidate(for: observer, includeLocation: false)?.domainEndpoint == observer,
+            targetEndpointIsLive: agentSessionLinkCandidate(for: target, includeLocation: false)?.domainEndpoint == target,
             targetWindowIsClosing: targetWindowIsClosing
         )
     }

@@ -4548,9 +4548,9 @@ final class AgentSessionLinkRuntimeBridge {
         reason: DomainAgentSessionLinkRevocationReason = .bindingChanged
     ) async {
         guard let host else { return }
-        let live = Set(host.agentSessionLinkCandidates().map(\.domainEndpoint))
-        let affected = knownObserverEndpoints.union(knownTargetEndpoints).union(localInputGenerations.keys).filter {
-            $0.windowID == windowID && $0.tabID == tabID && !live.contains($0)
+        let affected = knownObserverEndpoints.union(knownTargetEndpoints).union(localInputGenerations.keys).filter { endpoint in
+            endpoint.windowID == windowID && endpoint.tabID == tabID
+                && host.agentSessionLinkCandidate(for: endpoint, includeLocation: false)?.domainEndpoint != endpoint
         }
         guard !affected.isEmpty else {
             // Still a lifecycle fact even with no grant to revoke — that is exactly the shape a
