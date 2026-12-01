@@ -1055,28 +1055,15 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let manager = ServerNetworkManager.shared
             let provider = HeldDiscoveryProvider()
             var laneControllers: [UUID: MonitorFakeNativeController] = [:]
-            var laneConnections: [PersistentMCPTestEndpoint] = []
+            var laneConnections: [UUID] = []
             let runtime = AppDomainRuntimeComposition.shared.runtime
             let window = if contractJourney {
                 WindowState(
                     domainRuntime: runtime, visibleAgentProviderResources: .live(),
                     mcpTransport: WindowState.sharedMCPService, visibleClaudeControllerFactory: { _, tabID, _, _ in
                         let controller = MonitorFakeNativeController { receipt in
-                            let clientName = AgentProviderKind.claudeMCPClientID
-                            let peerPID = getpid()
-                            await manager.registerExpectedAgentPID(peerPID, for: clientName, runID: receipt.runID, registration: receipt)
-                            let connection = try await PersistentMCPTestEndpoint.make(
-                                label: "lane-\(tabID)", networkManager: manager,
-                                clientName: clientName, useProductionAgentAdmission: true,
-                                requiredToolNames: [MCPWindowToolName.readFile]
-                            )
+                            let connection = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tabID)
                             laneConnections.append(connection)
-                            guard await manager.isRunRouteAuthoritativelyCommitted(
-                                runID: receipt.runID, windowID: receipt.routeID, tabID: tabID,
-                                expectedAgentPID: peerPID, registration: receipt
-                            ) else {
-                                throw MCPError.internalError("Lane provider connected without its exact run route")
-                            }
                         }
                         laneControllers[tabID] = controller
                         return controller
@@ -1130,10 +1117,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 for controller in laneControllers.values {
                     await controller.shutdown()
                 }
-                for connection in laneConnections {
-                    connection.client.close()
-                    await connection.connectionManager.stop()
-                    await manager.debugRemoveConnection(connection.connectionID)
+                for connectionID in laneConnections {
+                    await manager.debugRemoveConnection(connectionID)
                 }
                 if productionWireAdmission {
                     await manager.clearExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: heldPolicy)

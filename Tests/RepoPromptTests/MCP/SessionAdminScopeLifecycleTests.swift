@@ -9773,24 +9773,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let writer: AgentSessionRuntimeStore.Writer? = if case let .unique(writer) = resolution { writer } else { nil }
                 let target = try XCTUnwrap(writer)
                 XCTAssertTrue(target.scope.executableHost?.route === route)
-                let connectionID = UUID()
-                do {
-                    let installed = await route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: target.session.tabID)
-                    let token = try XCTUnwrap(installed?.token)
-                    let canCommit = await route.canCommitPendingPolicy(receipt, token: token)
-                    _ = try XCTUnwrap(canCommit ? token : nil, "The fake transport must retain the originating policy")
-                    await network.debugSeedConnectionRunRouting(
-                        connectionID: connectionID, runID: receipt.runID, purpose: .agentModeRun,
-                        windowID: route.identity.routeID, registration: receipt
-                    )
-                    let generation = try XCTUnwrap(receipt.routingWaitGeneration)
-                    targetRoutingConnections[receipt.policyID] = connectionID
-                    await MCPRoutingWaiter.notifyRouted(runID: receipt.runID, generation: generation)
-                } catch {
-                    await network.cleanupRunRoutingState(ownedBy: receipt)
-                    await network.debugRemoveConnection(connectionID)
-                    throw error
-                }
+                targetRoutingConnections[receipt.policyID] = try await MonitorFakeNativeController.installFixtureRoute(
+                    receipt, tabID: target.session.tabID
+                )
             }
             addTeardownBlock { @MainActor in
                 for task in connectionTasks {

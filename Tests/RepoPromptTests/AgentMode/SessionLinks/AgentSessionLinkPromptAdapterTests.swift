@@ -4580,10 +4580,40 @@ private actor MonitorRemovalConnection: MCPServerConnection {
 actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingCleanupRetaining {
     private var ownedRouting: MCPRunRoutingCleanupReceipt?
     private var routeInstallation: Task<Void, Error>?
-    private let connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)?
+    private var connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)?
 
     init(connectOwnedRoute: (@MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void)? = nil) {
         self.connectOwnedRoute = connectOwnedRoute
+    }
+
+    func installOwnedRouteConnector(_ connect: @escaping @MainActor @Sendable (MCPRunRoutingCleanupReceipt) async throws -> Void) {
+        connectOwnedRoute = connect
+    }
+
+    /// Fake controllers share the test process PID. Install this controller's exact receipt
+    /// without opening a second socket that could consume another controller's policy.
+    @MainActor
+    static func installFixtureRoute(_ receipt: MCPRunRoutingCleanupReceipt, tabID: UUID) async throws -> UUID {
+        let route = try XCTUnwrap(receipt.routeOwner)
+        let network = ServerNetworkManager.shared
+        let connectionID = UUID()
+        do {
+            let installation = await route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: tabID)
+            let token = try XCTUnwrap(installation?.token)
+            let canCommit = await route.canCommitPendingPolicy(receipt, token: token)
+            _ = try XCTUnwrap(canCommit ? token : nil, "The fake transport must retain the originating policy")
+            let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+            await network.debugSeedConnectionRunRouting(
+                connectionID: connectionID, runID: receipt.runID, purpose: .agentModeRun,
+                windowID: route.identity.routeID, registration: receipt
+            )
+            await MCPRoutingWaiter.notifyRouted(runID: receipt.runID, generation: generation)
+            return connectionID
+        } catch {
+            await network.cleanupRunRoutingState(ownedBy: receipt)
+            await network.debugRemoveConnection(connectionID)
+            throw error
+        }
     }
 
     func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
