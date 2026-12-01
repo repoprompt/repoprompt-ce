@@ -2009,16 +2009,35 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         nativeSlashCommandAvailabilityMessage(command, argumentsText: "", session: session)
     }
 
+    #if DEBUG
+        struct TestComputerUseProbes {
+            let preflight: @MainActor () async -> String?
+            let companionReady: Bool
+            let reservedEntryExists: Bool
+        }
+
+        var test_computerUseProbes: TestComputerUseProbes?
+    #endif
+
     func computerUseRuntimeRequirementMessage() async -> String? {
-        await computerUseRuntimePreflight()
+        #if DEBUG
+            if let test_computerUseProbes { return await test_computerUseProbes.preflight() }
+        #endif
+        return await computerUseRuntimePreflight()
     }
 
     private func computerUseAdmissionMessage(session: AgentTabSession, checkRuntime: Bool = true) -> String? {
         guard CodexComputerUseWorkflow.isEnabled else { return CodexComputerUseWorkflow.disabledMessage }
         guard session.selectedAgent == .codexExec, session.parentSessionID == nil,
-              presentationOwner?.sessions[session.tabID] === session,
+              presentationRuntime.admissionAttachment(for: session) != nil,
               session.codexComputerUseOwnershipTransitionHolds.isEmpty,
               codexControllerRetirementTaskByTabID[session.tabID]?.includesComputerUse != true else { return CodexComputerUseWorkflow.ineligibleMessage }
+        #if DEBUG
+            if let test_computerUseProbes {
+                if test_computerUseProbes.reservedEntryExists { return CodexComputerUseWorkflow.collisionMessage }
+                return test_computerUseProbes.companionReady ? nil : CodexComputerUseWorkflow.unavailableMessage
+            }
+        #endif
         if checkRuntime, let message = computerUseRuntimeUnavailableMessage() { return message }
         guard !computerUseReservedEntryExists() else { return CodexComputerUseWorkflow.collisionMessage }
         guard computerUseCompanionReady() else { return CodexComputerUseWorkflow.unavailableMessage }
@@ -2026,21 +2045,21 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     /// Both local activation surfaces commit authority here, only after current eligibility.
-    func armCodexComputerUse(session: AgentTabSession, requestID: UUID) async throws {
+    func armCodexComputerUse(
+        session: AgentTabSession, requestID: UUID, requestIsCurrent: @MainActor () -> Bool
+    ) async throws {
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
-        let runtimeMessage = await computerUseRuntimePreflight()
-        guard !Task.isCancelled,
-              presentationOwner?.currentTabID == session.tabID,
-              presentationOwner?.sessions[session.tabID] === session,
+        let runtimeMessage = await computerUseRuntimeRequirementMessage()
+        let admissionMessage = runtimeMessage ?? computerUseAdmissionMessage(session: session)
+        guard admissionMessage == nil,
+              requestIsCurrent(), !Task.isCancelled,
               session.codexComputerUseArmingRequestID == requestID,
               session.persistentSessionBindingIdentity == binding,
               session.bindingTransitionGeneration == generation,
-              runtimeMessage == nil,
-              computerUseAdmissionMessage(session: session) == nil,
               !session.runState.isActive || session.isCodexComputerUseArmed
         else {
-            throw CodexAppServerClient.ClientError.executableUnavailable(runtimeMessage ?? computerUseAdmissionMessage(session: session) ?? CodexComputerUseWorkflow.ineligibleMessage)
+            throw CodexAppServerClient.ClientError.executableUnavailable(admissionMessage ?? CodexComputerUseWorkflow.ineligibleMessage)
         }
         _ = stageCodexComputerUseActivationIfNeeded(session: session)
         cancelCodexIdleShutdown(for: session.tabID)

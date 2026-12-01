@@ -2167,6 +2167,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let host = runtimeHost
         host.scope.installDetachedNotificationSink(routeID: host.routeID)
         for (tabID, session) in sessions where previous[tabID] !== session {
+            let workspaceOwner = sessionIndexOwner
             let sink = AgentSessionPresentationRuntime.Sink(
                 activityChanged: { [weak self] session, isActive in
                     guard let self, sessions[session.tabID] === session else { return }
@@ -2287,7 +2288,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                           !hasDetachedClosingPresentation, !hasPreparedForWindowClose else { return }
                     publishSessionSave(session, receipt: receipt, canonicalItemCount: count)
                 },
-                isAvailable: { [weak self] in self != nil }
+                isAvailable: { [weak self, weak host, weak session] in
+                    guard let self, let host, let session, runtimeHost === host,
+                          !hasDetachedClosingPresentation,
+                          host.scope.sessions[tabID] === session else { return false }
+                    guard let activation = host.workspaceActivation else { return true }
+                    guard let workspaceOwner, workspaceOwner.workspaceID == activation.key.owner.workspaceID else { return false }
+                    return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
+                        && activation.owns(scope: host.scope, route: host.route)
+                },
+                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false }
             )
             let identity = ObjectIdentifier(session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {
@@ -3667,9 +3677,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// No activation is published until consent and asynchronous eligibility both succeed.
     func armComputerUseForLocalUser(
         session: TabSession,
+        inputIsCurrent: @MainActor () -> Bool = { true },
         confirmOptIn: (() async -> Bool)? = nil
     ) async -> String? {
-        guard sessions[session.tabID] === session, currentTabID == session.tabID,
+        guard inputIsCurrent(), sessions[session.tabID] === session, currentTabID == session.tabID,
               computerUseComposerProps(session: session).isVisible else { return CodexComputerUseWorkflow.ineligibleMessage }
         if session.isCodexComputerUseArmed {
             return nil
@@ -3677,9 +3688,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard session.codexComputerUseArmingRequestID == nil, !session.runState.isActive else {
             return "Wait for the current Codex operation to finish before enabling Computer Use."
         }
+        let host = runtimeHost
+        let presentation = host.scope.presentation
+        guard let attachment = runPresentationAttachments[ObjectIdentifier(session)],
+              presentation.admissionAttachment(for: session) == attachment else { return CodexComputerUseWorkflow.ineligibleMessage }
         let requestID = UUID()
         let binding = session.persistentSessionBindingIdentity
         let generation = session.bindingTransitionGeneration
+        let bindingToken = session.currentRestorationBindingToken
+        let focusGeneration = sessionActivationGeneration
         session.codexComputerUseArmingRequestID = requestID
         requestUIRefresh(tabID: session.tabID, urgent: true)
         defer {
@@ -3688,13 +3705,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             requestUIRefresh(tabID: session.tabID, urgent: true)
         }
-        func stillCurrent() -> Bool {
-            !Task.isCancelled && sessions[session.tabID] === session && currentTabID == session.tabID
-                && session.codexComputerUseArmingRequestID == requestID
-                && session.persistentSessionBindingIdentity == binding && session.bindingTransitionGeneration == generation
+        func originIsCurrent() -> Bool {
+            inputIsCurrent() && presentation.admissionAttachment(for: session) == attachment
+                && !Task.isCancelled && runtimeHost === host && !host.scope.isRetiring
+                && (host.workspaceActivation == nil || !isAwaitingWorkspaceAdoption)
+                && sessions[session.tabID] === session && currentTabID == session.tabID
+                && sessionActivationGeneration == focusGeneration && session.codexComputerUseArmingRequestID == requestID
                 && computerUseComposerProps(session: session).isVisible
         }
-        let runtimeMessage = await codexCoordinator.computerUseRuntimeRequirementMessage()
+        func stillCurrent() -> Bool {
+            originIsCurrent() && session.persistentSessionBindingIdentity == binding && session.bindingTransitionGeneration == generation
+        }
+        let coordinator = host.codexCoordinator
+        let runtimeMessage = await coordinator.computerUseRuntimeRequirementMessage()
         guard stillCurrent() else { return CodexComputerUseWorkflow.ineligibleMessage }
         if let runtimeMessage { return runtimeMessage }
         if !CodexComputerUseWorkflow.isEnabled {
@@ -3717,16 +3740,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard ensureSessionBoundToTab(session, onCreated: { creation = $0 }) != nil else {
             return CodexComputerUseWorkflow.ineligibleMessage
         }
-        let armedBindingToken = session.currentRestorationBindingToken
+        // The request may adopt the binding it just created, never a replacement presenter.
+        let armedBindingToken = creation?.bindingToken ?? bindingToken
         if let creation, await !commitConfiguredSessionCreation(handle: creation) {
             return "This session could not be saved before enabling Computer Use. Retry Saving first."
         }
-        guard !Task.isCancelled, sessions[session.tabID] === session, currentTabID == session.tabID,
-              session.codexComputerUseArmingRequestID == requestID,
-              session.currentRestorationBindingToken == armedBindingToken,
-              session.operationAdmissionFailureMessage == nil else { return CodexComputerUseWorkflow.ineligibleMessage }
+        func canCommitActivation() -> Bool {
+            originIsCurrent() && session.currentRestorationBindingToken == armedBindingToken && session.operationAdmissionFailureMessage == nil
+        }
+        guard canCommitActivation() else { return CodexComputerUseWorkflow.ineligibleMessage }
         do {
-            try await codexCoordinator.armCodexComputerUse(session: session, requestID: requestID)
+            try await coordinator.armCodexComputerUse(session: session, requestID: requestID, requestIsCurrent: canCommitActivation)
             return nil
         } catch { return error.localizedDescription }
     }
@@ -15351,7 +15375,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            invocation.command == .computerUse,
            !CodexComputerUseWorkflow.isOffCommand(argumentsText: invocation.argumentsText)
         {
-            if let message = await armComputerUseForLocalUser(session: session) {
+            if let message = await armComputerUseForLocalUser(session: session, inputIsCurrent: { claim.ownsInput(to: session) }) {
                 return .blocked(message: message)
             }
             guard claim.ownsInput(to: session) else {

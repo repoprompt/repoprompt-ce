@@ -46,6 +46,7 @@ final class AgentSessionPresentationRuntime {
         var hydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)?
         var saveCommitted: ((AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)?
         var isAvailable: (() -> Bool)?
+        var admitsNewWork: (() -> Bool)?
     }
 
     /// App-only projection. This sink cannot mutate a view model or supply runtime commands.
@@ -176,10 +177,28 @@ final class AgentSessionPresentationRuntime {
         refreshDetachedState()
     }
 
+    func currentAttachment(for session: AgentTabSession) -> Attachment? {
+        qualifiedEntry(for: session)?.attachment
+    }
+
+    /// A closing presenter can still receive terminal projection without admitting work.
+    func admissionAttachment(for session: AgentTabSession) -> Attachment? {
+        let identity = ObjectIdentifier(session)
+        guard let entry = qualifiedEntry(for: session), entry.sink.admitsNewWork?() != false,
+              entries[identity]?.attachment == entry.attachment else { return nil }
+        return entry.attachment
+    }
+
+    private func qualifiedEntry(for session: AgentTabSession) -> Entry? {
+        let identity = ObjectIdentifier(session)
+        guard let entry = entries[identity], entry.session === session,
+              entry.sink.isAvailable?() != false,
+              entries[identity]?.attachment == entry.attachment else { return nil }
+        return entry
+    }
+
     private func sink(for session: AgentTabSession) -> Sink? {
-        guard let entry = entries[ObjectIdentifier(session)], entry.session === session,
-              entry.sink.isAvailable?() != false else { return nil }
-        return entry.sink
+        qualifiedEntry(for: session)?.sink
     }
 
     func assistantDeltaApplied(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
