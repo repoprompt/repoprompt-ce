@@ -1366,6 +1366,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         )
         let preparedRoot = try await AgentRunHostStartTransaction.prepareWorktree(
             coordinator.parseRequest(args: [:]),
+            for: .newSession,
             from: admission,
             host: host,
             command: command,
