@@ -13,6 +13,11 @@ import RepoPromptProcess
 /// working notes when Devin ends the first turn with a strictly recognized retryable
 /// `empty_response` before any answer text has been produced.
 package final class DevinCLIProvider: AIProvider {
+    /// Interactive chat/Oracle streams enforce a 10 s post-content inactivity grace
+    /// (`OracleViewModel.postContentGrace`), so child-attested transport liveness must
+    /// tick faster than 10 s to avoid cancelling bursty live Devin ACP answers mid-turn.
+    package static let defaultLivenessHeartbeatInterval: TimeInterval = 5
+
     private let host: any DevinCLIHost
     private let config: DevinAgentConfig
     private let launchResolver: DevinACPLaunchResolver
@@ -26,7 +31,7 @@ package final class DevinCLIProvider: AIProvider {
         config: DevinAgentConfig,
         launchResolver: DevinACPLaunchResolver,
         requestTimeout: TimeInterval = 6000,
-        livenessHeartbeatInterval: TimeInterval = ProviderTransportActivity.pendingCompletionHeartbeatInterval,
+        livenessHeartbeatInterval: TimeInterval = DevinCLIProvider.defaultLivenessHeartbeatInterval,
         maxNotesBytes: Int = BoundedUTF8SuffixBuffer.defaultMaxBytes
     ) {
         self.host = host

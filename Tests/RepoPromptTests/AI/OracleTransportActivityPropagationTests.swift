@@ -428,6 +428,17 @@ final class OracleImageSerializationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: nativeSentinel, encoding: .utf8), "keep", "Native Devin storage must stay untouched")
     }
 
+    @MainActor
+    func testDevinDefaultLivenessHeartbeatIntervalFitsWithinInteractivePostContentGrace() {
+        let postContentGrace = OracleViewModel.postContentGrace
+        XCTAssertGreaterThan(DevinCLIProvider.defaultLivenessHeartbeatInterval, 0)
+        XCTAssertLessThan(
+            DevinCLIProvider.defaultLivenessHeartbeatInterval,
+            postContentGrace,
+            "Devin ACP heartbeats must tick faster than interactive postContentGrace so mid-answer pauses do not fire interactiveWatchdogFinalization"
+        )
+    }
+
     func testCodexStagesTransientImagesWithOwnerOnlyPermissionsAndCleansUp() async throws {
         let bytes = Data([0xFF, 0xD8, 0xFF])
         var stagedFileURL: URL?
