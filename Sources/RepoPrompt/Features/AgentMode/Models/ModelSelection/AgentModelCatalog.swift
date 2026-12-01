@@ -24,6 +24,7 @@ enum AgentModelCatalog {
         let cursorAvailable: Bool
         let grokBuildAvailable: Bool
         let antigravityAvailable: Bool
+        let antigravityCLIAvailable: Bool
         let devinAvailable: Bool
         let zaiConfigured: Bool
         let kimiConfigured: Bool
@@ -50,6 +51,7 @@ enum AgentModelCatalog {
                 cursorAvailable: cursorAvailable && providers.contains(.cursor),
                 grokBuildAvailable: grokBuildAvailable && providers.contains(.grokBuild),
                 antigravityAvailable: antigravityAvailable && providers.contains(.antigravity),
+                antigravityCLIAvailable: antigravityCLIAvailable && providers.contains(.antigravity),
                 devinAvailable: false,
                 zaiConfigured: zaiConfigured && providers.contains(.claudeCode),
                 kimiConfigured: kimiConfigured && providers.contains(.claudeCode),
@@ -66,6 +68,7 @@ enum AgentModelCatalog {
                 cursorAvailable: false,
                 grokBuildAvailable: false,
                 antigravityAvailable: AntigravityCLILocator.isRuntimeInstalled(),
+                antigravityCLIAvailable: AntigravityCLILocator.installedCommand() != nil,
                 devinAvailable: DevinRuntimeLocator.isInstalledSync(),
                 zaiConfigured: backendIsAvailable(.glmZAI, store: store),
                 kimiConfigured: backendIsAvailable(.kimi, store: store),
@@ -80,6 +83,7 @@ enum AgentModelCatalog {
             cursorAvailable: Bool = false,
             grokBuildAvailable: Bool = false,
             antigravityAvailable: Bool = false,
+            antigravityCLIAvailable: Bool = false,
             devinAvailable: Bool = false,
             zaiConfigured: Bool = false,
             kimiConfigured: Bool = false,
@@ -90,7 +94,8 @@ enum AgentModelCatalog {
             self.openCodeAvailable = openCodeAvailable
             self.cursorAvailable = cursorAvailable
             self.grokBuildAvailable = grokBuildAvailable
-            self.antigravityAvailable = antigravityAvailable
+            self.antigravityAvailable = antigravityAvailable || antigravityCLIAvailable
+            self.antigravityCLIAvailable = antigravityCLIAvailable
             self.devinAvailable = devinAvailable
             self.zaiConfigured = zaiConfigured
             self.kimiConfigured = kimiConfigured
@@ -116,6 +121,7 @@ enum AgentModelCatalog {
                 cursorAvailable: cursorAvailable || agentKind == .cursor,
                 grokBuildAvailable: grokBuildAvailable || agentKind == .grokBuild,
                 antigravityAvailable: antigravityAvailable || agentKind == .antigravity,
+                antigravityCLIAvailable: antigravityCLIAvailable,
                 devinAvailable: devinAvailable || agentKind == .devin,
                 zaiConfigured: zaiConfigured || agentKind == .claudeCodeGLM,
                 kimiConfigured: kimiConfigured || agentKind == .kimiCode,
@@ -127,11 +133,13 @@ enum AgentModelCatalog {
     enum AgentSelectionSurface: Equatable {
         case general
         case headless
+        case contextBuilder
 
         var operation: AgentOperationEligibility.AgentOperation {
             switch self {
             case .general: .subAgent
-            case .headless: .contextBuilder
+            case .headless: .headlessExplore
+            case .contextBuilder: .contextBuilder
             }
         }
 
@@ -140,7 +148,10 @@ enum AgentModelCatalog {
         }
 
         func eligibility(for agentKind: AgentProviderKind, availability: AvailabilityContext) -> AgentOperationEligibility {
-            operation.eligibility(for: agentKind, available: AgentModelCatalog.isAgentAvailable(agentKind, availability: availability))
+            let available = self == .contextBuilder && agentKind == .antigravity
+                ? availability.antigravityCLIAvailable
+                : AgentModelCatalog.isAgentAvailable(agentKind, availability: availability)
+            return operation.eligibility(for: agentKind, available: available)
         }
     }
 
@@ -1839,7 +1850,7 @@ enum AgentModelCatalog {
         AgentProviderKind.allCases
             .filter { surface.allows($0) }
             .map { agent in
-                discoveryAgent(agent, availability: availability)
+                discoveryAgent(agent, availability: availability, surface: surface)
             }
     }
 
@@ -1866,10 +1877,11 @@ enum AgentModelCatalog {
         _ agent: AgentProviderKind,
         availability: AvailabilityContext,
         modelOptions: [AgentModelOption]? = nil,
-        preferredModelRaw: String? = nil
+        preferredModelRaw: String? = nil,
+        surface: AgentSelectionSurface = .general
     ) -> DiscoveryAgent {
-        let available = isAgentAvailable(agent, availability: availability)
-        let agentOptions = modelOptions ?? options(for: agent, availability: availability)
+        let available = surface.eligibility(for: agent, availability: availability).isEligible
+        let agentOptions = modelOptions ?? (available ? options(for: agent, availability: availability) : [])
         let defaultRaw = available ? preferredModelRaw ?? defaultModelRaw(for: agent, availability: availability) : nil
 
         let models: [DiscoveryModel] = if agent == .codexExec {

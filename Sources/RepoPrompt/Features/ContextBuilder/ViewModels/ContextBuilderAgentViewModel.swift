@@ -706,7 +706,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     @Published private(set) var runModelRaw: String?
     @Published private(set) var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
     @Published private(set) var acpDynamicModelRevision: Int = 0
-    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .headless)
+    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue else { return }
@@ -1249,7 +1249,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             modelRaw: modelRaw,
             availability: agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels,
-            surface: .headless
+            surface: .contextBuilder
         )
     }
 
@@ -1282,7 +1282,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func refreshAvailableAgents() {
-        availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .headless)
+        availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func isModelRawValidForSelectedAgent(_ rawModel: String) -> Bool {

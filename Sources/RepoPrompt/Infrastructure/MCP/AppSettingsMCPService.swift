@@ -791,7 +791,7 @@ private enum AppSettingsMCPRegistry {
             group: "context_builder",
             description: "CLI agent used by the Context Builder MCP tool. Reads may return a saved ID outside allowed_values, which lists accepted writes.",
             allowedValues: AgentProviderKind.allCases
-                .filter { AgentModelCatalog.AgentSelectionSurface.headless.allows($0) }
+                .filter { AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows($0) }
                 .map(\.rawValue),
             read: { store in
                 let profile = store.globalAgentModelsProfile()
@@ -1712,7 +1712,7 @@ private enum AppSettingsMCPRegistry {
     private static func contextBuilderAgent(in profile: AgentModelsSettingsProfile) -> AgentProviderKind {
         guard let raw = profile.contextBuilderAgentRaw,
               let agent = AgentProviderKind(rawValue: raw),
-              AgentModelCatalog.AgentSelectionSurface.headless.allows(agent)
+              AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows(agent)
         else { return .claudeCode }
         return agent
     }
@@ -1733,7 +1733,7 @@ private enum AppSettingsMCPRegistry {
         } else {
             request.availability
         }
-        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .headless)
+        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .contextBuilder)
         let filteredAgents: [AgentModelCatalog.DiscoveryAgent] = if let agentFilter = request.agentFilter {
             discoveryAgents.filter { $0.agent == agentFilter && $0.available }
         } else {

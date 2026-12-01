@@ -108,8 +108,7 @@ final class AgentRuntimeProviderService {
             }
             return GrokBuildACPHeadlessAgentProvider(config: config, workspacePath: workspacePath)
         case .antigravity:
-            // No discovery adapter yet. Keep the exhaustive dispatch fail-closed.
-            return UnsupportedHeadlessAgentProvider(reason: "Antigravity does not support Context Builder discovery.")
+            return AntigravityACPHeadlessAgentProvider(modelString: modelString)
         case .devin:
             return DevinACPHeadlessAgentProvider(
                 config: DevinAgentConfig(

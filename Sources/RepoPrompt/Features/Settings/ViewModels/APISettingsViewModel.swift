@@ -455,6 +455,7 @@ public class APISettingsViewModel: ObservableObject {
             cursorAvailable: isCursorConnected,
             grokBuildAvailable: isGrokBuildConnected,
             antigravityAvailable: isAntigravityRuntimeInstalled,
+            antigravityCLIAvailable: antigravityCLIInstalledProvider(),
             devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
@@ -539,12 +540,17 @@ public class APISettingsViewModel: ObservableObject {
     /// check succeeds. Compatible backends are loaded from their actual config/secret state
     /// before the validation pass completes.
     var contextBuilderRestorationAvailabilityContext: AgentModelCatalog.AvailabilityContext {
+        verifiedAgentAvailability(antigravityCLIAvailable: antigravityCLIInstalledProvider())
+    }
+
+    private func verifiedAgentAvailability(antigravityCLIAvailable: Bool) -> AgentModelCatalog.AvailabilityContext {
         AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: isVerifiedContextBuilderProvider(.claudeCode) && isClaudeCodeConnected,
             codexAvailable: isVerifiedContextBuilderProvider(.codexExec) && isCodexConnected,
             openCodeAvailable: isVerifiedContextBuilderProvider(.openCode) && isOpenCodeConnected,
             cursorAvailable: isVerifiedContextBuilderProvider(.cursor) && isCursorConnected,
             grokBuildAvailable: isVerifiedContextBuilderProvider(.grokBuild) && isGrokBuildConnected,
+            antigravityCLIAvailable: antigravityCLIAvailable,
             devinAvailable: isDevinRuntimeInstalled,
             zaiConfigured: compatibleBackendIsActive(.glmZAI),
             kimiConfigured: compatibleBackendIsActive(.kimi),
@@ -555,7 +561,7 @@ public class APISettingsViewModel: ObservableObject {
     /// Provider availability safe for automatic routing. Persisted connection flags are only
     /// configuration hints; Router may choose a provider only after this process has verified it.
     var modelRouterAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        contextBuilderRestorationAvailabilityContext
+        verifiedAgentAvailability(antigravityCLIAvailable: false)
     }
 
     var recommendationProviderStatusSnapshot: ProviderStatusSnapshot {
@@ -1136,6 +1142,7 @@ public class APISettingsViewModel: ObservableObject {
     private let keyManager: KeyManager
     private let cursorModelPollingService: CursorACPModelPollingService
     private let antigravityRuntimeInstalledProvider: @MainActor () -> Bool
+    private let antigravityCLIInstalledProvider: @MainActor () -> Bool
     private let devinRuntimeInstalledProvider: @MainActor () -> Bool
     private let codexModelPollingService: CodexModelPollingService
     private let codexManagedAuthRecovery: any CodexManagedAuthRecovering
@@ -1161,6 +1168,9 @@ public class APISettingsViewModel: ObservableObject {
         antigravityRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
             AntigravityCLILocator.isRuntimeInstalled()
         },
+        antigravityCLIInstalledProvider: @escaping @MainActor () -> Bool = {
+            AntigravityCLILocator.installedCommand() != nil
+        },
         devinRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
             DevinRuntimeLocator.isInstalledSync()
         }
@@ -1168,6 +1178,7 @@ public class APISettingsViewModel: ObservableObject {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
+        self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService

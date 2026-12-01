@@ -267,7 +267,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             agentRaw: selectedAgentRaw,
             modelRaw: selectedModelRaw,
             availability: availability,
-            surface: .headless
+            surface: .contextBuilder
         )
     }
 
@@ -854,7 +854,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     func contextBuilderAgentModelMenuItems(windowID: Int) -> [StableMenuItem] {
         let selection = selectedContextBuilderSelection
         let expectedScope = editingScope
-        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .headless).map { agent in
+        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
                 options: AgentModelCatalog.options(for: agent, availability: availability),
@@ -898,7 +898,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         AgentProviderSettingsMenuAction.appendStableMenuItem(
             to: &items,
             windowID: windowID,
-            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .headless)
+            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder)
         )
         return items
     }
