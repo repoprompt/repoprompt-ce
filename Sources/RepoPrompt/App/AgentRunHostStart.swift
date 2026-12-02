@@ -84,6 +84,17 @@ extension AgentRunHostAdmission {
         try expiry.throwIfExpired()
         try requireSpawnSource()
         _ = try await canonicalSnapshot()
+        func requireWorkflow(_ role: AgentModelCatalog.TaskLabelKind?) throws {
+            try AgentRunHostStartTransaction.requireWorkflow(
+                request.workflow,
+                on: MCPIndependentHostCapabilities.independentRouteToolSupport,
+                sessionPolicy: .init(taskLabelKind: role, isParented: true, isMCPControlled: true)
+            )
+        }
+        try requireWorkflow(AgentRunMCPToolService.taskLabelKindForRouterOwnedStart(
+            requestedModelID: AgentMCPToolHelpers.normalizedString(args["model_id"]),
+            defaultTaskLabel: AgentRunMCPToolService.defaultTaskLabelForStart(resolvedTabID: bindingEmptyTabID)
+        ))
         // Freeze the exact caller before resolving models or allocating a carrier.
         let review = await captureOracleReviewSource()
         let selection = try await resolveStartSelection(
@@ -92,6 +103,7 @@ extension AgentRunHostAdmission {
         try expiry.throwIfExpired()
         _ = try await canonicalSnapshot()
         try requireSpawnSource()
+        try requireWorkflow(selection.resolved.taskLabelKind)
         let admission = try DelegationSpawnAdmission.admitOrThrow(creatorSessionID: source.identity.sessionID)
         defer { DelegationSpawnAdmission.finish(admission) }
         let child = try await AgentHostSessionCreation.publish(
@@ -100,6 +112,11 @@ extension AgentRunHostAdmission {
         )
         didPublish(child)
         do {
+            try AgentRunHostStartTransaction.requireWorkflow(
+                request.workflow,
+                on: child.host.effectiveWorkflowRouteToolSupport,
+                sessionPolicy: .init(taskLabelKind: selection.resolved.taskLabelKind, isParented: true, isMCPControlled: true)
+            )
             let workspacePath = try await child.prepareWorktree(request.worktree, from: self, expiry: expiry)
             let parameters = try await selection.resolveParameters(args["model_parameters"], workspacePath: workspacePath)
             try expiry.throwIfExpired()
@@ -215,14 +232,23 @@ extension AgentRunHostAdmission {
             target: DelegationSpawnTarget.classify(sessionID: sessionID, placement: placement, creatorSessionID: creator)
         )
         defer { DelegationSpawnAdmission.finish(admission) }
+        var targetRole = AgentRunMCPToolService.taskLabelKindForRouterOwnedStart(
+            requestedModelID: AgentMCPToolHelpers.normalizedString(args["model_id"]), defaultTaskLabel: nil
+        )
         func requireAdmission() throws {
             try requireOwner()
             try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+            try AgentRunHostStartTransaction.requireWorkflow(
+                request.workflow,
+                on: targetHost.effectiveWorkflowRouteToolSupport,
+                sessionPolicy: .init(taskLabelKind: targetRole, isParented: true, isMCPControlled: true)
+            )
         }
         try requireAdmission()
         let review = await captureOracleReviewSource()
         try requireAdmission()
         let selection = try await resolveStartSelection(arguments: args, resolvedTabID: tabID, message: request.message)
+        targetRole = selection.resolved.taskLabelKind
         try expiry.throwIfExpired()
         try requireAdmission()
 

@@ -3,7 +3,7 @@ import Foundation
 extension RepoPromptWorkflowPrompts {
 
 	/// Generate investigation workflow content for a specific variant.
-	static func rpInvestigateCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpInvestigateCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let chatTool = variant == .agent ? "`ask_oracle`" : "`oracle_send`"
 		let chatLabel = variant == .agent ? "oracle" : "chat"
@@ -16,10 +16,10 @@ extension RepoPromptWorkflowPrompts {
 This workflow leverages five complementary capabilities:
 
 - **You (the agent)**: Orchestrate. Triage what the task needs, dispatch explore agents for external fact-gathering, run \(builderName), dispatch a pair investigator, curate the file selection, and synthesize the final report. Default posture: coordination, not reconnaissance.
-- **Explore agents** (`agent_run` with `model_id:"explore"`): Read-only sub-agents in a fresh context window, for narrow self-contained questions. Used in two places: (1) **before \(builderName)**, for facts outside the workspace (git archaeology, web searches, external docs — findings go to `## Background / Prior Research` in the report); (2) **spawned by the pair** for in-workspace checks.
+- **Explore agents** (`agent_run` with `model_id:"explore"`): Read-only sub-agents in a fresh context window, for narrow self-contained questions. Used in two places: (1) **before \(builderName)**, for facts outside the workspace (git archaeology, web searches, external docs — findings go to `## Background / Prior Research` in the report); (2) **spawned by the pair** for in-workspace checks when its route offers `agent_explore`.
 - **Context Builder** (\(builderName)): Populates the file selection with full files or slices relevant to the task. Feed it the report path so prior research informs the selection.
 - **\(ChatLabel)** (\(chatTool)): Deep analytical reasoning over the current file selection. Good for synthesis across selected files; not a lookup tool.
-- **Pair investigator** (`agent_run` with `model_id:"pair"`): Full-capability agent for the main line of inquiry. Reads files, runs git, spawns its own explore agents, and writes findings into `## Investigator Findings` in the report.
+- **Pair investigator** (`agent_run` with `model_id:"pair"`): Full-capability agent for the main line of inquiry. Reads files, runs git, can use `agent_explore` when available, and writes findings into `## Investigator Findings` in the report.
 
 This workflow is read-only. Output lands in the investigation report; no source code changes.
 
@@ -131,7 +131,7 @@ Use `response_type: question` so the \(chatLabel) returns its initial assessment
 
 ### Phase 3: Pair Investigator (Main Line of Inquiry)
 
-Dispatch a pair investigator for the main investigation. It handles multi-step reasoning and spawns its own explore agents for in-workspace reconnaissance.
+Dispatch a pair investigator for the main investigation. It handles multi-step reasoning and can delegate in-workspace checks if its route offers `agent_explore`. Otherwise it performs those checks itself.
 
 **Skip the pair** only when the \(chatLabel)'s hypotheses point to a single spot one `read_file` would resolve, or when Phase 1.5's external research already answers the task.
 
@@ -142,7 +142,7 @@ Its brief should include:
 - Hypothesis and what you want proved or disproved
 - Relevant \(chatLabel) analysis points
 - Absolute path to the report file, with instruction to append findings under `## Investigator Findings` (file:line refs, evidence, conclusions)
-- Encouragement to fan out explore agents for parallel reconnaissance — seed 2–3 concrete candidate checks to kickstart delegation
+- If the pair has `agent_explore`, encouragement to fan out explore agents for parallel reconnaissance — seed 2–3 concrete candidate checks to kickstart delegation
 
 \(example(variant,
 	mcp: """
@@ -151,18 +151,18 @@ Its brief should include:
 	"op":"start",
 	"model_id":"pair",
 	"session_name":"Investigate: <hypothesis>",
-	"message":"Investigate <hypothesis>. See `<report-path>` for context. Trace <flow>, verify <behavior>. Fan out explore agents for narrow reconnaissance; candidate checks: <check 1>, <check 2>, <check 3>. Append findings to `## Investigator Findings` in the report with file:line refs and evidence.",
+	"message":"Investigate <hypothesis>. See `<report-path>` for context. Trace <flow>, verify <behavior>. If agent_explore is available, fan out explore agents for narrow reconnaissance; candidate checks: <check 1>, <check 2>, <check 3>. Append findings to `## Investigator Findings` in the report with file:line refs and evidence.",
 	"detach":true
 }}
 ```
 """,
 	cli: """
 ```bash
-rpce-cli -w <window_id> -e 'agent_run op=start model_id=pair session_name="Investigate: <hypothesis>" message="Investigate <hypothesis>. See <report-path> for context. Trace <flow>. Fan out explore agents; candidate checks: <check 1>, <check 2>, <check 3>. Append findings to ## Investigator Findings in the report." detach=true'
+rpce-cli -w <window_id> -e 'agent_run op=start model_id=pair session_name="Investigate: <hypothesis>" message="Investigate <hypothesis>. See <report-path> for context. Trace <flow>. If agent_explore is available, fan out explore agents; candidate checks: <check 1>, <check 2>, <check 3>. Append findings to ## Investigator Findings in the report." detach=true'
 ```
 """))
 
-**While the pair runs**, don't re-run its investigation. Monitor the session for permission approvals, handle user-supplied specifics (files the user pointed you at), run git on already-pinpointed code, and plan the next \(chatLabel) questions. Don't spin up parallel explore agents at your level — the pair is running its own.
+**While the pair runs**, don't re-run its investigation. Monitor the session for permission approvals, handle user-supplied specifics (files the user pointed you at), run git on already-pinpointed code, and plan the next \(chatLabel) questions. Don't spin up parallel explore agents at your level — the pair owns those checks.
 
 **When the pair returns** (wait or poll):
 
@@ -180,7 +180,7 @@ rpce-cli -w <window_id> -e 'agent_run op=wait session_id=<pair_uuid>'
 
 Read its `## Investigator Findings` — primary evidence. Spot-check specific claims with `read_file` / `file_search` / `git` before folding into the root cause.
 
-\(sharedSessionCleanupSection(variant: variant, heading: "#### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(sharedSessionCleanupSection(variant: variant, heading: "#### Housekeeping", housekeeping: housekeeping))
 ### Phase 4: Refocus Selection + \(ChatLabel) Deep Dives (iterate)
 
 **Before each \(chatLabel) call, curate the selection.** The pair's file reads ran in another session — they aren't in your selection. Update it to match what the investigation surfaced:
@@ -343,7 +343,7 @@ Now begin. \(variant == .cli ? "First run `rpce-cli -e 'windows'` to find the co
 	static let rpInvestigate = rpInvestigate(variant: .mcp)
 
 	/// Generate rp-investigate for a specific variant.
-	static func rpInvestigate(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpInvestigate(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix = variant == .cli ? " (CLI)" : ""
 		let toolDesc = variant == .cli ? "rpce-cli commands" : "RepoPrompt MCP tools"
 
@@ -356,7 +356,7 @@ Investigate: $ARGUMENTS
 
 You are now in deep investigation mode for the issue described above. Follow this protocol rigorously.
 
-\(variant.preamble)\(rpInvestigateCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpInvestigateCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 }

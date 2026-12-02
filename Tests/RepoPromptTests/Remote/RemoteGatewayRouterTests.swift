@@ -1392,6 +1392,31 @@ final class RemoteMutationBehaviorTests: XCTestCase {
             )
         ), authorizeDispatch: {})
         XCTAssertTrue(upload.accepted)
+        let catalog = await DesktopRemoteCatalogService(agentModes: [agentMode]).remoteCatalog()
+        XCTAssertEqual(Set(catalog.workflows.map(\.id)), Set(AgentWorkflowStore.shared.customWorkflows.map(\.id)))
+        let priorSessions = Set(agentMode.sessions.keys)
+        let priorTabs = window.promptManager.currentComposeTabs.map(\.id)
+        let savedBefore = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+        do {
+            _ = try await service.execute(.init(
+                commandID: submissionID,
+                operation: .startRun,
+                workspaceID: workspace.id.uuidString,
+                message: "Review uploaded file",
+                agentID: "claudeCode",
+                workflowID: AgentWorkflow.review.canonicalID,
+                attachmentIDs: [attachmentID]
+            ), authorizeDispatch: {})
+            XCTFail("Unavailable workflow allocated a Remote session")
+        } catch let RemoteAgentControlServiceError.commandRejected(message) {
+            XCTAssertTrue(message.contains("context_builder"), message)
+        }
+        XCTAssertEqual(Set(agentMode.sessions.keys), priorSessions)
+        XCTAssertEqual(window.promptManager.currentComposeTabs.map(\.id), priorTabs)
+        let savedAfter = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
+        XCTAssertEqual(Set(savedBefore), Set(savedAfter))
+        XCTAssertNil(sessionIDAtDispatch)
+        // The rejected start did not consume or import the upload. The same batch can start a plain turn.
         let response = try await service.execute(.init(
             commandID: submissionID,
             operation: .startRun,

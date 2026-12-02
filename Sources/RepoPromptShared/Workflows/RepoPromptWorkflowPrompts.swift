@@ -68,20 +68,45 @@ public enum RepoPromptWorkflowPrompts {
     /// Version 62: rp-deep-plan — reframes the plan pass so the context_builder export is a preservation baseline, not an unquestionable authority: the final plan keeps its supported implementation-bearing detail, allows evidence-backed correction, removal, and lossless consolidation, and never trims accurate detail merely for brevity. Phase 4 builds a coverage ledger while reading the export; Phase 6 is a completeness/correctness critic scoped to the generated plan response only; Phase 7.5 walks the ledger as a fidelity check before deleting the export. Also states the plan is the sole deliverable (workflow artifacts like the critique are expected).
     /// Version 63: Adds shared cost-aware agent lifecycle guardrails: validate bindings and paid-call artifacts before dispatch, never replay indeterminate committed mutations, recover expired handles through persisted session state, and stop identical cleanup/admission retry loops.
     /// Version 64: rp-orchestrate — distinguish managed direction from coordination; reconcile binding/start failures, exact prompts, and validation receipts before continuing.
-    public static let skillsVersion = 64
+    /// Version 65: Build creates files with apply_edits and Investigate conditions Pair fan-out on its tool catalog.
+    public static let skillsVersion = 65
+
+    public struct Housekeeping: Sendable {
+        public let enabled: Bool
+        public let sessionCleanupAvailable: Bool
+        public let fileDeletionAvailable: Bool
+
+        public init(enabled: Bool = true, sessionCleanupAvailable: Bool = true, fileDeletionAvailable: Bool = true) {
+            self.enabled = enabled
+            self.sessionCleanupAvailable = sessionCleanupAvailable
+            self.fileDeletionAvailable = fileDeletionAvailable
+        }
+
+        var includesSessionCleanup: Bool {
+            enabled && sessionCleanupAvailable
+        }
+
+        var includesFileCleanup: Bool {
+            enabled && fileDeletionAvailable
+        }
+    }
 
     public static func render(
         id: RepoPromptWorkflowID,
         variant: WorkflowPromptVariant,
         includeSessionCleanupGuidance: Bool = true
     ) -> String {
+        render(id: id, variant: variant, housekeeping: .init(enabled: includeSessionCleanupGuidance))
+    }
+
+    public static func render(id: RepoPromptWorkflowID, variant: WorkflowPromptVariant, housekeeping: Housekeeping) -> String {
         switch id {
         case .build:
             rpBuild(variant: variant)
         case .investigate:
-            rpInvestigate(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpInvestigate(variant: variant, housekeeping: housekeeping)
         case .deepPlan:
-            rpDeepPlan(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpDeepPlan(variant: variant, housekeeping: housekeeping)
         case .reminder:
             rpReminder(variant: variant)
         case .oracleExport:
@@ -89,11 +114,11 @@ public enum RepoPromptWorkflowPrompts {
         case .review:
             rpReview(variant: variant)
         case .refactor:
-            rpRefactor(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpRefactor(variant: variant, housekeeping: housekeeping)
         case .orchestrate:
-            rpOrchestrate(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpOrchestrate(variant: variant, housekeeping: housekeeping)
         case .optimize:
-            rpOptimize(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+            rpOptimize(variant: variant, housekeeping: housekeeping)
         }
     }
 

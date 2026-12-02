@@ -34,6 +34,7 @@ enum MCPAppToolCatalogMaterializationError: Error, Equatable, CustomStringConver
 @MainActor
 final class MCPAppToolCatalogRegistration: WindowScopedService {
     let domainRegistrationID = MCPDomainToolRegistrationID()
+    let routeToolSupport: MCPRouteToolSupport
     let windowID: Int
     let runRouting: MCPHostRouteResources.RunRouting?
     let hostTransport: MCPService?
@@ -50,6 +51,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
 
     init(
         windowID: Int,
+        routeToolSupport: MCPRouteToolSupport = .unrestricted,
         providers: [any MCPAppToolProviding],
         sharedBindings: [MCPDomainToolBinding] = [],
         runtime: MCPAppToolBinder,
@@ -63,6 +65,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
             let constructionState = EditFlowPerf.begin(EditFlowPerf.Stage.MCPWindowToolCatalog.construction)
             defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPWindowToolCatalog.construction, constructionState) }
         #endif
+        self.routeToolSupport = routeToolSupport
         self.windowID = windowID
         self.runRouting = runRouting
         self.providers = providers
@@ -78,6 +81,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
     /// The binder and all capabilities are supplied by that route's composition owner.
     convenience init(
         windowID: Int,
+        routeToolSupport: MCPRouteToolSupport = .unrestricted,
         runtime: MCPAppToolBinder,
         context: MCPAppPhysicalCapabilityAdapters.Context,
         selection: MCPAppPhysicalCapabilityAdapters.Selection,
@@ -92,6 +96,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
     ) {
         self.init(
             windowID: windowID,
+            routeToolSupport: routeToolSupport,
             providers: [
                 MCPSelectionToolProvider(runtime: runtime, context: context, selection: selection, files: files),
                 fileProvider,

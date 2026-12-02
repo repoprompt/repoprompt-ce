@@ -115,7 +115,7 @@ extension AgentSessionLinkExecutionRuntime {
               session.operationAdmissionFailureMessage == nil,
               agentSessionLinkManagedSteerRoute(for: session) == route,
               (route != .claudeInterrupt && route != .acpQueued) || owner.execution != nil else { return false }
-        guard let receipt = AgentSessionRuntimeStore.WriterReceipt(command) else { return false }
+        guard admitsWorkflow(workflow, for: session), let receipt = AgentSessionRuntimeStore.WriterReceipt(command) else { return false }
         let resourcesAreCurrent = environment.resourcesAreCurrent
         let inputAdmission = AgentSessionProviderInputRuntime.Admission(isCurrent: { [weak session] in
             guard let session else { return false }

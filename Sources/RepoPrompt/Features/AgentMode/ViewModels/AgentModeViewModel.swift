@@ -9473,7 +9473,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 guard hydrated === publishedFreshSession.session,
                       freshSessionCreationIsCurrent(publishedFreshSession)
                 else { throw MCPError.invalidParams("The fresh Agent session binding changed during hydration.") }
-                if case let .oversightLane(creatorSessionID) = creationKind {
+                if case let .oversightLane(creatorSessionID, _) = creationKind {
                     // Set provenance before configuration can dirty or save this fresh session.
                     hydrated.createdByOverseerSessionID = creatorSessionID
                 }
@@ -9707,6 +9707,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 transcriptRestoration.removeTab(creation.session.tabID)
                 removePendingUIRefresh(for: creation.session.tabID)
             }
+        }
+        if case let .oversightLane(_, workflow) = creationKind {
+            try AgentWorkflowAvailability.require(workflow, routeToolSupport: runtimeHost.effectiveWorkflowRouteToolSupport)
         }
         let admissionResult = try await promptManager.createDurableBackgroundAgentSessionTab(
             name: name,
@@ -15492,6 +15495,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
         }
         let workflow = session.selectedWorkflow
+        if let workflow, resolvedNativeSlashCommand(in: trimmedText, session: session) == nil,
+           case let .unavailable(reason) = effectiveWorkflowAvailability(for: workflow, session: session)
+        {
+            return .blocked(message: reason.message)
+        }
         if let nativeSlashCommand = resolvedNativeSlashCommand(in: trimmedText, session: session),
            let validationFailure = validateNativeSlashCommandUsage(
                nativeSlashCommand,
@@ -15761,6 +15769,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard let invocation = input.resolvedSlashSkillInvocations(in: trimmedText, agentKind: session.selectedAgent).first else { return nil }
             return invocation.definition.asBubbleWorkflowDefinition()
         }()
+
+        if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
+            activeWorkflow, routeToolSupport: (originatingHost ?? runtimeHost).effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy
+        ) { return .blocked(message: reason.message) }
 
         // An unloaded payload may restore a pending switch. Its composer remains untouched until
         // hydration and actual input admission finish.
@@ -16270,6 +16282,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         preparedTaggedInput: String? = nil,
         scheduledProviderSwitchSubmission: ((Task<UserTurnSubmissionResult, Never>) -> Void)? = nil
     ) -> UserTurnSubmissionResult {
+        if let activeWorkflow, case let .unavailable(reason) = AgentWorkflowAvailability.current(
+            activeWorkflow, routeToolSupport: (providerSwitchClaim?.canonicalHost ?? runtimeHost).effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy
+        ) { return .blocked(message: reason.message) }
         guard repromptedText == nil || (isLocalComposerInput && managedTurn == nil) else { return .blocked(message: "Re-prompt is local composer input only.") }
         let trimmedText = repromptedText ?? originalText
         let canonicalHost = providerSwitchClaim?.canonicalHost
@@ -17249,6 +17264,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     return .blocked(message: message)
                 }
                 if let activeWorkflow {
+                    if case let .unavailable(reason) = effectiveWorkflowAvailability(for: activeWorkflow, session: session) {
+                        return .blocked(message: reason.message)
+                    }
                     let includeBuiltInCleanupGuidance = GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
                     switch CodexAgentModeCoordinator.composeGoalObjective(
                         rawObjective: objective,

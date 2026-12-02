@@ -824,6 +824,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     /// removal/Stop immediately, before their async cleanup can retract MainActor route mappings.
     private final class ConnectionLifecycleState: @unchecked Sendable {
         private let lock = NSLock()
+        private var enabled = true
+        var toolsEnabled: Bool {
+            get { lock.withLock { enabled } }
+            set { lock.withLock { enabled = newValue } }
+        }
+
         private var running = false
         private var generation: UInt64 = 0
         private var generationsByID: [UUID: UInt64] = [:]
@@ -905,8 +911,16 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
     }
 
-    private var isEnabledState: Bool = true {
-        willSet { revokeBecomeOverseerActivationProofs() }
+    nonisolated var toolsGloballyEnabled: Bool {
+        connectionLifecycleState.toolsEnabled
+    }
+
+    private var isEnabledState: Bool {
+        get { toolsGloballyEnabled }
+        set {
+            revokeBecomeOverseerActivationProofs()
+            connectionLifecycleState.toolsEnabled = newValue
+        }
     }
 
     init(
@@ -1953,6 +1967,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let name: String
         let purpose: MCPRunPurpose
         let agentSessionLinkSurface: AgentSessionLinkToolSurface
+        let routeProjection: MCPRouteToolSupport.ToolProjection?
     }
 
     private var toolSchemaCache: [ToolSchemaCacheKey: Value] = [:]
@@ -3259,13 +3274,39 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         return proof
     }
 
+    func resolvedRouteToolSupport(forConnection connectionID: UUID, windowID: Int?) async -> MCPRouteToolSupport {
+        let runState = runIDByConnectionID[connectionID].flatMap { runPolicyStateByRunID[$0] }
+        let effectiveWindowID: Int?
+        if let runWindowID = runState?.windowID {
+            if let windowID, windowID != runWindowID { return .none }
+            effectiveWindowID = runWindowID
+        } else {
+            effectiveWindowID = windowID
+        }
+        guard let effectiveWindowID else { return .unrestricted }
+        let host = domainHost
+        let origin = runState?.cleanupReceipt?.routeOwner
+        let runtime = AppDomainRuntimeComposition.shared.runtime
+        if runtime.toolRegistry === host.registry {
+            switch await AppDomainRuntimeComposition.shared.independentRouteResources(routeID: effectiveWindowID, in: runtime) {
+            case .unavailable: return .none
+            case let .available(owner):
+                guard origin == nil || origin === owner else { return .none }
+                return await owner.activeRouteToolSupport()
+            case .unregistered:
+                if origin?.identity.kind == .independent { return .none }
+            }
+        }
+        return await host.registry.routeToolSupport(for: .window(id: effectiveWindowID)) ?? .none
+    }
+
     /// Uses the same immutable domain advertisement and client shaping as tools/list. No route
     /// discovery, persistence, provider lookup, or session census is performed here.
     private func expectedSessionLinkCatalogSurface(
         connectionID: UUID,
         snapshot: LiveSessionLinkGrantSnapshot?
     ) async -> Data? {
-        guard let snapshot else { return nil }
+        guard let snapshot, let windowID = runPolicyStateByRunID[snapshot.routeToken.runID]?.windowID else { return nil }
         let policy = effectivePolicyState(for: connectionID)
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
@@ -3277,17 +3318,18 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             canBecomeOverseer: snapshot.canListBecomeOverseer,
             hasActivatedOverseer: snapshot.hasActivatedOverseer
         )
+        let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
         let catalog = await domainHost.advertisedCatalog(.init(
             isGloballyEnabled: isEnabledState,
             disabledToolNames: disabled,
             policy: domainPolicy,
-            agentSessionLinkSurface: snapshot.toolSurface
+            agentSessionLinkSurface: snapshot.toolSurface, routeToolSupport: routeSupport
         ))
         var tools: [MCP.Tool] = []
         for definition in catalog.definitions where AgentSessionLinkCatalogSurface.toolNames.contains(definition.name) {
             guard let schema = try? await cachedSchema(
                 for: definition.name, schema: definition.inputSchema,
-                purpose: policy.purpose, agentSessionLinkSurface: snapshot.toolSurface
+                purpose: policy.purpose, agentSessionLinkSurface: snapshot.toolSurface, routeToolSupport: routeSupport
             ) else { return nil }
             tools.append(.init(
                 name: definition.name,
@@ -8807,12 +8849,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         for name: String,
         schema: Value,
         purpose: MCPRunPurpose,
-        agentSessionLinkSurface: AgentSessionLinkToolSurface = .full
+        agentSessionLinkSurface: AgentSessionLinkToolSurface = .full,
+        routeToolSupport: MCPRouteToolSupport = .unrestricted
     ) async throws -> Value {
         let cacheKey = ToolSchemaCacheKey(
             name: name,
             purpose: purpose,
-            agentSessionLinkSurface: name == MCPWindowToolName.agentSessionLink ? agentSessionLinkSurface : .full
+            agentSessionLinkSurface: name == MCPWindowToolName.agentSessionLink ? agentSessionLinkSurface : .full,
+            routeProjection: routeToolSupport.projectionKey(for: name)
         )
         if let cached = toolSchemaCache[cacheKey] {
             return cached
@@ -12085,12 +12129,13 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 canBecomeOverseer: sessionLinkGrantSnapshot?.canListBecomeOverseer == true,
                 hasActivatedOverseer: sessionLinkGrantSnapshot?.hasActivatedOverseer == true
             )
+            let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? windowID)
             let advertisement = await domainHost.advertisedCatalog(
                 MCPDomainCatalogAdvertisementRequest(
                     isGloballyEnabled: isEnabledState,
                     disabledToolNames: disabled,
                     policy: domainPolicy,
-                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
                 )
             )
             let names = advertisement.definitions.map(\.name).sorted()
@@ -12107,14 +12152,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         func debugCachedToolSchema(
             definition: MCPDomainToolDefinition,
             purpose: MCPRunPurpose,
-            surface: AgentSessionLinkToolSurface
+            surface: AgentSessionLinkToolSurface, routeToolSupport: MCPRouteToolSupport = .unrestricted
         ) async throws -> Value {
-            let projected = surface.project(definition)
+            let projected = routeToolSupport.project(surface.project(definition))
             return try await cachedSchema(
                 for: projected.name,
                 schema: projected.inputSchema,
                 purpose: purpose,
-                agentSessionLinkSurface: surface
+                agentSessionLinkSurface: surface, routeToolSupport: routeToolSupport
             )
         }
 
@@ -13652,13 +13697,31 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
     }
 
+    func workflowPromptContext(for connectionID: UUID) async -> MCPPromptRegistry.AgentContext? {
+        _ = await hydratePersistedAgentModePolicyForConnectionIfNeeded(connectionID: connectionID, reason: "workflow prompts")
+        let policy = effectivePolicyState(for: connectionID)
+        guard policy.purpose == .agentModeRun else { return nil }
+        let windowID = presentationWindowByConnection[connectionID] ?? runIDByConnectionID[connectionID].flatMap { runPolicyStateByRunID[$0]?.windowID }
+        let support: MCPRouteToolSupport = if let windowID { await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID) } else { .none }
+        let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        return .init(
+            support: support,
+            sessionPolicy: .init(
+                role: AgentModeMCPToolAdvertisementPolicy.domainRole(policy.taskLabelKind),
+                allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
+            ),
+            disabledTools: disabled.union(policy.restricted).union(MCPPolicyGatedTools.names.subtracting(policy.additional)),
+            mcpEnabled: isEnabledState
+        )
+    }
+
     func registerHandlers(for server: MCP.Server, connectionID: UUID) async {
         // ------------------------------------------------------------------
         //  prompts/list
         // ------------------------------------------------------------------
         await server.withMethodHandler(ListPrompts.self) { _ in
             connectionLog("Handling ListPrompts request for \(connectionID)")
-            return ListPrompts.Result(prompts: MCPPromptRegistry.listPrompts())
+            return await ListPrompts.Result(prompts: MCPPromptRegistry.listPrompts(agent: self.workflowPromptContext(for: connectionID)))
         }
 
         // ------------------------------------------------------------------
@@ -13667,7 +13730,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         await server.withMethodHandler(GetPrompt.self) { params in
             connectionLog("Handling GetPrompt request name=\(params.name) for \(connectionID)")
             let promptArguments = params.arguments?.mapValues { Value.string($0) }
-            return try MCPPromptRegistry.getPrompt(named: params.name, arguments: promptArguments)
+            return try await MCPPromptRegistry.getPrompt(named: params.name, arguments: promptArguments, agent: self.workflowPromptContext(for: connectionID))
         }
 
         // ------------------------------------------------------------------
@@ -13809,12 +13872,13 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             )
             // The domain host owns canonical filtering; this app shell retains only
             // purpose-specific schema/description and client annotation projection.
+            let routeSupport = await resolvedRouteToolSupport(forConnection: connectionID, windowID: presentationWindowByConnection[connectionID] ?? windowID)
             let advertisement = await domainHost.advertisedCatalog(
                 MCPDomainCatalogAdvertisementRequest(
                     isGloballyEnabled: isEnabledState,
                     disabledToolNames: disabled,
                     policy: domainPolicy,
-                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
                 )
             )
             #if DEBUG
@@ -13834,7 +13898,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     for: definition.name,
                     schema: definition.inputSchema,
                     purpose: policy.purpose,
-                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
                 )
                 let description = advertisedToolDescription(
                     for: definition.name,
@@ -15600,6 +15664,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
         Self.catalogAdvertisementDidChange()
         isEnabledState = enabled
+        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.objectWillChange.send() } }
         log.notice("RepoPrompt MCP enabled state changed to: \(enabled)")
 
         // Notify all connected clients that the tool list has changed

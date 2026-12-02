@@ -4138,7 +4138,8 @@ final class AgentSessionLinkToolServiceTests: XCTestCase {
             workspaceID: UUID,
             creatorSessionID: UUID,
             sessionName: String?,
-            selection: AgentSessionLanePolicy.RoleSelection
+            selection: AgentSessionLanePolicy.RoleSelection,
+            workflow _: AgentWorkflowDefinition?
         ) async throws -> AgentSessionLaneHostCreationOutcome {
             if let laneCreationError { throw laneCreationError }
             laneCreationCount += 1

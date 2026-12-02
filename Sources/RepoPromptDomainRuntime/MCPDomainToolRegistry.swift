@@ -60,15 +60,18 @@ package struct MCPDomainToolRegistryDiagnostics: Equatable, Sendable {
 package struct MCPDomainToolRegistrationRequest: Sendable {
     package let registrationID: MCPDomainToolRegistrationID
     package let scope: MCPDomainToolRegistrationScope
+    package let routeToolSupport: MCPRouteToolSupport
     package let bindings: [MCPDomainToolBinding]
 
     package init(
         registrationID: MCPDomainToolRegistrationID,
         scope: MCPDomainToolRegistrationScope,
-        bindings: [MCPDomainToolBinding]
+        bindings: [MCPDomainToolBinding],
+        routeToolSupport: MCPRouteToolSupport = .unrestricted
     ) {
         self.registrationID = registrationID
         self.scope = scope
+        self.routeToolSupport = routeToolSupport
         self.bindings = bindings
     }
 }
@@ -87,6 +90,7 @@ package actor MCPDomainToolRegistry {
     private struct Registration: Sendable {
         let handle: MCPDomainToolRegistrationHandle
         let scope: MCPDomainToolRegistrationScope
+        let routeToolSupport: MCPRouteToolSupport
         let bindingsByName: [String: MCPDomainToolBinding]
         let fingerprintsByName: [String: MCPDomainToolFingerprint]
     }
@@ -109,12 +113,14 @@ package actor MCPDomainToolRegistry {
     package func register(
         registrationID: MCPDomainToolRegistrationID,
         scope: MCPDomainToolRegistrationScope,
-        bindings: [MCPDomainToolBinding]
+        bindings: [MCPDomainToolBinding],
+        routeToolSupport: MCPRouteToolSupport = .unrestricted
     ) throws -> MCPDomainToolRegistrationHandle {
         try registerWithResult(
             registrationID: registrationID,
             scope: scope,
-            bindings: bindings
+            bindings: bindings,
+            routeToolSupport: routeToolSupport
         ).handle
     }
 
@@ -137,7 +143,8 @@ package actor MCPDomainToolRegistry {
                 try registerWithResult(
                     registrationID: request.registrationID,
                     scope: request.scope,
-                    bindings: request.bindings
+                    bindings: request.bindings,
+                    routeToolSupport: request.routeToolSupport
                 )
             }
         } catch {
@@ -155,7 +162,8 @@ package actor MCPDomainToolRegistry {
     package func registerWithResult(
         registrationID: MCPDomainToolRegistrationID,
         scope: MCPDomainToolRegistrationScope,
-        bindings: [MCPDomainToolBinding]
+        bindings: [MCPDomainToolBinding],
+        routeToolSupport: MCPRouteToolSupport = .unrestricted
     ) throws -> MCPDomainToolRegistrationResult {
         guard !bindings.isEmpty else {
             throw MCPDomainToolRegistryError.emptyRegistration
@@ -201,7 +209,7 @@ package actor MCPDomainToolRegistry {
         }
 
         if let existing = registrations[registrationID],
-           existing.scope == scope,
+           existing.scope == scope, existing.routeToolSupport == routeToolSupport,
            existing.fingerprintsByName == proposedFingerprints
         {
             return MCPDomainToolRegistrationResult(
@@ -225,6 +233,7 @@ package actor MCPDomainToolRegistry {
         let registration = Registration(
             handle: handle,
             scope: scope,
+            routeToolSupport: routeToolSupport,
             bindingsByName: proposedBindings,
             fingerprintsByName: proposedFingerprints
         )
@@ -256,6 +265,19 @@ package actor MCPDomainToolRegistry {
             registrationID: handle.registrationID,
             expectedGeneration: handle.generation
         )
+    }
+
+    package func routeToolSupport(for scope: MCPDomainToolRegistrationScope) -> MCPRouteToolSupport? {
+        guard let names = activeToolNamesByScope[scope], let first = names.first,
+              let firstID = registrationIDByScopedTool[.init(scope: scope, toolName: first)],
+              let registration = registrations[firstID] else { return nil }
+        // App catalogs register the complete scope as one unit. Split registrations must agree.
+        if registration.bindingsByName.count == names.count { return registration.routeToolSupport }
+        for name in names {
+            guard let id = registrationIDByScopedTool[.init(scope: scope, toolName: name)],
+                  registrations[id]?.routeToolSupport == registration.routeToolSupport else { return MCPRouteToolSupport.none }
+        }
+        return registration.routeToolSupport
     }
 
     package func isRegistered(_ registrationID: MCPDomainToolRegistrationID) -> Bool {

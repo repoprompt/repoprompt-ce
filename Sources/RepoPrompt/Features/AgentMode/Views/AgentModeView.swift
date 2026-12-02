@@ -245,6 +245,7 @@ struct AgentModeChatDetailView: View {
     let currentTabID: UUID?
     let codexManagedLoginAction: CodexManagedLoginAction
     @Environment(\.agentWindowIsFocused) private var agentWindowIsFocused
+    @ObservedObject private var workflowToolSettings = ToolAvailabilityStore.shared
     @ObservedObject private var workflowStore: AgentWorkflowStore = .shared
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -5760,7 +5761,7 @@ struct AgentModeChatDetailView: View {
     }
 
     private var primaryEmptyStateWorkflows: [AgentEmptyStateWorkflowItem] {
-        workflowStore.featuredWorkflows.map { workflow in
+        workflowStore.featuredWorkflows.filter { agentModeVM.effectiveWorkflowAvailability(for: $0) == .available }.map { workflow in
             AgentEmptyStateWorkflowItem(
                 definition: workflow,
                 description: emptyStateDescription(for: workflow)
@@ -5773,7 +5774,7 @@ struct AgentModeChatDetailView: View {
         let featured = workflowStore.featuredWorkflows
         let featuredIDs = Set(featured.map(\.id))
         let remaining = workflowStore.allWorkflows.filter { !featuredIDs.contains($0.id) }
-        return (featured + remaining).map { workflow in
+        return (featured + remaining).filter { agentModeVM.effectiveWorkflowAvailability(for: $0) == .available }.map { workflow in
             AgentEmptyStateWorkflowItem(
                 definition: workflow,
                 description: emptyStateDescription(for: workflow)
