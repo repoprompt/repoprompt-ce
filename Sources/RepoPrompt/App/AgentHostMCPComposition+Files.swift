@@ -81,7 +81,9 @@ extension AgentSessionRuntimeHost {
         let originalPaths = Set(lease.roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
         let handle = route.catalogHandle
         let frozenOrigin = [MCPWindowToolName.contextBuilder, MCPWindowToolName.askOracle, MCPWindowToolName.oracleChatLog].contains(invocation.toolName)
-        let requiresActiveCatalog = frozenOrigin || invocation.toolName == MCPWindowToolName.fileActions
+        let isFileAction = invocation.toolName == MCPWindowToolName.fileActions
+        let requiresActiveCatalog = frozenOrigin || isFileAction
+        let requiresWritableWorkspace = isFileAction || lease.snapshot.health.acceptsMutations
         let stopFence = AgentRunStartStopFence(session: command.writer.session)
         let validate: @MainActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
             try Task.checkCancellation()
@@ -100,7 +102,7 @@ extension AgentSessionRuntimeHost {
                   connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
                   !frozenOrigin || current.document.metadata.customStoragePath == lease.snapshot.document.metadata.customStoragePath,
                   !frozenOrigin || current.document.metadata.consolidatedIntoWorkspaceID == nil,
-                  current.health != .removed, !lease.snapshot.health.acceptsMutations || current.health.acceptsMutations,
+                  current.health != .removed, !requiresWritableWorkspace || current.health.acceptsMutations,
                   current.document.fileURL == lease.snapshot.document.fileURL,
                   current.document.metadata.canonicalLoadableRepoPathSet == originalPaths,
                   let currentTab = activation.executionTab(in: current, command: command),

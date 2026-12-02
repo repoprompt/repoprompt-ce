@@ -140,6 +140,23 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let write = try await call("file_actions", ["action": .string("create"), "path": .string(report.path), "content": .string(conclusion)])
             XCTAssertEqual(write.objectValue?["mutation_state"], .string("applied"))
             XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), conclusion)
+
+            // The active run can still read its roots after an external document error, but a
+            // fresh mutation cannot derive writable authority from the already read-only snapshot.
+            let workspaceBytes = try Data(contentsOf: fixture.workspaceURL)
+            defer { try? workspaceBytes.write(to: fixture.workspaceURL, options: .atomic) }
+            try Data("malformed workspace".utf8).write(to: fixture.workspaceURL, options: .atomic)
+            _ = await fixture.runtime.workspaceStore.reloadExternalChanges()
+            let degraded = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+            XCTAssertEqual(degraded?.health, .degradedReadOnly(reason: "external_workspace_decode_failed"))
+
+            let witness = try await call("read_file", ["path": .string(sample.path)])
+            XCTAssertTrue(witness.objectValue?["content"]?.stringValue?.contains("savedHostNeedle") == true)
+            let refusedPath = fixture.root.appendingPathComponent("read-only.md")
+            let refused = try await call("file_actions", ["action": .string("create"), "path": .string(refusedPath.path), "content": .string("should not be written")])
+            XCTAssertEqual(refused.objectValue?["mutation_state"], .string("not_applied"))
+            XCTAssertEqual(refused.objectValue?["error_code"], .string("workspace_authority_superseded"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: refusedPath.path))
         } catch {
             await client.cleanup()
             await network.cleanupRunRoutingState(ownedBy: receipt)
