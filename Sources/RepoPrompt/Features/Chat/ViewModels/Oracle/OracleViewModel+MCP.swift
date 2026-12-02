@@ -549,7 +549,8 @@ extension OracleViewModel {
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil,
         implicitSessionID: UUID? = nil,
-        contextBuilderScope: ContextBuilderOracleLaneScope? = nil
+        contextBuilderScope: ContextBuilderOracleLaneScope? = nil,
+        reserveTurn: ((ChatSession) throws -> Void)? = nil
     ) async throws -> UUID {
         try contextBuilderScope?.checkpoint()
         if let activeWorkspace = workspaceManager.activeWorkspace {
@@ -566,6 +567,7 @@ extension OracleViewModel {
                 agentModeSessionID: agentModeSessionID,
                 agentModeRunID: agentModeRunID
             )
+            try reserveTurn?(new)
             return new.id
         }
 
@@ -579,6 +581,7 @@ extension OracleViewModel {
             )
 
             try contextBuilderScope?.checkpoint()
+            try reserveTurn?(existing)
             await applyOracleOwnerIfNeeded(
                 sessionID: existing.id,
                 tabID: resolvedTabID,
@@ -586,7 +589,8 @@ extension OracleViewModel {
                 agentModeRunID: agentModeRunID
             )
             try contextBuilderScope?.checkpoint()
-            await activateResolvedChatSession(existing, resolvedTabID: resolvedTabID, activateInUI: activateInUI, contextBuilderScope: contextBuilderScope)
+            let latest = sessions.first(where: { $0.id == existing.id }) ?? existing
+            await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI, contextBuilderScope: contextBuilderScope)
             try contextBuilderScope?.checkpoint()
 
             if let newName = desiredName,
@@ -614,13 +618,15 @@ extension OracleViewModel {
         }
 
         if let candidate = implicitCandidate {
+            try reserveTurn?(candidate)
             await applyOracleOwnerIfNeeded(
                 sessionID: candidate.id,
                 tabID: resolvedTabID,
                 agentModeSessionID: agentModeSessionID,
                 agentModeRunID: agentModeRunID
             )
-            await activateResolvedChatSession(candidate, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
+            let latest = sessions.first(where: { $0.id == candidate.id }) ?? candidate
+            await activateResolvedChatSession(latest, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
             if let newName = desiredName,
                !newName.isEmpty,
                newName != candidate.name
@@ -638,6 +644,7 @@ extension OracleViewModel {
             agentModeSessionID: agentModeSessionID,
             agentModeRunID: agentModeRunID
         )
+        try reserveTurn?(new)
         return new.id
     }
 
@@ -732,6 +739,13 @@ extension OracleViewModel {
         // ────────── 3. Resolve chat session ──────────
         let tabID = tabContext?.tabID ?? promptVM.activeComposeTabID
         let shouldActivate = shouldActivateOracleSendSession(tabContext: tabContext, promptVM: promptVM)
+        var reservedTurn: OracleHistoryAdmission.Turn?
+        var publishedQuery = false
+        defer {
+            if let reservedTurn, !publishedQuery {
+                Task { await finishPhysicalOracleTurn(reservedTurn) }
+            }
+        }
         let chatID = try await locateOrCreateChat(
             chatIdIn,
             desiredName: chatName,
@@ -741,8 +755,14 @@ extension OracleViewModel {
             agentModeSessionID: tabContext?.agentModeSessionID,
             agentModeRunID: tabContext?.agentModeRunID,
             implicitSessionID: implicitSessionID,
-            contextBuilderScope: contextBuilderScope
+            contextBuilderScope: contextBuilderScope,
+            reserveTurn: { session in
+                try Task.checkCancellation()
+                reservedTurn = try beginPhysicalOracleTurn(sessionID: session.id, workspaceID: session.workspaceID)
+            }
         )
+        guard let turn = reservedTurn else { throw ChatToolError.internalError("Oracle conversation was not reserved.") }
+        try OracleHistoryAdmission.shared.requirePublication(turn)
         try contextBuilderScope?.checkpoint()
         pinSession(chatID)
         defer { unpinSession(chatID) }
@@ -798,7 +818,8 @@ extension OracleViewModel {
                 onQueryCreated: onQueryCreated,
                 onProgress: onProgress,
                 backgroundJob: backgroundJob,
-                backgroundLaneIndex: backgroundLaneIndex
+                backgroundLaneIndex: backgroundLaneIndex,
+                reservedTurn: turn
             )
         }
         let queryId: UUID?
@@ -816,6 +837,7 @@ extension OracleViewModel {
             clearMCPSessionUIState(for: chatID)
             throw OracleContextBuilderCompletionError.missingExactQuery
         }
+        publishedQuery = true
         let response = try await waitForContextBuilderCompletion(queryId)
         try contextBuilderScope?.admitSuccess()
 

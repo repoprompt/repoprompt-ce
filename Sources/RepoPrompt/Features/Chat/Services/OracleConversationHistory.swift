@@ -39,10 +39,6 @@ struct OracleConversationHistory {
     private static var activeTurns: [UUID: ActiveTurn] = [:]
     private static var activeGroups: [UUID: ActiveGroup] = [:]
 
-    static func isStreaming(_ sessionID: UUID) -> Bool {
-        activeTurns[sessionID] != nil
-    }
-
     static func cancelSingles(workspaceID: UUID) {
         for turn in activeTurns.values where turn.session.workspaceID == workspaceID && turn.session.oracleGroupID == nil {
             turn.cancel()

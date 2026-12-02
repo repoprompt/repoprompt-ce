@@ -578,6 +578,7 @@ import XCTest
         var retry: (@MainActor () async throws -> MCPRunRoutingCleanupReceipt)?
         var assistantOutput: String?
         var finalRegistration: MCPRunRoutingCleanupReceipt?
+        private(set) var message: AgentMessage?
 
         init(registration: MCPRunRoutingCleanupReceipt, name: String, disposalGate: TestReleaseFence? = nil, explore: @escaping (Connection) async throws -> Void) {
             self.registration = registration
@@ -586,7 +587,8 @@ import XCTest
             self.explore = explore
         }
 
-        func streamAgentMessage(_: AgentMessage, runID: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+        func streamAgentMessage(_ message: AgentMessage, runID: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+            self.message = message
             XCTAssertEqual(registration.runID, runID)
             await ServerNetworkManager.shared.registerExpectedAgentPID(getpid(), for: name, runID: runID, registration: registration)
             var child = try await ContextBuilderMultiRootDiscoveryDriver.openConnection(name: name, purpose: .discoverRun)
@@ -695,7 +697,12 @@ import XCTest
                 let snapshot = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
                 return try XCTUnwrap(activation.executionTab(in: XCTUnwrap(snapshot), command: command))
             }
+            let initialCarrier = try await carrier()
+            let savedDiscoveryInstructions = initialCarrier.contextBuilder.instructions
+            XCTAssertTrue(savedDiscoveryInstructions.contains("code review"))
+            let explicitDiscoveryInstructions = "Inspect Witness.swift"
             var prompt = initialPrompt
+            var currentProvider: RoutedDiscoveryProvider?
             host.discoveryProviderForTesting = { authority, registration, replacement in
                 launches += 1
                 let provider = RoutedDiscoveryProvider(registration: registration, name: authority.agentKind.mcpClientNameHint!, disposalGate: authority.configuration.runBehavior.allowClarifyingQuestions ? disposalGate : nil) { child in
@@ -893,6 +900,7 @@ import XCTest
                 }
                 if launches == 1 { provider.retry = replacement }
                 if prompt.isEmpty { provider.assistantOutput = "Assistant fallback" }
+                currentProvider = provider
                 return provider
             }
             for (name, args): (String, [String: Value]) in [
@@ -927,8 +935,9 @@ import XCTest
             for mode: String? in [nil, "clarify", "question", "review", "plan"] {
                 behavior.allowMCPClarifyingQuestions = mode == "clarify"
                 global.setContextBuilderBehaviorSettings(behavior, commit: false)
-                var args: [String: Value] = ["instructions": .string("Inspect Witness.swift")]
+                var args: [String: Value] = [:]
                 args["response_type"] = mode.map(Value.string)
+                if let mode { args["instructions"] = .string(mode == "clarify" ? "" : explicitDiscoveryInstructions) }
                 if mode == "review" { args["export_response"] = .bool(true) }
                 if mode == "question" { args["oracle_preset"] = .string(single.id.uuidString) }
                 if mode == "plan" {
@@ -965,6 +974,11 @@ import XCTest
                     disposalGate.release()
                 }
                 let result = try await task.value
+                let discoveryMessage = try XCTUnwrap(currentProvider?.message)
+                let usesSavedInstructions = mode == nil || mode == "clarify"
+                XCTAssertEqual(discoveryMessage.userMessage.contains(savedDiscoveryInstructions), usesSavedInstructions)
+                XCTAssertEqual(discoveryMessage.userMessage.contains(explicitDiscoveryInstructions), !usesSavedInstructions)
+                XCTAssertEqual(discoveryMessage.systemPrompt.contains("## Review Mode"), usesSavedInstructions || mode == "review")
                 if mode == nil { XCTAssertEqual(host.workspaceActivation?.savedContextRevision, revision + 1) }
                 let fields = try XCTUnwrap(result.objectValue)
                 XCTAssertEqual(fields["status"], .string("completed"))
@@ -973,6 +987,7 @@ import XCTest
                 XCTAssertEqual(committedTab.promptText, prompt)
                 XCTAssertEqual(committedTab.name, "Saved discovery")
                 XCTAssertTrue(committedTab.contextOverrides.useOverridePrompt)
+                XCTAssertEqual(committedTab.contextBuilder.instructions, savedDiscoveryInstructions)
                 XCTAssertEqual(fields["total_tokens"]?.intValue, stagedFileTokens)
                 if mode == "review" {
                     XCTAssertGreaterThan(try XCTUnwrap(fields["file_count"]?.intValue), 1)
@@ -1083,6 +1098,12 @@ import XCTest
             XCTAssertEqual(afterFallback.promptText, "Assistant fallback")
             XCTAssertFalse(afterFallback.contextOverrides.useOverridePrompt)
             expectedOverride = nil
+            do {
+                _ = try await invoke("context_builder", ["response_type": .string("question")])
+                XCTFail("The saved discovery instructions cannot become the follow-up question")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertTrue(message?.contains("only copied discovery output is available and no independent caller task was provided") == true)
+            }
             prompt = "Missing explicit selection fixture"
             let missing = try await invoke("context_builder", [:])
             XCTAssertTrue(missing.objectValue?["token_note"]?.stringValue?.contains("Transient.swift") == true)

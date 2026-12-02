@@ -30,10 +30,78 @@ final class OracleHistoryAdmission {
         }
     }
 
+    struct Turn {
+        enum Origin: Equatable {
+            case shared
+            case physical(ObjectIdentifier)
+        }
+
+        let sessionID: UUID
+        let workspaceID: UUID?
+        let queryID: UUID
+        let origin: Origin
+        fileprivate let storage: Storage?
+        fileprivate var canPublish = true
+    }
+
+    private var turns: [UUID: Turn] = [:]
+
+    func activeTurn(for sessionID: UUID) -> Turn? {
+        turns[sessionID]
+    }
+
+    func beginTurn(
+        sessionID: UUID, workspaceID: UUID?, workspace: WorkspaceModel?, queryID: UUID = UUID(), origin: Turn.Origin
+    ) throws -> Turn {
+        let storage = workspace.map(Storage.init)
+        let resolvedWorkspaceID = workspaceID ?? storage?.workspaceID
+        let workspaceClosed = resolvedWorkspaceID.map { closed[.workspace($0)]?.includes(storage) == true } ?? false
+        guard !workspaceClosed,
+              closed[.session(resolvedWorkspaceID, sessionID)]?.includes(storage) != true,
+              closed[.session(nil, sessionID)]?.includes(storage) != true
+        else { throw CancellationError() }
+        guard turns[sessionID] == nil else {
+            throw ChatToolError.invalidParams("An Oracle turn is already running for this chat")
+        }
+        let turn = Turn(sessionID: sessionID, workspaceID: workspaceID, queryID: queryID, origin: origin, storage: storage)
+        turns[sessionID] = turn
+        return turn
+    }
+
+    func finishTurn(_ turn: Turn) {
+        guard turns[turn.sessionID]?.queryID == turn.queryID else { return }
+        turns.removeValue(forKey: turn.sessionID)
+    }
+
+    func requirePublication(_ turn: Turn) throws {
+        guard let current = turns[turn.sessionID], current.queryID == turn.queryID, current.canPublish else {
+            throw CancellationError()
+        }
+    }
+
     // Tickets live exactly as long as their callers. Deleted conversations leave no permanent tombstones.
     private let tickets = NSHashTable<Ticket>.weakObjects()
     private var workspaceGenerations: [UUID: UUID] = [:]
-    private var closed: Set<Scope> = []
+    fileprivate struct Storage: Equatable {
+        let workspaceID: UUID
+        let path: URL?
+
+        init(_ workspace: WorkspaceModel) {
+            workspaceID = workspace.id
+            path = workspace.customStoragePath?.standardizedFileURL
+        }
+    }
+
+    private struct ClosedStorage {
+        let owner: Storage?
+
+        func includes(_ target: Storage?) -> Bool {
+            guard let owner, let target else { return true }
+            return owner == target
+        }
+    }
+
+    private var closed: [Scope: ClosedStorage] = [:]
     private struct GroupWork {
         let workspaceID: UUID
         let groupID: UUID
@@ -48,18 +116,18 @@ final class OracleHistoryAdmission {
         let ticket = Ticket(workspaceID: workspaceID, generation: generation)
         try require(ticket)
         // A caller admitted during targeted deletion must not race a later reopen while resolving an alias.
-        ticket.invalidTargets = Set(closed.filter { $0.workspaceID == workspaceID })
+        ticket.invalidTargets = Set(closed.keys.filter { $0.workspaceID == workspaceID })
         tickets.add(ticket)
         return ticket
     }
 
     func isOpen(workspaceID: UUID?, groupID: OracleGroupID?) -> Bool {
-        workspaceID.map { !closed.contains(.workspace($0)) } != false
-            && groupID.map { !closed.contains(.group(workspaceID, $0.rawValue)) } != false
+        workspaceID.map { closed[.workspace($0)] == nil } != false
+            && groupID.map { closed[.group(workspaceID, $0.rawValue)] == nil } != false
     }
 
     func isCurrent(_ ticket: Ticket, sessionID: UUID? = nil, groupID: UUID? = nil) -> Bool {
-        guard workspaceGenerations[ticket.workspaceID] == ticket.generation, !closed.contains(.workspace(ticket.workspaceID)) else { return false }
+        guard workspaceGenerations[ticket.workspaceID] == ticket.generation, closed[.workspace(ticket.workspaceID)] == nil else { return false }
         return sessionID.map { !ticket.invalidTargets.contains(.session(ticket.workspaceID, $0)) } != false
             && groupID.map { !ticket.invalidTargets.contains(.group(ticket.workspaceID, $0)) } != false
     }
@@ -68,8 +136,22 @@ final class OracleHistoryAdmission {
         guard isCurrent(ticket, sessionID: sessionID, groupID: groupID) else { throw CancellationError() }
     }
 
-    func close(_ scope: Scope) -> Bool {
-        guard closed.insert(scope).inserted else { return false }
+    func close(_ scope: Scope, workspace: WorkspaceModel? = nil) -> Bool {
+        guard closed[scope] == nil else { return false }
+        let storage = ClosedStorage(owner: workspace.map(Storage.init))
+        closed[scope] = storage
+        // Keep existing producers reserved until their exact cleanup. A reserved send may
+        // still be preparing off-actor and cannot publish after a matching deletion starts.
+        for (sessionID, turn) in turns where storage.includes(turn.storage) {
+            let workspaceID = turn.workspaceID ?? turn.storage?.workspaceID
+            switch scope {
+            case let .workspace(id) where workspaceID == id:
+                turns[sessionID]?.canPublish = false
+            case let .session(id, target) where sessionID == target && (id == nil || workspaceID == id):
+                turns[sessionID]?.canPublish = false
+            default: break
+            }
+        }
         if case let .workspace(workspaceID) = scope { workspaceGenerations.removeValue(forKey: workspaceID) }
         else {
             for ticket in tickets.allObjects where ticket.workspaceID == scope.workspaceID {
@@ -80,7 +162,7 @@ final class OracleHistoryAdmission {
     }
 
     func reopen(_ scope: Scope) {
-        closed.remove(scope)
+        closed.removeValue(forKey: scope)
     }
 
     /// A group may already be acquiring its durable claim when a deletion starts.

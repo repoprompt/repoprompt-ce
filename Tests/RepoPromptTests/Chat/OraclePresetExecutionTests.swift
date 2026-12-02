@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
@@ -39,6 +40,47 @@ final class OraclePresetExecutionTests: XCTestCase {
             XCTAssertTrue(diff.contains("only-change-in-B"), diff)
             XCTAssertFalse(diff.contains("only-change-in-A"), diff)
         }
+    }
+
+    func testCompleteDiffReflectsAnEditWithTheSameStatusFingerprint() async throws {
+        let repositories = try ReviewGitRepositoryFixture()
+        defer { repositories.cleanup() }
+        let repo = try repositories.makeRepository(named: "repo", files: ["Feature.swift": "let value = 1\n"])
+        let file = repo.appendingPathComponent("Feature.swift")
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        func edit(_ value: Int) throws {
+            try repositories.write("let value = \(value)\n", to: "Feature.swift", at: repo)
+            try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: file.path)
+        }
+
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: repo.path)
+        let tabID = UUID()
+        let workspace = WorkspaceModel(name: "Complete Git diff", repoPaths: [repo.path])
+        let git = await FrozenPromptGitReviewContext.make(
+            workspaceID: workspace.id, workspaceDirectoryPath: repositories.sandbox.path,
+            workspaceRootPaths: workspace.repoPaths, tabID: tabID, sessionID: nil, bindings: [], base: "HEAD",
+            selectedRootPath: repo.path, store: store
+        )
+        let source = OracleSendPackagingContext(sourceTabID: tabID, sourceWorkspaceID: workspace.id, sourceSelectionRevision: 0, sourceAgentSessionID: nil, sourceAgentRunID: nil, promptText: "", selection: StoredSelection(), lookupContext: .visibleWorkspace, reviewGitContext: git, provenance: .direct)
+        let preset = ChatPreset(name: "Complete", mode: .chat, gitInclusion: .complete)
+        let configuration = try OraclePromptPackaging.configuration(preset: preset, mode: .chat, workspace: workspace, chatSelection: [])
+        func completeDiff() async throws -> String {
+            let payload = try await OraclePromptPackaging.package(configuration, source: source, store: store, conversation: [.init(role: .user, content: "review")])
+            return try XCTUnwrap(payload.gitDiff)
+        }
+
+        try edit(2)
+        let firstDiff = try await completeDiff()
+        XCTAssertTrue(firstDiff.contains("+let value = 2"), firstDiff)
+        try edit(3)
+        let resolved = await VCSService.shared.resolveRepo(from: repo)
+        let gitRoot = try XCTUnwrap(resolved?.rootURL)
+        let cached = try await GitDiffEngine.shared.diffText(target: .uncommitted(base: "HEAD"), scope: .all, selectedAbsolutePaths: [], repoURL: gitRoot)
+        XCTAssertEqual(cached.text, firstDiff, "The write must leave the ordinary cache's fingerprint unchanged")
+        let secondDiff = try await completeDiff()
+        XCTAssertTrue(secondDiff.contains("+let value = 3"), secondDiff)
+        XCTAssertFalse(secondDiff.contains("+let value = 2"), secondDiff)
     }
 
     func testIndependentProviderPayloadUsesChatSelectionAndExplicitPresetPrecedence() async throws {
