@@ -3943,6 +3943,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // Level-triggered: the current availability is replayed on subscription and
             // later changes arrive deduplicated by value.
             apiSettingsViewModel.$agentAvailability
+                .combineLatest(apiSettingsViewModel.$isCLIAvailabilityInitialized)
+                .filter(\.1)
+                .map(\.0)
                 .removeDuplicates()
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in

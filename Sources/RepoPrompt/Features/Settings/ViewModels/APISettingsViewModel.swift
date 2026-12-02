@@ -348,6 +348,7 @@ public class APISettingsViewModel: ObservableObject {
     /// Installed-runtime inputs are refreshed when CLI Providers or Agent Decisions is shown.
     /// They intentionally remain separate from current-process Router verification.
     @Published private(set) var isAntigravityRuntimeInstalled = false
+    @Published private(set) var isAntigravityCLIInstalled = false
     @Published private(set) var isAntigravityConnected = false
     @Published private(set) var isTestingAntigravity = false
     @Published private(set) var antigravityError: String?
@@ -476,11 +477,84 @@ public class APISettingsViewModel: ObservableObject {
         agentAvailability = next
     }
 
-    /// Refreshes the shared predicates used by every direct CLI Provider card. This is UI
-    /// connection state only: routing still validates executable metadata independently.
-    func refreshDirectCLIProviderConnectionState() {
-        let antigravityInstalled = antigravityRuntimeInstalledProvider()
-        let devinInstalled = devinRuntimeInstalledProvider()
+    /// Refreshes the availability used by provider cards and model pickers. Launches
+    /// still validate executable metadata independently.
+    @discardableResult
+    func refreshDirectCLIProviderConnectionState(afterProviderChange: Bool = false, forceDevinRefresh: Bool = true) async -> Bool {
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
+        if afterProviderChange, let refresh = cliAvailabilityRefresh {
+            await refresh.task.value
+        }
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
+        _ = await refreshCLIAvailability(forceDevinRefresh: forceDevinRefresh)
+        return !Task.isCancelled && !hasPreparedForWindowClose
+    }
+
+    @Published private(set) var isCLIAvailabilityInitialized = false
+    private var cliAvailabilityRefresh: (task: Task<Bool, Never>, forced: Bool)?
+
+    /// Returns whether this refresh also rebuilt the model list.
+    private func refreshCLIAvailability(forceDevinRefresh: Bool = false) async -> Bool {
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
+        if let refresh = cliAvailabilityRefresh {
+            let rebuilt = await refresh.task.value
+            if forceDevinRefresh, !refresh.forced {
+                let forcedRebuilt = await refreshCLIAvailability(forceDevinRefresh: true)
+                return rebuilt || forcedRebuilt
+            }
+            return rebuilt
+        }
+        let standaloneOverride = antigravityCLIInstalledProvider?()
+        let runtimeOverride = antigravityRuntimeInstalledProvider?()
+        let devinOverride = devinRuntimeInstalledProvider?()
+        let task = Task { [weak self] in
+            guard !Task.isCancelled, self?.hasPreparedForWindowClose == false else {
+                self?.cliAvailabilityRefresh = nil
+                return false
+            }
+            let probe = Task.detached(priority: .userInitiated) { () -> (Bool, Bool, Bool)? in
+                guard !Task.isCancelled else { return nil }
+                let standalone = standaloneOverride ?? (AntigravityCLILocator.installedCommand() != nil)
+                let runtime = runtimeOverride ?? (standalone || AntigravityRuntimeManager.installedRuntimeSync() != nil)
+                guard !Task.isCancelled else { return nil }
+                let devin = devinOverride ?? DevinRuntimeLocator.isInstalledSync(forceRefresh: forceDevinRefresh)
+                return (standalone, runtime, devin)
+            }
+            let result = await withTaskCancellationHandler {
+                await probe.value
+            } onCancel: {
+                probe.cancel()
+            }
+            guard let self else { return false }
+            cliAvailabilityRefresh = nil
+            guard !Task.isCancelled, !hasPreparedForWindowClose, let (standalone, runtime, devin) = result else { return false }
+            let modelsChanged = standalone != isAntigravityCLIInstalled || devin != isDevinRuntimeInstalled
+            applyCLIAvailability(standalone: standalone, runtime: runtime, devin: devin)
+            if modelsChanged { rebuildAvailableModels() }
+            if !isCLIAvailabilityInitialized { isCLIAvailabilityInitialized = true }
+            return modelsChanged
+        }
+        cliAvailabilityRefresh = (task, forceDevinRefresh)
+        return await task.value
+    }
+
+    private var settingsCLIStatusRefresh: Task<Void, Never>?
+
+    func refreshSettingsCLIStatus() {
+        guard !hasPreparedForWindowClose, settingsCLIStatusRefresh == nil else { return }
+        settingsCLIStatusRefresh = Task { [weak self] in
+            guard let self else { return }
+            defer { settingsCLIStatusRefresh = nil }
+            await loadCompatibleBackendState()
+            guard !Task.isCancelled else { return }
+            await refreshClaudeCodeBinaryStatus()
+        }
+    }
+
+    private func applyCLIAvailability(standalone antigravityCLIInstalled: Bool, runtime antigravityInstalled: Bool, devin devinInstalled: Bool) {
+        if isAntigravityCLIInstalled != antigravityCLIInstalled {
+            isAntigravityCLIInstalled = antigravityCLIInstalled
+        }
         if isAntigravityRuntimeInstalled != antigravityInstalled {
             isAntigravityRuntimeInstalled = antigravityInstalled
         }
@@ -496,7 +570,7 @@ public class APISettingsViewModel: ObservableObject {
         refreshAgentAvailability()
     }
 
-    private func refreshDirectConnectedCLIProviders() {
+    func refreshDirectConnectedCLIProviders() {
         var providers: Set<AgentProviderKind> = []
         if isCodexConnected { providers.insert(.codexExec) }
         if isClaudeCodeConnected { providers.insert(.claudeCode) }
@@ -565,7 +639,7 @@ public class APISettingsViewModel: ObservableObject {
             cursorCLI: recommendationAvailability(isConnected: isCursorConnected, provider: .cursor),
             grokBuildCLI: recommendationAvailability(isConnected: isGrokBuildConnected, provider: .grokBuild),
             openAI: isOpenAIKeyValid ? .ready : (!openAIApiKey.isEmpty ? .configured : .notConfigured),
-            antigravityCLI: isAntigravityConnected && AntigravityCLILocator.installedCommand() != nil
+            antigravityCLI: isAntigravityConnected && isAntigravityCLIInstalled
                 ? .ready : (isAntigravityRuntimeInstalled ? .configured : .notConfigured)
         )
     }
@@ -749,6 +823,7 @@ public class APISettingsViewModel: ObservableObject {
     func loadCompatibleBackendState(
         accessMode: KeychainAccessMode = .nonInteractive(reason: .backgroundAvailabilityCheck)
     ) async {
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
         let previousAvailability = isClaudeFamilyModelProviderAvailable
         let store = compatibleBackendStore
         var configs: [ClaudeCodeCompatibleBackendID: ClaudeCodeCompatibleBackendConfig] = [:]
@@ -761,6 +836,7 @@ public class APISettingsViewModel: ObservableObject {
                 presence[id] = await store.hasSecret(for: id, accessMode: accessMode)
             }
         }
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
         compatibleBackendConfigs = configs
         compatibleBackendSecretPresence = presence
         refreshAgentAvailability()
@@ -780,6 +856,7 @@ public class APISettingsViewModel: ObservableObject {
         timeout: TimeInterval = 10,
         forceProbe: Bool = false
     ) async -> Bool {
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
         let previousAvailability = isClaudeFamilyModelProviderAvailable
         let previousStatus = claudeCodeCLIStatus
         if case .probing = claudeCodeCLIStatus {
@@ -794,9 +871,13 @@ public class APISettingsViewModel: ObservableObject {
         }
 
         claudeCodeCLIStatus = .probing
+        defer {
+            if claudeCodeCLIStatus == .probing { claudeCodeCLIStatus = previousStatus }
+        }
         let collector = CLIProcessLogCollector()
         collector.append("Claude Code binary probe started")
         await CLIEnvironmentCache.shared.invalidate()
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
         var config = CLIProcessConfiguration(
             shellLookupMode: .fallbackOnly,
             captureStdoutTailBytes: 16 * 1024,
@@ -811,10 +892,12 @@ public class APISettingsViewModel: ObservableObject {
                 args: ["--version"],
                 stdin: nil,
                 outputMode: .none,
-                timeout: timeout
+                timeout: timeout,
+                cancelChildOnTaskCancellation: true
             )
             collector.append("Claude Code binary probe exited with status \(result.status)")
             await runner.cancelAll()
+            guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
             guard result.status == 0 else {
                 claudeCodeCLIStatus = .binaryMissing(message: Self.claudeCodeBinaryUnavailableMessage(from: result))
                 notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
@@ -828,6 +911,7 @@ public class APISettingsViewModel: ObservableObject {
         } catch {
             collector.append("Claude Code binary probe failed: \(error.localizedDescription)")
             await runner.cancelAll()
+            guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }
             claudeCodeCLIStatus = .binaryMissing(message: Self.claudeCodeBinaryUnavailableMessage(from: error))
             notifyClaudeCompatibleBackendRuntimeAvailabilityIfNeeded(previousStatus: previousStatus)
             await refreshClaudeFamilyModelAvailabilityIfNeeded(previousAvailability: previousAvailability)
@@ -1135,8 +1219,9 @@ public class APISettingsViewModel: ObservableObject {
     private let aiQueriesService: AIQueriesService
     private let keyManager: KeyManager
     private let cursorModelPollingService: CursorACPModelPollingService
-    private let antigravityRuntimeInstalledProvider: @MainActor () -> Bool
-    private let devinRuntimeInstalledProvider: @MainActor () -> Bool
+    private let antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)?
+    private let antigravityCLIInstalledProvider: (@MainActor () -> Bool)?
+    private let devinRuntimeInstalledProvider: (@MainActor () -> Bool)?
     private let codexModelPollingService: CodexModelPollingService
     private let codexManagedAuthRecovery: any CodexManagedAuthRecovering
     private let codexSessionFence: CodexManagedSessionFence
@@ -1158,16 +1243,14 @@ public class APISettingsViewModel: ObservableObject {
         },
         storedDataLoadBoundary: (@MainActor @Sendable () async -> Void)? = nil,
         contextBuilderProviderValidationWillBegin: (@MainActor @Sendable () async -> Void)? = nil,
-        antigravityRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
-            AntigravityCLILocator.isRuntimeInstalled()
-        },
-        devinRuntimeInstalledProvider: @escaping @MainActor () -> Bool = {
-            DevinRuntimeLocator.isInstalledSync()
-        }
+        antigravityRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil,
+        antigravityCLIInstalledProvider: (@MainActor () -> Bool)? = nil,
+        devinRuntimeInstalledProvider: (@MainActor () -> Bool)? = nil
     ) {
         self.aiQueriesService = aiQueriesService
         self.keyManager = keyManager
         self.antigravityRuntimeInstalledProvider = antigravityRuntimeInstalledProvider
+        self.antigravityCLIInstalledProvider = antigravityCLIInstalledProvider
         self.devinRuntimeInstalledProvider = devinRuntimeInstalledProvider
         self.codexModelPollingService = codexModelPollingService
         self.cursorModelPollingService = cursorModelPollingService
@@ -1177,12 +1260,24 @@ public class APISettingsViewModel: ObservableObject {
         self.storedDataLoadBoundary = storedDataLoadBoundary
         self.contextBuilderProviderValidationWillBegin = contextBuilderProviderValidationWillBegin
         installCLIConnectionObservers()
-        refreshDirectCLIProviderConnectionState()
+        if antigravityCLIInstalledProvider != nil || antigravityRuntimeInstalledProvider != nil || devinRuntimeInstalledProvider != nil {
+            let standalone = antigravityCLIInstalledProvider?() ?? false
+            let devin = devinRuntimeInstalledProvider?() ?? false
+            applyCLIAvailability(standalone: standalone, runtime: antigravityRuntimeInstalledProvider?() ?? standalone, devin: devin)
+            if standalone || devin { rebuildAvailableModels() }
+        }
         installAgentAvailabilityObservers()
         refreshAgentAvailability()
+        let hasCompleteOverride = antigravityCLIInstalledProvider != nil && antigravityRuntimeInstalledProvider != nil && devinRuntimeInstalledProvider != nil
+        isCLIAvailabilityInitialized = hasCompleteOverride
+        if !loadStoredDataOnInit, !hasCompleteOverride {
+            Task { [weak self] in _ = await self?.refreshCLIAvailability() }
+        }
         if loadStoredDataOnInit {
             initialLoadTask = Task { [weak self] in
                 guard let self else { return }
+                _ = await refreshCLIAvailability()
+                guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
                 await loadStoredDataIfNeeded()
                 guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
                 refreshDevinModels()
@@ -1244,6 +1339,8 @@ public class APISettingsViewModel: ObservableObject {
         windowCloseRequested = true
         guard managedRuntimeLeaseCount == 0, !hasPreparedForWindowClose else { return }
         hasPreparedForWindowClose = true
+        cliAvailabilityRefresh?.task.cancel()
+        settingsCLIStatusRefresh?.cancel()
         initialLoadTask?.cancel()
         initialLoadTask = nil
         antigravityModelsTask?.cancel()
@@ -1953,13 +2050,14 @@ public class APISettingsViewModel: ObservableObject {
 
     func testAntigravityConnection() async {
         guard !isTestingAntigravity else { return }
-        refreshDirectCLIProviderConnectionState()
+        isTestingAntigravity = true
+        defer { isTestingAntigravity = false }
+        await refreshDirectCLIProviderConnectionState()
+        guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
         guard isAntigravityRuntimeInstalled else {
             antigravityError = "Install the Antigravity CLI, then run agy to sign in with Google."
             return
         }
-        isTestingAntigravity = true
-        defer { isTestingAntigravity = false }
         antigravityError = nil
         let outcome = await AntigravityACPModelPollingService.shared.refreshNow(workspacePath: nil)
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return }
@@ -1980,7 +2078,7 @@ public class APISettingsViewModel: ObservableObject {
     private func startAntigravityModelsSubscriptionIfNeeded() {
         // The managed legacy runtime can launch OAuth in a browser. Poll it only after
         // the user connects or opens an Agent Mode session.
-        guard AntigravityCLILocator.installedCommand() != nil,
+        guard isAntigravityCLIInstalled,
               AntigravityRuntimeManager.installedRuntimeSync() == nil,
               antigravityModelsTask == nil
         else { return }
@@ -1999,7 +2097,7 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func refreshDevinModels(force: Bool = false) {
-        guard devinModelsTask == nil else { return }
+        guard !hasPreparedForWindowClose, devinModelsTask == nil else { return }
         isDiscoveringDevinModels = true
         devinModelDiscoveryMessage = nil
         devinModelsTask = Task { [weak self] in
@@ -2026,6 +2124,12 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func updateAvailableModels() async {
+        let rebuilt = await refreshCLIAvailability()
+        guard !rebuilt, !Task.isCancelled, !hasPreparedForWindowClose else { return }
+        rebuildAvailableModels()
+    }
+
+    private func rebuildAvailableModels() {
         var modelSet = Set<AIModel>()
 
         // ── Key-/token-based providers ─────────────────────────────────────────
@@ -2145,11 +2249,11 @@ public class APISettingsViewModel: ObservableObject {
             modelSet.formUnion(AIModel.modelsForProvider(.grokBuild))
         }
 
-        if AntigravityCLILocator.installedCommand() != nil {
+        if isAntigravityCLIInstalled {
             modelSet.formUnion(AIModel.modelsForProvider(.antigravity))
         }
 
-        if DevinRuntimeLocator.isInstalledSync() {
+        if isDevinRuntimeInstalled {
             modelSet.formUnion(AIModel.modelsForProvider(.devin))
         }
 
