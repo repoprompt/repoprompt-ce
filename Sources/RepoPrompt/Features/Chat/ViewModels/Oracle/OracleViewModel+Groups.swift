@@ -1032,6 +1032,7 @@ extension OracleViewModel {
     @MainActor
     func deleteOracleGroupIfNeeded(containing session: ChatSession) async throws -> Bool {
         guard let rawGroupID = session.oracleGroupID else { return false }
+        let workspace = session.workspaceID.flatMap(workspaceManager.workspace(withID:))
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
         guard let tabID = session.composeTabID,
               let owner = try? Self.oracleGroupOwner(workspaceID: session.workspaceID, tabID: tabID)
@@ -1039,7 +1040,7 @@ extension OracleViewModel {
             throw ChatToolError.internalError("Oracle group projection is missing its tab owner.")
         }
         let admission = OracleHistoryAdmission.shared
-        guard admission.close(.group(session.workspaceID, rawGroupID)) else { throw OracleGroupClaimError.conflict }
+        guard admission.close(.group(session.workspaceID, rawGroupID), workspace: workspace) else { throw OracleGroupClaimError.conflict }
         defer { admission.reopen(.group(session.workspaceID, rawGroupID)) }
         await admission.drainGroups(workspaceID: session.workspaceID, groupID: rawGroupID)
         let store = AppDomainRuntimeComposition.shared.oracleConversationStore
@@ -1049,7 +1050,7 @@ extension OracleViewModel {
         ) else { return false }
         let memberIDs = Set(group.members.map(\.memberID.rawValue))
         guard memberIDs.contains(session.id) else { return false }
-        let memberScopes = memberIDs.map { OracleHistoryAdmission.Scope.session(session.workspaceID, $0) }.filter { admission.close($0) }
+        let memberScopes = memberIDs.map { OracleHistoryAdmission.Scope.session(session.workspaceID, $0) }.filter { admission.close($0, workspace: workspace) }
         defer { memberScopes.forEach(admission.reopen) }
         await OracleBackgroundInvocationRegistry.shared.drainGroup(group.group.id).value
         guard let latest = try await store.load(groupID: group.group.id, owner: owner), latest.members == group.members else { return false }
@@ -1086,7 +1087,6 @@ extension OracleViewModel {
             throw ChatToolError.internalError("The Oracle group was deleted, but projection cleanup stopped because workspace storage changed.")
         }
         let removed = sessions.filter { memberIDs.contains($0.id) }
-        let workspace = session.workspaceID.flatMap(workspaceManager.workspace(withID:))
         var projectionCleanupFailed = false
         for member in group.members {
             let id = member.memberID.rawValue

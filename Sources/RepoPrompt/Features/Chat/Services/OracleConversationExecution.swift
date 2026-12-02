@@ -292,24 +292,20 @@ struct OracleConversationExecution {
             sessionID: lane.session.id, workspaceID: history.workspace.id, workspace: history.workspace, queryID: queryID, origin: .shared
         )
         defer { admission.finishTurn(turn) }
-        if let file = lane.session.fileURL {
-            let current = try await history.lookup(lane.session.id.uuidString)
-            guard current.savedAt == lane.session.savedAt, current.fileURL == file else {
-                throw ChatToolError.invalidParams("Oracle conversation changed during execution")
-            }
-        }
+        let executionSession = try await history.revalidateContinuation(lane.session)
         try admission.require(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID)
         try admission.requirePublication(turn)
         try Task.checkCancellation()
+        let executionLane = Lane(session: executionSession, model: lane.model, configuration: lane.configuration)
         let modelName = lane.model.displayName
         let task = Task {
-            try await executeLane(lane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta) { text, reasoning in
+            try await executeLane(executionLane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta) { text, reasoning in
                 guard OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID) else { return }
                 onPartial?(text)
                 history.publish(.turnProgress(sessionID: lane.session.id, queryID: queryID, text: text, reasoning: reasoning))
             }
         }
-        history.publish(.turnStarted(lane.session, queryID: queryID, message: message, modelName: modelName, presenter: history.presenter, cancel: { task.cancel() }))
+        history.publish(.turnStarted(executionSession, queryID: queryID, message: message, modelName: modelName, presenter: history.presenter, cancel: { task.cancel() }))
         onStarted?(modelName)
         defer { history.publish(.turnFinished(sessionID: lane.session.id, queryID: queryID)) }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }

@@ -131,6 +131,21 @@ struct OracleConversationHistory {
         return full
     }
 
+    func revalidateContinuation(_ observed: ChatSession) async throws -> ChatSession {
+        guard let file = observed.fileURL else { return observed }
+        // Directory listing for a short ID can canonicalize system storage
+        // aliases such as /var independently of exact-ID lookup.
+        guard let current = try await data.oracleSession(id: observed.id, workspace: workspace),
+              current.savedAt == observed.savedAt,
+              current.oracleGroupID == observed.oracleGroupID,
+              current.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == file.standardizedFileURL.resolvingSymlinksInPath().path
+        else {
+            throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+        }
+        try requireOwner(current)
+        return current
+    }
+
     func projection(_ member: OracleGroupMember, in group: OracleGroupDocument) async throws -> ChatSession? {
         guard let session = try await data.oracleSession(id: member.memberID.rawValue, workspace: workspace) else {
             guard !group.turns.contains(where: { turn in

@@ -186,6 +186,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         seed.fileURL = try await oracle.chatData.saveChatSession(seed, for: workspace)
         oracle.sessions.append(seed)
         let id = seed.id
+        let shortID = seed.shortID
         let windowStream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
         let sharedStream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
         let lastStream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
@@ -211,7 +212,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let execution = try oracle.agentOracleExecution(context: context, requireCurrent: {})
 
         func args(_ message: String) -> [String: Value] {
-            ["chat_id": .string(id.uuidString), "message": .string(message)]
+            ["chat_id": .string(shortID), "message": .string(message)]
         }
         func sendFromWindow(_ message: String) async throws -> [String: Value] {
             try await oracle.tool_chatSendWithConfiguredRoster(args: args(message), promptVM: oracle.promptViewModel, tabContext: context)
