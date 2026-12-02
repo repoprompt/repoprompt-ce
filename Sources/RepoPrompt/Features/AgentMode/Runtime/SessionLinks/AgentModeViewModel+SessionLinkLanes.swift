@@ -66,6 +66,7 @@ extension AgentModeViewModel {
         creatorSessionID: UUID,
         sessionName: String?,
         selection: AgentSessionLanePolicy.RoleSelection,
+        workflow: AgentWorkflowDefinition? = nil,
         expectedWorkspaceID: UUID
     ) async throws -> MCPOversightLaneCreationOutcome {
         guard workspaceManager?.activeWorkspaceID == expectedWorkspaceID,
@@ -83,7 +84,7 @@ extension AgentModeViewModel {
         defer { DelegationSpawnAdmission.finish(spawnAdmission) }
         return try await createTopLevelSessionWithoutActivation(
             creatorSessionID: creatorSessionID, sessionName: sessionName, selection: selection,
-            expectedWorkspaceID: expectedWorkspaceID, creationKind: .oversightLane(creatorSessionID: creatorSessionID),
+            expectedWorkspaceID: expectedWorkspaceID, creationKind: .oversightLane(creatorSessionID: creatorSessionID, workflow: workflow),
             spawnAdmission: spawnAdmission
         )
     }

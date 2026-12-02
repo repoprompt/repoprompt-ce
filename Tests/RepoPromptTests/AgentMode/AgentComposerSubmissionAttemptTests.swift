@@ -2213,6 +2213,125 @@ final class AutoWorkflowSubmissionTests: XCTestCase {
         XCTAssertNil(created.selectedWorkflow)
     }
 
+    func testUnavailableWorkflowPreservesManualSelectionAndDraft() async throws {
+        let fixture = try await makeFixture()
+        let vm = fixture.viewModel
+        vm.test_autoWorkflowCatalog = nil
+        fixture.session.selectedWorkflow = AgentWorkflow.review.definition
+        let network = ServerNetworkManager.shared
+        let previous = network.toolsGloballyEnabled
+        let hidden = AgentWorkflowStore.shared.hiddenBuiltInIDs
+        let featured = AgentWorkflowStore.shared.featuredWorkflowIDs
+        await network.setEnabled(false)
+        let result = vm.submitUserTurn(text: Self.text, tabID: fixture.session.tabID)
+        XCTAssertEqual(result, .blocked(message: AgentWorkflowAvailability.Reason.mcpDisabled.message))
+        XCTAssertEqual(fixture.session.selectedWorkflow, AgentWorkflow.review.definition)
+        XCTAssertEqual(fixture.session.draftText, Self.text)
+        XCTAssertTrue(vm.autoWorkflowCatalog().allSatisfy(\.isCustom))
+        XCTAssertTrue(fixture.session.items.isEmpty)
+        await network.setEnabled(previous)
+        fixture.session.selectedWorkflow = nil
+        XCTAssertEqual(vm.submitUserTurn(text: Self.text, tabID: fixture.session.tabID), .submitted)
+        XCTAssertEqual(AgentWorkflowStore.shared.hiddenBuiltInIDs, hidden)
+        XCTAssertEqual(AgentWorkflowStore.shared.featuredWorkflowIDs, featured)
+    }
+
+    func testWorkflowAvailabilityUsesTargetLineageAndRoleToolPolicy() {
+        func availability(_ role: AgentModelCatalog.TaskLabelKind?, parented: Bool, controlled: Bool) -> AgentWorkflowAvailability {
+            .evaluate(
+                .refactor,
+                routeToolSupport: .unrestricted,
+                sessionPolicy: .init(taskLabelKind: role, isParented: parented, isMCPControlled: controlled),
+                disabledToolNames: [],
+                isMCPEnabled: true
+            )
+        }
+        XCTAssertEqual(availability(nil, parented: true, controlled: true), .unavailable(.missingRouteCapabilities(["agent_run"])))
+        for role in [AgentModelCatalog.TaskLabelKind.pair, .engineer, .design] {
+            XCTAssertEqual(availability(role, parented: false, controlled: false), .unavailable(.missingRouteCapabilities(["agent_run"])))
+            XCTAssertEqual(availability(role, parented: false, controlled: true), .available)
+        }
+        XCTAssertEqual(availability(nil, parented: false, controlled: false), .available)
+        if case .available = availability(.explore, parented: false, controlled: true) { XCTFail("Explore has no external-control exception") }
+    }
+
+    func testWorkflowAvailabilityUsesDeclaredCapabilities() {
+        let expected: [AgentWorkflow: [AgentWorkflow.Requirement]] = [
+            .deepPlan: [.contextBuilder([.plan], export: true), .fileActions(["create", "delete"]), .agentRun(["start", "wait"]), .askUser, .readFile],
+            .investigate: [.contextBuilder([.question]), .askOracle, .agentRun(["start", "wait"]), .manageSelection(["add", "remove"])],
+            .refactor: [.contextBuilder([.review, .plan], export: true), .agentRun(["start", "wait", "steer"]), .readFile],
+            .review: [.contextBuilder([.review]), .git(["status", "log", "diff"])],
+            .build: [.contextBuilder([.plan]), .fileTree, .applyEdits],
+            .orchestrate: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .agentManage(["list_agents"]), .applyEdits],
+            .optimize: [.contextBuilder([.plan], export: true), .agentRun(["start", "wait", "steer"]), .manageSelection(["set"]), .askOracle],
+            .oracleExport: [.contextBuilder([.clarify]), .prompt(["export"])]
+        ]
+        for (workflow, tools): (AgentWorkflow, [String]) in [
+            (.build, ["apply_edits"]), (.orchestrate, ["apply_edits"]), (.investigate, ["manage_selection"]), (.refactor, ["read_file"]), (.optimize, ["manage_selection", "ask_oracle", "agent_run"])
+        ] {
+            for tool in tools {
+                XCTAssertEqual(AgentWorkflowAvailability.evaluate(
+                    workflow,
+                    routeToolSupport: .unrestricted,
+                    disabledToolNames: [tool],
+                    isMCPEnabled: true
+                ), .unavailable(.disabledTools([tool])))
+            }
+        }
+        for (workflow, operation): (AgentWorkflow, String) in [(.investigate, "add"), (.investigate, "remove"), (.optimize, "set"), (.optimize, "steer")] {
+            let tool = operation == "steer" ? "agent_run" : "manage_selection"
+            let support = MCPRouteToolSupport.restricted(
+                supportedToolNames: Set(workflow.requirements.map(\.toolName)),
+                projections: [tool: .init(operations: Set(["start", "wait", "steer", "add", "remove", "set"]).subtracting([operation]))],
+                contextBuilderCapabilities: .init(responseTypes: [.question, .plan], supportsExport: true)
+            )
+            XCTAssertEqual(
+                AgentWorkflowAvailability.evaluate(workflow, routeToolSupport: support, disabledToolNames: [], isMCPEnabled: true),
+                .unavailable(.missingRouteCapabilities([tool]))
+            )
+        }
+        let support = MCPIndependentHostCapabilities.independentRouteToolSupport
+        for builtin in AgentWorkflow.allCases {
+            XCTAssertEqual(builtin.requirements, expected[builtin])
+            XCTAssertEqual(AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: .unrestricted, disabledToolNames: [], isMCPEnabled: true), .available)
+            guard case let .unavailable(.missingRouteCapabilities(tools)) = AgentWorkflowAvailability.evaluate(
+                builtin, routeToolSupport: support, disabledToolNames: [], isMCPEnabled: true
+            ) else { return XCTFail("Missing route reason for \(builtin)") }
+            XCTAssertTrue(tools.contains("context_builder"))
+            XCTAssertEqual(
+                AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: support, disabledToolNames: ["context_builder"], isMCPEnabled: true),
+                .unavailable(.missingRouteCapabilities(tools))
+            )
+            XCTAssertEqual(
+                AgentWorkflowAvailability.evaluate(builtin, routeToolSupport: .unrestricted, disabledToolNames: ["context_builder"], isMCPEnabled: true),
+                .unavailable(.disabledTools(["context_builder"]))
+            )
+        }
+        let custom = AgentWorkflowDefinition(customID: UUID(), displayName: "custom", template: "Use context_builder and ask_oracle")
+        let list = AgentManageMCPToolService.listWorkflows([AgentWorkflow.review.definition, custom], routeToolSupport: support, disabledToolNames: [])
+        XCTAssertEqual(list.objectValue?["workflows"]?.arrayValue, [.object([
+            "id": .string(custom.id), "name": .string(custom.displayName), "source": .string("custom"),
+            "icon": .string(custom.iconName), "description": .null, "tooltip": .null
+        ])])
+        XCTAssertEqual(AgentWorkflowAvailability.evaluate(custom.builtInWorkflow, routeToolSupport: .none, disabledToolNames: ["ask_oracle"], isMCPEnabled: false), .available)
+    }
+
+    func testWorkflowHousekeepingRespectsPreferenceAndIndividualCapabilities() {
+        for enabled in [false, true] {
+            for sessions in [false, true] {
+                for files in [false, true] {
+                    let text = RepoPromptWorkflowPrompts.render(
+                        id: .orchestrate,
+                        variant: .agent,
+                        housekeeping: .init(enabled: enabled, sessionCleanupAvailable: sessions, fileDeletionAvailable: files)
+                    )
+                    XCTAssertEqual(text.contains("cleanup_sessions"), enabled && sessions)
+                    XCTAssertEqual(text.contains("file_actions.delete"), enabled && files)
+                }
+            }
+        }
+    }
+
     func testChosenWorkflowReachesSubmissionWithoutChangingManualSelection() async throws {
         let fixture = try await makeFixture()
         let selection = await fixture.viewModel.chooseAutoWorkflow(text: Self.text, claim: fixture.claim, session: fixture.session)

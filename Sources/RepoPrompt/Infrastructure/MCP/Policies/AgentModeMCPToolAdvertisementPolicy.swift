@@ -32,7 +32,7 @@ enum AgentModeMCPToolAdvertisementPolicy {
         )
     }
 
-    private static func domainRole(
+    static func domainRole(
         _ taskLabelKind: AgentModelCatalog.TaskLabelKind?
     ) -> MCPClientTaskRole {
         guard let taskLabelKind else { return .direct }

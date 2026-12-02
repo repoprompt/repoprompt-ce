@@ -118,6 +118,99 @@ final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {
 
 @MainActor
 final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
+    #if DEBUG
+        @MainActor
+        func testParallelPhysicalAndIndependentToolsList() async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(lease: lease)
+                let manager = fixture.networkManager
+                let runtime = AppDomainRuntimeComposition.shared.runtime
+                let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: runtime.routingCoordinator, runtime: runtime)
+                var agent: PersistentMCPTestEndpoint?
+                func cleanup() async {
+                    if let agent {
+                        agent.client.close()
+                        await agent.connectionManager.stop()
+                        await manager.debugRemoveConnection(agent.connectionID)
+                        await manager.debugClearPersistedRoutingState(for: agent.clientName)
+                    }
+                    await route.close()
+                    await fixture.cleanup()
+                }
+                do {
+                    try await route.registerHostCapabilities(service: fixture.contextA.window.mcpServer.service, workspaceID: fixture.contextA.workspaceID)
+                    let physical = try fixture.endpointA()
+                    await manager.debugSetConnectionWindowForTesting(connectionID: physical.connectionID, windowID: fixture.contextA.window.windowID)
+                    let endpoint = try await PersistentMCPTestEndpoint.make(label: "independent-catalog", networkManager: manager, requiredToolNames: ["bind_context"])
+                    agent = endpoint
+                    await manager.debugSetConnectionWindowForTesting(connectionID: endpoint.connectionID, windowID: route.identity.routeID)
+                    let disabled = ToolAvailabilityStore.shared.disabledTools
+                    for client in [endpoint, physical, endpoint] {
+                        let response = try await client.client.request(method: "tools/list", params: [:])
+                        let object = try MCPExportWatchdogIntegrationTests.responseObject(from: response)
+                        let tools = try XCTUnwrap((object["result"] as? [String: Any])?["tools"] as? [[String: Any]])
+                        let names = Set(tools.compactMap { $0["name"] as? String })
+                        XCTAssertTrue(names.contains("bind_context"))
+                        let manage = try XCTUnwrap(tools.first { ($0["name"] as? String) == "agent_manage" })
+                        let schema = try XCTUnwrap(manage["inputSchema"] as? [String: Any])
+                        let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
+                        let ops = try XCTUnwrap((fields["op"] as? [String: Any])?["enum"] as? [String])
+                        if client === endpoint {
+                            XCTAssertTrue(names.isDisjoint(with: ["context_builder", "ask_oracle", "oracle_send", "oracle_chat_log", "file_actions", "prompt", "workspace_context"]))
+                            XCTAssertEqual(ops, ["list_agents", "list_workflows"])
+                        } else {
+                            XCTAssertTrue(names.isSuperset(of: ["context_builder", "oracle_send", "prompt"]))
+                            XCTAssertTrue(ops.contains("create_session"))
+                        }
+                    }
+                    XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, disabled)
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+                await cleanup()
+            }
+        }
+    #endif
+
+    @MainActor
+    func testInterleavedPhysicalAndIndependentAgentManageSchemas() async throws {
+        #if DEBUG
+            let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+            let independent = MCPIndependentHostCapabilities.independentRouteToolSupport
+            for order: [MCPRouteToolSupport] in [[independent, .unrestricted, independent], [.unrestricted, independent, .unrestricted]] {
+                let manager = ServerNetworkManager()
+                for support in order {
+                    let actual = try await manager.debugCachedToolSchema(definition: full, purpose: .agentModeRun, surface: .full, routeToolSupport: support)
+                    XCTAssertEqual(actual, support.project(full).inputSchema)
+                    XCTAssertEqual(actual.objectValue?["properties"]?.objectValue?["model_parameters"] != nil, support == .unrestricted)
+                }
+            }
+        #endif
+    }
+
+    @MainActor
+    func testFileActionCacheSeparatesAllowedParametersInBothOrders() async throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+        let base: Set = ["action", "path", "new_path"]
+        for order in [[base, base.union(["operation_id"])], [base.union(["operation_id"]), base]] {
+            let manager = ServerNetworkManager()
+            for parameters in order {
+                let support = MCPRouteToolSupport.restricted(
+                    supportedToolNames: ["file_actions"],
+                    projections: ["file_actions": .init(operations: ["move"], allowedParameters: parameters)]
+                )
+                let schema = try await manager.debugCachedToolSchema(definition: definition, purpose: .agentModeRun, surface: .full, routeToolSupport: support)
+                let fields = try XCTUnwrap(schema.objectValue?["properties"]?.objectValue)
+                XCTAssertEqual(Set(fields.keys), parameters)
+                XCTAssertEqual(fields["action"]?.objectValue?["enum"], .array([.string("move")]))
+                XCTAssertEqual(schema.objectValue?["required"], .array([.string("action"), .string("path")]))
+                XCTAssertTrue(support.supports(toolName: "file_actions", operation: "RENAME"))
+                XCTAssertFalse(support.supports(toolName: "file_actions", operation: "delete"))
+            }
+        }
+    }
+
     func testInterleavedSessionsAndRoleTransitionsDoNotReuseOtherSurfaceSchema() async throws {
         #if DEBUG
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)

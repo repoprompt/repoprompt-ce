@@ -11,8 +11,8 @@ import RepoPromptWorkspaceCore
 /// its own connection proof and borrows this activation's root retention.
 @MainActor
 struct MCPFileReadResources {
-    static let toolNames: Set<String> = [MCPWindowToolName.getFileTree, MCPWindowToolName.getCodeStructure]
-    static let contentToolNames: Set<String> = [MCPWindowToolName.readFile, MCPWindowToolName.search]
+    nonisolated static let toolNames: Set<String> = [MCPWindowToolName.getFileTree, MCPWindowToolName.getCodeStructure]
+    nonisolated static let contentToolNames: Set<String> = [MCPWindowToolName.readFile, MCPWindowToolName.search]
 
     struct ReadResourceCheck {
         let validate: @MainActor @Sendable () async throws -> Void

@@ -442,6 +442,8 @@ extension AgentSessionLinkExecutionRuntime {
             return .blocked(.invalidated(admissionLiveness))
         }
 
+        if !admitsWorkflow(request.workflow, for: session) { return .blocked(.workflowUnavailable) }
+
         // 2. Pure readiness admission.
         if let failure = AgentSessionLinkDeliveryReadiness.failure(
             snapshot: Self.agentSessionLinkDeliveryReadinessSnapshot(
@@ -569,6 +571,10 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    func admitsWorkflow(_ workflow: AgentWorkflowDefinition?, for session: TabSession) -> Bool {
+        AgentWorkflowAvailability.current(workflow, routeToolSupport: scope?.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy) == .available
+    }
+
     func persistAndStartNoncomposerTurn(
         session liveSession: TabSession,
         tabID: UUID,
@@ -657,6 +663,10 @@ extension AgentSessionLinkExecutionRuntime {
             releaseComposerSubmitClaim(claim)
             return .blocked(.targetSubscriptionReadOnly)
         }
+        guard admitsWorkflow(workflow, for: liveSession) else {
+            releaseComposerSubmitClaim(claim)
+            return .blocked(.workflowUnavailable)
+        }
         liveSession.noteAcceptedTaskInput()
         // 6. Durable acceptance. The bubble keeps raw words; the exact provider payload is metadata.
         var userItem = AgentChatItem.user(
@@ -706,7 +716,7 @@ extension AgentSessionLinkExecutionRuntime {
 
         return await startPersistedNoncomposerTurn(
             session: liveSession, tabID: tabID, claim: claim, savedItemID: userItem.id,
-            acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence,
+            acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence, workflow: workflow,
             attachments: attachments, providerSwitchPreparation: switchPreparation,
             managedStart: managedStart, directStartOptions: directStartOptions,
             revalidateBeforeDispatch: revalidateBeforeDispatch, dispatchIsCurrent: dispatchIsCurrent
@@ -717,6 +727,7 @@ extension AgentSessionLinkExecutionRuntime {
         session liveSession: TabSession, tabID: UUID, claim: AgentComposerSubmitClaim,
         savedItemID: UUID, acceptedAt: Date, providerMessage: String,
         stopFence: AgentRunStartStopFence,
+        workflow: AgentWorkflowDefinition? = nil,
         attachments: [AgentFileAttachment] = [],
         providerSwitchPreparation: ProviderSwitchSendPreparation? = nil,
         managedStart: LinkStartedAttempt? = nil,
@@ -766,7 +777,7 @@ extension AgentSessionLinkExecutionRuntime {
         // make the same key deliverable twice.
         guard let command = claim.command,
               command.writer.session === liveSession,
-              command.isCurrent,
+              command.isCurrent, admitsWorkflow(workflow, for: liveSession),
               composerSubmitClaimIsCurrent(claim),
               liveSession.permitsBoundOperationAndSave,
               providerSwitchPreparation.map({ providerSwitchPreparationIsCurrent($0, session: liveSession) })

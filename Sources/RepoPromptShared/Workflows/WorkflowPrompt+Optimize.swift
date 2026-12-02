@@ -9,7 +9,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpOptimize = rpOptimize(variant: .mcp)
 
 	/// Generate rp-optimize for a specific variant.
-	static func rpOptimize(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOptimize(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix: String
 		let title: String
 		switch variant {
@@ -26,12 +26,12 @@ extension RepoPromptWorkflowPrompts {
 
 Raw request: $ARGUMENTS
 
-\(variant.preamble)\(rpOptimizeCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpOptimizeCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
 	/// Core optimize workflow content.
-	static func rpOptimizeCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOptimizeCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let chatTool = variant == .agent ? "`ask_oracle`" : (variant == .cli ? "`chat`" : "`oracle_send`")
 		let chatToolName = variant == .agent ? "ask_oracle" : (variant == .cli ? "chat" : "oracle_send")
@@ -227,7 +227,7 @@ When the pair returns:
 - **Sanity-check variance.** If the variance band is large enough to swallow a 10–20% optimization, that's a problem. Steer the pair to take more samples or narrow the workload before continuing.
 - **Don't read the instrumentation diff yet.** If concerns surface in later phases, dispatch a narrow explore to summarize the diff for you.
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance, includeStrayPlanExportCleanup: false))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping, includeStrayPlanExportCleanup: false))
 ---
 
 ## Phase 4: The Optimization Loop
@@ -345,10 +345,10 @@ Exit the loop when **any** of these fire:
 
 The loop is serial by design — attribution collapses when you run multiple changes at once. The one legitimate use of parallelism is **evaluating alternatives** for the same slot: dispatch two pair agents to try two different candidate optimizations on branches or temporary copies, pick the winner, discard the loser. This is advanced and rarely worth the coordination cost; don't reach for it unless the oracle explicitly suggests it.
 
-\(includeSessionCleanupGuidance ? """
+\(housekeeping.includesFileCleanup ? """
 ### Housekeeping (loop)
 
-Same session-cleanup hygiene as Phase 3. Also delete superseded plan exports each iteration so `prompt-exports/` reflects only live work:
+\(housekeeping.includesSessionCleanup ? "Same session-cleanup hygiene as Phase 3. Also delete" : "Delete") superseded plan exports each iteration so `prompt-exports/` reflects only live work:
 
 \(sharedStrayPlanExportCleanupHint(variant: variant))
 

@@ -171,6 +171,7 @@ struct AgentSessionLaneCreateReceipt: Equatable {
         case hostUnavailable = "host_unavailable"
         case laneLimitReached = "lane_limit_reached"
         case admissionUnstable = "admission_unstable"
+        case workflowUnavailable = "workflow_unavailable"
         case roleUnavailable = "role_unavailable"
         case modelUnavailable = "model_unavailable"
         case idempotencyConflict = "idempotency_conflict"

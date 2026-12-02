@@ -595,3 +595,11 @@ final class AgentSessionRuntimeHost {
         }
     #endif
 }
+
+extension AgentSessionRuntimeHost {
+    var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport {
+        guard route.identity.kind == .independent || workspaceActivation != nil else { return .unrestricted }
+        guard !route.isClosing else { return .none }
+        return route.catalogRouteToolSupport ?? MCPIndependentHostCapabilities.independentRouteToolSupport
+    }
+}

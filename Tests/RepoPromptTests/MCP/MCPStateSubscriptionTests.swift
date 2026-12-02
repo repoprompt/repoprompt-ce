@@ -1079,6 +1079,30 @@ final class MCPStateSubscriptionTests: XCTestCase {
     }
 
     @MainActor
+    func testIsolatedHostUsesExactRegistryScopeForRouteSupport() async throws {
+        let runtime = try await makeHistoryRouteRuntime()
+        let manager = ServerNetworkManager(domainHost: runtime.domainHost)
+        let routeID = MCPRouteIdentityAllocator.allocateHost().routeID
+        let support = MCPRouteToolSupport.restricted(supportedToolNames: ["agent_manage"], projections: ["agent_manage": .init(operations: ["list_agents"])])
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+        try await runtime.toolRegistry.register(registrationID: .init(), scope: .window(id: routeID), bindings: [.init(definition: definition) { _ in .null }], routeToolSupport: support)
+        let connection = UUID()
+        let exact = await manager.resolvedRouteToolSupport(forConnection: connection, windowID: routeID)
+        let unbound = await manager.resolvedRouteToolSupport(forConnection: connection, windowID: nil)
+        XCTAssertEqual(exact, support)
+        XCTAssertEqual(unbound, .unrestricted)
+        let absent = await manager.resolvedRouteToolSupport(forConnection: connection, windowID: 42)
+        XCTAssertEqual(absent, .none)
+        let catalog = await runtime.domainHost.advertisedCatalog(.init(
+            isGloballyEnabled: true,
+            disabledToolNames: [],
+            policy: .init(restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: true),
+            routeToolSupport: absent
+        ))
+        XCTAssertFalse(catalog.definitions.contains { $0.name == definition.name })
+    }
+
+    @MainActor
     func testIndependentRouteCatalogIsReadyWithoutPresentationUntilClosed() async throws {
         let runtime = try await makeHistoryRouteRuntime()
         try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(runtime) {
@@ -1086,6 +1110,63 @@ final class MCPStateSubscriptionTests: XCTestCase {
             let (route, _, _) = try await registeredHistoryAfterServerRelease(runtime: runtime, scanner: RouteHistoryScanner())
             let ready = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID)
             XCTAssertTrue(ready)
+            let manager = ServerNetworkManager(domainHost: runtime.domainHost)
+            let settings = ToolAvailabilityStore.shared.disabledTools
+            let active = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
+            XCTAssertEqual(active, .restricted(supportedToolNames: ["history"]))
+            let runID = UUID(), connectionID = UUID(), clientName = "route-support-\(UUID())"
+            var workspace = WorkspaceModel(name: "RouteSupport", repoPaths: [])
+            let tab = ComposeTabState()
+            workspace.composeTabs = [tab]
+            workspace.activeComposeTabID = tab.id
+            let documentURL = runtime.configuration.workspaceStorageDirectory.appendingPathComponent("route-support-\(workspace.id).json")
+            _ = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: route.identity.routeID)
+                .create(workspace, fileURL: documentURL)
+            let snapshot = MCPTabContextSnapshot(
+                tabID: tab.id, windowID: route.identity.routeID, workspaceID: workspace.id,
+                promptText: "", selection: .init(), selectedMetaPromptIDs: [], tabName: "RouteSupport",
+                runID: runID, explicitlyBound: true
+            )
+            let issuedReceipt = await manager.installClientConnectionPolicy(
+                for: clientName, windowID: route.identity.routeID,
+                restrictedTools: [], tabID: snapshot.tabID, runID: runID,
+                purpose: .agentModeRun, routingOwner: route,
+                originatingContextSource: { _, _ in
+                    { .init(snapshot: snapshot, isCurrent: { true }, validateCarrier: { true }) }
+                }
+            )
+            let receipt = try XCTUnwrap(issuedReceipt)
+            addTeardownBlock { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            let applied = await manager.debugApplyPendingPolicy(
+                clientName: clientName, connectionID: connectionID,
+                sessionKey: "route-support-\(runID)", pidGateTimeout: 0.25, requireRunRouting: true
+            )
+            XCTAssertEqual(applied.outcome, "applied")
+            let boundContext = await manager.workflowPromptContext(for: connectionID)
+            let agent = try XCTUnwrap(boundContext)
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: agent).map(\.name), ["rp-reminder"])
+            XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: agent))
+            let external = await manager.workflowPromptContext(for: UUID())
+            XCTAssertNil(external)
+            XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: external).contains { $0.name == "rp-build" })
+            let mcpBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: external)
+            let allowed = MCPPromptRegistry.AgentContext(support: .unrestricted, sessionPolicy: .init(), disabledTools: [], mcpEnabled: true)
+            let agentBuild = try MCPPromptRegistry.getPrompt(named: "rp-build", arguments: nil, agent: allowed)
+            guard case let .text(externalText) = mcpBuild.messages.first?.content,
+                  case let .text(agentText) = agentBuild.messages.first?.content else { return XCTFail("Missing Build prompt") }
+            XCTAssertTrue(externalText.contains("oracle_send"))
+            XCTAssertTrue(agentText.contains("ask_oracle"))
+            XCTAssertFalse(agentText.contains("oracle_send"))
+            let boundNilWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: nil)
+            XCTAssertEqual(boundNilWindow, .restricted(supportedToolNames: ["history"]))
+            let mismatchedWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: route.identity.routeID + 1)
+            XCTAssertEqual(mismatchedWindow, .none)
+            let matchingWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: route.identity.routeID)
+            XCTAssertEqual(matchingWindow, .restricted(supportedToolNames: ["history"]))
+            route.closeDomainAdmission()
+            let closed = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
+            XCTAssertEqual(closed, .none)
+            XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, settings)
             await route.close()
             let closedIsReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID, timeout: 0.25)
             XCTAssertFalse(closedIsReady)

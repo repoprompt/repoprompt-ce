@@ -214,6 +214,13 @@ enum AgentExternalMCPRunStarter {
         #endif
         func requireWorkspaceAuthority() throws {
             try validateDispatch?()
+            let parent = agentModeVM.session(for: target.tabID, createIfNeeded: false)?.parentSessionID ?? expectedParentSessionID
+            if case let .unavailable(reason) = AgentWorkflowAvailability.current(
+                workflow, routeToolSupport: agentModeVM.runtimeHost.effectiveWorkflowRouteToolSupport,
+                sessionPolicy: .init(taskLabelKind: taskLabelKind, isParented: parent != nil, isMCPControlled: true)
+            ) {
+                throw MCPError.invalidRequest(reason.message)
+            }
             if let workspaceAuthority {
                 try agentModeVM.requireCurrentMCPWorkspaceTarget(
                     workspaceAuthority.target,

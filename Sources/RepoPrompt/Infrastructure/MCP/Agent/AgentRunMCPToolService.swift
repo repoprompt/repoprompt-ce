@@ -777,6 +777,15 @@ struct AgentRunMCPToolService {
             throw MCPError.invalidParams("agent_run.start was routed from an Agent Mode run, but RepoPrompt could not resolve its parent Agent session. Refusing to create an unparented run; reconnect the agent MCP client or retry after the source session is active.")
         }
 
+        func requireWorkflow(_ role: AgentModelCatalog.TaskLabelKind?) throws {
+            let existingParent = resolvedTabID.flatMap { agentModeVM.session(for: $0, createIfNeeded: false)?.parentSessionID }
+            if case let .unavailable(reason) = AgentWorkflowAvailability.current(
+                workflow, sessionPolicy: .init(taskLabelKind: role, isParented: spawnParentSessionID != nil || existingParent != nil, isMCPControlled: true)
+            ) { throw MCPError.invalidRequest(reason.message) }
+        }
+        try requireWorkflow(Self.taskLabelKindForRouterOwnedStart(
+            requestedModelID: normalizedString(args["model_id"]), defaultTaskLabel: Self.defaultTaskLabelForStart(resolvedTabID: resolvedTabID)
+        ))
         // Freeze the source before model validation or target creation. Later selection/worktree
         // mutations must not alter the child run's delegated review packaging.
         let oracleLaunchSource = try await resolveOracleReviewLaunchSource(metadata, targetWindow)
@@ -871,6 +880,7 @@ struct AgentRunMCPToolService {
                 target: agentModeVM.delegationSpawnTarget(tabID: resolvedTabID, creatorSessionID: spawnParentSessionID)
             )
         defer { DelegationSpawnAdmission.finish(spawnAdmission) }
+        try requireWorkflow(selection.taskLabelKind)
         let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
             tabID: resolvedTabID,
             sessionID: nil,

@@ -160,6 +160,7 @@ enum AgentSessionLinkSendCommitOutcome: Equatable {
 
 /// Why a send settled without delivering. Raw values are the wire-stable `result` strings.
 enum AgentSessionLinkSendFailure: String, Equatable, Error {
+    case workflowUnavailable = "workflow_unavailable"
     case endpointInvalidated = "endpoint_invalidated"
     case endpointHost = "endpoint_host"
     case endpointProbeHost = "endpoint_probe_host"
@@ -285,7 +286,7 @@ enum AgentSessionLinkSendFailure: String, Equatable, Error {
              .endpointReadiness, .endpointStopFence, .endpointPostSession, .endpointPostObserver,
              .endpointPostTarget, .endpointPostWindow, .endpointPostReadiness,
              .linkRevoked, .persistenceIndeterminate, .targetRestoreUnavailable, .targetCreationIncomplete,
-             .shuttingDown, .managementRevoked, .steerUnconfirmed, .notSupported, .targetStopped, .targetSubscriptionReadOnly,
+             .workflowUnavailable, .shuttingDown, .managementRevoked, .steerUnconfirmed, .notSupported, .targetStopped, .targetSubscriptionReadOnly,
              .providerSwitchUnconfirmed, .providerHandoverDoesNotFit, .providerHandoverNeedsReview:
             false
         }
@@ -330,6 +331,8 @@ enum AgentSessionLinkSendFailure: String, Equatable, Error {
                 + "idempotency_key is spent. Read the session before sending anything again."
         case .shuttingDown:
             "RepoPrompt is shutting down."
+        case .workflowUnavailable:
+            "This workflow requires MCP capabilities unavailable in the target Agent session."
         case .notSupported:
             "The overseen session's provider has no supported context compaction. Nothing was requested."
         case .noProviderSession:
