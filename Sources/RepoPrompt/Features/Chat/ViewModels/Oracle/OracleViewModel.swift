@@ -614,7 +614,18 @@ class OracleViewModel: ObservableObject {
     // NEW: keep references to background calculations so we can cancel them
     private var latestTokenCountsTask: Task<Void, Never>?
     private var upcomingTokenEstimateTask: Task<Void, Never>?
-    private var autosaveTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
+    private struct TrackedAutosave {
+        let sessionID: UUID
+        let task: Task<Void, Never>
+    }
+
+    private struct PhysicalOracleWork {
+        let producer: Task<Void, Never>
+        var streamID: ChatStreamID?
+    }
+
+    private var autosaveTasksByWorkspaceID: [UUID: [UUID: TrackedAutosave]] = [:]
+    private var physicalOracleWork: [UUID: PhysicalOracleWork] = [:]
 
     /// Store Combine cancellables
     private var cancellables = Set<AnyCancellable>()
@@ -1002,6 +1013,14 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func clearAllSessionStorage() {
         sessionSwitchGeneration += 1
+        for (sessionID, state) in runStateBySession {
+            guard let queryID = state.activeQueryId, ownsPhysicalOracleTurn(queryID: queryID, sessionID: sessionID) else { continue }
+            physicalOracleWork[queryID]?.producer.cancel()
+            Task {
+                if let streamID = state.activeStreamId { await aiQueriesService.cancelStream(id: streamID) }
+                await concludeFinalisation(queryID, sessionID: sessionID, outcome: .cancelled)
+            }
+        }
         let storedSessionIDs = Array(messageStore.keys)
         messageStore.removeAll(keepingCapacity: false)
         for sessionID in storedSessionIDs {
@@ -1331,14 +1350,9 @@ class OracleViewModel: ObservableObject {
                 sessions.append(session)
             }
             if currentSessionID == session.id || messageStore[session.id] != nil {
-                Task { @MainActor [weak self] in
-                    guard let self, workspaceManager.activeWorkspaceID == workspaceID else { return }
-                    await reloadSessionFromMemory(session, projectionIsCurrent: { [weak self] in
-                        guard let self, workspaceManager.activeWorkspaceID == workspaceID,
-                              let current = sessions.first(where: { $0.id == session.id }) else { return false }
-                        return current.savedAt == session.savedAt
-                    })
-                }
+                // Install committed history before the shared turn releases the chat to a window send.
+                let committedMessages = session.messages.sorted { $0.sequenceIndex < $1.sequenceIndex }.map(Self.parseSingleRawMessage)
+                installSessionMessages(committedMessages, for: session.id, shouldAffectDisplayed: false)
             }
         }
     }
@@ -1352,7 +1366,7 @@ class OracleViewModel: ObservableObject {
             task.cancel()
         }
         for tasks in autosaveTasksByWorkspaceID.values {
-            tasks.values.forEach { $0.cancel() }
+            tasks.values.forEach { $0.task.cancel() }
         }
 
         // Cancel background token calculation tasks
@@ -1753,21 +1767,7 @@ class OracleViewModel: ObservableObject {
                 throw OracleContextBuilderCompletionError.missingExactQuery
             }
 
-            let waiterID = UUID()
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    Task {
-                        await finalisationHub.register(
-                            id,
-                            waiterID: waiterID,
-                            cont: cont
-                        )
-                    }
-                }
-            } onCancel: {
-                Task { await finalisationHub.cancel(id, waiterID: waiterID) }
-            }
-            try Task.checkCancellation()
+            try await waitForOracleTurnFinalization(id)
         }
 
         guard let outcome = await finalisationHub.outcome(for: id) else {
@@ -1850,6 +1850,10 @@ class OracleViewModel: ObservableObject {
             return
         }
 
+        try await waitForOracleTurnFinalization(id)
+    }
+
+    private nonisolated func waitForOracleTurnFinalization(_ id: UUID) async throws {
         let waiterID = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -1886,7 +1890,7 @@ class OracleViewModel: ObservableObject {
     @MainActor
     func deleteSession(_ session: ChatSession) async {
         let admission = OracleHistoryAdmission.shared
-        guard admission.close(.session(session.workspaceID, session.id)) else { return }
+        guard admission.close(.session(session.workspaceID, session.id), workspace: workspaceForOracleAdmission(session.workspaceID)) else { return }
         defer { admission.reopen(.session(session.workspaceID, session.id)) }
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
         do {
@@ -1957,7 +1961,7 @@ class OracleViewModel: ObservableObject {
         }
 
         let admission = OracleHistoryAdmission.shared
-        guard admission.close(.workspace(activeWS.id)) else { return }
+        guard admission.close(.workspace(activeWS.id), workspace: activeWS) else { return }
         defer { admission.reopen(.workspace(activeWS.id)) }
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: activeWS.id)
         OracleConversationHistory.cancelSingles(workspaceID: activeWS.id)
@@ -2933,10 +2937,10 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func reloadSessionFromMemory(
         _ session: ChatSession,
-        contextBuilderScope: ContextBuilderOracleLaneScope? = nil, projectionIsCurrent: (() -> Bool)? = nil
+        contextBuilderScope: ContextBuilderOracleLaneScope? = nil
     ) async {
-        guard contextBuilderScope?.isLive != false, projectionIsCurrent?() != false else { return }
-        let shouldAffectDisplayed = (session.id == currentSessionID && projectionIsCurrent == nil)
+        guard contextBuilderScope?.isLive != false else { return }
+        let shouldAffectDisplayed = session.id == currentSessionID
         if shouldAffectDisplayed, contextBuilderScope == nil {
             // Scoped background loads stage their replacement until the post-await guard, so
             // expiry during parsing cannot leave an empty displayed transcript or loading flag.
@@ -2946,7 +2950,6 @@ class OracleViewModel: ObservableObject {
 
         // Sort messages by sequence index
         let sortedMessages = session.messages.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        nextSequenceIndexBySession[session.id] = (sortedMessages.map(\.sequenceIndex).max() ?? -1) + 1
 
         // Parse messages in parallel
         var newMessages = [AIChatMessage]()
@@ -2963,32 +2966,9 @@ class OracleViewModel: ObservableObject {
             }
         }
 
-        guard contextBuilderScope?.isLive != false, projectionIsCurrent?() != false else { return }
-        var newSortedMessages = newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        for index in newSortedMessages.indices where !newSortedMessages[index].isUser {
-            newSortedMessages[index].setIsFinalized(true)
-        }
-        if let existing = messageStore[session.id] {
-            for message in existing {
-                sessionIDByMessageId.removeValue(forKey: message.id)
-            }
-        }
-        // A reload can change the model label even when the message count is unchanged.
-        objectWillChange.send()
-        ensureSessionStorage(session.id)
-        messageStore[session.id] = newSortedMessages
-        for msg in newSortedMessages {
-            registerMessage(msg.id, sessionID: session.id)
-        }
-
-        if shouldAffectDisplayed {
-            currentQueryId = nil
-            setDisplayedSession(session.id)
-        } else if currentSessionID == session.id {
-            messages = newSortedMessages
-        }
-
-        transcriptChanges.send(session.id)
+        guard contextBuilderScope?.isLive != false else { return }
+        let newSortedMessages = newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
+        installSessionMessages(newSortedMessages, for: session.id, shouldAffectDisplayed: shouldAffectDisplayed)
         // Batch finished – re-enable token updates and do a single refresh
         if shouldAffectDisplayed {
             isBatchLoadingMessages = false
@@ -2998,6 +2978,31 @@ class OracleViewModel: ObservableObject {
         }
 
         // (updateUpcomingInputTokenText already called above)
+    }
+
+    private func installSessionMessages(_ replacement: [AIChatMessage], for sessionID: UUID, shouldAffectDisplayed: Bool) {
+        if let existing = messageStore[sessionID] {
+            for message in existing {
+                sessionIDByMessageId.removeValue(forKey: message.id)
+            }
+        }
+        // A reload can change the model label even when the message count is unchanged.
+        objectWillChange.send()
+        ensureSessionStorage(sessionID)
+        nextSequenceIndexBySession[sessionID] = (replacement.last?.sequenceIndex ?? -1) + 1
+        messageStore[sessionID] = replacement
+        for msg in replacement {
+            registerMessage(msg.id, sessionID: sessionID)
+        }
+
+        if shouldAffectDisplayed {
+            currentQueryId = nil
+            setDisplayedSession(sessionID)
+        } else if currentSessionID == sessionID {
+            messages = replacement
+        }
+
+        transcriptChanges.send(sessionID)
     }
 
     /*
@@ -3068,13 +3073,15 @@ class OracleViewModel: ObservableObject {
             await operation()
             self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
         }
-        autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = task
+        autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = TrackedAutosave(sessionID: session.id, task: task)
     }
 
-    func drainTrackedAutosaves(for workspaceID: UUID) async {
-        while let tasks = autosaveTasksByWorkspaceID[workspaceID], !tasks.isEmpty {
-            for task in tasks.values {
-                await task.value
+    func drainTrackedAutosaves(for workspaceID: UUID, sessionID: UUID? = nil) async {
+        while let tasks = autosaveTasksByWorkspaceID[workspaceID]?.values.filter({ sessionID == nil || $0.sessionID == sessionID }),
+              !tasks.isEmpty
+        {
+            for tracked in tasks {
+                await tracked.task.value
             }
         }
     }
@@ -3323,6 +3330,10 @@ class OracleViewModel: ObservableObject {
 
         // Check if there are messages after this one
         let hasSubsequentMessages = messageIndex < liveMessages.count - 1
+        // A fork has its own conversation. An in-place edit needs this transcript to be idle.
+        if !hasSubsequentMessages || messageIndex == 0 {
+            guard OracleHistoryAdmission.shared.activeTurn(for: session.id) == nil else { return }
+        }
 
         if hasSubsequentMessages {
             if messageIndex == 0 {
@@ -3381,6 +3392,33 @@ class OracleViewModel: ObservableObject {
 
     // MARK: - Main Send/Receive Flow
 
+    private func workspaceForOracleAdmission(_ workspaceID: UUID?) -> WorkspaceModel? {
+        if let workspaceID { return workspaceManager.workspace(withID: workspaceID) }
+        return workspaceManager.activeWorkspace
+    }
+
+    func beginPhysicalOracleTurn(sessionID: UUID, workspaceID: UUID?) throws -> OracleHistoryAdmission.Turn {
+        try OracleHistoryAdmission.shared.beginTurn(
+            sessionID: sessionID, workspaceID: workspaceID, workspace: workspaceForOracleAdmission(workspaceID), origin: .physical(ObjectIdentifier(self))
+        )
+    }
+
+    func finishPhysicalOracleTurn(_ turn: OracleHistoryAdmission.Turn) async {
+        if let workspaceID = turn.workspaceID {
+            await drainTrackedAutosaves(for: workspaceID, sessionID: turn.sessionID)
+        }
+        if activeQueryId(for: turn.sessionID) == turn.queryID {
+            clearSessionStreaming(turn.sessionID)
+            clearMCPSessionUIState(for: turn.sessionID)
+        }
+        OracleHistoryAdmission.shared.finishTurn(turn)
+    }
+
+    private func ownsPhysicalOracleTurn(queryID: UUID, sessionID: UUID) -> Bool {
+        guard let turn = OracleHistoryAdmission.shared.activeTurn(for: sessionID) else { return false }
+        return turn.queryID == queryID && turn.origin == .physical(ObjectIdentifier(self))
+    }
+
     @MainActor
     @discardableResult
     func sendMessage(
@@ -3402,7 +3440,8 @@ class OracleViewModel: ObservableObject {
         onQueryCreated: ((UUID) -> Void)? = nil,
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil,
         backgroundJob: OracleBackgroundInvocationRegistry.Job? = nil,
-        backgroundLaneIndex: Int = 0
+        backgroundLaneIndex: Int = 0,
+        reservedTurn: OracleHistoryAdmission.Turn? = nil
     ) async -> UUID? {
         guard !newUserMessage.isEmpty, contextBuilderScope?.isLive != false else { return nil }
         _ = true
@@ -3418,12 +3457,14 @@ class OracleViewModel: ObservableObject {
             targetSessionID = currentSessionID
         }
 
-        if overrideModel == nil {
-            clearMCPSessionUIState(for: targetSessionID)
-        }
-
-        if isSessionStreaming(targetSessionID) {
-            await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false, contextBuilderSuccessor: contextBuilderScope)
+        let admission = OracleHistoryAdmission.shared
+        if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
+            guard incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
+            if finalizingAIResponses.contains(incumbent.queryID) || activeQueryId(for: targetSessionID) != incumbent.queryID {
+                try? await waitForOracleTurnFinalization(incumbent.queryID)
+            } else {
+                await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false, contextBuilderSuccessor: contextBuilderScope)
+            }
         }
 
         guard contextBuilderScope?.isLive != false else { return nil }
@@ -3465,6 +3506,23 @@ class OracleViewModel: ObservableObject {
         if preparationID != nil {
             runStateBySession[targetSessionID]?.pendingAttachmentPreparationID = nil
         }
+        let turn: OracleHistoryAdmission.Turn
+        if let reservedTurn {
+            guard ownsPhysicalOracleTurn(queryID: reservedTurn.queryID, sessionID: targetSessionID) else { return nil }
+            do { try admission.requirePublication(reservedTurn) } catch { return nil }
+            turn = reservedTurn
+        } else {
+            let workspaceID = sessions.first(where: { $0.id == targetSessionID })?.workspaceID
+            guard let admittedTurn = try? beginPhysicalOracleTurn(sessionID: targetSessionID, workspaceID: workspaceID) else { return nil }
+            turn = admittedTurn
+        }
+        var publishedQuery = false
+        defer {
+            if !publishedQuery, reservedTurn == nil { admission.finishTurn(turn) }
+        }
+        if overrideModel == nil {
+            clearMCPSessionUIState(for: targetSessionID)
+        }
         let userId = UUID()
         let userMessage = AIChatMessage(
             id: userId,
@@ -3495,6 +3553,7 @@ class OracleViewModel: ObservableObject {
         if !promptViewModel.isModelAvailable(model), contextBuilderScope?.isLive != false {
             // Show error in chat instead of silently falling back
             let errorMessage = AIChatMessage(
+                id: turn.queryID,
                 content: "Error: The model '\(model.displayName)' is not available. Please check that the \(model.providerType.displayName) API key is configured in Settings.",
                 isUser: false,
                 isFinalized: true
@@ -3505,6 +3564,7 @@ class OracleViewModel: ObservableObject {
             registerMessage(errorMessage.id, sessionID: targetSessionID)
             clearMCPSessionUIState(for: targetSessionID) // This send ends here; drop the label set for it.
             autosaveChatHistory(for: targetSessionID)
+            await finishPhysicalOracleTurn(turn)
             await finalisationHub.fulfil(
                 errorMessage.id,
                 outcome: .failed(message: errorMessage.content)
@@ -3523,7 +3583,7 @@ class OracleViewModel: ObservableObject {
         }
 
         // Create a placeholder AI response
-        let aiResponseId = UUID()
+        let aiResponseId = turn.queryID
         guard contextBuilderScope?.bind(queryID: aiResponseId) != false else {
             // Refused before any query exists: undo this call's own user turn (no suspension since the
             // append), so the lane chat never keeps an unanswered turn that a continuation would replay.
@@ -3549,6 +3609,7 @@ class OracleViewModel: ObservableObject {
             oracleControlledResponseIDs.insert(aiResponseId)
         }
         setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: nil)
+        publishedQuery = true
         onQueryCreated?(aiResponseId)
         let backgroundQuery = backgroundJob.map { _ in backgroundOracleQueryIdentity(sessionID: targetSessionID, queryID: aiResponseId) }
 
@@ -3559,14 +3620,15 @@ class OracleViewModel: ObservableObject {
         let producerTask = Task {
             var providerCleanupHandle: ProviderConversationCleanupHandle?
             do {
-                let shouldContinueStreaming: () async -> Bool = {
-                    await MainActor.run {
-                        contextBuilderScope?.isLive != false && backgroundJob?.isCancellationRequested != true &&
-                            self.runStateBySession[targetSessionID]?.activeQueryId == aiResponseId &&
-                            self.streamingSessions.contains(targetSessionID)
-                    }
+                let canPublish: @MainActor @Sendable () -> Bool = {
+                    self.ownsPhysicalOracleTurn(queryID: aiResponseId, sessionID: targetSessionID) &&
+                        self.activeQueryId(for: targetSessionID) == aiResponseId &&
+                        self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery)
                 }
-                guard await shouldContinueStreaming() else {
+                let shouldContinueStreaming = {
+                    !Task.isCancelled && canPublish() && backgroundJob?.isCancellationRequested != true
+                }
+                guard shouldContinueStreaming() else {
                     throw CancellationError()
                 }
 
@@ -3610,7 +3672,7 @@ class OracleViewModel: ObservableObject {
                 if !oracleAttachments.isEmpty {
                     aiMessage.attachments = oracleAttachments
                 }
-                guard await shouldContinueStreaming() else {
+                guard shouldContinueStreaming() else {
                     throw CancellationError()
                 }
                 #if DEBUG
@@ -3629,13 +3691,15 @@ class OracleViewModel: ObservableObject {
                     )
                 #endif
 
-                guard await shouldContinueStreaming(), contextBuilderScope?.bindStream(streamID) != false else {
+                self.physicalOracleWork[aiResponseId]?.streamID = streamID
+                guard shouldContinueStreaming(), contextBuilderScope?.bindStream(streamID) != false else {
                     await aiQueriesService.cancelStream(id: streamID)
+                    await aiQueriesService.waitForProducer(id: streamID)
                     throw CancellationError()
                 }
 
                 await MainActor.run {
-                    guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                    guard canPublish() else { return }
                     self.streamIDsByQueryId[aiResponseId] = streamID
                     self.setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: streamID)
                 }
@@ -3648,9 +3712,7 @@ class OracleViewModel: ObservableObject {
                 var didFinalize = false
 
                 for try await output in stream {
-                    if contextBuilderScope != nil || backgroundJob != nil {
-                        guard await shouldContinueStreaming() else { throw CancellationError() }
-                    }
+                    guard shouldContinueStreaming() else { throw CancellationError() }
                     if let diagnostics = output.streamEndDiagnostics {
                         // Count-only end-of-stream facts: not activity, content, or an outcome.
                         streamEndDiagnostics = diagnostics
@@ -3659,7 +3721,7 @@ class OracleViewModel: ObservableObject {
                     let activityKind = Self.lifecycleActivityKind(for: output)
                     if output.isTransportActivity {
                         await MainActor.run {
-                            guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                            guard canPublish() else { return }
                             if activityKind != nil {
                                 guard self.recordObservedStreamActivity(for: aiResponseId, at: self.streamWatchdogNow) else { return }
                             }
@@ -3689,7 +3751,7 @@ class OracleViewModel: ObservableObject {
                     reasoningBuffer = ReasoningTextFormatter.normalize(reasoningBuffer)
 
                     await MainActor.run {
-                        guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                        guard canPublish() else { return }
                         let sawText = !delta.isEmpty
                         let now = self.streamWatchdogNow
                         if activityKind != nil {
@@ -3719,7 +3781,7 @@ class OracleViewModel: ObservableObject {
 
                         // Store token counts and cost when stream is finalized
                         await MainActor.run {
-                            guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                            guard canPublish() else { return }
                             self.withSessionMessages(targetSessionID) { msgs in
                                 if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                                     msgs[idx].updateTokenInfo(tokenInfo)
@@ -3731,7 +3793,7 @@ class OracleViewModel: ObservableObject {
                         }
 
                         await MainActor.run {
-                            guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                            guard canPublish() else { return }
                             self.providerStopSeen.insert(aiResponseId)
                             self.emitMessageLifecycleActivity(.providerStopObserved, for: aiResponseId)
                             self.cancelStreamInactivityWatchdog(for: aiResponseId)
@@ -3757,11 +3819,12 @@ class OracleViewModel: ObservableObject {
                         if contextBuilderScope != nil {
                             self.scheduleUnownedProviderCleanup(cleanupHandle, model: model, after: finalizer)
                         }
+                        break
                     }
                 }
 
                 if !didFinalize {
-                    guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else {
+                    guard canPublish() else {
                         self.scheduleUnownedProviderCleanup(providerCleanupHandle, model: model)
                         return
                     }
@@ -3769,7 +3832,7 @@ class OracleViewModel: ObservableObject {
                         self.cancelStreamInactivityWatchdog(for: aiResponseId)
                     }
                     await MainActor.run {
-                        guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                        guard canPublish() else { return }
                         self.withSessionMessages(targetSessionID) { msgs in
                             if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                                 msgs[idx].updateTokenInfo(latestTokenInfo)
@@ -3809,9 +3872,6 @@ class OracleViewModel: ObservableObject {
                 #if DEBUG
                     OracleReviewPackagingDiagnostics.recordFailure(error)
                 #endif
-                await MainActor.run {
-                    if contextBuilderScope == nil, self.canCommitContextBuilderLane(nil, backgroundQuery: backgroundQuery) { self.clearSessionStreaming(targetSessionID) }
-                }
                 let cleanupHandle = providerCleanupHandle
                 if contextBuilderScope != nil { providerCleanupHandle = nil }
                 let errorWork = Task {
@@ -3827,6 +3887,7 @@ class OracleViewModel: ObservableObject {
                 }
             }
         }
+        physicalOracleWork[aiResponseId] = PhysicalOracleWork(producer: producerTask, streamID: nil)
         contextBuilderScope?.retain(producerTask)
         backgroundJob?.retainQueryWork(laneIndex: backgroundLaneIndex, task: producerTask, cancelOnStop: true)
         return aiResponseId
@@ -3879,7 +3940,7 @@ class OracleViewModel: ObservableObject {
         }
         if let streamID { await aiQueriesService.cancelStream(id: streamID) }
         // fulfil is first-wins: cleanup must never replace an authoritative outcome already stored.
-        await concludeFinalisation(queryID, outcome: .cancelled)
+        await concludeFinalisation(queryID, sessionID: scope.sessionID, outcome: .cancelled)
         #if DEBUG
             contextBuilderLaneReleasedForTesting?(scope)
         #endif
@@ -3929,7 +3990,12 @@ class OracleViewModel: ObservableObject {
         contextBuilderScope: ContextBuilderOracleLaneScope? = nil,
         backgroundQuery: OracleBackgroundInvocationRegistry.QueryIdentity? = nil
     ) async {
-        guard canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+        let canPublish: @MainActor @Sendable () -> Bool = {
+            self.ownsPhysicalOracleTurn(queryID: aiResponseId, sessionID: sessionID) &&
+                self.activeQueryId(for: sessionID) == aiResponseId &&
+                self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery)
+        }
+        guard canPublish() else { return }
         // Single-flight finalisation: provider stop, watchdogs, and cancellation can
         // all race to finalize the same message.
         if finalizingAIResponses.contains(aiResponseId) {
@@ -3944,7 +4010,7 @@ class OracleViewModel: ObservableObject {
 
         // Cancel any watchdog to prevent duplicate finalization
         await MainActor.run {
-            guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+            guard canPublish() else { return }
             self.cancelFinalizationWatchdog(for: aiResponseId)
             self.clearStreamActivityTracking(for: aiResponseId)
             self.streamIDsByQueryId.removeValue(forKey: aiResponseId)
@@ -3960,7 +4026,7 @@ class OracleViewModel: ObservableObject {
             let incompleteContent = finalContent + "\n\n--\nError:\n\(error.localizedDescription)"
             finalContent = incompleteContent
             await MainActor.run {
-                guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+                guard canPublish() else { return }
                 self.withSessionMessages(sessionID) { msgs in
                     if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                         msgs[idx].updateContent(incompleteContent)
@@ -3974,21 +4040,16 @@ class OracleViewModel: ObservableObject {
         #endif
         // 2️⃣ Process final display content before toggling the finished flags that external tools poll for.
         await processAIResponse(finalContent, forQueryId: aiResponseId, sessionID: sessionID, contextBuilderScope: contextBuilderScope, backgroundQuery: backgroundQuery)
-        guard canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+        guard canPublish() else { return }
 
         // 3️⃣ Now – and only now – mark the message / chat turn as complete.
         await MainActor.run {
-            guard self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+            guard canPublish() else { return }
             self.withSessionMessages(sessionID) { msgs in
                 if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                     msgs[idx].setIsFinalized(true)
                 }
             }
-            clearSessionStreaming(sessionID)
-
-            // Clear MCP model info after response completes
-            clearMCPSessionUIState(for: sessionID)
-
             // Trigger notification when AI response is complete
             let session = sessions.first(where: { $0.id == sessionID })
             NotificationService.shared.notifyChatComplete(
@@ -3999,7 +4060,7 @@ class OracleViewModel: ObservableObject {
             )
         }
 
-        guard canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+        guard canPublish() else { return }
         // 4️⃣ Persist the fully‑processed session state
         // When finalizing after a delegate‑edit retry, force autosave so XML results persist
         // even if the assistant message text hasn't changed (avoids "no meaningful changes" skip).
@@ -4013,15 +4074,23 @@ class OracleViewModel: ObservableObject {
 
         // 5️⃣ Notify observers and any waiters that this message is finalised
         emitMessageLifecycleActivity(.finalizationCompleted, for: aiResponseId)
-        await concludeFinalisation(aiResponseId, outcome: outcome)
+        await concludeFinalisation(aiResponseId, sessionID: sessionID, outcome: outcome)
     }
 
     private func concludeFinalisation(
-        _ id: UUID,
+        _ id: UUID, sessionID: UUID,
         outcome: OracleMessageFinalizationOutcome
     ) async {
         completionPolicies.removeValue(forKey: id)
         oracleControlledResponseIDs.remove(id)
+        if let turn = OracleHistoryAdmission.shared.activeTurn(for: sessionID),
+           turn.queryID == id, turn.origin == .physical(ObjectIdentifier(self))
+        {
+            await physicalOracleWork[id]?.producer.value
+            if let streamID = physicalOracleWork[id]?.streamID { await aiQueriesService.waitForProducer(id: streamID) }
+            await finishPhysicalOracleTurn(turn)
+            physicalOracleWork.removeValue(forKey: id)
+        }
         await finalisationHub.fulfil(id, outcome: outcome)
     }
 
@@ -4033,7 +4102,8 @@ class OracleViewModel: ObservableObject {
         contextBuilderScope: ContextBuilderOracleLaneScope? = nil,
         backgroundQuery: OracleBackgroundInvocationRegistry.QueryIdentity? = nil
     ) async {
-        guard canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
+        guard ownsPhysicalOracleTurn(queryID: aiResponseId, sessionID: sessionID), activeQueryId(for: sessionID) == aiResponseId,
+              canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) else { return }
         // Clear MCP model info on error
         clearMCPSessionUIState(for: sessionID)
 
@@ -4047,13 +4117,13 @@ class OracleViewModel: ObservableObject {
             print("AI response was cancelled.")
             guard let index = messageStore[sessionID]?.firstIndex(where: { $0.id == aiResponseId }) else {
                 clearSessionStreaming(sessionID)
-                await concludeFinalisation(aiResponseId, outcome: .cancelled)
+                await concludeFinalisation(aiResponseId, sessionID: sessionID, outcome: .cancelled)
                 return
             }
 
             if messageStore[sessionID]?[index].isFinalized == true {
                 clearSessionStreaming(sessionID)
-                await concludeFinalisation(aiResponseId, outcome: .cancelled)
+                await concludeFinalisation(aiResponseId, sessionID: sessionID, outcome: .cancelled)
                 return
             }
 
@@ -4067,7 +4137,7 @@ class OracleViewModel: ObservableObject {
                 autosaveChatHistory(for: sessionID)
                 purgeMessageCaches(for: aiResponseId)
                 clearSessionStreaming(sessionID)
-                await concludeFinalisation(aiResponseId, outcome: .cancelled)
+                await concludeFinalisation(aiResponseId, sessionID: sessionID, outcome: .cancelled)
                 return
             }
 
@@ -4116,6 +4186,7 @@ class OracleViewModel: ObservableObject {
         clearSessionStreaming(sessionID)
         await concludeFinalisation(
             aiResponseId,
+            sessionID: sessionID,
             outcome: .failed(message: errorMessage)
         )
     }
@@ -4311,49 +4382,37 @@ class OracleViewModel: ObservableObject {
         #if DEBUG
             await workspaceChatSessionCancellationBeforeCleanupForTesting?(sessionID, qid)
         #endif
-        if let qid {
-            streamIDsByQueryId.removeValue(forKey: qid)
-        }
-
-        // Deletion may suspend across a workspace/root switch or a replacement query.
-        // Retire only the captured query; never clear its same-UUID successor's runtime state.
-        if let cleanupOwnerIsCurrent,
-           !cleanupOwnerIsCurrent() || runStateBySession[sessionID]?.activeQueryId != qid
-        {
-            if let qid {
-                cancelFinalizationWatchdog(for: qid)
-                clearStreamActivityTracking(for: qid)
-                await concludeFinalisation(qid, outcome: .cancelled)
+        // Another terminal path can clear streaming while its final write is still pending.
+        guard runStateBySession[sessionID]?.activeQueryId == qid else {
+            if let qid, ownsPhysicalOracleTurn(queryID: qid, sessionID: sessionID) {
+                try? await waitForOracleTurnFinalization(qid)
             }
             return
         }
+        if let qid, !ownsPhysicalOracleTurn(queryID: qid, sessionID: sessionID) { return }
 
-        if contextBuilderSuccessor != nil {
-            guard contextBuilderSuccessor?.isLive == true,
-                  runStateBySession[sessionID]?.activeQueryId == qid
-            else {
-                if let qid { await concludeFinalisation(qid, outcome: .cancelled) }
-                return
-            }
+        if let qid { physicalOracleWork[qid]?.producer.cancel() }
+        if cleanupOwnerIsCurrent?() != false {
+            clearSessionStreaming(sessionID)
+            clearMCPSessionUIState(for: sessionID)
         }
-        clearSessionStreaming(sessionID)
-        clearMCPSessionUIState(for: sessionID)
-
-        // Cancel any active watchdog for the current query
         if let qid {
             cancelFinalizationWatchdog(for: qid)
             clearStreamActivityTracking(for: qid)
+            streamIDsByQueryId.removeValue(forKey: qid)
         }
 
-        guard !skipPartialParseAndSave, let queryId = qid else {
+        guard !skipPartialParseAndSave, cleanupOwnerIsCurrent?() != false,
+              contextBuilderSuccessor?.isLive != false, let queryId = qid
+        else {
             if let qid {
-                await concludeFinalisation(qid, outcome: .cancelled)
+                await concludeFinalisation(qid, sessionID: sessionID, outcome: .cancelled)
             }
             return
         }
 
         guard let idx = messageStore[sessionID]?.firstIndex(where: { $0.id == queryId && !$0.isUser }) else {
-            await concludeFinalisation(queryId, outcome: .cancelled)
+            await concludeFinalisation(queryId, sessionID: sessionID, outcome: .cancelled)
             return
         }
 
@@ -4366,7 +4425,7 @@ class OracleViewModel: ObservableObject {
             }
             autosaveChatHistory(for: sessionID)
             purgeMessageCaches(for: queryId)
-            await concludeFinalisation(queryId, outcome: .cancelled)
+            await concludeFinalisation(queryId, sessionID: sessionID, outcome: .cancelled)
             return
         }
 
@@ -4378,16 +4437,17 @@ class OracleViewModel: ObservableObject {
         await processAIResponse(
             finalContent, forQueryId: queryId, sessionID: sessionID,
             contextBuilderScope: contextBuilderSuccessor,
-            contextBuilderExpectedQueryID: contextBuilderSuccessor == nil ? nil : queryId
+            allowClearedQuery: true
         )
-        guard contextBuilderSuccessor?.isLive != false else {
-            await concludeFinalisation(queryId, outcome: .cancelled)
+        guard ownsPhysicalOracleTurn(queryID: queryId, sessionID: sessionID) else { return }
+        guard cleanupOwnerIsCurrent?() != false, contextBuilderSuccessor?.isLive != false else {
+            await concludeFinalisation(queryId, sessionID: sessionID, outcome: .cancelled)
             return
         }
         autosaveChatHistory(for: sessionID)
 
         // Notify any waiters that this message is finalised (cancelled)
-        await concludeFinalisation(queryId, outcome: .cancelled)
+        await concludeFinalisation(queryId, sessionID: sessionID, outcome: .cancelled)
     }
 
     @MainActor
@@ -4444,15 +4504,14 @@ class OracleViewModel: ObservableObject {
         forQueryId queryId: UUID,
         sessionID: UUID,
         contextBuilderScope: ContextBuilderOracleLaneScope? = nil,
-        contextBuilderExpectedQueryID: UUID? = nil,
+        allowClearedQuery: Bool = false,
         backgroundQuery: OracleBackgroundInvocationRegistry.QueryIdentity? = nil
     ) async {
-        let canCommit = {
-            self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery) &&
-                (
-                    contextBuilderExpectedQueryID == nil || self.runStateBySession[sessionID]?.activeQueryId == nil ||
-                        self.runStateBySession[sessionID]?.activeQueryId == contextBuilderExpectedQueryID
-                )
+        let canCommit: @MainActor @Sendable () -> Bool = {
+            let active = self.activeQueryId(for: sessionID)
+            return self.ownsPhysicalOracleTurn(queryID: queryId, sessionID: sessionID)
+                && (active == queryId || (allowClearedQuery && active == nil))
+                && self.canCommitContextBuilderLane(contextBuilderScope, backgroundQuery: backgroundQuery)
         }
         guard canCommit() else { return }
         var mutableContent = finalContent

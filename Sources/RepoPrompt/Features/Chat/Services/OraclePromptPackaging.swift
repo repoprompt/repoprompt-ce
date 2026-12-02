@@ -123,7 +123,8 @@ enum OraclePromptPackaging {
                 target: target,
                 scope: .all,
                 selectedAbsolutePaths: [],
-                repoURL: requiresExactRoot ? capturedRoot : resolvedRepo.rootURL
+                repoURL: requiresExactRoot ? capturedRoot : resolvedRepo.rootURL,
+                allowCachedResult: false
             )
             return result.text.isEmpty ? nil : result.text
         } catch {
