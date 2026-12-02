@@ -5717,6 +5717,29 @@ import XCTest
         private var occupied = false
         private var waiters: [CheckedContinuation<Void, Never>] = []
 
+        /// Runs live policy fixtures against their own listener when a desktop debug app is open.
+        func withIsolatedBootstrapSocket<T>(_ operation: (Ownership) async throws -> T) async throws -> T {
+            try await withLease { owner in
+                let directory = URL(fileURLWithPath: "/tmp", isDirectory: true)
+                    .appendingPathComponent("rpce-test-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+                )
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let socket = directory.appendingPathComponent("mcp.sock")
+                let manager = ServerNetworkManager.shared
+                await manager.stop()
+                try await manager.debugInstallBootstrapSocketURLOverride(socket)
+
+                let result: Result<T, Error>
+                do { result = try await .success(operation(owner)) } catch { result = .failure(error) }
+
+                await manager.stop()
+                try await manager.debugRestoreBootstrapSocketURLOverride(expected: socket)
+                return try result.get()
+            }
+        }
+
         func withLease<T>(_ operation: (Ownership) async throws -> T) async throws -> T {
             if occupied { await withCheckedContinuation { waiters.append($0) } }
             occupied = true

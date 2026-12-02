@@ -314,7 +314,7 @@ final class AgentProjectionTabIndexTests: XCTestCase {
         clearedCarrier.activeAgentSessionID = nil
         XCTAssertEqual(repaired.composeTabs, [a, clearedCarrier, c, b])
         XCTAssertTrue(repaired.stashedTabs.isEmpty)
-        XCTAssertEqual(repaired.activeComposeTabID, b.id)
+        XCTAssertEqual(repaired.activeComposeTabID, a.id, "Carrier repair does not resolve the window's selection")
         XCTAssertEqual(result.protectedClaimCount, 3)
         XCTAssertEqual(result.protectedWorkspaceIDs, [current.id])
     }

@@ -137,6 +137,6 @@ enum AgentWorktreeRuntimeWorkspaceResolver {
         else {
             return nil
         }
-        return URL(fileURLWithPath: NSString(string: trimmed).expandingTildeInPath).standardizedFileURL.path
+        return URL(fileURLWithPath: NSString(string: trimmed).expandingTildeInPath, isDirectory: true).standardizedFileURL.path
     }
 }

@@ -49,7 +49,7 @@ Non-goals (v1):
 
 ### 2.3 Pending-interaction model (what a notification must represent)
 
-Everything lives on `AgentTabSession` (`Features/AgentMode/ViewModels/AgentTabSession.swift` ~150–200), with one `AgentModeViewModel` per `WindowState`, keyed by `tabID`:
+Everything lives on `AgentTabSession` (`Features/AgentMode/Runtime/AgentTabSession.swift`), with one `AgentModeViewModel` per `WindowState`, keyed by `tabID`:
 
 | State | Set by | UI resolve API | MCP `respond` kind |
 |---|---|---|---|

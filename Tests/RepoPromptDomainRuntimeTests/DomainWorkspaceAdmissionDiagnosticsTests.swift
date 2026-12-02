@@ -47,6 +47,50 @@ final class DomainWorkspaceAdmissionDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testAgentCarrierJournalCommitSurvivesRestartWithoutSavingPendingWorkspaceChanges() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let authority = fixture.authority()
+        let store = DomainWorkspaceStore(authority: authority)
+        let dirty = try await fixture.makeDirty(authority)
+        let sessionID = UUID()
+        let candidate = try fixture.document("working-secret", addingAgentSession: sessionID)
+        let saved = try Data(contentsOf: candidate.fileURL)
+        let refused = await store.replaceWorkingAgentCarrier(
+            document: candidate, workspaceRevision: dirty.workingRevision,
+            origin: .appMCP(connectionID: nil), operationID: UUID(), validatesOrigin: { false }
+        )
+        XCTAssertEqual(refused.errorCode, .stateConflict)
+        XCTAssertEqual(refused.diagnostic, "originating_context_revoked")
+        let afterRefusal = await store.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(afterRefusal?.revisions, dirty)
+
+        let accepted = await store.replaceWorkingAgentCarrier(
+            document: candidate, workspaceRevision: dirty.workingRevision,
+            origin: .appMCP(connectionID: nil), operationID: UUID(), validatesOrigin: { true }
+        )
+        XCTAssertEqual(accepted.disposition, .applied)
+        XCTAssertEqual(accepted.after?.savedRevision, dirty.savedRevision)
+        XCTAssertEqual(accepted.after?.dirtyRevision, dirty.workingRevision + 1)
+        XCTAssertEqual(try Data(contentsOf: candidate.fileURL), saved)
+        let restarted = DomainWorkspaceStore(authority: fixture.authority())
+        _ = await restarted.snapshot()
+        let recovered = await restarted.canonicalWorkspaceSnapshot(fixture.workspaceID)
+        XCTAssertEqual(recovered?.document.contentDigest, candidate.contentDigest)
+        XCTAssertEqual(recovered?.revisions, accepted.after)
+        XCTAssertEqual(recovered?.document.metadata.name, "working-secret")
+        XCTAssertTrue(recovered?.document.metadata.agentIdentityClaims.contains { $0.activeAgentSessionID == sessionID } == true)
+
+        let changedOnDisk = try fixture.document("external-workspace")
+        try changedOnDisk.documentBytes.write(to: candidate.fileURL, options: [.atomic])
+        let writeAfterMove = await restarted.replaceWorkingAgentCarrier(
+            document: try fixture.document("second-child"), workspaceRevision: dirty.workingRevision + 1,
+            origin: .appMCP(connectionID: nil), operationID: UUID(), validatesOrigin: { true }
+        )
+        XCTAssertEqual(writeAfterMove.errorCode, .stateConflict)
+        XCTAssertEqual(try Data(contentsOf: candidate.fileURL), changedOnDisk.documentBytes)
+    }
+
     #if DEBUG
         func testOverlappingWorkingCommitAndCASRefreshPreserveCancelledSaveEvidence() async throws {
             let fixture = try Fixture()
@@ -284,14 +328,18 @@ private struct Fixture {
         .init(operationID: UUID(), origin: .appPresentation(windowID: 1), command: command)
     }
 
-    func document(_ name: String) throws -> DomainWorkspaceDocument {
+    func document(_ name: String, addingAgentSession sessionID: UUID? = nil) throws -> DomainWorkspaceDocument {
+        var tabs = [["id": contextID.uuidString, "name": "private-prompt"]]
+        if let sessionID {
+            tabs.append(["id": UUID().uuidString, "name": "child-carrier", "activeAgentSessionID": sessionID.uuidString])
+        }
         let object: [String: Any] = [
             "id": workspaceID.uuidString,
             "name": name,
             "schemaVersion": 1,
             "repoPaths": ["/private-repository"],
             "isSystemWorkspace": false,
-            "composeTabs": [["id": contextID.uuidString, "name": "private-prompt"]],
+            "composeTabs": tabs,
             "activeComposeTabID": contextID.uuidString
         ]
         return try .decode(

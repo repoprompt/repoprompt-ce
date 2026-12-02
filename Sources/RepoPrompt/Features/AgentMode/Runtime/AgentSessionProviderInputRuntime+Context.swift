@@ -8,27 +8,51 @@ extension AgentSessionProviderInputRuntime {
     /// these bytes; the legacy presentation adapter has only its existing enclosing admission.
     /// Neither successful validation nor possession of a snapshot elects a writer.
     struct WorkspaceSource {
+        enum Validation {
+            case none
+            case startup(AgentSessionHostStartupResources)
+            case captured(isCurrent: @MainActor () -> Bool, validate: @MainActor () async -> Bool)
+        }
+
         let store: WorkspaceFileContextStore
         let lookupSource: AgentWorkspaceLookupContextSource?
         /// Present only for an exact canonical capture; legacy callers retain their projection.
         let workspacePaths: [String]?
         private let retainedRoots: AgentHostWorkspaceResources.Lease?
-        let isCurrent: @MainActor () -> Bool
-        let validate: @MainActor () async -> Bool
+        private let validation: Validation
 
         init(
             store: WorkspaceFileContextStore, lookupSource: AgentWorkspaceLookupContextSource?,
             workspacePaths: [String]? = nil,
             retainedRoots: AgentHostWorkspaceResources.Lease? = nil,
-            isCurrent: @escaping @MainActor () -> Bool = { true },
-            validate: @escaping @MainActor () async -> Bool = { true }
+            validation: Validation = .none
         ) {
             self.store = store
             self.lookupSource = lookupSource
             self.workspacePaths = workspacePaths
             self.retainedRoots = retainedRoots
-            self.isCurrent = isCurrent
-            self.validate = validate
+            self.validation = validation
+        }
+
+        @MainActor func isCurrent() -> Bool {
+            switch validation {
+            case .none: true
+            case let .startup(resources): resources.isCurrent
+            case let .captured(isCurrent, _): isCurrent()
+            }
+        }
+
+        @MainActor func validate() async -> Bool {
+            switch validation {
+            case .none: true
+            case let .startup(resources): await resources.validate()
+            case let .captured(_, validate): await validate()
+            }
+        }
+
+        func sharesValidation(with resources: AgentSessionHostStartupResources) -> Bool {
+            guard case let .startup(owner) = validation else { return false }
+            return owner === resources
         }
 
         func lookupContext() async -> WorkspaceLookupContext {
@@ -88,15 +112,11 @@ extension AgentSessionProviderInputRuntime {
             source = try await workspace()
         }
         guard current() else { return expanded }
-        let context: Context? = if let workspace = source {
-            await Context(store: workspace.store, lookup: workspace.lookupContext())
-        } else {
-            nil
-        }
+        let fileInput = await captureTaggedFileInput(expanded, attachments: taggedFileAttachments, source: source)
         guard current() else { return expanded }
         let prepared = await finishUserMessage(
             expanded, attachments: attachments, taggedFileAttachments: taggedFileAttachments,
-            agent: agent, context: context, session: session, handoff: handoff,
+            agent: agent, context: fileInput.context, inferredPaths: fileInput.inferredPaths, session: session, handoff: handoff,
             ignoresPendingHandoff: ignoresPendingHandoff, isCurrent: current,
             onTaggedFileFailures: onTaggedFileFailures
         )
@@ -136,13 +156,25 @@ extension AgentSessionProviderInputRuntime {
             source = try await workspace()
         }
         guard current() else { return .init(text: text, includedPaths: [], failures: []) }
-        let context: Context? = if let source {
-            await Context(store: source.store, lookup: source.lookupContext())
-        } else { nil }
+        let fileInput = await captureTaggedFileInput(expanded, attachments: taggedFileAttachments, source: source)
         guard current() else { return .init(text: text, includedPaths: [], failures: []) }
-        let prepared = await Self.prepareTaggedFileContents(expanded, taggedFileAttachments: taggedFileAttachments, context: context)
+        let prepared = await Self.prepareTaggedFileContents(
+            expanded, taggedFileAttachments: taggedFileAttachments, context: fileInput.context, inferredPaths: fileInput.inferredPaths
+        )
         guard current() else { return .init(text: text, includedPaths: [], failures: []) }
         return prepared
+    }
+
+    private func captureTaggedFileInput(
+        _ text: String, attachments: [AgentTaggedFileAttachment], source: WorkspaceSource?
+    ) async -> (context: Context?, inferredPaths: [String]) {
+        let inferred: [String] = if text.unicodeScalars.contains("@"), !text.contains("<file_contents>") {
+            Self.extractTaggedPaths(from: text)
+        } else {
+            []
+        }
+        guard let source, !attachments.isEmpty || !inferred.isEmpty else { return (nil, inferred) }
+        return await (Context(store: source.store, lookup: source.lookupContext()), inferred)
     }
 
     /// Resource capture remains host-composed; context construction and admission are runtime work.

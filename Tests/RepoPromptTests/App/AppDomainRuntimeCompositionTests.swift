@@ -130,6 +130,160 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
     }
 
     @MainActor
+    func testManagedLaneUsesCanonicalCarrierTransactionWithoutPresenter() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        fixture.apiSettings.isOpenCodeConnected = true
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: false
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let original = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let baseline = try XCTUnwrap(original)
+        let savedBytes = try Data(contentsOf: baseline.document.fileURL)
+        var working = fixture.workspace
+        working.composeTabs[0].selection = .init(selectedPaths: [fixture.root.appendingPathComponent("note.txt").path])
+        let peer = try await fixture.authority.replaceWorkingFailClosed(
+            working, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: baseline.revisions.workingRevision
+        )
+        XCTAssertEqual(peer.disposition, .applied)
+        let creatorID = UUID()
+        let models = try XCTUnwrap(host.workspaceActivation?.modelAvailability)
+        let selection = AgentSessionLanePolicy.RoleSelection(
+            role: .pair, agentRaw: "openCode", modelRaw: AgentModelCatalog.defaultModelRaw(for: .openCode, availability: models),
+            reasoningEffortRaw: nil, modelParameterSelections: []
+        )
+        do {
+            _ = try await host.createManagedLane(
+                workspaceID: working.id, creatorSessionID: creatorID, sessionName: "Revoked lane",
+                selection: selection, authorizesPublication: { false }
+            )
+            XCTFail("Revoked origin must not allocate a lane")
+        } catch AgentSessionLaneDestinationFailure.destinationChanged {
+            XCTAssertTrue(host.scope.sessions.isEmpty)
+        }
+        let result = try await host.createManagedLane(
+            workspaceID: working.id, creatorSessionID: creatorID, sessionName: "Managed lane",
+            selection: selection, authorizesPublication: { true }
+        )
+        guard case let .created(sessionID, tabID, token) = result else {
+            return XCTFail("The lane did not reach its configured first save")
+        }
+        let session = try XCTUnwrap(host.scope.sessions[tabID])
+        XCTAssertEqual(session.createdByOverseerSessionID, creatorID)
+        XCTAssertEqual(session.qualifiedRestorationReadiness, .authoritative(token, .freshBindingDurablyCreated))
+        XCTAssertNil(session.parentSessionID)
+        XCTAssertNil(session.mcpControlContext)
+        XCTAssertNil(session.runID)
+        let published = await fixture.authority.canonicalWorkspaceSnapshot(working.id)
+        let snapshot = try XCTUnwrap(published)
+        let model = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        XCTAssertEqual(model.composeTabs.first?.selection, working.composeTabs[0].selection)
+        XCTAssertEqual(model.composeTabs.last?.activeAgentSessionID, sessionID)
+        XCTAssertEqual(snapshot.revisions.savedRevision, baseline.revisions.savedRevision)
+        XCTAssertEqual(try Data(contentsOf: baseline.document.fileURL), savedBytes)
+        let record = try await AgentSessionDataService.shared.metadataRecordForSessionID(sessionID, for: model)
+        XCTAssertEqual(record?.id, sessionID)
+        XCTAssertEqual(record?.createdByOverseerSessionID, creatorID)
+        let observer = try XCTUnwrap(host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID))
+        let selectors: [String?] = [nil, working.id.uuidString, working.name.uppercased()]
+        for selector in selectors {
+            let destination = AgentSessionLaneMCPToolService.resolveDestination(
+                workspaceSelector: selector, callerWindowID: host.routeID, callerWorkspaceID: working.id, observer: observer
+            )
+            XCTAssertEqual(destination.destination?.windowID, host.routeID)
+            XCTAssertEqual(destination.destination?.workspaceID, working.id)
+        }
+    }
+
+    @MainActor
+    func testCanonicalLaneRetainsProvisionalBindingAcrossPeerSave() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        fixture.apiSettings.isOpenCodeConnected = true
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: false
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let authority = fixture.authority
+        let snapshot = await authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let before = try XCTUnwrap(snapshot)
+        let models = try XCTUnwrap(host.workspaceActivation?.modelAvailability)
+        let selection = AgentSessionLanePolicy.RoleSelection(
+            role: .pair, agentRaw: "openCode", modelRaw: AgentModelCatalog.defaultModelRaw(for: .openCode, availability: models),
+            reasoningEffortRaw: nil, modelParameterSelections: []
+        )
+        let peerTab = ComposeTabState(name: "Peer ordinary edit", promptText: "Keep the peer's saved draft")
+        var peer = try JSONDecoder().decode(WorkspaceModel.self, from: before.document.documentBytes)
+        peer.name = "Peer saved workspace name"
+        peer.composeTabs.append(peerTab)
+        let document = try DomainWorkspaceAuthorityClient.document(for: peer, fileURL: before.document.fileURL)
+        let creatorID = UUID()
+        var provisional: AgentTabSession?
+        let result = try await host.createManagedLane(
+            workspaceID: fixture.workspace.id, creatorSessionID: creatorID, sessionName: "Contended first lane",
+            selection: selection, authorizesPublication: {
+                // The first validation after writer preparation runs before the canonical
+                // CAS. Commit the peer's complete document at that exact boundary.
+                if provisional == nil, let writer = host.scope.sessions.values.first(where: { $0.createdByOverseerSessionID == creatorID }) {
+                    provisional = writer
+                    let current = await authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+                    XCTAssertEqual(current?.document.contentDigest, before.document.contentDigest)
+                    do {
+                        let outcome = try await authority.saveFailClosed(
+                            document, expectedWorkspaceRevision: before.revisions.workingRevision,
+                            expectedContentDigest: before.document.contentDigest
+                        )
+                        guard outcome.saved?.disposition == .applied else {
+                            XCTFail("Expected peer commit before the lane's first CAS: \(outcome)")
+                            return false
+                        }
+                    } catch {
+                        XCTFail("Peer save failed: \(error)")
+                        return false
+                    }
+                }
+                return true
+            }
+        )
+        guard case let .created(sessionID, tabID, token) = result else {
+            return XCTFail("Expected the original lane to reach its configured first save: \(result)")
+        }
+        let original = try XCTUnwrap(provisional)
+        XCTAssertTrue(host.scope.sessions[tabID] === original)
+        XCTAssertEqual(original.activeAgentSessionID, sessionID)
+        XCTAssertEqual(original.qualifiedRestorationReadiness, .authoritative(token, .freshBindingDurablyCreated))
+        XCTAssertNil(original.runID)
+        XCTAssertTrue(original.items.isEmpty)
+
+        let published = await authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let saved = try XCTUnwrap(published)
+        XCTAssertNil(saved.revisions.dirtyRevision)
+        let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: saved.document.documentBytes)
+        let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: saved.document.fileURL))
+        for workspace in [canonical, disk] {
+            XCTAssertEqual(workspace.name, peer.name)
+            XCTAssertEqual(workspace.composeTabs.first { $0.id == peerTab.id }?.promptText, peerTab.promptText)
+            XCTAssertEqual(workspace.composeTabs.filter { $0.activeAgentSessionID == sessionID }.map(\.id), [tabID])
+            XCTAssertEqual(workspace.composeTabs.count(where: { $0.name == "Contended first lane" }), 1)
+        }
+    }
+
+    @MainActor
     func testHostToolsAndCanonicalInputUseInjectedSettings() async throws {
         let sessionID = UUID()
         let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
@@ -1215,6 +1369,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         )
         let preparedRoot = try await AgentRunHostStartTransaction.prepareWorktree(
             coordinator.parseRequest(args: [:]),
+            for: .newSession,
             from: admission,
             host: host,
             command: command,
@@ -1472,7 +1627,8 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         _ host: AgentSessionRuntimeHost,
         roots: AgentHostWorkspaceResources.Lease,
         settings: GlobalSettingsStore,
-        service: MCPService
+        service: MCPService,
+        suppressesSessionPersistence: Bool = true
     ) async throws {
         guard let activation = host.workspaceActivation, activation.workspaceLease === roots,
               let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: roots.snapshot.document.documentBytes)
@@ -1481,7 +1637,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             workspaceID: workspace.id,
             workspaceWithID: { $0 == workspace.id ? workspace : nil },
             displayName: { _ in AgentSessionRestoreSupport.normalizedSessionTitle(nil) },
-            isSuppressed: { true },
+            isSuppressed: { suppressesSessionPersistence },
             attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
         )
         host.scope.persistence.composition = storage.persistenceComposition(

@@ -1,5 +1,32 @@
 import Foundation
 
+enum AgentAdmissionPersistenceCommitEvidence: Equatable {
+    case none
+    case canonicalWorking(revision: UInt64, digest: String)
+    case journaled(revision: UInt64, digest: String)
+    case saved(revision: UInt64?, digest: String)
+}
+
+struct AgentAdmissionPersistenceReceipt: Equatable {
+    let outcome: WorkspacePersistenceOutcome
+    let commitEvidence: AgentAdmissionPersistenceCommitEvidence
+}
+
+struct AgentAdmissionRecoveryWorkingCommit: Equatable {
+    let revision: UInt64
+    let digest: String
+}
+
+enum AgentAdmissionRecoveryOutcome: Equatable {
+    case recovered(revision: UInt64?, digest: String?)
+    case alreadyRecovered(revision: UInt64?, digest: String?)
+    case localOnly
+    case ownershipChanged
+    case retryablePartial(AgentAdmissionRecoveryWorkingCommit)
+    case failed(WorkspacePersistenceFailureCategory)
+    case blockedManual(WorkspacePersistenceFailureCategory)
+}
+
 /// Settles a provisional background tab using the same lifecycle authority for any
 /// publisher. A cancellation does not erase working-commit or recovery evidence.
 @MainActor

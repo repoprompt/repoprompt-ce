@@ -12,8 +12,35 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkRuntimeCandidate(for: endpoint, displayName: nil)
     }
 
+    func agentSessionLinkOversightCandidate(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
+    ) -> AgentSessionLinkEndpointCandidate? {
+        let title = scope?.executableHost?.workspaceActivation?.oversightTitle(for: endpoint)
+            ?? scope?.persistence.composition?.displayName(endpoint.tabID)
+            ?? AgentSessionRestoreSupport.normalizedSessionTitle(nil)
+        return agentSessionLinkRuntimeCandidate(for: endpoint, displayName: title, includeLocation: includeLocation)
+    }
+
+    func canonicalOversightLocationLabel(for session: AgentTabSession) -> String? {
+        guard let host = scope?.executableHost, host.route.identity.kind == .independent,
+              let activation = host.workspaceActivation else { return nil }
+        let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
+            in: session.worktreeBindings, fallbackWorkspacePath: activation.oversightPrimaryRoot
+        )
+        return AgentMonitorLocationLabelFormatter.label(
+            worktreeLabel: binding.map { AgentWorktreeLabelFormatter.label(for: $0.summary) },
+            workspaceName: activation.oversightWorkspaceName
+        )
+    }
+
+    func canonicalOversightLocationProjection(forTabID tabID: UUID) -> AgentSessionLinkLocationProjection? {
+        guard let session = sessions[tabID], let label = canonicalOversightLocationLabel(for: session),
+              let endpoint = agentSessionLinkObserverEndpoint(tabID: tabID) else { return nil }
+        return .init(endpoint: endpoint, label: label)
+    }
+
     func agentSessionLinkRuntimeCandidate(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, displayName: String?
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, displayName: String?, includeLocation: Bool = false
     ) -> AgentSessionLinkEndpointCandidate? {
         guard agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
               let session = sessions[endpoint.tabID] else { return nil }
@@ -31,7 +58,7 @@ extension AgentSessionLinkExecutionRuntime {
             ),
             displayName: displayName ?? "",
             providerDisplayName: displayName == nil ? session.selectedAgent.rawValue : session.selectedAgent.displayName,
-            locationLabel: nil,
+            locationLabel: includeLocation ? canonicalOversightLocationLabel(for: session) : nil,
             restorationReadiness: session.qualifiedRestorationReadiness,
             isDeletionInProgress: AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: endpoint.sessionID),
             parentSessionID: session.parentSessionID, createdByOverseerSessionID: session.createdByOverseerSessionID

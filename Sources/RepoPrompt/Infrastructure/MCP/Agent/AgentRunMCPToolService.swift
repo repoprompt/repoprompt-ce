@@ -737,7 +737,7 @@ struct AgentRunMCPToolService {
                 "clientName": metadata.clientName ?? "nil",
                 "windowID": metadata.windowID.map(String.init) ?? "nil",
                 "parentSourceTabID": parentSourceTabID?.uuidString ?? "nil",
-                "inheritWorktreeBindings": String(worktreeStartRequest.inheritParentWorktreeBindings),
+                "inheritWorktreeBindings": String(worktreeStartRequest.inheritsParentWorktreeBindings(for: .newSession)),
                 "workflowID": workflow?.id ?? "nil",
                 "workflowName": workflow?.displayName ?? "nil"
             ])
@@ -766,7 +766,7 @@ struct AgentRunMCPToolService {
                 "windowID": metadata.windowID.map(String.init) ?? "nil",
                 "parentSourceTabID": parentSourceTabID?.uuidString ?? "nil",
                 "parentSessionID": spawnParentSessionID?.uuidString ?? "nil",
-                "inheritWorktreeBindings": String(worktreeStartRequest.inheritParentWorktreeBindings),
+                "inheritWorktreeBindings": String(worktreeStartRequest.inheritsParentWorktreeBindings(for: .newSession)),
                 "requestedTabID": resolvedTabID?.uuidString ?? "nil"
             ])
         #endif
@@ -854,8 +854,6 @@ struct AgentRunMCPToolService {
         #endif
 
         let sessionName = normalizedString(args["session_name"])
-        let effectiveParentWorktreeInheritance = worktreeStartRequest.inheritParentWorktreeBindings
-            && !worktreeStartRequest.hasExplicitWorktreeArgs
         let usesRoutedParentSource = parentSourceTabID != nil
         // Main's resident activation fence is decided before any delegated spawn admission.
         if let residentActivationTarget {
@@ -881,7 +879,7 @@ struct AgentRunMCPToolService {
             parentSessionID: spawnParentSessionID,
             inheritWorktreeBindings: usesRoutedParentSource
                 ? false
-                : effectiveParentWorktreeInheritance,
+                : worktreeStartRequest.inheritsParentWorktreeBindings(for: resolvedTabID == nil ? .newSession : .existingSession),
             expectedWorkspaceID: workspace.id
         )
         guard let targetSessionID = target.sessionID else {
@@ -936,6 +934,9 @@ struct AgentRunMCPToolService {
             sessionID: UUID,
             bindings: [AgentSessionWorktreeBinding]
         )?
+        let effectiveParentWorktreeInheritance = worktreeStartRequest.inheritsParentWorktreeBindings(
+            for: target.creationHandle == nil ? .existingSession : .newSession
+        )
         do {
             try expiry.throwIfExpired()
             #if DEBUG
@@ -1083,7 +1084,7 @@ struct AgentRunMCPToolService {
                 "connectionID": metadata.connectionID?.uuidString ?? "nil",
                 "targetSessionID": target.sessionID?.uuidString ?? "nil",
                 "parentSessionID": spawnParentSessionID?.uuidString ?? "nil",
-                "inheritWorktreeBindings": String(worktreeStartRequest.inheritParentWorktreeBindings),
+                "inheritWorktreeBindings": String(effectiveParentWorktreeInheritance),
                 "taskLabel": selection.taskLabelKind?.rawValue ?? "nil",
                 "agent": selection.agentRaw ?? "nil",
                 "model": selection.modelRaw ?? "nil",

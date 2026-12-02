@@ -87,6 +87,7 @@ enum WindowStateCompositionFactory {
         settingsStore: GlobalSettingsStore,
         runtime: MCPDomainRuntime,
         providerResources: AgentRunProviderComposition? = nil,
+        claudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
         installExecutionAndCatalog: VisibleAgentInstaller
     ) async throws -> AgentSessionRuntimeHost {
         guard !Task.isCancelled, owner.workspaceID == workspace.id, activations.latestSessionIndexOwner == owner,
@@ -120,7 +121,8 @@ enum WindowStateCompositionFactory {
             workspacePath: paths.sessionWorkspacePath, runtimeWorkspacePaths: paths.codexRuntimeWorkspacePaths,
             connectionPolicyInstaller: AgentSessionRuntimeHost.defaultConnectionPolicyInstaller,
             modelRouterSettingsStore: settingsStore, catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
-            perfRecorder: AppAgentModePerfRecorder(), providerResources: providerResources
+            perfRecorder: AppAgentModePerfRecorder(), providerResources: providerResources,
+            claudeControllerFactory: claudeControllerFactory
         )
         // This physical route is exclusive to the activation; the UI attaches to the scope,
         // not the route. Disposal now waits for the one execution lease's acknowledgement.
@@ -178,6 +180,7 @@ enum WindowStateCompositionFactory {
                 stage = "validate composed host: \(failedChecks.joined(separator: ", "))"
                 throw AgentHostWorkspaceResources.Failure.authorityUnavailable
             }
+            if let current { _ = activation.acceptOversightMetadata(current) }
             return host
         } catch {
             let failure = (error as? AgentHostWorkspaceResources.Failure).map { String(describing: $0) }
@@ -248,7 +251,8 @@ enum WindowStateCompositionFactory {
         codexModelPollingService: CodexModelPollingService = .shared,
         modelRouterRuntime injectedModelRouterRuntime: AgentTaskRouterRuntime? = nil,
         agentModeViewModelFactory: AgentModeViewModelFactory? = nil,
-        visibleAgentProviderResources: AgentRunProviderComposition? = nil
+        visibleAgentProviderResources: AgentRunProviderComposition? = nil,
+        visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
     ) -> WindowStateComposition {
         WorkspaceContextStartupInstrumentation.install(AppWorkspaceStartupEventRecorder())
         WorkspaceExternalReadWorkHooks.install(AppWorkspaceExternalReadWorkRecorder())
@@ -322,7 +326,9 @@ enum WindowStateCompositionFactory {
             workspaceManager: workspaceManager
         )
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
-            DomainWorkspacePresentationBridge(workspaceManager: workspaceManager, client: $0)
+            DomainWorkspacePresentationBridge(workspaceManager: workspaceManager, client: $0) { records in
+                WindowStatesManager.shared.publishCanonicalOversightMetadata(records)
+            }
         }
         if let bridge = domainWorkspacePresentationBridge {
             // Weak captures: the Bridge already holds the manager weakly; no retain cycle or new owner.
@@ -453,7 +459,8 @@ enum WindowStateCompositionFactory {
                 try await prepareVisibleAgentHost(
                     workspace: workspace, owner: owner, activations: activations,
                     resources: workspaceResources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
-                    runtime: domainRuntime, providerResources: visibleAgentProviderResources
+                    runtime: domainRuntime, providerResources: visibleAgentProviderResources,
+                    claudeControllerFactory: visibleClaudeControllerFactory
                 ) { host, roots in
                     try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
                 }
