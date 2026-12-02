@@ -770,8 +770,13 @@ import XCTest
                         XCTAssertTrue(tree.contains("Witness.swift"), tree)
                         let search = try await call("file_search", ["pattern": .string("savedHostNeedle")])
                         XCTAssertTrue(search.contains("Witness.swift"), search)
-                        let structure = try await call("get_code_structure", ["paths": .array([.string(witness.path)])])
-                        XCTAssertTrue(structure.contains("Witness.swift"), structure)
+                        // The discovery route must resolve the exact logical seed independently of graph readiness.
+                        let structure = try await json("get_code_structure", [
+                            "paths": .array([.string(witness.path)]), "signatures": .bool(false)
+                        ])
+                        let reply = try XCTUnwrap(structure.decode(ToolResultDTOs.CodeStructureReplyDTO.self))
+                        let expectedSeed = "\(witness.deletingLastPathComponent().lastPathComponent)/\(witness.lastPathComponent)"
+                        XCTAssertEqual(reply.roots.flatMap(\.seeds).map(\.path), [expectedSeed], "\(structure)")
                         let git = try await call("git", ["op": .string("status"), "repo_root": .string(witness.deletingLastPathComponent().path)])
                         XCTAssertTrue(git.contains("main"), git)
                         for (name, args): (String, [String: Value]) in [("ask_user", ["question": .string("Disabled"), "timeout_seconds": .int(1)]), ("prompt", ["op": .string("export")]), ("workspace_context", ["copy_preset": .string("manual")]), ("file_actions", ["action": .string("delete"), "path": .string(witness.path)]), ("context_builder", [:]), ("ask_oracle", ["message": .string("nested")]), ("apply_edits", ["path": .string(witness.path), "search": .string("42"), "replace": .string("0")])] {
