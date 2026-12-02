@@ -29,7 +29,7 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
         let runtime = try await makeRuntime()
         let name = MCPWindowToolName.agentManage
         _ = try await runtime.toolRegistry.register(
-            registrationID: MCPDomainToolRegistrationID(), scope: .window(id: 1), bindings: [try binding(toolName: name)]
+            registrationID: MCPDomainToolRegistrationID(), scope: .window(id: 1), bindings: [binding(toolName: name)]
         )
         let policy = MCPDomainClientPolicySnapshot(
             restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: false
