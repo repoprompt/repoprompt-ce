@@ -797,32 +797,36 @@ struct AgentWorkspaceRootsSectionView: View {
         }
         .disabled(rootsStore.isCodemapActionPending(rowID: row.id) || (!canRetryCodemap && !row.codemap.canToggle))
 
-        if let worktree = row.worktree {
-            Divider()
+        Divider()
 
-            let worktreePath = AgentWorkspaceRootContextValues.worktreePath(for: worktree)
-            Button(worktree.isAvailable ? "Copy Active Worktree Path" : "Copy Missing Worktree Path") {
-                if let worktreePath { copyToPasteboard(worktreePath) }
-            }
-            .disabled(worktreePath == nil)
-
-            Button("Copy Bound Worktree Name") {
-                copyToPasteboard(AgentWorkspaceRootContextValues.worktreeName(for: worktree))
-            }
-
-            let worktreeBranch = AgentWorkspaceRootContextValues.worktreeBranch(for: worktree)
-            Button("Copy Bound Worktree Branch") {
-                if let worktreeBranch { copyToPasteboard(worktreeBranch) }
-            }
-            .disabled(worktreeBranch == nil)
-
-            Button("Reveal Active Worktree in Finder") {
-                if let path = AgentWorkspaceRootContextValues.worktreePath(for: worktree) {
-                    revealInFinder(path: path)
-                }
-            }
-            .disabled(!worktree.isAvailable)
+        let worktree = row.worktree
+        let worktreePath = worktree.flatMap { AgentWorkspaceRootContextValues.worktreePath(for: $0) }
+        let worktreeName = worktree.map { AgentWorkspaceRootContextValues.worktreeName(for: $0) }
+        let worktreeBranch = worktree.flatMap { AgentWorkspaceRootContextValues.worktreeBranch(for: $0) }
+        let worktreePathTitle: String = if let worktree {
+            worktree.isAvailable ? "Copy Active Worktree Path" : "Copy Missing Worktree Path"
+        } else {
+            "Copy Bound Worktree Path"
         }
+        Button(worktreePathTitle) {
+            if let worktreePath { copyToPasteboard(worktreePath) }
+        }
+        .disabled(worktreePath == nil)
+
+        Button("Copy Bound Worktree Name") {
+            if let worktreeName { copyToPasteboard(worktreeName) }
+        }
+        .disabled(worktreeName == nil)
+
+        Button("Copy Bound Worktree Branch") {
+            if let worktreeBranch { copyToPasteboard(worktreeBranch) }
+        }
+        .disabled(worktreeBranch == nil)
+
+        Button("Reveal Active Worktree in Finder") {
+            if let worktreePath { revealInFinder(path: worktreePath) }
+        }
+        .disabled(worktree?.isAvailable != true || worktreePath == nil)
 
         Divider()
 

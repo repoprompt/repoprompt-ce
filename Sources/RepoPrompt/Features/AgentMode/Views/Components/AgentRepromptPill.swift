@@ -44,7 +44,11 @@ struct AgentRepromptPill: View {
                 : (configured: [], resolved: nil)
             Button("Re-prompt This Draft", action: repromptCurrentDraft)
                 .disabled(!canRepromptDraft || models.resolved == nil || props.isPreparing)
-            ForEach(props.dataDisclosure, id: \.self) { Text($0) }
+            Text(
+                props.dataDisclosure.isEmpty
+                    ? props.unavailableReason ?? "Choose a model to see what Re-prompt sends."
+                    : props.dataDisclosure.joined(separator: "\n")
+            )
             Divider()
             AgentRepromptModelPicker(
                 selection: Binding(get: { viewModel.repromptModelSelectionRaw() }, set: { viewModel.setRepromptModelRaw($0) }),
