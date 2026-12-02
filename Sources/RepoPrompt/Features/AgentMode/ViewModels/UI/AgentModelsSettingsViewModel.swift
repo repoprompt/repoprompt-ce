@@ -857,7 +857,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability),
+                options: AgentModelCatalog.options(for: agent, availability: availability, surface: .contextBuilder),
                 selectedAgent: selection.agent,
                 selectedModelRaw: selection.modelRaw,
                 cursorSelections: contextBuilderModelParameters,

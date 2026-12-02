@@ -1016,7 +1016,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func modelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.options(
+            for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
+        )
     }
 
     func selectModel(rawModel: String) {
@@ -1240,7 +1242,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func defaultModelRaw(for agent: AgentProviderKind) -> String {
-        AgentModelCatalog.defaultModelRaw(for: agent, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.defaultModelRaw(
+            for: agent, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
+        )
     }
 
     private func normalizedSelection(agentRaw: String?, modelRaw: String?) -> AgentModelCatalog.NormalizedAgentSelection {
@@ -1290,7 +1294,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             rawModel: rawModel,
             for: selectedAgent,
             availability: agentAvailabilityContext,
-            codexDynamicModels: codexDynamicModels
+            codexDynamicModels: codexDynamicModels,
+            surface: .contextBuilder
         )
     }
 
@@ -2901,13 +2906,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 return .cancelled
             }
 
-            let modelString = record.modelRaw == AgentModel.defaultModel.rawValue ? nil : record.modelRaw
             let providerWorkspacePath = record.mcpConfiguration?.providerWorkspacePath
                 ?? record.workspaceContext?.providerWorkspacePath
                 ?? currentWorkspacePath
             let provider = providerFactory(
                 record.agentKind,
-                modelString,
+                record.providerModelOverride,
                 providerWorkspacePath,
                 record.modelParameterSelections
             )

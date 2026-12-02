@@ -160,6 +160,39 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         XCTAssertTrue(AgentModelCatalog.selectableAgents(availability: bundledOnly).contains(.antigravity))
     }
 
+    @MainActor
+    func testContextBuilderOffersStandaloneRuntimeDefaultBeforeModelDiscovery() throws {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let defaultModel = AgentModel.defaultModel.rawValue
+        let standalone = AgentModelCatalog.AvailabilityContext(antigravityCLIAvailable: true)
+        let managed = AgentModelCatalog.AvailabilityContext(antigravityAvailable: true)
+
+        XCTAssertEqual(
+            AgentModelCatalog.options(for: .antigravity, availability: standalone, surface: .contextBuilder).map(\.rawValue),
+            [defaultModel]
+        )
+        XCTAssertTrue(AgentModelCatalog.options(for: .antigravity, availability: standalone).isEmpty)
+        XCTAssertTrue(AgentModelCatalog.options(for: .antigravity, availability: managed, surface: .contextBuilder).isEmpty)
+
+        let discovery = AgentModelCatalog.discoveryAgent(.antigravity, availability: standalone, surface: .contextBuilder)
+        XCTAssertEqual(discovery.defaults.modelRaw, defaultModel)
+        XCTAssertEqual(discovery.models.map(\.id), [defaultModel])
+
+        let restored = try XCTUnwrap(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: AgentProviderKind.antigravity.rawValue,
+            persistedModelRaw: " DeFaUlT ",
+            availability: standalone
+        ))
+        XCTAssertEqual(restored, .init(agent: .antigravity, modelRaw: defaultModel))
+        XCTAssertNil(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: nil,
+            persistedModelRaw: nil,
+            availability: standalone
+        ))
+    }
+
     func testIsolatedDiscoveryProfileExposesOnlyInjectedMCP() throws {
         let profile = AntigravityIsolatedProfile(agentName: "fixture", description: "Fixture")
         try profile.prepare()

@@ -580,7 +580,7 @@ class PromptViewModel: ObservableObject {
     }
 
     func contextBuilderModelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext)
+        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
@@ -588,7 +588,7 @@ class PromptViewModel: ObservableObject {
     }
 
     private func defaultModelRaw(for agentKind: AgentProviderKind) -> String {
-        AgentModelCatalog.defaultModelRaw(for: agentKind, availability: agentAvailabilityContext)
+        AgentModelCatalog.defaultModelRaw(for: agentKind, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func refreshAvailableAgentKinds() {
@@ -617,7 +617,7 @@ class PromptViewModel: ObservableObject {
     }
 
     private func isContextBuilderModelRawValidForAgent(_ rawModel: String, agent: AgentProviderKind) -> Bool {
-        AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: agentAvailabilityContext)
+        AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func handleAgentProviderAvailabilityChanged(reason: String) {

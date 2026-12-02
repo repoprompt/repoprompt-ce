@@ -465,7 +465,7 @@ final class AutoRecommendationEngine {
         {
             return true
         }
-        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability)
+        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability, surface: .contextBuilder)
     }
 
     // MARK: - MCP Preset Exposure Recommendation

@@ -147,8 +147,21 @@ enum AgentModelCatalog {
             operation.supports(agentKind)
         }
 
+        func usesStandaloneAntigravity(for agentKind: AgentProviderKind) -> Bool {
+            self == .contextBuilder && agentKind == .antigravity
+        }
+
+        func canonicalStandaloneModelRaw(_ rawModel: String, for agentKind: AgentProviderKind) -> String {
+            let runtimeDefault = AgentModel.defaultModel.rawValue
+            guard usesStandaloneAntigravity(for: agentKind),
+                  rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                  .caseInsensitiveCompare(runtimeDefault) == .orderedSame
+            else { return rawModel }
+            return runtimeDefault
+        }
+
         func eligibility(for agentKind: AgentProviderKind, availability: AvailabilityContext) -> AgentOperationEligibility {
-            let available = self == .contextBuilder && agentKind == .antigravity
+            let available = usesStandaloneAntigravity(for: agentKind)
                 ? availability.antigravityCLIAvailable
                 : AgentModelCatalog.isAgentAvailable(agentKind, availability: availability)
             return operation.eligibility(for: agentKind, available: available)
@@ -290,9 +303,15 @@ enum AgentModelCatalog {
     static func defaultModelRaw(
         for agentKind: AgentProviderKind,
         availability: AvailabilityContext = .current,
-        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
+        surface: AgentSelectionSurface = .general
     ) -> String {
         _ = codexDynamicModels
+        // Context Builder launches the standalone CLI, whose default can differ from the
+        // shared catalog loaded by the managed runtime.
+        if surface.usesStandaloneAntigravity(for: agentKind) {
+            return AgentModel.defaultModel.rawValue
+        }
         if agentKind == .cursor {
             return AgentModel.cursorAuto.rawValue
         }
@@ -352,14 +371,17 @@ enum AgentModelCatalog {
         let fallbackModelRaw = defaultModelRaw(
             for: agent,
             availability: effectiveAvailability,
-            codexDynamicModels: codexDynamicModels
+            codexDynamicModels: codexDynamicModels,
+            surface: surface
         )
-        let resolvedModelRaw = canonicalModelRaw(candidateModelRaw ?? fallbackModelRaw, for: agent)
+        let requestedModelRaw = surface.canonicalStandaloneModelRaw(candidateModelRaw ?? fallbackModelRaw, for: agent)
+        let resolvedModelRaw = canonicalModelRaw(requestedModelRaw, for: agent)
         let finalModelRaw = isValid(
             rawModel: resolvedModelRaw,
             for: agent,
             availability: effectiveAvailability,
-            codexDynamicModels: codexDynamicModels
+            codexDynamicModels: codexDynamicModels,
+            surface: surface
         )
             ? resolvedModelRaw
             : fallbackModelRaw
@@ -391,18 +413,21 @@ enum AgentModelCatalog {
         for agentKind: AgentProviderKind,
         availability: AvailabilityContext = .current,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
-        includeClaudeEffortVariants: Bool = true
+        includeClaudeEffortVariants: Bool = true,
+        surface: AgentSelectionSurface = .general
     ) -> [AgentModelOption] {
+        guard surface.eligibility(for: agentKind, availability: availability).isEligible else { return [] }
         let generation = AgentModelCatalogRuntime.shared.productionGeneration(for: agentKind)
         let result = uncachedOptions(
             for: agentKind, availability: availability, codexDynamicModels: codexDynamicModels,
             includeClaudeEffortVariants: includeClaudeEffortVariants
         )
-        if includeClaudeEffortVariants,
-           agentKind != .codexExec || codexDynamicModels == nil,
-           isAgentAvailable(agentKind, availability: availability)
-        {
+        if includeClaudeEffortVariants, agentKind != .codexExec || codexDynamicModels == nil {
             AgentModelCatalogRuntime.shared.record(result, for: agentKind, generation: generation)
+        }
+        if surface.usesStandaloneAntigravity(for: agentKind) {
+            let runtimeDefault = staticOption(.defaultModel, for: agentKind)
+            return [runtimeDefault] + result.filter { $0.rawValue.caseInsensitiveCompare(runtimeDefault.rawValue) != .orderedSame }
         }
         return result
     }
@@ -413,7 +438,6 @@ enum AgentModelCatalog {
         codexDynamicModels: [CodexAppServerClient.RemoteModel]?,
         includeClaudeEffortVariants: Bool
     ) -> [AgentModelOption] {
-        guard isAgentAvailable(agentKind, availability: availability) else { return [] }
         if agentKind == .cursor {
             return CursorAIModelCatalog.options
         }
@@ -466,16 +490,17 @@ enum AgentModelCatalog {
         rawModel: String,
         for agentKind: AgentProviderKind,
         availability: AvailabilityContext = .current,
-        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
+        surface: AgentSelectionSurface = .general
     ) -> Bool {
         _ = codexDynamicModels
-        guard isAgentAvailable(agentKind, availability: availability) else { return false }
+        guard surface.eligibility(for: agentKind, availability: availability).isEligible else { return false }
         let normalized = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
         if agentKind == .cursor {
             return CursorAIModelCatalog.contains(modelRaw: normalized)
         }
-        if agentKind == .grokBuild,
+        if agentKind == .grokBuild || surface.usesStandaloneAntigravity(for: agentKind),
            normalized.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) == .orderedSame
         {
             return true
@@ -1881,8 +1906,8 @@ enum AgentModelCatalog {
         surface: AgentSelectionSurface = .general
     ) -> DiscoveryAgent {
         let available = surface.eligibility(for: agent, availability: availability).isEligible
-        let agentOptions = modelOptions ?? (available ? options(for: agent, availability: availability) : [])
-        let defaultRaw = available ? preferredModelRaw ?? defaultModelRaw(for: agent, availability: availability) : nil
+        let agentOptions = modelOptions ?? options(for: agent, availability: availability, surface: surface)
+        let defaultRaw = available ? preferredModelRaw ?? defaultModelRaw(for: agent, availability: availability, surface: surface) : nil
 
         let models: [DiscoveryModel] = if agent == .codexExec {
             codexDiscoveryModels(

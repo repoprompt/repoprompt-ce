@@ -714,9 +714,11 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             let claude = AgentProviderKind.claudeCode.rawValue
             let model = "antigravity-fixture-model"
             store.setGlobalAgentModelsProfile(.init(contextBuilderAgentRaw: claude, contextBuilderModelsByAgent: [claude: "haiku"]), contextBuilderWriteIntent: .userInitiated)
-            for (key, value) in [("context_builder.agent", agent), ("context_builder.model", model)] {
-                _ = try await service.handleForTesting(["op": .string("set"), "key": .string(key), "value": .string(value)])
-            }
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string("context_builder.agent"), "value": .string(agent)])
+            XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[agent], AgentModel.defaultModel.rawValue)
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string("context_builder.model"), "value": .string("DeFaUlT")])
+            XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[agent], AgentModel.defaultModel.rawValue)
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string("context_builder.model"), "value": .string(model)])
             let profile = store.globalAgentModelsProfile()
             XCTAssertEqual(profile.contextBuilderAgentRaw, agent)
             XCTAssertEqual(profile.contextBuilderModelsByAgent?[agent], model)

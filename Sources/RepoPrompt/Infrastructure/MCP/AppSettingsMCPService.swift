@@ -807,7 +807,7 @@ private enum AppSettingsMCPRegistry {
                 profile.contextBuilderAgentRaw = kind.rawValue
                 if profile.contextBuilderModelsByAgent?[kind.rawValue] == nil {
                     profile = profile.replacingContextBuilderModel(
-                        AgentModelCatalog.defaultModelRaw(for: kind),
+                        AgentModelCatalog.defaultModelRaw(for: kind, surface: .contextBuilder),
                         for: kind.rawValue
                     )
                 }
@@ -828,7 +828,9 @@ private enum AppSettingsMCPRegistry {
             write: { store, value in
                 var profile = store.globalAgentModelsProfile()
                 let agent = contextBuilderAgent(in: profile)
-                let modelRaw = try optionalString(from: value)
+                let modelRaw = try optionalString(from: value).map {
+                    AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw($0, for: agent)
+                }
                 if modelRaw != nil, profile.contextBuilderAgentRaw != agent.rawValue {
                     // Runtime resolution needs a usable agent as well as the model.
                     profile.contextBuilderAgentRaw = agent.rawValue

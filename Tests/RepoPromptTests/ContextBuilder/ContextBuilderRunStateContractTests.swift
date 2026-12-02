@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptShared
 import XCTest
@@ -43,10 +44,29 @@ final class ContextBuilderRunStateContractTests: XCTestCase {
         )
     }
 
+    func testAntigravityDispatchTreatsMixedCaseDefaultAsAnUnpinnedModel() {
+        let tabID = UUID()
+        let session = ContextBuilderAgentViewModel.TabSession(tabID: tabID)
+        let ownership = session.beginRunAttempt(source: "dispatch-model-contract")
+        let runtimeDefault = makeRecord(
+            tabID: tabID, session: session, ownership: ownership,
+            agent: .antigravity, modelRaw: " DeFaUlT "
+        )
+        let explicitModel = makeRecord(
+            tabID: tabID, session: session, ownership: ownership,
+            agent: .antigravity, modelRaw: "Gemini-Test-Model"
+        )
+
+        XCTAssertNil(runtimeDefault.providerModelOverride)
+        XCTAssertEqual(explicitModel.providerModelOverride, "Gemini-Test-Model")
+    }
+
     private func makeRecord(
         tabID: UUID,
         session: ContextBuilderAgentViewModel.TabSession,
-        ownership: AgentRunOwnership
+        ownership: AgentRunOwnership,
+        agent: AgentProviderKind = .claudeCode,
+        modelRaw: String = AgentModel.defaultModel.rawValue
     ) -> ContextBuilderRunRecord {
         ContextBuilderRunRecord(
             runID: UUID(),
@@ -54,8 +74,8 @@ final class ContextBuilderRunStateContractTests: XCTestCase {
             session: session,
             ownership: ownership,
             origin: .ui,
-            agentKind: .claudeCode,
-            modelRaw: AgentModel.defaultModel.rawValue
+            agentKind: agent,
+            modelRaw: modelRaw
         )
     }
 }
