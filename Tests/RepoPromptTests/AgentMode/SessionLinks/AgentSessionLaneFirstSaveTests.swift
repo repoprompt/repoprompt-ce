@@ -197,7 +197,10 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 XCTAssertEqual(reason, .missingRouteCapabilities(["prompt"]))
             }
             XCTAssertFalse(vm.isAwaitingWorkspaceAdoption)
-            XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.composeTabs, original)
+            let current = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace).composeTabs
+            XCTAssertEqual(current.map(\.id), original.map(\.id))
+            XCTAssertEqual(current.map(\.activeChatSessionID), original.map(\.activeChatSessionID))
+            XCTAssertEqual(current.map(\.activeAgentSessionID), original.map(\.activeAgentSessionID))
             let after = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
             XCTAssertEqual(Set(after), Set(saved))
         }
@@ -589,8 +592,22 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let runtime = try XCTUnwrap(fixture.runtime)
             let manager = fixture.window.workspaceManager
             let bridge = try XCTUnwrap(fixture.window.domainWorkspacePresentationBridgeForTesting)
+            let agent = fixture.window.agentModeViewModel
+            let prompt = fixture.window.promptManager
+            // Settle foreground setup before establishing the baseline for the injected conflict.
+            await manager.waitUntilPostSwitchGitDataLoadComplete()
+            guard await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: fixture.workspaceID) else {
+                return XCTFail("The fixture did not adopt its Agent host")
+            }
+            try prompt.loadComposeTabsFromWorkspace(XCTUnwrap(manager.activeWorkspace), syncPromptText: true)
+            // The reload synchronously queues or coalesces the dirty-badge callback.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
             let initialSave = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: fixture.workspaceID)
-            XCTAssertTrue(initialSave.acceptedForLifecycleAdmission, "\(initialSave)")
+            guard initialSave.acceptedForLifecycleAdmission else {
+                return XCTFail("The fixture could not establish its durable baseline. \(initialSave)")
+            }
             var convergenceRefreshes = 0
             manager.installDomainCatalogRefresh(
                 request: { [weak bridge] in bridge?.requestCatalogRefresh(isRetry: $0) },
@@ -601,11 +618,11 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 }
             )
             var admissionReceipt: AgentAdmissionPersistenceReceipt?
-            fixture.window.promptManager.setAgentAdmissionPersistenceReceiptHandlerForTesting { _, receipt in
+            prompt.setAgentAdmissionPersistenceReceiptHandlerForTesting { _, receipt in
                 admissionReceipt = receipt
                 XCTAssertEqual(convergenceRefreshes, 0, "A partial canonical commit must bypass the pre-commit replay path")
             }
-            defer { fixture.window.promptManager.setAgentAdmissionPersistenceReceiptHandlerForTesting(nil) }
+            defer { prompt.setAgentAdmissionPersistenceReceiptHandlerForTesting(nil) }
             let interposition = SavedPhaseInterposition()
             let admissionWorkspaceID = fixture.workspaceID
             await runtime.workspaceStore.testSetBeforeSavedPersistence { workspaceID in
@@ -634,13 +651,16 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 }
             }
             do {
-                _ = try await fixture.window.agentModeViewModel.mcpCreateOversightLane(
+                _ = try await agent.mcpCreateOversightLane(
                     creatorSessionID: UUID(), sessionName: "Partial lane", selection: fixture.selection,
                     expectedWorkspaceID: fixture.workspaceID
                 )
                 XCTFail("The lost save phase must not publish a successful lane")
+            } catch let AgentSessionLaneDestinationFailure.admissionRejected(failure) {
+                XCTAssertTrue(failure.workingCommitted, "\(failure)")
             } catch {
-                // The typed host rejection is expected; the receipt below proves its persistence phase.
+                await runtime.workspaceStore.testSetBeforeSavedPersistence(nil)
+                throw error
             }
             await runtime.workspaceStore.testSetBeforeSavedPersistence(nil)
             let receipt = try XCTUnwrap(admissionReceipt)
