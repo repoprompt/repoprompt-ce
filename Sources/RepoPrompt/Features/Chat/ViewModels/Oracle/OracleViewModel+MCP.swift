@@ -758,7 +758,7 @@ extension OracleViewModel {
             contextBuilderScope: contextBuilderScope,
             reserveTurn: { session in
                 try Task.checkCancellation()
-                reservedTurn = try beginPhysicalOracleTurn(sessionID: session.id, workspaceID: session.workspaceID)
+                reservedTurn = try self.beginPhysicalOracleTurn(sessionID: session.id, workspaceID: session.workspaceID)
             }
         )
         guard let turn = reservedTurn else { throw ChatToolError.internalError("Oracle conversation was not reserved.") }
