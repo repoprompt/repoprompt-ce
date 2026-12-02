@@ -100,11 +100,13 @@ enum OraclePromptPackaging {
 
     static func resolveCompleteGitDiff(
         rootPath: String,
-        compareIntent: ReviewGitCompareIntent
+        compareIntent: ReviewGitCompareIntent,
+        requiresExactRoot: Bool = false
     ) async -> String? {
         guard let resolvedRepo = await VCSService.shared.resolveRepo(
             from: URL(fileURLWithPath: rootPath, isDirectory: true)
-        ) else { return PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage }
+        ), !requiresExactRoot || GitRepoRootAuthorization.canonicalPath(resolvedRepo.rootPath) == GitRepoRootAuthorization.canonicalPath(rootPath)
+        else { return PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage }
         let target: GitDiffTarget = switch compareIntent {
         case .uncommittedHEAD:
             .uncommitted(base: "HEAD")

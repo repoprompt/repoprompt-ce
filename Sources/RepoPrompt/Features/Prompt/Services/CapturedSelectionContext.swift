@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptSettingsCore
+import RepoPromptVCS
 import RepoPromptWorkspaceContext
 
 /// Frozen copy settings for context rendering without an active window or published UI metrics.
@@ -37,8 +38,11 @@ struct CapturedSelectionContext {
             sourceTabID: tabID,
             selectedGitDiffProvider: { await git.resolve($0) },
             completeGitDiffProvider: {
-                guard let root = await files.rootRefs(scope: lookup.rootScope.excludingWorkspaceGitData).first else { return nil }
-                return await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: root.standardizedFullPath, compareIntent: reviewGitContext.compareIntent)
+                let roots = await files.rootRefs(scope: lookup.rootScope.excludingWorkspaceGitData).map(\.standardizedFullPath)
+                guard let rootPath = reviewGitContext.completeDiffRootPath,
+                      GitRepoRootAuthorization.isPathWithinAuthorizedRoots(rootPath, roots: roots)
+                else { return PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage }
+                return await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: rootPath, compareIntent: reviewGitContext.compareIntent, requiresExactRoot: true)
             }
         )
         try await PromptSelectedFileContentRequirement.awaitAppliedIngress(selection: selection, lookupContext: lookup, store: files)

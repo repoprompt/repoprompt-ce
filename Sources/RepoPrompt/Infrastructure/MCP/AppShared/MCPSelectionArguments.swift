@@ -57,6 +57,7 @@ enum MCPSelectionArguments {
                             let messages = invalidTokens.map { "Invalid slice '\($0)' for path '\(trimmed)'" }
                             sliceErrors.append(contentsOf: messages)
                         }
+                        guard !ranges.isEmpty else { continue }
                     }
                 }
             }
@@ -215,7 +216,7 @@ extension MCPSelectionArguments {
             if op == "set", !invalid.isEmpty { throw MCPError.invalidParams("Invalid selection inputs: \(invalid.joined(separator: ", "))") }
             resolved = resolved || !next.isEmptyForSelectedFileTree
         case "add", "remove":
-            guard !inputs.paths.isEmpty || !inputs.sliceInputs.isEmpty else { throw MCPError.invalidParams("paths or slices required for \(op)") }
+            guard !inputs.paths.isEmpty || !inputs.sliceInputs.isEmpty || !inputs.sliceErrors.isEmpty else { throw MCPError.invalidParams("paths or slices required for \(op)") }
             let slicePaths = Set(slices.map(\.path))
             let fullPaths = paths.filter { !slicePaths.contains($0) }
             if !fullPaths.isEmpty {

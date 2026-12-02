@@ -9,7 +9,7 @@ import RepoPromptWorkspaceCore
 struct FrozenPromptGitReviewContext: Equatable {
     var artifactCapability: SelectedGitArtifactCapability?
     let artifactDelegationConsumer: SelectedGitArtifactDelegationConsumer?
-    let completeDiffRootPath: String?
+    private(set) var completeDiffRootPath: String?
     let compareIntent: ReviewGitCompareIntent
     let displayContext: ReviewGitDisplayContext
 
@@ -25,6 +25,12 @@ struct FrozenPromptGitReviewContext: Equatable {
         self.completeDiffRootPath = completeDiffRootPath
         self.compareIntent = compareIntent
         self.displayContext = displayContext
+    }
+
+    func capturingCompleteDiffRoot(_ path: String?) -> Self {
+        var context = self
+        context.completeDiffRootPath = path
+        return context
     }
 }
 

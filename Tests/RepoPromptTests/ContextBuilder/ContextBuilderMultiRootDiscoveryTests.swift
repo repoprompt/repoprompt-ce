@@ -47,6 +47,45 @@ import XCTest
             }
         }
 
+        func testCapturedCompleteDiffAccountsForTheSelectedRepository() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let store = driver.files.workspaceFileContextStore
+                let unselected = try await driver.resolve()
+                let roots = await store.rootRefs(scope: unselected.lookupContext.rootScope)
+                XCTAssertEqual(roots.count, 2)
+                XCTAssertNil(unselected.reviewGitContext.completeDiffRootPath)
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                for root in roots {
+                    let url = URL(fileURLWithPath: root.standardizedFullPath, isDirectory: true)
+                    try git.initializeRepository(at: url)
+                    try git.stage("README.md", at: url)
+                    try git.commit("Initial capture fixture", at: url)
+                }
+                let selectedRoot = try XCTUnwrap(roots.last).standardizedFullPath
+                try git.write("selected checkout changes\n", to: "README.md", at: URL(fileURLWithPath: selectedRoot, isDirectory: true))
+                var snapshot = unselected.frozenTabContext
+                snapshot.selection = StoredSelection(selectedPaths: [selectedRoot + "/README.md"])
+                let context = try await ContextBuilderWorkspaceContext.resolved(
+                    snapshot: snapshot, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
+                    bindings: [], workspaceRepoPaths: driver.fixture.workspace.repoPaths, workspaceDirectoryPath: driver.fixture.base.path,
+                    lookupContext: unselected.lookupContext, store: store
+                )
+                XCTAssertNotNil(context.reviewTargetResolution.availableTarget)
+                let vm = driver.window.promptManager
+                var config = vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init())
+                config.gitInclusion = .complete
+                let capture = CapturedSelectionContext(codeMapsGloballyDisabled: true, config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let result = try await capture.render(
+                    selection: snapshot.selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext,
+                    reviewGitContext: context.reviewGitContext, include: ["tokens"], display: .relative
+                )
+                let diff = await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: selectedRoot, compareIntent: .uncommittedHEAD)
+                let expected = try XCTUnwrap(diff)
+                XCTAssertTrue(expected.contains("+selected checkout changes"))
+                XCTAssertEqual(result.tokenStats?.git, TokenCalculationService.estimateTokens(for: expected))
+            }
+        }
+
         func testCodemapViewFiltersRowsSlicesAndTotalsOnMixedSelection() {
             let rows = ["slice", "full", "codemap"].enumerated().map { index, mode in
                 ToolResultDTOs.SelectedFileInfo(path: mode, tokens: index + 1, renderMode: mode, ranges: nil, isAuto: false, codemapOrigin: nil, copyPreset: nil)

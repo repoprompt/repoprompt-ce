@@ -792,6 +792,13 @@ import XCTest
                             XCTFail("Set accepted a partially invalid slice")
                         } catch {}
                         _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path + "#L1-4")])])
+                        let invalidInlineSlice: Value = .array([.string(witness.path + "#L" + String(Int.max) + "0")])
+                        do {
+                            _ = try await call("manage_selection", ["op": .string("remove"), "paths": invalidInlineSlice, "strict": .bool(true)])
+                            XCTFail("An invalid inline slice was accepted as a full-file removal")
+                        } catch {}
+                        let invalidRemoval = try await json("manage_selection", ["op": .string("remove"), "paths": invalidInlineSlice])
+                        XCTAssertTrue(invalidRemoval.decode(ToolResultDTOs.SelectionReply.self)?.invalidPaths?.contains(where: { $0.contains("Invalid slice") }) == true)
                         _ = try await call("manage_selection", ["op": .string("remove"), "slices": .array([.object(["path": .string(witness.path), "lines": .string("2-3")])])])
                         do {
                             _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string("no-such-selected-file")]), "strict": .bool(true)])
