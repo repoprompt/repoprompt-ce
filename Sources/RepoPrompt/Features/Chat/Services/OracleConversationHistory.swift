@@ -8,12 +8,13 @@ import RepoPromptDomainRuntime
 @MainActor
 struct OracleConversationHistory {
     enum Change {
-        case turnStarted(ChatSession, queryID: UUID, message: String, presenter: ObjectIdentifier?, cancel: @MainActor () -> Void)
+        case turnStarted(ChatSession, queryID: UUID, message: String, modelName: String, presenter: ObjectIdentifier?, cancel: @MainActor () -> Void)
         case turnProgress(sessionID: UUID, queryID: UUID, text: String, reasoning: String?)
         case turnFinished(sessionID: UUID, queryID: UUID)
         case saved(ChatSession)
         case group(OracleGroupDocument, invocationID: UUID?)
         case progress(OracleProgressEvent, OracleConversationOwner, invocationID: UUID)
+        case groupLaneModel(OracleGroupMember, name: String, providerID: String?, groupID: OracleGroupID, owner: OracleConversationOwner, turnID: OracleTurnID, invocationID: UUID)
         case finished(invocationID: UUID)
     }
 
@@ -30,8 +31,9 @@ struct OracleConversationHistory {
 
     private struct ActiveGroup {
         let workspaceID: UUID
-        let start: Change
-        var lanes: [OracleLaneID: Change] = [:]
+        let document: OracleGroupDocument
+        var laneProgress: [OracleLaneID: Change] = [:]
+        var laneModels: [OracleLaneID: Change] = [:]
     }
 
     private static var activeTurns: [UUID: ActiveTurn] = [:]
@@ -48,9 +50,10 @@ struct OracleConversationHistory {
     }
 
     static func replay(workspaceID: UUID, receive: (Change) -> Void) {
-        for group in activeGroups.values where group.workspaceID == workspaceID {
-            receive(group.start)
-            group.lanes.values.forEach(receive)
+        for (invocationID, group) in activeGroups where group.workspaceID == workspaceID {
+            receive(.group(group.document, invocationID: invocationID))
+            group.laneProgress.values.forEach(receive)
+            group.laneModels.values.forEach(receive)
         }
         for turn in activeTurns.values where turn.session.workspaceID == workspaceID {
             receive(turn.start)
@@ -61,7 +64,7 @@ struct OracleConversationHistory {
 
     func publish(_ change: Change) {
         switch change {
-        case let .turnStarted(session, queryID, _, _, cancel):
+        case let .turnStarted(session, queryID, _, _, _, cancel):
             Self.activeTurns[session.id] = ActiveTurn(session: session, queryID: queryID, start: change, cancel: cancel)
         case let .turnProgress(sessionID, queryID, _, _):
             guard Self.activeTurns[sessionID]?.queryID == queryID else { return }
@@ -69,16 +72,28 @@ struct OracleConversationHistory {
         case let .turnFinished(sessionID, queryID):
             guard Self.activeTurns[sessionID]?.queryID == queryID else { return }
             Self.activeTurns.removeValue(forKey: sessionID)
-        case let .group(_, invocationID?):
-            Self.activeGroups[invocationID] = ActiveGroup(workspaceID: workspace.id, start: change)
+        case let .group(document, invocationID?):
+            Self.activeGroups[invocationID] = ActiveGroup(workspaceID: workspace.id, document: document)
         case let .progress(event, _, id):
             if let lane = event.laneID, event.kind == .laneStarted || event.kind == .laneSettled {
-                Self.activeGroups[id]?.lanes[lane] = change
+                Self.activeGroups[id]?.laneProgress[lane] = change
             }
         case let .saved(session): Self.activeTurns[session.id]?.saved = session
         case let .finished(id): Self.activeGroups.removeValue(forKey: id)
         default: break
         }
+        Self.changes.send((workspace.id, change))
+    }
+
+    func publishGroupLaneModel(_ name: String, providerID: String?, member: OracleGroupMember, invocationID: UUID) {
+        guard let group = Self.activeGroups[invocationID], group.workspaceID == workspace.id,
+              group.document.members.contains(member), let turn = group.document.turns.last, turn.state == .prepared
+        else { return }
+        let change = Change.groupLaneModel(
+            member, name: name, providerID: providerID, groupID: group.document.group.id,
+            owner: group.document.owner, turnID: turn.id, invocationID: invocationID
+        )
+        Self.activeGroups[invocationID]?.laneModels[member.laneID] = change
         Self.changes.send((workspace.id, change))
     }
 

@@ -1136,7 +1136,9 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 }
             )
             let receipt = try XCTUnwrap(issuedReceipt)
-            addTeardownBlock { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            addTeardownBlock {
+                if !receipt.isConsumed { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            }
             let applied = await manager.debugApplyPendingPolicy(
                 clientName: clientName, connectionID: connectionID,
                 sessionKey: "route-support-\(runID)", pidGateTimeout: 0.25, requireRunRouting: true
@@ -1163,6 +1165,18 @@ final class MCPStateSubscriptionTests: XCTestCase {
             XCTAssertEqual(mismatchedWindow, .none)
             let matchingWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: route.identity.routeID)
             XCTAssertEqual(matchingWindow, .restricted(supportedToolNames: ["history"]))
+
+            await manager.cleanupRunRoutingState(ownedBy: receipt)
+            let retiredRun = await manager.debugCachedRunID(for: connectionID)
+            XCTAssertNil(retiredRun)
+            let retiredPolicy = await manager.debugConnectionPolicyState(for: connectionID)
+            XCTAssertEqual(retiredPolicy.purpose, .agentModeRun)
+            XCTAssertEqual(retiredPolicy.windowID, route.identity.routeID)
+            let retiringContext = await manager.workflowPromptContext(for: connectionID)
+            let retiringAgent = try XCTUnwrap(retiringContext)
+            XCTAssertEqual(retiringAgent.support, .none)
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), ["rp-reminder"])
+
             route.closeDomainAdmission()
             let closed = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
             XCTAssertEqual(closed, .none)
@@ -1171,6 +1185,28 @@ final class MCPStateSubscriptionTests: XCTestCase {
             let closedIsReady = await MCPToolCatalogReadiness.shared.awaitReady(windowID: route.identity.routeID, timeout: 0.25)
             XCTAssertFalse(closedIsReady)
         }
+    }
+
+    func testAgentWorkflowPromptOnlyRendersAvailableHousekeeping() throws {
+        let support = MCPIndependentHostCapabilities.independentRouteToolSupport
+        let policy = AgentWorkflowAvailability.SessionPolicy(role: .engineer, allowsAgentExternalControlTools: true)
+        let agent = MCPPromptRegistry.AgentContext(support: support, sessionPolicy: policy, disabledTools: [], mcpEnabled: true)
+        let restricted = MCPPromptRegistry.AgentContext(
+            support: support, sessionPolicy: policy, disabledTools: [MCPWindowToolName.fileActions], mcpEnabled: true
+        )
+        let agentPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: agent)
+        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: restricted)
+        let externalPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil)
+        guard case let .text(agentText) = agentPrompt.messages.first?.content,
+              case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
+              case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }
+        XCTAssertFalse(agentText.contains("cleanup_sessions"))
+        XCTAssertFalse(agentText.contains("agent_manage list_sessions"))
+        XCTAssertTrue(agentText.contains("agent_run poll"))
+        XCTAssertEqual(agentText.contains("file_actions.delete"), support.supports(.fileActions(["delete"])))
+        XCTAssertFalse(restrictedText.contains("file_actions.delete"))
+        XCTAssertTrue(externalText.contains("cleanup_sessions"))
+        XCTAssertTrue(externalText.contains("file_actions.delete"))
     }
 
     @MainActor

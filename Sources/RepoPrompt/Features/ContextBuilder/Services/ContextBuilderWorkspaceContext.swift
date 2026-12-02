@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -139,6 +140,7 @@ struct ContextBuilderWorkspaceContext {
         readinessDiagnosticSink: ContextBuilderWorkspaceReadinessDiagnosticSink? = nil
     ) async throws -> Self {
         let frozenRootPaths = primaryRootSnapshot?.roots.map(\.standardizedFullPath) ?? workspaceRepoPaths
+        let singleUnboundRoot = bindings.isEmpty && frozenRootPaths.count == 1 ? frozenRootPaths.first.map(GitRepoRootAuthorization.canonicalPath) : nil
         let reviewGitContext = await FrozenPromptGitReviewContext.make(
             workspaceID: workspaceID,
             workspaceDirectoryPath: workspaceDirectoryPath,
@@ -148,7 +150,7 @@ struct ContextBuilderWorkspaceContext {
             bindings: bindings,
             base: "HEAD",
             store: store
-        )
+        ).capturingCompleteDiffRoot(singleUnboundRoot)
         let reviewTargetResolution = try await ContextBuilderReviewTargetResolver(
             diagnosticSink: reviewDiagnosticSink
         ).resolve(
@@ -163,6 +165,11 @@ struct ContextBuilderWorkspaceContext {
             store: store
         )
 
+        let completeDiffRootPath: String? = switch reviewTargetResolution {
+        case let .available(target): target.primaryCheckout.checkoutRootPath
+        case .deferred: reviewGitContext.completeDiffRootPath
+        case .unavailable: nil
+        }
         let providerWorkspacePath: String
         if let target = reviewTargetResolution.availableTarget {
             providerWorkspacePath = target.primaryCheckout.checkoutRootPath
@@ -190,7 +197,7 @@ struct ContextBuilderWorkspaceContext {
             lookupContext: lookupContext,
             primaryRootSnapshot: primaryRootSnapshot,
             providerWorkspacePath: StandardizedPath.absolute(providerWorkspacePath),
-            reviewGitContext: reviewGitContext,
+            reviewGitContext: reviewGitContext.capturingCompleteDiffRoot(completeDiffRootPath),
             reviewTargetResolution: reviewTargetResolution,
             boundWorkspaceProbe: boundWorkspaceProbe,
             reviewDiagnosticSink: reviewDiagnosticSink,

@@ -4,6 +4,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -105,13 +106,14 @@ extension AgentSessionRuntimeHost {
         } else {
             let workspace = try JSONDecoder().decode(WorkspaceModel.self, from: origin.lease.snapshot.document.documentBytes)
             let source = try await origin.freezeOracleReviewSource(workspace: workspace, storageDirectory: route.workspaceStorageDirectory)
+            let gitContext = source.reviewGitContext.capturingCompleteDiffRoot(source.reviewGitContext.completeDiffRootPath.map(GitRepoRootAuthorization.canonicalPath))
             rendered = try await origin.copyContext(workspace: workspace).render(
                 selection: next,
                 prompt: tab.contextOverrides.useOverridePrompt ? tab.contextOverrides.overridePromptText : tab.promptText,
                 tabID: tab.id,
                 files: store,
                 lookup: lookup,
-                reviewGitContext: source.reviewGitContext,
+                reviewGitContext: gitContext,
                 include: include,
                 display: display
             )

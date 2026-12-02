@@ -797,6 +797,28 @@ import XCTest
                             XCTFail("Set accepted a partially invalid slice")
                         } catch {}
                         _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(witness.path + "#L1-4")])])
+                        let singleLine = try await json("manage_selection", ["op": .string("preview"), "paths": .array([.string(witness.path + "#L2")]), "strict": .bool(true)])
+                        let singleLineRanges = singleLine.decode(ToolResultDTOs.SelectionReply.self)?.files?.first { $0.path.hasSuffix("Witness.swift") }?.ranges
+                        XCTAssertEqual(singleLineRanges?.map(\.startLine), [2])
+                        XCTAssertEqual(singleLineRanges?.map(\.endLine), [2])
+                        let overflow = String(Int.max) + "0"
+                        let invalidInlineRemovals: [[String: Value]] = [overflow, "1-" + overflow, "1-2-3", "1-"].map { suffix in
+                            ["op": .string("remove"), "paths": .array([.string(witness.path + "#L" + suffix)])]
+                        }
+                        let invalidStructuredRemoval: [String: Value] = [
+                            "op": .string("remove"), "slices": .array([.object([
+                                "path": .string(witness.path), "ranges": .array([.object(["start_line": .int(1), "end_line": .string(overflow)])])
+                            ])])
+                        ]
+                        for var arguments in invalidInlineRemovals + [invalidStructuredRemoval] {
+                            let invalidRemoval = try await json("manage_selection", arguments)
+                            XCTAssertTrue(invalidRemoval.decode(ToolResultDTOs.SelectionReply.self)?.invalidPaths?.contains(where: { $0.contains("Invalid slice") }) == true)
+                            arguments["strict"] = .bool(true)
+                            do {
+                                _ = try await call("manage_selection", arguments)
+                                XCTFail("An invalid slice was accepted as a removal")
+                            } catch {}
+                        }
                         _ = try await call("manage_selection", ["op": .string("remove"), "slices": .array([.object(["path": .string(witness.path), "lines": .string("2-3")])])])
                         do {
                             _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string("no-such-selected-file")]), "strict": .bool(true)])

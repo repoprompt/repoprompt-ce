@@ -355,11 +355,10 @@ extension AgentWorkflowAvailability.SessionPolicy {
 extension MCPRouteToolSupport {
     @MainActor
     func workflowHousekeeping(enabled: Bool) -> RepoPromptWorkflowPrompts.Housekeeping {
-        let disabled = ToolAvailabilityStore.shared.effectiveDisabledTools
-        return .init(
-            enabled: enabled && ServerNetworkManager.shared.toolsGloballyEnabled,
-            sessionCleanupAvailable: !disabled.contains("agent_manage") && supports(.agentManage(["cleanup_sessions", "list_sessions"])),
-            fileDeletionAvailable: !disabled.contains("file_actions") && supports(.fileActions(["delete"]))
+        AgentWorkflowAvailability.housekeeping(
+            routeToolSupport: self,
+            disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,
+            enabled: enabled && ServerNetworkManager.shared.toolsGloballyEnabled
         )
     }
 }

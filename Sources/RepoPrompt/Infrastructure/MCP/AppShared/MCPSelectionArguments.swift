@@ -57,6 +57,7 @@ enum MCPSelectionArguments {
                             let messages = invalidTokens.map { "Invalid slice '\($0)' for path '\(trimmed)'" }
                             sliceErrors.append(contentsOf: messages)
                         }
+                        guard !ranges.isEmpty else { continue }
                     }
                 }
             }
@@ -100,17 +101,22 @@ enum MCPSelectionArguments {
                         let end4 = rangeObj["end"]?.stringValue.flatMap(Int.init)
                         let endValue = end1 ?? end2 ?? end3 ?? end4
 
-                        if let start = startValue {
-                            let finalEnd = endValue ?? start
-                            let rawDescription = rangeObj["description"]?.stringValue
-                                ?? rangeObj["desc"]?.stringValue
-                                ?? rangeObj["label"]?.stringValue
-                            let trimmedDescription = rawDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let description = (trimmedDescription?.isEmpty == false) ? trimmedDescription : nil
-                            ranges.append(LineRange(start: start, end: finalEnd, description: description))
-                        } else {
-                            sliceErrors.append("Invalid slice range for path '\(rawPath)': missing start_line")
+                        guard let start = startValue, start > 0 else {
+                            sliceErrors.append("Invalid slice range for path '\(rawPath)': missing or invalid start_line")
+                            continue
                         }
+                        let suppliedEnd = rangeObj["end_line"] != nil || rangeObj["end"] != nil
+                        let end = endValue ?? start
+                        guard !suppliedEnd || endValue != nil, end >= start else {
+                            sliceErrors.append("Invalid slice range for path '\(rawPath)': invalid end_line")
+                            continue
+                        }
+                        let rawDescription = rangeObj["description"]?.stringValue
+                            ?? rangeObj["desc"]?.stringValue
+                            ?? rangeObj["label"]?.stringValue
+                        let trimmedDescription = rawDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let description = (trimmedDescription?.isEmpty == false) ? trimmedDescription : nil
+                        ranges.append(LineRange(start: start, end: end, description: description))
                     }
                 }
 
@@ -164,13 +170,12 @@ enum MCPSelectionArguments {
             if let dashIndex = token.firstIndex(of: "-") {
                 let startPart = String(token[..<dashIndex])
                 let endPart = String(token[token.index(after: dashIndex)...])
-                if let start = Int(startPart) {
-                    let end = Int(endPart) ?? start
+                if let start = Int(startPart), let end = Int(endPart), start > 0, end >= start {
                     ranges.append(LineRange(start: start, end: end))
                 } else {
                     invalid.append(String(rawToken))
                 }
-            } else if let value = Int(token) {
+            } else if let value = Int(token), value > 0 {
                 ranges.append(LineRange(start: value, end: value))
             } else {
                 invalid.append(String(rawToken))
@@ -215,7 +220,7 @@ extension MCPSelectionArguments {
             if op == "set", !invalid.isEmpty { throw MCPError.invalidParams("Invalid selection inputs: \(invalid.joined(separator: ", "))") }
             resolved = resolved || !next.isEmptyForSelectedFileTree
         case "add", "remove":
-            guard !inputs.paths.isEmpty || !inputs.sliceInputs.isEmpty else { throw MCPError.invalidParams("paths or slices required for \(op)") }
+            guard !inputs.paths.isEmpty || !inputs.sliceInputs.isEmpty || !inputs.sliceErrors.isEmpty else { throw MCPError.invalidParams("paths or slices required for \(op)") }
             let slicePaths = Set(slices.map(\.path))
             let fullPaths = paths.filter { !slicePaths.contains($0) }
             if !fullPaths.isEmpty {
