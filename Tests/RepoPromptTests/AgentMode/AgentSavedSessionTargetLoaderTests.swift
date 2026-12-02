@@ -580,6 +580,19 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         registration: receipt, connectionID: connectionID, workspaceID: UUID(), tabID: writer.session.tabID
                     ), "A valid connection must not resolve an observer for another workspace")
                     let candidate = try XCTUnwrap(windows.agentSessionLinkCandidate(for: endpoint, includeLocation: false))
+                    let laneTask = AgentSessionLinkSendRequest(
+                        linkID: UUID(), linkGeneration: 1, observerEndpoint: endpoint, observerDisplayName: nil,
+                        message: "Review this change", workflow: AgentWorkflow.review.definition, framing: .management
+                    )
+                    let refused = await linkRuntime.agentSessionLinkPerformSend(
+                        to: candidate,
+                        request: laneTask,
+                        liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
+                        commitAuthorization: { XCTFail("Unavailable lane workflow reached commit")
+                            return .committed
+                        }
+                    )
+                    XCTAssertEqual(refused, .blocked(.workflowUnavailable))
                     let question = Task { @MainActor in
                         try await invoke("ask_user", ["question": .string("Continue the saved session?"), "timeout_seconds": .int(10)])
                     }
@@ -671,6 +684,20 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTFail("The still-live A host did not issue a retirement witness receipt: \(error)")
                         throw error
                     }
+                    let workflows = try await invoke("agent_manage", ["op": .string("list_workflows")])
+                    let listed = try XCTUnwrap(workflows.objectValue?["workflows"]?.arrayValue)
+                    XCTAssertEqual(listed.compactMap { $0.objectValue?["id"]?.stringValue }, AgentWorkflowStore.shared.allWorkflows.filter(\.isCustom).map(\.id))
+                    for (name, args): (String, [String: Value]) in [
+                        ("context_builder", [:]),
+                        ("ask_oracle", [:]),
+                        ("agent_manage", ["op": .string("list_sessions")]),
+                        ("agent_manage", [:])
+                    ] {
+                        do {
+                            _ = try await invoke(name, args)
+                            XCTFail("Independent route unexpectedly executed \(name)")
+                        } catch MCPError.invalidRequest {}
+                    }
                     let models = try await invoke("agent_manage", ["op": .string("list_agents"), "roles_only": .bool(true)])
                     XCTAssertNotNil(models.objectValue)
 
@@ -755,6 +782,30 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(unbound, preserved)
                     XCTAssertEqual(cleared.activeComposeTabID, recoveredWorkspace.activeComposeTabID)
                     let modelID = AgentModelSelectionID(agentRaw: "openCode", modelRaw: "model-a").rawValue
+                    var routingDecisions = 0
+                    AgentRunHostAdmission.test_didRequestStartRouting = { routingDecisions += 1 }
+                    defer { AgentRunHostAdmission.test_didRequestStartRouting = nil }
+                    for targetTab in [nil, unparented.id] {
+                        var args: [String: Value] = [
+                            "op": .string("start"), "message": .string("Refactor"),
+                            "workflow_id": .string(AgentWorkflow.refactor.canonicalID), "model_id": .string("pair"),
+                            "worktree": .string("@main"), "worktree_repo_root": .string(nextRoot.path)
+                        ]
+                        if let targetTab { args["_tabID"] = .string(targetTab.uuidString) }
+                        do {
+                            _ = try await invoke("agent_run", args)
+                            XCTFail("Child workflow must refuse before publication or worktree preparation")
+                        } catch let MCPError.invalidRequest(message) {
+                            XCTAssertTrue(message?.contains("agent_run") == true)
+                        }
+                    }
+                    XCTAssertEqual(routingDecisions, 0)
+                    try await AsyncTestWait.waitUntil("refused bound start retires its temporary saved-session host") {
+                        if case .unavailable(.absent) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: unparentedID) { return true }
+                        return false
+                    }
+                    let afterWorkflowRefusal = try await spawn.canonicalWorkspace()
+                    XCTAssertEqual(afterWorkflowRefusal.composeTabs, cleared.composeTabs)
                     do {
                         _ = try await invoke(MCPWindowToolName.agentRun, [
                             "op": .string("start"), "_tabID": .string(unparented.id.uuidString),
@@ -949,6 +1000,62 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let childAnswer = try await childQuestion.value
                     XCTAssertTrue(String(describing: childAnswer).contains("Continue child"), "\(childAnswer)")
                     XCTAssertNil(childRuntime.mcpPendingInteraction(for: childSession))
+                    @MainActor func assertUnavailable(_ op: String, interactionID: UUID? = nil) async {
+                        for (key, selector) in [("workflow_name", AgentWorkflow.refactor.displayName), ("workflow_id", AgentWorkflow.refactor.canonicalID)] {
+                            let rows = childSession.items.map(\.id)
+                            let audit = childSession.automationTurnAudit
+                            let prompts = provider.promptedMessages.count
+                            var args: [String: Value] = ["op": .string(op), "session_id": reference, key: .string(selector)]
+                            if let interactionID {
+                                args["interaction_id"] = .string(interactionID.uuidString)
+                                args["response"] = .string("Unavailable response")
+                            } else {
+                                args["message"] = .string("Unavailable steer")
+                            }
+                            do {
+                                _ = try await invoke(MCPWindowToolName.agentRun, args)
+                                XCTFail("Accepted unavailable workflow on \(op)")
+                            } catch let MCPError.invalidRequest(detail) {
+                                XCTAssertTrue(detail?.contains("agent_run") == true, "\(String(describing: detail))")
+                            } catch { XCTFail("Unexpected refusal: \(error)") }
+                            XCTAssertEqual(childSession.items.map(\.id), rows)
+                            XCTAssertEqual(childSession.automationTurnAudit, audit)
+                            XCTAssertEqual(provider.promptedMessages.count, prompts)
+                        }
+                    }
+                    try await childGate.waitUntilEntered()
+                    await assertUnavailable("steer")
+                    do {
+                        let priorState = childSession.runState
+                        childSession.runState = .waitingForUser
+                        let links = try XCTUnwrap(launchedWriter.scope.linkExecution)
+                        let pendingInstruction = Task { @MainActor in
+                            try await withCheckedThrowingContinuation { continuation in
+                                installInstructionWaitForTest(session: childSession, runtime: links, continuation: continuation)
+                            }
+                        }
+                        defer {
+                            childSession.instructionContinuation?.resume(throwing: CancellationError())
+                            childSession.instructionWait = nil
+                        }
+                        try await AsyncTestWait.waitUntil("child instruction wait") { @MainActor in childSession.instructionContinuation != nil }
+                        let waitID = try XCTUnwrap(childRuntime.mcpPendingInteraction(for: childSession)?.id)
+                        await assertUnavailable("respond", interactionID: waitID)
+                        XCTAssertEqual(childSession.instructionWaitID, waitID)
+                        let workflows = AgentWorkflowStore.shared
+                        let custom = try workflows.createWorkflow(name: "Control \(UUID())")
+                        defer { try? workflows.deleteWorkflow(custom) }
+                        _ = try await invoke(MCPWindowToolName.agentRun, [
+                            "op": .string("respond"),
+                            "session_id": reference,
+                            "interaction_id": .string(waitID.uuidString),
+                            "workflow_id": .string(custom.id),
+                            "response": .string("Custom instruction")
+                        ])
+                        let accepted = try await pendingInstruction.value
+                        XCTAssertTrue(accepted.text?.contains(custom.displayName) == true)
+                        childSession.runState = priorState
+                    }
                     let terminalWait = Task { @MainActor in
                         try await invoke(MCPWindowToolName.agentRun, ["op": .string("wait"), "session_id": reference, "timeout": .int(10)])
                     }
@@ -963,6 +1070,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(writer.session.runState.isActive)
                     XCTAssertTrue(launchedWriter.isCurrent, "Provider exit alone must not release an admitted control owner")
 
+                    await assertUnavailable("steer")
                     let steered = try await invoke(MCPWindowToolName.agentRun, [
                         "op": .string("steer"), "session_id": reference, "message": .string(followUp), "wait": .bool(false)
                     ])

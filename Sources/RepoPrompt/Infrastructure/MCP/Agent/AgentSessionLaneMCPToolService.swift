@@ -127,6 +127,8 @@ enum AgentSessionLaneMCPToolService {
                 "Oversight storage is unavailable. Check the oversight dashboard's saving warning and retry after storage is available."
             case .hostUnavailable, .shuttingDown:
                 "The app host is closing or unavailable. Retry from the requesting session after the app is ready."
+            case .workflowUnavailable:
+                "Choose an available workflow for this lane."
             case .roleUnavailable:
                 "Refresh agent_manage list_agents and retry with an available role or model_id. No lane was allocated."
             case .idempotencyConflict:

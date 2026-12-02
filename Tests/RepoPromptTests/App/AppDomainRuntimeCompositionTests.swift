@@ -169,6 +169,22 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         } catch AgentSessionLaneDestinationFailure.destinationChanged {
             XCTAssertTrue(host.scope.sessions.isEmpty)
         }
+        do {
+            _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+                destinationWindowID: host.routeID, workspaceID: working.id, creatorSessionID: creatorID,
+                sessionName: "Unavailable review", selection: selection, workflow: AgentWorkflow.review.definition,
+                authorizesPublication: { true }
+            )
+            XCTFail("The managed host must refuse Review before publishing its carrier")
+        } catch let reason as AgentWorkflowAvailability.Reason {
+            XCTAssertEqual(reason, .missingRouteCapabilities(["context_builder"]))
+        }
+        let afterRefusal = await fixture.authority.canonicalWorkspaceSnapshot(working.id)
+        let unchanged = try XCTUnwrap(afterRefusal)
+        XCTAssertEqual(try JSONDecoder().decode(WorkspaceModel.self, from: unchanged.document.documentBytes).composeTabs, working.composeTabs)
+        XCTAssertTrue(host.scope.sessions.isEmpty)
+        let saved = try await AgentSessionDataService.shared.listAgentSessions(for: working)
+        XCTAssertTrue(saved.isEmpty)
         let result = try await host.createManagedLane(
             workspaceID: working.id, creatorSessionID: creatorID, sessionName: "Managed lane",
             selection: selection, authorizesPublication: { true }

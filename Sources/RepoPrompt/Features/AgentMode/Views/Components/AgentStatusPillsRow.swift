@@ -96,6 +96,10 @@ struct AgentStatusPillsRow: View {
                 statusPillsUI: statusPillsUI,
                 settingsStore: agentModeVM?.modelRouterSettingsStore ?? .shared,
                 windowID: windowID,
+                availability: { workflow in
+                    agentModeVM?.effectiveWorkflowAvailability(for: workflow)
+                        ?? .current(workflow)
+                },
                 selectWorkflow: { if let selectWorkflow { selectWorkflow($0) } else { agentModeVM?.selectWorkflow($0) } }
             )
 

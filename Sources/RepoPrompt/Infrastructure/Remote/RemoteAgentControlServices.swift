@@ -132,6 +132,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             }
 
             try authorizeDispatch()
+            let startWorkflow = request.operation == .startRun ? try resolveStartWorkflow(request.workflowID) : nil
             let files: [RemoteAttachmentUploads.File]
             if let ids = request.attachmentIDs {
                 guard [.startRun, .followUp, .resume].contains(request.operation) else {
@@ -155,7 +156,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 }
                 return RemoteCommandResponse(commandID: request.commandID, accepted: true)
             case .startRun:
-                return try await start(request, files: files, authorizeDispatch: authorizeDispatch)
+                return try await start(request, workflow: startWorkflow, files: files, authorizeDispatch: authorizeDispatch)
             case .configureSession:
                 return try await configureSession(request, authorizeDispatch: authorizeDispatch)
             case .configureTools:
@@ -204,31 +205,35 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         }
     }
 
+    private func resolveStartWorkflow(_ id: String?) throws -> AgentWorkflowDefinition? {
+        guard let id else { return nil }
+        guard let workflow = AgentWorkflowStore.shared.resolveWorkflowReference(id) else {
+            throw RemoteAgentControlServiceError.commandRejected("The requested workflow is no longer available on the Mac.")
+        }
+        if case let .unavailable(reason) = AgentWorkflowAvailability.current(workflow) {
+            throw RemoteAgentControlServiceError.commandRejected(reason.message)
+        }
+        return workflow
+    }
+
     private func start(
         _ request: RemoteCommandRequest,
+        workflow: AgentWorkflowDefinition?,
         files: [RemoteAttachmentUploads.File],
         authorizeDispatch: @escaping RemoteDispatchAuthorization,
         voiceContext: WindowContext? = nil
     ) async throws -> RemoteCommandResponse {
         let workspaceID = try parseWorkspaceID(request.workspaceID)
         let message = try requiredMessage(request.message, allowsEmpty: !files.isEmpty)
-        let workflow: AgentWorkflowDefinition?
-        if let workflowID = request.workflowID {
-            guard let resolvedWorkflow = AgentWorkflowStore.shared.resolveWorkflowReference(workflowID) else {
-                throw RemoteAgentControlServiceError.commandRejected(
-                    "The requested workflow is no longer available on the Mac."
-                )
-            }
-            workflow = resolvedWorkflow
-        } else {
-            workflow = nil
-        }
         let context = if let voiceContext {
             voiceContext
         } else {
             try await activateWorkspace(workspaceID, authorizeDispatch: authorizeDispatch)
         }
         try authorizeDispatch()
+        if case let .unavailable(reason) = AgentWorkflowAvailability.current(workflow) {
+            throw RemoteAgentControlServiceError.commandRejected(reason.message)
+        }
         let target = try await context.agentMode.mcpResolveOrCreateSessionTarget(
             tabID: nil,
             sessionID: nil,
@@ -566,7 +571,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         do {
             switch request.operation {
             case .startRun:
-                return try await start(request, files: [], authorizeDispatch: authorizeDispatch, voiceContext: context)
+                return try await start(request, workflow: resolveStartWorkflow(request.workflowID), files: [], authorizeDispatch: authorizeDispatch, voiceContext: context)
             case .configureTools:
                 return try await configureTools(request, authorizeDispatch: authorizeDispatch, voiceContext: context)
             case .configureSession, .followUp:

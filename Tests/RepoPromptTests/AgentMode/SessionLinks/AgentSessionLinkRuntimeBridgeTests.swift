@@ -331,7 +331,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             workspaceID: UUID,
             creatorSessionID: UUID,
             sessionName: String?,
-            selection: AgentSessionLanePolicy.RoleSelection
+            selection: AgentSessionLanePolicy.RoleSelection,
+            workflow _: AgentWorkflowDefinition?
         ) async throws -> AgentSessionLaneHostCreationOutcome {
             laneCreationCount += 1
             lastLaneSelection = selection
@@ -457,6 +458,13 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var targetWindowIsClosing = false
         var providesStartStopFence = true
         private let fenceSession = AgentTabSession(tabID: UUID())
+        var routeToolSupport: MCPRouteToolSupport = .unrestricted
+        var workflowSessionPolicy = AgentWorkflowAvailability.SessionPolicy()
+
+        func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for _: AgentSessionLinkEndpointCandidate) -> Bool {
+            AgentWorkflowAvailability.current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: workflowSessionPolicy) == .available
+        }
+
         func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
             providesStartStopFence ? AgentRunStartStopFence(session: fenceSession) : nil
         }
@@ -6811,10 +6819,38 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
 
         XCTAssertEqual(outcome, .send(.workflowUnavailable(reference: "missing-workflow")))
+        let original = await pendingSend(fixture)
+        fixture.host.routeToolSupport = .none
+        let refusal = await queueSend(
+            fixture,
+            message: "replacement",
+            key: "key-3",
+            workflowReference: .id(AgentWorkflow.review.canonicalID),
+            replacePending: true
+        )
+        XCTAssertEqual(refusal, .send(.blocked(.workflowUnavailable)))
+        fixture.host.routeToolSupport = .unrestricted
+        fixture.host.workflowSessionPolicy = .init(isParented: true)
+        let parentedRefusal = await queueSend(
+            fixture,
+            message: "parented replacement",
+            key: "key-4",
+            workflowReference: .id(AgentWorkflow.refactor.canonicalID),
+            replacePending: true
+        )
+        XCTAssertEqual(parentedRefusal, .send(.blocked(.workflowUnavailable)))
         let projection = await pendingSend(fixture)
         let pending = try XCTUnwrap(projection?.pending)
         XCTAssertEqual(pending.idempotencyKey, "key-1")
         XCTAssertEqual(pending.messagePreview, "first")
+        XCTAssertEqual(pending.revision, original?.pending?.revision)
+        stageReadyTarget(fixture)
+        guard case let .send(.receipt(delivered)) = await queueSend(fixture, message: "first", key: "key-1"),
+              case let .send(.receipt(replayed)) = await queueSend(fixture, message: "first", key: "key-1")
+        else { return XCTFail("Expected delivery and replay of the original instruction") }
+        XCTAssertEqual(fixture.host.sendRequests.last?.request.message, "first")
+        XCTAssertTrue(replayed.duplicate)
+        XCTAssertEqual(delivered.targetItemID, replayed.targetItemID)
     }
 
     func testCancelMatchesTheCurrentEntryByKey() async throws {
@@ -8211,6 +8247,23 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             ? .created(sessionID: lane.sessionID, tabID: lane.tabID, bindingToken: token)
             : .creationIncomplete(sessionID: lane.sessionID, tabID: lane.tabID)
         return lane
+    }
+
+    func testUnknownLaneWorkflowRefusesBeforeHostAllocation() async {
+        let fixture = makeFixture()
+        guard case .added = await addLink(fixture) else { return XCTFail("seed link failed") }
+        let request = AgentSessionLaneCreateRequest(
+            idempotencyKey: "unknown-workflow",
+            role: "pair",
+            sessionName: "Lane",
+            message: "Investigate",
+            workflowReference: .name("Invesitgate")
+        )
+        let receipt = await createLane(fixture, observerEndpoint: fixture.observer.domainEndpoint, request: request)
+        XCTAssertEqual(receipt.reason, .workflowUnavailable)
+        XCTAssertNil(receipt.sessionID)
+        XCTAssertFalse(receipt.linked)
+        XCTAssertEqual(fixture.host.laneCreationCount, 0)
     }
 
     func testLaneWithoutContinuityStoreStillReachesHostAdmission() async {

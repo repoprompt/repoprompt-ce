@@ -1,3 +1,4 @@
+import RepoPromptDomainRuntime
 import RepoPromptShared
 import SwiftUI
 
@@ -334,5 +335,34 @@ extension Color {
         let g = Double((rgb >> 8) & 0xFF) / 255.0
         let b = Double(rgb & 0xFF) / 255.0
         self.init(red: r, green: g, blue: b)
+    }
+}
+
+extension AgentWorkflowAvailability.SessionPolicy {
+    init(taskLabelKind: AgentModelCatalog.TaskLabelKind?, isParented: Bool, isMCPControlled: Bool) {
+        self.init(
+            role: AgentModeMCPToolAdvertisementPolicy.domainRole(taskLabelKind),
+            isParented: isParented,
+            allowsAgentExternalControlTools: isMCPControlled && !isParented
+        )
+    }
+}
+
+extension AgentWorkflowAvailability {
+    @MainActor
+    static func require(_ workflow: AgentWorkflowDefinition?, routeToolSupport: MCPRouteToolSupport, sessionPolicy: SessionPolicy = .init()) throws {
+        if case let .unavailable(reason) = current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy) {
+            throw reason
+        }
+    }
+
+    @MainActor
+    static func current(_ workflow: AgentWorkflowDefinition?, routeToolSupport: MCPRouteToolSupport = MCPIndependentHostCapabilities.independentRouteToolSupport, sessionPolicy: SessionPolicy = .init()) -> Self {
+        evaluate(
+            workflow?.builtInWorkflow,
+            routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
+            disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,
+            isMCPEnabled: ServerNetworkManager.shared.toolsGloballyEnabled
+        )
     }
 }

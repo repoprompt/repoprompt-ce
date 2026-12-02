@@ -114,7 +114,7 @@ rpce-cli -w <window_id> -e 'builder "<reformulated prompt with codebase context>
 
 \(chatName) deep-reasons over the files selected by \(builderName). It sees those selected files **completely** (full content, not summaries), but it **only sees what's in the selection** — nothing else.
 
-**This phase is optional.** If the builder's plan is already clear and navigation through the selected code is straightforward, proceed straight to Phase 4.
+**This phase is optional.** If this session does not offer \(chatName), work from the builder's plan and targeted file reads. If the builder's plan is already clear and navigation through the selected code is straightforward, proceed straight to Phase 4.
 
 Bring a follow-up to \(chatName) only when:
 - Navigating the selected code proves difficult even with the builder's plan
@@ -171,8 +171,8 @@ Implement the plan directly with the editing tools; use \(chatName) only for rea
 // Modify existing files (search/replace)
 {"tool":"apply_edits","args":{"path":"Root/File.swift","search":"old","replace":"new","verbose":true}}
 
-// Create new files (auto-added to selection)
-{"tool":"file_actions","args":{"action":"create","path":"Root/NewFile.swift","content":"..."}}
+// Create a new file, including when file_actions is unavailable
+{"tool":"apply_edits","args":{"path":"Root/NewFile.swift","rewrite":"...","on_missing":"create"}}
 
 // Read specific sections during implementation
 {"tool":"read_file","args":{"path":"Root/File.swift","start_line":50,"limit":30}}

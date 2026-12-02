@@ -190,7 +190,7 @@ struct AgentManageMCPToolService {
         case "resume_session":
             return try await executeResumeSession(args: args)
         case "list_workflows":
-            return try await executeListWorkflows()
+            return Self.listWorkflows(AgentWorkflowStore.shared.allWorkflows, disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools)
         case "stop_session":
             return try await executeStopSession(args: args)
         case "cleanup_sessions":
@@ -1794,8 +1794,21 @@ struct AgentManageMCPToolService {
         let subreason: String
     }
 
-    private func executeListWorkflows() async throws -> Value {
-        let workflows = AgentWorkflowStore.shared.allWorkflows.map { workflow in
+    static func listWorkflows(
+        _ catalog: [AgentWorkflowDefinition],
+        routeToolSupport: MCPRouteToolSupport = MCPIndependentHostCapabilities.independentRouteToolSupport,
+        sessionPolicy: AgentWorkflowAvailability.SessionPolicy = .init(),
+        disabledToolNames: Set<String>
+    ) -> Value {
+        let enabled = ServerNetworkManager.shared.toolsGloballyEnabled
+        let workflows = catalog.filter {
+            AgentWorkflowAvailability.evaluate(
+                $0.builtInWorkflow,
+                routeToolSupport: routeToolSupport, sessionPolicy: sessionPolicy,
+                disabledToolNames: disabledToolNames,
+                isMCPEnabled: enabled
+            ) == .available
+        }.map { workflow in
             Value.object([
                 "id": .string(workflow.id),
                 "name": .string(workflow.displayName),

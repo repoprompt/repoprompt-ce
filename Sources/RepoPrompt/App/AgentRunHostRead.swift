@@ -275,6 +275,7 @@ extension AgentRunHostAdmission {
         guard let targetHost = scope.executableHost, let executor = scope.linkExecution,
               let endpoint = executor.agentSessionLinkObserverEndpoint(tabID: session.tabID), endpoint.sessionID == target.sessionID
         else { throw MCPError.invalidParams("The requested agent run cannot receive active input.") }
+        try AgentRunHostStartTransaction.requireWorkflow(workflow, on: targetHost.effectiveWorkflowRouteToolSupport, sessionPolicy: session.workflowSessionPolicy)
         let currentInteraction = target.runtime.mcpPendingInteraction(for: session)
         if let currentInteraction, currentInteraction.kind != .instruction {
             throw MCPError.invalidParams("The run is waiting on \(currentInteraction.kind.rawValue). Use agent_run.respond instead.")
@@ -388,6 +389,11 @@ extension AgentRunHostAdmission {
 
         let session = initial.command.writer.session
         try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+        try AgentRunHostStartTransaction.requireWorkflow(
+            workflow,
+            on: initial.command.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none,
+            sessionPolicy: session.workflowSessionPolicy
+        )
         let resident = AgentModeViewModel.isMCPResidentAppOwned(session)
         if resident {
             let shouldWait = AgentMCPToolHelpers.parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
@@ -533,6 +539,7 @@ extension AgentRunHostAdmission {
         func requireAdmission() async throws {
             try await requireReadTargets([target], operation: .runSteer)
             try AgentSessionMCPRuntime.requireSubscriptionAccountAdmission(session)
+            try AgentRunHostStartTransaction.requireWorkflow(workflow, on: command.writer.scope.executableHost?.effectiveWorkflowRouteToolSupport ?? .none, sessionPolicy: session.workflowSessionPolicy)
         }
         try await requireAdmission()
         let scope = command.writer.scope
