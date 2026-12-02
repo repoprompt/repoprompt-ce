@@ -493,6 +493,17 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var isCLIAvailabilityInitialized = false
     private var cliAvailabilityRefresh: (task: Task<Bool, Never>, forced: Bool)?
 
+    /// Async consumers can join startup before treating a cached absence as authoritative.
+    func awaitInitialCLIAvailability() async throws {
+        if !isCLIAvailabilityInitialized {
+            _ = await refreshCLIAvailability()
+        }
+        try Task.checkCancellation()
+        guard isCLIAvailabilityInitialized, !hasPreparedForWindowClose else {
+            throw CancellationError()
+        }
+    }
+
     /// Returns whether this refresh also rebuilt the model list.
     private func refreshCLIAvailability(forceDevinRefresh: Bool = false) async -> Bool {
         guard !Task.isCancelled, !hasPreparedForWindowClose else { return false }

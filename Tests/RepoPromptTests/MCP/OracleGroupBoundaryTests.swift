@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPCore
 @testable import RepoPromptMCPServer
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -108,6 +109,45 @@ import XCTest
             )
             XCTAssertTrue(output.contains("- Oracle: other-planning — "), output)
             XCTAssertTrue(output.contains("- Oracle 2: other-extra — "), output)
+        }
+
+        func testOracleUtilsModelsWaitsForInitialCLIAvailability() async throws {
+            let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            var devinInstalled = false
+            let apiSettings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false,
+                antigravityRuntimeInstalledProvider: { false },
+                devinRuntimeInstalledProvider: { devinInstalled }
+            )
+            let prompt = PromptViewModel(
+                fileManager: WorkspaceFilesViewModel(), apiSettingsViewModel: apiSettings, windowID: -1937,
+                settingsManager: WindowSettingsManager(windowID: -1937), refreshAvailableModelsOnInit: false
+            )
+            let fixture = makeOracleSendFixture(promptViewModel: prompt)
+            let settings = GlobalSettingsStore.shared
+            let previousPresets = ModelPresetsManager.shared.presets
+            let previousExposure = settings.mcpShowModelPresets()
+            let previousDisabled = settings.mcpTemporarilyDisablePresets()
+            defer {
+                ModelPresetsManager.shared.presets = previousPresets
+                settings.setMCPShowModelPresets(previousExposure, commit: false)
+                settings.setMCPTemporarilyDisablePresets(previousDisabled, commit: false)
+                apiSettings.prepareForWindowClose()
+                fixture.cleanup()
+            }
+            let model = AIModel.devinCustom(name: "fixture-cold-start")
+            ModelPresetsManager.shared.presets = try [ModelPreset(name: "Cold CLI Oracle", model: model)]
+            settings.setMCPShowModelPresets(true, commit: false)
+            settings.setMCPTemporarilyDisablePresets(false, commit: false)
+            XCTAssertFalse(apiSettings.isCLIAvailabilityInitialized)
+            XCTAssertFalse(prompt.mcpOracleIsProviderConfigured(for: model))
+            devinInstalled = true
+
+            let result = try await fixture.service.executeOracleUtils(args: ["op": "models"])
+            let output = try XCTUnwrap(result.stringValue)
+            XCTAssertTrue(output.contains("- Oracle: \(model.displayName) (\(model.rawValue)) — available"), output)
         }
 
         func testOracleSendValidContinuationRebindsOnce() async {
@@ -690,7 +730,8 @@ import XCTest
             connectionID: UUID? = nil,
             livePurpose: MCPRunPurpose = .unknown,
             exportOperation: MCPOracleToolService.ExportOracleResponse? = nil,
-            settledReply: [String: Value]? = nil
+            settledReply: [String: Value]? = nil,
+            promptViewModel: PromptViewModel? = nil
         ) -> OracleSendBoundaryFixture {
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -721,7 +762,7 @@ import XCTest
                 askOracleToolName: "ask_oracle",
                 oracleSendToolName: "oracle_send",
                 oracleChatLogToolName: "oracle_chat_log",
-                promptVM: window.promptManager,
+                promptVM: promptViewModel ?? window.promptManager,
                 oracleVM: window.oracleViewModel,
                 liveRunPurpose: { requestedConnectionID in
                     requestedConnectionID == connectionID ? livePurpose : .unknown

@@ -589,6 +589,7 @@ struct MCPOracleToolService {
     }
 
     private func executeOracleModelsUtility() async throws -> Value {
+        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
         let window = try requireTargetWindow()
         let primaryLabel = OracleRosterContract.displayLabel(laneIndex: 0)
         let settingsStore = GlobalSettingsStore.shared

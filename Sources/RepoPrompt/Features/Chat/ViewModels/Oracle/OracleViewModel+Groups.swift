@@ -188,6 +188,7 @@ extension OracleViewModel {
             workspaceID: workspaceID,
             requireGroup: freezeGroupLanes
         )
+        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
         guard oracleBackgroundHistoryAdmissionIsOpen(workspaceID: workspaceID, groupID: selection.group?.group.id) else { throw OracleGroupClaimError.conflict }
         if let group = selection.group, OracleBackgroundInvocationRegistry.shared.hasLiveGroup(group.group.id) { throw OracleGroupClaimError.conflict }
         let beginsNewConversation: Bool = switch route {

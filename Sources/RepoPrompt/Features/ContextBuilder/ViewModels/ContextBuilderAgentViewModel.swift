@@ -1989,6 +1989,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 userInfo: [NSLocalizedDescriptionKey: "Context Builder provider validation is still in progress. Retry this request shortly."]
             )
         }
+        try await apiSettingsViewModel.awaitInitialCLIAvailability()
 
         let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID)
         guard let selection = resolvedPersistedContextBuilderSelection(workspaceID: identity.workspaceID) else {
@@ -5686,6 +5687,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             contextBuilderUIModelStrings: [primaryModelRaw] + profile.additionalOracleModelRaws,
             contextBuilderUIChatPreset: defaultChatPreset
         )
+        try await promptManager.apiSettingsViewModel?.awaitInitialCLIAvailability()
         let resolver = OracleExecutionResolver(promptViewModel: promptManager)
         let execution = try resolver.resolve(
             choice: .automatic,
