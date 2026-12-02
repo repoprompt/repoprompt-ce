@@ -166,7 +166,12 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         registry.test_reset(providerID: .antigravity)
         defer { registry.test_reset(providerID: .antigravity) }
         let defaultModel = AgentModel.defaultModel.rawValue
-        let standalone = AgentModelCatalog.AvailabilityContext(antigravityCLIAvailable: true)
+        let standalone = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: false,
+            codexAvailable: false,
+            openCodeAvailable: false,
+            antigravityCLIAvailable: true
+        )
         let managed = AgentModelCatalog.AvailabilityContext(antigravityAvailable: true)
 
         XCTAssertEqual(
