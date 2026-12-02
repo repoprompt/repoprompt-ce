@@ -19,6 +19,15 @@ package actor ACPAgentSessionController {
         }
 
         private let written = OSAllocatedUnfairLock(initialState: false)
+        private let writeAttempted = OSAllocatedUnfairLock(initialState: false)
+
+        package var mayHaveBeenWritten: Bool {
+            wasWritten || writeAttempted.withLock { $0 }
+        }
+
+        fileprivate func noteWriteAttempted() {
+            writeAttempted.withLock { $0 = true }
+        }
 
         package var wasWritten: Bool {
             written.withLock { $0 }
@@ -367,6 +376,10 @@ package actor ACPAgentSessionController {
     private var recentDevinToolCalls: [String: [String: Any]] = [:]
     private var recentDevinToolCallIDs: [String] = []
     private var activePromptTurnID: UUID?
+    private var activePromptRequestKey: String?
+    private var supersededPromptTurnID: UUID?
+    private var supersededPromptRequestKey: String?
+    private var retiredPromptRequestKeys: Set<String> = []
     private var activePromptOpenCodeStderrError: String?
     #if DEBUG
         private var activePromptSessionUpdateCounts: [String: Int] = [:]
@@ -846,21 +859,41 @@ package actor ACPAgentSessionController {
 
     package struct PromptTextBudgetExceeded: Error {}
 
+    package struct SupersededPromptFailure: Error {
+        package let underlying: Error?
+    }
+
+    package nonisolated var steersWithoutCancellingPrompt: Bool {
+        provider.providerID == .antigravity
+    }
+
     package func prompt(
         _ message: AgentMessage,
         request overrideRunRequest: ACPRunRequest? = nil,
         writeReceipt: PromptWriteReceipt? = nil,
-        maximumTextBytes: Int? = nil
+        maximumTextBytes: Int? = nil,
+        steeringActivePrompt: Bool = false
     ) async throws {
+        if steeringActivePrompt {
+            try Task.checkCancellation()
+            guard steersWithoutCancellingPrompt, state == .promptRunning,
+                  activePromptTurnID != nil, activePromptRequestKey != nil,
+                  supersededPromptTurnID == nil,
+                  retiredPromptRequestKeys.count < 64
+            else {
+                throw ControllerError.invalidState(expected: "active Antigravity prompt", actual: state)
+            }
+        }
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
-        if state == .promptRunning, activePromptTurnID != nil {
+        if !steeringActivePrompt, state == .promptRunning, activePromptTurnID != nil {
             throw ControllerError.invalidState(expected: "no active prompt turn", actual: state)
         }
         try await submitPromptTurn(
             .message(message), sessionID: sessionID, overrideRunRequest: overrideRunRequest,
-            writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes
+            writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes,
+            steeringActivePrompt: steeringActivePrompt
         )
     }
 
@@ -918,17 +951,21 @@ package actor ACPAgentSessionController {
         sessionID: String,
         overrideRunRequest: ACPRunRequest?,
         writeReceipt: PromptWriteReceipt? = nil,
-        maximumTextBytes: Int? = nil
+        maximumTextBytes: Int? = nil,
+        steeringActivePrompt: Bool = false
     ) async throws {
-        suppressSessionLoadReplayUpdates = false
-        recentDevinToolCalls.removeAll()
-        recentDevinToolCallIDs.removeAll()
         let promptTurnID = UUID()
-        activePromptTurnID = promptTurnID
-        lastOpenCodePromptProgress = nil
-        lastPromptFailurePreservedSession = false
-        resetActivePromptTrace()
-        state = .promptRunning
+        if !steeringActivePrompt {
+            activePromptRequestKey = nil
+            suppressSessionLoadReplayUpdates = false
+            recentDevinToolCalls.removeAll()
+            recentDevinToolCallIDs.removeAll()
+            activePromptTurnID = promptTurnID
+            lastOpenCodePromptProgress = nil
+            lastPromptFailurePreservedSession = false
+            resetActivePromptTrace()
+            state = .promptRunning
+        }
         log("Submitting ACP prompt")
         diagnose(.phaseStarted("prompt"))
         let response: [String: Any]
@@ -937,7 +974,7 @@ package actor ACPAgentSessionController {
             let promptRequest = effectivePromptRunRequest(override: overrideRunRequest)
             if case let .message(message) = payload,
                !promptImagesSupported,
-               message.attachments.contains { $0.kind == .image } || promptRequest.attachments.contains { $0.kind == .image }
+               message.attachments.contains(where: { $0.kind == .image }) || promptRequest.attachments.contains(where: { $0.kind == .image })
             {
                 refusedUnsupportedImages = true
                 throw AIProviderError.invalidConfiguration(
@@ -973,13 +1010,14 @@ package actor ACPAgentSessionController {
             if case .message = payload {
                 try validatePromptModelParameterSelections(promptRequest)
             }
+            if steeringActivePrompt { try Task.checkCancellation() }
             response = try await sendRequest(
                 method: "session/prompt",
                 params: [
                     "sessionId": sessionID,
                     "prompt": promptBlocks
                 ],
-                onWritten: { writeReceipt?.noteWritten() }
+                promptDispatch: PromptDispatch(turnID: promptTurnID, overlaps: steeringActivePrompt, receipt: writeReceipt)
             )
             #if DEBUG
                 if isRawACPCaptureEnabled {
@@ -1008,12 +1046,22 @@ package actor ACPAgentSessionController {
                     )
                 }
             #endif
+            let ownsPrompt = activePromptTurnID == promptTurnID
+            let wasSuperseded = supersededPromptTurnID == promptTurnID
             settlePromptTurn(promptTurnID, result: .failure(error))
+            if error is SupersededPromptFailure { throw error }
+            if !ownsPrompt, steersWithoutCancellingPrompt {
+                if !wasSuperseded { throw error }
+                throw SupersededPromptFailure(underlying: error)
+            }
+            retireSupersededPromptRequest()
             // Latched when the response arrived; only the preserved branch below sets it again.
             lastPromptFailurePreservedSession = false
             // Local admission refused before construction or transport; the connection is intact.
             if refusedUnsupportedImages || error is PromptTextBudgetExceeded {
-                if state == .promptRunning { state = .sessionOpen }
+                if state == .promptRunning {
+                    state = .sessionOpen
+                }
                 throw error
             }
             if error is CancellationError {
@@ -1052,6 +1100,10 @@ package actor ACPAgentSessionController {
         // actor drain pending stderr so openCodeEmptyPromptDiagnosticMessage
         // sees the error line.
         await Task.yield()
+        if steersWithoutCancellingPrompt, activePromptTurnID != promptTurnID {
+            settlePromptTurn(promptTurnID, result: .success(()))
+            return
+        }
         if openCodeLimitGrace != nil, Task.isCancelled {
             let error = CancellationError()
             settlePromptTurn(promptTurnID, result: .failure(error))
@@ -1074,6 +1126,7 @@ package actor ACPAgentSessionController {
             #endif
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
+        retireSupersededPromptRequest()
         emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
         emitTerminal(
             state: terminalState(for: stopReason),
@@ -1898,9 +1951,25 @@ package actor ACPAgentSessionController {
         }
     }
 
+    private func retireSupersededPromptRequest() {
+        // A live provider may never settle the earlier prompt. Release its caller at
+        // the successor's terminal, but still recognize a late reply by its exact RPC ID.
+        guard let key = supersededPromptRequestKey else { return }
+        supersededPromptRequestKey = nil
+        guard let request = pendingRequests.removeValue(forKey: key) else { return }
+        retiredPromptRequestKeys.insert(key)
+        request.timeoutTask?.cancel()
+        request.continuation.resume(throwing: SupersededPromptFailure(underlying: nil))
+    }
+
     private func settlePromptTurn(_ turnID: UUID, result: Result<Void, Error>) {
+        if supersededPromptTurnID == turnID {
+            supersededPromptTurnID = nil
+            supersededPromptRequestKey = nil
+        }
         if activePromptTurnID == turnID {
             activePromptTurnID = nil
+            activePromptRequestKey = nil
         }
         let waiters = promptSettlementWaitersByTurnID.removeValue(forKey: turnID) ?? []
         for waiter in waiters {
@@ -2143,7 +2212,10 @@ package actor ACPAgentSessionController {
                 return
             }
             for storageKey in candidateStorageKeys(for: id) {
+                if retiredPromptRequestKeys.remove(storageKey) != nil { return }
                 guard let pendingRequest = pendingRequests.removeValue(forKey: storageKey) else { continue }
+                if supersededPromptRequestKey == storageKey { supersededPromptRequestKey = nil }
+                if activePromptRequestKey == storageKey { activePromptRequestKey = nil }
                 pendingRequest.timeoutTask?.cancel()
                 if let result = json["result"] as? [String: Any] {
                     pendingRequest.continuation.resume(returning: RequestResponse(
@@ -2692,18 +2764,24 @@ package actor ACPAgentSessionController {
         return params
     }
 
+    private struct PromptDispatch {
+        let turnID: UUID
+        let overlaps: Bool
+        let receipt: PromptWriteReceipt?
+    }
+
     private func sendRequest(
         method: String,
         params: [String: Any],
-        onWritten: (@Sendable () -> Void)? = nil
+        promptDispatch: PromptDispatch? = nil
     ) async throws -> [String: Any] {
-        try await sendRequestResponse(method: method, params: params, onWritten: onWritten).result
+        try await sendRequestResponse(method: method, params: params, promptDispatch: promptDispatch).result
     }
 
     private func sendRequestResponse(
         method: String,
         params: [String: Any],
-        onWritten: (@Sendable () -> Void)? = nil
+        promptDispatch: PromptDispatch? = nil
     ) async throws -> RequestResponse {
         guard process != nil else { throw ControllerError.processNotRunning }
 
@@ -2723,8 +2801,12 @@ package actor ACPAgentSessionController {
                     "id": requestID.jsonValue,
                     "method": method,
                     "params": params
-                ])
-                onWritten?()
+                ]) { [self] in
+                    if let promptDispatch {
+                        try preparePromptWrite(promptDispatch, requestKey: requestID.storageKey)
+                    }
+                }
+                promptDispatch?.receipt?.noteWritten()
             } catch {
                 let pendingRequest = pendingRequests.removeValue(forKey: requestID.storageKey)
                 pendingRequest?.timeoutTask?.cancel()
@@ -2733,7 +2815,29 @@ package actor ACPAgentSessionController {
         }
     }
 
-    private func sendJSONLine(_ payload: [String: Any]) throws {
+    private func preparePromptWrite(_ dispatch: PromptDispatch, requestKey: String) throws {
+        if steersWithoutCancellingPrompt {
+            if dispatch.overlaps {
+                try Task.checkCancellation()
+                guard let activePromptRequestKey, let activePromptTurnID,
+                      state == .promptRunning, supersededPromptTurnID == nil
+                else {
+                    throw ControllerError.invalidState(expected: "pending Antigravity prompt", actual: state)
+                }
+                // Transfer stream ownership only once the pipe write is attempted.
+                supersededPromptRequestKey = activePromptRequestKey
+                supersededPromptTurnID = activePromptTurnID
+                self.activePromptTurnID = dispatch.turnID
+                // The pipe writer reports errno, not whether a prefix was written.
+                dispatch.receipt?.noteWriteAttempted()
+            } else if activePromptTurnID != dispatch.turnID {
+                throw ControllerError.invalidState(expected: "current Antigravity prompt", actual: state)
+            }
+            activePromptRequestKey = requestKey
+        }
+    }
+
+    private func sendJSONLine(_ payload: [String: Any], onWriteAttempt: (() throws -> Void)? = nil) throws {
         guard let stdinDescriptor = process?.stdinDescriptor else {
             throw ControllerError.processNotRunning
         }
@@ -2746,10 +2850,14 @@ package actor ACPAgentSessionController {
         if let line = String(data: data, encoding: .utf8) {
             diagnose(.outboundJSON(line))
         }
+        try onWriteAttempt?()
         try FDWriteSupport.writeAll(frame, to: stdinDescriptor)
     }
 
     private func failPendingRequests(with error: Error) {
+        activePromptRequestKey = nil
+        supersededPromptRequestKey = nil
+        retiredPromptRequestKeys.removeAll()
         let permissions = pendingPermissionRequests.values
         pendingPermissionRequests.removeAll()
         permissionStorageKeyByApprovalID.removeAll()

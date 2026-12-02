@@ -29,12 +29,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         try await super.tearDown()
     }
 
-    private func makeFixture(failPromptsContaining: String? = nil, holdPrompts: Bool = false) async throws -> Fixture {
+    private func makeFixture(failPromptsContaining: String? = nil, holdPrompts: Bool = false, closeStdinOnNew: Bool = false) async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ManagedACPSteer-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         var environment: [String: String] = [:]
+        if closeStdinOnNew { environment["ACP_CLOSE_STDIN_ON_NEW"] = "1" }
         let promptGate = holdPrompts ? try AgentSessionLinkACPResponseGate(directory: directory) : nil
         if let promptGate {
             environment["ACP_HOLD_METHOD"] = "session/prompt"
@@ -311,6 +312,22 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(row.text, message.message)
         XCTAssertEqual(row.dispatchedProviderText, envelope)
         XCTAssertEqual(row.crossSessionAttribution, message.attribution)
+    }
+
+    func testOpenCodeSteerWithBrokenPipeRequeuesAndRetainsPendingHandoff() async throws {
+        let fixture = try await makeFixture(closeStdinOnNew: true)
+        let handoff = "<forked_session>Retained OpenCode continuity</forked_session>"
+        fixture.session.pendingHandoff = .init(payload: handoff, createdAt: Date())
+        let message = request("Follow up after the pipe failure")
+
+        let outcome = await steer(fixture, request: message)
+
+        guard case let .delivered(delivery) = outcome else { return XCTFail("Expected follow-up recovery: \(outcome)") }
+        XCTAssertEqual(delivery.deliveryState, .queuedFollowUp)
+        XCTAssertEqual(fixture.session.pendingInstructions.count(where: { $0.providerText.contains(message.message) }), 1)
+        XCTAssertTrue(fixture.provider.promptedMessages.last?.userMessage.contains(handoff) == true)
+        XCTAssertEqual(fixture.session.pendingHandoff.payload, handoff)
+        XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend)
     }
 
     func testWrittenACPPromptReceiptSurvivesProviderErrorWithoutReplay() async throws {

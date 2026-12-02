@@ -736,6 +736,7 @@ enum AgentSessionLinkACPServerScript {
     ///   `session/new`; `__malformed__` sends a non-list `availableCommands`.
     /// - `ACP_ADVERTISE_BEFORE_NEW_RESPONSE` (`1`): delivers the bootstrap advertisement before
     ///   the `session/new` response, while the controller's session identity is still unopened.
+    /// - `ACP_CLOSE_STDIN_ON_NEW` (`1`): close the pipe before replying to `session/new`.
     /// - `ACP_ADVERTISE_AFTER_PROMPT` (comma list, may be empty): a replacement list during each prompt.
     /// - `ACP_PROMPT_LOG` (path): each `session/prompt` `prompt` array, one JSON line per prompt.
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
@@ -878,10 +879,17 @@ enum AgentSessionLinkACPServerScript {
                 advertises_before = os.environ.get("ACP_ADVERTISE_BEFORE_NEW_RESPONSE") == "1"
                 if advertises_before and os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
                     advertise("monitor-acp-session", os.environ["ACP_ADVERTISE_COMMANDS"])
+                close_stdin = os.environ.get("ACP_CLOSE_STDIN_ON_NEW") == "1"
+                if close_stdin:
+                    os.close(0)
                 respond(request.get("id"), {
                     "sessionId": "monitor-acp-session",
                     "configOptions": config_options()
                 })
+                if close_stdin:
+                    # Keep stdout open until the test tears down the process.
+                    import threading
+                    threading.Event().wait()
                 if not advertises_before and os.environ.get("ACP_ADVERTISE_COMMANDS") is not None:
                     advertise("monitor-acp-session", os.environ["ACP_ADVERTISE_COMMANDS"])
             elif method == "session/cancel" and os.environ.get("ACP_ADVERTISE_ON_CANCEL") is not None:
