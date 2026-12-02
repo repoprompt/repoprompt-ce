@@ -1289,13 +1289,13 @@ class OracleViewModel: ObservableObject {
     private func receiveConversationChange(_ change: OracleConversationHistory.Change, workspaceID: UUID) {
         guard workspaceManager.activeWorkspaceID == workspaceID else { return }
         switch change {
-        case let .turnStarted(session, queryID, message, presenter, cancel):
+        case let .turnStarted(session, queryID, message, modelName, presenter, cancel):
             guard liveOracleTurns[session.id]?.queryID != queryID else { return }
             if !sessions.contains(where: { $0.id == session.id }) { sessions.append(session) }
             var transcript = session.messages.map(Self.parseSingleRawMessage)
             let next = (transcript.map(\.sequenceIndex).max() ?? -1) + 1
             transcript.append(.init(content: message, isUser: true, isFinalized: true, sequenceIndex: next))
-            transcript.append(.init(id: queryID, content: "", isUser: false, sequenceIndex: next + 1))
+            transcript.append(.init(id: queryID, content: "", isUser: false, sequenceIndex: next + 1, modelName: modelName))
             liveOracleTurns[session.id] = .init(messages: transcript, queryID: queryID, ownedByWindow: presenter == ObjectIdentifier(self), cancel: cancel)
             setSessionStreaming(session.id, queryId: queryID, streamId: nil)
             transcriptChanges.send(session.id)

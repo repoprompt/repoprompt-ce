@@ -141,6 +141,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let first = Task { try await execution.send(args, context: context) }
         try await AsyncTestWait.waitUntil("unsaved single appeared") { !oracle.streamingSessions.isEmpty }
         let id = try XCTUnwrap(oracle.streamingSessions.first), query = try XCTUnwrap(oracle.activeQueryId(for: id))
+        XCTAssertEqual(oracle.messagesSnapshot(for: id).last?.modelName, AIModel.gpt54Mini.displayName)
         stream.continuation.yield(.init(text: "one", reasoning: "think", tokens: .init()))
         stream.continuation.yield(.init(text: " two", reasoning: " twice", tokens: .init()))
         try await AsyncTestWait.waitUntil("accumulated live message") {
@@ -150,6 +151,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         let late = OracleViewModel(aiQueriesService: oracle.aiQueriesService, promptViewModel: oracle.promptViewModel, workspaceManager: oracle.workspaceManager, chatData: oracle.chatData)
         XCTAssertEqual(late.activeQueryId(for: id), query)
         XCTAssertEqual(late.messagesSnapshot(for: id).last?.content, "one two")
+        XCTAssertEqual(late.messagesSnapshot(for: id).last?.modelName, AIModel.gpt54Mini.displayName)
         late.prepareChatSessionCatalog(for: workspace)
         late.prepareChatSessionCatalog(for: WorkspaceModel(name: "Away", repoPaths: []))
         XCTAssertFalse(late.streamingSessions.contains(id))
@@ -159,6 +161,9 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         stream.continuation.yield(.init(text: "", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
         stream.continuation.finish()
         let reply = try await first.value
+        let saved = try await oracle.chatData.oracleSession(id: id, workspace: workspace)
+        XCTAssertEqual(saved?.messages.last?.modelName, AIModel.gpt54Mini.displayName)
+        XCTAssertEqual(saved?.preferredAIModel, AIModel.gpt54Mini.rawValue)
         XCTAssertFalse(late.streamingSessions.contains(id))
         XCTAssertFalse(oracle.streamingSessions.contains(id))
         stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()

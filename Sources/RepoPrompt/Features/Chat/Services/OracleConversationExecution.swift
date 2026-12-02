@@ -253,7 +253,7 @@ struct OracleConversationExecution {
                 history.publish(.turnProgress(sessionID: lane.session.id, queryID: queryID, text: text, reasoning: reasoning))
             }
         }
-        history.publish(.turnStarted(lane.session, queryID: queryID, message: message, presenter: history.presenter, cancel: { task.cancel() }))
+        history.publish(.turnStarted(lane.session, queryID: queryID, message: message, modelName: lane.model.displayName, presenter: history.presenter, cancel: { task.cancel() }))
         defer { history.publish(.turnFinished(sessionID: lane.session.id, queryID: queryID)) }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
@@ -315,7 +315,7 @@ struct OracleConversationExecution {
             promptTokens: output.tokenInfo.promptTokens,
             completionTokens: output.tokenInfo.completionTokens,
             cost: output.tokenInfo.cost,
-            modelName: lane.model.rawValue
+            modelName: lane.model.displayName
         ))
         session.messageCount = session.messages.count
         session.selectedFilePaths = paths

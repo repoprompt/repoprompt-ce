@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 @MainActor
 struct OracleConversationHistory {
     enum Change {
-        case turnStarted(ChatSession, queryID: UUID, message: String, presenter: ObjectIdentifier?, cancel: @MainActor () -> Void)
+        case turnStarted(ChatSession, queryID: UUID, message: String, modelName: String, presenter: ObjectIdentifier?, cancel: @MainActor () -> Void)
         case turnProgress(sessionID: UUID, queryID: UUID, text: String, reasoning: String?)
         case turnFinished(sessionID: UUID, queryID: UUID)
         case saved(ChatSession)
@@ -61,7 +61,7 @@ struct OracleConversationHistory {
 
     func publish(_ change: Change) {
         switch change {
-        case let .turnStarted(session, queryID, _, _, cancel):
+        case let .turnStarted(session, queryID, _, _, _, cancel):
             Self.activeTurns[session.id] = ActiveTurn(session: session, queryID: queryID, start: change, cancel: cancel)
         case let .turnProgress(sessionID, queryID, _, _):
             guard Self.activeTurns[sessionID]?.queryID == queryID else { return }
