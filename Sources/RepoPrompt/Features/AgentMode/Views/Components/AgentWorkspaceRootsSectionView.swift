@@ -770,71 +770,71 @@ struct AgentWorkspaceRootsSectionView: View {
             copyToPasteboard(row.name)
         }
 
-        if let checkout = AgentWorkspaceRootContextValues.rootCheckout(for: row.gitContext) {
-            Button(checkout.menuTitle) {
-                copyToPasteboard(checkout.value)
-            }
+        // Item presence must not depend on live git/codemap/worktree state: SwiftUI can
+        // re-evaluate this builder while AppKit measures the open menu, and a shrinking
+        // item array crashes AppKit (REPOPROMPT-DK). Live state toggles titles/enablement.
+        let checkout = AgentWorkspaceRootContextValues.rootCheckout(for: row.gitContext)
+        Button(checkout?.menuTitle ?? "Copy Branch Name") {
+            if let checkout { copyToPasteboard(checkout.value) }
         }
+        .disabled(checkout == nil)
 
         Divider()
 
-        if row.codemap.canRetry {
-            Button("Retry Code Map Indexing") {
-                Task {
+        let canRetryCodemap = row.codemap.canRetry
+        Button(
+            canRetryCodemap
+                ? "Retry Code Map Indexing"
+                : (row.codemap.isPaused ? "Resume Code Map Generation" : "Pause Code Map Generation")
+        ) {
+            Task {
+                if canRetryCodemap {
                     await rootsStore.retryCodemapGeneration(rowID: row.id)
-                }
-            }
-            .disabled(rootsStore.isCodemapActionPending(rowID: row.id))
-        } else {
-            Button(row.codemap.isPaused ? "Resume Code Map Generation" : "Pause Code Map Generation") {
-                Task {
+                } else {
                     await rootsStore.toggleCodemapGeneration(rowID: row.id)
                 }
             }
-            .disabled(rootsStore.isCodemapActionPending(rowID: row.id) || !row.codemap.canToggle)
         }
+        .disabled(rootsStore.isCodemapActionPending(rowID: row.id) || (!canRetryCodemap && !row.codemap.canToggle))
 
         if let worktree = row.worktree {
             Divider()
 
-            if let path = AgentWorkspaceRootContextValues.worktreePath(for: worktree) {
-                Button(worktree.isAvailable ? "Copy Active Worktree Path" : "Copy Missing Worktree Path") {
-                    copyToPasteboard(path)
-                }
+            let worktreePath = AgentWorkspaceRootContextValues.worktreePath(for: worktree)
+            Button(worktree.isAvailable ? "Copy Active Worktree Path" : "Copy Missing Worktree Path") {
+                if let worktreePath { copyToPasteboard(worktreePath) }
             }
+            .disabled(worktreePath == nil)
 
             Button("Copy Bound Worktree Name") {
                 copyToPasteboard(AgentWorkspaceRootContextValues.worktreeName(for: worktree))
             }
 
-            if let branch = AgentWorkspaceRootContextValues.worktreeBranch(for: worktree) {
-                Button("Copy Bound Worktree Branch") {
-                    copyToPasteboard(branch)
-                }
+            let worktreeBranch = AgentWorkspaceRootContextValues.worktreeBranch(for: worktree)
+            Button("Copy Bound Worktree Branch") {
+                if let worktreeBranch { copyToPasteboard(worktreeBranch) }
             }
+            .disabled(worktreeBranch == nil)
 
-            if worktree.isAvailable {
-                Button("Reveal Active Worktree in Finder") {
-                    if let path = AgentWorkspaceRootContextValues.worktreePath(for: worktree) {
-                        revealInFinder(path: path)
-                    }
+            Button("Reveal Active Worktree in Finder") {
+                if let path = AgentWorkspaceRootContextValues.worktreePath(for: worktree) {
+                    revealInFinder(path: path)
                 }
             }
+            .disabled(!worktree.isAvailable)
         }
 
         Divider()
 
-        if hasMultipleRoots {
-            Button("Move Root Up") {
-                rootsStore.moveRoot(rowID: row.id, direction: .up)
-            }
-            .disabled(!row.canMoveUp)
-
-            Button("Move Root Down") {
-                rootsStore.moveRoot(rowID: row.id, direction: .down)
-            }
-            .disabled(!row.canMoveDown)
+        Button("Move Root Up") {
+            rootsStore.moveRoot(rowID: row.id, direction: .up)
         }
+        .disabled(!hasMultipleRoots || !row.canMoveUp)
+
+        Button("Move Root Down") {
+            rootsStore.moveRoot(rowID: row.id, direction: .down)
+        }
+        .disabled(!hasMultipleRoots || !row.canMoveDown)
 
         Button("Remove from Workspace") {
             rootsStore.removeRoot(rowID: row.id)

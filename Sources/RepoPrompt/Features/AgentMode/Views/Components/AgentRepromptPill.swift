@@ -35,26 +35,29 @@ struct AgentRepromptPill: View {
         .accessibilityLabel("Re-prompt")
         .accessibilityValue(props.isOn ? "On" : "Off")
         .contextMenu {
-            if windowIsPresentationVisible {
-                let models = viewModel.repromptMenuModels()
-                Button("Re-prompt This Draft", action: repromptCurrentDraft)
-                    .disabled(!canRepromptDraft || models.resolved == nil || props.isPreparing)
-                ForEach(props.dataDisclosure, id: \.self) { Text($0) }
-                Divider()
-                AgentRepromptModelPicker(
-                    selection: Binding(get: { viewModel.repromptModelSelectionRaw() }, set: { viewModel.setRepromptModelRaw($0) }),
-                    availableModels: models.configured,
-                    resolvedModel: models.resolved
-                )
-                if !viewModel.repromptModelSelectionRaw().isEmpty {
-                    Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
-                }
-                Picker("Mode", selection: Binding(get: { viewModel.repromptMode }, set: { viewModel.setRepromptMode($0) })) {
-                    ForEach(AgentRepromptMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                }
-                Toggle("Include recent chat context", isOn: Binding(get: { viewModel.repromptIncludesRecentChat }, set: { viewModel.setRepromptIncludesRecentChat($0) }))
-                Button("Agent Models Settings", action: openSettings)
+            // Keep the root item structure fixed. Window visibility can flip while the menu
+            // opens (the menu window changes occlusion); dropping every item at that moment
+            // left AppKit measuring rows that no longer existed (REPOPROMPT-DK). Visibility
+            // now only gates the model lookup, and state toggles enablement, not presence.
+            let models: (configured: [AIModel], resolved: AIModel?) = windowIsPresentationVisible
+                ? viewModel.repromptMenuModels()
+                : (configured: [], resolved: nil)
+            Button("Re-prompt This Draft", action: repromptCurrentDraft)
+                .disabled(!canRepromptDraft || models.resolved == nil || props.isPreparing)
+            ForEach(props.dataDisclosure, id: \.self) { Text($0) }
+            Divider()
+            AgentRepromptModelPicker(
+                selection: Binding(get: { viewModel.repromptModelSelectionRaw() }, set: { viewModel.setRepromptModelRaw($0) }),
+                availableModels: models.configured,
+                resolvedModel: models.resolved
+            )
+            Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
+                .disabled(viewModel.repromptModelSelectionRaw().isEmpty)
+            Picker("Mode", selection: Binding(get: { viewModel.repromptMode }, set: { viewModel.setRepromptMode($0) })) {
+                ForEach(AgentRepromptMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
+            Toggle("Include recent chat context", isOn: Binding(get: { viewModel.repromptIncludesRecentChat }, set: { viewModel.setRepromptIncludesRecentChat($0) }))
+            Button("Agent Models Settings", action: openSettings)
         }
         .onAppear { viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot()) }
         .onReceive(availableModelChanges) { _ in
