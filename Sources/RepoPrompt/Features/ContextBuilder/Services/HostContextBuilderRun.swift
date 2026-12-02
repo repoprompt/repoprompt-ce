@@ -109,6 +109,7 @@ extension HostContextBuilderRun {
     ) async throws -> Value {
         let behavior = authority.configuration.runBehavior
         let budget = max(0, behavior.tokenBudget - 1500)
+        let discoveryInstructions = request.instructions.isEmpty ? tab.contextBuilder.instructions : request.instructions
         let tree = await AgentProviderContextBuilder.initialFileTree(selection: tab.selection, store: files, lookupContext: lookup)
         let message = AgentMessage(
             systemPrompt: SystemPromptService.discoverPrompt(
@@ -117,7 +118,7 @@ extension HostContextBuilderRun {
                 enhancementMode: behavior.enhancementMode,
                 allowClarifyingQuestions: behavior.allowClarifyingQuestions,
                 responseType: request.responseType?.rawValue,
-                instructions: request.instructions,
+                instructions: discoveryInstructions,
                 questionTimeoutSeconds: behavior.questionTimeoutSeconds,
                 restrictsReviewGitToExplicitReadOnly: workspaceContext.reviewTargetResolution.restrictsGitToExplicitReadOnly,
                 reviewRootNames: workspaceContext.reviewGitContext.displayContext.roots.map(\.logicalRootName)
@@ -125,7 +126,7 @@ extension HostContextBuilderRun {
             userMessage: ContextBuilderExecutionService.makeUserMessage(
                 fileTree: tree,
                 userPrompt: tab.promptText,
-                discoverInstructions: request.instructions,
+                discoverInstructions: discoveryInstructions,
                 adjustedBudget: budget,
                 contextBuilderPromptIDs: Set(tab.contextBuilder.selectedContextBuilderPromptIDs)
             )

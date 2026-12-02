@@ -423,6 +423,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                 var stashedTab = fixture.tab
                 stashedTab.contextOverrides.useOverridePrompt = true
                 stashedTab.contextOverrides.overridePromptText = "Stale override"
+                stashedTab.contextBuilder.instructions = "Use code review evidence from the saved tab."
                 let stash = StashedTab(tab: stashedTab)
                 fixture.placement.workspace.composeTabs = [visible, unparented, emptyTab]
                 fixture.placement.workspace.stashedTabs = [stash]
