@@ -11268,6 +11268,47 @@ class WorkspaceManagerViewModel: ObservableObject {
         )
     }
 
+    /// Bulk delete acknowledges only the current, verified workspace projection, without queuing
+    /// an older workspace value that could overwrite an intervening binding.
+    @MainActor
+    func settleDeletedAgentSessionReferences(_ sessionIDs: Set<UUID>, workspaceID: UUID) async -> Set<UUID> {
+        guard !sessionIDs.isEmpty else { return [] }
+        guard let workspace = composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace else { return sessionIDs }
+        var compose = workspace.composeTabs
+        var stashed = workspace.stashedTabs
+        let now = Date()
+        var changed = Set<UUID>()
+        for index in compose.indices {
+            guard let id = compose[index].activeAgentSessionID, sessionIDs.contains(id) else { continue }
+            changed.insert(id)
+            compose[index].activeAgentSessionID = nil
+            compose[index].lastModified = now
+        }
+        for index in stashed.indices {
+            guard let id = stashed[index].tab.activeAgentSessionID, sessionIDs.contains(id) else { continue }
+            changed.insert(id)
+            stashed[index].tab.activeAgentSessionID = nil
+            stashed[index].tab.lastModified = now
+        }
+        if !changed.isEmpty {
+            guard replaceComposeTabCarriers(workspaceID: workspaceID, composeTabs: compose, stashedTabs: stashed, dateModified: now)
+            else { return sessionIDs }
+            bumpStateVersion(for: workspaceID)
+        }
+        let readback: WorkspaceModel?
+        if workspace.isEphemeral {
+            readback = composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+        } else {
+            let save = await pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID, allowRetainedAgentAdmissionRecoveryRetry: false)
+            guard save.acceptedForLifecycleAdmission, save.workspaceID == workspaceID else { return sessionIDs }
+            readback = await durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+        }
+        guard let readback, composeTabCarrierWorkspace(workspaceID: workspaceID) != nil else { return sessionIDs }
+        return Set(readback.composeTabs.compactMap(\.activeAgentSessionID))
+            .union(readback.stashedTabs.compactMap(\.tab.activeAgentSessionID))
+            .intersection(sessionIDs)
+    }
+
     @MainActor
     @discardableResult
     func compareAndSetActiveAgentSessionID(

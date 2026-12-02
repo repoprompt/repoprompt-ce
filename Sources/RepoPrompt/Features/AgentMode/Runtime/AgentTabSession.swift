@@ -1843,6 +1843,16 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    var ownedSubagentOf: UUID?
+
+    var blocksOwnedSubagentCleanup: Bool {
+        runState.isActive || activeRunOwnership != nil || mcpFollowUpRunPending || isComposerSubmissionInFlight
+            || pendingSupersedingTurnCompletions > 0 || hasBindingBlockingInteraction
+            || !codexFallbackQueue.isEmpty || codexFallbackDispatchInFlight != nil
+            || !pendingInstructions.isEmpty || !pendingClaudeSteeringInstructions.isEmpty
+            || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction
+    }
+
     var createdByOverseerSessionID: UUID? {
         willSet { if createdByOverseerSessionID != newValue { ServerNetworkManager.catalogAdvertisementDidChange() } }
         didSet {

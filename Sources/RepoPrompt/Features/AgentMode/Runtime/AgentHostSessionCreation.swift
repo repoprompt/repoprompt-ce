@@ -15,9 +15,12 @@ final class AgentHostSessionCreation {
         }
 
         @MainActor
-        func setProvenance(on session: AgentTabSession) {
+        func setProvenance(on session: AgentTabSession, bindingExistingTab: Bool) {
             switch self {
-            case let .child(parentID): session.parentSessionID = parentID
+            case let .child(parentID):
+                session.parentSessionID = parentID
+                // Running into a user-supplied tab establishes lineage, not cleanup ownership.
+                if !bindingExistingTab { session.ownedSubagentOf = parentID }
             case let .oversightLane(creatorID): session.createdByOverseerSessionID = creatorID
             }
         }
@@ -98,7 +101,7 @@ final class AgentHostSessionCreation {
                     session.beginPersistentBindingTransition()
                     session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: allocation.sessionID, workspaceID: workspaceID))
                     guard let creation = session.acceptFreshCreation(allocation, workspaceID: workspaceID) else { return false }
-                    kind.setProvenance(on: session)
+                    kind.setProvenance(on: session, bindingExistingTab: bindingEmptyTabID != nil)
                     pending.stopFence = AgentRunStartStopFence(session: session)
                     var sessions = scope.sessions
                     sessions[tab.id] = session

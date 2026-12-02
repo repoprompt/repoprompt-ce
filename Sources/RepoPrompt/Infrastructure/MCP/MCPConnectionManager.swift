@@ -1968,6 +1968,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let purpose: MCPRunPurpose
         let agentSessionLinkSurface: AgentSessionLinkToolSurface
         let routeProjection: MCPRouteToolSupport.ToolProjection?
+        let offersOwnedSubagentCleanup: Bool
     }
 
     private var toolSchemaCache: [ToolSchemaCacheKey: Value] = [:]
@@ -3323,7 +3324,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             isGloballyEnabled: isEnabledState,
             disabledToolNames: disabled,
             policy: domainPolicy,
-            agentSessionLinkSurface: snapshot.toolSurface, routeToolSupport: routeSupport
+            agentSessionLinkSurface: snapshot.toolSurface, routeToolSupport: routeSupport,
+            hasActiveAgentRoute: isCurrentCatalogRouteToken(snapshot.routeToken)
         ))
         var tools: [MCP.Tool] = []
         for definition in catalog.definitions where AgentSessionLinkCatalogSurface.toolNames.contains(definition.name) {
@@ -8856,7 +8858,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             name: name,
             purpose: purpose,
             agentSessionLinkSurface: name == MCPWindowToolName.agentSessionLink ? agentSessionLinkSurface : .full,
-            routeProjection: routeToolSupport.projectionKey(for: name)
+            routeProjection: routeToolSupport.projectionKey(for: name),
+            offersOwnedSubagentCleanup: name == MCPWindowToolName.agentManage
+                && schema.objectValue?["properties"]?.objectValue?["action"] != nil
         )
         if let cached = toolSchemaCache[cacheKey] {
             return cached
@@ -12135,7 +12139,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     isGloballyEnabled: isEnabledState,
                     disabledToolNames: disabled,
                     policy: domainPolicy,
-                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport,
+                    hasActiveAgentRoute: isCurrentCatalogRouteToken(sessionLinkGrantSnapshot?.routeToken)
                 )
             )
             let names = advertisement.definitions.map(\.name).sorted()
@@ -13878,7 +13883,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     isGloballyEnabled: isEnabledState,
                     disabledToolNames: disabled,
                     policy: domainPolicy,
-                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport
+                    agentSessionLinkSurface: sessionLinkGrantSnapshot?.toolSurface ?? .full, routeToolSupport: routeSupport,
+                    hasActiveAgentRoute: isCurrentCatalogRouteToken(sessionLinkGrantSnapshot?.routeToken)
                 )
             )
             #if DEBUG

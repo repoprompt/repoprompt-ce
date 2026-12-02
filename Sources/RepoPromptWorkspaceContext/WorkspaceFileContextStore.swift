@@ -6952,7 +6952,12 @@ package actor WorkspaceFileContextStore {
         await cleanupOrphanedSessionWorktreeResources(resources)
     }
 
-    package func releaseSessionWorktreeOwnership(ownerID: UUID) async {
+    package func releaseSessionWorktreeOwnership(
+        ownerID: UUID, claimRelease: (@Sendable () -> Bool)? = nil
+    ) async {
+        // Conditional callers revoke or consume the permit off-actor. Once consumed, no
+        // later acquisition can enter this store before the synchronous removal below.
+        guard claimRelease?() != false else { return }
         latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID, default: 0] &+= 1
         installedSessionWorktreeOwnershipTokenByOwnerID.removeValue(forKey: ownerID)
         let tokens = sessionWorktreeOwnershipRecordsByToken.keys.filter { $0.ownerID == ownerID }

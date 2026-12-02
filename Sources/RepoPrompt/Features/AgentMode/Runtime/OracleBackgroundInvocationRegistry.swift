@@ -352,7 +352,13 @@ final class OracleBackgroundInvocationRegistry {
         admissionIsCurrent: @escaping @MainActor () -> Bool,
         operation: @escaping @MainActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
-        guard !isShuttingDown, admissionIsCurrent() else { throw RegistryError.staleOwner }
+        func mayStart() -> Bool {
+            let deletion = AgentSessionDeletionRegistry.shared
+            return !isShuttingDown && admissionIsCurrent()
+                && !deletion.isDeletionInProgress(sessionID: owner.binding.sessionID)
+                && !deletion.isPermanentlyDeleted(sessionID: owner.binding.sessionID)
+        }
+        guard mayStart() else { throw RegistryError.staleOwner }
         guard owners[owner]?.closed != true, entries[invocationID] == nil else { throw RegistryError.busy }
         let live = entries.values.filter(\.phase.isLive)
         guard !live.contains(where: {
@@ -380,7 +386,7 @@ final class OracleBackgroundInvocationRegistry {
         return try await withTaskCancellationHandler {
             do {
                 let reference = try await withCheckedThrowingContinuation { entry.ready = $0 }
-                guard !Task.isCancelled, admissionIsCurrent(), owners[owner] === state, !state.closed else {
+                guard !Task.isCancelled, mayStart(), owners[owner] === state, !state.closed else {
                     throw CancellationError()
                 }
                 guard job.handoff.commit() else { throw CancellationError() }
@@ -426,6 +432,19 @@ final class OracleBackgroundInvocationRegistry {
 
     func isDrained(_ owner: Owner) -> Bool {
         owners[owner]?.drained == true
+    }
+
+    func isIdleForDeletion(_ sessionID: UUID) -> Bool {
+        !entries.values.contains { $0.job.owner.binding.sessionID == sessionID && $0.phase.isLive }
+            && !owners.contains { $0.key.binding.sessionID == sessionID && $0.value.drain != nil && !$0.value.drained }
+    }
+
+    /// The deletion fence has already barred new starts, so an idle owner needs no drain task.
+    func removeIdleDeletedSession(_ sessionID: UUID) {
+        guard AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
+              isIdleForDeletion(sessionID) else { return }
+        entries = entries.filter { $0.value.job.owner.binding.sessionID != sessionID }
+        owners = owners.filter { $0.key.binding.sessionID != sessionID }
     }
 
     func closeAll(workspaceID: UUID? = nil, tabID: UUID? = nil, sessionID: UUID? = nil) -> Task<Void, Never> {

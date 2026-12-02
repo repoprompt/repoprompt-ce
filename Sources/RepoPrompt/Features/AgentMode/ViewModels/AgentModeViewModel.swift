@@ -316,6 +316,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var providerSwitchBackgroundOutcome: ProviderSwitchBackgroundOutcome?
     #if DEBUG
         var test_providerSwitchRetirement: (@MainActor (TabSession) async -> Void)?
+        var test_beforeExactStashWorktreeRelease: (@MainActor (UUID) async -> Void)?
         var test_providerSwitchSkillCatalog: AgentSkillCatalog {
             skillCatalog
         }
@@ -627,10 +628,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    /// Set only while publishing the synchronous cleanup batch; never held across an await.
+    private var batchingOwnedSubagentSidebarFlags = false
+
     /// Set of tab IDs with active agent runs
     @Published private(set) var tabsWithActiveAgentRun: Set<UUID> = [] {
         didSet {
-            syncSidebarUIState(refresh: true, reason: .runState)
+            if !batchingOwnedSubagentSidebarFlags { syncSidebarUIState(refresh: true, reason: .runState) }
         }
     }
 
@@ -638,8 +642,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// views can reactively show MCP indicators without observing individual TabSession fields.
     @Published private(set) var mcpControlledTabIDs: Set<UUID> = [] {
         didSet {
-            syncSidebarUIState(refresh: true, reason: .mcpControl)
-            syncComposerUIState()
+            if !batchingOwnedSubagentSidebarFlags {
+                syncSidebarUIState(refresh: true, reason: .mcpControl)
+                syncComposerUIState()
+            }
         }
     }
 
@@ -3842,7 +3848,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         // Required persistence is the only vetoable removal phase.
         listeners.addToken(
-            promptManager.setComposeTabsRemovalPreflight { [weak self] tabIDs, reason, workspaceID in
+            promptManager.setComposeTabsRemovalPreflight(prepareExactStash: { [weak self] bindings, workspaceID in
+                self?.prepareExactStashRuntimeCleanup(bindings: bindings, workspaceID: workspaceID) ?? { [] }
+            }) { [weak self] tabIDs, reason, workspaceID in
                 guard let self else { return .proceed }
                 return await preflightComposeTabsRemoval(tabIDs, reason: reason, workspaceID: workspaceID)
             }
@@ -5399,6 +5407,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.lastUserMessageAt = nil
         session.parentSessionID = nil
         session.createdByOverseerSessionID = nil
+        session.ownedSubagentOf = nil
         session.organizationalParentID = nil
         session.delegationScopeID = nil
         session.worktreeBindings = []
@@ -7795,6 +7804,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.hasLoadedPersistedState = false
         session.parentSessionID = nil
         session.createdByOverseerSessionID = nil
+        session.ownedSubagentOf = nil
         session.organizationalParentID = nil
         session.delegationScopeID = nil
         ui.transcript.clearDisclosureChoices(for: session.tabID)
@@ -7852,7 +7862,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for session: TabSession,
         cleanupSessionStore: Bool,
         publishChanges: Bool = true,
-        deactivateLiveControlContext: Bool = true
+        deactivateLiveControlContext: Bool = true,
+        publishDetachedControlChange: Bool = true
     ) async {
         codexCoordinator.handleMCPControlReset(
             for: session,
@@ -7879,7 +7890,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if deactivateLiveControlContext {
                 await mcpRuntime.deactivateControlContext(
                     session: session, expectedContext: context,
-                    approvalStore: applyEditsApprovalStore, cleanupRegistration: cleanupSessionStore
+                    approvalStore: applyEditsApprovalStore, cleanupRegistration: cleanupSessionStore,
+                    publishChanges: publishDetachedControlChange
                 )
             } else if cleanupSessionStore {
                 await AgentRunSessionStore.cleanup(registration: context.registration)
@@ -9473,9 +9485,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 guard hydrated === publishedFreshSession.session,
                       freshSessionCreationIsCurrent(publishedFreshSession)
                 else { throw MCPError.invalidParams("The fresh Agent session binding changed during hydration.") }
-                if case let .oversightLane(creatorSessionID, _) = creationKind {
+                switch creationKind {
+                case let .oversightLane(creatorSessionID, _):
                     // Set provenance before configuration can dirty or save this fresh session.
                     hydrated.createdByOverseerSessionID = creatorSessionID
+                case .mcpControlled:
+                    hydrated.ownedSubagentOf = parentSessionID
+                case .human:
+                    break
                 }
                 provisionalTarget = MCPSessionTarget(
                     tabID: hydrated.tabID,
@@ -14556,6 +14573,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 message: "The owning workspace changed before required session persistence."
             ))
         }
+        let proof = PromptViewModel.exactRemovalPreflightProof
+        guard proof?() != false else {
+            return .abort(.init(stage: .requiredSessionFlush, tabID: nil, message: "A target binding changed before required persistence."))
+        }
+        let expectedClaims = proof.map { _ in
+            Dictionary(uniqueKeysWithValues: tabIDs.map { ($0, removalPreflightSessionClaim(for: $0)) })
+        }
         var flushedSessionClaims: [RemovalPreflightSessionClaim] = []
         var noSaveRequiredTabIDs: Set<UUID> = []
         for tabID in tabIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -14566,7 +14590,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 flushedSessionClaims.append(removalPreflightSessionClaim(for: tabID))
                 continue
             }
-            switch await persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: workspaceID) {
+            let admissionIsCurrent: (() -> Bool)? = expectedClaims?[tabID].map { expected in
+                { self.removalPreflightSessionClaim(for: tabID) == expected }
+            }
+            switch await persistenceRuntime.flushSaveRequired(
+                for: tabID, workspaceID: workspaceID, admissionIsCurrent: admissionIsCurrent, operationIsCurrent: proof
+            ) {
             case .success:
                 flushedSessionClaims.append(removalPreflightSessionClaim(for: tabID))
             case let .failure(failure):
@@ -14589,11 +14618,104 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return .proceed
     }
 
+    private var ownedSubagentRetirementOverride: (@MainActor (TabSession) async -> Void)? {
+        #if DEBUG
+            test_providerSwitchRetirement
+        #else
+            nil
+        #endif
+    }
+
+    /// The stash is committed but no listener has had a chance to restore its tab yet.
+    /// Detach exact runtime resources now; the returned settlement does not depend on stash survival.
+    private func prepareExactStashRuntimeCleanup(
+        bindings: [UUID: UUID?], workspaceID: UUID
+    ) -> PromptViewModel.ExactStashSettlement {
+        var issues: [PromptViewModel.ComposeTabPostRemovalIssue] = []
+        var detachedTabs = Set<UUID>()
+        var detachedOwners = Set<UUID>()
+        let retiringHost = runtimeHost
+        let releasePermits = OSAllocatedUnfairLock(initialState: Set<UUID>())
+        var settlements: [@MainActor () async -> Void] = []
+        for (tabID, boundID) in bindings {
+            guard let session = sessions[tabID] else { continue }
+            guard workspaceManager?.activeWorkspaceID == workspaceID, session.activeAgentSessionID == boundID else {
+                issues.append(.init(tabID: tabID, reason: .stash, message: "The original stash runtime binding changed."))
+                continue
+            }
+            let settleControl: (@MainActor () async -> Bool)?
+            if let context = session.mcpControlContext {
+                guard let settle = mcpRuntime.detachControlContext(
+                    session: session, expectedContext: context, approvalStore: applyEditsApprovalStore,
+                    cleanupRegistration: true, requireInactive: true, publishChanges: false
+                ) else {
+                    issues.append(.init(tabID: tabID, reason: .stash, message: "The original MCP control context could not be detached."))
+                    continue
+                }
+                settleControl = settle
+            } else {
+                settleControl = nil
+            }
+            cancelPersistedLoad(for: session)
+            session.cancelEphemeralRuntimeState()
+            let approvalCleanup = interactionRuntime.beginApprovalSyncTeardown(for: session, cleanupScope: true)
+            let runID = session.runID
+            let retire = retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride)
+            sessions.removeValue(forKey: tabID)
+            transcriptRestoration.removeTab(tabID)
+            removePendingUIRefresh(for: tabID)
+            detachedTabs.insert(tabID)
+            if let boundID { detachedOwners.insert(boundID) }
+            settlements.append { [self] in
+                await approvalCleanup.value
+                _ = await settleControl?()
+                await retire()
+                if let runID, retiringHost.route.identity.kind == .legacyWindow {
+                    await retiringHost.cleanupRunRouting(.legacyWindow(runID: runID), reason: "compose_tab_stash")
+                }
+                if let boundID, let workspaceFileContextStore {
+                    #if DEBUG
+                        await test_beforeExactStashWorktreeRelease?(boundID)
+                    #endif
+                    await workspaceFileContextStore.releaseSessionWorktreeOwnership(ownerID: boundID) {
+                        releasePermits.withLock { $0.remove(boundID) != nil }
+                    }
+                }
+            }
+        }
+        releasePermits.withLock { $0 = detachedOwners }
+        // A restore publishes its compose binding before it can acquire worktree roots.
+        // Revoke synchronously on publication, then claim at the store's mutation boundary.
+        let observation = detachedOwners.isEmpty ? nil : workspaceManager?.$workspaces.sink { workspaces in
+            let workspace = workspaces.first { $0.id == workspaceID }
+            releasePermits.withLock { permits in
+                if let workspace {
+                    permits.subtract(workspace.composeTabs.lazy.compactMap(\.activeAgentSessionID))
+                } else {
+                    permits.removeAll()
+                }
+            }
+        }
+        cleanupSidebarRunAttention(tabIDs: detachedTabs)
+        if !mcpControlledTabIDs.isDisjoint(with: detachedTabs) { mcpControlledTabIDs.subtract(detachedTabs) }
+        return {
+            defer { observation?.cancel() }
+            await withTaskGroup(of: Void.self) { group in
+                for settle in settlements {
+                    group.addTask { await settle() }
+                }
+            }
+            return issues
+        }
+    }
+
     func handleComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
         reason: PromptViewModel.ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [PromptViewModel.ComposeTabPostRemovalIssue] {
+        // The exact stash's runtime was detached synchronously at projection commit.
+        guard !PromptViewModel.hasExactPostStashCleanup else { return [] }
         let removalWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID })
         var issues: [PromptViewModel.ComposeTabPostRemovalIssue] = []
         let orderedTabIDs = tabIDs.sorted(by: { $0.uuidString < $1.uuidString })
@@ -14607,7 +14729,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             tabIDs
         } else if let removalWorkspace {
             Set(tabIDs.filter { tabID in
-                switch reason {
+                guard PromptViewModel.permitsPostStashCleanup(tabID: tabID) else { return false }
+                return switch reason {
                 case .stash:
                     !removalWorkspace.composeTabs.contains(where: { $0.id == tabID })
                 case .close, .deleteStashed:
@@ -14729,7 +14852,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             } ?? false
             let tabCleanupIsStillOwned = sessions[tabID] == nil && (workspaceManager == nil || projectionStillRemoved)
-            if tabCleanupIsStillOwned {
+            if tabCleanupIsStillOwned, tabsWithActiveAgentRun.contains(tabID) {
                 tabsWithActiveAgentRun.remove(tabID)
             }
             if reason != .stash,
@@ -17621,6 +17744,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         } else {
             session = self.session(for: tabID)
         }
+        if let sessionID = session.activeAgentSessionID,
+           AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+           || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
+        { return nil }
         return await runtimeSessionStore.startup.start(
             session: session, initialMessage: initialMessage, attachments: attachments,
             taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
@@ -18754,14 +18881,24 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     @discardableResult
-    private func cleanUpDeletedSessionRuntime(_ session: TabSession) async -> ProviderConversationCleanupOutcome? {
+    private func cleanUpDeletedSessionRuntime(
+        _ session: TabSession, localOnlyWhileCurrent: (() -> Bool)? = nil
+    ) async -> ProviderConversationCleanupOutcome? {
+        guard localOnlyWhileCurrent?() != false else { return nil }
         cancelPersistedLoad(for: session)
         session.cancelEphemeralRuntimeState()
         interactionRuntime.cancelPendingQuestion(for: session)
         interactionRuntime.cancelPendingApproval(for: session)
         interactionRuntime.cancelPendingApplyEditsReview(for: session, reason: "Session deleted")
         await teardownApplyEditsApprovalSessionSync(for: session, cleanupScope: true)
+        guard localOnlyWhileCurrent?() != false else { return nil }
         AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+        if localOnlyWhileCurrent != nil {
+            await teardownMCPControl(
+                for: session, cleanupSessionStore: true, publishChanges: false, publishDetachedControlChange: false
+            )
+            return nil
+        }
         await cleanupACPStateForDeletedSession(session)
         await teardownMCPControl(for: session, cleanupSessionStore: true)
         let outcome = await cleanupProviderConversationForDeletedAgentSession(session)
@@ -18831,6 +18968,91 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #if DEBUG
             print("[AgentModeVM] provider conversation cleanup action=\(action.rawValue) provider=\(handle.provider) status=\(outcome.status) message=\(outcome.message ?? "")")
         #endif
+    }
+
+    /// Settle a committed local deletion without hydrating a missing runtime or contacting a
+    /// provider's conversation store. A successor binding owns all tab-local state.
+    func finalizeOwnedSubagentDeletions(_ sessionIDs: Set<UUID>, workspaceID: UUID, workspaceReferenceIDs: Set<UUID>) async -> Set<UUID> {
+        guard !sessionIDs.isEmpty else { return [] }
+        let bindings = sessions.values.compactMap { session -> (TabSession, UUID, PersistentBindingTransitionToken)? in
+            guard let id = session.activeAgentSessionID, sessionIDs.contains(id) else { return nil }
+            return (session, id, session.persistentBindingTransitionToken())
+        }
+        // Clear the departed bindings' tab flags before teardown can yield to a successor.
+        let departingTabs = Set(bindings.map(\.0.tabID))
+        let runFlagsChanged = !tabsWithActiveAgentRun.isDisjoint(with: departingTabs)
+        let controlFlagsChanged = !mcpControlledTabIDs.isDisjoint(with: departingTabs)
+        batchingOwnedSubagentSidebarFlags = true
+        if runFlagsChanged { tabsWithActiveAgentRun.subtract(departingTabs) }
+        if controlFlagsChanged { mcpControlledTabIDs.subtract(departingTabs) }
+        batchingOwnedSubagentSidebarFlags = false
+
+        var failures = Set<UUID>()
+        var removedTabs = Set<UUID>()
+        var retireProviders: [@MainActor () async -> Void] = []
+        let retiringHost = runtimeHost
+        for (session, id, binding) in bindings {
+            let tabID = session.tabID
+            let isCurrent = {
+                self.sessions[tabID] === session && session.activeAgentSessionID == id && binding.matches(session)
+            }
+            guard isCurrent() else { failures.insert(id)
+                continue
+            }
+            await cleanUpDeletedSessionRuntime(session, localOnlyWhileCurrent: isCurrent)
+            guard isCurrent() else { failures.insert(id)
+                continue
+            }
+            let runID = session.runID
+            retireProviders.append(retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride))
+            if let runID, retiringHost.route.identity.kind == .legacyWindow {
+                await retiringHost.cleanupRunRouting(.legacyWindow(runID: runID), reason: "agent_manage.cleanup_subagents")
+            }
+            guard isCurrent() else { failures.insert(id)
+                continue
+            }
+            removePendingUIRefresh(for: tabID)
+            if activeSessionLoadInProgressTabID == tabID { activeSessionLoadInProgressTabID = nil }
+            sessions.removeValue(forKey: tabID)
+            removedTabs.insert(tabID)
+        }
+        if workspaceManager?.activeWorkspaceID == workspaceID || lastKnownWorkspaceSnapshot?.id == workspaceID {
+            for id in sessionIDs {
+                await releaseSessionWorktreeOwnership(sessionID: id)
+            }
+        }
+        // Each closure owns detached instances, not the current tab binding. Do not add one
+        // controller shutdown interval per deleted session to the receipt latency.
+        await withTaskGroup(of: Void.self) { group in
+            for retire in retireProviders {
+                group.addTask { await retire() }
+            }
+        }
+        let workspaceReferences = workspaceReferenceIDs.subtracting(failures)
+        if !workspaceReferences.isEmpty {
+            let unsettled = await workspaceManager?.settleDeletedAgentSessionReferences(workspaceReferences, workspaceID: workspaceID)
+            failures.formUnion(unsettled ?? workspaceReferences)
+        }
+        if var snapshot = lastKnownWorkspaceSnapshot, snapshot.id == workspaceID {
+            let settled = sessionIDs.subtracting(failures)
+            for index in snapshot.composeTabs.indices where snapshot.composeTabs[index].activeAgentSessionID.map(settled.contains) == true {
+                snapshot.composeTabs[index].activeAgentSessionID = nil
+            }
+            for index in snapshot.stashedTabs.indices where snapshot.stashedTabs[index].tab.activeAgentSessionID.map(settled.contains) == true {
+                snapshot.stashedTabs[index].tab.activeAgentSessionID = nil
+            }
+            lastKnownWorkspaceSnapshot = snapshot
+        }
+        let runtimeChanged = !removedTabs.isEmpty || runFlagsChanged || controlFlagsChanged
+        if sessionIndexStore.sessionIndexOwner?.workspaceID == workspaceID,
+           sessionIndexStore.applyLocalRemovals(sessionIDs: sessionIDs)
+        {
+            // The index delegate publishes the already settled flag and index state.
+        } else if runtimeChanged {
+            syncSidebarUIState(refresh: true, reason: .sessionIndex)
+        }
+        if runtimeChanged { syncComposerUIState() }
+        return failures
     }
 
     @discardableResult

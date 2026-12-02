@@ -1538,14 +1538,26 @@ final class AgentSessionMCPRuntime {
         return delegated
     }
 
-    /// Detach this exact receipt synchronously. All suspension below names only resources
-    /// owned by that receipt, never the session-ID occupant found after an actor hop.
     @discardableResult
     func deactivateControlContext(
         session: AgentTabSession, expectedContext: AgentMCPControlContext,
         approvalStore: ApplyEditsApprovalStore, cleanupRegistration: Bool,
-        requireInactive: Bool = false
+        requireInactive: Bool = false, publishChanges: Bool = true
     ) async -> Bool {
+        guard let settle = detachControlContext(
+            session: session, expectedContext: expectedContext, approvalStore: approvalStore,
+            cleanupRegistration: cleanupRegistration, requireInactive: requireInactive, publishChanges: publishChanges
+        ) else { return false }
+        return await settle()
+    }
+
+    /// Detach while the exact runtime still owns the tab. The returned work may run after
+    /// removal because it names only the original override and registration.
+    func detachControlContext(
+        session: AgentTabSession, expectedContext: AgentMCPControlContext,
+        approvalStore: ApplyEditsApprovalStore, cleanupRegistration: Bool,
+        requireInactive: Bool, publishChanges: Bool
+    ) -> (@MainActor () async -> Bool)? {
         guard let scope, scope.sessions[session.tabID] === session,
               session.mcpControlContext == expectedContext,
               // Local ambiguity remains a veto. Across scopes, use structural installation
@@ -1553,7 +1565,7 @@ final class AgentSessionMCPRuntime {
               // receipt remove the actual holder's registration or approval override.
               scope.sessions.values.count(where: { $0.mcpControlContext?.sessionID == expectedContext.sessionID }) == 1,
               !scope.hasOtherControlResourceHolder(expectedContext, excluding: session),
-              !requireInactive || !session.runState.isActive else { return false }
+              !requireInactive || !session.runState.isActive else { return nil }
         mcpRemoveAgentRunOracleReviewContexts(sessionID: expectedContext.sessionID)
         codexCoordinator?.handleMCPControlReset(
             for: session, reason: "Codex queued follow-up was cancelled because MCP control was deactivated."
@@ -1570,20 +1582,24 @@ final class AgentSessionMCPRuntime {
         }
         session.mcpControlContext = nil
         session.permissionProfile = .userConfigured
-        scope.presentation.mcpControlChanged(session, controlled: false)
-        scope.presentation.permissionsChanged(session)
-        #if DEBUG
-            await test_afterMCPControlDetached?(session)
-        #endif
-        if let receipt = expectedContext.autoEditOverride {
-            await approvalStore.releaseAutoEditOverride(receipt)
+        if publishChanges {
+            scope.presentation.mcpControlChanged(session, controlled: false)
+            scope.presentation.permissionsChanged(session)
         }
-        await AgentRunSessionStore.removeCancellationHandler(registration: expectedContext.registration)
-        if cleanupRegistration { await AgentRunSessionStore.cleanup(registration: expectedContext.registration) }
-        return scope.sessions[session.tabID] === session
-            && session.mcpControlActivationGeneration == generation
-            && session.mcpControlContext == nil
-            && !session.runState.isActive
+        return {
+            #if DEBUG
+                await self.test_afterMCPControlDetached?(session)
+            #endif
+            if let receipt = expectedContext.autoEditOverride {
+                await approvalStore.releaseAutoEditOverride(receipt)
+            }
+            await AgentRunSessionStore.removeCancellationHandler(registration: expectedContext.registration)
+            if cleanupRegistration { await AgentRunSessionStore.cleanup(registration: expectedContext.registration) }
+            return scope.sessions[session.tabID] === session
+                && session.mcpControlActivationGeneration == generation
+                && session.mcpControlContext == nil
+                && !session.runState.isActive
+        }
     }
 
     func mcpRemoveAgentRunOracleReviewContexts(sessionID: UUID) {

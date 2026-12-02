@@ -73,6 +73,8 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         defer { scope.presentation.detach(attachment) }
         guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command, awaitsExecutor: true) else { return XCTFail("Expected claim") }
         XCTAssertTrue(published)
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertTrue(session.blocksOwnedSubagentCleanup, "A claimed composer start is already live before provider admission")
         let fence = try XCTUnwrap(claim.cancellation.pendingStartFence(for: session))
         XCTAssertTrue(claim.cancellation.withdraw(on: session))
         XCTAssertFalse(fence.permitsStart(of: session))
@@ -82,6 +84,7 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         XCTAssertNil(session.lastTerminalCommitRevision)
         XCTAssertNil(session.activeComposerSubmitAttempt)
         XCTAssertNil(session.composerStartCancellation)
+        XCTAssertFalse(session.blocksOwnedSubagentCleanup)
     }
 
     func testLifecycleMutationClaimIsNotAnAdvertisedPendingInput() throws {

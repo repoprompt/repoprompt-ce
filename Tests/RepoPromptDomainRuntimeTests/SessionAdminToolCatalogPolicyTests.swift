@@ -8,6 +8,50 @@ import XCTest
 final class SessionAdminToolCatalogPolicyTests: XCTestCase {
     private let toolName = MCPWindowToolName.sessionAdmin
 
+    func testCleanupSubagentsHasDistinctNormalizedOperationIdentity() throws {
+        let toolName = MCPWindowToolName.agentManage
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
+        let properties = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+        XCTAssertTrue(properties["op"]?.objectValue?["enum"]?.arrayValue?.contains(.string("cleanup_subagents")) == true)
+        XCTAssertEqual(properties["action"]?.objectValue?["enum"], .array([.string("delete"), .string("archive")]))
+        XCTAssertTrue(definition.description.contains("- `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100)."))
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value(" CLEANUP_SUBAGENTS ")).normalizedOperation,
+            "cleanup_subagents"
+        )
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value("cleanup_sessions")).normalizedOperation,
+            "cleanup_sessions"
+        )
+    }
+
+    func testCleanupSubagentsAdvertisementRequiresAnActiveSupportingRoute() async throws {
+        let runtime = try await makeRuntime()
+        let name = MCPWindowToolName.agentManage
+        _ = try await runtime.toolRegistry.register(
+            registrationID: MCPDomainToolRegistrationID(), scope: .window(id: 1), bindings: [try binding(toolName: name)]
+        )
+        let policy = MCPDomainClientPolicySnapshot(
+            restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: false
+        )
+        let restricted = MCPRouteToolSupport.restricted(
+            supportedToolNames: [name], projections: [name: .init(operations: ["list_agents", "list_workflows"], allowedParameters: ["op", "roles_only"])]
+        )
+        for (active, support, offersCleanup) in [(true, MCPRouteToolSupport.unrestricted, true), (false, .unrestricted, false), (true, restricted, false)] {
+            let catalog = await runtime.domainHost.advertisedCatalog(.init(
+                isGloballyEnabled: true, disabledToolNames: [], policy: policy, routeToolSupport: support, hasActiveAgentRoute: active
+            ))
+            let definition = try XCTUnwrap(catalog.definitions.first { $0.name == name })
+            let fields = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+            let operations = try XCTUnwrap(fields["op"]?.objectValue?["enum"]?.arrayValue)
+            XCTAssertEqual(operations.contains(.string("cleanup_subagents")), offersCleanup)
+            XCTAssertEqual(fields["action"] != nil, offersCleanup)
+            XCTAssertEqual(definition.description.contains("cleanup_subagents"), offersCleanup)
+            XCTAssertEqual(operations.contains(.string("cleanup_sessions")), support == .unrestricted)
+            XCTAssertTrue(operations.contains(.string("list_workflows")))
+        }
+    }
+
     // MARK: - Canonical entry
 
     func testCanonicalEntryFollowsAgentSessionLinkWithItsOwnCapability() throws {
