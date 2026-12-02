@@ -46,7 +46,7 @@ extension RepoPromptWorkflowPrompts {
     }
 
     static func rpRefactorAgent(includeSessionCleanupGuidance: Bool) -> String {
-        rpRefactor(variant: .agent, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+        rpRefactor(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
     /// Agent variant of rp-investigate - no Phase 0, uses ask_oracle.
@@ -55,7 +55,7 @@ extension RepoPromptWorkflowPrompts {
     }
 
     static func rpInvestigateAgent(includeSessionCleanupGuidance: Bool) -> String {
-        rpInvestigate(variant: .agent, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+        rpInvestigate(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
     /// Agent variant of rp-deep-plan - no Phase 0, uses ask_user / ask_oracle / agent_run.
@@ -64,7 +64,7 @@ extension RepoPromptWorkflowPrompts {
     }
 
     static func rpDeepPlanAgent(includeSessionCleanupGuidance: Bool) -> String {
-        rpDeepPlan(variant: .agent, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+        rpDeepPlan(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
     /// Agent variant of rp-oracle-export - no Phase 0.
@@ -78,7 +78,7 @@ extension RepoPromptWorkflowPrompts {
     }
 
     static func rpOrchestrateAgent(includeSessionCleanupGuidance: Bool) -> String {
-        rpOrchestrate(variant: .agent, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+        rpOrchestrate(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 
     /// Agent variant of rp-optimize - no Phase 0, uses ask_oracle and agent_run for dispatch.
@@ -87,6 +87,6 @@ extension RepoPromptWorkflowPrompts {
     }
 
     static func rpOptimizeAgent(includeSessionCleanupGuidance: Bool) -> String {
-        rpOptimize(variant: .agent, includeSessionCleanupGuidance: includeSessionCleanupGuidance)
+        rpOptimize(variant: .agent, housekeeping: .init(enabled: includeSessionCleanupGuidance))
     }
 }

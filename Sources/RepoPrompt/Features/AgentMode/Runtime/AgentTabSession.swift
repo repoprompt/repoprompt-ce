@@ -642,6 +642,10 @@ final class AgentTabSession: ObservableObject {
     var applyEditsApprovalSubscriptionID: UUID?
     var applyEditsApprovalSubscriptionTask: Task<Void, Never>?
     var worktreeMergeReviewWait: AgentWorktreeMergeReviewWait?
+    var workflowSessionPolicy: AgentWorkflowAvailability.SessionPolicy {
+        .init(taskLabelKind: mcpControlContext?.taskLabelKind, isParented: parentSessionID != nil, isMCPControlled: mcpControlContext != nil)
+    }
+
     /// External MCP control attachment. Its presence and effective task label determine whether this
     /// exact session may act as an oversight observer.
     var mcpControlContext: AgentMCPControlContext? {

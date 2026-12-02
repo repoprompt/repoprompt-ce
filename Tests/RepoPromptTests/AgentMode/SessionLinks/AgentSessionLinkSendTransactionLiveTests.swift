@@ -911,6 +911,41 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
 
     // MARK: - Races and refusals
 
+    func testWorkflowWithdrawalBeforeRowAndDuringSave() async throws {
+        let tools = ToolAvailabilityStore.shared
+        let wasEnabled = tools.isEnabled("git")
+        await tools.toggle("git", enabled: true)
+        addTeardownBlock { await tools.toggle("git", enabled: wasEnabled) }
+        for duringSave in [false, true] {
+            let fixture = try makeFixture()
+            await tools.toggle("git", enabled: true)
+            let request = makeRequest(workflow: AgentWorkflow.review.definition)
+            if duringSave {
+                let persistence = fixture.viewModel.runtimeHost.scope.persistence
+                let saver = persistence.saver
+                persistence.saver = { payload, workspace, count in
+                    let url = try await saver(payload, workspace, count)
+                    await tools.toggle("git", enabled: false)
+                    return url
+                }
+            }
+            let result = await send(fixture, request: request, commit: {
+                if !duringSave { await tools.toggle("git", enabled: false) }
+                return .committed
+            })
+            if duringSave {
+                guard case let .delivered(delivery) = result else { return XCTFail("Expected a durable receipt, got \(result)") }
+                XCTAssertEqual(delivery.deliveryState, .persisted)
+                XCTAssertTrue(fixture.events.savedItemsContainAttributedRow(id: delivery.targetItemID))
+            } else {
+                XCTAssertEqual(result, .blocked(.workflowUnavailable))
+                XCTAssertTrue(fixture.session.items.isEmpty)
+            }
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+            XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
+        }
+    }
+
     func testLosingTheLocalComposerClaimRefusesWithoutMutating() async throws {
         let fixture = try makeFixture()
         let target = try XCTUnwrap(

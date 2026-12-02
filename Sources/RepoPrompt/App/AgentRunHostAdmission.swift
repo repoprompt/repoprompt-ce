@@ -76,6 +76,10 @@ struct AgentRunHostAdmission {
             == rootLease.snapshot.document.metadata.canonicalLoadableRepoPathSet
     }
 
+    #if DEBUG
+        static var test_didRequestStartRouting: (() -> Void)?
+    #endif
+
     func resolveStartSelection(
         arguments: [String: Value], resolvedTabID: UUID?, message: String
     ) async throws -> AgentRunMCPToolService.StartSelection {
@@ -90,7 +94,10 @@ struct AgentRunHostAdmission {
             availability: { activation.modelAvailability ?? initialAvailability },
             usageBalancingEnabled: { host.modelRouterSettingsStore.modelRouterConfiguration().usageBalancing.enabled }
         ) { task, baseline, allowUsageBalance in
-            try await routeSubagentTargetIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
+            #if DEBUG
+                Self.test_didRequestStartRouting?()
+            #endif
+            return try await routeSubagentTargetIfEnabled(task: task, baseline: baseline, allowUsageBalance: allowUsageBalance)
         }
         try await requireCurrent()
         return selection

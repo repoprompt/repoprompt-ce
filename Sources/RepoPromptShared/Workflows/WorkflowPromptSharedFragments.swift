@@ -301,15 +301,13 @@ rpce-cli -w <window_id> -e 'call file_actions {"action":"delete","path":"/absolu
 	static func sharedSessionCleanupSection(
 		variant: WorkflowPromptVariant,
 		heading: String,
-		includeSessionCleanupGuidance: Bool,
+		housekeeping: Housekeeping,
 		includeStrayPlanExportCleanup: Bool = false
 	) -> String {
-		guard includeSessionCleanupGuidance else { return "" }
-		var blocks: [String] = [
-			sharedAgentReliabilityGuardrails(),
-			sharedSessionCleanupHint(variant: variant),
-		]
-		if includeStrayPlanExportCleanup {
+		guard housekeeping.includesSessionCleanup || (includeStrayPlanExportCleanup && housekeeping.includesFileCleanup) else { return "" }
+		var blocks = [sharedAgentReliabilityGuardrails()]
+		if housekeeping.includesSessionCleanup { blocks.append(sharedSessionCleanupHint(variant: variant)) }
+		if includeStrayPlanExportCleanup && housekeeping.includesFileCleanup {
 			blocks.append(sharedStrayPlanExportCleanupHint(variant: variant))
 		}
 		return """

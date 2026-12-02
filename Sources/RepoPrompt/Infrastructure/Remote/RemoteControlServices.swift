@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 
 // MARK: - Typed remote service boundary
@@ -682,7 +683,7 @@ final class DesktopRemoteCatalogService: WorkflowCatalogService {
     func remoteCatalog() async -> RemoteCatalogRecord {
         let store = AgentWorkflowStore.shared
         let workflows = Self.workflowDescriptors(
-            workflows: store.allWorkflows,
+            workflows: store.allWorkflows.filter { AgentWorkflowAvailability.current($0) == .available },
             featuredWorkflowIDs: store.featuredWorkflowIDs
         )
 

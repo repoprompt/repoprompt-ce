@@ -562,6 +562,16 @@ final class MCPHostRouteResources {
         return registration.handle
     }
 
+    var catalogRouteToolSupport: MCPRouteToolSupport? {
+        catalog?.routeToolSupport
+    }
+
+    func activeRouteToolSupport() async -> MCPRouteToolSupport {
+        guard !isClosing, let handle = catalogHandle, await domainRuntime.toolRegistry.isActive(handle),
+              !isClosing, catalogHandle == handle else { return .none }
+        return catalogRouteToolSupport ?? .none
+    }
+
     func hasActiveCatalog() async -> Bool {
         guard let handle = catalogHandle else { return false }
         return await domainRuntime.toolRegistry.isActive(handle)

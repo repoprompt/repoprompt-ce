@@ -7,7 +7,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpOrchestrate = rpOrchestrate(variant: .mcp)
 
 	/// Generate rp-orchestrate for a specific variant.
-	static func rpOrchestrate(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOrchestrate(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix: String
 		let title: String
 		switch variant {
@@ -24,15 +24,15 @@ extension RepoPromptWorkflowPrompts {
 
 Raw request: $ARGUMENTS
 
-\(variant.preamble)\(rpOrchestrateCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpOrchestrateCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
 	/// Core orchestration workflow content.
-	static func rpOrchestrateCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpOrchestrateCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let isAgent = variant == .agent
-		let cleanupQuickReferenceRow = includeSessionCleanupGuidance
+		let cleanupQuickReferenceRow = housekeeping.includesSessionCleanup
 			? "| Dismiss a completed session | `agent_manage op=cleanup_sessions session_ids=[\"...\"]` |\n"
 			: ""
 
@@ -105,7 +105,7 @@ Explore agents are cheap — spawn multiple in parallel for different areas, but
 
 Once you have a plan — whether generated via builder or provided by the user — you'll want sub-agents to see it. Use `export_response:true` to write any generated plan to a shareable file. This works on:
 - **`context_builder`** (with `response_type: "plan"`, `"question"`, or `"review"`) — exports the generated response
-- **\(isAgent ? "`ask_oracle`" : "`oracle_send`")** — exports any oracle response, including follow-ups to a context_builder chat
+- **\(isAgent ? "`ask_oracle`" : "`oracle_send`")** (when available) — exports any oracle response, including follow-ups to a context_builder chat
 
 For user-provided plan files, you already have a path — just reference it in dispatch briefs.
 
@@ -286,7 +286,7 @@ When questions arise during coordination, reason through them yourself. If you'r
 
 \(sharedParallelDispatchBlock(variant: variant, defaultRole: "pair"))
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance, includeStrayPlanExportCleanup: true))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping, includeStrayPlanExportCleanup: true))
 ---
 
 ## Phase 4: Monitor and Verify

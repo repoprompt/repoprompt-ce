@@ -1,12 +1,10 @@
 import Foundation
 import MCP
+import RepoPromptShared
 
-enum ContextBuilderResponseType: String {
-    case plan
-    case question
-    case review
-    case clarify
+typealias ContextBuilderResponseType = RepoPromptContextBuilderResponseType
 
+extension ContextBuilderResponseType {
     static func parse(from value: Value?) throws -> ContextBuilderResponseType? {
         guard let raw = value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty else { return nil }
