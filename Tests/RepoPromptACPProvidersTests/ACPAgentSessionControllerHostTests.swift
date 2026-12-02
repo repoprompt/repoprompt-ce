@@ -157,7 +157,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 do {
                     try await first.value
                     XCTFail("No response was sent for the earlier prompt")
-                } catch is ACPAgentSessionController.SupersededPromptFailure {}
+                } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {}
             } else {
                 try await first.value
             }

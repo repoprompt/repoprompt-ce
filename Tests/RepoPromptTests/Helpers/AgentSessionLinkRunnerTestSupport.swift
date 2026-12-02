@@ -753,6 +753,8 @@ enum AgentSessionLinkACPServerScript {
     /// - `ACP_PROMPT_ERROR` (JSON-RPC error object): returned instead of a result for a process's
     ///   `ACP_PROMPT_ERROR_AT`-th `session/prompt` (default the first), once per script directory,
     ///   after its prompt is logged.
+    /// - `ACP_OVERLAP_FIRST_PROMPT` (`hold` or `reject`): keep the first prompt in flight without
+    ///   blocking reads. `reject` replies with an error for it when the second prompt arrives.
     static func write(to directory: URL) throws -> URL {
         let scriptURL = directory.appendingPathComponent("monitor_acp_server.py")
         let script = #"""
@@ -768,6 +770,8 @@ enum AgentSessionLinkACPServerScript {
         current_thinking = "high"
         current_mode = "ask"
         prompt_count = 0
+        overlap_first = os.environ.get("ACP_OVERLAP_FIRST_PROMPT")
+        first_prompt_id = None
 
         def trace(direction, payload):
             path = os.environ.get("ACP_RPC_LOG")
@@ -907,6 +911,11 @@ enum AgentSessionLinkACPServerScript {
                     with open(prompt_log, "a") as log:
                         log.write(json.dumps(params.get("prompt")) + "\n")
                 prompt_count += 1
+                if overlap_first and prompt_count == 1:
+                    first_prompt_id = request.get("id")
+                    continue
+                if overlap_first == "reject" and prompt_count == 2:
+                    respond_error(first_prompt_id, "original prompt rejected")
                 error_sent = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompt-error-sent")
                 if (os.environ.get("ACP_PROMPT_ERROR") and not os.path.exists(error_sent)
                         and prompt_count == int(os.environ.get("ACP_PROMPT_ERROR_AT", "1"))):

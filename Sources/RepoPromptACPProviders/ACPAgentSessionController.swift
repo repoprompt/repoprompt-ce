@@ -859,8 +859,10 @@ package actor ACPAgentSessionController {
 
     package struct PromptTextBudgetExceeded: Error {}
 
-    package struct SupersededPromptFailure: Error {
-        package let underlying: Error?
+    package enum SupersededPromptFailure: Error {
+        /// The previous prompt was written, and ACP replied to the overlapping successor.
+        case acknowledgedSuccessor
+        case unsettled(underlying: Error?)
     }
 
     package nonisolated var steersWithoutCancellingPrompt: Bool {
@@ -1052,9 +1054,9 @@ package actor ACPAgentSessionController {
             if error is SupersededPromptFailure { throw error }
             if !ownsPrompt, steersWithoutCancellingPrompt {
                 if !wasSuperseded { throw error }
-                throw SupersededPromptFailure(underlying: error)
+                throw SupersededPromptFailure.unsettled(underlying: error)
             }
-            retireSupersededPromptRequest()
+            retireSupersededPromptRequest(with: .unsettled(underlying: nil))
             // Latched when the response arrived; only the preserved branch below sets it again.
             lastPromptFailurePreservedSession = false
             // Local admission refused before construction or transport; the connection is intact.
@@ -1126,7 +1128,7 @@ package actor ACPAgentSessionController {
             #endif
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
-        retireSupersededPromptRequest()
+        retireSupersededPromptRequest(with: .acknowledgedSuccessor)
         emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
         emitTerminal(
             state: terminalState(for: stopReason),
@@ -1951,7 +1953,7 @@ package actor ACPAgentSessionController {
         }
     }
 
-    private func retireSupersededPromptRequest() {
+    private func retireSupersededPromptRequest(with disposition: SupersededPromptFailure) {
         // A live provider may never settle the earlier prompt. Release its caller at
         // the successor's terminal, but still recognize a late reply by its exact RPC ID.
         guard let key = supersededPromptRequestKey else { return }
@@ -1959,7 +1961,7 @@ package actor ACPAgentSessionController {
         guard let request = pendingRequests.removeValue(forKey: key) else { return }
         retiredPromptRequestKeys.insert(key)
         request.timeoutTask?.cancel()
-        request.continuation.resume(throwing: SupersededPromptFailure(underlying: nil))
+        request.continuation.resume(throwing: disposition)
     }
 
     private func settlePromptTurn(_ turnID: UUID, result: Result<Void, Error>) {
@@ -2819,7 +2821,8 @@ package actor ACPAgentSessionController {
         if steersWithoutCancellingPrompt {
             if dispatch.overlaps {
                 try Task.checkCancellation()
-                guard let activePromptRequestKey, let activePromptTurnID,
+                guard let activePromptRequestKey, pendingRequests[activePromptRequestKey] != nil,
+                      let activePromptTurnID,
                       state == .promptRunning, supersededPromptTurnID == nil
                 else {
                     throw ControllerError.invalidState(expected: "pending Antigravity prompt", actual: state)

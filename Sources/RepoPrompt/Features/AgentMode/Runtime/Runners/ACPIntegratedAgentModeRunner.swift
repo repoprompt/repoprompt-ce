@@ -1639,9 +1639,13 @@ final class ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
-            try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            do {
+                try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
+            }
+            // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
-            // A non-throwing `controller.prompt` return is ACP's acceptance signal.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
             let identity = await controller.currentProviderSessionIdentity()
@@ -1678,7 +1682,7 @@ final class ACPIntegratedAgentModeRunner {
             log("controller.prompt failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
             let outcome = await consumeTask.value
             if error is ACPAgentSessionController.SupersededPromptFailure {
-                return outcome
+                return await retainingPreservedSession(outcome, controller: controller, agentKind: runRequest.agentKind)
             }
             return await retainingPreservedSession(
                 .failed(errorText: promptFailureErrorText(outcome: outcome, fallback: normalizedText)),
