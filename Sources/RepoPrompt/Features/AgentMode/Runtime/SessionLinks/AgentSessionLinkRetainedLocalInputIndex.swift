@@ -7,6 +7,10 @@ struct AgentSessionLinkRetainedLocalInputIndex {
     static let capacity = 16
     static let maximumCharacters = 600
 
+    private static func isEligibleUserInput(origin: AgentUserInputOrigin?, attribution: AgentCrossSessionAttribution?) -> Bool {
+        origin == .localComposer && attribution == nil
+    }
+
     struct Content: Hashable {
         let text: String?
         let excerptStart: String
@@ -19,9 +23,13 @@ struct AgentSessionLinkRetainedLocalInputIndex {
         let escapedBody: String
 
         static func project(_ item: AgentChatItem) -> Content? {
-            guard item.kind == .user, item.userInputOrigin == .localComposer,
-                  item.crossSessionAttribution == nil else { return nil }
-            let narrative = AgentSessionLinkTranscriptSanitizer.sanitizedNarrative(item.text)
+            guard item.kind == .user,
+                  isEligibleUserInput(origin: item.userInputOrigin, attribution: item.crossSessionAttribution) else { return nil }
+            return projectEligibleText(item.text)
+        }
+
+        fileprivate static func projectEligibleText(_ text: String) -> Content {
+            let narrative = AgentSessionLinkTranscriptSanitizer.sanitizedNarrative(text)
             let safe = AgentSessionLinkMessageEnvelope.sanitizedBody(narrative.boundedText)
             let fullCount = narrative.fullCharacterCount
             let truncated = narrative.wasByteCapped || fullCount > maximumCharacters
@@ -85,13 +93,55 @@ struct AgentSessionLinkRetainedLocalInputIndex {
         var trackedRows: [UUID: Content] = [:]
         var totalCount: UInt64 = 0
         var rows: [Row] = []
+    }
 
-        mutating func append(_ item: AgentChatItem) {
-            guard let content = Content.project(item) else { return }
-            if trackedIDs.contains(item.id) { trackedRows[item.id] = content }
+    /// Collects a complete seed for either install mode, without redacting rows that neither can use.
+    struct SeedBuilder {
+        private struct Candidate {
+            let itemID: UUID
+            let timestamp: Date
+            let text: String
+            let ordinal: UInt64
+        }
+
+        private let trackedIDs: Set<UUID>
+        private var tracked: [UUID: Candidate] = [:]
+        private var suffix: [Candidate] = []
+        private var totalCount: UInt64 = 0
+
+        init(trackedIDs: Set<UUID>) {
+            self.trackedIDs = trackedIDs
+        }
+
+        mutating func append(_ request: AgentTranscriptRequestAnchor) {
+            guard isEligibleUserInput(origin: request.userInputOrigin, attribution: request.crossSessionAttribution) else { return }
             totalCount += 1
-            rows.append(Row(itemID: item.id, timestamp: item.timestamp, content: content))
-            if rows.count > capacity { rows.removeFirst() }
+            let candidate = Candidate(itemID: request.id, timestamp: request.timestamp, text: request.text, ordinal: totalCount)
+            if trackedIDs.contains(request.id) {
+                tracked[request.id] = candidate
+            }
+            if suffix.count == capacity {
+                suffix.removeFirst()
+            }
+            suffix.append(candidate)
+        }
+
+        func makeSeed(recordProjectedBytes: ((Int) -> Void)? = nil) -> Seed {
+            func project(_ candidate: Candidate) -> Content {
+                recordProjectedBytes?(candidate.text.utf8.count)
+                return Content.projectEligibleText(candidate.text)
+            }
+
+            let rows = suffix.map { Seed.Row(itemID: $0.itemID, timestamp: $0.timestamp, content: project($0)) }
+            let droppedCount = totalCount - UInt64(rows.count)
+            let trackedRows = tracked.mapValues { candidate in
+                // IDs can repeat; reuse only the projection for this exact occurrence.
+                if candidate.ordinal > droppedCount {
+                    return rows[Int(candidate.ordinal - droppedCount - 1)].content
+                }
+                return project(candidate)
+            }
+            return Seed(trackedIDs: trackedIDs, trackedRows: trackedRows, totalCount: totalCount, rows: rows)
         }
     }
 

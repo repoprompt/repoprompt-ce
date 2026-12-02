@@ -900,6 +900,22 @@ func agentSessionLinkEvidenceBytes(_ value: Any) throws -> Data {
     return try JSONSerialization.data(withJSONObject: tree(value), options: [.sortedKeys])
 }
 
+extension AgentSessionLinkRetainedLocalInputIndex.Seed {
+    /// Eager reference for seed parity and fixtures that isolate installation from collection.
+    mutating func append(_ item: AgentChatItem) {
+        typealias Index = AgentSessionLinkRetainedLocalInputIndex
+        guard let content = Index.Content.project(item) else { return }
+        if trackedIDs.contains(item.id) {
+            trackedRows[item.id] = content
+        }
+        totalCount += 1
+        rows.append(Row(itemID: item.id, timestamp: item.timestamp, content: content))
+        if rows.count > Index.capacity {
+            rows.removeFirst()
+        }
+    }
+}
+
 /// Fake-only checks of retained provenance, isolated disclosure and the final release boundary.
 @MainActor
 final class AgentSessionLinkLocalInputTests: XCTestCase {
@@ -1953,6 +1969,69 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
         XCTAssertEqual(index.producedThrough - index.droppedThrough, 16)
     }
 
+    func testBoundedSeedPreservesEagerDisclosureAndBoundsSanitizerWork() {
+        let tail = String(repeating: "👩🏽‍💻x", count: 1000)
+        let secret = "synthetic-private-value"
+        let items = (0 ..< 300).map { offset in
+            AgentChatItem(
+                id: Self.id(offset == 20 ? 1 : offset == 299 ? 298 : offset),
+                timestamp: Self.at.addingTimeInterval(Double(offset)),
+                kind: .user,
+                text: offset == 297 ? " \n\t" : "Row \(offset) api_key=\(secret) <body> \(tail)",
+                sequenceIndex: offset,
+                userInputOrigin: .localComposer
+            )
+        }
+        var attributed = Self.user("Not local despite its stamp")
+        attributed.crossSessionAttribution = AgentCrossSessionAttribution(sourceSessionID: Self.id(1), sourceName: "Remote", linkID: Self.id(2))
+        let trackedIDs: Set<UUID> = [Self.id(1), Self.id(2), Self.id(298)]
+        let requests = items + [Self.user("Unknown origin", origin: nil), attributed]
+        var eager = Index.Seed(trackedIDs: trackedIDs)
+        var builder = Index.SeedBuilder(trackedIDs: trackedIDs)
+        for item in requests {
+            eager.append(item)
+            builder.append(AgentTranscriptRequestAnchor(from: item))
+        }
+        var projectedBytes: [Int] = []
+        let actual = builder.makeSeed(recordProjectedBytes: { projectedBytes.append($0) })
+
+        XCTAssertEqual(actual.totalCount, UInt64(items.count))
+        XCTAssertEqual(actual.totalCount, eager.totalCount)
+        XCTAssertEqual(actual.trackedRows, eager.trackedRows)
+        XCTAssertEqual(actual.rows.map(\.itemID), eager.rows.map(\.itemID))
+        XCTAssertEqual(actual.rows.map(\.timestamp), eager.rows.map(\.timestamp))
+        XCTAssertEqual(actual.rows.map(\.content), eager.rows.map(\.content))
+        XCTAssertNil(actual.rows.first(where: { $0.itemID == Self.id(297) })?.content.text)
+        XCTAssertTrue(actual.rows.allSatisfy { !$0.content.escapedBody.contains(secret) })
+        XCTAssertTrue(actual.trackedRows.values.allSatisfy { !$0.escapedBody.contains(secret) })
+        XCTAssertEqual(projectedBytes.count, Index.capacity + 2, "Only two tracked occurrences lie outside the suffix")
+        let eagerBytes = items.reduce(0) { $0 + $1.text.utf8.count }
+        XCTAssertLessThan(projectedBytes.reduce(0, +), eagerBytes / 10)
+
+        var baseline = Index()
+        baseline.invalidateStructure()
+        baseline.install(actual)
+        XCTAssertEqual(baseline.producedThrough, UInt64(items.count))
+        XCTAssertEqual(baseline.droppedThrough, UInt64(items.count - Index.capacity))
+        XCTAssertEqual(baseline.records.map(\.itemID), eager.rows.map(\.itemID))
+        XCTAssertEqual(baseline.records.map(\.content), eager.rows.map { Optional($0.content) })
+    }
+
+    func testShortSeedRetainsUntrackedContentForAnOrdinaryInstall() throws {
+        let input = Self.user(String(repeating: "👩🏽‍💻", count: 1000))
+        var builder = Index.SeedBuilder(trackedIDs: [])
+        builder.append(AgentTranscriptRequestAnchor(from: input))
+        var projectedBytes: [Int] = []
+        let seed = builder.makeSeed(recordProjectedBytes: { projectedBytes.append($0) })
+        XCTAssertEqual(projectedBytes, [input.text.utf8.count])
+
+        var index = Index()
+        index.settle(input, at: nil)
+        let before = try XCTUnwrap(index.snapshot)
+        index.install(seed)
+        XCTAssertEqual(index.snapshot, before)
+    }
+
     func testCanonicalOnlyEditAndDeletionReconcileTrackedRecordOutsideSeedSuffix() throws {
         var index = Index()
         let oldest = Self.user("Oldest source row", sequence: 0)
@@ -1965,22 +2044,23 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
         let epoch = index.epoch
         var edit = oldest
         edit.text = "Canonical-only edited row"
-        var seed = Index.Seed(trackedIDs: Set(index.records.map(\.itemID)))
-        seed.append(edit)
+        var builder = Index.SeedBuilder(trackedIDs: Set(index.records.map(\.itemID)))
+        builder.append(AgentTranscriptRequestAnchor(from: edit))
         for item in newer {
-            seed.append(item)
+            builder.append(AgentTranscriptRequestAnchor(from: item))
         }
+        let seed = builder.makeSeed()
         XCTAssertFalse(seed.rows.contains(where: { $0.itemID == oldest.id }))
         index.install(seed)
         let edited = try XCTUnwrap(index.records.last)
         XCTAssertEqual(edited.ordinal, captured.ordinal)
         XCTAssertNotEqual(edited.contentVersion, captured.contentVersion)
         XCTAssertEqual(edited.content?.text, edit.text)
-        var deletion = Index.Seed(trackedIDs: Set(index.records.map(\.itemID)))
+        var deletion = Index.SeedBuilder(trackedIDs: Set(index.records.map(\.itemID)))
         for item in newer {
-            deletion.append(item)
+            deletion.append(AgentTranscriptRequestAnchor(from: item))
         }
-        index.install(deletion)
+        index.install(deletion.makeSeed())
         XCTAssertNil(index.records.last?.content)
         XCTAssertEqual(index.epoch, epoch)
         XCTAssertEqual(index.producedThrough, 21, "canonical reconciliation is not a producer event")
