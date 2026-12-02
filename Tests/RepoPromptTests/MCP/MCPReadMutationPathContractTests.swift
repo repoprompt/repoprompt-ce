@@ -2981,13 +2981,23 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         let owner = try makeTemporaryDirectory(name: "Owner")
         try write("seed", to: owner.appendingPathComponent("reports/seed.txt"))
         let store = WorkspaceFileContextStore()
-        _ = try await store.loadRoot(path: peer.path)
+        let peerRoot = try await store.loadRoot(path: peer.path)
         let root = try await store.loadRoot(path: owner.path)
-        let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: owner)
+        let rootIDs: Set<UUID> = [peerRoot.id, root.id]
+        addTeardownBlock {
+            await store.setCreateFilePostDiskWriteHandlerForTesting(nil)
+            await store.unloadRoot(id: root.id)
+            await store.unloadRoot(id: peerRoot.id)
+        }
+        // This direct write uses the two manually loaded roots and needs no workspace activation.
+        let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: nil)
         let relativePath = "reports/export.md"
         let target = owner.appendingPathComponent(relativePath)
         let saved = peer.appendingPathComponent("saved.md")
         await store.setCreateFilePostDiskWriteHandlerForTesting { writtenRootID, _ in
+            let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(Set(visibleRoots.map(\.id)), rootIDs)
+            XCTAssertEqual(writtenRootID, root.id)
             // Drain accepted filesystem events before moving the regular file and reconciling its removal.
             await store.stopWatchingRoot(id: writtenRootID)
             let ingress = await store.publisherIngressDebugSnapshotForTesting(rootID: writtenRootID)
@@ -2999,8 +3009,8 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             // The replacement points outside the admitted root and cannot be cataloged there.
             try FileManager.default.createSymbolicLink(at: target, withDestinationURL: saved)
         }
-        addTeardownBlock { await store.setCreateFilePostDiskWriteHandlerForTesting(nil) }
-
+        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertEqual(Set(visibleRoots.map(\.id)), rootIDs)
         let destination = try await server.writePromptExportFile(path: relativePath, content: "export", mutationRootMappings: [])
         XCTAssertEqual(destination.rootID, root.id)
         XCTAssertEqual(destination.absolutePath, target.standardizedFileURL.path)
@@ -3302,7 +3312,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
     @MainActor
     private func makeInProcessMCPFileActionsServer(
         store: WorkspaceFileContextStore,
-        root: URL
+        root: URL?
     ) throws -> (server: MCPServerViewModel, connectionID: UUID) {
         let fileManager = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let keyManager = KeyManager(
@@ -3327,9 +3337,11 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             promptViewModel: prompt,
             performInitialWorkspaceActivation: false
         )
-        let workspace = WorkspaceModel(name: "Issue 859", repoPaths: [root.path])
-        workspaceManager.workspaces = [workspace]
-        workspaceManager.activeWorkspace = workspace
+        let workspace = root.map { WorkspaceModel(name: "Issue 859", repoPaths: [$0.path]) }
+        if let workspace {
+            workspaceManager.workspaces = [workspace]
+            workspaceManager.activeWorkspace = workspace
+        }
         let oracle = OracleViewModel(
             aiQueriesService: aiQueriesService,
             promptViewModel: prompt,
@@ -3355,6 +3367,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             }
         )
         let connectionID = UUID()
+        guard let workspace else { return (server, connectionID) }
         try server.bindTabForConnection(
             route: server.routeResources,
             connectionID: connectionID,
