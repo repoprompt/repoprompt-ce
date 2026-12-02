@@ -307,13 +307,13 @@ enum AgentSessionTranscriptBuilder {
                 performanceSnapshot.lastColdLoadProjectionBuildDurationMS = buildDurationMS
             }
         #endif
-        var localInputSeed = AgentSessionLinkRetainedLocalInputIndex.Seed(trackedIDs: trackedLocalInputIDs)
+        var localInputSeedBuilder = AgentSessionLinkRetainedLocalInputIndex.SeedBuilder(trackedIDs: trackedLocalInputIDs)
         let analytics = AgentTranscriptAnalyticsBuilder.build(
             from: sanitizedTranscript, selectedAgent: selectedAgent,
-            visitRequest: { localInputSeed.append($0) }
+            visitRequest: { localInputSeedBuilder.append($0) }
         )
         return AgentBuiltTranscriptPresentation(
-            localInputSeed: localInputSeed,
+            localInputSeed: localInputSeedBuilder.makeSeed(),
             transcript: sanitizedTranscript,
             baseProjection: baseProjection,
             fullProjection: fullProjection,
