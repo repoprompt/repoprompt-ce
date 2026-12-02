@@ -2609,12 +2609,19 @@ struct AgentModeChatDetailView: View {
             .id("pendingWorktreeMergeReview")
             .transition(.opacity)
         } else if let approval = runInteractionSnapshot.pendingApproval {
-            let command = agentModeVM.activeSession?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
+            let session = agentModeVM.activeSession
+            let command = session?.activeAgentSessionID.flatMap { try? agentModeVM.runtimeCommand(sessionID: $0) }
             let runtime = agentModeVM.interactionRuntime
+            let allowsRememberedDecision: Bool = if let session, session.permissionProfile != .mcpSafeDefaults,
+                                                    let decision = approval.rememberedDecision
+            {
+                AgentSessionInteractionRuntime.allowsApprovalDecision(decision, request: approval, session: session, rememberExplicitSessionApproval: true)
+            } else {
+                false
+            }
             AgentApprovalCard(
                 request: approval,
-                allowsRememberedDecision: agentModeVM.activeSession?.permissionProfile != .mcpSafeDefaults
-                    && agentModeVM.codexRememberedApprovalAllowed(for: currentTabID),
+                allowsRememberedDecision: allowsRememberedDecision,
                 onDecision: { decision in
                     guard let command else { return }
                     runtime.submitApprovalDecision(

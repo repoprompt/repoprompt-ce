@@ -3,6 +3,37 @@ import RepoPromptDomainRuntime
 
 @MainActor
 extension AgentSessionInteractionRuntime {
+    static func allowsApprovalAmendment(for request: AgentApprovalRequest, session: AgentTabSession) -> Bool {
+        guard request.supportsExecpolicyAmendment else { return false }
+        switch request.requestID {
+        case .codex:
+            return CodexAgentModeCoordinator.computerUseAllowsDecision(.acceptForSession, session: session)
+        case .claudeControl:
+            return false
+        case .acp:
+            return session.permissionProfile != .mcpSafeDefaults
+        }
+    }
+
+    static func allowsApprovalDecision(
+        _ decision: AgentApprovalDecision,
+        request: AgentApprovalRequest,
+        session: AgentTabSession,
+        rememberExplicitSessionApproval: Bool = false
+    ) -> Bool {
+        guard CodexAgentModeCoordinator.allowsApprovalDecision(decision, request: request, session: session) else { return false }
+        switch (request.requestID, decision) {
+        case (_, .acceptWithExecpolicyAmendment):
+            return allowsApprovalAmendment(for: request, session: session)
+        case (.claudeControl, .acceptForSession):
+            return rememberExplicitSessionApproval && session.permissionProfile != .mcpSafeDefaults && request.sessionApprovalScope == .toolSession
+        case (.acp, .acceptForSession):
+            return session.permissionProfile != .mcpSafeDefaults
+        default:
+            return true
+        }
+    }
+
     /// Consume consent synchronously from the captured writer. A true result acknowledges local
     /// consumption and tracked dispatch, not provider delivery. Each response carries its ingress
     /// receipt; the client refuses a replacement transport at the physical write.
@@ -15,25 +46,12 @@ extension AgentSessionInteractionRuntime {
     ) -> Bool {
         let session = command.writer.session
         guard command.writer.scope === scope, command.isCurrent,
-              let request = session.pendingApproval, request.id == requestID else { return false }
-        let usesSafeDefaults = session.permissionProfile == .mcpSafeDefaults
-        let providerDecision: AgentApprovalDecision = if usesSafeDefaults {
-            switch (request.requestID, decision) {
-            case (.claudeControl, .acceptForSession), (.claudeControl, .acceptWithExecpolicyAmendment),
-                 (.acp, .acceptForSession), (.acp, .acceptWithExecpolicyAmendment):
-                .accept
-            default:
-                decision
-            }
-        } else {
-            decision
-        }
-        guard providerDecision != .accept || request.supportsPlainApprove else { return false }
-        let rememberApproval = rememberExplicitSessionApproval && !usesSafeDefaults
+              let request = session.pendingApproval, request.id == requestID,
+              Self.allowsApprovalDecision(decision, request: request, session: session, rememberExplicitSessionApproval: rememberExplicitSessionApproval)
+        else { return false }
         switch request.requestID {
         case let .codex(receipt):
             guard let controller = session.codexController,
-                  CodexAgentModeCoordinator.allowsApprovalDecision(decision, request: request, session: session),
                   let result = CodexAgentModeCoordinator.buildApprovalResult(decision: decision, request: request) else { return false }
             session.pendingApproval = nil
             Self.reconcileInteractiveRunState(session)
@@ -48,14 +66,16 @@ extension AgentSessionInteractionRuntime {
             session.setRunningStatus("Thinking…", source: .transport)
             session.runState = .running
             performEffect(for: session) {
-                await controller.respondToPermissionRequest(id: providerRequestID, decision: providerDecision, rememberExplicitSessionApproval: rememberApproval)
+                let rememberApproval = rememberExplicitSessionApproval && session.permissionProfile != .mcpSafeDefaults
+                await controller.respondToPermissionRequest(id: providerRequestID, decision: decision, rememberExplicitSessionApproval: rememberApproval)
             }
         case let .acp(providerRequestID):
             let controller = session.acpController
             session.pendingApproval = nil
             if session.runState == .waitingForApproval { session.runState = .running }
             performEffect(for: session) {
-                await controller?.respondToPermissionRequest(id: providerRequestID, decision: providerDecision, rememberExplicitSessionApproval: rememberApproval)
+                let currentDecision = Self.allowsApprovalDecision(decision, request: request, session: session) ? decision : .cancel
+                await controller?.respondToPermissionRequest(id: providerRequestID, decision: currentDecision)
             }
         }
         scope?.presentation.makeRunHooks().requestUIRefresh(session, true)

@@ -368,6 +368,7 @@ final class AgentSessionRuntimeStore {
         let owners = scopes.values.compactMap(\.value).filter { $0.sessions[session.tabID] === session }
         guard !owners.isEmpty else {
             session.persistentSessionBindingDidChange = nil
+            session.permissionProfileDidChange = nil
             session.workspaceAdoptionPending = { false }
             return
         }
@@ -376,6 +377,12 @@ final class AgentSessionRuntimeStore {
         let references = owners.map { WeakScope(value: $0) }
         session.workspaceAdoptionPending = {
             references.contains { $0.value?.isAwaitingWorkspaceAdoption == true }
+        }
+        session.permissionProfileDidChange = { [weak session] in
+            guard let session else { return }
+            for reference in references {
+                reference.value?.executableHost?.applyPermissionProfileChange(to: session)
+            }
         }
         session.persistentSessionBindingDidChange = { [weak self, weak session] in
             guard let self, let session else { return }

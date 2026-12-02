@@ -795,7 +795,10 @@ final class ClaudeIntegratedAgentModeRunner {
                             && session.activeRunAttemptID == runAttemptID
                             && session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
                     }
-                    if await controller.autoApproveAdmittedPermissionRequest(id: receipt, isCurrent: isCurrent) {
+                    if await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { appliedMode in
+                        guard isCurrent() else { return .stale }
+                        return claudeCoordinator.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                    }) {
                         continue eventLoop
                     }
                     guard isCurrent() else { continue eventLoop }

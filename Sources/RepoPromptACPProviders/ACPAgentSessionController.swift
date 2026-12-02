@@ -204,7 +204,6 @@ package actor ACPAgentSessionController {
         let rpcID: JSONRPCID
         let options: [PermissionOption]
         let request: AgentApprovalRequest
-        let sessionToolKey: String?
     }
 
     private struct RequestResponse {
@@ -401,8 +400,10 @@ package actor ACPAgentSessionController {
     private var bufferedConfigOptionUpdates: [BufferedConfigOptionUpdate] = []
     private var suppressSessionLoadReplayUpdates = false
     private var fallbackResumeSessionIDForPromptClearing: String?
-    private var sessionAllowedToolKeys: Set<String> = []
     private var autoApproveAllToolPermissions: Bool
+    private let antigravityFullAccessAuthority = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+    private var antigravityPermissionChange: (id: UUID, modeID: String)?
+    private var configuredAntigravityPermissionModeID: String?
     private var expectedMCPRunID: UUID?
     private var registeredExpectedAgentPID: pid_t?
     #if DEBUG
@@ -523,7 +524,7 @@ package actor ACPAgentSessionController {
         }
     }
 
-    package func isCompatibleWith(request: ACPRunRequest) -> Bool {
+    package func isCompatibleWith(request: ACPRunRequest, forActiveSteering: Bool = false) -> Bool {
         guard let providerID = request.agentKind.acpProviderID,
               provider.providerID == providerID,
               normalizedWorkspacePath(runRequest.workspacePath) == normalizedWorkspacePath(request.workspacePath)
@@ -544,10 +545,11 @@ package actor ACPAgentSessionController {
         guard launchedPermissionMode == requestedPermissionMode else {
             return false
         }
-        if provider.providerID == .antigravity,
-           runRequest.autoApproveAllToolPermissions != request.autoApproveAllToolPermissions
-        {
-            return false
+        if provider.providerID == .antigravity {
+            if forActiveSteering {
+                return hasConfiguredAntigravityPermissionMode(request.sessionModeID, yolo: request.autoApproveAllToolPermissions)
+            }
+            return runRequest.autoApproveAllToolPermissions == request.autoApproveAllToolPermissions
         }
         if provider.providerID == .grokBuild {
             // Grok full access is a launch flag and "default" sends no model RPC, so a live
@@ -596,40 +598,98 @@ package actor ACPAgentSessionController {
         provider.providerID == .antigravity && launchConfiguration.arguments.contains(AntigravityACPAgentProvider.yoloLaunchArgument)
     }
 
-    package func applyAntigravityPermissionMode(_ modeID: String, yolo: Bool) async throws {
-        guard provider.providerID == .antigravity else { return }
-        let wasYolo = autoApproveAllToolPermissions
+    package nonisolated func updateAntigravityFullAccessAuthority(
+        _ permitsFullAccess: @escaping @Sendable () -> Bool, allowPrivilegeIncrease: Bool = true
+    ) {
+        antigravityFullAccessAuthority.withLock { authority in
+            if allowPrivilegeIncrease || authority?() == true {
+                authority = permitsFullAccess
+            } else {
+                authority = { false }
+            }
+        }
+    }
+
+    private var antigravityFullAccessIsCurrent: Bool {
+        antigravityFullAccessAuthority.withLock { $0?() ?? true }
+    }
+
+    package func hasConfiguredAntigravityPermissionMode(_ modeID: String?, yolo: Bool) -> Bool {
+        hasLiveProviderSession && antigravityPermissionChange == nil
+            && configuredAntigravityPermissionModeID == modeID
+            && autoApproveAllToolPermissions == yolo
+            && (yolo ? antigravityFullAccessIsCurrent : !antigravityLaunchedWithYolo)
+    }
+
+    package func applyAntigravityPermissionMode(
+        _ modeID: String,
+        yolo: Bool,
+        allowPrivilegeIncrease: Bool = true,
+        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+    ) async throws {
+        guard provider.providerID == .antigravity, await isCurrent?() != false,
+              !yolo || antigravityFullAccessIsCurrent,
+              state != .closing, state != .closed, state != .failed else { return }
+        try Task.checkCancellation()
+        let previousMode = configuredAntigravityPermissionModeID ?? runRequest.sessionModeID
+        if !allowPrivilegeIncrease {
+            if yolo, !autoApproveAllToolPermissions { return }
+            if modeID == "auto_edit", previousMode != "auto_edit", previousMode != "yolo",
+               !autoApproveAllToolPermissions, !antigravityLaunchedWithYolo { return }
+        }
+        // Startup and the live observer may both apply the same current mode as ACP opens.
+        let changeID = if let pending = antigravityPermissionChange, pending.modeID == modeID,
+                          autoApproveAllToolPermissions == yolo
+        {
+            pending.id
+        } else {
+            UUID()
+        }
+        antigravityPermissionChange = (changeID, modeID)
         setAutoApproveAllToolPermissions(yolo, resolvingPending: yolo)
         if !yolo, antigravityLaunchedWithYolo {
             // A mode RPC cannot remove an approval bypass baked into the process argv.
             await shutdown()
             return
         }
+        // Before the session opens, the runner will apply the latest complete permission mode.
+        guard hasLiveProviderSession else { return }
         do {
-            try await setSessionMode(modeID)
+            try await configurationMutationMutex.withLock { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await applyAntigravityPermissionModeSerialized(modeID, yolo: yolo, changeID: changeID, isCurrent: isCurrent)
+            }
         } catch {
-            // A rejected downgrade may leave the provider in its previous native mode.
-            if wasYolo, !yolo, !autoApproveAllToolPermissions { await shutdown() }
+            guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID else { return }
+            // An unconfirmed restrictive mode may leave the previous native permissions active.
+            if !yolo { await shutdown() }
             throw error
         }
     }
 
-    package func configureAntigravityPermissionModeForRun(_ modeID: String, capturedYolo: Bool) async throws {
-        try await configurationMutationMutex.withLock { [weak self] in
-            guard let self else { throw CancellationError() }
-            try await configureAntigravityPermissionModeSerialized(modeID, capturedYolo: capturedYolo)
+    private func applyAntigravityPermissionModeSerialized(
+        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@MainActor @Sendable () -> Bool)?
+    ) async throws {
+        guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID,
+              !yolo || antigravityFullAccessIsCurrent else { return }
+        try Task.checkCancellation()
+        if modeID == "default", sessionModeSnapshot == nil,
+           let configuredAntigravityPermissionModeID, configuredAntigravityPermissionModeID != "default"
+        {
+            throw ControllerError.requestFailed("Antigravity no longer advertises the permission mode selector.")
         }
-    }
-
-    private func configureAntigravityPermissionModeSerialized(_ modeID: String, capturedYolo: Bool) async throws {
-        // A live choice made during bootstrap supersedes this dispatch snapshot, including a late rejection.
-        guard provider.providerID == .antigravity, autoApproveAllToolPermissions == capturedYolo else { return }
         do {
             try await setSessionModeSerialized(modeID)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
-            guard autoApproveAllToolPermissions == capturedYolo else { return }
-            throw error
+            guard yolo, hasLiveProviderSession else { throw error }
+            // Explicit Full Access can still answer one-time permission requests without a native mode selector.
+            log("Antigravity native Yolo unavailable; using per-request Full Access: \(error.localizedDescription)")
         }
+        guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID else { return }
+        configuredAntigravityPermissionModeID = modeID
+        antigravityPermissionChange = nil
     }
 
     package func setAutoApproveAllToolPermissions(_ enabled: Bool, resolvingPending: Bool = false) {
@@ -755,7 +815,8 @@ package actor ACPAgentSessionController {
         logLaunchContract(command: resolvedCommand, workingDirectory: workingDirectory)
         diagnose(.info("Launching ACP command: \(launchDescription ?? resolvedCommand)"))
         if let permitsLaunch, await !permitsLaunch() { throw CancellationError() }
-        guard state == .launching, !Task.isCancelled else { throw CancellationError() }
+        guard state == .launching, !Task.isCancelled,
+              !antigravityLaunchedWithYolo || antigravityFullAccessIsCurrent else { throw CancellationError() }
         let spawned: SpawnedProcess
         do {
             spawned = try ProcessLauncher.spawn(
@@ -1729,8 +1790,7 @@ package actor ACPAgentSessionController {
 
     package func respondToPermissionRequest(
         id: String,
-        decision: AgentApprovalDecision,
-        rememberExplicitSessionApproval: Bool = false
+        decision: AgentApprovalDecision
     ) async {
         guard let pending = removePendingPermissionRequest(approvalID: id) else {
             return
@@ -1774,14 +1834,6 @@ package actor ACPAgentSessionController {
                 "id": pending.rpcID.jsonValue,
                 "result": result
             ])
-            if rememberExplicitSessionApproval, decision == .acceptForSession,
-               let key = pending.sessionToolKey,
-               !pending.options.contains(where: { normalizedPermissionOptionValue($0.kind) == "allow_always" }),
-               let optionID = sessionOneTimeAllowOptionID(for: pending.options),
-               optionID == preferredAllowOptionID(for: pending.options, sessionScoped: true)
-            {
-                sessionAllowedToolKeys.insert(key)
-            }
         } catch {
             let message = "Failed to submit ACP approval decision: \(error.localizedDescription)"
             emit(.stream(AIStreamResult(
@@ -1999,7 +2051,6 @@ package actor ACPAgentSessionController {
         }
         guard state != .closed else { return }
         state = .closing
-        sessionAllowedToolKeys.removeAll()
         // The original producer is retained before the first suspension. Cancellation of a
         // caller must not turn `.closing` into a false completion acknowledgement.
         let task = Task { await self.performShutdown() }
@@ -2519,10 +2570,14 @@ package actor ACPAgentSessionController {
 
         let plainAllowOptionID = preferredAllowOptionID(for: options, sessionScoped: false)
         let plainAllowOptions = options.filter { $0.optionID == plainAllowOptionID }
-        let sessionApprovalScope: AgentApprovalSessionScope? = if provider.providerID == .grokBuild {
+        let sessionApprovalScope: AgentApprovalSessionScope? = switch provider.providerID {
+        case .antigravity:
+            // ACP tool kinds and names describe an invocation; neither provides a reusable grant scope.
+            .oneTime
+        case .grokBuild:
             normalizedPermissionOptionValue(preferredAllowOptionID(for: options, sessionScoped: true)) == "allow-edits-session"
                 ? .editsSession : .oneTime
-        } else {
+        case .cursor, .devin, .openCode:
             nil
         }
         let approvalID = UUID().uuidString
@@ -2553,23 +2608,11 @@ package actor ACPAgentSessionController {
             )
         )
 
-        let permissionToolKind = (toolCall["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let sessionToolKey: String? = if provider.providerID != .antigravity || sessionID != self.sessionID {
-            nil
-        } else if let permissionToolKind, !permissionToolKind.isEmpty, permissionToolKind != "other" {
-            permissionToolKind
-        } else {
-            nil
-        }
-        let sessionAllowOptionID = sessionToolKey.flatMap {
-            sessionAllowedToolKeys.contains($0) ? sessionOneTimeAllowOptionID(for: options) : nil
-        }
-
         // Supported ACP contracts do not authenticate tool metadata as an invocation
         // of our injected RepoPrompt server. Names, titles, arguments, and `_meta`
         // (including Devin's cognition.ai/toolName) therefore require manual approval.
-        // Automatic selection requires explicit full access or a user grant for this tool.
-        if let optionID = fullAccessAutoApprovalOptionID(for: options) ?? sessionAllowOptionID {
+        // Automatic selection requires the user's explicit full-access setting.
+        if let optionID = fullAccessAutoApprovalOptionID(for: options) {
             do {
                 try sendPermissionSelectionResponse(id: id, optionID: optionID)
                 log("Auto-approved ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) option \(optionID)")
@@ -2582,8 +2625,7 @@ package actor ACPAgentSessionController {
         pendingPermissionRequests[id.storageKey] = PendingPermissionRequest(
             rpcID: id,
             options: options,
-            request: request,
-            sessionToolKey: sessionToolKey
+            request: request
         )
         permissionStorageKeyByApprovalID[approvalID] = id.storageKey
         emit(.approvalRequested(request))
@@ -3289,7 +3331,6 @@ package actor ACPAgentSessionController {
     }
 
     private func beginOpeningSessionConfiguration() {
-        sessionAllowedToolKeys.removeAll()
         clearAdvertisedCommands()
         discoveredSessionModels = nil
         sessionModelConfigOptionID = nil
@@ -4343,6 +4384,7 @@ package actor ACPAgentSessionController {
     /// `switch_*`/`plan_*` would collapse to submitting its `reject_once` (or an empty ID)
     /// for an accept decision — answering the opposite of what was decided.
     private func preferredAllowOptionID(for options: [PermissionOption], sessionScoped: Bool) -> String? {
+        if provider.providerID == .antigravity { return oneTimeAllowOptionID(for: options) }
         let filteredOptions = safePermissionOptionsForAutoSelection(options)
         // Devin is exact-ID only: broadening options (mode switches, persistent/global or
         // server-wide grants) are unreachable here, which is why the denylist needs no
@@ -4393,7 +4435,10 @@ package actor ACPAgentSessionController {
     }
 
     private func preferredRejectOptionID(for options: [PermissionOption]) -> String? {
-        optionID(for: options, preferences: [
+        if provider.providerID == .antigravity {
+            return host.permissionOneTimeReject(options: options.map { (optionID: $0.optionID, kind: $0.kind) })
+        }
+        return optionID(for: options, preferences: [
             .optionID("reject-once"),
             .optionID("reject_once"),
             .optionID("reject"),
@@ -4412,7 +4457,7 @@ package actor ACPAgentSessionController {
         ])
     }
 
-    private func sessionOneTimeAllowOptionID(for options: [PermissionOption]) -> String? {
+    private func oneTimeAllowOptionID(for options: [PermissionOption]) -> String? {
         host.permissionOneTimeAllow(
             options: options.map { (optionID: $0.optionID, kind: $0.kind) }, providerID: provider.providerID
         )
@@ -4421,11 +4466,13 @@ package actor ACPAgentSessionController {
     private func fullAccessAutoApprovalOptionID(for options: [PermissionOption]) -> String? {
         guard autoApproveAllToolPermissions else { return nil }
         switch provider.providerID {
-        case .cursor, .antigravity:
+        case .cursor:
             // Full access auto-approves each request once; it must not persist a grant.
-            return host.permissionOneTimeAllow(
-                options: options.map { (optionID: $0.optionID, kind: $0.kind) }, providerID: provider.providerID
-            )
+            return oneTimeAllowOptionID(for: options)
+        case .antigravity:
+            // Revocation reaches the committed permission before the actor processes its mode update.
+            guard let optionID = oneTimeAllowOptionID(for: options), antigravityFullAccessIsCurrent else { return nil }
+            return optionID
         case .openCode, .grokBuild, .devin:
             // Grok full access is provider-native (`grok agent --always-approve stdio`) and
             // Devin's is a launch-time `--permission-mode`; the controller never

@@ -116,7 +116,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 if params["configId"] == "model":
                     base, level = "gemini-flash", "low"
                 elif params["configId"] == "mode":
-                    assert params["value"] == "accept-edits"
+                    assert params["value"] in ["default", "accept-edits"]
                     mode = params["value"]
                 result = configuration()
             else:
@@ -145,7 +145,29 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             XCTAssertEqual(initial?.currentModelRaw, "gemini-pro-high")
             XCTAssertEqual(initial?.options.map(\.rawValue), ["gemini-pro-high", "gemini-flash-low", "gemini-flash-xhigh"])
             try await controller.setSessionModel("gemini-flash-low")
-            try await controller.setSessionMode("auto_edit")
+            try await controller.applyAntigravityPermissionMode("default", yolo: false)
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false, allowPrivilegeIncrease: false)
+            let defaultAfterProfileChange = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultAfterProfileChange, "A programmatic profile change cannot grant Auto Edit")
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false, isCurrent: { false })
+            let defaultAfterStaleUpdate = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultAfterStaleUpdate, "A queued stale mode update cannot change the current selection")
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false)
+            let autoEditIsConfigured = await controller.hasConfiguredAntigravityPermissionMode("auto_edit", yolo: false)
+            XCTAssertTrue(autoEditIsConfigured)
+            try await controller.applyAntigravityPermissionMode("yolo", yolo: true)
+            let yoloRequest = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil,
+                sessionModeID: "yolo", autoApproveAllToolPermissions: true
+            )
+            let canSteer = await controller.isCompatibleWith(request: yoloRequest, forActiveSteering: true)
+            let canReuse = await controller.isCompatibleWith(request: yoloRequest)
+            XCTAssertTrue(canSteer, "Use the granted live permission mode for the current turn")
+            XCTAssertFalse(canReuse, "A fresh Yolo turn requires the appropriate launch configuration")
+            try await controller.applyAntigravityPermissionMode("default", yolo: false, allowPrivilegeIncrease: false)
+            let defaultIsRestored = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultIsRestored, "A restrictive transition replaces a broader live mode")
             let selected = await controller.currentDiscoveredSessionModels()
             XCTAssertEqual(selected?.currentModelRaw, "gemini-flash-low")
 

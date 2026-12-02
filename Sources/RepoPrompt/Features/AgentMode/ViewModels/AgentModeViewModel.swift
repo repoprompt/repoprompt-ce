@@ -3824,7 +3824,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in
-                    self?.providerPreferenceDidChange(.antigravity)
+                    self?.providerPreferenceDidChange(.antigravity, bumpProviderBindingRevision: false)
                 }
                 .store(in: &cancellables)
         }

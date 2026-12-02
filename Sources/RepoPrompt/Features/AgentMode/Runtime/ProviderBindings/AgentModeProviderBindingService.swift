@@ -222,11 +222,10 @@ final class AgentModeProviderBindingService {
             switch providerID {
             case .codex:
                 codexCoordinator.handleToolPreferencesChanged(for: session)
-            case .claude:
-                // Claude launch settings are revalidated immediately before dispatch.
-                // Avoid an eager untracked shutdown that could race a newly started run.
+            case .claude, .antigravity:
+                // The execution host observes live permission changes for these providers.
                 break
-            case .openCode, .antigravity:
+            case .openCode:
                 let runtime = runtimePermission(for: session.selectedAgent, profile: session.permissionProfile)
                 guard let sessionModeID = runtime.acpSessionModeID,
                       session.runState.isActive,
@@ -235,15 +234,11 @@ final class AgentModeProviderBindingService {
                     let providerName = session.selectedAgent.displayName
                     if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) applying \(providerName) session mode=\(sessionModeID)") }
                     do {
-                        if providerID == .antigravity {
-                            try await controller.applyAntigravityPermissionMode(sessionModeID, yolo: runtime.autoApproveAllACPToolPermissions)
-                        } else {
-                            await controller.setAutoApproveAllToolPermissions(false)
-                            try await controller.setSessionMode(sessionModeID)
-                            await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                            if runtime.acceptsPendingACPApprovalWhenActivated, let pendingApproval = session.pendingApproval {
-                                await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
-                            }
+                        await controller.setAutoApproveAllToolPermissions(false)
+                        try await controller.setSessionMode(sessionModeID)
+                        await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
+                        if runtime.acceptsPendingACPApprovalWhenActivated, let pendingApproval = session.pendingApproval {
+                            await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
                         }
                     } catch {
                         if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) failed to apply \(providerName) session mode=\(sessionModeID) error=\(error.localizedDescription)") }
@@ -277,6 +272,58 @@ final class AgentModeProviderBindingService {
             updateActiveBindings(active)
         } else if shouldRefreshGuidance {
             refreshGuidance()
+        }
+    }
+
+    func antigravityFullAccessAuthority(for profile: AgentProviderPermissionProfile) -> @Sendable () -> Bool {
+        if profile == .userConfigured, let secureStore = preferences.securePermissions {
+            return { secureStore.cachedAntigravityAllowsFullAccess() }
+        }
+        let allows = runtimePermission(for: .antigravity, profile: profile).autoApproveAllACPToolPermissions
+        return { allows }
+    }
+
+    func applyAntigravityPermissionPreferences(
+        to session: AgentTabSession,
+        scope: AgentSessionRuntimeStore.Scope,
+        membership: AgentSessionRuntimeStore.MembershipIdentity,
+        allowPrivilegeIncrease: Bool
+    ) {
+        guard let controller = session.acpController else { return }
+        let profile = session.permissionProfile
+        let runtime = runtimePermission(for: .antigravity, profile: profile)
+        guard let sessionModeID = runtime.acpSessionModeID else { return }
+        controller.updateAntigravityFullAccessAuthority(
+            antigravityFullAccessAuthority(for: profile), allowPrivilegeIncrease: allowPrivilegeIncrease
+        )
+        let updateID = UUID()
+        session.antigravityPermissionUpdateID = updateID
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self, weak scope, weak session, weak controller] in
+            guard let self, let scope, let session, let controller,
+                  scope.holds(membership, for: session),
+                  session.antigravityPermissionUpdateID == updateID,
+                  session.selectedAgent == .antigravity, session.acpController === controller,
+                  session.permissionProfile == profile,
+                  runtimePermission(for: .antigravity, profile: profile) == runtime
+            else { return false }
+            if allowPrivilegeIncrease, runtime.autoApproveAllACPToolPermissions {
+                guard session.runState.isActive, scope.membership(of: session)?.permitsBindingPreparation == true,
+                      scope.executableHost?.route.isClosing == false
+                else { return false }
+            }
+            return true
+        }
+        Task { @MainActor in
+            do {
+                try await controller.applyAntigravityPermissionMode(
+                    sessionModeID, yolo: runtime.autoApproveAllACPToolPermissions,
+                    allowPrivilegeIncrease: allowPrivilegeIncrease, isCurrent: isCurrent
+                )
+            } catch {
+                if AgentRuntimeProviderService.enableDebugLogging {
+                    print("[ACP-Runner] Antigravity permission mode update failed: \(error.localizedDescription)")
+                }
+            }
         }
     }
 

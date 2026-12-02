@@ -1146,20 +1146,11 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(match.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue)
         XCTAssertEqual(match.normalizedToolName, "read_file")
 
-        let allowOnce = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-            pendingRequest: repoPromptPayload,
-            includeUpdatedPermissions: false
-        )
+        let allowOnce = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(pendingRequest: repoPromptPayload)
         XCTAssertEqual(allowOnce["behavior"] as? String, "allow")
         XCTAssertEqual(allowOnce["toolUseID"] as? String, "toolu_read_1")
         XCTAssertNil(allowOnce["updatedPermissions"])
         XCTAssertEqual((allowOnce["updatedInput"] as? [String: Any])?["path"] as? String, "Sources/App.swift")
-
-        let allowForSession = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-            pendingRequest: repoPromptPayload,
-            includeUpdatedPermissions: true
-        )
-        XCTAssertEqual((allowForSession["updatedPermissions"] as? [[String: Any]])?.first?["name"] as? String, "mcp__RepoPromptCE__read_file")
 
         // A RepoPrompt permission suggestion must not authorize a different actual invocation.
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
@@ -1192,10 +1183,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             XCTAssertEqual(match?.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue, tool)
             XCTAssertEqual(match?.normalizedToolName, tool, tool)
 
-            let response = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-                pendingRequest: payload,
-                includeUpdatedPermissions: false
-            )
+            let response = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(pendingRequest: payload)
             XCTAssertEqual(response["behavior"] as? String, "allow", tool)
             XCTAssertEqual(response["toolUseID"] as? String, toolUseID, tool)
             XCTAssertEqual((response["updatedInput"] as? [String: Any])?["op"] as? String, operation, tool)

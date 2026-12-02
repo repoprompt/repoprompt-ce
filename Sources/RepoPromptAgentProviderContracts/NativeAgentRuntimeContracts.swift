@@ -18,6 +18,24 @@ package struct NativeAgentRuntimeEventStreamHandle {
     }
 }
 
+package struct NativeAgentRuntimePermissionPolicy: Equatable {
+    package let mode: String
+    package let allowsSessionToolGrants: Bool
+    package let requiresRestart: Bool
+
+    package init(mode: String, allowsSessionToolGrants: Bool, requiresRestart: Bool = false) {
+        self.mode = mode
+        self.allowsSessionToolGrants = allowsSessionToolGrants
+        self.requiresRestart = requiresRestart
+    }
+}
+
+package enum NativeAgentRuntimePermissionAdmission {
+    case stale
+    case manual
+    case automatic
+}
+
 package protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
@@ -55,8 +73,15 @@ package protocol NativeAgentRuntimeControlling: Actor {
     func interruptTurn(reason: String) async -> NativeAgentRuntimeInterruptOutcome
     func cleanupConversation(_ handle: ProviderConversationCleanupHandle, action: ProviderConversationCleanupAction) async -> RepoPromptDomainRuntime.ProviderConversationCleanupOutcome
     func shutdown() async
+    /// Publishes a permission change before crossing to the provider actor, fencing old grants immediately.
+    nonisolated func stagePermissionPolicy(_ policy: NativeAgentRuntimePermissionPolicy) -> UInt64?
+    /// Applies the staged revision to this transport. True means the revision is current and acknowledged.
+    func applyStagedPermissionPolicy(revision: UInt64) async -> Bool
     /// True when the event should not be shown for manual approval, including retired receipts.
-    func autoApproveAdmittedPermissionRequest(id: String, isCurrent: @MainActor @Sendable () -> Bool) async -> Bool
+    func autoApproveAdmittedPermissionRequest(
+        id: String,
+        admission: @MainActor @Sendable (_ mode: String) -> NativeAgentRuntimePermissionAdmission
+    ) async -> Bool
     /// Echo the opaque response ID from the emitted approval; never reconstruct it from a
     /// provider wire request ID. Controllers may invalidate it when that request is withdrawn.
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async
@@ -64,7 +89,18 @@ package protocol NativeAgentRuntimeControlling: Actor {
 }
 
 package extension NativeAgentRuntimeControlling {
-    func autoApproveAdmittedPermissionRequest(id _: String, isCurrent _: @MainActor @Sendable () -> Bool) async -> Bool {
+    nonisolated func stagePermissionPolicy(_: NativeAgentRuntimePermissionPolicy) -> UInt64? {
+        nil
+    }
+
+    func applyStagedPermissionPolicy(revision _: UInt64) async -> Bool {
+        false
+    }
+
+    func autoApproveAdmittedPermissionRequest(
+        id _: String,
+        admission _: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+    ) async -> Bool {
         false
     }
 

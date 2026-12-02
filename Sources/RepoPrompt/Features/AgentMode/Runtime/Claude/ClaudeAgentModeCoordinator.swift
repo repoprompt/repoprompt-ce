@@ -224,9 +224,10 @@ final class ClaudeAgentModeCoordinator {
     struct ControllerLaunchSettings: Equatable {
         let runtimeVariant: ClaudeCodeRuntimeVariant
         let workspacePath: String?
-        let permissionMode: String?
+        var permissionMode: String?
         let allowNativeBashTool: Bool?
         let mcpStrictMode: Bool?
+        var allowsSessionToolGrants = true
     }
 
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "ClaudeSteering")
@@ -256,6 +257,7 @@ final class ClaudeAgentModeCoordinator {
     /// The next ordinary turn restores the user's manual effort before dispatch.
     private var appliedAutoEffortByTabID: [UUID: (controllerID: ObjectIdentifier, effort: ClaudeCodeEffortLevel)] = [:]
     private var controllerLaunchSettingsByTabID: [UUID: ControllerLaunchSettings] = [:]
+    private var permissionUpdatesByTabID: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var controllerRetirementGenerationByTabID: [UUID: UUID] = [:]
     private var pendingResumeTransferTasksByTabID: [UUID: Task<NativeAgentRuntimeSessionRef, Never>] = [:]
     private var pendingResumeTransferGenerationByTabID: [UUID: UUID] = [:]
@@ -319,7 +321,8 @@ final class ClaudeAgentModeCoordinator {
                 tabID: tabID,
                 windowID: windowID,
                 workspacePath: launchSettings.workspacePath,
-                config: coreConfig
+                config: coreConfig,
+                allowsSessionToolGrants: launchSettings.allowsSessionToolGrants
             )
         }
     }
@@ -758,6 +761,63 @@ final class ClaudeAgentModeCoordinator {
         )
     }
 
+    func handlePermissionPreferencesChanged(for session: AgentTabSession, allowPrivilegeIncrease: Bool = true) {
+        guard session.selectedAgent.usesClaudeNativeRuntime, let controller = session.claudeController,
+              let launch = controllerLaunchSettingsByTabID[session.tabID] else { return }
+
+        let runtime = effectiveClaudeRuntimePermission(for: session)
+        let mode = effectiveClaudePermissionResolution(
+            for: session, selectedModelRaw: session.selectedModelRaw, runtimePermission: runtime
+        ).effectiveMode
+        let disablesBash = runtime.allowNativeBashTool == false && launch.allowNativeBashTool != false
+        let enablesStrictMCP = runtime.mcpStrictMode == true && launch.mcpStrictMode != true
+        let profileChangesMode = !allowPrivilegeIncrease
+            && (launch.permissionMode != mode || permissionUpdatesByTabID[session.tabID] != nil)
+        let policy = NativeAgentRuntimePermissionPolicy(
+            mode: mode,
+            allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults,
+            requiresRestart: disablesBash || enablesStrictMCP || profileChangesMode
+        )
+        guard let revision = controller.stagePermissionPolicy(policy) else { return }
+
+        let tabID = session.tabID
+        let updateID = UUID()
+        let task = Task { [weak self, weak session] in
+            let applied = await controller.applyStagedPermissionPolicy(revision: revision)
+            guard let self, permissionUpdatesByTabID[tabID]?.id == updateID else { return }
+            defer {
+                if permissionUpdatesByTabID[tabID]?.id == updateID {
+                    permissionUpdatesByTabID.removeValue(forKey: tabID)
+                }
+            }
+            guard applied, let session, sessionOwnsClaudeController(controller, for: session) else { return }
+            controllerLaunchSettingsByTabID[tabID]?.permissionMode = mode
+            controllerLaunchSettingsByTabID[tabID]?.allowsSessionToolGrants = policy.allowsSessionToolGrants
+
+            guard allowPrivilegeIncrease, ClaudeAgentToolPreferences.PermissionLevel.from(permissionMode: mode) == .fullAccess,
+                  let approval = session.pendingApproval, case let .claudeControl(receipt) = approval.requestID,
+                  let runID = session.runID, let owner = session.activeRunOwnership
+            else { return }
+            _ = await controller.autoApproveAdmittedPermissionRequest(id: receipt) { appliedMode in
+                guard self.sessionOwnsClaudeController(controller, for: session),
+                      session.pendingApproval?.requestID == .claudeControl(receipt),
+                      session.isCurrentRunAttemptForCurrentBinding(owner, expectedRunID: runID)
+                else { return .stale }
+                return self.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+            }
+        }
+        permissionUpdatesByTabID[tabID] = (updateID, task)
+    }
+
+    func claudeToolPermissionAdmission(
+        for session: AgentTabSession, appliedMode: String
+    ) -> NativeAgentRuntimePermissionAdmission {
+        guard session.permissionProfile != .mcpSafeDefaults,
+              effectiveClaudePermissionResolution(for: session, selectedModelRaw: session.selectedModelRaw).effectiveMode == appliedMode
+        else { return .manual }
+        return .automatic
+    }
+
     func ensureClaudeNativeSession(
         session: AgentTabSession,
         intent: NativeSessionIntent,
@@ -779,6 +839,10 @@ final class ClaudeAgentModeCoordinator {
             await awaitPendingClaudeResumeTransferIfNeeded(for: session)
         case .reconnect:
             guard !hasPendingResumeTransfer(for: session) else { return .superseded }
+        }
+        while let update = permissionUpdatesByTabID[session.tabID] {
+            await update.task.value
+            guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
         }
         guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput) else { return .superseded }
 
@@ -805,8 +869,9 @@ final class ClaudeAgentModeCoordinator {
         let permissionModeChanged = currentLaunchSettings?.permissionMode != effectivePermissionMode
         let bashToolChanged = currentLaunchSettings?.allowNativeBashTool != effectiveAllowNativeBashTool
         let mcpStrictModeChanged = currentLaunchSettings?.mcpStrictMode != effectiveMCPStrictMode
+        let sessionToolScopeChanged = currentLaunchSettings?.allowsSessionToolGrants != (session.permissionProfile != .mcpSafeDefaults)
         if let existingController = session.claudeController,
-           runtimeVariantChanged || permissionModeChanged || bashToolChanged || mcpStrictModeChanged
+           runtimeVariantChanged || permissionModeChanged || bashToolChanged || mcpStrictModeChanged || sessionToolScopeChanged
         {
             let hasTurnInFlight = await existingController.hasTurnInFlight
             guard intentIsCurrent(intent, for: session, providerLaunchInput: providerLaunchInput),
@@ -863,7 +928,8 @@ final class ClaudeAgentModeCoordinator {
                 workspacePath: runtimeWorkspacePath,
                 permissionMode: effectivePermissionMode,
                 allowNativeBashTool: effectiveAllowNativeBashTool,
-                mcpStrictMode: effectiveMCPStrictMode
+                mcpStrictMode: effectiveMCPStrictMode,
+                allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
             )
             let createdController = claudeControllerFactory(
                 runID,
@@ -945,7 +1011,8 @@ final class ClaudeAgentModeCoordinator {
             workspacePath: runtimeWorkspacePath,
             permissionMode: effectivePermissionMode,
             allowNativeBashTool: runtimePermission.allowNativeBashTool,
-            mcpStrictMode: runtimePermission.mcpStrictMode
+            mcpStrictMode: runtimePermission.mcpStrictMode,
+            allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
         )
         return controllerLaunchSettingsByTabID[session.tabID] != expected
     }
@@ -1014,6 +1081,7 @@ final class ClaudeAgentModeCoordinator {
         }
         session.claudeController = nil
         controllerLaunchSettingsByTabID.removeValue(forKey: session.tabID)
+        permissionUpdatesByTabID.removeValue(forKey: session.tabID)
         appliedAutoEffortByTabID.removeValue(forKey: session.tabID)
     }
 
@@ -1251,7 +1319,8 @@ final class ClaudeAgentModeCoordinator {
                 workspacePath: retryWorkspacePath,
                 permissionMode: effectivePermissionMode,
                 allowNativeBashTool: effectiveAllowNativeBashTool,
-                mcpStrictMode: effectiveMCPStrictMode
+                mcpStrictMode: effectiveMCPStrictMode,
+                allowsSessionToolGrants: session.permissionProfile != .mcpSafeDefaults
             )
             let freshController = claudeControllerFactory(
                 intent.runID,

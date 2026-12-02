@@ -847,17 +847,13 @@ final class AgentSessionMCPRuntime {
 
     func mcpApprovalDecisionLabels(for approval: AgentApprovalRequest, session: AgentTabSession, includeAliases: Bool = true) -> [String] {
         func allows(_ decision: AgentApprovalDecision) -> Bool {
-            CodexAgentModeCoordinator.allowsApprovalDecision(decision, request: approval, session: session)
+            AgentSessionInteractionRuntime.allowsApprovalDecision(decision, request: approval, session: session)
         }
         var labels = allows(.accept) ? ["accept"] : []
         if allows(.acceptForSession) {
             labels.append("accept_for_session")
         }
-        // Legacy requests permit caller-supplied amendments; present lists require an advertised payload.
-        let allowsRememberedDecision: Bool = if case .codex = approval.requestID {
-            CodexAgentModeCoordinator.computerUseAllowsDecision(.acceptForSession, session: session)
-        } else { true }
-        if approval.supportsExecpolicyAmendment, allowsRememberedDecision {
+        if AgentSessionInteractionRuntime.allowsApprovalAmendment(for: approval, session: session) {
             labels.append("accept_with_amendment")
         }
         if allows(.decline) {

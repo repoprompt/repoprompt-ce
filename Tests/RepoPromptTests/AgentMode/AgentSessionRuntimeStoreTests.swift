@@ -1,6 +1,9 @@
 import Combine
+import RepoPromptACPProviders
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+@testable import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import XCTest
 
 @MainActor
@@ -1187,5 +1190,89 @@ final class AgentSessionAdministrationRuntimeTests: XCTestCase {
             }
             command = try writer.admitCommand().get()
         }
+    }
+}
+
+@MainActor
+final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
+    func testSecurePreferenceDowngradeRetiresRetainedAntigravityController() async throws {
+        try await assertRetainedAntigravityControllerRetires { secureStore, _ in
+            XCTAssertTrue(secureStore.setAntigravityPermissionLevel(.default))
+        }
+    }
+
+    func testSafeDefaultsProfileRetiresRetainedAntigravityController() async throws {
+        try await assertRetainedAntigravityControllerRetires { _, session in
+            session.permissionProfile = .mcpSafeDefaults
+        }
+    }
+
+    private func assertRetainedAntigravityControllerRetires(
+        changePermission: (AgentPermissionSecureStore, AgentTabSession) -> Void
+    ) async throws {
+        let secureStore = AgentPermissionSecureStore(secureStrings: SecureKeysService(secureStorage: EphemeralSecureKeyValueStore()))
+        XCTAssertTrue(secureStore.setAntigravityPermissionLevel(.yolo))
+        let binding = AgentModeProviderBindingService(preferences: AgentProviderPreferenceSnapshotStore(securePermissions: secureStore))
+        let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+        let codex = CodexAgentModeCoordinator(
+            windowID: route.identity.routeID, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+            codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Permission updates must not start Codex") },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+        )
+        let host = AgentSessionRuntimeHost(
+            route: route, codexCoordinator: codex,
+            claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in nil }),
+            providerResources: .live(), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 },
+            providerBindingService: binding
+        )
+        let session = host.scope.makeSession(tabID: UUID())
+        session.selectedAgent = .antigravity
+        let controller = try makeAntigravityController()
+        session.acpController = controller
+        host.scope.replaceSessions([session.tabID: session])
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in
+            await controller.shutdown()
+            host.scope.replaceSessions([:])
+            let drain = host.beginRetirement(adapters: .init(
+                managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                captureProvider: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+            ))
+            drain.attemptRecovery()
+            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            XCTAssertEqual(outcome, .released)
+        }
+        XCTAssertNil(host.scope.presentation.currentAttachment(for: session))
+        let retired = expectation(description: "the original Antigravity controller closes its event stream")
+        let events = await controller.currentEventsStream()
+        let observeRetirement = Task {
+            for await _ in events {}
+            retired.fulfill()
+        }
+        defer { observeRetirement.cancel() }
+        changePermission(secureStore, session)
+        await fulfillment(of: [retired], timeout: 5)
+    }
+
+    private func makeAntigravityController() throws -> ACPAgentSessionController {
+        // Construct the launch configuration for the test and never start its process.
+        let names = ACPToolNameResolution(
+            isRepoPromptServerIdentifier: { _ in false }, canonicalRepoPromptToolName: { _ in nil },
+            isRepoPromptToolNameWithServerPrefix: { _ in false }
+        )
+        let provider = AntigravityACPAgentProvider(
+            executablePath: "/usr/bin/true", harnessPath: nil, installedRuntime: { nil },
+            prepareSessionHome: { FileManager.default.temporaryDirectory }, toolNames: names,
+            installedCLI: { "/usr/bin/true" }, includeRepoPromptMCPServer: false
+        )
+        return try ACPAgentSessionController(
+            provider: provider,
+            runRequest: ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+                attachments: [], taskLabelKind: nil, sessionModeID: "yolo", autoApproveAllToolPermissions: true
+            ),
+            host: ACPAgentSessionAppHost(allowsModelCatalogPublication: false)
+        )
     }
 }

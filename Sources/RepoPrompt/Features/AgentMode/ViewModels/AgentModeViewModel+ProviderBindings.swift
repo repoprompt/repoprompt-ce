@@ -147,6 +147,9 @@ extension AgentModeViewModel {
         if bumpProviderBindingRevision {
             providerBindingService.bumpRevision(for: providerID)
         }
+        if providerBindingService.preferences.securePermissions == nil {
+            runtimeHost.applyProviderPermissionPreferenceChange(providerID)
+        }
         providerBindingService.providerPreferenceChanged(
             providerID: providerID,
             sessions: Array(sessions.values),

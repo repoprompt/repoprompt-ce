@@ -178,8 +178,8 @@ final class AgentModeRunService {
             hooks: hooks,
             terminalCommitBarrier: terminalCommitBarrier,
             toolTrackingHooks: toolTrackingHooks,
-            antigravityYoloEnabled: { profile in
-                dependencies.providerRuntimePermissionResolver(.antigravity, profile).autoApproveAllACPToolPermissions
+            antigravityPermission: { profile in
+                dependencies.providerRuntimePermissionResolver(.antigravity, profile)
             }
         )
     }

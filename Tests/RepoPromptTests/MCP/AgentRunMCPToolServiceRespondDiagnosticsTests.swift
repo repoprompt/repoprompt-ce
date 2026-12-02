@@ -95,6 +95,67 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testSafeDefaultsOfferOnlyAvailableOneTimeApprovalChoices() async throws {
+        let fixture = try await ControlledApprovalSessionFixture.make()
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        fixture.session.permissionProfile = .mcpSafeDefaults
+        let viewModel = fixture.window.agentModeViewModel
+        let command = try viewModel.runtimeCommand(sessionID: fixture.sessionID)
+
+        let cases: [(AgentApprovalRequestID, Bool, AgentApprovalSessionScope?, [String])] = [
+            (.claudeControl("claude"), true, .toolSession, ["accept", "decline", "cancel"]),
+            (.acp("acp"), false, nil, ["decline", "cancel"])
+        ]
+        for (requestID, plainApprove, scope, labels) in cases {
+            let request = AgentApprovalRequest(
+                requestID: requestID, method: "permission", kind: .commandExecution,
+                threadID: "thread", turnID: "turn", itemID: "item",
+                plainApproveAvailable: plainApprove, sessionApprovalScope: scope
+            )
+            fixture.session.pendingApproval = request
+            let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: fixture.session))
+            XCTAssertEqual(interaction.options.map(\.label), labels)
+            await assertInvalidParams(
+                service: fixture.service,
+                sessionID: fixture.sessionID,
+                interactionID: request.id,
+                arguments: ["response": .string("accept_for_session")],
+                expectedMessage: "response must be one of: \(labels.joined(separator: ", ")). No response was applied.",
+                label: requestID.displayValue
+            )
+            XCTAssertFalse(viewModel.interactionRuntime.submitApprovalDecision(
+                command: command, requestID: request.id, decision: .acceptForSession, rememberExplicitSessionApproval: true
+            ))
+            XCTAssertEqual(fixture.session.pendingApproval, request)
+        }
+    }
+
+    func testClaudeSessionApprovalIsAvailableOnlyToTheExplicitApprovalCard() async throws {
+        let fixture = try await ControlledApprovalSessionFixture.make()
+        addTeardownBlock { @MainActor in await fixture.cleanup() }
+        fixture.session.permissionProfile = .userConfigured
+        let request = AgentApprovalRequest(
+            requestID: .claudeControl("claude"), method: "control/can_use_tool", kind: .commandExecution,
+            threadID: "thread", turnID: "turn", itemID: "item", sessionApprovalScope: .toolSession
+        )
+        fixture.session.pendingApproval = request
+        let interaction = try XCTUnwrap(fixture.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: fixture.session))
+        XCTAssertEqual(interaction.options.map(\.label), ["accept", "decline", "cancel"])
+        XCTAssertTrue(AgentSessionInteractionRuntime.allowsApprovalDecision(
+            .acceptForSession, request: request, session: fixture.session, rememberExplicitSessionApproval: true
+        ))
+        XCTAssertEqual(request.sessionApprovalLabel, "Allow this tool for this session")
+        await assertInvalidParams(
+            service: fixture.service,
+            sessionID: fixture.sessionID,
+            interactionID: request.id,
+            arguments: ["response": .string("always_allow")],
+            expectedMessage: "response must be one of: accept, decline, cancel. No response was applied.",
+            label: "Claude session approval through MCP"
+        )
+        XCTAssertEqual(fixture.session.pendingApproval, request)
+    }
+
     func testApprovalRespondWithStaleInteractionIDReportsCurrentSafeIdentityWithoutMutation() async throws {
         let fixture = try await ControlledApprovalSessionFixture.make()
         addTeardownBlock { @MainActor in await fixture.cleanup() }
