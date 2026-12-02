@@ -5260,10 +5260,19 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertNotNil(fixture.host.liveObservations[fixture.target.sessionID])
     }
 
-    func testBindingChangeForAnUnrelatedTabIsANoOp() async {
+    func testBindingInvalidationChecksOnlyMatchingKnownEndpoints() async {
         let fixture = makeFixture()
         guard case .added = await addLink(fixture) else { return XCTFail("add failed") }
+        let catalogReads = fixture.host.candidateReadCount
+        let exactReads = fixture.host.exactCandidateReadCount
+
         await fixture.bridge.invalidateBinding(windowID: 99, tabID: UUID())
+        XCTAssertEqual(fixture.host.candidateReadCount, catalogReads)
+        XCTAssertEqual(fixture.host.exactCandidateReadCount, exactReads)
+
+        await fixture.bridge.invalidateBinding(windowID: fixture.observer.windowID, tabID: fixture.observer.tabID)
+        XCTAssertEqual(fixture.host.candidateReadCount, catalogReads)
+        XCTAssertEqual(fixture.host.exactCandidateReadCount, exactReads + 1)
         let state = await pollState(fixture)
         XCTAssertNotNil(state)
     }

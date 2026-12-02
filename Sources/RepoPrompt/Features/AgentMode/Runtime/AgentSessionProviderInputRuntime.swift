@@ -47,13 +47,16 @@ final class AgentSessionProviderInputRuntime {
         taggedFileAttachments: [AgentTaggedFileAttachment],
         agent: AgentProviderKind,
         context: Context?,
+        inferredPaths: [String]? = nil,
         session: AgentTabSession?,
         handoff: AgentSessionHandoffRuntime,
         ignoresPendingHandoff: Bool,
         isCurrent: @MainActor () -> Bool,
         onTaggedFileFailures: ([ExplicitFileFailure]) -> Void = { _ in }
     ) async -> String {
-        let tagged = await Self.prepareTaggedFileContents(text, taggedFileAttachments: taggedFileAttachments, context: context)
+        let tagged = await Self.prepareTaggedFileContents(
+            text, taggedFileAttachments: taggedFileAttachments, context: context, inferredPaths: inferredPaths
+        )
         let withTaggedFiles = tagged.warningText
         guard isCurrent() else { return withTaggedFiles }
         onTaggedFileFailures(tagged.failures)
@@ -71,14 +74,18 @@ final class AgentSessionProviderInputRuntime {
     private static let slashSkillNameScalars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
 
     func resolvedSlashSkillInvocations(in text: String, agentKind: AgentProviderKind) -> [AgentResolvedSlashSkillInvocation] {
-        Self.extractSlashSkillTokens(from: text).compactMap { token in
-            // Keep Claude's native maintenance command distinct from a same-named local skill.
-            // The skill remains reachable via the existing explicit /skill: namespace.
-            if agentKind == .claudeCode,
-               token.name.lowercased() == AgentProviderControlCommand.Kind.compact.rawValue
-            {
-                return nil
-            }
+        resolvedSlashSkillInvocations(tokens: Self.localSlashSkillTokens(in: text, agentKind: agentKind))
+    }
+
+    private static func localSlashSkillTokens(in text: String, agentKind: AgentProviderKind) -> [AgentSlashSkillToken] {
+        extractSlashSkillTokens(from: text).filter { token in
+            // Claude's native /compact remains distinct from an explicit /skill:compact.
+            agentKind != .claudeCode || token.name.lowercased() != AgentProviderControlCommand.Kind.compact.rawValue
+        }
+    }
+
+    private func resolvedSlashSkillInvocations(tokens: [AgentSlashSkillToken]) -> [AgentResolvedSlashSkillInvocation] {
+        tokens.compactMap { token in
             let resolvedName: String = {
                 let normalizedName = token.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 if normalizedName.lowercased().hasPrefix("skill:") {
@@ -345,22 +352,19 @@ final class AgentSessionProviderInputRuntime {
         workspacePaths: [String],
         shouldPublishCatalog: @MainActor () -> Bool = { true }
     ) async -> String {
-        guard !text.isEmpty else { return text }
-        let effectiveAgent = agentKind
-        await skillCatalog.refreshIfNeeded(workspacePaths: workspacePaths, agentKind: effectiveAgent, shouldPublish: shouldPublishCatalog)
+        let tokens = Self.localSlashSkillTokens(in: text, agentKind: agentKind)
+        guard !tokens.isEmpty else { return text }
+        await skillCatalog.refreshIfNeeded(workspacePaths: workspacePaths, agentKind: agentKind, shouldPublish: shouldPublishCatalog)
         guard shouldPublishCatalog() else { return text }
-        var invocations = resolvedSlashSkillInvocations(in: text, agentKind: effectiveAgent)
+        var invocations = resolvedSlashSkillInvocations(tokens: tokens)
 
         // Defensive fallback: if slash-skill tokens were detected syntactically but none
         // resolved (e.g. a skill was just installed and we missed the dirty signal),
         // force-refresh once and retry resolution.
         if invocations.isEmpty {
-            let syntacticTokens = Self.extractSlashSkillTokens(from: text)
-            if !syntacticTokens.isEmpty {
-                await skillCatalog.refresh(workspacePaths: workspacePaths, agentKind: effectiveAgent, shouldPublish: shouldPublishCatalog)
-                guard shouldPublishCatalog() else { return text }
-                invocations = resolvedSlashSkillInvocations(in: text, agentKind: effectiveAgent)
-            }
+            await skillCatalog.refresh(workspacePaths: workspacePaths, agentKind: agentKind, shouldPublish: shouldPublishCatalog)
+            guard shouldPublishCatalog() else { return text }
+            invocations = resolvedSlashSkillInvocations(tokens: tokens)
         }
 
         guard invocations.count == 1, let invocation = invocations.first else {

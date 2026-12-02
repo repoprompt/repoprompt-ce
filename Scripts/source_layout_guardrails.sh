@@ -799,17 +799,15 @@ else
       "$claude_coordinator_source"
 fi
 
-# The Agent Mode session type is the extracted top-level AgentTabSession.
-# `AgentModeViewModel.TabSession` must remain a source-compatibility typealias to
-# that exact class (no parallel session authority), and Agent Mode runtime code
-# must name AgentTabSession directly instead of the view-model-qualified alias.
-agent_tab_session_source="Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentTabSession.swift"
-if [[ ! -f "$agent_tab_session_source" ]]; then
-  fail "required extracted agent session source missing: $agent_tab_session_source"
-else
-  if ! grep -q -F 'typealias TabSession = AgentTabSession' "$agent_tab_session_source"; then
-    fail "AgentTabSession source lost the AgentModeViewModel.TabSession source-compatibility typealias"
-  fi
+# Session binding and execution state belong to the Agent Mode runtime.
+# The view model exposes a source-compatibility typealias for the same owner.
+agent_tab_session_source="Sources/RepoPrompt/Features/AgentMode/Runtime/AgentTabSession.swift"
+agent_mode_types_source="Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+Types.swift"
+if ! grep -q -F 'final class AgentTabSession:' "$agent_tab_session_source"; then
+  fail "required AgentTabSession runtime owner missing: $agent_tab_session_source"
+fi
+if ! grep -q -F 'typealias TabSession = AgentTabSession' "$agent_mode_types_source"; then
+  fail "AgentModeViewModel lost its TabSession source-compatibility typealias"
 fi
 print_matches \
   "Agent Mode runtime source references the view-model-qualified session alias (use AgentTabSession)" \

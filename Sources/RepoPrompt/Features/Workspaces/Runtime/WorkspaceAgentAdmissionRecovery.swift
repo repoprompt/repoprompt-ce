@@ -51,6 +51,7 @@ enum WorkspaceAgentAdmissionRecovery {
         mutation: WorkspaceAgentAdmissionDocument.RecoveryMutation,
         store: DomainWorkspaceStore,
         origin: DomainCommandOrigin,
+        preservePendingWorkingChanges: Bool = false,
         decode: (DomainWorkspaceDocument) throws -> WorkspaceModel,
         workingCommit: WorkingCommit,
         projection: Projection<Removal>,
@@ -97,6 +98,7 @@ enum WorkspaceAgentAdmissionRecovery {
                     return .ownershipChanged
                 }
             }
+            let preserveWorkingJournal = preservePendingWorkingChanges && snapshot.revisions.dirtyRevision != nil
             switch canonicalProjection {
             case .conflict:
                 return projection.resolveConflict(removal, canonical, snapshot)
@@ -110,11 +112,11 @@ enum WorkspaceAgentAdmissionRecovery {
                     removal = applied
                     await projection.drainWrites()
                 }
-                if snapshot.revisions.dirtyRevision == nil {
+                if preserveWorkingJournal || snapshot.revisions.dirtyRevision == nil {
                     projection.reconcile(removal, snapshot)
                     workingCommit.forget()
                     return .alreadyRecovered(
-                        revision: snapshot.revisions.savedRevision,
+                        revision: preserveWorkingJournal ? snapshot.revisions.workingRevision : snapshot.revisions.savedRevision,
                         digest: snapshot.document.contentDigest
                     )
                 }
@@ -205,6 +207,11 @@ enum WorkspaceAgentAdmissionRecovery {
                 guard projection.canContinue() else { return .ownershipChanged }
                 let replacementOutcome = if let injectedReplacementOutcome {
                     injectedReplacementOutcome
+                } else if preserveWorkingJournal {
+                    await store.replaceWorkingAgentCarrier(
+                        document: replacementDocument, workspaceRevision: snapshot.revisions.workingRevision,
+                        origin: origin, operationID: replacementOperationID, validatesOrigin: { @MainActor in projection.canContinue() }
+                    )
                 } else {
                     await WorkspaceAgentAdmissionDocument.execute(
                         .replaceWorkingDocument(replacementDocument),
@@ -252,11 +259,11 @@ enum WorkspaceAgentAdmissionRecovery {
                 }
 
                 projectionWrite.didReadCanonical(working, replacementOperationID)
-                if working.revisions.dirtyRevision == nil {
+                if preserveWorkingJournal || working.revisions.dirtyRevision == nil {
                     projection.reconcile(removal, working)
                     workingCommit.forget()
                     return .recovered(
-                        revision: working.revisions.savedRevision,
+                        revision: preserveWorkingJournal ? working.revisions.workingRevision : working.revisions.savedRevision,
                         digest: working.document.contentDigest
                     )
                 }

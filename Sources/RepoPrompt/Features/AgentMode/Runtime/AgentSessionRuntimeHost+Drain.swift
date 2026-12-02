@@ -57,17 +57,43 @@ extension AgentSessionRuntimeHost {
             retiring.settleAfterDurableDeletion(sessionID: id)
             return retiring
         }
-        let drain = AgentSessionHostDrainRuntime.beginDeletion(scope: host.scope, session: writer.session, owner: host, adapters: host.drainAdapters())
-        host.scope.persistence.observeRetainedVisibleDrain?(drain)
-        host.prepareCancellation(drain: drain, sessions: [writer.session])
+        return host.beginCommittedSessionRemoval(.deletion, writer: writer)
+    }
+
+    func beginCommittedLaneArchive(
+        _ writer: AgentSessionRuntimeStore.Writer,
+        retireDedicatedHost: @MainActor (AgentSessionRuntimeHost, UUID) -> Void
+    ) {
+        guard writer.scope === scope, writer.ownsPersistentClaim,
+              AgentSessionRuntimeStore.shared.hasLaneArchiveClaim(.init(
+                  workspaceID: writer.identity.workspaceID, tabID: writer.session.tabID, sessionID: writer.identity.sessionID
+              ))
+        else { return }
+        if workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID {
+            retireDedicatedHost(self, writer.identity.sessionID)
+            return
+        }
+        _ = beginCommittedSessionRemoval(.archive, writer: writer)
+    }
+
+    private func beginCommittedSessionRemoval(
+        _ operation: AgentSessionHostDrainRuntime.SessionRemoval, writer: AgentSessionRuntimeStore.Writer
+    ) -> AgentSessionHostDrainRuntime {
+        let drain = AgentSessionHostDrainRuntime.beginSessionRemoval(
+            operation, scope: scope, session: writer.session, owner: self, adapters: drainAdapters()
+        )
+        scope.persistence.observeRetainedVisibleDrain?(drain)
+        prepareCancellation(drain: drain, sessions: [writer.session])
         drain.startIfNeeded()
         return drain
     }
 
-    private func beginCancellationRetirement() -> AgentSessionHostDrainRuntime {
+    /// Fence the host and prepare its cancellation producers. The caller starts the drain after
+    /// publishing any route retirement and observer updates it owns.
+    func beginCancellationRetirement() -> AgentSessionHostDrainRuntime {
         let drain = beginRetirement()
         prepareCancellation(drain: drain, sessions: scope.sessions.values.filter {
-            scope.sessionDeletionDrains[ObjectIdentifier($0)] == nil
+            scope.sessionRemovalDrains[ObjectIdentifier($0)] == nil
         })
         return drain
     }

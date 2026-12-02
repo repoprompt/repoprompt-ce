@@ -8,6 +8,28 @@ import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import XCTest
 
+final class WorkspaceComposeTabSelectionTests: XCTestCase {
+    func testActivationRestoresSavedSelectionAndRefreshPreservesLocalSelectionUntilRemoval() {
+        let older = ComposeTabState(name: "Older")
+        let selected = ComposeTabState(name: "New chat")
+        var workspace = WorkspaceModel(name: "Workspace", repoPaths: [], composeTabs: [older, selected], activeComposeTabID: older.id)
+        let local = WorkspaceComposeTabSelection(workspaceID: workspace.id, tabID: selected.id)
+
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace), older.id)
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local), selected.id)
+        let otherWorkspace = WorkspaceComposeTabSelection(workspaceID: UUID(), tabID: selected.id)
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: otherWorkspace), older.id)
+
+        workspace.composeTabs = [older]
+        workspace.stashedTabs = [StashedTab(tab: selected)]
+        workspace.activeComposeTabID = selected.id
+        XCTAssertEqual(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local), older.id)
+
+        workspace.composeTabs = []
+        XCTAssertNil(WorkspaceComposeTabSelection.resolve(in: workspace, preserving: local))
+    }
+}
+
 #if DEBUG
     @MainActor
     final class WorkspaceProjectionDecodeTests: XCTestCase {

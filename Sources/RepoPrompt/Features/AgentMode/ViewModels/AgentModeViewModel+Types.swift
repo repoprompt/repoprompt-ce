@@ -48,6 +48,9 @@ struct AgentSidebarRenderedActiveRow: Identifiable {
 }
 
 extension AgentModeViewModel {
+    /// Source-compatibility alias for the per-tab runtime session.
+    typealias TabSession = AgentTabSession
+
     enum UserTurnSubmissionResult: Equatable {
         case submitted
         case blocked(message: String)
