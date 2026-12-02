@@ -315,7 +315,8 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
     }
 
     func testAntigravityNativeObservationsShareOneRowAndOneResultAccounting() throws {
-        for trackerFirst in [false, true] {
+        let orders: [(trackerFirst: Bool, providerHasOutput: Bool)] = [(false, false), (true, false), (false, true), (true, true)]
+        for (trackerFirst, providerHasOutput) in orders {
             accountedOutputs = []
             let noOp = AgentToolTrackingHooks.noOp
             let hooks = AgentToolTrackingHooks(
@@ -333,7 +334,7 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
             let output = #"{"result":"done"}"#
             let name = "mcp_RepoPromptCE_self_noop"
             let input = ["toolSummary": "Quietly close routine wake"]
-            let order = trackerFirst ? "host first" : "ACP first"
+            let order = "host first=\(trackerFirst), ACP terminal output=\(providerHasOutput)"
             func deliverTracker() {
                 runner.testHandleTrackerToolCall(invocationID: tracker, toolName: "self_noop", args: [:], session: session)
                 runner.testHandleTrackerToolResult(invocationID: tracker, toolName: "self_noop", args: [:], resultJSON: output, isError: false, session: session)
@@ -343,8 +344,13 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
             let rowID = try XCTUnwrap(session.items.first?.id)
             try deliverAntigravity("native", status: "pending", name: name, input: input, isStart: false, runner: runner, session: session)
             try deliverAntigravity("native", status: "in_progress", name: name, input: input, runner: runner, session: session)
+            XCTAssertEqual(accountedOutputs, trackerFirst ? [output] : [], order)
+            try deliverAntigravity(
+                "native", status: "completed", name: name, input: input, output: providerHasOutput ? output : nil,
+                runner: runner, session: session
+            )
+            XCTAssertEqual(accountedOutputs, (trackerFirst || providerHasOutput) ? [output] : [], order)
             if !trackerFirst { deliverTracker() }
-            try deliverAntigravity("native", status: "completed", name: name, input: input, output: output, runner: runner, session: session)
 
             var items = session.items
             let repaired = AgentSessionStreamRuntime.finalizePendingToolCallsInItems(
@@ -358,26 +364,72 @@ final class ACPToolObservationCorrelationTests: XCTestCase {
             XCTAssertEqual(items.map(\.toolName), ["self_noop"], order)
             XCTAssertEqual(items.map(\.toolResultJSON), [output], order)
             XCTAssertEqual(try AgentTranscriptToolNormalizer.toolExecution(for: XCTUnwrap(items.first))?.status, .success, order)
-            XCTAssertEqual(accountedOutputs.count, 1, order)
+            XCTAssertEqual(accountedOutputs, [output], order)
             withExtendedLifetime(harness) {}
         }
     }
 
-    func testAntigravityUnqualifiedSummaryDoesNotClaimHostRow() throws {
-        for trackerFirst in [false, true] {
-            let (harness, session, runner) = fixture(agent: .antigravity)
-            defer { withExtendedLifetime(harness) {} }
-            let tracker = UUID()
-            func deliverTracker() {
-                runner.testHandleTrackerToolCall(invocationID: tracker, toolName: "self_noop", args: [:], session: session)
-                runner.testHandleTrackerToolResult(invocationID: tracker, toolName: "self_noop", args: [:], resultJSON: #"{"result":"done"}"#, isError: false, session: session)
+    func testAntigravityUnqualifiedObservationsKeepTheirOwnRows() throws {
+        let observations: [(status: String, isStart: Bool, input: [String: String])] = [
+            ("pending", true, ["toolSummary": "Call self_noop"]),
+            ("pending", true, [:]),
+            ("in_progress", false, ["toolSummary": "Update self_noop"]),
+            ("completed", false, ["toolSummary": "Complete self_noop"]),
+            ("completed", false, [:])
+        ]
+        let hostOutput = #"{"result":"host completed"}"#
+        let providerOutput = #"{"result":"provider completed"}"#
+
+        for observation in observations {
+            for trackerFirst in [false, true] {
+                let (harness, session, runner) = fixture(agent: .antigravity)
+                defer { withExtendedLifetime(harness) {} }
+                let tracker = UUID()
+                let diagnostic = "\(observation.status), start=\(observation.isStart), input=\(observation.input), host first=\(trackerFirst)"
+                func startTracker() {
+                    runner.testHandleTrackerToolCall(invocationID: tracker, toolName: "self_noop", args: [:], session: session)
+                }
+                if trackerFirst { startTracker() }
+                try deliverAntigravity(
+                    "unqualified", status: observation.status, name: "self_noop", input: observation.input,
+                    output: observation.status == "completed" ? providerOutput : nil,
+                    isStart: observation.isStart, runner: runner, session: session
+                )
+                if !trackerFirst { startTracker() }
+
+                XCTAssertEqual(session.items.count, 2, diagnostic)
+                let hostRow = try XCTUnwrap(session.items.first { $0.toolInvocationID == tracker }, diagnostic)
+                let providerRow = try XCTUnwrap(session.items.first { $0.toolInvocationID != tracker }, diagnostic)
+                XCTAssertEqual(hostRow.kind, .toolCall, diagnostic)
+                runner.testHandleTrackerToolResult(
+                    invocationID: tracker, toolName: "self_noop", args: [:],
+                    resultJSON: hostOutput, isError: false, session: session
+                )
+                try deliverAntigravity("unqualified", status: "completed", name: "self_noop", output: providerOutput, runner: runner, session: session)
+                XCTAssertEqual(session.items.count, 2, diagnostic)
+                XCTAssertEqual(session.items.first { $0.id == hostRow.id }?.toolResultJSON, hostOutput, diagnostic)
+                XCTAssertEqual(session.items.first { $0.id == providerRow.id }?.toolResultJSON, providerOutput, diagnostic)
             }
-            if trackerFirst { deliverTracker() }
-            try deliverAntigravity("unqualified", status: "pending", name: "self_noop", input: ["toolSummary": "Call self_noop"], runner: runner, session: session)
-            if !trackerFirst { deliverTracker() }
-            XCTAssertEqual(session.items.count, 2, trackerFirst ? "host first" : "ACP first")
-            XCTAssertEqual(session.items.first(where: { $0.toolInvocationID == tracker })?.toolResultJSON, #"{"result":"done"}"#)
         }
+    }
+
+    func testAntigravityTrackerResultAloneDoesNotClaimUnqualifiedProviderCall() throws {
+        let (harness, session, runner) = fixture(agent: .antigravity)
+        defer { withExtendedLifetime(harness) {} }
+        try deliverAntigravity(
+            "unqualified", status: "pending", name: "self_noop", input: ["toolSummary": "Call self_noop"],
+            runner: runner, session: session
+        )
+        let providerRow = try XCTUnwrap(session.items.first)
+        let tracker = UUID()
+        let output = #"{"result":"host completed"}"#
+        runner.testHandleTrackerToolResult(
+            invocationID: tracker, toolName: "self_noop", args: [:],
+            resultJSON: output, isError: false, session: session
+        )
+        XCTAssertEqual(session.items.count, 2)
+        XCTAssertEqual(session.items.first { $0.id == providerRow.id }?.kind, .toolCall)
+        XCTAssertEqual(session.items.first { $0.toolInvocationID == tracker }?.toolResultJSON, output)
     }
 
     private func deliverAntigravity(
