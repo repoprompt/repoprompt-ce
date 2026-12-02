@@ -18972,10 +18972,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// Settle a committed local deletion without hydrating a missing runtime or contacting a
     /// provider's conversation store. A successor binding owns all tab-local state.
-    func finalizeOwnedSubagentDeletions(_ sessionIDs: Set<UUID>, workspaceID: UUID, workspaceReferenceIDs: Set<UUID>) async -> Set<UUID> {
-        guard !sessionIDs.isEmpty else { return [] }
+    func finalizeOwnedSubagentDeletions(
+        _ sessionIDs: Set<UUID>, workspaceID: UUID, workspaceReferenceIDs: Set<UUID>,
+        expectedTabIDs: [UUID: UUID]
+    ) async -> (runtime: Set<UUID>, references: Set<UUID>) {
+        guard !sessionIDs.isEmpty else { return ([], []) }
         let bindings = sessions.values.compactMap { session -> (TabSession, UUID, PersistentBindingTransitionToken)? in
-            guard let id = session.activeAgentSessionID, sessionIDs.contains(id) else { return nil }
+            guard let id = session.activeAgentSessionID, sessionIDs.contains(id),
+                  session.persistentSessionBindingIdentity?.workspaceID == workspaceID,
+                  expectedTabIDs[id].map({ $0 == session.tabID }) ?? true
+            else { return nil }
             return (session, id, session.persistentBindingTransitionToken())
         }
         // Clear the departed bindings' tab flags before teardown can yield to a successor.
@@ -19029,12 +19035,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         let workspaceReferences = workspaceReferenceIDs.subtracting(failures)
-        if !workspaceReferences.isEmpty {
-            let unsettled = await workspaceManager?.settleDeletedAgentSessionReferences(workspaceReferences, workspaceID: workspaceID)
-            failures.formUnion(unsettled ?? workspaceReferences)
-        }
+        let referenceFailures = await workspaceManager?.settleDeletedAgentSessionReferences(
+            workspaceReferences, workspaceID: workspaceID, expectedTabIDs: expectedTabIDs
+        ) ?? workspaceReferences
         if var snapshot = lastKnownWorkspaceSnapshot, snapshot.id == workspaceID {
-            let settled = sessionIDs.subtracting(failures)
+            let settled = sessionIDs.subtracting(failures).subtracting(referenceFailures)
             for index in snapshot.composeTabs.indices where snapshot.composeTabs[index].activeAgentSessionID.map(settled.contains) == true {
                 snapshot.composeTabs[index].activeAgentSessionID = nil
             }
@@ -19052,7 +19057,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             syncSidebarUIState(refresh: true, reason: .sessionIndex)
         }
         if runtimeChanged { syncComposerUIState() }
-        return failures
+        if let manager = workspaceManager {
+            for id in workspaceReferences.subtracting(referenceFailures) {
+                guard manager.activeWorkspaceID == workspaceID, let tabID = expectedTabIDs[id],
+                      let workspace = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace,
+                      let tab = workspace.composeTabs.first(where: { $0.id == tabID })
+                      ?? workspace.stashedTabs.first(where: { $0.tab.id == tabID })?.tab,
+                      tab.activeAgentSessionID == nil, sessions[tabID] == nil
+                else { continue }
+                if currentTabID == tabID { onTabChanged(tabID) }
+                postAgentSessionBindingDidChange(tabID: tabID, previousSessionID: id, sessionID: nil)
+            }
+        }
+        return (failures, referenceFailures.union(workspaceReferenceIDs.intersection(failures)))
     }
 
     @discardableResult

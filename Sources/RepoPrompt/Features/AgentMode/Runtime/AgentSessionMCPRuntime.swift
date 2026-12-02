@@ -418,6 +418,8 @@ final class AgentSessionMCPRuntime {
         if originalContext.preparedEpoch != nil {
             return
         }
+        let releasePreparation = session.holdMCPControlPreparation(for: writer.identity.restoration)
+        defer { releasePreparation() }
         let scopedTransitionIntent = originalContext.pendingEpochTransition.flatMap { intent -> AgentRunEpochTransitionIntent? in
             guard intent.token == transitionToken,
                   intent.expectedCurrentEpoch == originalContext.currentEpoch

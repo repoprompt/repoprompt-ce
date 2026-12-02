@@ -4194,6 +4194,13 @@ class OracleViewModel: ObservableObject {
 
     // MARK: - Tab Close Cleanup
 
+    func hasActiveWork(forTabID tabID: UUID) -> Bool {
+        headlessRuntime.hasActiveStream(for: tabID) || sessions.contains { session in
+            session.composeTabID == tabID
+                && (streamingSessions.contains(session.id) || runStateBySession[session.id]?.pendingAttachmentPreparationID != nil)
+        }
+    }
+
     /// Called before compose tabs are closed. Cancels all running streams for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {

@@ -1752,6 +1752,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - Tab Close Cleanup
 
+    func hasActiveWork(forTabID tabID: UUID) -> Bool {
+        sessions[tabID]?.isBackgroundPlanGenerating == true
+            || runRegistry.records(tabID: tabID).contains { !$0.isTerminal }
+    }
+
     /// Called before compose tabs are closed. Cancels all running tasks for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {

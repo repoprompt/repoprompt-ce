@@ -230,12 +230,23 @@ struct AgentManageMCPToolService {
         // A dedicated host still owns its control and workspace resources after its run ends.
         // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
         return writer.session.blocksOwnedSubagentCleanup
+            || writer.session.selfCompactState.blocksOverseerDelivery
+            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
             || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
     }
 
-    private static func cleanupLocallyActive(_ id: UUID, workspaceID: UUID) -> Bool {
+    private static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
+        guard let carrier, let window = windows.first(where: { $0.windowID == carrier.windowID }) else { return false }
+        return window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID)
+            || window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
+    }
+
+    private static func cleanupLocallyActive(
+        _ id: UUID, workspaceID: UUID, carrier: OwnedSubagentCarrier?, windows: [WindowState]
+    ) -> Bool {
         !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id)
             || writerBlocksCleanup(try? cleanupWriter(id, workspaceID: workspaceID))
+            || cleanupTabHasActiveWork(carrier, windows: windows)
     }
 
     private static func cleanupWriter(
@@ -317,6 +328,10 @@ struct AgentManageMCPToolService {
                     continue
                 }
                 let carrier = try Self.cleanupCarrier(id, in: census, workspaceID: workspaceID)
+                if Self.cleanupTabHasActiveWork(carrier, windows: visibleWindows) {
+                    active += 1
+                    continue
+                }
                 carriers[id] = carrier
                 writers[id] = writer?.identity
                 if action == "archive", carrier == nil { noTab += 1 }
@@ -365,10 +380,13 @@ struct AgentManageMCPToolService {
             // Keep the admitted physical owners even if unlink's commit observer closes one.
             let runtimeOwners = WindowStatesManager.shared.sessionRuntimeWindows
             let physicalOwners = Set(visibleWindows.map(ObjectIdentifier.init))
+            let workspaceFileURL = workspace.isEphemeral ? nil : window.workspaceManager.workspaceFileURL(for: workspace)
             let result = try await data.deleteOwnedSubagents(
                 eligible, ownerID: ownerID, workspace: workspace, deadline: deadline,
                 commitIsCurrent: { id in
-                    if Self.cleanupLocallyActive(id, workspaceID: workspaceID) { throw AgentSessionDataService.OwnedSubagentBecameActive() }
+                    if Self.cleanupLocallyActive(id, workspaceID: workspaceID, carrier: frozenCarriers[id], windows: visibleWindows) {
+                        throw AgentSessionDataService.OwnedSubagentBecameActive()
+                    }
                     return callerBindingIsCurrent() && liveProof([id])
                 },
                 canUnlink: { id in
@@ -385,28 +403,46 @@ struct AgentManageMCPToolService {
             }
             stoppedEarly = result.stoppedEarly
             if result.indexWriteFailed { failed.formUnion(committed) }
-            let requiredByWindow = Dictionary(grouping: committed) { frozenCarriers[$0]?.windowID ?? window.windowID }.mapValues(Set.init)
-            var verifiedWindows = Set<Int>()
-            var seen = Set<ObjectIdentifier>()
-            for owner in runtimeOwners where !committed.isEmpty && seen.insert(ObjectIdentifier(owner.agentModeViewModel)).inserted {
-                let required = requiredByWindow[owner.windowID] ?? []
-                let verifyWorkspace = !required.isEmpty && physicalOwners.contains(ObjectIdentifier(owner)) && !owner.isClosing
-                let unsettled = await owner.agentModeViewModel.finalizeOwnedSubagentDeletions(
-                    committed, workspaceID: workspaceID, workspaceReferenceIDs: verifyWorkspace ? required : []
-                )
+            if !committed.isEmpty {
+                let expectedTabIDs = frozenCarriers.mapValues(\.tabID)
+                let connectionID = metadata.connectionID
+                let deletedIDs = result.deleted
+                // An unlink is irreversible. Finish its settlement independently of request
+                // cancellation and recover the exact carrier in the canonical journal if needed.
+                let unsettled = await Task { @MainActor in
+                    var referenceFailures = committed
+                    var runtimeFailures = Set<UUID>()
+                    let requiredByWindow = Dictionary(grouping: committed) {
+                        frozenCarriers[$0]?.windowID ?? window.windowID
+                    }.mapValues(Set.init)
+                    var seen = Set<ObjectIdentifier>()
+                    for owner in runtimeOwners where seen.insert(ObjectIdentifier(owner.agentModeViewModel)).inserted {
+                        let required = requiredByWindow[owner.windowID] ?? []
+                        let verifyWorkspace = physicalOwners.contains(ObjectIdentifier(owner)) && !owner.isClosing
+                        let unsettled = await owner.agentModeViewModel.finalizeOwnedSubagentDeletions(
+                            committed, workspaceID: workspaceID, workspaceReferenceIDs: verifyWorkspace ? required : [],
+                            expectedTabIDs: expectedTabIDs
+                        )
+                        runtimeFailures.formUnion(unsettled.runtime)
+                        if verifyWorkspace, !owner.isClosing, WindowStatesManager.shared.allWindows.contains(where: { $0 === owner }) {
+                            referenceFailures.subtract(required.subtracting(unsettled.references))
+                        }
+                    }
+                    if let workspaceFileURL, !referenceFailures.isEmpty {
+                        referenceFailures = await window.workspaceManager.settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+                            referenceFailures, expectedTabIDs: expectedTabIDs, workspaceID: workspaceID,
+                            fileURL: workspaceFileURL, connectionID: connectionID
+                        )
+                    }
+                    // Registration is process-owned; the view models own local bindings.
+                    for id in deletedIDs {
+                        if let registration = await AgentRunSessionStore.currentRegistration(for: id) {
+                            await AgentRunSessionStore.cleanup(registration: registration)
+                        }
+                    }
+                    return runtimeFailures.union(referenceFailures)
+                }.value
                 failed.formUnion(unsettled)
-                if verifyWorkspace, !owner.isClosing, WindowStatesManager.shared.allWindows.contains(where: { $0 === owner }) {
-                    verifiedWindows.insert(owner.windowID)
-                }
-            }
-            for (windowID, ids) in requiredByWindow where !verifiedWindows.contains(windowID) {
-                failed.formUnion(ids)
-            }
-            // Registration is process-owned; view-model cleanup above only owns its local binding.
-            for id in result.deleted {
-                if let registration = await AgentRunSessionStore.currentRegistration(for: id) {
-                    await AgentRunSessionStore.cleanup(registration: registration)
-                }
             }
         } else if !stoppedEarly {
             var verified: [UUID] = []
@@ -471,7 +507,9 @@ struct AgentManageMCPToolService {
                         },
                         isAuthorized: {
                             guard clock.now < deadline, !Task.isCancelled, callerBindingIsCurrent() else { return false }
-                            becameActive.formUnion(group.filter { Self.cleanupLocallyActive($0, workspaceID: workspaceID) })
+                            becameActive.formUnion(group.filter {
+                                Self.cleanupLocallyActive($0, workspaceID: workspaceID, carrier: frozenCarriers[$0], windows: visibleWindows)
+                            })
                             return becameActive.isEmpty
                                 && group.allSatisfy { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: $0) }
                                 && liveProof(group)

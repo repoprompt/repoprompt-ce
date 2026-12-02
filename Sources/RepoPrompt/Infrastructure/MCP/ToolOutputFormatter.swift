@@ -6329,6 +6329,9 @@ extension ToolOutputFormatter {
             return formatGeneric(value: value)
         }
         let rawOp = args["op"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if rawOp == "cleanup_subagents" {
+            return formatGeneric(value: value)
+        }
         if rawOp == "extract_handoff" || rawOp == "handoff" {
             let outputPath = object["output_path"]?.stringValue
             let handoffXML = object["handoff_xml"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)

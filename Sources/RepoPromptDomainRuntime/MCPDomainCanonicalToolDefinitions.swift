@@ -10,7 +10,7 @@ import RepoPromptShared
 package enum MCPDomainCanonicalToolDefinitions {
     private static let baseDefinitions = decodeDefinitions()
     package static let definitions: [MCPDomainToolDefinition] = baseDefinitions.map(advertiseOwnedSubagentCleanup)
-    static let agentManageWithoutOwnedSubagentCleanup = baseDefinitions.first { $0.name == MCPWindowToolName.agentManage }
+    package static let agentManageWithoutOwnedSubagentCleanup = baseDefinitions.first { $0.name == MCPWindowToolName.agentManage }
 
     package static func definition(named name: String) -> MCPDomainToolDefinition? {
         definitionsByName[name]
