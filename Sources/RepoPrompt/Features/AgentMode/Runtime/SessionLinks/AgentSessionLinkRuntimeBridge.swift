@@ -524,6 +524,10 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         target: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentSessionLinkSendLiveness
 
+    /// Checks the exact target's workflow eligibility before changing its pending send.
+    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for candidate: AgentSessionLinkEndpointCandidate) -> Bool
+    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence?
+
     /// Runs the whole cross-session send transaction on the target's MainActor.
     ///
     /// The host owns every step that must not be split across an actor hop: readiness admission, the
@@ -531,9 +535,6 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     /// dispatch. Returning a value outcome keeps the bridge free of view-model types.
     ///
     /// - Parameter liveness: host-backed probe re-read at every fence the transaction crosses.
-    func agentSessionLinkRouteToolSupport(for candidate: AgentSessionLinkEndpointCandidate) -> MCPRouteToolSupport
-    func agentSessionLinkStartStopFence(for candidate: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence?
-
     func agentSessionLinkPerformSend(
         to candidate: AgentSessionLinkEndpointCandidate,
         request: AgentSessionLinkSendRequest,
@@ -742,8 +743,8 @@ extension AgentSessionLinkEndpointHost {
 
     func agentSessionLinkForgetDeletedSubagent(_: UUID) {}
 
-    func agentSessionLinkRouteToolSupport(for _: AgentSessionLinkEndpointCandidate) -> MCPRouteToolSupport {
-        .none
+    func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for _: AgentSessionLinkEndpointCandidate) -> Bool {
+        workflow.builtInWorkflow == nil
     }
 
     func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
@@ -8034,7 +8035,7 @@ final class AgentSessionLinkRuntimeBridge {
         guard let startStopFence = host.agentSessionLinkStartStopFence(for: target.candidate) else {
             return .send(.blocked(.endpointStopFence))
         }
-        if let workflow, AgentWorkflowAvailability.current(workflow, routeToolSupport: host.agentSessionLinkRouteToolSupport(for: target.candidate)) != .available {
+        if let workflow, !host.agentSessionLinkAdmitsWorkflow(workflow, for: target.candidate) {
             return .send(.blocked(.workflowUnavailable))
         }
         let entry = AgentSessionLinkPendingSend(
