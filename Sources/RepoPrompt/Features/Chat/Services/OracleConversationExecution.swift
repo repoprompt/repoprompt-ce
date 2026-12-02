@@ -254,7 +254,22 @@ struct OracleConversationExecution {
         onDelta: (@Sendable (String) async -> Void)? = nil,
         onPartial: ((String) -> Void)? = nil
     ) async throws -> String {
-        guard !OracleConversationHistory.isStreaming(lane.session.id) else { throw ChatToolError.invalidParams("An Oracle turn is already running for this chat") }
+        let admission = OracleHistoryAdmission.shared
+        try admission.require(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID)
+        try Task.checkCancellation()
+        let turn = try admission.beginTurn(
+            sessionID: lane.session.id, workspaceID: history.workspace.id, workspace: history.workspace, queryID: queryID, origin: .shared
+        )
+        defer { admission.finishTurn(turn) }
+        if let file = lane.session.fileURL {
+            let current = try await history.lookup(lane.session.id.uuidString)
+            guard current.savedAt == lane.session.savedAt, current.fileURL == file else {
+                throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+        }
+        try admission.require(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID)
+        try admission.requirePublication(turn)
+        try Task.checkCancellation()
         let modelName = lane.model.displayName
         let task = Task {
             try await executeLane(lane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta) { text, reasoning in

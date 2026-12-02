@@ -111,7 +111,8 @@ enum OraclePromptPackaging {
                 target: target,
                 scope: .all,
                 selectedAbsolutePaths: [],
-                repoURL: resolvedRepo.rootURL
+                repoURL: resolvedRepo.rootURL,
+                allowCachedResult: false
             )
             return result.text.isEmpty ? nil : result.text
         } catch {

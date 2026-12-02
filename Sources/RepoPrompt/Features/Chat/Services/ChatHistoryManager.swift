@@ -613,7 +613,7 @@ actor ChatDataService {
 
     @MainActor
     private static func pruneInactiveSingle(at url: URL, id: UUID) -> Bool {
-        guard !OracleConversationHistory.isStreaming(id) else { return false }
+        guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil else { return false }
         do {
             return try fileSaveQueue.sync {
                 try AppProfileLocations.current.validateMetadataFile(url)

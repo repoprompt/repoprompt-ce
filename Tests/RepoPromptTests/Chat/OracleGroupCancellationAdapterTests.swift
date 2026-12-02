@@ -179,6 +179,100 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         XCTAssertFalse(oracle.streamingSessions.contains(id))
     }
 
+    func testWindowAndSharedOracleTakeTurnsOnTheSameChat() async throws {
+        let (oracle, context, workspace) = try await conversationFixture()
+        var seed = ChatSession(workspaceID: workspace.id, composeTabID: context.tabID, preferredAIModel: AIModel.gpt54Mini.rawValue, oracleExecutionAuthority: .frozen)
+        seed.messages = [.init(isUser: true, rawText: "seed", sequenceIndex: 0)]
+        seed.fileURL = try await oracle.chatData.saveChatSession(seed, for: workspace)
+        oracle.sessions.append(seed)
+        let id = seed.id
+        let windowStream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let sharedStream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let lastStream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let pendingSave = OracleFoundationGate()
+        var expectedStream: AsyncThrowingStream<ChatStreamOutput, Error>? = windowStream.stream
+        var providerCalls = 0
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            guard let stream = expectedStream else {
+                XCTFail("A competing turn reached the provider")
+                throw CancellationError()
+            }
+            expectedStream = nil
+            providerCalls += 1
+            return (UUID(), stream)
+        }
+        defer {
+            pendingSave.release()
+            windowStream.continuation.finish()
+            sharedStream.continuation.finish()
+            lastStream.continuation.finish()
+            oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+        }
+        let execution = try oracle.agentOracleExecution(context: context, requireCurrent: {})
+
+        func args(_ message: String) -> [String: Value] {
+            ["chat_id": .string(id.uuidString), "message": .string(message)]
+        }
+        func sendFromWindow(_ message: String) async throws -> [String: Value] {
+            try await oracle.tool_chatSendWithConfiguredRoster(args: args(message), promptVM: oracle.promptViewModel, tabContext: context)
+        }
+        func finish(_ output: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation, text: String) {
+            output.yield(.init(text: text, reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        }
+
+        let physical = Task { try await sendFromWindow("window turn") }
+        try await AsyncTestWait.waitUntil("the window owns the provider") { providerCalls == 1 }
+        let physicalQuery = try XCTUnwrap(oracle.activeQueryId(for: id))
+        do {
+            _ = try await execution.send(args("blocked shared turn"), context: context)
+            XCTFail("The shared route must not replace a live window turn")
+        } catch let error as ChatToolError {
+            XCTAssertEqual(error.code, .invalidParams)
+            XCTAssertEqual(error.message, "An Oracle turn is already running for this chat")
+        }
+        XCTAssertEqual(oracle.activeQueryId(for: id), physicalQuery)
+
+        oracle.scheduleTrackedAutosave(for: seed) { await pendingSave.wait() }
+        finish(windowStream.continuation, text: "window answer")
+        try await AsyncTestWait.waitUntil("the window finalized its answer while its save is held") {
+            oracle.messagesSnapshot(for: id).last?.isFinalized == true
+        }
+        do {
+            _ = try await execution.send(args("blocked during save"), context: context)
+            XCTFail("The window must keep the chat through durable publication")
+        } catch let error as ChatToolError {
+            XCTAssertEqual(error.code, .invalidParams)
+            XCTAssertEqual(error.message, "An Oracle turn is already running for this chat")
+        }
+        pendingSave.release()
+        _ = try await physical.value
+
+        expectedStream = sharedStream.stream
+        let shared = Task { try await execution.send(args("shared turn"), context: context) }
+        try await AsyncTestWait.waitUntil("the shared route owns the provider") { providerCalls == 2 }
+        let sharedQuery = try XCTUnwrap(oracle.activeQueryId(for: id))
+        do {
+            _ = try await sendFromWindow("blocked window turn")
+            XCTFail("The window route must not cancel a live shared turn")
+        } catch let error as ChatToolError {
+            XCTAssertEqual(error.code, .invalidParams)
+            XCTAssertEqual(error.message, "An Oracle turn is already running for this chat")
+        }
+        XCTAssertEqual(oracle.activeQueryId(for: id), sharedQuery)
+        finish(sharedStream.continuation, text: "shared answer")
+        _ = try await shared.value
+
+        expectedStream = lastStream.stream
+        finish(lastStream.continuation, text: "window follow-up answer")
+        _ = try await sendFromWindow("window follow-up")
+        let saved = try await oracle.chatData.oracleSession(id: id, workspace: workspace)
+        XCTAssertEqual(saved?.messages.map(\.rawText), [
+            "seed", "window turn", "window answer", "shared turn", "shared answer", "window follow-up", "window follow-up answer"
+        ])
+        XCTAssertEqual(providerCalls, 3)
+    }
+
     func testOwnerDrainJoinsProviderDisposal() async throws {
         let entered = expectation(description: "stream opened")
         let disposing = expectation(description: "provider disposing")
