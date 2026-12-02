@@ -226,6 +226,9 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         try await AsyncTestWait.waitUntil("both lanes opened") { outputs.count == 2 }
         let primary = try XCTUnwrap(oracle.sessions.first { $0.oracleLaneIndex == 0 })
         let sibling = try XCTUnwrap(oracle.sessions.first { $0.oracleLaneIndex == 1 })
+        let members = [primary, sibling]
+        let modelNames: [String?] = [AIModel.gpt54Mini.displayName, AIModel.gpt54.displayName]
+        XCTAssertEqual(members.map { oracle.oracleMemberPresentation(for: $0).capturedModelName }, modelNames)
         outputs[.gpt54Mini]?.yield(.init(text: "primary", reasoning: nil, tokens: .init()))
         outputs[.gpt54]?.yield(.init(text: "", reasoning: "still thinking", tokens: .init()))
         try await AsyncTestWait.waitUntil("both transcripts arrived") {
@@ -233,14 +236,22 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
         let late = OracleViewModel(aiQueriesService: oracle.aiQueriesService, promptViewModel: oracle.promptViewModel, workspaceManager: oracle.workspaceManager, chatData: oracle.chatData)
         XCTAssertEqual(late.streamingSessions, [primary.id, sibling.id])
+        XCTAssertEqual(members.map { late.oracleMemberPresentation(for: $0).capturedModelName }, modelNames)
         XCTAssertEqual(late.messagesSnapshot(for: primary.id).last?.content, "primary")
         XCTAssertEqual(late.messagesSnapshot(for: sibling.id).last?.reasoningContent, "still thinking")
         outputs[.gpt54Mini]?.yield(.init(text: "", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
         outputs[.gpt54Mini]?.finish()
-        try await AsyncTestWait.waitUntil("only sibling remains live") { late.streamingSessions == [sibling.id] }
+        try await AsyncTestWait.waitUntil("primary settled while its sibling remains live") {
+            late.streamingSessions == [sibling.id] && late.oracleMemberPresentation(for: primary).status == .settled
+        }
         XCTAssertEqual(late.messagesSnapshot(for: sibling.id).last?.reasoningContent, "still thinking")
+        let reopened = OracleViewModel(aiQueriesService: oracle.aiQueriesService, promptViewModel: oracle.promptViewModel, workspaceManager: oracle.workspaceManager, chatData: oracle.chatData)
+        reopened.sessions = late.sessions
+        XCTAssertEqual(members.map { reopened.oracleMemberPresentation(for: $0).capturedModelName }, modelNames)
         outputs[.gpt54]?.finish(throwing: CancellationError())
         _ = try await group.value
+        XCTAssertEqual(members.map { reopened.oracleMemberPresentation(for: $0).status }, [.completed, .cancelled])
+        XCTAssertEqual(members.map { reopened.oracleMemberPresentation(for: $0).capturedModelName }, modelNames)
         let file = try XCTUnwrap(sibling.fileURL)
         try Data("corrupt".utf8).write(to: file)
         let followArgs: [String: Value] = ["chat_id": .string(primary.shortID), "message": .string("follow")]

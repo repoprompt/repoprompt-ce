@@ -1313,6 +1313,12 @@ class OracleViewModel: ObservableObject {
             transcriptChanges.send(sessionID)
         case let .group(document, invocationID): recordOracleGroupPresentation(document, invocationID: invocationID)
         case let .progress(event, owner, invocationID): receiveOracleGroupProgress(event, owner: owner, invocationID: invocationID)
+        case let .groupLaneModel(member, name, providerID, groupID, owner, turnID, invocationID):
+            let key = OracleGroupPresentation.Key(groupID: groupID, owner: owner)
+            guard let current = oracleGroupPresentations[key] else { return }
+            var presentation = current
+            presentation.captureModelName(name, providerID: providerID, member: member, turnID: turnID, invocationID: invocationID)
+            if presentation != current { oracleGroupPresentations[key] = presentation }
         case let .finished(invocationID):
             Task { @MainActor [weak self] in
                 guard let self, workspaceManager.activeWorkspaceID == workspaceID else { return }
