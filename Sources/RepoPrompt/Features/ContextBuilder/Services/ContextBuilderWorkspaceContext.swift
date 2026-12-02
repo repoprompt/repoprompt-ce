@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -139,7 +140,7 @@ struct ContextBuilderWorkspaceContext {
         readinessDiagnosticSink: ContextBuilderWorkspaceReadinessDiagnosticSink? = nil
     ) async throws -> Self {
         let frozenRootPaths = primaryRootSnapshot?.roots.map(\.standardizedFullPath) ?? workspaceRepoPaths
-        let singleUnboundRoot = bindings.isEmpty && frozenRootPaths.count == 1 ? frozenRootPaths.first : nil
+        let singleUnboundRoot = bindings.isEmpty && frozenRootPaths.count == 1 ? frozenRootPaths.first.map(GitRepoRootAuthorization.canonicalPath) : nil
         let reviewGitContext = await FrozenPromptGitReviewContext.make(
             workspaceID: workspaceID,
             workspaceDirectoryPath: workspaceDirectoryPath,
@@ -148,9 +149,8 @@ struct ContextBuilderWorkspaceContext {
             sessionID: parentAgentSessionID,
             bindings: bindings,
             base: "HEAD",
-            selectedRootPath: singleUnboundRoot,
             store: store
-        )
+        ).capturingCompleteDiffRoot(singleUnboundRoot)
         let reviewTargetResolution = try await ContextBuilderReviewTargetResolver(
             diagnosticSink: reviewDiagnosticSink
         ).resolve(

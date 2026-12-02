@@ -61,10 +61,11 @@ import XCTest
                     try git.stage("README.md", at: url)
                     try git.commit("Initial capture fixture", at: url)
                 }
-                let selectedRoot = try XCTUnwrap(roots.last).standardizedFullPath
-                try git.write("selected checkout changes\n", to: "README.md", at: URL(fileURLWithPath: selectedRoot, isDirectory: true))
+                let selectedRoot = try XCTUnwrap(roots.last)
+                let selectedRootURL = URL(fileURLWithPath: selectedRoot.standardizedFullPath, isDirectory: true)
+                try git.write("selected checkout changes\n", to: "README.md", at: selectedRootURL)
                 var snapshot = unselected.frozenTabContext
-                snapshot.selection = StoredSelection(selectedPaths: [selectedRoot + "/README.md"])
+                snapshot.selection = StoredSelection(selectedPaths: [selectedRootURL.appendingPathComponent("README.md").path])
                 let context = try await ContextBuilderWorkspaceContext.resolved(
                     snapshot: snapshot, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
                     bindings: [], workspaceRepoPaths: driver.fixture.workspace.repoPaths, workspaceDirectoryPath: driver.fixture.base.path,
@@ -79,10 +80,29 @@ import XCTest
                     selection: snapshot.selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext,
                     reviewGitContext: context.reviewGitContext, include: ["tokens"], display: .relative
                 )
-                let diff = await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: selectedRoot, compareIntent: .uncommittedHEAD)
+                let diff = await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: selectedRootURL.path, compareIntent: .uncommittedHEAD)
                 let expected = try XCTUnwrap(diff)
                 XCTAssertTrue(expected.contains("+selected checkout changes"))
                 XCTAssertEqual(result.tokenStats?.git, TokenCalculationService.estimateTokens(for: expected))
+
+                let alias = driver.fixture.base.appendingPathComponent("checkout-alias", isDirectory: true)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: selectedRootURL)
+                let soleRootScope = WorkspaceLookupContext(rootScope: .validatedSessionBoundWorkspace(canonicalRoots: [selectedRoot], physicalRoots: []), bindingProjection: nil)
+                let deferred = try await ContextBuilderWorkspaceContext.resolved(
+                    snapshot: unselected.frozenTabContext, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
+                    bindings: [], workspaceRepoPaths: [alias.path], workspaceDirectoryPath: driver.fixture.base.path,
+                    lookupContext: soleRootScope, store: store
+                )
+                guard case let .deferred(authority) = deferred.reviewTargetResolution else { return XCTFail("Empty selection should defer review checkout election") }
+                XCTAssertEqual(authority.reviewGitContext, deferred.reviewGitContext)
+                XCTAssertEqual(deferred.reviewGitContext.completeDiffRootPath, selectedRootURL.resolvingSymlinksInPath().standardizedFileURL.path)
+
+                let subfolder = selectedRootURL.appendingPathComponent("docs", isDirectory: true)
+                try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
+                let completeParentDiff = await OraclePromptPackaging.resolveCompleteGitDiff(
+                    rootPath: subfolder.resolvingSymlinksInPath().standardizedFileURL.path, compareIntent: .uncommittedHEAD, requiresExactRoot: true
+                )
+                XCTAssertEqual(completeParentDiff, PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage)
             }
         }
 

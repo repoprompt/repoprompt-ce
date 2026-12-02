@@ -964,6 +964,13 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let originalChildConnection = try launchedHost.route.fileReadConnection(
                         metadata: .init(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
                     )
+                    let childPromptContext = await ServerNetworkManager.shared.workflowPromptContext(for: childConnectionID)
+                    let childPrompt = try XCTUnwrap(childPromptContext)
+                    XCTAssertTrue(childPrompt.sessionPolicy.isParented)
+                    if manuallyAddedWorktree != nil { XCTAssertEqual(childPrompt.sessionPolicy.role, .direct) }
+                    XCTAssertTrue(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-build" })
+                    XCTAssertFalse(MCPPromptRegistry.listPrompts(agent: childPrompt).contains { $0.name == "rp-refactor" })
+                    XCTAssertThrowsError(try MCPPromptRegistry.getPrompt(named: "rp-refactor", arguments: nil, agent: childPrompt))
                     let reference = Value.string(launchedID.uuidString)
                     let polled = try await invoke(MCPWindowToolName.agentRun, ["op": .string("poll"), "session_id": reference])
                     XCTAssertEqual(polled.objectValue?["session_id"], reference)

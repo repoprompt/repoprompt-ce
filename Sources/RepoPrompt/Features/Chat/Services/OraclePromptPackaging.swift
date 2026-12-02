@@ -103,9 +103,9 @@ enum OraclePromptPackaging {
         compareIntent: ReviewGitCompareIntent,
         requiresExactRoot: Bool = false
     ) async -> String? {
-        guard let resolvedRepo = await VCSService.shared.resolveRepo(
-            from: URL(fileURLWithPath: rootPath, isDirectory: true)
-        ), !requiresExactRoot || GitRepoRootAuthorization.canonicalPath(resolvedRepo.rootPath) == GitRepoRootAuthorization.canonicalPath(rootPath)
+        let capturedRoot = URL(fileURLWithPath: rootPath, isDirectory: true)
+        guard let resolvedRepo = await VCSService.shared.resolveRepo(from: capturedRoot),
+              !requiresExactRoot || GitRepoRootAuthorization.canonicalPath(resolvedRepo.rootURL.path) == rootPath
         else { return PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage }
         let target: GitDiffTarget = switch compareIntent {
         case .uncommittedHEAD:
@@ -118,7 +118,7 @@ enum OraclePromptPackaging {
                 target: target,
                 scope: .all,
                 selectedAbsolutePaths: [],
-                repoURL: resolvedRepo.rootURL
+                repoURL: requiresExactRoot ? capturedRoot : resolvedRepo.rootURL
             )
             return result.text.isEmpty ? nil : result.text
         } catch {

@@ -1173,6 +1173,28 @@ final class MCPStateSubscriptionTests: XCTestCase {
         }
     }
 
+    func testAgentWorkflowPromptOnlyRendersAvailableHousekeeping() throws {
+        let support = MCPIndependentHostCapabilities.independentRouteToolSupport
+        let policy = AgentWorkflowAvailability.SessionPolicy(role: .engineer, allowsAgentExternalControlTools: true)
+        let agent = MCPPromptRegistry.AgentContext(support: support, sessionPolicy: policy, disabledTools: [], mcpEnabled: true)
+        let restricted = MCPPromptRegistry.AgentContext(
+            support: support, sessionPolicy: policy, disabledTools: [MCPWindowToolName.fileActions], mcpEnabled: true
+        )
+        let agentPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: agent)
+        let restrictedPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil, agent: restricted)
+        let externalPrompt = try MCPPromptRegistry.getPrompt(named: "rp-orchestrate", arguments: nil)
+        guard case let .text(agentText) = agentPrompt.messages.first?.content,
+              case let .text(restrictedText) = restrictedPrompt.messages.first?.content,
+              case let .text(externalText) = externalPrompt.messages.first?.content else { return XCTFail("Missing Orchestrate prompt") }
+        XCTAssertFalse(agentText.contains("cleanup_sessions"))
+        XCTAssertFalse(agentText.contains("agent_manage list_sessions"))
+        XCTAssertTrue(agentText.contains("agent_run poll"))
+        XCTAssertEqual(agentText.contains("file_actions.delete"), support.supports(.fileActions(["delete"])))
+        XCTAssertFalse(restrictedText.contains("file_actions.delete"))
+        XCTAssertTrue(externalText.contains("cleanup_sessions"))
+        XCTAssertTrue(externalText.contains("file_actions.delete"))
+    }
+
     @MainActor
     func testEnteredRouteMappingRetainsOnlyOriginalCleanupOwnerUntilConsumed() async throws {
         let runtime = try await makeHistoryRouteRuntime()

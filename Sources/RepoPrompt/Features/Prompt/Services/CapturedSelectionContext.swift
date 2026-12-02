@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptSettingsCore
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 /// Frozen copy settings for context rendering without an active window or published UI metrics.
 @MainActor
@@ -38,9 +39,9 @@ struct CapturedSelectionContext {
             sourceTabID: tabID,
             selectedGitDiffProvider: { await git.resolve($0) },
             completeGitDiffProvider: {
-                let roots = await files.rootRefs(scope: lookup.rootScope.excludingWorkspaceGitData).map(\.standardizedFullPath)
+                let roots = await files.rootRefs(scope: lookup.rootScope.excludingWorkspaceGitData)
                 guard let rootPath = reviewGitContext.completeDiffRootPath,
-                      GitRepoRootAuthorization.isPathWithinAuthorizedRoots(rootPath, roots: roots)
+                      roots.contains(where: { StandardizedPath.isDescendant(rootPath, of: GitRepoRootAuthorization.canonicalPath($0.standardizedFullPath)) })
                 else { return PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage }
                 return await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: rootPath, compareIntent: reviewGitContext.compareIntent, requiresExactRoot: true)
             }
