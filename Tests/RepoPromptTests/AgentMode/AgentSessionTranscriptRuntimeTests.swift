@@ -51,6 +51,34 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
+    func testStaleSourceCannotAcknowledgePendingSeedButHydrationCanInstallCompleteBaseline() {
+        let capacity = AgentSessionLinkRetainedLocalInputIndex.capacity
+        let requests = (0 ..< capacity + 3).map { offset in
+            AgentChatItem(kind: .user, text: "Request \(offset)", sequenceIndex: offset * 2, userInputOrigin: .localComposer)
+        }
+        let items = requests.flatMap { request in
+            [request, .assistant("Reply", sequenceIndex: request.sequenceIndex + 1)]
+        }
+        let transcript = AgentTranscriptIO.buildTranscript(from: items, terminalState: .completed)
+        let presentation = AgentSessionTranscriptBuilder.buildTranscriptPresentation(
+            from: transcript, sourceItems: items, selectedAgent: .codexExec, previousPerformanceSnapshot: .empty
+        )
+        let session = AgentTabSession(tabID: UUID())
+        session.setItemsSilently([.assistant("Working history", sequenceIndex: 0)], reason: .persistedSessionHydration)
+        session.transcript = .empty
+        XCTAssertTrue(session.localInputIndex.needsStructuralSeed)
+        XCTAssertFalse(AgentSessionTranscriptRuntime.apply(presentation, sourceItems: items, to: session))
+        XCTAssertTrue(session.localInputCanonicalCommitPending)
+        XCTAssertNil(session.localInputIndex.snapshot)
+
+        XCTAssertTrue(AgentSessionTranscriptRuntime.apply(presentation, to: session))
+        XCTAssertFalse(session.localInputCanonicalCommitPending)
+        XCTAssertEqual(session.localInputIndex.producedThrough, UInt64(requests.count))
+        XCTAssertEqual(session.localInputIndex.droppedThrough, 3)
+        XCTAssertEqual(session.localInputIndex.records.map(\.itemID), requests.suffix(capacity).map(\.id))
+        XCTAssertEqual(session.localInputIndex.records.map { $0.content?.text }, requests.suffix(capacity).map { Optional($0.text) })
+    }
+
     func testFullPayloadHydrationEarnsReadinessWithoutViewModels() async throws {
         try await withPayload { payload in
             let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
