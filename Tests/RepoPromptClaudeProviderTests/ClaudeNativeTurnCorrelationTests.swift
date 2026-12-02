@@ -327,7 +327,8 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         await controller.test_installConfigurationTransport(write: { writes.append($0) })
         addTeardownBlock { await controller.shutdown() }
         try await feed(initFrame, to: controller)
-        for (index, decision) in [AgentApprovalDecision.acceptForSession, .acceptWithExecpolicyAmendment].enumerated() {
+        let decisions: [AgentApprovalDecision] = [.acceptForSession, .acceptWithExecpolicyAmendment(#"["echo","fixture"]"#)]
+        for (index, decision) in decisions.enumerated() {
             let id = "synthetic-allow-\(index)"
             try await feed(permissionFrame(id: id, tool: "Read", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
             let request = try await nextApproval(controller)
