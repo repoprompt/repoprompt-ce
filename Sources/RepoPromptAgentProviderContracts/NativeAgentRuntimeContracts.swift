@@ -55,12 +55,23 @@ package protocol NativeAgentRuntimeControlling: Actor {
     func interruptTurn(reason: String) async -> NativeAgentRuntimeInterruptOutcome
     func cleanupConversation(_ handle: ProviderConversationCleanupHandle, action: ProviderConversationCleanupAction) async -> RepoPromptDomainRuntime.ProviderConversationCleanupOutcome
     func shutdown() async
+    /// True when the event should not be shown for manual approval, including retired receipts.
+    func autoApproveAdmittedPermissionRequest(id: String, isCurrent: @MainActor @Sendable () -> Bool) async -> Bool
     /// Echo the opaque response ID from the emitted approval; never reconstruct it from a
     /// provider wire request ID. Controllers may invalidate it when that request is withdrawn.
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval: Bool) async
 }
 
 package extension NativeAgentRuntimeControlling {
+    func autoApproveAdmittedPermissionRequest(id _: String, isCurrent _: @MainActor @Sendable () -> Bool) async -> Bool {
+        false
+    }
+
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval _: Bool) async {
+        await respondToPermissionRequest(id: id, decision: decision)
+    }
+
     var eventStreamSnapshot: (generation: UInt64, stream: AsyncStream<NativeAgentRuntimeEvent>) {
         get async {
             let stream = await events

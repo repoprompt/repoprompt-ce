@@ -204,6 +204,7 @@ package actor ACPAgentSessionController {
         let rpcID: JSONRPCID
         let options: [PermissionOption]
         let request: AgentApprovalRequest
+        let sessionToolKey: String?
     }
 
     private struct RequestResponse {
@@ -400,6 +401,7 @@ package actor ACPAgentSessionController {
     private var bufferedConfigOptionUpdates: [BufferedConfigOptionUpdate] = []
     private var suppressSessionLoadReplayUpdates = false
     private var fallbackResumeSessionIDForPromptClearing: String?
+    private var sessionAllowedToolKeys: Set<String> = []
     private var autoApproveAllToolPermissions: Bool
     private var expectedMCPRunID: UUID?
     private var registeredExpectedAgentPID: pid_t?
@@ -542,6 +544,11 @@ package actor ACPAgentSessionController {
         guard launchedPermissionMode == requestedPermissionMode else {
             return false
         }
+        if provider.providerID == .antigravity,
+           runRequest.autoApproveAllToolPermissions != request.autoApproveAllToolPermissions
+        {
+            return false
+        }
         if provider.providerID == .grokBuild {
             // Grok full access is a launch flag and "default" sends no model RPC, so a live
             // process can never move between permission profiles or back to the provider
@@ -585,8 +592,54 @@ package actor ACPAgentSessionController {
         return host
     }
 
-    package func setAutoApproveAllToolPermissions(_ enabled: Bool) {
+    private var antigravityLaunchedWithYolo: Bool {
+        provider.providerID == .antigravity && launchConfiguration.arguments.contains(AntigravityACPAgentProvider.yoloLaunchArgument)
+    }
+
+    package func applyAntigravityPermissionMode(_ modeID: String, yolo: Bool) async throws {
+        guard provider.providerID == .antigravity else { return }
+        let wasYolo = autoApproveAllToolPermissions
+        setAutoApproveAllToolPermissions(yolo, resolvingPending: yolo)
+        if !yolo, antigravityLaunchedWithYolo {
+            // A mode RPC cannot remove an approval bypass baked into the process argv.
+            await shutdown()
+            return
+        }
+        do {
+            try await setSessionMode(modeID)
+        } catch {
+            // A rejected downgrade may leave the provider in its previous native mode.
+            if wasYolo, !yolo, !autoApproveAllToolPermissions { await shutdown() }
+            throw error
+        }
+    }
+
+    package func configureAntigravityPermissionModeForRun(_ modeID: String, capturedYolo: Bool) async throws {
+        try await configurationMutationMutex.withLock { [weak self] in
+            guard let self else { throw CancellationError() }
+            try await configureAntigravityPermissionModeSerialized(modeID, capturedYolo: capturedYolo)
+        }
+    }
+
+    private func configureAntigravityPermissionModeSerialized(_ modeID: String, capturedYolo: Bool) async throws {
+        // A live choice made during bootstrap supersedes this dispatch snapshot, including a late rejection.
+        guard provider.providerID == .antigravity, autoApproveAllToolPermissions == capturedYolo else { return }
+        do {
+            try await setSessionModeSerialized(modeID)
+        } catch {
+            guard autoApproveAllToolPermissions == capturedYolo else { return }
+            throw error
+        }
+    }
+
+    package func setAutoApproveAllToolPermissions(_ enabled: Bool, resolvingPending: Bool = false) {
         autoApproveAllToolPermissions = enabled
+        guard enabled, resolvingPending else { return }
+        for pending in Array(pendingPermissionRequests.values) {
+            if respondToPendingPermissionRequestForFullAccess(id: pending.request.requestID.displayValue) {
+                emit(.approvalCancelled(pending.request.requestID))
+            }
+        }
     }
 
     #if DEBUG
@@ -654,7 +707,7 @@ package actor ACPAgentSessionController {
         openCodeLimitGrace = grace
     }
 
-    package func bootstrap() async throws -> BootstrapResult {
+    package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
         guard state == .idle else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
@@ -664,6 +717,7 @@ package actor ACPAgentSessionController {
         log("Launching ACP transport")
         diagnose(.phaseStarted("launch"))
         var environment = await resolvedEnvironment()
+        guard state == .launching else { throw CancellationError() }
         if openCodeLimitGrace != nil {
             // OpenCode v1 only writes its structured halt diagnostic to stderr with this opt-in.
             environment["OPENCODE_PRINT_LOGS"] = "1"
@@ -700,6 +754,8 @@ package actor ACPAgentSessionController {
         )
         logLaunchContract(command: resolvedCommand, workingDirectory: workingDirectory)
         diagnose(.info("Launching ACP command: \(launchDescription ?? resolvedCommand)"))
+        if let permitsLaunch, await !permitsLaunch() { throw CancellationError() }
+        guard state == .launching, !Task.isCancelled else { throw CancellationError() }
         let spawned: SpawnedProcess
         do {
             spawned = try ProcessLauncher.spawn(
@@ -733,6 +789,10 @@ package actor ACPAgentSessionController {
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
         }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
+        guard state == .launching else {
+            await clearExpectedAgentPIDIfNeeded()
+            throw ControllerError.transportClosed
+        }
         startProcessWaitTask(for: spawned)
         await recordRunLaunchContract(
             event: "acp_launch_contract_resolved",
@@ -748,6 +808,7 @@ package actor ACPAgentSessionController {
             pid: spawned.pid,
             error: nil
         )
+        guard state == .launching else { throw ControllerError.transportClosed }
         diagnose(.phaseCompleted("launch"))
 
         log("ACP initialize")
@@ -773,6 +834,7 @@ package actor ACPAgentSessionController {
                 "clientCapabilities": clientCapabilities
             ]
         )
+        guard state == .launching else { throw ControllerError.transportClosed }
         diagnose(.phaseCompleted("initialize"))
         state = .initialized
 
@@ -791,6 +853,7 @@ package actor ACPAgentSessionController {
             diagnose(.phaseCompleted("authenticate"))
         }
 
+        guard state == .initialized else { throw ControllerError.transportClosed }
         let capabilities = initializeResponse["agentCapabilities"] as? [String: Any] ?? [:]
         loadSessionSupported = capabilities["loadSession"] as? Bool ?? false
         let promptCapabilities = capabilities["promptCapabilities"] as? [String: Any]
@@ -803,6 +866,7 @@ package actor ACPAgentSessionController {
         log("Opening ACP session")
         logSessionMCPInjection()
         let openSessionResult = try await openSession()
+        guard state == .openingSession else { throw ControllerError.transportClosed }
         if let notification = sessionConfiguration.postOpenNotification {
             try sendJSONLine([
                 "jsonrpc": "2.0",
@@ -1541,6 +1605,8 @@ package actor ACPAgentSessionController {
         guard state == .sessionOpen || state == .promptRunning else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
+        // Installed agy already owns Yolo at launch; not every version advertises a mode selector.
+        if antigravityLaunchedWithYolo, trimmedModeID == "yolo" { return }
         guard let snapshot = sessionModeSnapshot else {
             if let sessionModeFailureReason {
                 throw ControllerError.protocolViolation("malformed modern session mode config option: \(sessionModeFailureReason)")
@@ -1663,7 +1729,8 @@ package actor ACPAgentSessionController {
 
     package func respondToPermissionRequest(
         id: String,
-        decision: AgentApprovalDecision
+        decision: AgentApprovalDecision,
+        rememberExplicitSessionApproval: Bool = false
     ) async {
         guard let pending = removePendingPermissionRequest(approvalID: id) else {
             return
@@ -1707,6 +1774,14 @@ package actor ACPAgentSessionController {
                 "id": pending.rpcID.jsonValue,
                 "result": result
             ])
+            if rememberExplicitSessionApproval, decision == .acceptForSession,
+               let key = pending.sessionToolKey,
+               !pending.options.contains(where: { normalizedPermissionOptionValue($0.kind) == "allow_always" }),
+               let optionID = sessionOneTimeAllowOptionID(for: pending.options),
+               optionID == preferredAllowOptionID(for: pending.options, sessionScoped: true)
+            {
+                sessionAllowedToolKeys.insert(key)
+            }
         } catch {
             let message = "Failed to submit ACP approval decision: \(error.localizedDescription)"
             emit(.stream(AIStreamResult(
@@ -1924,6 +1999,7 @@ package actor ACPAgentSessionController {
         }
         guard state != .closed else { return }
         state = .closing
+        sessionAllowedToolKeys.removeAll()
         // The original producer is retained before the first suspension. Cancellation of a
         // caller must not turn `.closing` into a false completion acknowledgement.
         let task = Task { await self.performShutdown() }
@@ -2477,24 +2553,37 @@ package actor ACPAgentSessionController {
             )
         )
 
+        let permissionToolKind = (toolCall["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sessionToolKey: String? = if provider.providerID != .antigravity || sessionID != self.sessionID {
+            nil
+        } else if let permissionToolKind, !permissionToolKind.isEmpty, permissionToolKind != "other" {
+            permissionToolKind
+        } else {
+            nil
+        }
+        let sessionAllowOptionID = sessionToolKey.flatMap {
+            sessionAllowedToolKeys.contains($0) ? sessionOneTimeAllowOptionID(for: options) : nil
+        }
+
         // Supported ACP contracts do not authenticate tool metadata as an invocation
         // of our injected RepoPrompt server. Names, titles, arguments, and `_meta`
         // (including Devin's cognition.ai/toolName) therefore require manual approval.
-        // Only the user's explicit full-access setting can select automatically below.
-        if let fullAccessOptionID = fullAccessAutoApprovalOptionID(for: options) {
+        // Automatic selection requires explicit full access or a user grant for this tool.
+        if let optionID = fullAccessAutoApprovalOptionID(for: options) ?? sessionAllowOptionID {
             do {
-                try sendPermissionSelectionResponse(id: id, optionID: fullAccessOptionID)
-                log("Auto-approved ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) full access option \(fullAccessOptionID)")
+                try sendPermissionSelectionResponse(id: id, optionID: optionID)
+                log("Auto-approved ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) option \(optionID)")
                 return
             } catch {
-                log("Failed to auto-approve ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) full access: \(error.localizedDescription)")
+                log("Failed to auto-approve ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue): \(error.localizedDescription)")
             }
         }
 
         pendingPermissionRequests[id.storageKey] = PendingPermissionRequest(
             rpcID: id,
             options: options,
-            request: request
+            request: request,
+            sessionToolKey: sessionToolKey
         )
         permissionStorageKeyByApprovalID[approvalID] = id.storageKey
         emit(.approvalRequested(request))
@@ -3200,6 +3289,7 @@ package actor ACPAgentSessionController {
     }
 
     private func beginOpeningSessionConfiguration() {
+        sessionAllowedToolKeys.removeAll()
         clearAdvertisedCommands()
         discoveredSessionModels = nil
         sessionModelConfigOptionID = nil
@@ -4320,6 +4410,12 @@ package actor ACPAgentSessionController {
             .optionID("cancel"),
             .kind("cancel")
         ])
+    }
+
+    private func sessionOneTimeAllowOptionID(for options: [PermissionOption]) -> String? {
+        host.permissionOneTimeAllow(
+            options: options.map { (optionID: $0.optionID, kind: $0.kind) }, providerID: provider.providerID
+        )
     }
 
     private func fullAccessAutoApprovalOptionID(for options: [PermissionOption]) -> String? {

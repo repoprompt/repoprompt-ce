@@ -37,6 +37,53 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAntigravityBootstrapRefusesYoloRevokedDuringEnvironmentResolution() async throws {
+        try await assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: false)
+    }
+
+    @MainActor
+    func testAntigravityBootstrapCannotSpawnAfterShutdownDuringEnvironmentResolution() async throws {
+        try await assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: true)
+    }
+
+    @MainActor
+    private func assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: Bool) async throws {
+        let entered = expectation(description: "bootstrap is resolving the launch environment")
+        let (release, continuation) = AsyncStream<Void>.makeStream()
+        let host = RecordingHost(beforeFilter: {
+            entered.fulfill()
+            for await _ in release {
+                break
+            }
+        })
+        let provider = FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
+        let request = ACPRunRequest(
+            agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+            attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+        )
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
+        var yoloEnabled = true
+        let bootstrap = Task {
+            try await controller.bootstrap(permitsLaunch: { yoloEnabled == request.autoApproveAllToolPermissions })
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        if shutdown {
+            await controller.shutdown()
+        } else {
+            yoloEnabled = false
+        }
+        continuation.finish()
+        switch await bootstrap.result {
+        case .success:
+            XCTFail("Bootstrap must stop before launching the stale request")
+        case let .failure(error):
+            XCTAssertTrue(error is CancellationError, "Expected launch refusal, got \(error)")
+        }
+        XCTAssertFalse(host.events().contains("register"), "A refused launch must not spawn or register a process")
+        await controller.shutdown()
+    }
+
     func testAntigravityVerifiesCompoundSelectionAndMapsTheAdvertisedEditMode() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravitySelection-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -729,7 +776,15 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     private let allowsDiagnostics: Bool
     private let beforeClear: (@Sendable () async -> Void)?
 
-    init(clearedExpectation: XCTestExpectation? = nil, allowsDiagnostics: Bool = false, beforeClear: (@Sendable () async -> Void)? = nil) {
+    private let beforeFilter: (@Sendable () async -> Void)?
+
+    init(
+        clearedExpectation: XCTestExpectation? = nil,
+        allowsDiagnostics: Bool = false,
+        beforeClear: (@Sendable () async -> Void)? = nil,
+        beforeFilter: (@Sendable () async -> Void)? = nil
+    ) {
+        self.beforeFilter = beforeFilter
         self.clearedExpectation = clearedExpectation
         self.allowsDiagnostics = allowsDiagnostics
         self.beforeClear = beforeClear
@@ -831,6 +886,7 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
 
     func filterEnvironment(_ environment: [String: String], launchConfiguration _: ACPLaunchConfiguration, kind _: AgentProviderKind) async -> [String: String] {
         record("filter")
+        await beforeFilter?()
         var result = environment
         result["FIXTURE_ROUTE"] = "filtered"
         return result

@@ -235,13 +235,13 @@ final class AgentModeProviderBindingService {
                     let providerName = session.selectedAgent.displayName
                     if AgentRuntimeProviderService.enableDebugLogging { print("[ACP-Runner] tab=\(session.tabID) applying \(providerName) session mode=\(sessionModeID)") }
                     do {
-                        await controller.setAutoApproveAllToolPermissions(false)
-                        try await controller.setSessionMode(sessionModeID)
-                        await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
-                        if runtime.acceptsPendingACPApprovalWhenActivated, let pendingApproval = session.pendingApproval {
-                            if providerID == .antigravity {
-                                await controller.respondToPendingPermissionRequestForFullAccess(id: pendingApproval.requestID.displayValue)
-                            } else {
+                        if providerID == .antigravity {
+                            try await controller.applyAntigravityPermissionMode(sessionModeID, yolo: runtime.autoApproveAllACPToolPermissions)
+                        } else {
+                            await controller.setAutoApproveAllToolPermissions(false)
+                            try await controller.setSessionMode(sessionModeID)
+                            await controller.setAutoApproveAllToolPermissions(runtime.autoApproveAllACPToolPermissions)
+                            if runtime.acceptsPendingACPApprovalWhenActivated, let pendingApproval = session.pendingApproval {
                                 await controller.respondToPermissionRequest(id: pendingApproval.requestID.displayValue, decision: .acceptForSession)
                             }
                         }

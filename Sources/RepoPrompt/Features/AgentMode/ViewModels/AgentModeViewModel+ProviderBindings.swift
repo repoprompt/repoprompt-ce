@@ -89,6 +89,8 @@ extension AgentModeViewModel {
 
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
         let providerID = providerBindingService.setPermissionLevel(id)
+        // Secure Antigravity writes refresh every window through the store notification.
+        guard providerID != .antigravity || providerBindingService.preferences.securePermissions == nil else { return }
         providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
     }
 

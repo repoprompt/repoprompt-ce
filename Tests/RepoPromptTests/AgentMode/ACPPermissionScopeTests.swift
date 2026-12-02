@@ -241,6 +241,62 @@ final class ACPPermissionScopeTests: XCTestCase {
         }
     }
 
+    func testAntigravityYoloResolvesPendingAndNewRequestsWhenSessionModeIsUnavailable() async throws {
+        let result = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-1","title":"First command","kind":"execute"}"#,
+            providerID: .antigravity, followUpKinds: ["execute"], activateYoloViaBinding: true
+        )
+        XCTAssertTrue(result.approvalRequested)
+        XCTAssertEqual(result.outcome["optionId"], "allow_once")
+        XCTAssertEqual(result.followUpOptions, ["allow_once"])
+    }
+
+    @MainActor
+    private static func activateAntigravityYolo(on controller: ACPAgentSessionController) async {
+        let viewModel = AgentModeViewModel(testWindowID: 1, codexControllerFactory: { _, _, _, _, _, _ in
+            preconditionFailure("Permission settings must not start Codex")
+        })
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .antigravity
+        session.permissionProfile = .providerOverride(.antigravity(.yolo))
+        session.runState = .waitingForApproval
+        session.acpController = controller
+        await withCheckedContinuation { continuation in
+            var updates = 0
+            viewModel.providerBindingService.providerPreferenceChanged(
+                providerID: .antigravity, sessions: [session], currentTabID: session.tabID,
+                codexCoordinator: viewModel.codexCoordinator, scheduleSave: { _ in },
+                updateActiveBindings: { _ in
+                    updates += 1
+                    // The second callback follows the mode attempt, which fails because
+                    // this fixture advertises no session mode selector.
+                    if updates == 2 { continuation.resume() }
+                }, refreshGuidance: {}
+            )
+        }
+    }
+
+    func testAntigravityDoesNotRememberApprovalByDisplayTitle() async throws {
+        let result = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-1","title":"Follow-up"}"#,
+            providerID: .antigravity, manualDecision: .acceptForSession,
+            followUpKinds: ["", " "], rememberSessionApproval: true
+        )
+        XCTAssertEqual(result.outcome["optionId"], "allow_once")
+        XCTAssertEqual(result.followUpOptions, ["reject_once", "reject_once"])
+    }
+
+    func testAntigravityRemembersOnlyExplicitSessionApprovalForMatchingToolKind() async throws {
+        for remember in [false, true] {
+            let result = try await autoApprovalOutcome(
+                toolCallJSON: #"{"toolCallId":"tool-1","title":"First command","kind":"execute"}"#,
+                providerID: .antigravity, manualDecision: .acceptForSession,
+                followUpKinds: [" EXECUTE ", "edit"], rememberSessionApproval: remember
+            )
+            XCTAssertEqual(result.followUpOptions, [remember ? "allow_once" : "reject_once", "reject_once"])
+        }
+    }
+
     /// Responds through the real controller/transport, distinguishing automatic selection
     /// from surfaced prompts. A manual response after refused automation proves it stayed pending.
     private func autoApprovalOutcome(
@@ -254,8 +310,12 @@ final class ACPPermissionScopeTests: XCTestCase {
         pendingFullAccess: Bool? = nil,
         expectedPendingAutoApproval: Bool = false,
         manualDecision: AgentApprovalDecision = .decline,
-        wireIDJSON: String = #""permission-1""#
-    ) async throws -> (approvalRequested: Bool, outcome: [String: String]) {
+        wireIDJSON: String = #""permission-1""#,
+        followUpKinds: [String] = [],
+        rememberSessionApproval: Bool = false,
+        activateYoloViaBinding: Bool = false
+    ) async throws -> (approvalRequested: Bool, outcome: [String: String], followUpOptions: [String]) {
+        let followUpJSON = try String(decoding: JSONSerialization.data(withJSONObject: followUpKinds), as: UTF8.self)
         let optionsJSON = try String(decoding: JSONSerialization.data(withJSONObject: options), as: UTF8.self)
         let directory = try makeTestDirectory(name: "ACPAutoApprovalProvenance")
         let executable = directory.appendingPathComponent("scripted-acp")
@@ -268,6 +328,7 @@ final class ACPPermissionScopeTests: XCTestCase {
             print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
         prompt_id = None
         permission_id = json.loads(r'\#(wireIDJSON)')
+        follow_up = iter(json.loads(r'\#(followUpJSON)'))
         for line in sys.stdin:
             request = json.loads(line)
             method = request.get("method")
@@ -284,7 +345,16 @@ final class ACPPermissionScopeTests: XCTestCase {
             elif type(request.get("id")) is type(permission_id) and request.get("id") == permission_id:
                 with open(r"\#(record.path)", "a", encoding="utf-8") as output:
                     output.write(json.dumps(request["result"]["outcome"]) + "\n")
-                send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+                kind = next(follow_up, None)
+                if kind is None:
+                    send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+                else:
+                    tool_call = {"toolCallId": kind, "title": "Follow-up"}
+                    if kind: tool_call["kind"] = kind
+                    send({"id": permission_id, "method": "session/request_permission", "params": {
+                        "sessionId": "test-session", "toolCall": tool_call,
+                        "options": json.loads(r'\#(optionsJSON)')
+                    }})
         """#
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
@@ -305,13 +375,37 @@ final class ACPPermissionScopeTests: XCTestCase {
             ), runRequest: request,
             allowsProviderProcessLaunchForTesting: true
         )
+        if providerID == .antigravity {
+            let yoloRequest = ACPRunRequest(
+                agentKind: agentKind, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+            )
+            let canReuseForSafe = await controller.isCompatibleWith(request: request)
+            let canReuseForYolo = await controller.isCompatibleWith(request: yoloRequest)
+            XCTAssertTrue(canReuseForSafe)
+            XCTAssertFalse(canReuseForYolo)
+        }
         do {
             _ = try await controller.bootstrap()
             await controller.setAutoApproveAllToolPermissions(fullAccess)
             let events = await controller.events
             let consumer = Task { () -> Bool in
+                var sawApproval = false
                 for await event in events {
                     if case let .approvalRequested(approval) = event {
+                        if activateYoloViaBinding, !sawApproval {
+                            await Self.activateAntigravityYolo(on: controller)
+                            do {
+                                try await controller.configureAntigravityPermissionModeForRun("auto_edit", capturedYolo: false)
+                            } catch {
+                                XCTFail("Startup must not apply a stale mode after Yolo activation: \(error)")
+                            }
+                            sawApproval = true
+                            // Fall back to denial if activation didn't consume the
+                            // receipt so the failing test cannot strand the fixture.
+                            await controller.respondToPermissionRequest(id: approval.requestID.displayValue, decision: .decline)
+                            continue
+                        }
                         if let pendingFullAccess {
                             XCTAssertNotNil(UUID(uuidString: approval.requestID.displayValue), "Approval identity is not the provider's wire ID")
                             // Revoke a previously enabled flag too: the response must use
@@ -332,20 +426,24 @@ final class ACPPermissionScopeTests: XCTestCase {
                                 return true
                             }
                         }
-                        await controller.respondToPermissionRequest(id: approval.requestID.displayValue, decision: manualDecision)
-                        return true
+                        await controller.respondToPermissionRequest(
+                            id: approval.requestID.displayValue,
+                            decision: sawApproval ? .decline : manualDecision,
+                            rememberExplicitSessionApproval: !sawApproval && rememberSessionApproval
+                        )
+                        sawApproval = true
+                        if followUpKinds.isEmpty { return true }
                     }
                 }
-                return false
+                return sawApproval
             }
             try await controller.prompt(AgentMessage(userMessage: "Run"), request: request)
             await controller.shutdown()
             let approvalRequested = await consumer.value
             let responses = try String(contentsOf: record, encoding: .utf8).split(separator: "\n")
-            XCTAssertEqual(responses.count, 1, "Exactly one wire response: refused automation must not send or consume the prompt")
-            let response = try XCTUnwrap(responses.first)
-            let outcome = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: String])
-            return (approvalRequested, outcome)
+            XCTAssertEqual(responses.count, 1 + followUpKinds.count, "Exactly one wire response per request")
+            let outcomes = try responses.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String]) }
+            return try (approvalRequested, XCTUnwrap(outcomes.first), outcomes.dropFirst().compactMap { $0["optionId"] })
         } catch {
             await controller.shutdown()
             throw error

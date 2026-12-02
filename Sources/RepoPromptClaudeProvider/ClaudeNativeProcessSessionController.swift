@@ -20,6 +20,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     package typealias InterruptOutcome = NativeAgentRuntimeInterruptOutcome
     package typealias ControllerError = NativeAgentRuntimeControllerError
 
+    private var sessionAllowedToolNames: Set<String> = []
+
     private struct PendingPermissionRequest {
         let requestID: String
         let request: [String: Any]
@@ -657,13 +659,44 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     }
 
     package func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        await respondToPermissionRequest(id: id, decision: decision, rememberExplicitSessionApproval: false)
+    }
+
+    package func respondToPermissionRequest(
+        id: String,
+        decision: AgentApprovalDecision,
+        rememberExplicitSessionApproval: Bool
+    ) async {
+        let toolName = pendingPermissionRequests[id].map { Self.permissionToolName(from: $0.request) }
         do {
-            try sendPermissionResponse(id: id, decision: decision)
+            let wireDecision: AgentApprovalDecision = rememberExplicitSessionApproval && decision == .acceptForSession ? .accept : decision
+            try sendPermissionResponse(id: id, decision: wireDecision)
+            if rememberExplicitSessionApproval, decision == .acceptForSession, let toolName, Self.canAutoApprovePermission(for: toolName) {
+                sessionAllowedToolNames.insert(toolName)
+            }
         } catch {
             await failProtocolAndShutdown(
                 message: "Failed to submit Claude approval decision: \(error.localizedDescription)"
             )
         }
+    }
+
+    package func autoApproveAdmittedPermissionRequest(
+        id: String,
+        isCurrent: @MainActor @Sendable () -> Bool
+    ) async -> Bool {
+        guard !isShuttingDown, let pending = pendingPermissionRequests[id] else { return true }
+        let toolName = Self.permissionToolName(from: pending.request)
+        guard Self.canAutoApprovePermission(for: toolName),
+              config.permissionMode.caseInsensitiveCompare("bypassPermissions") == .orderedSame || sessionAllowedToolNames.contains(toolName)
+        else { return false }
+        guard await isCurrent(), !Task.isCancelled, !isShuttingDown, pendingPermissionRequests[id] != nil else { return true }
+        do {
+            try sendPermissionResponse(id: id, decision: .accept)
+        } catch {
+            await failProtocolAndShutdown(message: "Failed to submit Claude approval decision: \(error.localizedDescription)")
+        }
+        return true
     }
 
     private func sendPermissionResponse(id: String, decision: AgentApprovalDecision) throws {
@@ -696,6 +729,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             return
         }
         isShuttingDown = true
+        sessionAllowedToolNames.removeAll()
         configurationLifetime = UUID()
         appliedConfigurationProof = nil
         writeRawEventLogRecord(kind: "session.shutdown")
@@ -778,6 +812,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         guard process == nil else { return }
         try ProviderProcessLaunchPolicy.check()
 
+        sessionAllowedToolNames.removeAll()
         pendingPermissionRequests.removeAll()
         permissionReceiptByNativeID.removeAll()
         configurationLifetime = UUID()
@@ -2294,6 +2329,14 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             || value.contains("request was aborted")
     }
 
+    private static func permissionToolName(from payload: [String: Any]) -> String {
+        (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func canAutoApprovePermission(for toolName: String) -> Bool {
+        !toolName.isEmpty && toolName != "AskUserQuestion" && toolName != "ExitPlanMode"
+    }
+
     private func handleControlRequest(_ request: ClaudeSDKProtocolCodec.ControlRequest) {
         guard !isShuttingDown else { return }
         // Tool/interaction intent remains activity even when existing policy auto-approves it,
@@ -2330,7 +2373,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                     emit(.approvalCancelled(requestID: receipt))
                 }
             }
-            let toolName = (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let toolName = Self.permissionToolName(from: payload)
             let input = payload["input"] as? [String: Any] ?? [:]
             if let repoPromptMatch = host.repoPromptPermissionMatch(toolName: toolName, requestPayload: payload) {
                 do {

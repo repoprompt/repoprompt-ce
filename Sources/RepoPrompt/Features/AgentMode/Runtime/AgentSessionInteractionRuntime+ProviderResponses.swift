@@ -7,11 +7,29 @@ extension AgentSessionInteractionRuntime {
     /// consumption and tracked dispatch, not provider delivery. Each response carries its ingress
     /// receipt; the client refuses a replacement transport at the physical write.
     @discardableResult
-    func submitApprovalDecision(command: AgentSessionRuntimeStore.Command, requestID: UUID, decision: AgentApprovalDecision) -> Bool {
+    func submitApprovalDecision(
+        command: AgentSessionRuntimeStore.Command,
+        requestID: UUID,
+        decision: AgentApprovalDecision,
+        rememberExplicitSessionApproval: Bool = false
+    ) -> Bool {
         let session = command.writer.session
         guard command.writer.scope === scope, command.isCurrent,
-              let request = session.pendingApproval, request.id == requestID,
-              decision != .accept || request.supportsPlainApprove else { return false }
+              let request = session.pendingApproval, request.id == requestID else { return false }
+        let usesSafeDefaults = session.permissionProfile == .mcpSafeDefaults
+        let providerDecision: AgentApprovalDecision = if usesSafeDefaults {
+            switch (request.requestID, decision) {
+            case (.claudeControl, .acceptForSession), (.claudeControl, .acceptWithExecpolicyAmendment),
+                 (.acp, .acceptForSession), (.acp, .acceptWithExecpolicyAmendment):
+                .accept
+            default:
+                decision
+            }
+        } else {
+            decision
+        }
+        guard providerDecision != .accept || request.supportsPlainApprove else { return false }
+        let rememberApproval = rememberExplicitSessionApproval && !usesSafeDefaults
         switch request.requestID {
         case let .codex(receipt):
             guard let controller = session.codexController,
@@ -30,14 +48,14 @@ extension AgentSessionInteractionRuntime {
             session.setRunningStatus("Thinking…", source: .transport)
             session.runState = .running
             performEffect(for: session) {
-                await controller.respondToPermissionRequest(id: providerRequestID, decision: decision)
+                await controller.respondToPermissionRequest(id: providerRequestID, decision: providerDecision, rememberExplicitSessionApproval: rememberApproval)
             }
         case let .acp(providerRequestID):
             let controller = session.acpController
             session.pendingApproval = nil
             if session.runState == .waitingForApproval { session.runState = .running }
             performEffect(for: session) {
-                await controller?.respondToPermissionRequest(id: providerRequestID, decision: decision)
+                await controller?.respondToPermissionRequest(id: providerRequestID, decision: providerDecision, rememberExplicitSessionApproval: rememberApproval)
             }
         }
         scope?.presentation.makeRunHooks().requestUIRefresh(session, true)
