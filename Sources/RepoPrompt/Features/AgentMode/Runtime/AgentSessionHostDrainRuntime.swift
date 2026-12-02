@@ -8,6 +8,8 @@ import RepoPromptDomainRuntime
 /// authorized lifetime transition. Detach, Stop, and terminal publication do not call this.
 @MainActor
 final class AgentSessionHostDrainRuntime {
+    enum SessionRemoval: Equatable { case archive, deletion }
+
     enum Outcome: Equatable {
         case released, retained(String), timedOut, cancelled
     }
@@ -123,7 +125,7 @@ final class AgentSessionHostDrainRuntime {
         let session: AgentTabSession
         let membership: AgentSessionRuntimeStore.Membership?
         let sessionID: UUID?
-        let overlappingDeletion: AgentSessionHostDrainRuntime?
+        let overlappingRemoval: AgentSessionHostDrainRuntime?
         var provider: Adapters.Provider?
         var providerIsCurrent: (@MainActor () -> Bool)?
 
@@ -131,7 +133,7 @@ final class AgentSessionHostDrainRuntime {
             self.session = session
             membership = scope.membership(of: session)
             sessionID = session.activeAgentSessionID
-            overlappingDeletion = scope.sessionDeletionDrains[ObjectIdentifier(session)]
+            overlappingRemoval = scope.sessionRemovalDrains[ObjectIdentifier(session)]
         }
     }
 
@@ -139,7 +141,8 @@ final class AgentSessionHostDrainRuntime {
     let recoveryID = UUID()
     private var recoveryObserver: (@MainActor (Outcome) -> Void)?
     private var participants: [Participant]
-    private let deletedSessionIdentity: ObjectIdentifier?
+    private let removedSessionIdentity: ObjectIdentifier?
+    let sessionRemoval: SessionRemoval?
     /// Exact acknowledgements returned by Scope.releaseWriterClaim, not elected writers.
     private var releasedParticipants: Set<ObjectIdentifier> = []
     private var acknowledgedDeletions: Set<UUID> = []
@@ -190,19 +193,20 @@ final class AgentSessionHostDrainRuntime {
     private init(
         scope: AgentSessionRuntimeStore.Scope, owner: AnyObject, adapters: Adapters,
         releaseResources: @escaping @MainActor () async -> Void,
-        deletedSession: AgentTabSession? = nil
+        removed: (AgentTabSession, SessionRemoval)? = nil
     ) {
         self.scope = scope
-        deletedSessionIdentity = deletedSession.map(ObjectIdentifier.init)
+        removedSessionIdentity = removed.map { ObjectIdentifier($0.0) }
+        sessionRemoval = removed?.1
         retainedOwner = owner
         self.adapters = adapters
         self.releaseResources = releaseResources
-        let sessions = deletedSession.map { [$0] } ?? Array(scope.sessions.values)
+        let sessions = removed.map { [$0.0] } ?? Array(scope.sessions.values)
         participants = sessions.map {
             Participant(session: $0, scope: scope)
         }
-        if let deletedSession {
-            scope.sessionDeletionDrains[ObjectIdentifier(deletedSession)] = self
+        if let removedSessionIdentity {
+            scope.sessionRemovalDrains[removedSessionIdentity] = self
         } else {
             scope.beginRetirement()
             scope.retainDrain(self)
@@ -214,13 +218,14 @@ final class AgentSessionHostDrainRuntime {
         }
     }
 
-    /// A durable single-session deletion uses the same participant protocol, but does not
-    /// withdraw workspace admission or release the shared route/root/settings leases.
-    static func beginDeletion(
-        scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession, owner: AnyObject, adapters: Adapters
+    /// A committed single-session removal uses the same participant protocol without
+    /// withdrawing admission or releasing the shared route/root/settings leases.
+    static func beginSessionRemoval(
+        _ operation: SessionRemoval, scope: AgentSessionRuntimeStore.Scope, session: AgentTabSession,
+        owner: AnyObject, adapters: Adapters
     ) -> AgentSessionHostDrainRuntime {
-        if let existing = scope.sessionDeletionDrains[ObjectIdentifier(session)] { return existing }
-        return AgentSessionHostDrainRuntime(scope: scope, owner: owner, adapters: adapters, releaseResources: {}, deletedSession: session)
+        if let existing = scope.sessionRemovalDrains[ObjectIdentifier(session)] { return existing }
+        return AgentSessionHostDrainRuntime(scope: scope, owner: owner, adapters: adapters, releaseResources: {}, removed: (session, operation))
     }
 
     /// Final shutdown installs this original producer. A deadline/cancelled waiter cannot
@@ -343,8 +348,8 @@ final class AgentSessionHostDrainRuntime {
                 participants.removeAll()
                 releasedParticipants.removeAll()
                 retainedOwner = nil
-                if let deletedSessionIdentity {
-                    scope.sessionDeletionDrains.removeValue(forKey: deletedSessionIdentity)
+                if let removedSessionIdentity {
+                    scope.sessionRemovalDrains.removeValue(forKey: removedSessionIdentity)
                     scope.noteSettlementChanged()
                 } else {
                     scope.acknowledgeDrain()
@@ -409,10 +414,10 @@ final class AgentSessionHostDrainRuntime {
         }.map { participant in
             Task { @MainActor [self] in
                 let result: Outcome
-                if let deletion = participant.overlappingDeletion {
-                    // An overlapping Quit joins the deletion's original acknowledgement.
-                    await deletion.task?.value
-                    result = deletion.outcome ?? .retained("Session deletion drain is unsettled.")
+                if let removal = participant.overlappingRemoval {
+                    // An overlapping Quit joins the original single-session acknowledgement.
+                    await removal.task?.value
+                    result = removal.outcome ?? .retained("Session removal drain is unsettled.")
                 } else {
                     result = await drainSession(participant)
                 }
@@ -431,7 +436,7 @@ final class AgentSessionHostDrainRuntime {
         if onlyDeletedSessionID != nil, releasedParticipants.count != participants.count {
             return .retained("Other sessions still require explicit recovery.")
         }
-        if deletedSessionIdentity != nil { return .released }
+        if removedSessionIdentity != nil { return .released }
         // Scope resources may still have exact cleanup for an object removed before retirement.
         // Aggregate retention is distinct from each sibling's already acknowledged claim.
         guard let managedInput = adapters?.managedInput, let selfCompact = adapters?.selfCompact else {
@@ -532,7 +537,7 @@ final class AgentSessionHostDrainRuntime {
             }
             guard current() else { return .retained("The originating execution changed during final save.") }
         }
-        guard current(), scope.releaseWriterClaim(for: session, afterCommittedDeletion: deletedSessionIdentity != nil) else {
+        guard current(), scope.releaseWriterClaim(for: session, after: sessionRemoval) else {
             return .retained("Final synchronous settlement did not acknowledge release.")
         }
         releasedParticipants.insert(ObjectIdentifier(session))

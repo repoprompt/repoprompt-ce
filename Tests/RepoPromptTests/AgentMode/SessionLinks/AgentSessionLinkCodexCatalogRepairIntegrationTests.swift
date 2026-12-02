@@ -927,11 +927,14 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     "op": "create_lane", "role": "explore", "idempotency_key": "wire-contract-\(index)",
                     "message": "Return exactly LANE_OK."
                 ])
-                XCTAssertEqual(created["result"] as? String, "created")
+                XCTAssertEqual(created["result"] as? String, "created", String(describing: created))
                 XCTAssertTrue(["delivered", "queued"].contains(created["first_task"] as? String ?? ""))
                 let id = try XCTUnwrap(created["session_id"] as? String)
                 let sessionID = try XCTUnwrap(UUID(uuidString: id))
                 laneCreated(sessionID)
+                try await AsyncTestWait.waitUntil("the created lane reaches the workspace projection") {
+                    window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.activeAgentSessionID == sessionID } == true
+                }
                 let tab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.activeAgentSessionID == sessionID })
                 laneIDs.append(id)
                 laneTabs.append(tab.id)
@@ -954,8 +957,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             for controller in nativeControllers {
                 await controller.completeLastTurn(text: "LANE_OK")
             }
-            // The controlled lane providers have no socket peers. Their real bootstrap lease
-            // must settle before the runner consumes the buffered native events.
+            // Let both admitted lanes settle after the controlled providers finish their turns.
             try await AsyncTestWait.waitUntil("both native replies settle through the production runner", timeout: 25) {
                 laneTabs.allSatisfy { vm.sessions[$0]?.runState.isActive == false }
             }
@@ -1017,9 +1019,49 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(satisfied["changed_count"] as? Int, 0)
             let cleared = try await call(MCPWindowToolName.sessionAdmin, ["op": "set_group", "targets": laneIDs, "group": ""])
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
+            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            let presentation = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+            let beforeRetirement = presentation.projectionObservationStateForTesting.generation
+            let peerPrompt = "Peer draft edited during retirement"
+            let firstLaneID = try XCTUnwrap(laneIDs.first.flatMap(UUID.init(uuidString:)))
+            guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: firstLaneID, expectedWorkspaceID: workspaceID)
+            else { return XCTFail("Retirement must start with an exact lane writer") }
+            let persistence = writer.scope.persistence
+            let saver = persistence.saver
+            var peerEditCommitted = false
+            defer { persistence.saver = saver }
+            if activeWorkspace.isSystemWorkspace {
+                let peer = DomainWorkspaceAuthorityClient(store: store, windowID: -1473)
+                persistence.saver = { payload, workspace, count in
+                    if payload.id == firstLaneID, !peerEditCommitted {
+                        let snapshot = await peer.canonicalWorkspaceSnapshot(workspaceID)
+                        let baseline = try XCTUnwrap(snapshot)
+                        var changed = try JSONDecoder().decode(WorkspaceModel.self, from: baseline.document.documentBytes)
+                        let sentinelIndex = try XCTUnwrap(changed.composeTabs.firstIndex { $0.id == sentinel.id })
+                        changed.composeTabs[sentinelIndex].promptText = peerPrompt
+                        let written = try await peer.replaceWorkingFailClosed(
+                            changed, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: baseline.revisions.workingRevision
+                        )
+                        XCTAssertEqual(written.disposition, .applied)
+                        peerEditCommitted = written.disposition == .applied
+                    }
+                    return try await saver(payload, workspace, count)
+                }
+                writer.session.isDirty = true
+            }
             for id in laneIDs {
                 let retired = try await call(MCPWindowToolName.agentSessionLink, ["op": "retire_lane", "session_id": id])
-                XCTAssertEqual(retired["result"] as? String, "retired")
+                XCTAssertEqual(retired["result"] as? String, "retired", "Retirement receipt: \(retired)")
+            }
+            let catalog = await store.snapshot()
+            let canonical = catalog.workspaces.first { $0.document.workspaceID == workspaceID }
+            let archivedIDs = canonical?.document.metadata.agentIdentityClaims.filter { $0.location == .stashed }.map(\.tabID) ?? []
+            XCTAssertTrue(Set(laneTabs).isSubset(of: archivedIDs), "The authority commits archive placement independently of the window")
+            if activeWorkspace.isSystemWorkspace {
+                XCTAssertTrue(peerEditCommitted, "The required lane save must cross a peer workspace write")
+                let document = try XCTUnwrap(canonical?.document.documentBytes)
+                let model = try JSONDecoder().decode(WorkspaceModel.self, from: document)
+                XCTAssertEqual(model.composeTabs.first { $0.id == sentinel.id }?.promptText, peerPrompt)
             }
             let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             XCTAssertTrue(laneTabs.allSatisfy { id in active.stashedTabs.contains { $0.tab.id == id } })
@@ -1033,9 +1075,17 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(window.promptManager.activeComposeTabID, foregroundTab)
             XCTAssertEqual(window.promptManager.promptText, foregroundDraft)
             XCTAssertNil(window.nsWindow, "The tool journey must not attach a presentation window")
+            if activeWorkspace.isSystemWorkspace {
+                let observer = DomainWorkspaceProjectionObserver(bridge: presentation)
+                let checkpoint = await observer.waitForProjection(
+                    afterGeneration: beforeRetirement, through: catalog.publicationSequence,
+                    requireCatalogApplication: true
+                )
+                _ = try XCTUnwrap(checkpoint, "The window must apply the canonical catalog after lane retirement")
+            }
             let finalSentinel = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.first { $0.id == sentinel.id })
             XCTAssertEqual(finalSentinel.name, sentinel.name)
-            XCTAssertEqual(finalSentinel.promptText, sentinel.promptText)
+            XCTAssertEqual(finalSentinel.promptText, activeWorkspace.isSystemWorkspace ? peerPrompt : sentinel.promptText)
             XCTAssertEqual(finalSentinel.activeAgentSessionID, sentinel.activeAgentSessionID)
             XCTAssertNil(vm.sessions[sentinel.id], "The unrelated sentinel must remain unhydrated")
         }
@@ -1053,30 +1103,22 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let manager = ServerNetworkManager.shared
             let provider = HeldDiscoveryProvider()
             var laneControllers: [UUID: MonitorFakeNativeController] = [:]
+            var laneConnections: [UUID] = []
+            let runtime = AppDomainRuntimeComposition.shared.runtime
             let window = if contractJourney {
                 WindowState(
-                    agentModeViewModelFactory: { windowID, prompt, workspaceManager, server in
-                        let vm = AgentModeViewModel(
-                            testWindowID: windowID, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-                            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Contract must not launch Codex") },
-                            claudeControllerFactory: { _, tabID, _, _ in
-                                let controller = MonitorFakeNativeController()
-                                laneControllers[tabID] = controller
-                                return controller
-                            },
-                            mcpServerEnabler: { true }, testMCPServer: server,
-                            testWorkspaceFileContextStore: prompt.workspaceFileContextStore
-                        )
-                        vm.promptManager = prompt
-                        vm.workspaceManager = workspaceManager
-                        vm.test_setupObservers()
-                        return vm
-                    },
-                    contextBuilderProviderFactory: { _, _, _, _ in fatalError("No Context Builder in this contract") },
-                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                    domainRuntime: runtime, visibleAgentProviderResources: .live(),
+                    mcpTransport: WindowState.sharedMCPService, visibleClaudeControllerFactory: { _, tabID, _, _ in
+                        let controller = MonitorFakeNativeController { receipt in
+                            let connection = try await MonitorFakeNativeController.installFixtureRoute(receipt, tabID: tabID)
+                            laneConnections.append(connection)
+                        }
+                        laneControllers[tabID] = controller
+                        return controller
+                    }
                 )
             } else {
-                WindowState(domainRuntime: AppDomainRuntimeComposition.shared.runtime)
+                WindowState(domainRuntime: runtime)
             }
             WindowStatesManager.shared.registerWindowState(window)
             WindowStatesManager.shared.attachAgentSessionLinkBridge()
@@ -1122,6 +1164,9 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 await provider.shutdown()
                 for controller in laneControllers.values {
                     await controller.shutdown()
+                }
+                for connectionID in laneConnections {
+                    await manager.debugRemoveConnection(connectionID)
                 }
                 if productionWireAdmission {
                     await manager.clearExpectedAgentPID(getpid(), for: clientName, runID: runID, registration: heldPolicy)
@@ -1360,8 +1405,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 // Install the ordinary restricted Agent policy BEFORE initialize/tools/list. This
                 // transport is never an external unrestricted caller that is converted after the fact.
                 let origin = vm.runtimeHost
-                // The older two-lane harness injects a window-scoped VM to control its lane
-                // providers. The production-composed cases use the independent host receipt.
                 let routingOwner = origin.workspaceActivation == nil ? nil : origin.route
                 let policyReceipt = await manager.installClientConnectionPolicy(
                     for: clientName, windowID: runRouteID,

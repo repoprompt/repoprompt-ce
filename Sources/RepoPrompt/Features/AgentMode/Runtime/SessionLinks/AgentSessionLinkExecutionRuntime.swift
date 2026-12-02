@@ -124,9 +124,10 @@ final class AgentSessionLinkExecutionRuntime {
               case let .unique(writer) = scope.resolveWriter(
                   sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
               ), writer.scope === scope, writer.session.tabID == endpoint.tabID,
-              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              case let .success(command) = writer.admitCommand()
         else { return nil }
-        return try? writer.admitCommand().get()
+        return command
     }
 
     func publishMonitorProjection(

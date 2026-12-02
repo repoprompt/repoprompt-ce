@@ -340,7 +340,7 @@ struct AgentExploreMCPToolService {
         let targets = try await createFreshExploreTargets(
             count: messages.count,
             context: context,
-            inheritWorktreeBindings: worktreeRequest.inheritParentWorktreeBindings
+            inheritWorktreeBindings: worktreeRequest.inheritsParentWorktreeBindings(for: .newSession)
         )
         var started: [StartedExploreRun] = []
         started.reserveCapacity(messages.count)

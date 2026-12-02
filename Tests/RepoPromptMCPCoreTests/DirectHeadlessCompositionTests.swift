@@ -103,7 +103,13 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertTrue(repoRoot.contains("direct headless backend may name any declared root"), repoRoot)
         let inherit = try XCTUnwrap(properties["inherit_worktree"]?.objectValue?["description"]?.stringValue)
         XCTAssertTrue(inherit.contains("complete worktree binding set, secondary roots included"), inherit)
-        XCTAssertTrue(inherit.contains("bindings the target already has are kept"), inherit)
+        for defaultDescription in [
+            "New children of Agent Mode runs inherit their parent's worktree bindings by default",
+            "App-backed starts in an occupied tab preserve that session's bindings by default"
+        ] {
+            XCTAssertTrue(definition.description.contains(defaultDescription), definition.description)
+            XCTAssertTrue(inherit.contains(defaultDescription), inherit)
+        }
         XCTAssertTrue(inherit.contains("suppress parent inheritance"), inherit)
         XCTAssertEqual(properties["inherit_worktree"]?.objectValue?["type"], .string("boolean"))
         XCTAssertEqual(properties["worktree_repo_root"]?.objectValue?["type"], .string("string"))

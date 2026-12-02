@@ -4017,6 +4017,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return workspaces.flatMap { workspace in
             workspace.composeTabs.compactMap { tab in
                 let sessionID = tab.activeAgentSessionID
+                if let sessionID, runtimeSessionStore.hasLaneArchiveClaim(
+                    .init(workspaceID: workspace.id, tabID: tab.id, sessionID: sessionID)
+                ) { return nil }
                 if let sessionID, workspaceManager?.hasActiveProvisionalAgentSession(workspaceID: workspace.id, sessionID: sessionID) == true {
                     // A projection observed during first-save cannot repair an unpublished row
                     // after the initiating admission rolls it back.
@@ -9750,21 +9753,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 freshSession: capturedFreshSession
             )
         case let .rejected(receipt, reason), let .recoveryRequired(_, receipt, reason, _):
-            let retainedAdmission: AgentSessionLaneAdmissionFailure.RetainedAdmission?
-            if case let .recoveryRequired(identity, _, _, recovery) = admissionResult {
-                let recoveryValue: AgentSessionLaneAdmissionFailure.RetainedAdmission.Recovery = switch recovery {
-                case .recovered: .recovered
-                case .alreadyRecovered: .alreadyRecovered
-                case .localOnly: .localOnly
-                case .ownershipChanged: .ownershipChanged
-                case .retryablePartial: .retryablePartial
-                case let .failed(category): .failed(category.rawValue)
-                case let .blockedManual(category): .blockedManual(category.rawValue)
-                }
-                retainedAdmission = .init(identity: identity, recovery: recoveryValue)
-            } else {
-                retainedAdmission = nil
-            }
+            let failure = AgentSessionLaneAdmissionFailure(result: admissionResult)
+            let retainedAdmission = failure?.retainedAdmission
             let retainedLifecycleIdentity = retainedAdmission.map {
                 AgentSessionLifecycleAuthority.Identity(
                     workspaceID: $0.identity.workspaceID,
@@ -9789,17 +9779,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 workspaceSaveResult: receipt.outcome.diagnosticCategory,
                 reason: reason.rawValue
             ))
-            if creationKind.retainsPublishedSession {
-                throw AgentSessionLaneAdmissionFailure(
-                    reason: reason.rawValue,
-                    saveResult: receipt.outcome.diagnosticCategory,
-                    category: receipt.outcome.normalizedFailureCategory?.rawValue ?? "none",
-                    domainDiagnostic: receipt.outcome.domainDiagnostic,
-                    domainErrorCode: receipt.outcome.domainErrorCode?.rawValue,
-                    workingCommitted: receipt.outcome.workingCommitted || receipt.commitEvidence != .none,
-                    retainedAdmission: retainedAdmission
-                )
-            }
+            if creationKind.retainsPublishedSession, let failure { throw failure }
             if retainedAdmission != nil, Task.isCancelled {
                 throw CancellationError()
             }
@@ -13153,26 +13133,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    nonisolated static func rebuildEphemeralToolResultPayloadMap(
-        from items: [AgentChatItem],
-        context: AgentToolResultProcessingContext? = nil,
-        diagnosticContext: String? = nil
-    ) -> [UUID: String] {
-        AgentSessionTranscriptBuilder.rebuildEphemeralToolResultPayloadMap(from: items, context: context, diagnosticContext: diagnosticContext)
-    }
-
-    static func makeDerivedTranscriptSyncState(
-        for session: TabSession,
-        projectionProtection: AgentTranscriptProjectionProtection
-    ) -> DerivedTranscriptSyncState {
-        AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
-    }
-
     private func markDerivedTranscriptSynchronized(
         for session: TabSession,
         projectionProtection: AgentTranscriptProjectionProtection
     ) {
-        session.derivedTranscriptSyncState = Self.makeDerivedTranscriptSyncState(
+        session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(
             for: session,
             projectionProtection: projectionProtection
         )

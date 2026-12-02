@@ -1974,18 +1974,19 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 await h.host.claudeCoordinator.shutdownClaudeSession(session)
             }
             session.pendingHandoff = .init(payload: "<forked_session>Retained continuity</forked_session>", createdAt: Date())
-            try queueSteer("prepared steer", in: session, service: service)
+            let draft = "/fixture-skill prepared steer"
+            try queueSteer(draft, in: session, service: service)
             session.pendingNonCodexUserInputTokenQueue = [17]
             let accepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
             XCTAssertTrue(accepted)
             await until("real skill discovery is held") { gate.isWaiting }
             let first = try XCTUnwrap(session.claudeSteeringFlushTask)
-            XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), ["prepared steer"])
+            XCTAssertEqual(session.pendingClaudeSteeringInstructions.map(\.draftText), [draft])
             XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [17])
             XCTAssertFalse(session.pendingHandoff.isStagedForSend)
             if withdraw {
                 service.withdrawQueuedWorkForManagedStop(tabID: session.tabID, session: session)
-                XCTAssertEqual(session.draftText, "prepared steer")
+                XCTAssertEqual(session.draftText, draft)
                 XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
                 XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
             }
@@ -1998,7 +1999,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 XCTAssertEqual(messages, originalMessages)
                 XCTAssertFalse(session.pendingHandoff.isStagedForSend, "Refused discovery must not stage handoff continuity")
                 XCTAssertTrue(session.pendingHandoff.hasPayload)
-                XCTAssertEqual(session.draftText, "prepared steer")
+                XCTAssertEqual(session.draftText, draft)
                 // The next installed drain can use the retained handoff exactly once.
                 try queueSteer("replacement B", in: session, service: service)
                 let replacementAccepted = await service.submitQueuedClaudeSteeringIfSupported(session: session)
@@ -2011,7 +2012,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 XCTAssertTrue(try XCTUnwrap(replacementMessages.last).contains("Retained continuity"))
             } else {
                 XCTAssertEqual(messages.count, originalMessages.count + 1)
-                XCTAssertTrue(try XCTUnwrap(messages.last).contains("prepared steer"))
+                XCTAssertTrue(try XCTUnwrap(messages.last).contains(draft))
                 XCTAssertTrue(try XCTUnwrap(messages.last).contains("Retained continuity"))
                 XCTAssertTrue(session.pendingClaudeSteeringInstructions.isEmpty)
                 XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)

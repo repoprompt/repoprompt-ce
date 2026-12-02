@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 
 /// Flat, bounded lane receipts. Failed durable admission never starts a provider.
 enum AgentSessionLaneMCPToolService {
@@ -15,16 +16,47 @@ enum AgentSessionLaneMCPToolService {
     }
 
     @MainActor
-    static func resolveDestination(workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?) -> AgentSessionLaneDestinationResolution {
-        let candidates = WindowStatesManager.shared.allWindows.compactMap { window -> Destination? in
-            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace else { return nil }
+    static func resolveDestination(
+        workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,
+        observer: DomainAgentSessionLinkEndpointIdentity? = nil
+    ) -> AgentSessionLaneDestinationResolution {
+        let owners = WindowStatesManager.shared
+        let selectorID = workspaceSelector.flatMap(UUID.init(uuidString:))
+        let isNamedSelector = workspaceSelector != nil && selectorID == nil
+        var canonicalNamedDestination: Destination?
+        let requiredWorkspaceID: UUID?
+        if let observer, selectorID == nil || selectorID == observer.workspaceID,
+           owners.independentLinkRuntime(for: observer) != nil
+        {
+            if let host = owners.canonicalLaneHost(routeID: observer.windowID, workspaceID: observer.workspaceID),
+               let activation = host.workspaceActivation,
+               let workspace = activation.workspaceLease?.snapshot.document.metadata
+            {
+                if !isNamedSelector {
+                    return .available(.init(windowID: host.routeID, workspaceID: workspace.workspaceID, workspaceName: workspace.name))
+                }
+                canonicalNamedDestination = .init(
+                    windowID: host.routeID, workspaceID: workspace.workspaceID,
+                    workspaceName: activation.oversightWorkspaceName ?? workspace.name
+                )
+            }
+            // A single-session host can use a general host for its own project when one exists.
+            requiredWorkspaceID = isNamedSelector ? nil : observer.workspaceID
+        } else {
+            requiredWorkspaceID = nil
+        }
+        var candidates = owners.allWindows.compactMap { window -> Destination? in
+            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace,
+                  requiredWorkspaceID == nil || workspace.id == requiredWorkspaceID else { return nil }
             return Destination(windowID: window.windowID, workspaceID: workspace.id, workspaceName: workspace.name)
         }
+        // Include the exact caller workspace in the same name ambiguity check as active windows.
+        if let canonicalNamedDestination {
+            candidates.append(canonicalNamedDestination)
+        }
         return selectDestinationResult(
-            candidates: candidates,
-            workspaceSelector: workspaceSelector,
-            callerWindowID: callerWindowID,
-            callerWorkspaceID: callerWorkspaceID
+            candidates: candidates, workspaceSelector: workspaceSelector,
+            callerWindowID: callerWindowID, callerWorkspaceID: callerWorkspaceID
         )
     }
 

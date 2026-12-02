@@ -19,7 +19,7 @@ package enum MCPWorktreeCreationCopy {
     package static let allowExternalPathProperty = "Create: allow an explicit path outside the app-managed container. Omit for normal app-backed creation. This flag does not establish user consent for the location or bypass path checks."
 
     private static let agentRunDefault = "For app-backed isolation, set `worktree_create=true` and omit `worktree_path` for the persistent `.repoprompt-worktrees` default."
-    package static let agentRunSummary = "Spawn and control Agent Mode sessions. `start` always creates a new session/tab; use `steer` to continue an existing session. \(agentRunDefault)"
+    package static let agentRunSummary = "Spawn and control Agent Mode sessions. Use `steer` with the session ID to continue an existing session. \(agentRunDefault)"
     package static let agentRunUsage = """
     **Creation defaults (app backend)**
     For an isolated new child use `{"op":"start","message":"<task>","worktree_create":true}` and omit `worktree_path` and `allow_external_worktree_path`. RepoPrompt chooses its `.repoprompt-worktrees` container beside the main repository; do not choose a temporary directory or ask for a location for ordinary creation. PRIMARY-only creation rules still apply; `worktree_create` suppresses parent worktree inheritance and binds only the requested worktree.

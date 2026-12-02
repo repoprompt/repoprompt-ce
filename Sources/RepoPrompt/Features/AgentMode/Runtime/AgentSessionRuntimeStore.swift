@@ -126,6 +126,8 @@ final class AgentSessionRuntimeStore {
             guard !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: binding.sessionID),
                   !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: binding.sessionID)
             else { return .deleted }
+            guard scope.store.laneArchiveTargets[binding.sessionID] == nil,
+                  scope.sessionRemovalDrains[ObjectIdentifier(session)] == nil else { return .retiring }
             guard !scope.isAwaitingWorkspaceAdoption else { return .restorationUnavailable }
             switch requirement {
             case .restored:
@@ -236,8 +238,51 @@ final class AgentSessionRuntimeStore {
         Array(drainingHosts.values)
     }
 
-    var retainedSessionDeletionDrains: [AgentSessionHostDrainRuntime] {
-        retainedExecutionHosts.flatMap(\.scope.sessionDeletionDrains.values)
+    func liveLaneChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
+        scopes.values.compactMap(\.value).flatMap { AgentSessionLaneRetirement.liveChildRecords(in: $0) }
+    }
+
+    var retainedSessionRemovalDrains: [AgentSessionHostDrainRuntime] {
+        retainedExecutionHosts.flatMap(\.scope.sessionRemovalDrains.values)
+    }
+
+    private var laneArchiveTargets: [UUID: AgentSessionLaneArchiveTarget] = [:]
+
+    func hasLaneArchiveClaim(_ target: AgentSessionLaneArchiveTarget) -> Bool {
+        laneArchiveTargets[target.sessionID] == target
+    }
+
+    func makeLaneArchiveAdmission(_ targets: Set<AgentSessionLaneArchiveTarget>) -> LaneArchiveAdmission {
+        LaneArchiveAdmission(store: self, targets: targets)
+    }
+
+    @MainActor
+    final class LaneArchiveAdmission {
+        private let store: AgentSessionRuntimeStore
+        private let targets: Set<AgentSessionLaneArchiveTarget>
+        private(set) var isHeld = false
+
+        fileprivate init(store: AgentSessionRuntimeStore, targets: Set<AgentSessionLaneArchiveTarget>) {
+            self.store = store
+            self.targets = targets
+        }
+
+        func acquire() -> Bool {
+            guard !isHeld, targets.allSatisfy({ store.laneArchiveTargets[$0.sessionID] == nil }) else { return false }
+            for target in targets {
+                store.laneArchiveTargets[target.sessionID] = target
+            }
+            isHeld = true
+            return true
+        }
+
+        func release() {
+            guard isHeld else { return }
+            for target in targets {
+                store.laneArchiveTargets.removeValue(forKey: target.sessionID)
+            }
+            isHeld = false
+        }
     }
 
     func makeScope() -> Scope {
@@ -529,7 +574,7 @@ final class AgentSessionRuntimeStore {
         var hasPendingHostEffects: Bool {
             !saveQueue.inFlightSessionIDs.isEmpty || attachments.hasPendingRetention
                 || worktrees.pendingTransitions != 0 || continuation.hasPendingStarts
-                || installedInteractions?.hasPendingEffects == true || !sessionDeletionDrains.isEmpty
+                || installedInteractions?.hasPendingEffects == true || !sessionRemovalDrains.isEmpty
                 || messageDelivery.hasPending()
                 || linkExecution?.pendingSendEffects.isEmpty == false
                 || linkExecution?.pendingStopEffects.isEmpty == false
@@ -585,23 +630,25 @@ final class AgentSessionRuntimeStore {
             return releaseWriterClaimsAfterDrain()
         }
 
-        /// A release requires positive teardown and settlement on the originating object. A
-        /// deletion can acknowledge one participant without closing sibling admission.
+        /// A committed carrier removal drains one writer without retiring its siblings.
         @discardableResult
-        func releaseWriterClaim(for session: AgentTabSession, afterCommittedDeletion: Bool = false) -> Bool {
-            if afterCommittedDeletion {
-                guard let id = session.activeAgentSessionID, AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id),
-                      sessionDeletionDrains[ObjectIdentifier(session)] != nil else { return false }
+        func releaseWriterClaim(for session: AgentTabSession, after removal: AgentSessionHostDrainRuntime.SessionRemoval? = nil) -> Bool {
+            if let removal {
+                guard sessionRemovalDrains[ObjectIdentifier(session)]?.sessionRemoval == removal else { return false }
+                if removal == .deletion {
+                    guard let id = session.activeAgentSessionID,
+                          AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: id) else { return false }
+                }
             } else if !isRetiring { return false }
             guard worktrees.pendingTransitions == 0, settlement(for: session).isSettled else { return false }
             var remaining = sessions
             remaining.removeValue(forKey: session.tabID)
             if isRetiring { releasedSessionTabIDs.insert(session.tabID) }
-            replaceSessions(remaining, acknowledgingDeletion: afterCommittedDeletion ? ObjectIdentifier(session) : nil)
+            replaceSessions(remaining, acknowledgingRemoval: removal.map { _ in ObjectIdentifier(session) })
             return true
         }
 
-        var sessionDeletionDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] = [:]
+        var sessionRemovalDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] = [:]
         private(set) var sessions: [UUID: AgentTabSession] = [:]
         private var releasedSessionTabIDs: Set<UUID> = []
         fileprivate var incarnations = AgentSessionIncarnationIndex()
@@ -611,17 +658,19 @@ final class AgentSessionRuntimeStore {
         }
 
         func replaceSessions(_ replacement: [UUID: AgentTabSession]) {
-            replaceSessions(replacement, acknowledgingDeletion: nil)
+            replaceSessions(replacement, acknowledgingRemoval: nil)
         }
 
-        private func replaceSessions(_ replacement: [UUID: AgentTabSession], acknowledgingDeletion: ObjectIdentifier?) {
+        private func replaceSessions(_ replacement: [UUID: AgentTabSession], acknowledgingRemoval: ObjectIdentifier?) {
             guard !hasReleasedWriterClaims || replacement.isEmpty else { return }
             let previous = sessions
             sessions = replacement.filter { !releasedSessionTabIDs.contains($0.key) }
-            if !sessionDeletionDrains.isEmpty {
-                for (tabID, session) in previous {
-                    let identity = ObjectIdentifier(session)
-                    if identity != acknowledgingDeletion, sessionDeletionDrains[identity] != nil {
+            if !sessionRemovalDrains.isEmpty || !store.laneArchiveTargets.isEmpty {
+                // An archive may still fence new admission while the full host drain acknowledges
+                // this writer. Retain only participants whose release has not been acknowledged.
+                for (tabID, session) in previous where !releasedSessionTabIDs.contains(tabID) && ObjectIdentifier(session) != acknowledgingRemoval {
+                    let archiving = session.activeAgentSessionID.map { store.laneArchiveTargets[$0] != nil } == true
+                    if archiving || sessionRemovalDrains[ObjectIdentifier(session)] != nil {
                         sessions[tabID] = session
                     }
                 }
@@ -662,6 +711,7 @@ final class AgentSessionRuntimeStore {
         }
 
         func bindingRejection(_ sessionID: UUID, on session: AgentTabSession) -> BindingRejection? {
+            guard store.laneArchiveTargets[sessionID] == nil else { return .retiring }
             guard !store.hasOtherClaim(sessionID: sessionID, scope: self, session: session) else { return .conflictingWriter }
             if sessions[session.tabID] === session, session.activeAgentSessionID == sessionID {
                 return hasReleasedWriterClaims ? .retiring : nil
@@ -671,6 +721,10 @@ final class AgentSessionRuntimeStore {
 
         func permitsBinding(_ sessionID: UUID, on session: AgentTabSession) -> Bool {
             bindingRejection(sessionID, on: session) == nil
+        }
+
+        func hasLaneArchiveClaim(_ target: AgentSessionLaneArchiveTarget) -> Bool {
+            store.hasLaneArchiveClaim(target)
         }
 
         func resolveWriter(workspaceID: UUID, sessionID: UUID) -> WriterResolution {

@@ -3,7 +3,7 @@ import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-extension AgentRunHostChildCreation {
+extension AgentHostSessionCreation {
     /// Drive the shared external-start sequence from the exact provisional writer. The
     /// requesting connection stays on the parent route; the child installs its own MCP policy.
     func start(

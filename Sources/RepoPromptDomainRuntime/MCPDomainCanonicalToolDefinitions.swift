@@ -1397,6 +1397,11 @@ package enum MCPDomainCanonicalToolDefinitions {
             }
             propertyDescriptions = ["repo_root": Copy.manageWorktreeRepoRootProperty]
         case MCPWindowToolName.agentRun:
+            description = description
+                .replacingOccurrences(of: "`start` always creates a new session/tab; use `steer` to continue an existing session.", with: "Use `steer` with the session ID to continue an existing session.")
+                .replacingOccurrences(of: "Launch an agent run in a **new** session/tab.", with: Copy.agentRunStartAction)
+                .replacingOccurrences(of: "When started from an Agent Mode run, the new child session inherits the source session's worktree bindings by default; pass `inherit_worktree=false` to keep parent session threading but skip worktree inheritance. ", with: "")
+                .replacingOccurrences(of: "`start` creates a new session and returns `session_id` in the response.", with: "`start` returns `session_id` in the response.")
             description = replacingObsoleteLine(Copy.agentRunObsoleteWorktreeArgs, with: Copy.agentRunWorktreeArgs, in: description)
             propertyDescriptions = [
                 "worktree_repo_root": Copy.agentRunWorktreeRepoRootProperty,
@@ -4108,10 +4113,14 @@ package enum MCPDefaultRepositoryElectionCopy {
     // inheritance copies the source session's complete binding set. The agent control provider reuses these.
     static let agentRunObsoleteWorktreeArgs =
         "Optional start-only worktree args can bind the new session to an existing worktree (`worktree`/`worktree_id`) or create an app-managed worktree (`worktree_create=true`) before provider startup; explicit worktree args take precedence, suppress parent inheritance, and bind only the requested worktree."
+    package static let agentRunStartAction = "Launch an Agent run. Without an explicit app target tab, this creates a new session."
+    private static let agentRunInheritanceDefaults =
+        "New children of Agent Mode runs inherit their parent's worktree bindings by default. App-backed starts in an occupied tab preserve that session's bindings by default."
+
     package static let agentRunWorktreeArgs =
-        "Optional start-only worktree args can bind the new session to an existing worktree (`worktree`/`worktree_id`) or create an app-managed worktree (`worktree_create=true`) before provider startup; explicit worktree args take precedence, suppress parent inheritance, and bind only the requested worktree. App-backed starts bind only the declared PRIMARY workspace root: `worktree_repo_root` defaults to it and a secondary root is refused, selectors resolve only in PRIMARY's repository, and the `git`/`manage_worktree` default repository does not apply. Inheritance copies the source session's complete binding set, secondary roots included. Direct headless backend: binds existing worktrees only (no `worktree_create`), and `worktree_repo_root` may name any declared root."
+        "Optional start-only worktree args can bind the target session to an existing worktree (`worktree`/`worktree_id`) or create an app-managed worktree (`worktree_create=true`) before provider startup; explicit worktree args take precedence, suppress parent inheritance, and bind only the requested worktree. App-backed starts bind only the declared PRIMARY workspace root: `worktree_repo_root` defaults to it and a secondary root is refused, selectors resolve only in PRIMARY's repository, and the `git`/`manage_worktree` default repository does not apply. Inheritance copies the source session's complete binding set, secondary roots included. \(agentRunInheritanceDefaults) Direct headless backend: binds existing worktrees only (no `worktree_create`), and `worktree_repo_root` may name any declared root."
     package static let agentRunWorktreeRepoRootProperty =
         "[start] Repo/logical root selector for worktree resolution or creation. App-backed starts accept only the declared PRIMARY workspace root, which is the default; a secondary root is refused. The direct headless backend may name any declared root for an existing worktree."
     package static let agentRunInheritWorktreeProperty =
-        "[start] When started from an Agent Mode run, inherit the source session's complete worktree binding set, secondary roots included, before provider startup. Default true. Set false to keep parent session threading but skip the copy; bindings the target already has are kept. Explicit worktree/worktree_id/worktree_create args take precedence, suppress parent inheritance, and bind only the requested worktree."
+        "[start] Inheritance copies the source session's complete worktree binding set, secondary roots included, before provider startup. \(agentRunInheritanceDefaults) Set true to request inheritance for an existing session or false to skip copying while keeping parent session threading. Explicit worktree/worktree_id/worktree_create args take precedence, suppress parent inheritance, and bind only the requested worktree."
 }

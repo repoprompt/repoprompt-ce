@@ -716,11 +716,17 @@ class WindowState: ObservableObject {
             await domainWorkspacePresentationBridge?.stopAndJoinForTesting()
         }
 
-        convenience init(domainRuntime: MCPDomainRuntime, visibleAgentProviderResources: AgentRunProviderComposition, mcpTransport: MCPService) {
+        convenience init(
+            domainRuntime: MCPDomainRuntime,
+            visibleAgentProviderResources: AgentRunProviderComposition,
+            mcpTransport: MCPService,
+            visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil
+        ) {
             self.init(
                 contextBuilderProviderFactory: nil, loadStoredAPISettingsDataOnInit: false,
                 codexModelPollingService: .shared, automaticProviderModelDiscoveryEnabled: false,
-                domainRuntimeOverride: domainRuntime, visibleAgentProviderResources: visibleAgentProviderResources, mcpTransport: mcpTransport
+                domainRuntimeOverride: domainRuntime, visibleAgentProviderResources: visibleAgentProviderResources,
+                visibleClaudeControllerFactory: visibleClaudeControllerFactory, mcpTransport: mcpTransport
             )
         }
 
@@ -798,6 +804,7 @@ class WindowState: ObservableObject {
         keyManager injectedKeyManager: KeyManager? = nil,
         agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil,
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
+        visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
         mcpTransport: MCPService? = nil
     ) {
         // Assign a unique window ID
@@ -826,7 +833,8 @@ class WindowState: ObservableObject {
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
             codexModelPollingService: codexModelPollingService,
             agentModeViewModelFactory: agentModeViewModelFactory,
-            visibleAgentProviderResources: visibleAgentProviderResources
+            visibleAgentProviderResources: visibleAgentProviderResources,
+            visibleClaudeControllerFactory: visibleClaudeControllerFactory
         )
         compositionSpan.end()
 

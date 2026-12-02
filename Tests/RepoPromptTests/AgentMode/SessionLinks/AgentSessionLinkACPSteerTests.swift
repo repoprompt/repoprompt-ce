@@ -187,13 +187,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         return ([local, managed], sink)
     }
 
-    private func localSteeringInstruction(_ fixture: Fixture, draft: String) -> AgentModeViewModel.TabSession.ACPSteeringInstruction {
+    private func localSteeringInstruction(_ fixture: Fixture, draft: String, providerText: String? = nil) -> AgentModeViewModel.TabSession.ACPSteeringInstruction {
         let row = AgentChatItem.user(draft, sequenceIndex: fixture.session.nextSequenceIndex)
         fixture.session.appendItem(row)
         return .init(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "provider: " + draft, interruptedPromptProviderText: nil,
+            providerText: providerText ?? "provider: " + draft, interruptedPromptProviderText: nil,
             attachments: [], taggedFileAttachments: [], draftText: draft,
             optimisticUserItemID: row.id, createdAt: Date()
         )
@@ -1192,7 +1192,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             catalog.test_beforePublish = nil
         }
         fixture.session.pendingHandoff = .init(payload: "<forked_session>Retained ACP continuity</forked_session>", createdAt: Date())
-        fixture.session.pendingACPSteeringInstructions = [localSteeringInstruction(fixture, draft: "local discovery draft")]
+        fixture.session.pendingACPSteeringInstructions = [localSteeringInstruction(
+            fixture, draft: "local discovery draft", providerText: "/fixture-skill local discovery draft"
+        )]
         fixture.session.pendingNonCodexUserInputTokenQueue = [11]
         let service = fixture.viewModel.test_initializeRunService()
         let accepted = await service.submitQueuedACPSteeringIfSupported(session: fixture.session)

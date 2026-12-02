@@ -521,6 +521,11 @@ extension GrokBuildDevinProviderTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir), "Owned work dir must be cleaned up")
         let observedSessionsEnv = try String(contentsOf: root.appendingPathComponent("observed_sessions_dir"), encoding: .utf8)
         XCTAssertEqual(observedSessionsEnv, sessionsDir)
+        let launchArguments = try JSONDecoder().decode(
+            [String].self,
+            from: Data(contentsOf: root.appendingPathComponent("launch_arguments.json"))
+        )
+        XCTAssertEqual(launchArguments, ["--permission-mode", "auto", "acp"])
     }
 
     func testDevinOracleEmptyResponseWithStreamedNotesContinuesOnceOnSameSession() async throws {
@@ -804,6 +809,9 @@ extension GrokBuildDevinProviderTests {
         let wire = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
         let permissionReplies = wire.filter { ($0["id"] as? String) == "perm-wire-99" }
         XCTAssertEqual(permissionReplies.count, 1)
+        let reply = try XCTUnwrap(permissionReplies.first?["result"] as? [String: Any])
+        let outcome = try XCTUnwrap(reply["outcome"] as? [String: String])
+        XCTAssertEqual(outcome, ["outcome": "selected", "optionId": "reject_once"])
         let prompts = wire.filter { ($0["method"] as? String) == "session/prompt" }
         XCTAssertEqual(prompts.count, 1)
         let workDir = try XCTUnwrap(host.lastWorkDirectory)
@@ -877,7 +885,7 @@ extension GrokBuildDevinProviderTests {
         let obsSessionsPath = root.appendingPathComponent("observed_sessions_dir").path
         let gatePath = gateFile?.path ?? ""
         try #"""
-        import json, os, sys, time
+        import json, os, signal, sys, time
 
         mode = os.environ["FAKE_ACP_MODE"]
         wire_path = os.environ["FAKE_ACP_WIRE"]
@@ -889,6 +897,8 @@ extension GrokBuildDevinProviderTests {
             f.write(str(os.getpid()))
         with open(obs_sessions, "w") as f:
             f.write(os.environ.get("DEVIN_SESSIONS_DIR", ""))
+        with open(os.path.join(os.path.dirname(wire_path), "launch_arguments.json"), "w") as f:
+            json.dump(sys.argv[1:], f)
 
         def send(obj):
             sys.stdout.write(json.dumps(obj) + "\n")
@@ -986,6 +996,8 @@ extension GrokBuildDevinProviderTests {
                     emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "after silence"}})
                     send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
                 elif mode == "request_permission":
+                    # Drain buffered replies through stdin EOF even if teardown signals the child immediately.
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
                     send({
                         "jsonrpc": "2.0",
                         "id": "perm-wire-99",
@@ -999,17 +1011,7 @@ extension GrokBuildDevinProviderTests {
                             ]
                         }
                     })
-                    # Wait briefly for decline response to arrive and get recorded.
-                    for perm_line in sys.stdin:
-                        perm_line = perm_line.strip()
-                        if not perm_line:
-                            continue
-                        pmsg = json.loads(perm_line)
-                        with open(wire_path, "a") as wf:
-                            wf.write(json.dumps(pmsg) + "\n")
-                        if pmsg.get("id") == "perm-wire-99":
-                            break
-                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "denied"}})
+                    # The main loop records the reply and exits when the controller closes stdin.
         """#.write(to: serverPy, atomically: true, encoding: .utf8)
 
         let executable = root.appendingPathComponent("devin")
@@ -1019,7 +1021,7 @@ extension GrokBuildDevinProviderTests {
             printf 'Run as an ACP server over stdio\\n'
             exit 0
         fi
-        FAKE_ACP_MODE='\(mode)' FAKE_ACP_WIRE='\(wirePath)' FAKE_ACP_PID='\(pidPath)' FAKE_ACP_OBS_SESSIONS='\(obsSessionsPath)' FAKE_ACP_GATE='\(gatePath)' exec /usr/bin/python3 -u '\(serverPy.path)'
+        FAKE_ACP_MODE='\(mode)' FAKE_ACP_WIRE='\(wirePath)' FAKE_ACP_PID='\(pidPath)' FAKE_ACP_OBS_SESSIONS='\(obsSessionsPath)' FAKE_ACP_GATE='\(gatePath)' exec /usr/bin/python3 -u '\(serverPy.path)' "$@"
         """, at: executable)
         return executable
     }
@@ -1131,7 +1133,7 @@ private final class FixtureDevinCLIHost: DevinCLIHost {
                 canonicalRepoPromptToolName: { _ in nil },
                 isRepoPromptToolNameWithServerPrefix: { _ in false }
             ),
-            permissionArguments: { _ in [] },
+            permissionArguments: { mode in mode.map { ["--permission-mode", $0] } ?? [] },
             prepareIntegration: { workingDirectory, _, _, _ in
                 self.state.withLock { $0.work = workingDirectory }
                 return DevinACPAgentProvider.PreparedIntegration(

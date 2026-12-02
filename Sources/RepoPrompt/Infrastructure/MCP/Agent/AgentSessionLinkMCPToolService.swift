@@ -691,7 +691,7 @@ struct AgentSessionLinkMCPToolService {
                 AgentSessionLaneMCPToolService.resolveDestination(
                     workspaceSelector: workspaceSelector,
                     callerWindowID: observerEndpoint.windowID,
-                    callerWorkspaceID: observerEndpoint.workspaceID
+                    callerWorkspaceID: observerEndpoint.workspaceID, observer: observerEndpoint
                 )
             }
         )

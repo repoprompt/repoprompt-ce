@@ -322,10 +322,15 @@ struct DevinOracleACPRequest {
             oracleProvider = createdProvider
 
             let initialMessage = DevinCLIProvider.makeAgentMessage(from: message)
-            let runRequest = DevinACPHeadlessAgentProvider.makeRunRequest(
-                config: requestConfig,
+            let runRequest = ACPRunRequest(
+                agentKind: .devin,
+                modelString: requestConfig.modelString,
                 workspacePath: directories.work.path,
-                message: initialMessage
+                resumeSessionID: nil,
+                attachments: [],
+                taskLabelKind: nil,
+                // Keep Oracle's normal permission mode even if the CLI default is broader.
+                launchPermissionMode: "auto"
             )
 
             // Probe CLI support before creating/starting any session controller.

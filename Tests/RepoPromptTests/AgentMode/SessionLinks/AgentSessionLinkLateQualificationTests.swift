@@ -63,7 +63,7 @@ import XCTest
         }
 
         private func exerciseRetainedOffer(_ scenario: RetainedOfferCase) async throws {
-            try await MCPSharedServerTestLease.shared.withLease { _ in
+            try await MCPSharedServerTestLease.shared.withIsolatedBootstrapSocket { _ in
                 try await self.exerciseRunner(.claudeCode, catalogBeforeSend: scenario.qualifies, retainedOffer: scenario)
             }
         }
@@ -91,7 +91,7 @@ import XCTest
         private func exerciseRunner(_ kind: AgentProviderKind) async throws {
             // These are the two sides of the physical-input boundary, not provider permutations.
             for beforeSend in [true, false] {
-                try await MCPSharedServerTestLease.shared.withLease { _ in
+                try await MCPSharedServerTestLease.shared.withIsolatedBootstrapSocket { _ in
                     try await self.exerciseRunner(kind, catalogBeforeSend: beforeSend)
                 }
             }
