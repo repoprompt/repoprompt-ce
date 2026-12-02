@@ -251,7 +251,7 @@ struct OracleConversationExecution {
             try await job?.registerQuery(laneIndex: invocation.member.laneID.index, identity: query, isCurrent: { $0 == query }, cancel: { _ in
                 await runtime.cancelStream(for: query.queryID)
             })
-            return try await executeGroupLane(lane, queryID: query.queryID, message: message, context: context, invocation: invocation, ticket: prepared.ticket)
+            return try await executeGroupLane(lane, queryID: query.queryID, message: message, context: context, invocation: invocation, invocationID: id, ticket: prepared.ticket)
         }, progress: { event in
             await history.publish(.progress(event, owner, invocationID: id))
             if event.kind == .laneSettled, let index = event.laneID?.index, let status = event.text.flatMap(OracleLaneResultStatus.init(rawValue:)), let sequence = event.sequence {
@@ -275,16 +275,27 @@ struct OracleConversationExecution {
         return .init(reply: reply, fields: Self.oracleGroupValue(completion.result, mode: mode.rawValue, tabContext: context, reconciliationGuidance: prepared.guidance))
     }
 
-    private func executeStreamingLane(_ lane: Lane, queryID: UUID, message: String, context: Context, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)? = nil, onPartial: ((String) -> Void)? = nil) async throws -> String {
+    private func executeStreamingLane(
+        _ lane: Lane,
+        queryID: UUID,
+        message: String,
+        context: Context,
+        ticket: OracleHistoryAdmission.Ticket,
+        onStarted: ((String) -> Void)? = nil,
+        onDelta: (@Sendable (String) async -> Void)? = nil,
+        onPartial: ((String) -> Void)? = nil
+    ) async throws -> String {
         guard !OracleConversationHistory.isStreaming(lane.session.id) else { throw ChatToolError.invalidParams("An Oracle turn is already running for this chat") }
+        let modelName = lane.model.displayName
         let task = Task {
-            try await executeLane(lane, message: message, context: context, queryID: queryID, ticket: ticket, onDelta: onDelta) { text, reasoning in
+            try await executeLane(lane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta) { text, reasoning in
                 guard OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID) else { return }
                 onPartial?(text)
                 history.publish(.turnProgress(sessionID: lane.session.id, queryID: queryID, text: text, reasoning: reasoning))
             }
         }
-        history.publish(.turnStarted(lane.session, queryID: queryID, message: message, presenter: history.presenter, cancel: { task.cancel() }))
+        history.publish(.turnStarted(lane.session, queryID: queryID, message: message, modelName: modelName, presenter: history.presenter, cancel: { task.cancel() }))
+        onStarted?(modelName)
         defer { history.publish(.turnFinished(sessionID: lane.session.id, queryID: queryID)) }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
@@ -294,28 +305,41 @@ struct OracleConversationExecution {
         queryID: UUID,
         message: String,
         context: Context,
-        invocation: OracleGroupRuntime.LaneInvocation, ticket: OracleHistoryAdmission.Ticket
+        invocation: OracleGroupRuntime.LaneInvocation,
+        invocationID: UUID,
+        ticket: OracleHistoryAdmission.Ticket
     ) async throws -> OracleLaneExecutionResponse {
         let profile = AppOracleGroupRouting.executionProfile(for: lane.model)
+        var capturedModelName: String?
         var partial: String?
         do {
-            let response = try await executeStreamingLane(lane, queryID: queryID, message: message, context: context, ticket: ticket, onDelta: { await invocation.context.emitDelta($0) }) { text in
-                if !text.isEmpty { partial = text }
-            }
-            return .init(response: response, executionProfile: profile, capturedModelName: lane.model.rawValue, assistantReplyID: queryID)
+            let response = try await executeStreamingLane(
+                lane, queryID: queryID, message: message, context: context, ticket: ticket,
+                onStarted: { name in
+                    capturedModelName = name
+                    history.publishGroupLaneModel(name, providerID: profile?.providerID, member: invocation.member, invocationID: invocationID)
+                },
+                onDelta: { await invocation.context.emitDelta($0) },
+                onPartial: { text in
+                    if !text.isEmpty { partial = text }
+                }
+            )
+            return .init(response: response, executionProfile: profile, capturedModelName: capturedModelName, assistantReplyID: queryID)
         } catch {
             if var text = partial {
                 _ = ChatNameExtractor.extractAndRemove(from: &text)
                 text = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 partial = text.isEmpty ? nil : text
             }
-            if error is CancellationError || Task.isCancelled { throw OracleLaneCancellation(partialResponse: partial, executionProfile: profile) }
+            if error is CancellationError || Task.isCancelled {
+                throw OracleLaneCancellation(partialResponse: partial, executionProfile: profile, capturedModelName: capturedModelName)
+            }
             if error is MCPFileToolAuthorityFailure { throw error }
-            throw OracleLaneFailure(message: error.localizedDescription, partialResponse: partial, executionProfile: profile)
+            throw OracleLaneFailure(message: error.localizedDescription, partialResponse: partial, executionProfile: profile, capturedModelName: capturedModelName)
         }
     }
 
-    private func executeLane(_ lane: Lane, message: String, context: Context, queryID: UUID, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)?, onProgress: ((String, String?) -> Void)? = nil) async throws -> String {
+    private func executeLane(_ lane: Lane, message: String, context: Context, queryID: UUID, modelName: String, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)?, onProgress: ((String, String?) -> Void)? = nil) async throws -> String {
         try await requireCurrent()
         var session = lane.session
         let paths = context.packaging.selection.selectedPaths
@@ -346,7 +370,7 @@ struct OracleConversationExecution {
             promptTokens: output.tokenInfo.promptTokens,
             completionTokens: output.tokenInfo.completionTokens,
             cost: output.tokenInfo.cost,
-            modelName: lane.model.rawValue
+            modelName: modelName
         ))
         session.messageCount = session.messages.count
         session.selectedFilePaths = paths

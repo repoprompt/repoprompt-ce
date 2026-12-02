@@ -1136,7 +1136,9 @@ final class MCPStateSubscriptionTests: XCTestCase {
                 }
             )
             let receipt = try XCTUnwrap(issuedReceipt)
-            addTeardownBlock { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            addTeardownBlock {
+                if !receipt.isConsumed { await manager.cleanupRunRoutingState(ownedBy: receipt) }
+            }
             let applied = await manager.debugApplyPendingPolicy(
                 clientName: clientName, connectionID: connectionID,
                 sessionKey: "route-support-\(runID)", pidGateTimeout: 0.25, requireRunRouting: true
@@ -1163,6 +1165,18 @@ final class MCPStateSubscriptionTests: XCTestCase {
             XCTAssertEqual(mismatchedWindow, .none)
             let matchingWindow = await manager.resolvedRouteToolSupport(forConnection: connectionID, windowID: route.identity.routeID)
             XCTAssertEqual(matchingWindow, .restricted(supportedToolNames: ["history"]))
+
+            await manager.cleanupRunRoutingState(ownedBy: receipt)
+            let retiredRun = await manager.debugCachedRunID(for: connectionID)
+            XCTAssertNil(retiredRun)
+            let retiredPolicy = await manager.debugConnectionPolicyState(for: connectionID)
+            XCTAssertEqual(retiredPolicy.purpose, .agentModeRun)
+            XCTAssertEqual(retiredPolicy.windowID, route.identity.routeID)
+            let retiringContext = await manager.workflowPromptContext(for: connectionID)
+            let retiringAgent = try XCTUnwrap(retiringContext)
+            XCTAssertEqual(retiringAgent.support, .none)
+            XCTAssertEqual(MCPPromptRegistry.listPrompts(agent: retiringAgent).map(\.name), ["rp-reminder"])
+
             route.closeDomainAdmission()
             let closed = await manager.resolvedRouteToolSupport(forConnection: UUID(), windowID: route.identity.routeID)
             XCTAssertEqual(closed, .none)

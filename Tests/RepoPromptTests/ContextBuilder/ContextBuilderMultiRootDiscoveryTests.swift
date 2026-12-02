@@ -98,9 +98,16 @@ import XCTest
                 XCTAssertEqual(deferred.reviewGitContext.completeDiffRootPath, selectedRootURL.resolvingSymlinksInPath().standardizedFileURL.path)
 
                 let subfolder = selectedRootURL.appendingPathComponent("docs", isDirectory: true)
-                try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
+                try git.initializeRepository(at: subfolder)
+                try git.write("nested checkout\n", to: "README.md", at: subfolder)
+                try git.stage("README.md", at: subfolder)
+                try git.commit("Initial nested checkout", at: subfolder)
+                let frozenSubfolder = subfolder.resolvingSymlinksInPath().standardizedFileURL
+                let cachedRepository = await VCSService.shared.resolveRepo(from: frozenSubfolder)
+                XCTAssertEqual(cachedRepository?.rootURL.resolvingSymlinksInPath().standardizedFileURL.path, frozenSubfolder.path)
+                try FileManager.default.moveItem(at: subfolder.appendingPathComponent(".git"), to: git.sandbox.appendingPathComponent("retired-metadata"))
                 let completeParentDiff = await OraclePromptPackaging.resolveCompleteGitDiff(
-                    rootPath: subfolder.resolvingSymlinksInPath().standardizedFileURL.path, compareIntent: .uncommittedHEAD, requiresExactRoot: true
+                    rootPath: frozenSubfolder.path, compareIntent: .uncommittedHEAD, requiresExactRoot: true
                 )
                 XCTAssertEqual(completeParentDiff, PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage)
             }

@@ -13711,13 +13711,18 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         _ = await hydratePersistedAgentModePolicyForConnectionIfNeeded(connectionID: connectionID, reason: "workflow prompts")
         let policy = effectivePolicyState(for: connectionID)
         guard policy.purpose == .agentModeRun else { return nil }
-        let runPolicy = runIDByConnectionID[connectionID].flatMap { runPolicyStateByRunID[$0] }
+        let runID = runIDByConnectionID[connectionID]
+        let runPolicy = runID.flatMap { runPolicyStateByRunID[$0] }
+        let registration = runPolicy?.cleanupReceipt
         let windowID = presentationWindowByConnection[connectionID] ?? runPolicy?.windowID
         let policyGeneration = policyGenerationByConnectionID[connectionID, default: 0]
-        var support: MCPRouteToolSupport = if let windowID { await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID) } else { .none }
+        // Run cleanup can clear the policy before it clears the connection's purpose and window.
+        var support: MCPRouteToolSupport = if runPolicy?.purpose == .agentModeRun, let windowID {
+            await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
+        } else { .none }
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
         var isParented = false
-        if let registration = runPolicy?.cleanupReceipt, let owner = registration.routeOwner, owner.identity.kind == .independent {
+        if let registration, let owner = registration.routeOwner, owner.identity.kind == .independent {
             let runID = registration.runID
             let policyID = registration.policyID
             let parentage = await MainActor.run { () -> Bool? in
@@ -13728,15 +13733,19 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 return origin.command.writer.session.workflowSessionPolicy.isParented
             }
             if let parentage, runIDByConnectionID[connectionID] == runID,
-               runCleanupOwnershipByConnectionID[connectionID]?.policyID == policyID,
-               ownsRunRegistration(registration)
+               runCleanupOwnershipByConnectionID[connectionID]?.policyID == policyID
             {
                 isParented = parentage
             } else {
                 support = .none
             }
         }
-        if policyGenerationByConnectionID[connectionID, default: 0] != policyGeneration { support = .none }
+        if policyGenerationByConnectionID[connectionID, default: 0] != policyGeneration
+            || runID.flatMap({ runPolicyStateByRunID[$0]?.admissionRevision }) != runPolicy?.admissionRevision
+            || registration.map({ !ownsRunRegistration($0) }) == true
+        {
+            support = .none
+        }
         return .init(
             support: support,
             sessionPolicy: .init(

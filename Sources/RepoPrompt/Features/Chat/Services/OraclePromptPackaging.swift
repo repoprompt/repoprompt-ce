@@ -104,7 +104,12 @@ enum OraclePromptPackaging {
         requiresExactRoot: Bool = false
     ) async -> String? {
         let capturedRoot = URL(fileURLWithPath: rootPath, isDirectory: true)
-        guard let resolvedRepo = await VCSService.shared.resolveRepo(from: capturedRoot),
+        let resolved = if requiresExactRoot {
+            await VCSService.shared.resolveRepoForRead(at: capturedRoot, authorizedRoots: [capturedRoot])
+        } else {
+            await VCSService.shared.resolveRepo(from: capturedRoot)
+        }
+        guard let resolvedRepo = resolved,
               !requiresExactRoot || GitRepoRootAuthorization.canonicalPath(resolvedRepo.rootURL.path) == rootPath
         else { return PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage }
         let target: GitDiffTarget = switch compareIntent {

@@ -459,9 +459,10 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         var providesStartStopFence = true
         private let fenceSession = AgentTabSession(tabID: UUID())
         var routeToolSupport: MCPRouteToolSupport = .unrestricted
+        var workflowSessionPolicy = AgentWorkflowAvailability.SessionPolicy()
 
-        func agentSessionLinkRouteToolSupport(for _: AgentSessionLinkEndpointCandidate) -> MCPRouteToolSupport {
-            routeToolSupport
+        func agentSessionLinkAdmitsWorkflow(_ workflow: AgentWorkflowDefinition, for _: AgentSessionLinkEndpointCandidate) -> Bool {
+            AgentWorkflowAvailability.current(workflow, routeToolSupport: routeToolSupport, sessionPolicy: workflowSessionPolicy) == .available
         }
 
         func agentSessionLinkStartStopFence(for _: AgentSessionLinkEndpointCandidate) -> AgentRunStartStopFence? {
@@ -6828,6 +6829,16 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             replacePending: true
         )
         XCTAssertEqual(refusal, .send(.blocked(.workflowUnavailable)))
+        fixture.host.routeToolSupport = .unrestricted
+        fixture.host.workflowSessionPolicy = .init(isParented: true)
+        let parentedRefusal = await queueSend(
+            fixture,
+            message: "parented replacement",
+            key: "key-4",
+            workflowReference: .id(AgentWorkflow.refactor.canonicalID),
+            replacePending: true
+        )
+        XCTAssertEqual(parentedRefusal, .send(.blocked(.workflowUnavailable)))
         let projection = await pendingSend(fixture)
         let pending = try XCTUnwrap(projection?.pending)
         XCTAssertEqual(pending.idempotencyKey, "key-1")
