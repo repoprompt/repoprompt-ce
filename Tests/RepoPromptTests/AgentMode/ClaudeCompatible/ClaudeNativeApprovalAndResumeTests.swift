@@ -1722,7 +1722,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         await cleanup(f)
     }
 
-    func testMCPSafeDefaultsTurnsClaudeSessionApprovalIntoOneTimeWireAllow() async throws {
+    func testMCPSafeDefaultsRejectsClaudeSessionGrantAndAllowsOneRequest() async throws {
         let writes = ClaudeNativeApprovalAndResumeTests.WrittenLines()
         let f = try await fixture(mcp: true, config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default"), write: { writes.append($0) })
         f.session.permissionProfile = .mcpSafeDefaults
@@ -1735,10 +1735,26 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         try await feed(permission("first"), f.controller)
         await until("First request is presented for approval") { f.session.pendingApproval?.itemID == "first" }
         let first = try XCTUnwrap(f.session.pendingApproval)
-        let command = try XCTUnwrap(f.harness.host.runtimeCommand(sessionID: XCTUnwrap(f.session.activeAgentSessionID)))
-        XCTAssertTrue(f.harness.host.interactionRuntime.submitApprovalDecision(
+        let host = f.harness.host
+        let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+        let interaction = try XCTUnwrap(host.mcpRuntime.mcpPendingInteraction(for: f.session))
+        XCTAssertEqual(interaction.id, first.id)
+        XCTAssertEqual(interaction.options.map(\.label), ["accept", "decline", "cancel"])
+        let command = try XCTUnwrap(host.runtimeCommand(sessionID: sessionID))
+        XCTAssertFalse(host.interactionRuntime.submitApprovalDecision(
             command: command, requestID: first.id, decision: .acceptForSession, rememberExplicitSessionApproval: true
         ))
+        XCTAssertEqual(f.session.pendingApproval?.id, first.id)
+        XCTAssertEqual(writes.count, 0)
+
+        let dispatch = try await host.mcpResolvePendingInteraction(
+            sessionID: sessionID, interactionID: first.id,
+            payload: .init(
+                suppliedArgumentNames: ["response"], text: "accept", skip: false,
+                responseArgument: .scalar("accept"), amendment: nil, answersByQuestionID: [:]
+            )
+        )
+        XCTAssertNil(dispatch)
         await until("Provider receives the one-time decision") { writes.count == 1 }
         let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
         let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
