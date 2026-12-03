@@ -240,7 +240,7 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
     /// copy of authoritative state would all behave correctly in a unit test and still be the defect.
     func testMonitorActionOwnershipStaysWithTheViewAndPropsStayDeclarative() throws {
         let projection = try source(
-            "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentModeViewModel+SessionLinks.swift"
+            "Sources/RepoPrompt/Features/AgentMode/ViewModels/SessionLinks/AgentModeViewModel+SessionLinks.swift"
         )
         // Projection only: it reads the pure snooze projection and writes props, and it neither
         // mutates policy nor grows an action vocabulary of its own.
