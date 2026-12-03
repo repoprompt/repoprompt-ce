@@ -8666,11 +8666,33 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         var carriers: WorkspaceModel?
         var indexEntries: [UUID: AgentSessionIndexEntry] = [:]
 
+        private func adoptedIndexOwner(workspaceID: UUID) async throws -> AgentModeViewModel.SessionIndexOwner {
+            let viewModel = window.agentModeViewModel
+            let adopted = await viewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+            let owner = try XCTUnwrap(
+                adopted ? viewModel.currentPaneOwner : nil,
+                "Fixture must adopt workspace \(workspaceID) before installing carrier metadata"
+            )
+            // Adoption schedules the real index refresh while it still owns this main actor turn.
+            await viewModel.test_waitForSessionListCacheRefresh()
+            return try XCTUnwrap(
+                owner.workspaceID == workspaceID && viewModel.currentPaneOwner == owner && !viewModel.isAwaitingWorkspaceAdoption ? owner : nil,
+                "Fixture must retain the adopted workspace owner through its index refresh"
+            )
+        }
+
+        private func installIndexSnapshot(owner: AgentModeViewModel.SessionIndexOwner, workspace: WorkspaceModel) {
+            let viewModel = window.agentModeViewModel
+            viewModel.test_installSessionIndexSnapshot(indexEntries, owner: owner, latestOwner: owner, activeWorkspace: workspace)
+            XCTAssertFalse(viewModel.isAwaitingWorkspaceAdoption, "Fixture metadata must preserve the adopted workspace owner")
+        }
+
         /// Install a value-only census fixture after all asynchronous window activation work.
         /// An earlier window's unpublished test projection can otherwise be refreshed while
         /// the next fixture is being activated. No production inventory read is mocked here.
-        func installCarriers() throws {
+        func installCarriers() async throws {
             let expected = try XCTUnwrap(carriers)
+            let owner = try await adoptedIndexOwner(workspaceID: expected.id)
             let manager = window.workspaceManager
             let catalog = manager.workspaces.map { "\($0.id):ephemeral=\($0.isEphemeral)" }
             var current = try XCTUnwrap(
@@ -8685,10 +8707,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == current.id })
             window.workspaceManager.workspaces[index] = current
             window.promptManager.loadComposeTabsFromWorkspace(current, syncPromptText: true)
-            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: current.id, activationEpoch: 1)
-            window.agentModeViewModel.test_installSessionIndexSnapshot(
-                indexEntries, owner: owner, latestOwner: owner, activeWorkspace: current
-            )
+            installIndexSnapshot(owner: owner, workspace: current)
         }
 
         /// These carriers belong to a live window. Capture through its save owner so a
@@ -8802,10 +8821,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 }
                 let switched = await window.workspaceManager.reactivateWorkspaceAfterReplacement(workspace, reason: "inventoryLoadedTreeTest")
                 XCTAssertEqual(switched, .switched)
+                let owner = try await fixture.adoptedIndexOwner(workspaceID: workspace.id)
                 if commitCarriersBeforeActivation {
                     let vm = window.agentModeViewModel
-                    let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
-                    XCTAssertTrue(adopted)
                     let session = await vm.ensureSessionReady(tabID: active.id, expectedWorkspaceID: workspace.id)
                     XCTAssertTrue(session.permitsBoundOperationAndSave)
                     XCTAssertEqual(session.activeAgentSessionID, activeID)
@@ -8824,7 +8842,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 window.promptManager.loadComposeTabsFromWorkspace(current, syncPromptText: true)
                 XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.map(\.activeAgentSessionID), [activeID])
                 XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, stashedID == nil ? 0 : 1)
-                let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
                 let entries = ([active] + (stashed.map { [$0] } ?? [])).map { tab in
                     var entry = AgentSessionIndexEntry(
                         id: tab.activeAgentSessionID!, tabID: tab.id, name: tab.name, savedAt: Date(),
@@ -8838,9 +8855,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 }
                 fixture.carriers = current
                 fixture.indexEntries = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
-                window.agentModeViewModel.test_installSessionIndexSnapshot(
-                    fixture.indexEntries, owner: owner, latestOwner: owner, activeWorkspace: current
-                )
+                fixture.installIndexSnapshot(owner: owner, workspace: current)
                 return fixture
             } catch { await fixture.cleanup()
                 throw error
@@ -8898,7 +8913,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     itemCount: 2, autoEditEnabled: false, hasUnknownConversationContent: false,
                     isMCPOriginated: false, worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
                 )
-                try fixture.installCarriers()
+                try await fixture.installCarriers()
                 if placement == "saved" { _ = try await fixture.persistActiveCarriers() }
                 let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
                 let rows = [
@@ -8980,7 +8995,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 itemCount: 0, autoEditEnabled: false, hasUnknownConversationContent: false,
                 isMCPOriginated: false, worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
             )
-            try fixture.installCarriers()
+            try await fixture.installCarriers()
             _ = try await fixture.persistActiveCarriers()
             // The production resolver point-reads the saved payload, not a sidebar index.
             let savedWorkspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
@@ -9116,7 +9131,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 // Both canonical writers remain exact while the sidebar has neither row.
                 for (fixture, id) in [(observerFixture, caller), (targetFixture, target)] {
                     let vm = fixture.window.agentModeViewModel
-                    let owner = try XCTUnwrap(vm.sessionIndexStore.sessionIndexOwner)
+                    let owner = try XCTUnwrap(vm.currentPaneOwner)
                     let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
                     vm.test_installSessionIndexSnapshot([:], owner: owner, latestOwner: owner, activeWorkspace: workspace)
                     XCTAssertNil(vm.ownerValidatedSessionIndex[id])
@@ -9216,7 +9231,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let fixture = try await LoadedWindowFixture.make(activeID: requesterID, parentID: nil, agentFactory: factory)
                 var cleaned = false
                 addTeardownBlock { @MainActor in if !cleaned { await fixture.cleanup() } }
-                try fixture.installCarriers()
+                try await fixture.installCarriers()
                 let vm = fixture.window.agentModeViewModel
                 let tab = try XCTUnwrap(fixture.carriers?.composeTabs.first)
                 let session = vm.session(for: tab.id)
@@ -9520,7 +9535,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 agentKind: "claudeCode", agentModel: "", isMCPOriginated: false
             ), for: initial)
             vm.test_removeSession(tabID: foregroundTab)
-            try fixture.installCarriers()
+            try await fixture.installCarriers()
             _ = await vm.ensureSessionReady(tabID: foregroundTab, reconnectActiveProviders: false)
             // Use the existing non-activating tab owner instead of manufacturing a document
             // replacement. Stashed carriers deliberately have no canonical runtime-owner route.
@@ -9544,7 +9559,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 autoEditEnabled: false, hasUnknownConversationContent: false, isMCPOriginated: false,
                 worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
             )
-            try fixture.installCarriers()
+            try await fixture.installCarriers()
             vm.test_removeSession(tabID: targetTab.id)
             vm.storeDraftText(for: foregroundTab, "regular draft")
             let foregroundSnapshot = vm.ui.transcript.snapshot
@@ -9998,8 +10013,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 await observerFixture.cleanup()
                 WindowStatesManager.shared.attachAgentSessionLinkBridge()
             }
-            try observerFixture.installCarriers()
-            try targetFixture.installCarriers()
+            try await observerFixture.installCarriers()
+            try await targetFixture.installCarriers()
             let observerVM = observerFixture.window.agentModeViewModel
             let observerTab = try XCTUnwrap(observerFixture.carriers?.composeTabs.first)
             let observer = observerVM.session(for: observerTab.id)
@@ -10093,7 +10108,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 var placed = workspace
                 placed.composeTabs[0].activeAgentSessionID = UUID()
                 targetFixture.carriers = placed
-                try targetFixture.installCarriers()
+                try await targetFixture.installCarriers()
                 _ = try await targetFixture.persistActiveCarriers()
                 targetVM.test_removeSession(tabID: targetTab.id)
             } else if placement == "inactive" {
@@ -10806,8 +10821,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 XCTAssertFalse(first.window.isClosing)
                 XCTAssertFalse(other.window.isClosing)
                 // Both window activations are now complete; publish the test carriers together.
-                try first.installCarriers()
-                try other.installCarriers()
+                try await first.installCarriers()
+                try await other.installCarriers()
                 let firstWorkspace = try XCTUnwrap(first.window.workspaceManager.activeWorkspace)
                 let otherWorkspace = try XCTUnwrap(other.window.workspaceManager.activeWorkspace)
                 XCTAssertNotEqual(firstWorkspace.id, otherWorkspace.id)
@@ -10929,7 +10944,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 for tabs in [[x, y], [y, x]] {
                     workspace.composeTabs = tabs
                     fixture.carriers = workspace
-                    try fixture.installCarriers()
+                    try await fixture.installCarriers()
                     let census = try await source.snapshot(read: .init(loadedOnly: true))
                     XCTAssertEqual(Set(census.records.keys), Set([a, b]))
                     XCTAssertEqual(census.records[a]?.name, x.name)
@@ -10972,7 +10987,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 workspace.composeTabs = [x, y]
                 fixture.carriers = workspace
                 fixture.indexEntries = [c: carrierEntry(c, tabID: x.id)]
-                try fixture.installCarriers()
+                try await fixture.installCarriers()
                 let live = AgentModeViewModel.TabSession(tabID: y.id)
                 live.installPersistentSessionBinding(.init(tabID: y.id, sessionID: c, workspaceID: workspace.id))
                 live.runState = .running
@@ -10988,7 +11003,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 y.activeAgentSessionID = b
                 workspace.composeTabs = [x, y]
                 fixture.carriers = workspace
-                try fixture.installCarriers()
+                try await fixture.installCarriers()
                 fixture.window.agentModeViewModel.test_installLiveSession(live)
                 try await assertCarrierReadIncomplete(source, sessionIDs: [c])
                 let result = try await carrierGet(source, sessionID: c, workspaceID: workspace.id)
