@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 @testable import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -89,6 +90,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let script = directory.appendingPathComponent("agy-acp-fixture")
+        let observations = directory.appendingPathComponent("requests.jsonl")
         try #"""
         #!/usr/bin/python3
         import json, sys
@@ -100,9 +102,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             return {"configOptions": [
                 selector("model", base, ["gemini-pro", "gemini-flash"]),
                 selector("thought_level", level, ["low", "high", "xhigh"]),
-                selector("mode", mode, ["default", "accept-edits", "auto", "plan"])]}
+                selector("mode", mode, ["default", "accept-edits", "auto", "plan", "yolo"])]}
         for line in sys.stdin:
             request = json.loads(line)
+            with open(r"\#(observations.path)", "a", encoding="utf-8") as output:
+                output.write(json.dumps(request) + "\n")
             method = request.get("method")
             if "id" not in request: continue
             if method == "session/new":
@@ -116,9 +120,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 if params["configId"] == "model":
                     base, level = "gemini-flash", "low"
                 elif params["configId"] == "mode":
-                    assert params["value"] in ["default", "accept-edits"]
+                    assert params["value"] in ["default", "accept-edits", "yolo"]
                     mode = params["value"]
                 result = configuration()
+            elif method == "session/prompt":
+                result = {"stopReason": "end_turn"}
             else:
                 result = {}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -138,7 +144,19 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             includeRepoPromptMCPServer: false
         )
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
-        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        let fullAccess = OSAllocatedUnfairLock(initialState: true)
+        let controller = try ACPAgentSessionController(
+            provider: provider, runRequest: request, host: RecordingHost(),
+            diagnosticSink: { event in
+                guard case let .outboundJSON(line) = event,
+                      let frame = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      frame["method"] as? String == "session/prompt"
+                else { return }
+                fullAccess.withLock { $0 = false }
+            },
+            allowsProviderProcessLaunchForTesting: true
+        )
+        controller.updateAntigravityFullAccessAuthority { fullAccess.withLock { $0 } }
         do {
             _ = try await controller.bootstrap()
             let initial = await controller.currentDiscoveredSessionModels()
@@ -165,9 +183,25 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             let canReuse = await controller.isCompatibleWith(request: yoloRequest)
             XCTAssertTrue(canSteer, "Use the granted live permission mode for the current turn")
             XCTAssertFalse(canReuse, "A fresh Yolo turn requires the appropriate launch configuration")
+
+            // Host auto-approval can be cleared before the restrictive native mode is verified.
+            await controller.setAutoApproveAllToolPermissions(false)
+            let revokedReceipt = ACPAgentSessionController.PromptWriteReceipt()
+            do {
+                try await controller.prompt(AgentMessage(userMessage: "Revoked"), writeReceipt: revokedReceipt)
+                XCTFail("Revoking Full Access before the write must refuse the elevated prompt")
+            } catch is CancellationError {}
+            XCTAssertFalse(fullAccess.withLock { $0 }, "The fixture withdrew authority at the pipe write boundary")
+            XCTAssertFalse(revokedReceipt.wasWritten)
+            let beforeDowngrade = try recordedMethods(at: observations)
+            XCTAssertFalse(beforeDowngrade.contains("session/prompt"))
+
             try await controller.applyAntigravityPermissionMode("default", yolo: false, allowPrivilegeIncrease: false)
             let defaultIsRestored = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
             XCTAssertTrue(defaultIsRestored, "A restrictive transition replaces a broader live mode")
+            try await controller.prompt(AgentMessage(userMessage: "Safe"))
+            let afterDowngrade = try recordedMethods(at: observations)
+            XCTAssertEqual(afterDowngrade.filter { $0 == "session/prompt" }, ["session/prompt"])
             let selected = await controller.currentDiscoveredSessionModels()
             XCTAssertEqual(selected?.currentModelRaw, "gemini-flash-low")
 

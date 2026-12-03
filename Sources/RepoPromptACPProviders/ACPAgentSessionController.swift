@@ -402,7 +402,7 @@ package actor ACPAgentSessionController {
     private var fallbackResumeSessionIDForPromptClearing: String?
     private var autoApproveAllToolPermissions: Bool
     private let antigravityFullAccessAuthority = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
-    private var antigravityPermissionChange: (id: UUID, modeID: String)?
+    private var antigravityPermissionChange: (id: UUID, modeID: String, yoloMayBeActive: Bool)?
     private var configuredAntigravityPermissionModeID: String?
     private var expectedMCPRunID: UUID?
     private var registeredExpectedAgentPID: pid_t?
@@ -614,6 +614,14 @@ package actor ACPAgentSessionController {
         antigravityFullAccessAuthority.withLock { $0?() ?? true }
     }
 
+    private var antigravityPromptRequiresFullAccess: Bool {
+        antigravityLaunchedWithYolo
+            || autoApproveAllToolPermissions
+            || configuredAntigravityPermissionModeID == "yolo"
+            || sessionModeSnapshot?.currentValue.caseInsensitiveCompare("yolo") == .orderedSame
+            || antigravityPermissionChange?.yoloMayBeActive == true
+    }
+
     package func hasConfiguredAntigravityPermissionMode(_ modeID: String?, yolo: Bool) -> Bool {
         hasLiveProviderSession && antigravityPermissionChange == nil
             && configuredAntigravityPermissionModeID == modeID
@@ -645,7 +653,9 @@ package actor ACPAgentSessionController {
         } else {
             UUID()
         }
-        antigravityPermissionChange = (changeID, modeID)
+        // A superseded upgrade can still reach the provider before the next mode is verified.
+        let yoloMayBeActive = yolo || antigravityPermissionChange?.yoloMayBeActive == true
+        antigravityPermissionChange = (changeID, modeID, yoloMayBeActive)
         setAutoApproveAllToolPermissions(yolo, resolvingPending: yolo)
         if !yolo, antigravityLaunchedWithYolo {
             // A mode RPC cannot remove an approval bypass baked into the process argv.
@@ -2876,6 +2886,12 @@ package actor ACPAgentSessionController {
         frame.append(0x0A)
         if let line = String(data: data, encoding: .utf8) {
             diagnose(.outboundJSON(line))
+        }
+        // Permission can change while an admitted prompt crosses to this actor.
+        if payload["method"] as? String == "session/prompt", provider.providerID == .antigravity,
+           antigravityPromptRequiresFullAccess, !antigravityFullAccessAuthority.withLock({ $0?() == true })
+        {
+            throw CancellationError()
         }
         try FDWriteSupport.writeAll(frame, to: stdinDescriptor)
     }
