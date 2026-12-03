@@ -6,7 +6,6 @@ import RepoPromptDomainRuntime
 
 /// Runs Oracle and built-in chat in disposable ACP sessions with no workspace or MCP access.
 final class AntigravityChatProvider: AIProvider {
-    private static let agentName = "repoprompt-chat"
     private let runsLock = NSLock()
     private var runs: [UUID: Task<Void, Never>] = [:]
     private var disposed = false
@@ -90,43 +89,23 @@ final class AntigravityChatProvider: AIProvider {
         continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation
     ) async throws {
         try Task.checkCancellation()
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RepoPromptAntigravityChat-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let workspace = root.appendingPathComponent("workspace", isDirectory: true)
-        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
-        let profile = root.appendingPathComponent("profile", isDirectory: true)
-        let agents = profile.appendingPathComponent("antigravity-cli/agents", isDirectory: true)
-        try FileManager.default.createDirectory(at: agents, withIntermediateDirectories: true)
-        // The isolated CLI can use Google's existing secure sign-in. The profile imports
-        // no user settings, credentials, or tools from the active workspace.
-        try """
-        ---
-        name: \(agentName)
-        description: Answer questions using the provided conversation and context.
-        tools: []
-        subagent: false
-        commandExecutionPolicy: off
-        ---
-        Answer using only the supplied conversation and context.
-        """.write(to: agents.appendingPathComponent("\(agentName).md"), atomically: true, encoding: .utf8)
+        let profile = AntigravityIsolatedProfile(
+            agentName: "repoprompt-chat",
+            description: "Answer questions using the provided conversation and context.",
+            instructions: "Answer using only the supplied conversation and context."
+        )
+        try profile.prepare()
 
         let bridge = ACPHeadlessAgentProviderBridge(
             providerName: "Google Antigravity",
             makeProvider: {
-                AntigravityACPAgentProvider(
-                    includeRepoPromptMCPServer: false,
-                    isolatedProfile: profile,
-                    customAgentName: agentName
-                )
+                profile.makeProvider(includeRepoPromptMCPServer: false)
             },
             makeRequest: { _, _ in
                 ACPRunRequest(
                     agentKind: .antigravity,
                     modelString: modelName,
-                    workspacePath: workspace.path,
+                    workspacePath: profile.workspace.path,
                     resumeSessionID: nil,
                     attachments: [],
                     taskLabelKind: nil

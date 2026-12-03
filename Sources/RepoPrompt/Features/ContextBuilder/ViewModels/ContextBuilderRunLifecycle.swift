@@ -80,6 +80,11 @@ final class ContextBuilderRunRecord {
     let workspaceContext: ContextBuilderWorkspaceContext?
     let mcpConfiguration: ContextBuilderMCPRunConfiguration?
 
+    var providerModelOverride: String? {
+        let raw = AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw(modelRaw, for: agentKind)
+        return raw == AgentModel.defaultModel.rawValue ? nil : raw
+    }
+
     var output = ContextBuilderAssistantOutputAccumulator()
     var executionTask: Task<Void, Never>?
     var previewPublicationTask: Task<Void, Never>?

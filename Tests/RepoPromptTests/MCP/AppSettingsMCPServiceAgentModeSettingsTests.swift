@@ -683,32 +683,46 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
     func testContextBuilderModelWriteRepairsInvalidStoredAgentWithoutLosingRememberedModels() async throws {
         try await withContextBuilderSettings { store, service, _, _ in
             let claudeRaw = AgentProviderKind.claudeCode.rawValue
-            for (agentRaw, rememberedModel) in [
-                ("unknown-context-builder-agent", "unknown-remembered-model"),
-                (AgentProviderKind.antigravity.rawValue, "antigravity-remembered-model")
-            ] {
-                for requestedModel in ["sonnet", "haiku"] {
-                    let scenario = "\(agentRaw), requested=\(requestedModel)"
-                    store.setGlobalAgentModelsProfile(
-                        AgentModelsSettingsProfile(
-                            contextBuilderAgentRaw: agentRaw,
-                            contextBuilderModelsByAgent: [agentRaw: rememberedModel, claudeRaw: "haiku"]
-                        ),
-                        contextBuilderWriteIntent: .userInitiated
-                    )
+            let agentRaw = "unknown-context-builder-agent"
+            let rememberedModel = "unknown-remembered-model"
+            for requestedModel in ["sonnet", "haiku"] {
+                store.setGlobalAgentModelsProfile(
+                    AgentModelsSettingsProfile(
+                        contextBuilderAgentRaw: agentRaw,
+                        contextBuilderModelsByAgent: [agentRaw: rememberedModel, claudeRaw: "haiku"]
+                    ),
+                    contextBuilderWriteIntent: .userInitiated
+                )
 
-                    _ = try await service.handleForTesting([
-                        "op": .string("set"),
-                        "key": .string("context_builder.model"),
-                        "value": .string(requestedModel)
-                    ])
+                _ = try await service.handleForTesting([
+                    "op": .string("set"),
+                    "key": .string("context_builder.model"),
+                    "value": .string(requestedModel)
+                ])
 
-                    let profile = store.globalAgentModelsProfile()
-                    XCTAssertEqual(profile.contextBuilderAgentRaw, claudeRaw, scenario)
-                    XCTAssertEqual(profile.contextBuilderModelsByAgent?[claudeRaw], requestedModel, scenario)
-                    XCTAssertEqual(profile.contextBuilderModelsByAgent?[agentRaw], rememberedModel, scenario)
-                }
+                let profile = store.globalAgentModelsProfile()
+                XCTAssertEqual(profile.contextBuilderAgentRaw, claudeRaw, requestedModel)
+                XCTAssertEqual(profile.contextBuilderModelsByAgent?[claudeRaw], requestedModel)
+                XCTAssertEqual(profile.contextBuilderModelsByAgent?[agentRaw], rememberedModel)
             }
+        }
+    }
+
+    func testContextBuilderAntigravitySettingsRoundTripSeparateModelSlot() async throws {
+        try await withContextBuilderSettings { store, service, _, _ in
+            let agent = AgentProviderKind.antigravity.rawValue
+            let claude = AgentProviderKind.claudeCode.rawValue
+            let model = "antigravity-fixture-model"
+            store.setGlobalAgentModelsProfile(.init(contextBuilderAgentRaw: claude, contextBuilderModelsByAgent: [claude: "haiku"]), contextBuilderWriteIntent: .userInitiated)
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string("context_builder.agent"), "value": .string(agent)])
+            XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[agent], AgentModel.defaultModel.rawValue)
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string("context_builder.model"), "value": .string("DeFaUlT")])
+            XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[agent], AgentModel.defaultModel.rawValue)
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string("context_builder.model"), "value": .string(model)])
+            let profile = store.globalAgentModelsProfile()
+            XCTAssertEqual(profile.contextBuilderAgentRaw, agent)
+            XCTAssertEqual(profile.contextBuilderModelsByAgent?[agent], model)
+            XCTAssertEqual(profile.contextBuilderModelsByAgent?[claude], "haiku")
         }
     }
 

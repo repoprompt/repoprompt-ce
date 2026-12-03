@@ -526,7 +526,7 @@ class PromptViewModel: ObservableObject {
     private var apiSettingsObserver: AnyCancellable?
     private var apiSettingsCancellables = Set<AnyCancellable>()
 
-    @Published private(set) var availableAgentKinds: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .headless)
+    @Published private(set) var availableAgentKinds: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
 
     /// Preferred context-builder agent from the effective Agent Models profile.
     @Published var contextBuilderAgent: AgentProviderKind = .claudeCode {
@@ -580,7 +580,7 @@ class PromptViewModel: ObservableObject {
     }
 
     func contextBuilderModelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext)
+        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
@@ -588,11 +588,11 @@ class PromptViewModel: ObservableObject {
     }
 
     private func defaultModelRaw(for agentKind: AgentProviderKind) -> String {
-        AgentModelCatalog.defaultModelRaw(for: agentKind, availability: agentAvailabilityContext)
+        AgentModelCatalog.defaultModelRaw(for: agentKind, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func refreshAvailableAgentKinds() {
-        availableAgentKinds = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .headless)
+        availableAgentKinds = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func resolvedPersistedContextBuilderSelection() -> AgentModelCatalog.NormalizedAgentSelection? {
@@ -617,7 +617,7 @@ class PromptViewModel: ObservableObject {
     }
 
     private func isContextBuilderModelRawValidForAgent(_ rawModel: String, agent: AgentProviderKind) -> Bool {
-        AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: agentAvailabilityContext)
+        AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func handleAgentProviderAvailabilityChanged(reason: String) {

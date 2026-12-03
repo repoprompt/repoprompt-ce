@@ -387,7 +387,7 @@ final class AutoRecommendationEngine {
                 agentRaw: agent.rawValue,
                 modelRaw: persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
                 availability: availability,
-                surface: .headless
+                surface: .contextBuilder
             )
         }
 
@@ -403,13 +403,13 @@ final class AutoRecommendationEngine {
                 agentRaw: recommendation.recommendedAgent.rawValue,
                 modelRaw: recommendation.recommendedModel.rawValue,
                 availability: availability,
-                surface: .headless
+                surface: .contextBuilder
             )
         }
 
         guard let availableAgent = AgentModelCatalog.selectableAgents(
             availability: availability,
-            surface: .headless
+            surface: .contextBuilder
         ).first(where: {
             switch $0 {
             case .claudeCode:
@@ -442,7 +442,7 @@ final class AutoRecommendationEngine {
     ) -> String? {
         guard let raw = agentRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         guard let agent = AgentProviderKind(rawValue: raw) else { return "Unknown provider: \(raw)." }
-        switch AgentModelCatalog.AgentSelectionSurface.headless.eligibility(for: agent, availability: availability) {
+        switch AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: agent, availability: availability) {
         case .unsupportedOperation:
             return "\(agent.displayName) does not support Context Builder discovery."
         case .unavailableModel:
@@ -465,7 +465,7 @@ final class AutoRecommendationEngine {
         {
             return true
         }
-        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability)
+        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability, surface: .contextBuilder)
     }
 
     // MARK: - MCP Preset Exposure Recommendation
