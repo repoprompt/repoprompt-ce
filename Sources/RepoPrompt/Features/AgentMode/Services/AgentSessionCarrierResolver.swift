@@ -5,8 +5,6 @@ import RepoPromptDomainRuntime
 /// request-local evidence, never a cache or authority retained across an await or mutation.
 @MainActor
 enum AgentSessionCarrierResolver {
-    weak static var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
-
     /// Evidence for projecting an already acknowledged workspace group-order edit. Only the exact
     /// before/after rank may differ; every other carrier and placement conflict remains visible.
     struct AcknowledgedGroupOrder {
@@ -182,10 +180,7 @@ enum AgentSessionCarrierResolver {
         includeRuntimeOwners: Bool = false
     ) -> Snapshot {
         var seenWindows: Set<ObjectIdentifier> = []
-        let runtimeWindows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
-        // Prepared runtimes borrow a saved carrier; they are not a second physical/UI claim.
-        // Their exact saved witness is joined below only after real carrier conflicts are checked.
-        let windows = runtimeWindows.filter { !$0.isPreparedSessionOwner }
+        let windows = windows.filter { !$0.isClosing && seenWindows.insert(ObjectIdentifier($0)).inserted }
         // A census intentionally enumerates owners. Point reads never enumerate dictionary keys,
         // unrelated workspaces, or unrelated live sessions to discover their candidate identities.
         let ids: Set<UUID>
@@ -404,24 +399,17 @@ enum AgentSessionCarrierResolver {
                 snapshot.replicatedSessionIDs.insert(row.sessionID)
             }
         }
-        var result = preparedSessionRuntimes?.addingPreparedRuntimeCarriers(
-            to: snapshot, sessionIDs: requestedIDs, windowIDs: Set(windows.map(\.windowID))
-        ) ?? snapshot
         if includeRuntimeOwners {
-            var owners = runtimeWindows
-            for row in result.rows where seenWindows.insert(ObjectIdentifier(row.window)).inserted {
-                owners.append(row.window)
-            }
-            let ownerIDs = requestedIDs ?? result.sessionIDs
+            let ownerIDs = requestedIDs ?? snapshot.sessionIDs
             // One binding census per window serves both the runtime owners and liveness states.
-            let censuses = owners.map { ($0, $0.agentModeViewModel.authoritativeLiveSessionCensus(for: ownerIDs)) }
-            let runtimeOwners = runtimeOwners(in: &result, sessionIDs: ownerIDs)
-            result.uniqueRuntimeOwners = runtimeOwners
-            result.runtimeStatesByWindow = Dictionary(
+            let censuses = windows.map { ($0, $0.agentModeViewModel.authoritativeLiveSessionCensus(for: ownerIDs)) }
+            let runtimeOwners = runtimeOwners(in: &snapshot, sessionIDs: ownerIDs)
+            snapshot.uniqueRuntimeOwners = runtimeOwners
+            snapshot.runtimeStatesByWindow = Dictionary(
                 censuses.map { (ObjectIdentifier($0.0), $0.1.states) }, uniquingKeysWith: { first, _ in first }
             )
         }
-        return result
+        return snapshot
     }
 
     private static func runtimeOwners(

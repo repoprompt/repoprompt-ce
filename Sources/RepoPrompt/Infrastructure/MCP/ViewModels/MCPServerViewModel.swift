@@ -1072,7 +1072,7 @@ final class MCPServerViewModel: ObservableObject {
                 window.agentModeViewModel.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocationID)
             },
             readSelf: { window, endpoint, origin in
-                window.agentModeViewModel.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
+                window.agentModeViewModel.linkExecutionRuntime.agentSelfContextSnapshot(endpoint: endpoint, origin: origin)
             },
             scheduleCompact: { window, endpoint, origin, note, key in
                 await window.agentModeViewModel.linkExecutionRuntime.agentSelfCompactMCPAdmission(

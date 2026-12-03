@@ -118,28 +118,3 @@ extension AgentSessionLinkExecutionRuntime {
         return true
     }
 }
-
-extension AgentModeViewModel {
-    /// Never overlays a captured endpoint onto a replacement: recomputes only the live current
-    /// owner, with its current generation, eligibility and activation.
-    func agentSessionLinkRepaintCurrentPillIfOwned(_ session: AgentTabSession) {
-        guard sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-        syncStatusPillsUIStateIfMonitorStale()
-    }
-
-    func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState? {
-        linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)
-    }
-
-    func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal? {
-        linkExecutionRuntime.agentSessionLinkBootstrapRefusal(for: endpoint)
-    }
-
-    func agentSessionLinkActivateOverseer(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
-    ) -> Bool {
-        guard linkExecutionRuntime.agentSessionLinkActivateOverseer(for: endpoint, expected: expected) else { return false }
-        syncStatusPillsUIStateIfMonitorStale()
-        return true
-    }
-}

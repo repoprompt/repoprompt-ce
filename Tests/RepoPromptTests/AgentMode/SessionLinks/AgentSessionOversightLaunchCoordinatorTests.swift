@@ -414,9 +414,6 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     func testUnscopedLaunchIntentDoesNotConstructBackgroundRuntime() async throws {
         final class Registry: PreparedAgentSessionRuntimeRegistry {
             var preparations = 0
-            func addingPreparedRuntimeCarriers(to snapshot: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>) -> AgentSessionCarrierResolver.Snapshot {
-                snapshot
-            }
 
             func hasPreparedRuntime(_ sessionID: UUID) -> Bool {
                 false

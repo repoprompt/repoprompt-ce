@@ -232,10 +232,3 @@ extension AgentSessionLinkWakeAdmissionDecision.Basis {
         }
     }
 }
-
-// MARK: - Coordinator
-
-@MainActor
-extension AgentModeViewModel {
-    typealias AutoWakeRoute = AgentSessionLinkExecutionRuntime.AutoWakeRoute
-}

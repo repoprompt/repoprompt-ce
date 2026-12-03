@@ -686,10 +686,6 @@ class WindowStatesManager: ObservableObject {
     #if DEBUG
         var test_scheduleCanonicalVisitResume: ((@escaping @MainActor () async -> Void) -> Void)?
     #endif
-    /// Presentation census only; independent routes and writers are resolved by the host store.
-    var sessionRuntimeWindows: [WindowState] {
-        allWindows
-    }
 
     #if DEBUG
         var test_savedHostProviderEnvironments: [UUID: AppSavedAgentSessionExecution.ProviderEnvironment] = [:]

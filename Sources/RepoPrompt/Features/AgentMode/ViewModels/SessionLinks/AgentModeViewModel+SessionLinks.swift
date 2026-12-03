@@ -381,12 +381,6 @@ extension AgentModeViewModel {
         )
     }
 
-    func agentSessionLinkRunFacts(
-        for candidate: AgentSessionLinkEndpointCandidate, capturedStatus: DomainAgentSessionLinkStatus
-    ) -> AgentRunQuietFacts? {
-        linkExecutionRuntime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
-    }
-
     /// Sanitized status projection for one live endpoint.
     ///
     /// This carries status only. Interaction identifiers, prompt/option bodies, tool payloads, run
@@ -1329,7 +1323,7 @@ extension AgentModeViewModel {
                 for: endpoint,
                 outbound: props.outbound
             )
-            props.overseerBootstrapState = agentSessionLinkBootstrapState(for: endpoint)
+            props.overseerBootstrapState = linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)
         }
         return props
     }
@@ -1596,19 +1590,19 @@ extension AgentModeViewModel {
         }
         return nil
     }
-}
 
-// MARK: - Read-only external resident status
+    /// Never overlays a captured endpoint onto a replacement: recomputes only the live current
+    /// owner, with its current generation, eligibility and activation.
+    func agentSessionLinkRepaintCurrentPillIfOwned(_ session: AgentTabSession) {
+        guard sessions[session.tabID] === session, currentTabID == session.tabID else { return }
+        syncStatusPillsUIStateIfMonitorStale()
+    }
 
-extension AgentModeViewModel {
-    /// Counts only the exact observer's existing published rows. The caller supplies the live
-    /// authority result and re-proves endpoint identity after its actor hop; this never refreshes.
-    func mcpResidentLaneStateCounts(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        hasOutboundLinks: Bool
-    ) throws -> (idle: Int, running: Int, awaitingUser: Int, unavailable: Int) {
-        try linkExecutionRuntime.mcpResidentLaneStateCounts(
-            for: endpoint, hasOutboundLinks: hasOutboundLinks, props: monitorPillPropsByEndpoint[endpoint]
-        )
+    func agentSessionLinkActivateOverseer(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
+    ) -> Bool {
+        guard linkExecutionRuntime.agentSessionLinkActivateOverseer(for: endpoint, expected: expected) else { return false }
+        syncStatusPillsUIStateIfMonitorStale()
+        return true
     }
 }

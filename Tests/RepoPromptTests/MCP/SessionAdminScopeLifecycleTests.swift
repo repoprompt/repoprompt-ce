@@ -8659,7 +8659,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == current.id })
             window.workspaceManager.workspaces[index] = current
             window.promptManager.loadComposeTabsFromWorkspace(current, syncPromptText: true)
-            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: current.id, activationEpoch: 1)
+            let owner = window.agentModeViewModel.sessionIndexStore.latestSessionIndexOwner
+                .flatMap { $0.workspaceID == current.id ? $0 : nil }
+                ?? AgentModeViewModel.SessionIndexOwner(workspaceID: current.id, activationEpoch: 1)
             window.agentModeViewModel.test_installSessionIndexSnapshot(
                 indexEntries, owner: owner, latestOwner: owner, activeWorkspace: current
             )
@@ -8776,10 +8778,10 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 }
                 let switched = await window.workspaceManager.reactivateWorkspaceAfterReplacement(workspace, reason: "inventoryLoadedTreeTest")
                 XCTAssertEqual(switched, .switched)
+                let vm = window.agentModeViewModel
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adopted)
                 if commitCarriersBeforeActivation {
-                    let vm = window.agentModeViewModel
-                    let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
-                    XCTAssertTrue(adopted)
                     let session = await vm.ensureSessionReady(tabID: active.id, expectedWorkspaceID: workspace.id)
                     XCTAssertTrue(session.permitsBoundOperationAndSave)
                     XCTAssertEqual(session.activeAgentSessionID, activeID)
@@ -8798,7 +8800,9 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 window.promptManager.loadComposeTabsFromWorkspace(current, syncPromptText: true)
                 XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.map(\.activeAgentSessionID), [activeID])
                 XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.count, stashedID == nil ? 0 : 1)
-                let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+                let owner = vm.sessionIndexStore.latestSessionIndexOwner
+                    .flatMap { $0.workspaceID == workspace.id ? $0 : nil }
+                    ?? AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
                 let entries = ([active] + (stashed.map { [$0] } ?? [])).map { tab in
                     var entry = AgentSessionIndexEntry(
                         id: tab.activeAgentSessionID!, tabID: tab.id, name: tab.name, savedAt: Date(),

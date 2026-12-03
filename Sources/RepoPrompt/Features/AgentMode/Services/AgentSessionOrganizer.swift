@@ -370,7 +370,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         isAuthorized: @escaping @MainActor (UUID) -> Bool
     ) async -> AgentSessionGroupOrderWriteOutcome {
         guard !values.isEmpty else { return .init() }
-        let windows = liveWindows().filter { !$0.isPreparedSessionOwner }
+        let windows = liveWindows()
         var workspaceWindows = windows.filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
         guard let writer = workspaceWindows.sorted(by: { $0.windowID < $1.windowID }).first(where: {
             $0.workspaceManager.canCommitComposeTabPresentation(workspaceID: workspaceID)
@@ -380,7 +380,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             return .init(failure: "compose_flush_rejected")
         }
         workspaceWindows = liveWindows().filter {
-            !$0.isPreparedSessionOwner && $0.workspaceManager.activeWorkspaceID == workspaceID
+            $0.workspaceManager.activeWorkspaceID == workspaceID
         }
         // Flushing can invoke synchronous subscribers. Re-read every replica and all authority
         // after it, immediately before accepting the one workspace presentation mutation.

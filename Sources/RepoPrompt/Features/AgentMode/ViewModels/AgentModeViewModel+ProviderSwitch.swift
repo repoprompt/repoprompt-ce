@@ -43,7 +43,7 @@ extension AgentModeViewModel {
     private func providerSwitchQuiesceSourceForForcedSwitch(_ claim: AgentComposerSubmitClaim) async -> Bool {
         guard interactionRuntime.declinePendingInteractionsForProviderSwitch(claim: claim) else { return false }
         let session = claim.sourceSession
-        agentSelfCompactCancelForAcceptedLocalInput(session)
+        linkExecutionRuntime.agentSelfCompactCancelForAcceptedLocalInput(session)
         guard providerSwitchSourceRunIsLive(session) else {
             // Queued work with no live run gets the same claim-time withdrawal an explicit Stop
             // runs — without manufacturing a cancelled attempt the way cancelRun would on idle.

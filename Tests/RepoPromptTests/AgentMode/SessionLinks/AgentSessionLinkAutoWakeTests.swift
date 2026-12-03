@@ -5346,12 +5346,12 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         for phase: AgentSessionLinkAutoWakeAttempt.Phase in [.scheduled, .awaitingSettlement] {
             wake.phase = phase
             fixture.session.oversight.pendingAutoWake = wake
-            XCTAssertTrue(fixture.viewModel.agentSelfCompactCanIgnoreParkedWake(fixture.session))
+            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSelfCompactCanIgnoreParkedWake(fixture.session))
         }
         for phase: AgentSessionLinkAutoWakeAttempt.Phase in [.preparingDispatch, .cancelledBeforeDispatch, .dispatching] {
             wake.phase = phase
             fixture.session.oversight.pendingAutoWake = wake
-            XCTAssertFalse(fixture.viewModel.agentSelfCompactCanIgnoreParkedWake(fixture.session))
+            XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSelfCompactCanIgnoreParkedWake(fixture.session))
         }
     }
 
@@ -5371,14 +5371,14 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
         defer { completion.cancelRuntimeWork() }
         XCTAssertTrue(completion.bindCompact(.init(requestID: noteID.requestID, stage: .compact), runID: runID, runAttemptID: attemptID))
-        XCTAssertTrue(fixture.viewModel.agentSelfCompactHoldsWakeAcquisition(session))
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSelfCompactHoldsWakeAcquisition(session))
         // Check the pre-terminal park, then exercise the alternate terminal-first path from
         // the same bound state. A teardown-park without an unverified flag cannot confirm late.
         let bound = session.selfCompactState
         var parked = bound
         XCTAssertTrue(parked.releaseForRuntimeTeardown())
         session.selfCompactState = parked
-        XCTAssertTrue(fixture.viewModel.agentSelfCompactHoldsWakeAcquisition(session))
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSelfCompactHoldsWakeAcquisition(session))
         session.selfCompactState = bound
         let revision = AgentRunTerminalCommitRevision(
             commitID: UUID(), ownership: .init(attemptID: attemptID, binding: .init(tabID: fixture.tabID, persistentSessionID: fixture.sessionID)),
@@ -5388,7 +5388,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         )
         completion.compactTurnSettled(revision: revision, publication: .accepted(successorEpoch: nil), teardownSettled: { true })
         XCTAssertEqual(session.selfCompactVerifiedWakeRequestID, noteID.requestID)
-        XCTAssertFalse(fixture.viewModel.agentSelfCompactHoldsWakeAcquisition(session))
+        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSelfCompactHoldsWakeAcquisition(session))
     }
 
     func testUnverifiedParkedSuccessDoesNotSpinWakeReplay() async throws {
@@ -5397,7 +5397,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         fixture.session.oversight.autoWakeOnUpdates = true
         _ = try installVerifiedParkedNote(fixture)
         fixture.session.selfCompactVerifiedWakeRequestID = nil
-        XCTAssertTrue(fixture.viewModel.agentSelfCompactBlocksNotificationWake(fixture.session))
+        XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSelfCompactBlocksNotificationWake(fixture.session))
         try publishLane(fixture, linkSetRevision: 1, queueRevision: 1)
         try await AsyncTestWait.waitUntil("unverified wake stays parked") {
             fixture.session.oversight.pendingAutoWake?.phase == .awaitingSettlement
@@ -5496,7 +5496,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 fixture.session.instructionContinuation != nil
             }
             let noteID = try installVerifiedParkedNote(fixture)
-            XCTAssertFalse(fixture.viewModel.agentSelfCompactBlocksNotificationWake(fixture.session))
+            XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSelfCompactBlocksNotificationWake(fixture.session))
             XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPeriodicPreparationIsUnblocked(fixture.session))
             let attention = Self.attentionRequest(0)
             try publishLane(
@@ -6112,7 +6112,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             var state = verified
             state.active?.phase = phase
             fixture.session.selfCompactState = state
-            XCTAssertTrue(fixture.viewModel.agentSelfCompactBlocksNotificationWake(fixture.session), phase.rawValue)
+            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSelfCompactBlocksNotificationWake(fixture.session), phase.rawValue)
         }
         for invalid in 0 ..< 4 {
             var state = verified
@@ -6123,7 +6123,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             default: state.active = AgentSelfCompactAttempt(idempotencyKey: "ownerless", note: "note", phase: .parked)
             }
             fixture.session.selfCompactState = state
-            XCTAssertTrue(fixture.viewModel.agentSelfCompactBlocksNotificationWake(fixture.session))
+            XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSelfCompactBlocksNotificationWake(fixture.session))
         }
     }
 
@@ -6152,7 +6152,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             competingWriter?.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
             defer { competingWriter?.testInstallPersistentSessionBinding(sessionID: nil) }
             XCTAssertEqual(owner.matchesLocalBinding(fixture.session), loss != "localGeneration", loss)
-            XCTAssertEqual(fixture.viewModel.agentSelfCompactBlocksNotificationWake(fixture.session), loss != "currentOwner", loss)
+            XCTAssertEqual(fixture.viewModel.linkExecutionRuntime.agentSelfCompactBlocksNotificationWake(fixture.session), loss != "currentOwner", loss)
             if loss == "competingWriter" {
                 XCTAssertNil(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.tabID))
                 fixture.viewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(

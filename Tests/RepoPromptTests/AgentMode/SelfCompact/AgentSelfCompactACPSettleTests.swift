@@ -430,7 +430,7 @@ final class AgentSelfCompactACPSettleTests: XCTestCase {
         )
         func noteSnapshot(for requestID: UUID) -> AgentSessionLinkDeliveryReadiness.Snapshot {
             session.selfCompactState = AgentSelfCompactState(active: attempt)
-            return AgentModeViewModel.agentSelfCompactNoteReadinessSnapshot(session: session, requestID: requestID)
+            return AgentSessionLinkExecutionRuntime.agentSelfCompactNoteReadinessSnapshot(session: session, requestID: requestID)
         }
 
         // Unverified completion: the provider may still be compacting, so the note waits too.
