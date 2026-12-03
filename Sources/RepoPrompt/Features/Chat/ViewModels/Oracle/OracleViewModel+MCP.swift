@@ -1192,6 +1192,7 @@ extension OracleViewModel {
             model = promptViewModel.preferredAIModel
             chatPresetID = nil
         } else {
+            try await promptViewModel.apiSettingsViewModel?.awaitInitialCLIAvailability()
             try Task.checkCancellation()
             let execution = try resolveMCPFollowUpExecution(
                 mode: mode.mcpModeName,

@@ -73,6 +73,10 @@ extension AgentSessionRuntimeHost {
         let global = modelRouterSettingsStore
         let guidance = global.effectiveAgentModelsProfile(workspaceID: workspace.id).oracleReconciliationGuidance
         await settings.validateCachedContextBuilderProvidersIfNeeded()
+        if settings.isContextBuilderProviderValidationComplete {
+            try await settings.awaitInitialCLIAvailability()
+            try await origin.requireCurrent()
+        }
         let authority: ContextBuilderResolvedRunAuthority
         do {
             authority = try await ContextBuilderExecutionService.resolveAuthority(

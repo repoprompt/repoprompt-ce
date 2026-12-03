@@ -1,5 +1,4 @@
 import Combine
-import RepoPromptAIContracts
 import RepoPromptSettingsCore
 import SwiftUI
 
@@ -18,16 +17,29 @@ struct AgentRepromptPill: View {
 
     /// Model availability loads asynchronously after the pill snapshot is first built.
     /// Rebuild the snapshot when it changes so first use does not stay on "Choose a model".
-    private var availableModelChanges: AnyPublisher<[AIModel], Never> {
-        viewModel.promptManager?.$availableModels.dropFirst().eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
+    private var availableModelChanges: AnyPublisher<Void, Never> {
+        guard let promptManager = viewModel.promptManager else { return Empty().eraseToAnyPublisher() }
+        let models = promptManager.$availableModels.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        guard let api = promptManager.apiSettingsViewModel else { return models }
+        // Key validation can fail without publishing a new model list.
+        let readiness = Publishers.MergeMany([
+            api.$isAnthropicKeyValid, api.$isOpenAIKeyValid, api.$isGeminiKeyValid,
+            api.$isAzureKeyValid, api.$isOpenRouterKeyValid, api.$isOllamaURLValid,
+            api.$isOllamaModelValid, api.$isDeepSeekKeyValid, api.$isFireworksKeyValid,
+            api.$isCustomProviderValid, api.$isGrokKeyValid, api.$isGroqKeyValid,
+            api.$isZaiKeyValid, api.$isAntigravityCLIInstalled
+        ].map { $0.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher() })
+        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }, readiness)
+            .eraseToAnyPublisher()
     }
 
     var body: some View {
         HStack(spacing: 4) {
             AgentIconTogglePill(systemImage: "wand.and.sparkles", isOn: props.isOn, isBusy: props.isPreparing) {
                 if props.isOn { setEnabled(false) }
-                else if props.isAvailable { setEnabled(true) }
-                else { openSettings() }
+                else if props.isAvailable {
+                    if viewModel.validateRepromptPillDisclosure(props) { setEnabled(true) }
+                } else { openSettings() }
             }
             if !props.isAvailable { modelChooser }
         }
@@ -35,15 +47,10 @@ struct AgentRepromptPill: View {
         .accessibilityLabel("Re-prompt")
         .accessibilityValue(props.isOn ? "On" : "Off")
         .contextMenu {
-            // Keep the root item structure fixed. Window visibility can flip while the menu
-            // opens (the menu window changes occlusion); dropping every item at that moment
-            // left AppKit measuring rows that no longer existed (REPOPROMPT-DK). Visibility
-            // now only gates the model lookup, and state toggles enablement, not presence.
-            let models: (configured: [AIModel], resolved: AIModel?) = windowIsPresentationVisible
-                ? viewModel.repromptMenuModels()
-                : (configured: [], resolved: nil)
+            // Window occlusion can change while AppKit measures the open menu (REPOPROMPT-DK).
+            // Keep root items present and use the snapshot for their contents and enablement.
             Button("Re-prompt This Draft", action: repromptCurrentDraft)
-                .disabled(!canRepromptDraft || models.resolved == nil || props.isPreparing)
+                .disabled(!canRepromptDraft || !props.isAvailable || props.isPreparing)
             Text(
                 props.dataDisclosure.isEmpty
                     ? props.unavailableReason ?? "Choose a model to see what Re-prompt sends."
@@ -52,11 +59,11 @@ struct AgentRepromptPill: View {
             Divider()
             AgentRepromptModelPicker(
                 selection: Binding(get: { viewModel.repromptModelSelectionRaw() }, set: { viewModel.setRepromptModelRaw($0) }),
-                availableModels: models.configured,
-                resolvedModel: models.resolved
+                availableModels: props.configuredModels,
+                resolvedModel: props.resolvedModel
             )
             Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
-                .disabled(viewModel.repromptModelSelectionRaw().isEmpty)
+                .disabled(props.modelSelectionRaw.isEmpty)
             Picker("Mode", selection: Binding(get: { viewModel.repromptMode }, set: { viewModel.setRepromptMode($0) })) {
                 ForEach(AgentRepromptMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
@@ -65,7 +72,7 @@ struct AgentRepromptPill: View {
         }
         .onAppear { viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot()) }
         .onReceive(availableModelChanges) { _ in
-            // @Published emits in willSet. Resolve after the new model list is stored.
+            // @Published emits in willSet. Resolve after the new state is stored.
             Task { @MainActor in
                 await Task.yield()
                 viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
@@ -77,12 +84,13 @@ struct AgentRepromptPill: View {
     private var modelChooser: some View {
         Menu {
             if windowIsPresentationVisible {
-                let models = viewModel.configuredRepromptModels()
-                if models.isEmpty { Text("No supported model is connected") }
-                ForEach(models, id: \.rawValue) { model in
+                if props.configuredModels.isEmpty {
+                    Text("No supported model is connected")
+                }
+                ForEach(props.configuredModels, id: \.rawValue) { model in
                     Button(model.displayName) { viewModel.setRepromptModelRaw(model.rawValue) }
                 }
-                if !viewModel.repromptModelSelectionRaw().isEmpty {
+                if !props.modelSelectionRaw.isEmpty {
                     Divider()
                     Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
                 }
@@ -105,7 +113,8 @@ struct AgentRepromptPill: View {
     }
 
     private func repromptCurrentDraft() {
-        guard canRepromptDraft, let tabID = viewModel.currentTabID, let session = viewModel.sessions[tabID],
+        guard canRepromptDraft, viewModel.validateRepromptPillDisclosure(props),
+              let tabID = viewModel.currentTabID, let session = viewModel.sessions[tabID],
               let target = viewModel.makeComposerSubmitTarget(tabID: tabID, session: session) else { return }
         _ = viewModel.requestComposerRepromptAgain(target: target, text: session.draftText)
     }

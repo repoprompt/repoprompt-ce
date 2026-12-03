@@ -39,6 +39,9 @@ struct AgentRepromptPillProps: Equatable {
     var modelDisplayName: String?
     var unavailableReason: String?
     var dataDisclosure: [String] = []
+    var configuredModels: [AIModel] = []
+    var resolvedModel: AIModel?
+    var modelSelectionRaw = ""
 }
 
 struct AgentStatusPillsSnapshot: Equatable {

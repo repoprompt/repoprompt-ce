@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -125,6 +126,41 @@ import XCTest
             XCTAssertEqual(filtered.fileSlices, [])
             XCTAssertNil(filtered.blocks)
             XCTAssertEqual(filtered.tokenStats, reply.tokenStats)
+        }
+
+        func testContextOnlyDiscoveryWaitsForInitialDevinAvailability() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let workspaceID = driver.fixture.workspace.id
+                GlobalSettingsStore.shared.setWorkspaceAgentModelsProfile(
+                    workspaceID: workspaceID,
+                    profile: .init(contextBuilderAgentRaw: AgentProviderKind.devin.rawValue)
+                )
+                let context = try await driver.resolve()
+                let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+                var devinInstalled = false
+                let apiSettings = APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keyManager),
+                    keyManager: keyManager,
+                    loadStoredDataOnInit: false,
+                    antigravityRuntimeInstalledProvider: { false },
+                    devinRuntimeInstalledProvider: { devinInstalled }
+                )
+                let promptManager = driver.window.promptManager
+                let previousAPISettings = try XCTUnwrap(promptManager.apiSettingsViewModel)
+                promptManager.setAPISettingsViewModel(apiSettings)
+                defer {
+                    promptManager.setAPISettingsViewModel(previousAPISettings)
+                    apiSettings.prepareForWindowClose()
+                }
+                driver.vm.installRunTestHooks(nil)
+                apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [])
+                XCTAssertFalse(apiSettings.isCLIAvailabilityInitialized)
+                devinInstalled = true
+
+                let authority = try await driver.authority(context)
+                XCTAssertEqual(authority.agentKind, .devin)
+                XCTAssertNil(authority.configuration.generatedResponseAuthority.execution)
+            }
         }
 
         func testMissingOracleRejectsPlanBeforeDiscoveryAndOffersContextOnlyFallback() async throws {
