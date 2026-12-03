@@ -1058,6 +1058,182 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         )
     }
 
+    private func oversightRoute(model: AppOversightConfirmation) -> AppDeepLinkRouter {
+        AppDeepLinkRouter(windowStatesManager: .shared) { operations in
+            await model.present(operations, showPanel: false)
+        }
+    }
+
+    private func oversightModel(_ fixture: Fixture) -> AppOversightConfirmation {
+        AppOversightConfirmation(resolve: { ids, _ in
+            Dictionary(grouping: fixture.host.candidates.filter { ids.contains($0.sessionID) }, by: \.sessionID)
+        }, authority: fixture.authority, bridge: fixture.bridge)
+    }
+
+    private func oversightURL(_ fixture: Fixture, action: String, append: String = "") throws -> URL {
+        try XCTUnwrap(URL(string: "repoprompt-ce://agent/oversight?op=\(action):\(fixture.observer.sessionID):\(fixture.target.sessionID)\(append)"))
+    }
+
+    func testOversightDeepLinkRoutingDoesNotChangeAuthorityUntilConfirm() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+        XCTAssertNil(model.rows.first?.status)
+        let reviewID = model.requestID
+        try await router.route(url: oversightURL(fixture, action: "link", append: "&unknown=1"))
+        XCTAssertEqual(model.requestID, reviewID)
+        XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+        let beforeAdd = await linkReference(fixture)
+        XCTAssertNil(beforeAdd)
+        await model.confirm(model.requestID)
+        let added = await linkReference(fixture)
+        XCTAssertNotNil(added)
+        XCTAssertEqual(model.rows.first?.status, "Linked.")
+
+        try await router.route(url: oversightURL(fixture, action: "unlink"))
+        XCTAssertEqual(model.rows.first?.reference, added)
+        let beforeStop = await linkReference(fixture)
+        XCTAssertEqual(beforeStop, added)
+        await model.confirm(model.requestID)
+        let stopped = await linkReference(fixture)
+        XCTAssertNil(stopped)
+        XCTAssertEqual(model.rows.first?.status, "Unlinked.")
+    }
+
+    func testOversightDeepLinkConfirmRefusesReboundOrClosedEndpoints() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        for replacement in [[fixture.observer], [fixture.observer, makeCandidate(
+            windowID: fixture.target.windowID, sessionID: fixture.target.sessionID,
+            workspaceID: fixture.target.workspaceID, tabID: fixture.target.tabID
+        )]] {
+            fixture.host.candidates = [fixture.observer, fixture.target]
+            try await router.route(url: oversightURL(fixture, action: "link"))
+            fixture.host.candidates = replacement
+            await model.confirm(model.requestID)
+            let current = await linkReference(fixture)
+            XCTAssertNil(current)
+            XCTAssertEqual(model.rows.first?.status, "A session changed or closed. Open the request again.")
+        }
+    }
+
+    func testOversightDeepLinkWarnsOfExistingAndProposedReverseLinks() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        let reverse = "&op=link:\(fixture.target.sessionID):\(fixture.observer.sessionID)"
+        try await router.route(url: oversightURL(fixture, action: "link", append: reverse))
+        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true, true])
+        let replacedRequest = model.requestID
+        let result = await fixture.bridge.addMonitorLink(observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint)
+        XCTAssertNil(result.failureMessage)
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true])
+        await model.confirm(replacedRequest)
+        let forward = await linkReference(fixture)
+        XCTAssertNil(forward)
+    }
+
+    func testOversightDeepLinkMutualBatchUsesAdvisoryWarnings() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        let reverse = "&op=link:\(fixture.target.sessionID):\(fixture.observer.sessionID)"
+        try await router.route(url: oversightURL(fixture, action: "unlink", append: reverse))
+        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [false, false])
+        try await router.route(url: oversightURL(fixture, action: "link", append: reverse))
+        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true, true])
+        await model.confirm(model.requestID)
+        XCTAssertEqual(model.rows.map(\.status), ["Linked.", "Linked."])
+    }
+
+    func testOversightDeepLinkRequiresFreshReviewWhenReverseLinkAppears() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [false])
+        let reverse = await fixture.bridge.addMonitorLink(
+            observerEndpoint: fixture.target.domainEndpoint, targetEndpoint: fixture.observer.domainEndpoint
+        )
+        XCTAssertNil(reverse.failureMessage)
+        await model.confirm(model.requestID)
+        let before = await linkReference(fixture)
+        XCTAssertNil(before)
+        XCTAssertEqual(model.rows.first?.status, "A reverse link appeared. Open the request again to review it.")
+        try await router.route(url: oversightURL(fixture, action: "unlink"))
+        XCTAssertEqual(model.rows.map(\.warnsOfMutualLink), [true])
+        XCTAssertEqual(model.rows.first?.status, "Not linked.")
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        await model.confirm(model.requestID)
+        let after = await linkReference(fixture)
+        XCTAssertNotNil(after)
+    }
+
+    func testOversightDeepLinkDefersLatestPreviewUntilConfirmedBatchSettles() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        let link = try oversightURL(fixture, action: "link")
+        let unlink = try oversightURL(fixture, action: "unlink")
+        _ = await addLink(fixture)
+        await router.route(url: unlink)
+        let approved = model.requestID
+        fixture.bridge.test_afterStopAdmission = {
+            await router.route(url: unlink)
+            await router.route(url: link)
+            XCTAssertEqual(model.requestID, approved)
+            XCTAssertTrue(model.applying)
+        }
+        await model.confirm(approved)
+        fixture.bridge.test_afterStopAdmission = nil
+        XCTAssertNotEqual(model.requestID, approved)
+        XCTAssertFalse(model.applying)
+        XCTAssertEqual(model.rows.map(\.operation.action), [.link])
+        XCTAssertNil(model.rows.first?.status)
+        let current = await linkReference(fixture)
+        XCTAssertNil(current)
+    }
+
+    func testOversightDeepLinkUnloadedRowsStayDisabledAfterRestoration() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        fixture.host.candidates = []
+        try await router.route(url: oversightURL(fixture, action: "link"))
+        XCTAssertNotNil(model.rows.first?.status)
+        fixture.host.candidates = [fixture.observer, fixture.target]
+        await model.confirm(model.requestID)
+        let current = await linkReference(fixture)
+        XCTAssertNil(current)
+    }
+
+    func testOversightDeepLinkUnlinkRefusesSuccessorGrant() async throws {
+        let fixture = makeFixture()
+        let model = oversightModel(fixture)
+        let router = oversightRoute(model: model)
+        _ = await addLink(fixture)
+        try await router.route(url: oversightURL(fixture, action: "unlink"))
+        let before = try XCTUnwrap(model.rows.first?.reference)
+        let retired = await fixture.bridge.stopMonitorLink(
+            observerEndpoint: fixture.observer.domainEndpoint,
+            targetEndpoint: fixture.target.domainEndpoint,
+            expectedReference: before
+        )
+        XCTAssertEqual(retired, .stopped)
+        _ = await addLink(fixture)
+        let successor = await linkReference(fixture)
+        XCTAssertNotNil(successor)
+        XCTAssertNotEqual(successor, before)
+        await model.confirm(model.requestID)
+        let current = await linkReference(fixture)
+        XCTAssertEqual(current, successor)
+        XCTAssertEqual(model.rows.first?.status, "The link changed. Open the request again.")
+    }
+
     private func addLink(_ fixture: Fixture) async -> AgentMonitorAddOutcome {
         await fixture.bridge.addMonitorLink(
             observerSessionID: fixture.observer.sessionID,

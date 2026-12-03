@@ -891,6 +891,18 @@ package actor DomainAgentSessionLinkAuthority {
         return nil
     }
 
+    package func activeLinkReference(
+        observer: DomainAgentSessionLinkEndpointIdentity,
+        target: DomainAgentSessionLinkEndpointIdentity
+    ) -> DomainAgentSessionLinkReference? {
+        for id in outboundLinksByEndpoint[observer] ?? [] {
+            if let grant = links[id]?.grant, grant.target == target, hasSourceConsent(grant) {
+                return DomainAgentSessionLinkReference(linkID: grant.id, generation: grant.generation)
+            }
+        }
+        return nil
+    }
+
     package func hasActiveLink(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if hasActiveOutboundLink(observerEndpoint: endpoint) { return true }
         guard let target = targets[endpoint.sessionID], target.endpoint == endpoint else { return false }
