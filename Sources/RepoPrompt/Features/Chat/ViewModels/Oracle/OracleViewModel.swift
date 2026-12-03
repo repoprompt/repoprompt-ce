@@ -1152,6 +1152,10 @@ class OracleViewModel: ObservableObject {
             oracleReviewPackagingTraceObserverForTesting = observer
         }
 
+        func setOracleRetryTaskForTesting(_ task: Task<Void, Error>?) {
+            activeRetryTask = task
+        }
+
         func setOraclePostPackagingTransportOverrideForTesting(
             _ override: OraclePostPackagingTransportOverride?
         ) {
@@ -4325,28 +4329,48 @@ class OracleViewModel: ObservableObject {
 
     // MARK: - Tab Close Cleanup
 
+    func hasActiveWork(forTabID tabID: UUID) -> Bool {
+        headlessRuntime.hasActiveStream(for: tabID) || sessions.contains { session in
+            session.composeTabID == tabID
+                && (streamingSessions.contains(session.id) || runStateBySession[session.id]?.pendingAttachmentPreparationID != nil)
+        }
+    }
+
     /// Called before compose tabs are closed. Cancels all running streams for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {
         for tabID in tabIDs {
-            if let workspaceID = workspaceManager.activeWorkspaceID {
+            guard PromptViewModel.permitsPostStashCleanup(tabID: tabID) else { continue }
+            // Exact subagent archive admits idle Oracle owners and must not drain unrelated
+            // work by tab address after the stash commits.
+            if !PromptViewModel.hasExactPostStashCleanup, let workspaceID = workspaceManager.activeWorkspaceID {
                 await OracleBackgroundInvocationRegistry.shared.closeAll(workspaceID: workspaceID, tabID: tabID).value
             }
+            guard PromptViewModel.permitsPostStashCleanup(tabID: tabID) else { continue }
             // 1. Cancel headless stream (plan/question generation) for this tab
             if headlessRuntime.hasActiveStream(for: tabID) {
                 await cancelHeadlessStream(forTabID: tabID)
             }
 
+            guard PromptViewModel.permitsPostStashCleanup(tabID: tabID) else { continue }
             // 2. Cancel normal chat streaming sessions associated with this tab
             let sessionsForTab = sessions.filter { $0.composeTabID == tabID }
+            let cleanupOwnerIsCurrent: (@MainActor () -> Bool)? = if PromptViewModel.hasExactPostStashCleanup {
+                { PromptViewModel.permitsPostStashCleanup(tabID: tabID) }
+            } else {
+                nil
+            }
             for session in sessionsForTab {
                 if windowOwnedStreamingSessions.contains(session.id) {
-                    await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
+                    await cancelAIResponse(
+                        in: session.id, skipPartialParseAndSave: true, cleanupOwnerIsCurrent: cleanupOwnerIsCurrent,
+                        preserveGlobalRetryTask: cleanupOwnerIsCurrent != nil
+                    )
                 }
             }
 
             // 3. Clear ephemeral drafts for this tab
-            ephemeralDrafts.removeValue(forKey: tabID)
+            if PromptViewModel.permitsPostStashCleanup(tabID: tabID) { ephemeralDrafts.removeValue(forKey: tabID) }
         }
     }
 

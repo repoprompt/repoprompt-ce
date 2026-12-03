@@ -36,7 +36,7 @@ extension AgentSessionHandoffRuntime {
               providerSwitchMutation?.phase == .preparing, let host = claim.scope.executableHost,
               updateProviderSwitchMutation(mutationID, phase: .detached)
         else { return nil }
-        return host.detachProviderContextForProviderSwitch(command.writer.session, retirementOverride: retirementOverride)
+        return host.detachProviderResourcesForRetirement(command.writer.session, retirementOverride: retirementOverride)
     }
 
     /// Stage and persist an already-prepared switch against the original writer. An error after
@@ -194,11 +194,11 @@ extension AgentSessionHandoffRuntime {
     }
 }
 
-private extension AgentSessionRuntimeHost {
+extension AgentSessionRuntimeHost {
     /// Transfers runtime ownership without suspension. The returned cleanup touches only captured
     /// instances, so a deadline may stop waiting without retiring a same-tab successor.
-    func detachProviderContextForProviderSwitch(
-        _ session: AgentTabSession, retirementOverride: (@MainActor (AgentTabSession) async -> Void)?
+    func detachProviderResourcesForRetirement(
+        _ session: AgentTabSession, retirementOverride: (@MainActor (AgentTabSession) async -> Void)? = nil
     ) -> (@MainActor () async -> Void) {
         let provider = session.provider
         session.provider = nil
@@ -229,7 +229,7 @@ private extension AgentSessionRuntimeHost {
         }
     }
 
-    func clearProviderContextForProviderSwitch(_ session: AgentTabSession) {
+    fileprivate func clearProviderContextForProviderSwitch(_ session: AgentTabSession) {
         codexCoordinator.clearCodexSessionState(session)
         claudeCoordinator.rotateClaudeRuntimeEpoch(for: session)
         session.providerSessionID = nil

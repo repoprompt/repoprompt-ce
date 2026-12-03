@@ -310,6 +310,12 @@ final class AgentSessionInteractionRuntime {
     }
 
     func teardownApprovalSync(for session: AgentTabSession, cleanupScope: Bool) async {
+        await beginApprovalSyncTeardown(for: session, cleanupScope: cleanupScope).value
+        await drainPendingEffects(for: session)
+    }
+
+    /// Enqueue while the departing tab still owns its lease, before a restored tab can seed.
+    func beginApprovalSyncTeardown(for session: AgentTabSession, cleanupScope: Bool) -> Task<Void, Never> {
         let identity = ObjectIdentifier(session)
         let record = approvalSyncs.removeValue(forKey: identity)
         let mayClean = cleanupScope && record.map { record in
@@ -326,7 +332,7 @@ final class AgentSessionInteractionRuntime {
         let address = approvalScope(for: session)
         // Enqueue before the first await. A successor's begin joins this exact cleanup,
         // and an unrelated runtime's successor lease is independently protected by CAS.
-        let cleanup = enqueueApprovalEffect(for: session) { [weak self] in
+        return enqueueApprovalEffect(for: session) { [weak self] in
             #if DEBUG
                 self?.test_onApprovalListenerJoin?()
             #endif
@@ -338,8 +344,6 @@ final class AgentSessionInteractionRuntime {
                 await store.cleanupSync(scope: address, lease: lease, admittedAtOrBefore: cutoff)
             }
         }
-        await cleanup.value
-        await drainPendingEffects(for: session)
     }
 
     func cancelPendingApplyEditsReview(for session: AgentTabSession, reason: String) {
