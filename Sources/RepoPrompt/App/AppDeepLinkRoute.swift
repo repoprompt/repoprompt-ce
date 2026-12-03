@@ -191,10 +191,59 @@ struct WorkspaceDeepLinkRoute: Equatable {
     }
 }
 
+struct AgentOversightDeepLinkOperation: Hashable {
+    enum Action: String {
+        case link, unlink
+    }
+
+    struct Pair: Hashable {
+        let observer: UUID
+        let target: UUID
+
+        var reverse: Self {
+            Self(observer: target, target: observer)
+        }
+    }
+
+    let action: Action
+    let pair: Pair
+
+    static func parse(_ components: URLComponents) -> [Self]? {
+        guard components.user == nil, components.password == nil, components.port == nil,
+              components.fragment == nil, let items = components.queryItems, (1 ... 25).contains(items.count)
+        else { return nil }
+
+        var operations: [Self] = []
+        var seen: [Pair: Action] = [:]
+        for item in items {
+            guard item.name == "op", let value = item.value else { return nil }
+            let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 3, let action = Action(rawValue: String(parts[0])),
+                  let observer = strictUUID(parts[1]), let target = strictUUID(parts[2]), observer != target
+            else { return nil }
+            let pair = Pair(observer: observer, target: target)
+            if let existing = seen[pair] {
+                guard existing == action else { return nil }
+                continue
+            }
+            seen[pair] = action
+            operations.append(Self(action: action, pair: pair))
+        }
+        return operations
+    }
+
+    private static func strictUUID(_ value: Substring) -> UUID? {
+        // Foundation can accept a valid prefix followed by an encoded NUL and extra text.
+        guard value.utf8.count == 36 else { return nil }
+        return UUID(uuidString: String(value))
+    }
+}
+
 enum AppDeepLinkRoute: Equatable {
     case workspace(WorkspaceDeepLinkRoute)
     case agentSession(AgentSessionDeepLinkRoute)
     case legacyURL(URL)
+    case agentOversight([AgentOversightDeepLinkOperation])
 
     static func parse(url: URL) -> AppDeepLinkURLParseResult {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
@@ -204,6 +253,10 @@ enum AppDeepLinkRoute: Equatable {
         }
 
         if components.host?.lowercased() == "agent" {
+            if components.path == "/oversight" {
+                guard let operations = AgentOversightDeepLinkOperation.parse(components) else { return .invalidOversightRoute }
+                return .route(.agentOversight(operations))
+            }
             guard components.path == "/session",
                   let route = AgentSessionDeepLinkRoute.parse(url: url)
             else {
@@ -300,6 +353,7 @@ struct NotificationUserInfoReader {
 enum AppDeepLinkURLParseResult: Equatable {
     case route(AppDeepLinkRoute)
     case invalidScopedRoute
+    case invalidOversightRoute
     case invalidWorkspaceRoute
     case unsupported
 }
