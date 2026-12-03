@@ -177,7 +177,10 @@ final class AgentModeRunService {
         acpRunner = ACPIntegratedAgentModeRunner(
             hooks: hooks,
             terminalCommitBarrier: terminalCommitBarrier,
-            toolTrackingHooks: toolTrackingHooks
+            toolTrackingHooks: toolTrackingHooks,
+            antigravityPermission: { profile in
+                dependencies.providerRuntimePermissionResolver(.antigravity, profile)
+            }
         )
     }
 

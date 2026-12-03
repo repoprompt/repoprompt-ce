@@ -74,6 +74,22 @@ final class AntigravityACPProviderTests: XCTestCase {
         XCTAssertTrue(session.mcpServers.isEmpty)
     }
 
+    func testInstalledCLILaunchUsesPermissionFlagOnlyForYolo() throws {
+        let provider = AntigravityACPAgentProvider(
+            executablePath: "/usr/bin/true", harnessPath: nil, installedRuntime: { nil },
+            prepareSessionHome: { throw CocoaError(.fileWriteNoPermission) }, toolNames: toolNames,
+            installedCLI: { "/usr/bin/true" }
+        )
+        for yolo in [false, true] {
+            let request = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+                attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: yolo
+            )
+            let launch = try provider.makeLaunchConfiguration(for: request)
+            XCTAssertEqual(launch.arguments, yolo ? ["acp", "--dangerously-skip-permissions"] : ["acp"])
+        }
+    }
+
     func testProcessStderrIsDiagnosticOnlyExceptDiscardedRawFrames() {
         let provider = AntigravityACPAgentProvider(
             executablePath: "fallback", harnessPath: nil, installedRuntime: { nil },

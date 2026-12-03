@@ -184,8 +184,31 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling, MCPRu
         await task.value
     }
 
+    nonisolated func stagePermissionPolicy(_ policy: NativeAgentRuntimePermissionPolicy) -> UInt64? {
+        controller.stagePermissionPolicy(policy)
+    }
+
+    func applyStagedPermissionPolicy(revision: UInt64) async -> Bool {
+        guard shutdownTask == nil else { return false }
+        return await controller.applyStagedPermissionPolicy(revision: revision)
+    }
+
+    func autoApproveAdmittedPermissionRequest(
+        id: String,
+        admission: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+    ) async -> Bool {
+        guard shutdownTask == nil else { return true }
+        return await controller.autoApproveAdmittedPermissionRequest(id: id, admission: admission)
+    }
+
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        guard shutdownTask == nil else { return }
         await controller.respondToPermissionRequest(id: id, decision: decision)
+    }
+
+    func respondToPermissionRequest(id: String, decision: AgentApprovalDecision, rememberExplicitSessionApproval: Bool) async {
+        guard shutdownTask == nil else { return }
+        await controller.respondToPermissionRequest(id: id, decision: decision, rememberExplicitSessionApproval: rememberExplicitSessionApproval)
     }
 
     static func streamResult(from providerResult: ClaudeCompatiblePluginStreamResult) -> AIStreamResult {
