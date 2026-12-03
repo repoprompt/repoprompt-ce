@@ -499,27 +499,40 @@ import XCTest
             let prompt = fixture.window.promptManager
             let proposal = try XCTUnwrap(manager.activeWorkspace)
             let foregroundID = try XCTUnwrap(proposal.activeComposeTabID)
-            let proposedView = proposal.composeTabs.first { $0.id == foregroundID }?.activeSubView
+            let proposedTab = try XCTUnwrap(proposal.composeTabs.first { $0.id == foregroundID })
+            let proposedView = proposedTab.activeSubView
             let nextView: FilesTab = proposedView == .selected ? .context : .selected
+            // Keep deferred foreground snapshots from publishing this UI-only edit during the direct save.
+            manager.setSnapshotsSuspended(true, forTabID: foregroundID)
             var preparations = 0
-            manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { @MainActor workspaceID, _, _ in
+            manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { @MainActor workspaceID, _, remainingRetries in
                 guard workspaceID == fixture.workspaceID else { return }
                 preparations += 1
-                guard preparations == 1 else { return }
-                prompt.setActiveFilesTab(nextView, source: .user)
-                // Join the action's dirty-badge callback before the one retry begins.
-                await withCheckedContinuation { continuation in
-                    DispatchQueue.main.async { continuation.resume() }
+                XCTAssertEqual(remainingRetries, preparations == 1 ? 1 : 0)
+                if preparations == 1 {
+                    prompt.setActiveFilesTab(nextView, source: .user)
+                    // Join the action's dirty-badge callback before the one retry begins.
+                    await withCheckedContinuation { continuation in
+                        DispatchQueue.main.async { continuation.resume() }
+                    }
                 }
+                let storedTab = manager.workspace(withID: workspaceID)?.composeTabs.first { $0.id == foregroundID }
+                XCTAssertNotNil(storedTab)
+                XCTAssertEqual(storedTab?.activeSubView, proposedView)
+                XCTAssertEqual(prompt.storedActiveSubView, nextView)
             }
-            defer { manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil) }
+            defer {
+                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                manager.setSnapshotsSuspended(false, forTabID: foregroundID)
+            }
             _ = try await manager.saveWorkspaceToFileAsync(proposal, source: .directUnknown)
             let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
                 at: fixture.workspaceFileURL,
                 scheduleNormalizationWriteback: false
             )
+            let savedTab = try XCTUnwrap(saved.composeTabs.first { $0.id == foregroundID })
             XCTAssertEqual(preparations, 2)
-            XCTAssertEqual(saved.composeTabs.first { $0.id == foregroundID }?.activeSubView, proposedView)
+            XCTAssertEqual(savedTab.activeSubView, proposedView)
             XCTAssertEqual(prompt.storedActiveSubView, nextView)
         }
 

@@ -370,37 +370,9 @@ final class GrokBuildDevinProviderTests: XCTestCase {
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
-    func testOracleOneShotArgumentsUseSelectedModelAndPromptFile() {
-        XCTAssertEqual(
-            DevinCLIProvider.test_arguments(
-                modelName: "claude-opus-4-6",
-                promptFilePath: "/tmp/prompt.md",
-                isDefaultModel: { $0.caseInsensitiveCompare("default") == .orderedSame }
-            ),
-            [
-                "--model", "claude-opus-4-6",
-                "--respect-workspace-trust", "false",
-                "--permission-mode", "auto",
-                "--prompt-file", "/tmp/prompt.md",
-                "-p"
-            ]
-        )
-    }
-
-    func testOracleOneShotPromptRequestsOnePlainAnswerWithoutTools() {
-        let prompt = DevinCLIProvider.test_promptText(from: AIMessage(
-            systemPrompt: "Return Markdown.",
-            userMessage: "Summarize this."
-        ))
-
-        XCTAssertTrue(prompt.contains("Return Markdown."))
-        XCTAssertTrue(prompt.contains("Summarize this."))
-        XCTAssertTrue(prompt.contains("Do not use any tools"))
-    }
-
-    func testOracleAttachmentsCarryThroughToolLessACPMessage() {
+    func testOracleAgentMessageAndConfigPreserveAttachmentsAndDisableMCP() {
         let image = OracleAttachment(payload: .image(.png, Data([1, 2, 3])), fileName: "image.png", title: "Diagram")
-        let message = DevinCLIProvider.test_makeImageAgentMessage(from: AIMessage(
+        let message = DevinCLIProvider.test_makeAgentMessage(from: AIMessage(
             systemPrompt: "Return Markdown.",
             conversationMessages: [.init(role: .user, content: "Describe the image.")],
             attachments: [image],
@@ -416,7 +388,11 @@ final class GrokBuildDevinProviderTests: XCTestCase {
         XCTAssertFalse(message.userMessage.contains("Do not use any tools"))
         XCTAssertNil(message.resumeSessionID)
 
-        let config = DevinCLIProvider(host: FixtureDevinCLIHost(), config: DevinAgentConfig(commandName: "custom-devin", additionalPathHints: ["/custom/bin"]), launchResolver: makeDevinResolver(environment: [:]), headlessProviderFactory: { _, _ in preconditionFailure("No request is executed by the config witness") }).test_makeImageHeadlessConfig(modelName: "claude-opus-4-6")
+        let config = DevinCLIProvider(
+            host: FixtureDevinCLIHost(),
+            config: DevinAgentConfig(commandName: "custom-devin", additionalPathHints: ["/custom/bin"]),
+            launchResolver: makeDevinResolver(environment: [:])
+        ).test_makeOracleConfig(modelName: "claude-opus-4-6")
         XCTAssertEqual(config.commandName, "custom-devin")
         XCTAssertEqual(config.additionalPathHints, ["/custom/bin"])
         XCTAssertEqual(config.modelString, "claude-opus-4-6")
@@ -506,312 +482,556 @@ extension GrokBuildDevinProviderTests {
         }
     }
 
-    func testDevinTextExecutionUsesRequiredIntegrationAndCleanupWithoutACP() async throws {
+    func testDevinOracleNormalStreamDeliversReasoningContentUsageAndSingleStopWithoutSessionHandle() async throws {
         let root = try makeOneShotFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let executable = root.appendingPathComponent("devin")
-        try installFixtureScript("""
-        #!/bin/sh
-        if [ "$1" = acp ] && [ "$2" = --help ]; then
-            printf 'Run as an ACP server over stdio\\n'
-            exit 0
-        fi
-        printf '%s\\n' "$@" > '\(root.appendingPathComponent("arguments").path)'
-        printf '%s' "$RPCE_INTEGRATION_SENTINEL"
-        """, at: executable)
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "normal")
         let host = FixtureDevinCLIHost()
-        let provider = DevinCLIProvider(
-            host: host,
-            config: DevinAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false),
-            launchResolver: makeDevinResolver(environment: ["PATH": "/usr/bin:/bin", "HOME": root.path]),
-            headlessProviderFactory: { _, _ in preconditionFailure("Text requests must not construct ACP") }
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: host)
+
+        var results: [AIStreamResult] = []
+        try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            let stream = try await provider.streamMessage(
+                AIMessage(systemPrompt: "Be concise.", userMessage: "Explain x."),
+                model: .devinCustom(name: "fixture-model")
+            )
+            for try await item in stream {
+                results.append(item)
+            }
+        }
+        await provider.dispose()
+
+        let reasoning = results.filter { $0.type == "reasoning" }.compactMap(\.reasoning).joined()
+        let content = results.filter { $0.type == "content" }.compactMap(\.text).joined()
+        let stops = results.filter { $0.type == "message_stop" }
+        XCTAssertEqual(reasoning, "checking step 1")
+        XCTAssertEqual(content, "final answer")
+        XCTAssertEqual(stops.count, 1)
+        XCTAssertEqual(stops[0].promptTokens, 120)
+        XCTAssertEqual(stops[0].completionTokens, 34)
+        XCTAssertNil(stops[0].providerSessionID, "Private Oracle session ID must not escape")
+        XCTAssertNil(stops[0].cleanupHandle)
+        // Session title status updates must never leak as assistant content.
+        XCTAssertFalse(content.contains("Status Title"))
+
+        let sessionsDir = try XCTUnwrap(host.lastSessionsDirectory)
+        let workDir = try XCTUnwrap(host.lastWorkDirectory)
+        XCTAssertNotEqual(sessionsDir, workDir)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessionsDir), "Owned sessions dir must be cleaned up")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir), "Owned work dir must be cleaned up")
+        let observedSessionsEnv = try String(contentsOf: root.appendingPathComponent("observed_sessions_dir"), encoding: .utf8)
+        XCTAssertEqual(observedSessionsEnv, sessionsDir)
+        let launchArguments = try JSONDecoder().decode(
+            [String].self,
+            from: Data(contentsOf: root.appendingPathComponent("launch_arguments.json"))
         )
-        let completion = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
-            try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
-        }
-        await provider.dispose()
-        XCTAssertEqual(completion.text, "prepared")
-        XCTAssertEqual(host.events.values, ["model", "prepare", "filter-factory", "default:fixture-model", "filter-run", "cleanup"])
-        let directory = try XCTUnwrap(host.directory)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory))
-        let arguments = try String(contentsOf: root.appendingPathComponent("arguments"), encoding: .utf8).components(separatedBy: .newlines)
-        XCTAssertEqual(Array(arguments.prefix(4)), ["--model", "fixture-model", "--respect-workspace-trust", "false"])
-        XCTAssertTrue(arguments.contains("auto"))
-        XCTAssertTrue(arguments.contains(directory + "/prompt.md"))
+        XCTAssertEqual(launchArguments, ["--permission-mode", "auto", "acp"])
     }
 
-    func testDevinTextExecutionReportsLivenessWhileSilentChildRunsThenCompletes() async throws {
+    func testDevinOracleEmptyResponseWithStreamedNotesContinuesOnceOnSameSession() async throws {
         let root = try makeOneShotFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let go = root.appendingPathComponent("go")
-        let executable = root.appendingPathComponent("devin")
-        try installFixtureScript(Self.waitingDevinScript(root: root, go: go, finish: "printf 'final answer'"), at: executable)
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "recover_after_notes")
         let host = FixtureDevinCLIHost()
-        let provider = makeLivenessProvider(executable: executable, root: root, host: host)
-        let collector = StreamCollector()
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: host)
 
-        let consumer = Task {
-            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
-                let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
-                for try await result in stream {
-                    collector.append(result.type)
-                }
+        var results: [AIStreamResult] = []
+        try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            let stream = try await provider.streamMessage(
+                AIMessage(systemPrompt: "Original system prompt.", userMessage: "ORIGINAL_USER_MARKER"),
+                model: .devinCustom(name: "fixture-model")
+            )
+            for try await item in stream {
+                results.append(item)
             }
         }
-        try await waitUntil { collector.types.count(where: { $0 == AIStreamResult.transportActivityType }) >= 2 }
-        XCTAssertEqual(collector.types.filter { $0 != AIStreamResult.transportActivityType }, [], "A silent child must produce liveness only")
-        try "go".write(to: go, atomically: true, encoding: .utf8)
-        try await consumer.value
         await provider.dispose()
 
-        let types = collector.types
-        XCTAssertEqual(Array(types.suffix(2)), ["content", "message_stop"])
-        XCTAssertTrue(types.dropLast(2).allSatisfy { $0 == AIStreamResult.transportActivityType })
-        let pid = try XCTUnwrap(pid_t(String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
-        XCTAssertNotEqual(kill(pid, 0), 0, "Child must be reaped before the stream finishes")
-        try XCTAssertFalse(FileManager.default.fileExists(atPath: XCTUnwrap(host.directory)))
+        let reasoning = results.filter { $0.type == "reasoning" }.compactMap(\.reasoning).joined()
+        let content = results.filter { $0.type == "content" }.compactMap(\.text).joined()
+        let stops = results.filter { $0.type == "message_stop" }
+        XCTAssertTrue(reasoning.contains("NOTE_CANARY_9876"))
+        XCTAssertEqual(content, "recovered final answer")
+        XCTAssertEqual(stops.count, 1)
+
+        let wireLog = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+        let methods = wireLog.compactMap { $0["method"] as? String }
+        XCTAssertEqual(methods.count(where: { $0 == "initialize" }), 1)
+        XCTAssertEqual(methods.count(where: { $0 == "session/new" }), 1)
+        XCTAssertEqual(methods.count(where: { $0 == "session/load" }), 0)
+        let promptEntries = wireLog.filter { ($0["method"] as? String) == "session/prompt" }
+        XCTAssertEqual(promptEntries.count, 2, "Must send exactly one continuation prompt on the same session")
+        // Verify no session/cancel occurred between prompt 1 and prompt 2.
+        let firstPromptIndex = try XCTUnwrap(wireLog.firstIndex { ($0["method"] as? String) == "session/prompt" })
+        let secondPromptIndex = try XCTUnwrap(wireLog.lastIndex { ($0["method"] as? String) == "session/prompt" })
+        let betweenMethods = wireLog[(firstPromptIndex + 1) ..< secondPromptIndex].compactMap { $0["method"] as? String }
+        XCTAssertFalse(betweenMethods.contains("session/cancel"))
+
+        // Second prompt must contain captured notes, not a replay of the original prompt.
+        let secondParams = try XCTUnwrap(promptEntries[1]["params"] as? [String: Any])
+        XCTAssertEqual(secondParams["sessionId"] as? String, "oracle-session-1")
+        let secondBlocks = try XCTUnwrap(secondParams["prompt"] as? [[String: Any]])
+        let secondText = secondBlocks.compactMap { $0["text"] as? String }.joined()
+        XCTAssertTrue(secondText.contains("NOTE_CANARY_9876"))
+        XCTAssertTrue(secondText.contains("<working_notes"))
+        XCTAssertFalse(secondText.contains("ORIGINAL_USER_MARKER"))
+        XCTAssertFalse(secondText.contains("Original system prompt."))
     }
 
-    func testDevinTextFailureKeepsProviderMessageAfterLiveness() async throws {
-        let root = try makeOneShotFixtureRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let go = root.appendingPathComponent("go")
-        let executable = root.appendingPathComponent("devin")
-        try installFixtureScript(Self.waitingDevinScript(root: root, go: go, finish: "printf 'devin exploded: model refused' >&2; exit 7"), at: executable)
-        let provider = makeLivenessProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
-        let collector = StreamCollector()
-
-        let consumer = Task {
-            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
-                let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
-                for try await result in stream {
-                    collector.append(result.type)
-                }
-            }
-        }
-        try await waitUntil { collector.types.count >= 1 }
-        try "go".write(to: go, atomically: true, encoding: .utf8)
+    func testDevinOracleRecoveryGuardsPreventLoopsAndPreservePartialAnswers() async throws {
+        // 1. Second empty_response fails without a third prompt.
         do {
-            try await consumer.value
-            XCTFail("Expected the failing child to throw")
-        } catch let AIProviderError.apiError(source) {
-            let error = try XCTUnwrap(source as NSError?)
-            XCTAssertEqual(error.domain, "DevinCLI")
-            XCTAssertEqual(error.code, 7)
-            XCTAssertEqual(error.localizedDescription, "devin exploded: model refused")
-        }
-        await provider.dispose()
-        XCTAssertEqual(Set(collector.types), [AIStreamResult.transportActivityType])
-    }
-
-    private static let emptyResponsePrefix =
-        "Error: Agent error: The model ended its turn without a response. Send a message to continue.: "
-
-    /// Devin's print-mode error with its pretty-printed data object, as `devin -p` writes it.
-    private static func emptyResponseOutput(errorKind: String = #""empty_response""#, retryable: String = "true") -> String {
-        emptyResponsePrefix + """
-        {
-          "cognition.ai/errorKind": \(errorKind),
-          "cognition.ai/retryable": \(retryable)
-        }
-        """
-    }
-
-    /// The message for a run that `FixedElapsedClock` measures at 601.6 s.
-    private static let emptyResponseMessage =
-        "Devin ended this one-shot request without a response after running for 602 s "
-            + "(it reported a retryable empty_response). Nothing was returned; run the request again."
-
-    /// Writes `stderr` and `stdout` (each newline-terminated), then exits 1.
-    private static func failingBody(stderr: String, stdout: String = "") -> String {
-        "printf '%s\\n' '\(stderr)' >&2; printf '%s\\n' '\(stdout)'; exit 1"
-    }
-
-    func testDevinTextRetryableEmptyResponseReportsMeasuredRunWithoutRetrying() async throws {
-        let root = try makeOneShotFixtureRoot()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let provider = try makeScriptedDevinProvider(root: root, body: Self.failingBody(stderr: Self.emptyResponseOutput()))
-
-        let error = try await oneShotFailure(provider)
-        await provider.dispose()
-
-        XCTAssertEqual(error.domain, "DevinCLI")
-        XCTAssertEqual(error.code, 1)
-        XCTAssertEqual(error.localizedDescription, Self.emptyResponseMessage)
-        XCTAssertEqual(try spawnCount(root: root), 1, "A retryable empty response must not be replayed")
-    }
-
-    func testDevinTextRetryableEmptyResponseIsFoundAmongOtherOutput() async throws {
-        let output = Self.emptyResponseOutput()
-        let cases: [(label: String, stderr: String, stdout: String)] = [
-            ("on stdout beside an unrelated stderr diagnostic", "2026-11-29T07:40:33Z WARN devin: telemetry disabled", output),
-            ("after a diagnostic containing braces", #"warning: ignoring legacy config {profile: "old"}"# + "\n" + output, ""),
-            ("before a trailing log line", output + "\n2026-11-29T07:40:33Z INFO run_repl_once close idle=602s", ""),
-            ("with CRLF line endings", output.replacingOccurrences(of: "\n", with: "\r\n"), "")
-        ]
-        for (label, stderr, stdout) in cases {
             let root = try makeOneShotFixtureRoot()
             defer { try? FileManager.default.removeItem(at: root) }
-            let provider = try makeScriptedDevinProvider(root: root, body: Self.failingBody(stderr: stderr, stdout: stdout))
-
-            let error = try await oneShotFailure(provider)
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "empty_twice")
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+            do {
+                _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+                }
+                XCTFail("Expected second empty_response to fail")
+            } catch let AIProviderError.invalidResponse(detail) {
+                XCTAssertTrue(detail.contains("continuation also produced no answer"), detail)
+            }
             await provider.dispose()
-
-            XCTAssertEqual(error.code, 1, label)
-            XCTAssertEqual(error.localizedDescription, Self.emptyResponseMessage, label)
+            let prompts = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+                .filter { ($0["method"] as? String) == "session/prompt" }
+            XCTAssertEqual(prompts.count, 2)
         }
-    }
 
-    func testDevinTextFailureKeepsRawOutputUnlessItIsTheExactRetryableEmptyResponse() async throws {
-        let diagnostic = "2026-11-29T07:40:33Z WARN devin: telemetry disabled"
-        let cases: [(label: String, stderr: String, stdout: String, shown: String)] = [
-            ("retryable false", Self.emptyResponseOutput(retryable: "false"), "", Self.emptyResponseOutput(retryable: "false")),
-            ("retryable number 1", Self.emptyResponseOutput(retryable: "1"), "", Self.emptyResponseOutput(retryable: "1")),
-            ("retryable string", Self.emptyResponseOutput(retryable: #""true""#), "", Self.emptyResponseOutput(retryable: #""true""#)),
-            ("other error kind", Self.emptyResponseOutput(errorKind: #""unavailable""#), "", Self.emptyResponseOutput(errorKind: #""unavailable""#)),
-            // Drops the closing "\n}".
-            ("truncated JSON", String(Self.emptyResponseOutput().dropLast(2)), "", String(Self.emptyResponseOutput().dropLast(2))),
-            ("free text only", "Error: Agent error: empty_response, cognition.ai/retryable: true", "", "Error: Agent error: empty_response, cognition.ai/retryable: true"),
-            ("stderr shown over non-matching stdout", diagnostic, Self.emptyResponseOutput(retryable: "false"), diagnostic)
-        ]
-        for (label, stderr, stdout, shown) in cases {
+        // 2. Empty response with no working notes does not send a continuation.
+        do {
             let root = try makeOneShotFixtureRoot()
             defer { try? FileManager.default.removeItem(at: root) }
-            let provider = try makeScriptedDevinProvider(root: root, body: Self.failingBody(stderr: stderr, stdout: stdout))
-
-            let error = try await oneShotFailure(provider)
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "empty_no_notes")
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+            do {
+                _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+                }
+                XCTFail("Expected empty_response without notes to fail")
+            } catch let AIProviderError.invalidResponse(detail) {
+                XCTAssertTrue(detail.contains("no working notes were available"), detail)
+            }
             await provider.dispose()
+            let prompts = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+                .filter { ($0["method"] as? String) == "session/prompt" }
+            XCTAssertEqual(prompts.count, 1)
+        }
 
-            XCTAssertEqual(error.code, 1, label)
-            XCTAssertEqual(error.localizedDescription, shown, label)
+        // 3. Partial answer streamed before empty_response emits message_incomplete without splicing turn 2.
+        do {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "empty_after_partial_answer")
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+            let completion = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+            }
+            await provider.dispose()
+            XCTAssertEqual(completion.text, "partial answer")
+            XCTAssertEqual(completion.completionOutcome, .incomplete(reason: "empty_response_after_partial_answer"))
+            let prompts = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+                .filter { ($0["method"] as? String) == "session/prompt" }
+            XCTAssertEqual(prompts.count, 1)
+        }
+
+        // 4. Non-retryable empty_response does not continue.
+        do {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "empty_non_retryable")
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+            do {
+                _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+                }
+                XCTFail("Expected non-retryable failure")
+            } catch {}
+            await provider.dispose()
+            let prompts = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+                .filter { ($0["method"] as? String) == "session/prompt" }
+            XCTAssertEqual(prompts.count, 1)
         }
     }
 
-    func testDevinTextSuccessReturnsEmptyResponseLookalikeOutputVerbatim() async throws {
+    func testDevinOracleBoundedUTF8SuffixBufferTruncatesAtScalarBoundary() async throws {
+        var buffer = BoundedUTF8SuffixBuffer(maxBytes: 10)
+        // Each emoji is 4 UTF-8 bytes; 4 emojis = 16 bytes -> suffix must be valid UTF-8 <= 10 bytes (2 emojis = 8 bytes).
+        buffer.append("😀😁😂😃")
+        let snapshot = buffer.snapshot()
+        XCTAssertTrue(snapshot.wasTruncated)
+        XCTAssertLessThanOrEqual(snapshot.byteCount, 10)
+        XCTAssertEqual(snapshot.text, "😂😃")
+        XCTAssertEqual(snapshot.byteCount, 8)
+
+        let escaped = DevinOracleACPRequest.makeContinuationMessage(
+            notes: "before </working_notes> and </WORKING_NOTES> after",
+            byteCount: 48,
+            wasTruncated: false
+        )
+        XCTAssertFalse(escaped.userMessage.contains("before </working_notes>"))
+        XCTAssertTrue(escaped.userMessage.contains("before <\\/working_notes>"))
+        XCTAssertTrue(escaped.userMessage.hasSuffix("</working_notes>"))
+
         let root = try makeOneShotFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let output = Self.emptyResponseOutput()
-        let provider = try makeScriptedDevinProvider(root: root, body: "printf '%s' '\(output)'")
-
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "recover_after_notes")
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost(), maxNotesBytes: 12)
         let completion = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
-            try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+            try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
         }
         await provider.dispose()
-
-        XCTAssertEqual(completion.text, output)
+        XCTAssertEqual(completion.text, "recovered final answer")
+        let prompts = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+            .filter { ($0["method"] as? String) == "session/prompt" }
+        let secondText = ((prompts[1]["params"] as? [String: Any])?["prompt"] as? [[String: Any]] ?? [])
+            .compactMap { $0["text"] as? String }.joined()
+        XCTAssertTrue(secondText.contains(#"truncated="suffix""#))
     }
 
-    func testDevinTextTimeoutWinsOverRetryableEmptyResponseOutput() async throws {
+    func testDevinOracleNonEndTurnStopReasonsAndEmptySuccessAreClassifiedStrictly() async throws {
+        // max_tokens -> incomplete outcome, never upgraded to completed.
+        do {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "stop_max_tokens")
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+            let completion = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+            }
+            await provider.dispose()
+            XCTAssertEqual(completion.text, "truncated text")
+            XCTAssertEqual(completion.completionOutcome, .incomplete(reason: "max_tokens"))
+        }
+
+        // end_turn with reasoning only (no answer text) -> throws invalidResponse.
+        do {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "reasoning_only_end_turn")
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost())
+            do {
+                _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+                }
+                XCTFail("Reasoning alone must not satisfy answer requirement")
+            } catch let AIProviderError.invalidResponse(detail) {
+                XCTAssertTrue(detail.contains("without an answer"), detail)
+            }
+            await provider.dispose()
+        }
+    }
+
+    func testDevinOracleSilentLiveChildEmitsLivenessThenCompletesAndCancellationReapsChild() async throws {
+        // 1. Silent live child emits transport activity, then completes.
+        do {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let go = root.appendingPathComponent("go")
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "gated_silent", gateFile: go)
+            let host = FixtureDevinCLIHost()
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: host, livenessHeartbeatInterval: 0.05)
+            let collector = StreamCollector()
+
+            let consumer = Task {
+                try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "fixture-model"))
+                    for try await result in stream {
+                        collector.append(result.type)
+                    }
+                }
+            }
+            try await waitUntil { collector.types.count(where: { $0 == AIStreamResult.transportActivityType }) >= 2 }
+            XCTAssertEqual(collector.types.filter { $0 != AIStreamResult.transportActivityType }, [])
+            try "go".write(to: go, atomically: true, encoding: .utf8)
+            try await consumer.value
+            await provider.dispose()
+
+            XCTAssertEqual(Array(collector.types.suffix(2)), ["content", "message_stop"])
+            let pid = try XCTUnwrap(pid_t(String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+            XCTAssertNotEqual(kill(pid, 0), 0, "Child must be reaped before stream finishes")
+        }
+
+        // 2. Cancellation stops liveness and reaps child.
+        do {
+            let root = try makeOneShotFixtureRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let go = root.appendingPathComponent("go")
+            let executable = try installFakeDevinACPExecutable(at: root, mode: "gated_silent", gateFile: go)
+            let host = FixtureDevinCLIHost()
+            let provider = makeACPDevinProvider(executable: executable, root: root, host: host, livenessHeartbeatInterval: 0.05)
+            let collector = StreamCollector()
+
+            let consumer = Task {
+                try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                    let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "fixture-model"))
+                    for try await result in stream {
+                        collector.append(result.type)
+                    }
+                }
+            }
+            try await waitUntil {
+                collector.types.count >= 1
+                    && FileManager.default.fileExists(atPath: root.appendingPathComponent("pid").path)
+            }
+            consumer.cancel()
+            _ = await consumer.result
+            await provider.dispose()
+
+            let countAfterCancel = collector.types.count
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(collector.types.count, countAfterCancel)
+            let pid = try XCTUnwrap(pid_t(String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+            try await waitUntil { kill(pid, 0) != 0 }
+            let workDir = try XCTUnwrap(host.lastWorkDirectory)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: workDir))
+        }
+    }
+
+    func testDevinOracleDeclinesToolApprovalAndFailsWithoutRecovery() async throws {
         let root = try makeOneShotFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let provider = try makeScriptedDevinProvider(
-            root: root,
-            body: "printf '%s\\n' '\(Self.emptyResponseOutput())' >&2; exec sleep 30",
-            requestTimeout: 1
-        )
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "request_permission")
+        let host = FixtureDevinCLIHost()
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: host)
 
-        let error = try await oneShotFailure(provider)
-        await provider.dispose()
-
-        XCTAssertEqual(error.localizedDescription, "Devin timed out after 1s.")
-    }
-
-    /// A `devin` stand-in that records each one-shot spawn, then runs `body`.
-    private func makeScriptedDevinProvider(root: URL, body: String, requestTimeout: TimeInterval = 6000) throws -> DevinCLIProvider {
-        let executable = root.appendingPathComponent("devin")
-        try installFixtureScript("""
-        #!/bin/sh
-        if [ "$1" = acp ] && [ "$2" = --help ]; then
-            printf 'Run as an ACP server over stdio\\n'
-            exit 0
-        fi
-        printf 'spawn\\n' >> '\(root.appendingPathComponent("spawns").path)'
-        \(body)
-        """, at: executable)
-        return DevinCLIProvider(
-            host: FixtureDevinCLIHost(),
-            config: DevinAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false),
-            launchResolver: makeDevinResolver(environment: ["PATH": "/usr/bin:/bin", "HOME": root.path]),
-            requestTimeout: requestTimeout,
-            now: FixedElapsedClock().now,
-            headlessProviderFactory: { _, _ in preconditionFailure("Text requests must not construct ACP") }
-        )
-    }
-
-    private func oneShotFailure(_ provider: DevinCLIProvider) async throws -> NSError {
         do {
             _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
-                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
             }
-        } catch let AIProviderError.apiError(source) {
-            return try XCTUnwrap(source as NSError?)
+            XCTFail("Expected tool approval request to fail tool-less Oracle request")
+        } catch let AIProviderError.invalidConfiguration(detail) {
+            XCTAssertTrue(detail.contains("tool approval"), detail)
         }
-        XCTFail("Expected the one-shot request to fail")
-        throw CocoaError(.featureUnsupported)
+        await provider.dispose()
+
+        let wire = try readRecordedJSONLines(at: root.appendingPathComponent("wire.jsonl"))
+        let permissionReplies = wire.filter { ($0["id"] as? String) == "perm-wire-99" }
+        XCTAssertEqual(permissionReplies.count, 1)
+        let reply = try XCTUnwrap(permissionReplies.first?["result"] as? [String: Any])
+        let outcome = try XCTUnwrap(reply["outcome"] as? [String: String])
+        XCTAssertEqual(outcome, ["outcome": "selected", "optionId": "reject_once"])
+        let prompts = wire.filter { ($0["method"] as? String) == "session/prompt" }
+        XCTAssertEqual(prompts.count, 1)
+        let workDir = try XCTUnwrap(host.lastWorkDirectory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir))
     }
 
-    private func spawnCount(root: URL) throws -> Int {
-        try String(contentsOf: root.appendingPathComponent("spawns"), encoding: .utf8)
-            .split(separator: "\n").count
+    func testDevinOracleRefusesSpawnWhenRequiredEnvironmentIsMissing() async throws {
+        let root = try makeOneShotFixtureRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "normal")
+        let host = FixtureDevinCLIHost(preserveSessionsDirectoryInEnvironment: false)
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: host)
+
+        do {
+            _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
+            }
+            XCTFail("Expected missing DEVIN_SESSIONS_DIR to fail closed before spawn")
+        } catch let AIProviderError.invalidConfiguration(detail) {
+            XCTAssertTrue(detail.contains("DEVIN_SESSIONS_DIR"), detail)
+        }
+        await provider.dispose()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("pid").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("wire.jsonl").path))
     }
 
-    func testDevinTextCancellationStopsLivenessAndReapsChild() async throws {
+    func testDevinOracleTimeoutEnforcesDeadlineAndReapsChild() async throws {
         let root = try makeOneShotFixtureRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let go = root.appendingPathComponent("go")
-        let executable = root.appendingPathComponent("devin")
-        try installFixtureScript(Self.waitingDevinScript(root: root, go: go, finish: "printf 'never'"), at: executable)
-        let host = FixtureDevinCLIHost()
-        let provider = makeLivenessProvider(executable: executable, root: root, host: host)
-        let collector = StreamCollector()
+        let executable = try installFakeDevinACPExecutable(at: root, mode: "gated_silent", gateFile: go)
+        let provider = makeACPDevinProvider(executable: executable, root: root, host: FixtureDevinCLIHost(), requestTimeout: 1)
 
-        let consumer = Task {
-            try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
-                let stream = try await provider.streamMessage(AIMessage(systemPrompt: "", userMessage: "prompt"), model: .devinCustom(name: "raw-model"))
-                for try await result in stream {
-                    collector.append(result.type)
-                }
+        do {
+            _ = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                try await provider.completeMessage(AIMessage(systemPrompt: "", userMessage: "go"), model: .devinCustom(name: "fixture-model"))
             }
+            XCTFail("Expected timeout error")
+        } catch let AIProviderError.apiError(source) {
+            let error = try XCTUnwrap(source as NSError?)
+            XCTAssertEqual(error.localizedDescription, "Devin timed out after 1s.")
         }
-        try await waitUntil { collector.types.count >= 1 }
-        consumer.cancel()
-        _ = await consumer.result
         await provider.dispose()
-
-        let countAfterCancel = collector.types.count
-        try await Task.sleep(for: .milliseconds(250))
-        XCTAssertEqual(collector.types.count, countAfterCancel, "No liveness may be reported after cancellation")
         let pid = try XCTUnwrap(pid_t(String(contentsOf: root.appendingPathComponent("pid"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
         try await waitUntil { kill(pid, 0) != 0 }
-        try XCTAssertFalse(FileManager.default.fileExists(atPath: XCTUnwrap(host.directory)))
     }
 
-    private func makeLivenessProvider(executable: URL, root: URL, host: FixtureDevinCLIHost) -> DevinCLIProvider {
+    private func makeACPDevinProvider(
+        executable: URL,
+        root: URL,
+        host: FixtureDevinCLIHost,
+        requestTimeout: TimeInterval = 6000,
+        livenessHeartbeatInterval: TimeInterval = 30,
+        maxNotesBytes: Int = BoundedUTF8SuffixBuffer.defaultMaxBytes
+    ) -> DevinCLIProvider {
         DevinCLIProvider(
             host: host,
             config: DevinAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false),
             launchResolver: makeDevinResolver(environment: ["PATH": "/usr/bin:/bin", "HOME": root.path]),
-            livenessHeartbeatInterval: 0.05,
-            headlessProviderFactory: { _, _ in preconditionFailure("Text requests must not construct ACP") }
+            requestTimeout: requestTimeout,
+            livenessHeartbeatInterval: livenessHeartbeatInterval,
+            maxNotesBytes: maxNotesBytes
         )
     }
 
-    /// A `devin` stand-in that is silent until `go` exists, then runs `finish`. Self-exits after ~30s.
-    private static func waitingDevinScript(root: URL, go: URL, finish: String) -> String {
-        """
+    private func installFakeDevinACPExecutable(at root: URL, mode: String, gateFile: URL? = nil) throws -> URL {
+        let serverPy = root.appendingPathComponent("fake_devin_acp.py")
+        let wirePath = root.appendingPathComponent("wire.jsonl").path
+        let pidPath = root.appendingPathComponent("pid").path
+        let obsSessionsPath = root.appendingPathComponent("observed_sessions_dir").path
+        let gatePath = gateFile?.path ?? ""
+        try #"""
+        import json, os, signal, sys, time
+
+        mode = os.environ["FAKE_ACP_MODE"]
+        wire_path = os.environ["FAKE_ACP_WIRE"]
+        pid_path = os.environ["FAKE_ACP_PID"]
+        obs_sessions = os.environ["FAKE_ACP_OBS_SESSIONS"]
+        gate_path = os.environ.get("FAKE_ACP_GATE", "")
+
+        with open(pid_path, "w") as f:
+            f.write(str(os.getpid()))
+        with open(obs_sessions, "w") as f:
+            f.write(os.environ.get("DEVIN_SESSIONS_DIR", ""))
+        with open(os.path.join(os.path.dirname(wire_path), "launch_arguments.json"), "w") as f:
+            json.dump(sys.argv[1:], f)
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\n")
+            sys.stdout.flush()
+
+        def emit_update(update):
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "oracle-session-1", "update": update}
+            })
+
+        def empty_err(retryable=True):
+            return {
+                "code": -32021,
+                "message": "The model ended its turn without a response. Send a message to continue.",
+                "data": {"cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": retryable}
+            }
+
+        prompts = 0
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            with open(wire_path, "a") as wf:
+                wf.write(json.dumps(msg) + "\n")
+            if "method" not in msg:
+                continue
+            method = msg["method"]
+            if "id" not in msg:
+                continue
+            rid = msg["id"]
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": rid, "result": {"agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": True}}}})
+            elif method == "session/new":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {
+                        "sessionId": "oracle-session-1",
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "category": "model",
+                                "type": "select",
+                                "currentValue": "fixture-model",
+                                "options": [{"value": "fixture-model", "name": "Fixture Model"}]
+                            }
+                        ]
+                    }
+                })
+            elif method == "session/set_config_option":
+                send({"jsonrpc": "2.0", "id": rid, "result": {}})
+            elif method == "session/prompt":
+                prompts += 1
+                if mode == "normal":
+                    emit_update({"sessionUpdate": "session_info_update", "title": "Status Title"})
+                    emit_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "checking step 1"}})
+                    emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "final answer"}})
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 120, "outputTokens": 34}}})
+                elif mode == "recover_after_notes":
+                    if prompts == 1:
+                        # Flush final thought and correlated error together.
+                        t = {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "oracle-session-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "deep reasoning NOTE_CANARY_9876"}}}}
+                        e = {"jsonrpc": "2.0", "id": rid, "error": empty_err(True)}
+                        sys.stdout.write(json.dumps(t) + "\n" + json.dumps(e) + "\n")
+                        sys.stdout.flush()
+                    else:
+                        emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "recovered final answer"}})
+                        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 50, "outputTokens": 12}}})
+                elif mode == "empty_twice":
+                    emit_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "some reasoning notes"}})
+                    send({"jsonrpc": "2.0", "id": rid, "error": empty_err(True)})
+                elif mode == "empty_no_notes":
+                    send({"jsonrpc": "2.0", "id": rid, "error": empty_err(True)})
+                elif mode == "empty_after_partial_answer":
+                    emit_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thought before answer"}})
+                    emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial answer"}})
+                    send({"jsonrpc": "2.0", "id": rid, "error": empty_err(True)})
+                elif mode == "empty_non_retryable":
+                    emit_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "notes"}})
+                    send({"jsonrpc": "2.0", "id": rid, "error": empty_err(False)})
+                elif mode == "stop_max_tokens":
+                    emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "truncated text"}})
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "max_tokens"}})
+                elif mode == "reasoning_only_end_turn":
+                    emit_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "only thoughts"}})
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+                elif mode == "gated_silent":
+                    for _ in range(600):
+                        if gate_path and os.path.exists(gate_path):
+                            break
+                        time.sleep(0.05)
+                    emit_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "after silence"}})
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+                elif mode == "request_permission":
+                    # Drain buffered replies through stdin EOF even if teardown signals the child immediately.
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": "perm-wire-99",
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "oracle-session-1",
+                            "toolCall": {"toolCallId": "tc-1", "title": "Run shell"},
+                            "options": [
+                                {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                                {"optionId": "reject_once", "name": "Deny", "kind": "reject_once"}
+                            ]
+                        }
+                    })
+                    # The main loop records the reply and exits when the controller closes stdin.
+        """#.write(to: serverPy, atomically: true, encoding: .utf8)
+
+        let executable = root.appendingPathComponent("devin")
+        try installFixtureScript("""
         #!/bin/sh
         if [ "$1" = acp ] && [ "$2" = --help ]; then
             printf 'Run as an ACP server over stdio\\n'
             exit 0
         fi
-        printf '%s' "$$" > '\(root.appendingPathComponent("pid").path)'
-        i=0
-        while [ ! -f '\(go.path)' ] && [ $i -lt 600 ]; do
-            sleep 0.05
-            i=$((i + 1))
-        done
-        \(finish)
-        """
+        FAKE_ACP_MODE='\(mode)' FAKE_ACP_WIRE='\(wirePath)' FAKE_ACP_PID='\(pidPath)' FAKE_ACP_OBS_SESSIONS='\(obsSessionsPath)' FAKE_ACP_GATE='\(gatePath)' exec /usr/bin/python3 -u '\(serverPy.path)' "$@"
+        """, at: executable)
+        return executable
+    }
+
+    private func readRecordedJSONLines(at url: URL) throws -> [[String: Any]] {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        return text.split(separator: "\n").compactMap { line in
+            guard let data = String(line).data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
     }
 
     private func waitUntil(timeout: TimeInterval = 10, _ condition: @escaping () -> Bool) async throws {
@@ -823,44 +1043,6 @@ extension GrokBuildDevinProviderTests {
             }
             try await Task.sleep(for: .milliseconds(20))
         }
-    }
-
-    func testDevinImageFailureUsesACPAndRemovesPrivateDirectoryWithoutTextIntegration() async throws {
-        let host = FixtureDevinCLIHost()
-        let factoryEvents = FixtureEvents()
-        let provider = DevinCLIProvider(
-            host: host,
-            config: DevinAgentConfig(commandName: "fixture-devin", additionalPathHints: ["/fixture/bin"], includeRepoPromptMCPServer: true),
-            launchResolver: makeDevinResolver(environment: [:]),
-            headlessProviderFactory: { config, workspacePath in
-                XCTAssertEqual(config.commandName, "fixture-devin")
-                XCTAssertEqual(config.additionalPathHints, ["/fixture/bin"])
-                XCTAssertEqual(config.modelString, "fixture-model")
-                XCTAssertFalse(config.includeRepoPromptMCPServer)
-                let directory = workspacePath ?? ""
-                factoryEvents.append(directory)
-                XCTAssertEqual((try? FileManager.default.attributesOfItem(atPath: directory)[.posixPermissions]) as? Int, 0o700)
-                return DevinACPHeadlessAgentProvider(
-                    isDefaultModel: { $0 == "default" },
-                    config: config,
-                    workspacePath: workspacePath,
-                    providerFactory: { _ in RejectingImageACPProvider() },
-                    controllerFactory: { _, _, _ in throw FixtureProviderError.unexpectedController }
-                )
-            }
-        )
-        let attachment = OracleAttachment(payload: .image(.png, Data([1, 2, 3])), fileName: "fixture.png", title: "image")
-        do {
-            _ = try await provider.completeMessage(AIMessage(systemPrompt: "", conversationMessages: [.init(role: .user, content: "describe")], attachments: [attachment], temperature: nil, promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder, disabledPromptSections: []), model: .devinCustom(name: "raw-model"))
-            XCTFail("Expected ACP support refusal")
-        } catch {
-            XCTAssertEqual(error as? FixtureProviderError, .image)
-        }
-        await provider.dispose()
-        XCTAssertEqual(host.events.values, ["model"], "Image requests must not prepare text integration or launch a text process")
-        XCTAssertEqual(factoryEvents.values.count, 1)
-        let directory = try XCTUnwrap(factoryEvents.values.first)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: directory))
     }
 }
 
@@ -908,10 +1090,19 @@ private struct FixtureGrokOneShotHost: GrokBuildOneShotHost {
 
 private final class FixtureDevinCLIHost: DevinCLIHost {
     let events = FixtureEvents()
-    private let state = OSAllocatedUnfairLock(initialState: String?.none)
-    private let artifact = ACPLaunchCleanupArtifact(providerID: .devin, id: UUID(), kind: "fixture-integration")
-    var directory: String? {
-        state.withLock { $0 }
+    private let preserveSessionsDirectoryInEnvironment: Bool
+    private let state = OSAllocatedUnfairLock(initialState: (work: String?.none, sessions: String?.none))
+
+    init(preserveSessionsDirectoryInEnvironment: Bool = true) {
+        self.preserveSessionsDirectoryInEnvironment = preserveSessionsDirectoryInEnvironment
+    }
+
+    var lastWorkDirectory: String? {
+        state.withLock { $0.work }
+    }
+
+    var lastSessionsDirectory: String? {
+        state.withLock { $0.sessions }
     }
 
     func modelName(for _: AIModel) -> String? {
@@ -924,56 +1115,142 @@ private final class FixtureDevinCLIHost: DevinCLIHost {
         return modelName.caseInsensitiveCompare("default") == .orderedSame
     }
 
-    func prepareIsolatedIntegration(workingDirectory: String, sourceEnvironment _: [String: String]) throws -> (environment: [String: String], cleanupArtifact: ACPLaunchCleanupArtifact) {
-        events.append("prepare")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: workingDirectory))
-        state.withLock { $0 = workingDirectory }
-        return (["RPCE_INTEGRATION_SENTINEL": "prepared"], artifact)
+    func makeOracleProvider(
+        config: DevinAgentConfig,
+        launchResolver: DevinACPLaunchResolver,
+        sessionsDirectory: URL
+    ) -> DevinACPAgentProvider {
+        let sessionsPath = sessionsDirectory.standardizedFileURL.path
+        let preserve = preserveSessionsDirectoryInEnvironment
+        state.withLock { $0.sessions = sessionsPath }
+        return DevinACPAgentProvider(
+            config: config,
+            repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration(command: "/bin/false", args: []),
+            launchResolver: launchResolver,
+            isolateForeignMCPImports: true,
+            toolNames: ACPToolNameResolution(
+                isRepoPromptServerIdentifier: { _ in false },
+                canonicalRepoPromptToolName: { _ in nil },
+                isRepoPromptToolNameWithServerPrefix: { _ in false }
+            ),
+            permissionArguments: { mode in mode.map { ["--permission-mode", $0] } ?? [] },
+            prepareIntegration: { workingDirectory, _, _, _ in
+                self.state.withLock { $0.work = workingDirectory }
+                return DevinACPAgentProvider.PreparedIntegration(
+                    environment: preserve ? ["DEVIN_SESSIONS_DIR": sessionsPath] : [:],
+                    cleanupArtifact: ACPLaunchCleanupArtifact(providerID: .devin, id: UUID(), kind: "fixture-oracle")
+                )
+            },
+            cleanupIntegration: { _ in }
+        )
     }
 
-    func cleanupIntegration(artifact: ACPLaunchCleanupArtifact) {
-        events.append("cleanup")
-        XCTAssertEqual(artifact, self.artifact)
-        XCTAssertTrue(directory.map { FileManager.default.fileExists(atPath: $0) } == true, "Integration cleanup precedes request-directory removal")
-    }
-
-    func environmentFilter(explicitOverrides: [String: String]) -> CLIProcessConfiguration.EnvironmentFilter {
-        events.append("filter-factory")
-        return { [events] environment, overrides in
-            events.append("filter-run")
-            return environment.merging(explicitOverrides) { _, explicit in explicit }.merging(overrides) { _, runtime in runtime }
-        }
+    func makeOracleController(
+        provider: DevinACPAgentProvider,
+        request: ACPRunRequest,
+        context: ACPAgentSessionController.OracleRequestContext
+    ) throws -> ACPAgentSessionController {
+        try ACPAgentSessionController(
+            provider: provider,
+            runRequest: request,
+            host: FixtureOracleACPSessionHost(),
+            allowsProviderProcessLaunchForTesting: true,
+            oracleRequestContext: context
+        )
     }
 }
 
-private struct RejectingImageACPProvider: ACPAgentProvider {
-    var providerID: ACPProviderID {
-        .devin
+private struct FixtureOracleACPSessionHost: ACPAgentSessionHost {
+    var applicationVersion: String {
+        "test"
     }
 
-    func support(for _: ACPRunRequest) async throws -> ACPSupportResult {
-        throw FixtureProviderError.image
+    var repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration {
+        RepoPromptMCPServerConfiguration(command: "/bin/false", args: [])
     }
 
-    func makeLaunchConfiguration(for _: ACPRunRequest) throws -> ACPLaunchConfiguration {
-        throw FixtureProviderError.unexpectedController
+    var cursorAutoModelRaw: String {
+        "auto"
     }
 
-    func makeSessionConfiguration(for _: ACPRunRequest, mcpServer _: RepoPromptMCPServerConfiguration) throws -> ACPSessionConfiguration {
-        throw FixtureProviderError.unexpectedController
+    func preflightInjectedMCPServers(in _: ACPSessionConfiguration) throws {}
+    func preflightInjectedMCPServers(in _: ACPSessionConfiguration, environment _: [String: String]) throws {}
+    func mcpClientNameHint(for _: AgentProviderKind) -> String? {
+        nil
     }
 
-    func buildPromptBlocks(for _: AgentMessage, request _: ACPRunRequest) throws -> [[String: Any]] {
-        throw FixtureProviderError.unexpectedController
+    func displayName(for kind: AgentProviderKind) -> String {
+        kind.rawValue
     }
 
-    func normalizeSessionUpdate(_: [String: Any], sessionID _: String) -> [NormalizedAgentRuntimeEvent] {
-        []
+    func normalizedModelParameterSelections(_ selections: [ACPModelParameterSelection]) -> [ACPModelParameterSelection] {
+        selections
     }
 
-    func normalizeError(_ error: Error) -> Error {
-        error
+    func canonicalParameterModelRaw(_ raw: String, providerID _: ACPProviderID) -> String {
+        raw
     }
+
+    func parameterIdentityMatches(_: ACPModelParameterSelection, providerID _: ACPProviderID, baseModelRaw _: String, kind _: ACPModelParameterKind) -> Bool {
+        false
+    }
+
+    func recognizedDevinPermissionMode(_: String?) -> Bool {
+        true
+    }
+
+    func normalizedDevinPermissionMode(_ mode: String?) -> String? {
+        mode
+    }
+
+    func devinThinkingSelection(for _: String) -> ACPDevinThinkingSelection? {
+        nil
+    }
+
+    func grokDecomposition(raw _: String, options _: [AgentModelOption]) -> ACPGrokModelDecomposition? {
+        nil
+    }
+
+    func grokCompoundRaw(base: String, effort _: CodexReasoningEffort?) -> String {
+        base
+    }
+
+    func resolvedModelSnapshot(for _: ACPProviderID) -> ACPDiscoveredSessionModels? {
+        nil
+    }
+
+    func publishDiscoveredModels(_: ACPDiscoveredSessionModels, for _: ACPProviderID) {}
+
+    func filterEnvironment(_ environment: [String: String], launchConfiguration _: ACPLaunchConfiguration, kind _: AgentProviderKind) async -> [String: String] {
+        environment
+    }
+
+    func mergingCurrentCarrier(into environment: [String: String]) -> [String: String] {
+        environment
+    }
+
+    func registerExpectedAgentPID(_: pid_t, clientName _: String, runID _: UUID?) async {}
+    func clearExpectedAgentPID(_: pid_t, clientName _: String, runID _: UUID?) async {}
+    func finishControllerResources() async {}
+    func permissionIsAutoSelectable(optionID _: String?, providerID _: ACPProviderID) -> Bool {
+        false
+    }
+
+    func permissionOneTimeAllow(options _: [(optionID: String, kind: String)], providerID _: ACPProviderID) -> String? {
+        nil
+    }
+
+    func permissionOneTimeReject(options: [(optionID: String, kind: String)]) -> String? {
+        options.first { $0.kind == "reject_once" }?.optionID
+    }
+
+    #if DEBUG
+        func diagnosticErrorKind(_: Error) -> String {
+            "other"
+        }
+
+        func recordRunRoutingEvent(runID _: UUID, event _: String, fields _: [String: String]) async {}
+    #endif
 }
 
 private func makeGrokResolver(environment: [String: String]) -> GrokBuildACPLaunchResolver {
@@ -992,20 +1269,6 @@ private func makeDevinResolver(environment: [String: String]) -> DevinACPLaunchR
         environmentFilter: { environment, overrides in environment.merging(overrides) { _, runtime in runtime } },
         failureRecorder: { _, _ in XCTFail("Synthetic Devin resolution should succeed") }
     )
-}
-
-/// Reports a fixed start, then 601.6 s later for every later read, so elapsed time is exact.
-private final class FixedElapsedClock: Sendable {
-    private let start = ContinuousClock.now
-    private let reads = OSAllocatedUnfairLock(initialState: 0)
-
-    func now() -> ContinuousClock.Instant {
-        let read = reads.withLock { count in
-            defer { count += 1 }
-            return count
-        }
-        return read == 0 ? start : start.advanced(by: .milliseconds(601_600))
-    }
 }
 
 private func installFixtureScript(_ script: String, at executable: URL) throws {

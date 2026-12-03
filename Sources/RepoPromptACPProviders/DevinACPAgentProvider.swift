@@ -196,8 +196,7 @@ package struct DevinACPAgentProvider: ACPAgentProvider {
         return ACPSessionPreservingPromptFailure(userMessage: Self.emptyResponseUserMessage)
     }
 
-    /// The exact `EmptyResponse` error data shape, shared with the one-shot `devin -p` path.
-    static func isRetryableEmptyResponse(errorData data: [String: Any]) -> Bool {
+    private static func isRetryableEmptyResponse(errorData data: [String: Any]) -> Bool {
         guard data["cognition.ai/errorKind"] as? String == "empty_response",
               // A JSON boolean only: Foundation also bridges the number `1` to `true`.
               let retryable = data["cognition.ai/retryable"] as? NSNumber,

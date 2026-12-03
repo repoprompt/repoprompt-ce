@@ -6,6 +6,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 import RepoPromptHTTPProviders
+import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptShared
 import SwiftAnthropic
@@ -297,15 +298,15 @@ final class OracleImageSerializationTests: XCTestCase {
 
     func testACPCLIAdaptersPreserveTransientImages() {
         let message = makeMessage()
-        let devin = DevinCLIProvider.test_makeImageAgentMessage(from: message)
+        let devin = DevinCLIProvider.test_makeAgentMessage(from: message)
 
         XCTAssertEqual(devin.attachments, message.attachments)
     }
 
     func testDevinACPPromptBlocksCarryTransientImages() throws {
-        let message = DevinCLIProvider.test_makeImageAgentMessage(from: makeMessage())
+        let message = DevinCLIProvider.test_makeAgentMessage(from: makeMessage())
         let provider = DevinACPAgentProvider(
-            config: DevinCLIProvider().test_makeImageHeadlessConfig(modelName: nil)
+            config: DevinCLIProvider().test_makeOracleConfig(modelName: nil)
         )
         let blocks = try provider.buildPromptBlocks(
             for: message,
@@ -323,6 +324,119 @@ final class OracleImageSerializationTests: XCTestCase {
         XCTAssertEqual(imageBlock["type"] as? String, "image")
         XCTAssertEqual(imageBlock["mimeType"] as? String, "image/png")
         XCTAssertEqual(imageBlock["data"] as? String, "AQID")
+    }
+
+    func testDevinOracleAppCompositionIsolatesSessionsDirectoryAndCleansUpOwnedRoot() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DevinOracleACPEnv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let nativeSessions = root.appendingPathComponent("native-sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: nativeSessions, withIntermediateDirectories: true)
+        let nativeSentinel = nativeSessions.appendingPathComponent("sentinel.db")
+        try "keep".write(to: nativeSentinel, atomically: true, encoding: .utf8)
+
+        let serverPy = root.appendingPathComponent("server.py")
+        let observedPath = root.appendingPathComponent("observed.json").path
+        try #"""
+        import json, os, sys
+        obs = {
+            "cwd": os.getcwd(),
+            "sessions_dir": os.environ.get("DEVIN_SESSIONS_DIR", ""),
+            "xdg_config": os.environ.get("XDG_CONFIG_HOME", "")
+        }
+        with open(os.environ["OBS_JSON"], "w") as f:
+            json.dump(obs, f)
+        if obs["sessions_dir"]:
+            os.makedirs(obs["sessions_dir"], exist_ok=True)
+            with open(os.path.join(obs["sessions_dir"], "fake.db"), "w") as f:
+                f.write("db")
+        for line in sys.stdin:
+            line = line.strip()
+            if not line: continue
+            msg = json.loads(line)
+            if "id" not in msg or "method" not in msg: continue
+            m = msg["method"]
+            if m == "initialize":
+                res = {"agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": True}}}
+            elif m == "session/new":
+                res = {"sessionId": "app-env-session"}
+            elif m == "session/prompt":
+                sys.stdout.write(json.dumps({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "app-env-session", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "isolated ok"}}}
+                }) + "\n")
+                sys.stdout.flush()
+                res = {"stopReason": "end_turn"}
+            else:
+                res = {}
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+            sys.stdout.flush()
+        """#.write(to: serverPy, atomically: true, encoding: .utf8)
+
+        let executable = root.appendingPathComponent("devin")
+        try """
+        #!/bin/sh
+        if [ "$1" = acp ] && [ "$2" = --help ]; then
+            printf 'Run as an ACP server over stdio\\n'
+            exit 0
+        fi
+        OBS_JSON='\(observedPath)' exec /usr/bin/python3 -u '\(serverPy.path)'
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+
+        let resolver = DevinACPLaunchResolver(
+            launchEnvironmentProvider: { _ in
+                .init(environment: [
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": root.path,
+                    "DEVIN_SESSIONS_DIR": nativeSessions.path
+                ])
+            },
+            supplementalPathProvider: { $0 },
+            environmentFilter: { environment, overrides in
+                environment.merging(overrides) { _, runtime in runtime }
+            },
+            failureRecorder: { _, _ in XCTFail("Resolver must succeed") }
+        )
+
+        let provider = DevinCLIProvider(
+            config: DevinAgentConfig(commandName: executable.path, additionalPathHints: [], includeRepoPromptMCPServer: false),
+            launchResolver: resolver
+        )
+
+        let completion = try await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+            try await provider.completeMessage(
+                AIMessage(systemPrompt: "", userMessage: "check isolation"),
+                model: .devinCustom(name: "default")
+            )
+        }
+        await provider.dispose()
+
+        XCTAssertEqual(completion.text, "isolated ok")
+        let data = try Data(contentsOf: URL(fileURLWithPath: observedPath))
+        let observed = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: String])
+        let sessionsDir = try XCTUnwrap(observed["sessions_dir"])
+        let workDir = try XCTUnwrap(observed["cwd"])
+        XCTAssertFalse(sessionsDir.isEmpty)
+        XCTAssertNotEqual(sessionsDir, nativeSessions.path, "Owned DEVIN_SESSIONS_DIR must override ambient value")
+        XCTAssertNotEqual(sessionsDir, workDir, "Sessions store must be separate from work directory")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessionsDir), "Owned sessions directory must be removed after completion")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir), "Owned work directory must be removed after completion")
+        XCTAssertEqual(try String(contentsOf: nativeSentinel, encoding: .utf8), "keep", "Native Devin storage must stay untouched")
+    }
+
+    @MainActor
+    func testDevinDefaultLivenessHeartbeatIntervalFitsWithinInteractivePostContentGrace() {
+        let postContentGrace = OracleViewModel.postContentGrace
+        XCTAssertGreaterThan(DevinCLIProvider.defaultLivenessHeartbeatInterval, 0)
+        XCTAssertLessThan(
+            DevinCLIProvider.defaultLivenessHeartbeatInterval,
+            postContentGrace,
+            "Devin ACP heartbeats must tick faster than interactive postContentGrace so mid-answer pauses do not fire interactiveWatchdogFinalization"
+        )
     }
 
     func testCodexStagesTransientImagesWithOwnerOnlyPermissionsAndCleansUp() async throws {

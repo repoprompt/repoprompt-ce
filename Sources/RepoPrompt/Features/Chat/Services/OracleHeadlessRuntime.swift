@@ -126,6 +126,17 @@ final class OracleHeadlessRuntime {
                             streamEndDiagnostics = diagnostics
                             continue
                         }
+                        if chunk.isTransportActivity,
+                           chunk.text.isEmpty,
+                           chunk.reasoning?.isEmpty ?? true,
+                           chunk.tokens.promptTokens == nil,
+                           chunk.tokens.completionTokens == nil,
+                           chunk.tokens.cost == nil,
+                           chunk.cleanupHandle == nil,
+                           chunk.terminalOutcome == nil
+                        {
+                            continue
+                        }
                         accumulatedText += chunk.text
                         if let reasoning = chunk.reasoning, !reasoning.isEmpty {
                             accumulatedReasoning += reasoning
