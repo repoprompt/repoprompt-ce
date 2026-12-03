@@ -220,7 +220,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 }
                 for (keepScope, disableOversight) in [(false, false), (false, true), (true, true)] {
                     let beforeActivation = await testConnection.notificationCount()
-                    let expected = try XCTUnwrap(window.agentModeViewModel.agentSessionLinkBootstrapState(for: endpoint))
+                    let expected = try XCTUnwrap(window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                     let enabled = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { true })
                     XCTAssertTrue(enabled)
                     let afterActivation = await testConnection.notificationCount()
@@ -343,7 +343,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     _ = try grantScope()
                 }
             } else if surfaceTransition == .activation {
-                let state = try XCTUnwrap(window.agentModeViewModel.agentSessionLinkBootstrapState(for: endpoint))
+                let state = try XCTUnwrap(window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 XCTAssertTrue(window.agentModeViewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: state))
             } else {
                 await manager.debugSetSessionLinkCatalogEndpointsForTesting(anyActive: [endpoint], outbound: outbound ? [endpoint] : [])

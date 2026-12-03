@@ -277,7 +277,7 @@ class WindowState: ObservableObject {
             guard oldValue != isClosing else { return }
             // Exact candidate lookup excludes this window only after the flag changes.
             AgentSessionLinkCandidateReadinessSignal.didChange()
-            if !isPreparedSessionOwner { WindowStatesManager.shared.schedulePreparedOversightCleanup() }
+            WindowStatesManager.shared.schedulePreparedOversightCleanup()
         }
     }
 
@@ -602,7 +602,7 @@ class WindowState: ObservableObject {
             AgentSessionLinkRuntimeBridge.shared.noteOversightWindowClosing(windowID: windowID)
         }
         isClosing = true
-        if !manager.isTerminating, !isPreparedSessionOwner, preservingOversightIntent, !isRequestingWorkspaceDeletionClose,
+        if !manager.isTerminating, preservingOversightIntent, !isRequestingWorkspaceDeletionClose,
            let host = agentModeViewModel.detachExecutionForWindowClose()
         {
             detachedAgentExecutionAtClose = (host, workspaceManager.agentSwitchSessionProvider)
@@ -611,7 +611,7 @@ class WindowState: ObservableObject {
         }
         failUnstartedCommandsForWindowClose()
 
-        if !manager.isTerminating, !isPreparedSessionOwner {
+        if !manager.isTerminating {
             manager.markWindowAsExplicitlyClosing(windowID: windowID)
         }
         // Close-triggered initialization completion must never dispatch a pending restore.
@@ -632,7 +632,7 @@ class WindowState: ObservableObject {
         pendingFocusSideEffectsTask = nil
         detachTitlebarAccessoryControllers(from: nsWindow)
         clearTitlebarAccessoryRequestsForClose()
-        if !isPreparedSessionOwner { apiSettingsViewModel.prepareForWindowClose() }
+        apiSettingsViewModel.prepareForWindowClose()
         promptManager.cancelInitialModelRefreshForWindowClose()
         contextBuilderAgentViewModel.prepareForWindowClose()
         workspaceManager.prepareForWindowClose()
@@ -790,10 +790,6 @@ class WindowState: ObservableObject {
         }
 
     #endif
-
-    /// Compatibility for visible-presentation lifetime callers pending their census cleanup.
-    /// All WindowStates are now presenters; saved execution never constructs one.
-    let isPreparedSessionOwner = false
 
     private init(
         contextBuilderProviderFactory: ContextBuilderAgentViewModel.ProviderFactory?,
@@ -2439,7 +2435,7 @@ class WindowState: ObservableObject {
             return .tabUnavailable
         }
 
-        let visitRegistry = workspaceLink || workspaceManager.isSessionRuntimeProjection ? nil : agentModeViewModel.preparedSessionRuntimes
+        let visitRegistry = workspaceLink ? nil : agentModeViewModel.preparedSessionRuntimes
         let visitSessionID = sessionID ?? workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID)
         let visitIntent = existingVisitIntent ?? visitSessionID.flatMap { visitRegistry?.beginRuntimeVisitIntent($0) }
         func visitIsCurrent() -> Bool {

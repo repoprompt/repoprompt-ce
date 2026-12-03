@@ -71,7 +71,7 @@ enum CommandCenterConversationHost {
             return .unavailable("Command Center is disabled or the application is closing.")
         }
         let census = AgentSessionCarrierResolver.capture(
-            windows: manager.sessionRuntimeWindows, sessionIDs: [row.sessionID], includeRuntimeOwners: true
+            windows: manager.allWindows, sessionIDs: [row.sessionID], includeRuntimeOwners: true
         )
         guard !census.ambiguousSessionIDs.contains(row.sessionID), !census.replicatedSessionIDs.contains(row.sessionID) else {
             return .unavailable("This session has ambiguous owners. Open its workspace to resolve the duplicate.")
@@ -106,7 +106,7 @@ enum CommandCenterConversationHost {
             // A live owner may have appeared while disk I/O was suspended. Never show a saved
             // frame in place of its newer canonical state or silently select an ambiguous owner.
             let census = AgentSessionCarrierResolver.capture(
-                windows: WindowStatesManager.shared.sessionRuntimeWindows,
+                windows: WindowStatesManager.shared.allWindows,
                 sessionIDs: [row.sessionID], includeRuntimeOwners: true
             )
             guard !census.ambiguousSessionIDs.contains(row.sessionID), !census.replicatedSessionIDs.contains(row.sessionID) else {
@@ -121,7 +121,7 @@ enum CommandCenterConversationHost {
             return .saved(session, isCurrent: {
                 let manager = WindowStatesManager.shared
                 let current = AgentSessionCarrierResolver.capture(
-                    windows: manager.sessionRuntimeWindows, sessionIDs: [row.sessionID], includeRuntimeOwners: true
+                    windows: manager.allWindows, sessionIDs: [row.sessionID], includeRuntimeOwners: true
                 )
                 return !manager.hasPreparedRuntime(row.sessionID)
                     && current.uniqueRuntimeOwners[row.sessionID] == nil

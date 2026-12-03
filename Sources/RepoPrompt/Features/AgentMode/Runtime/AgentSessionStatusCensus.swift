@@ -62,7 +62,7 @@ final class AgentSessionStatusCensus {
         let manager = WindowStatesManager.shared
         return AgentSessionStatusCensus(capture: {
             guard !manager.isTerminating else { return [] }
-            let candidates = manager.sessionRuntimeWindows.filter {
+            let candidates = manager.allWindows.filter {
                 !$0.isClosing && manager.modelRoutingWindow(withID: $0.windowID) === $0
             }.flatMap { window in
                 let vm = window.agentModeViewModel

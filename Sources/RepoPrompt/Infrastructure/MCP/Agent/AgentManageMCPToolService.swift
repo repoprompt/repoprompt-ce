@@ -378,7 +378,7 @@ struct AgentManageMCPToolService {
         var stoppedEarly = clock.now >= deadline || Task.isCancelled
         if !stoppedEarly, action == "delete" {
             // Keep the admitted physical owners even if unlink's commit observer closes one.
-            let runtimeOwners = WindowStatesManager.shared.sessionRuntimeWindows
+            let runtimeOwners = WindowStatesManager.shared.allWindows
             let physicalOwners = Set(visibleWindows.map(ObjectIdentifier.init))
             let workspaceFileURL = workspace.isEphemeral ? nil : window.workspaceManager.workspaceFileURL(for: workspace)
             let result = try await data.deleteOwnedSubagents(

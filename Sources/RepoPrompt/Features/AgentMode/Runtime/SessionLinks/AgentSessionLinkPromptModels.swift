@@ -67,8 +67,3 @@ struct AgentSessionLinkPromptContext: Equatable {
         self.passiveNotices = passiveNotices
     }
 }
-
-extension AgentModeViewModel {
-    typealias ProviderInputRouteReadiness = AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
-    typealias ProviderInputRouteWait = AgentSessionLinkExecutionRuntime.ProviderInputRouteWait
-}

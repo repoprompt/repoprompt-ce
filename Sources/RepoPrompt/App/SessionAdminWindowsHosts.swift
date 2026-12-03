@@ -12,7 +12,7 @@ enum SessionAdminWindows {
     /// Carrier metadata can veto inconsistent identities, but cannot select or manufacture a writer.
     static func requireConsistentCarriers(sessionID: UUID, expectedWorkspaceID: UUID?) throws {
         let carriers = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [sessionID]
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID]
         )
         guard !carriers.ambiguousSessionIDs.contains(sessionID) else {
             throw SessionAdminHostError.refused(code: "target_ambiguous", detail: "Conflicting target identities prevent mutation.", nextCall: nil)
@@ -55,7 +55,7 @@ enum SessionAdminWindows {
 
     static func runtimeOwner(for sessionID: UUID) -> AgentSessionCarrierResolver.RuntimeOwner? {
         AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
         ).uniqueRuntimeOwners[sessionID]
     }
 
@@ -66,7 +66,7 @@ enum SessionAdminWindows {
 
     static func owningViewModel(for sessionID: UUID) -> AgentModeViewModel? {
         let capture = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [sessionID], includeRuntimeOwners: true
         )
         guard !capture.ambiguousSessionIDs.contains(sessionID),
               capture.runtimeWriterRejections[sessionID] == nil else { return nil }

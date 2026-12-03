@@ -1250,7 +1250,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     var providerText: String?
                     vm.test_providerSwitchStart = { _, user, _ in providerText = user }
                     vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("warning.json") }
-                    let preparation: AgentModeViewModel.ProviderSwitchSendPreparation?
+                    let preparation: AgentProviderSwitchSendPreparation?
                     if switching {
                         guard case let .success(value) = await vm.linkExecutionRuntime.providerSwitchSendAdmission(session: session, input: "unattended task", taggedFiles: [attachment])
                         else { return XCTFail("Unattended attachment failure must not block switch admission") }
@@ -5551,7 +5551,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             fixture.sourceSession.pendingHandoff = try .init(payload: switchCarrier(padding: padding), createdAt: Date(), sourceItemID: fixture.sourceSession.items.last?.id, providerSwitchDelivery: .ready)
         }
 
-        private func switchPreparation(_ fixture: Fixture) async throws -> AgentModeViewModel.ProviderSwitchSendPreparation {
+        private func switchPreparation(_ fixture: Fixture) async throws -> AgentProviderSwitchSendPreparation {
             let outcome = await fixture.viewModel.linkExecutionRuntime.providerSwitchSendAdmission(session: fixture.sourceSession, input: "ordinary input")
             guard case let .success(preparation) = outcome else { throw CancellationError() }
             return try XCTUnwrap(preparation)

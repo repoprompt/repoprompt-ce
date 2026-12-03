@@ -35,14 +35,6 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         self
     }
 
-    func addingPreparedRuntimeCarriers(
-        to original: AgentSessionCarrierResolver.Snapshot, sessionIDs _: Set<UUID>?, windowIDs _: Set<Int>
-    ) -> AgentSessionCarrierResolver.Snapshot {
-        // Compatibility for the remaining presentation census. An independent host is never
-        // turned into a synthetic WindowState carrier or a candidate writer by that census.
-        original
-    }
-
     static let agentHostRecoveryWarningPrefix = "agent-host-recovery:"
 
     func reportRetainedAgentHostDrain(_ drain: AgentSessionHostDrainRuntime) {
@@ -177,7 +169,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             copy.delegationScopeID = writer.session.delegationScopeID
             return copy
         }
-        for window in sessionRuntimeWindows where window.workspaceManager.activeWorkspaceID == writer.identity.workspaceID {
+        for window in allWindows where window.workspaceManager.activeWorkspaceID == writer.identity.workspaceID {
             let vm = window.agentModeViewModel
             if let entry = vm.ownerValidatedSessionIndex[id], entry.tabID == writer.session.tabID {
                 vm.sessionIndexStore.applyLocalUpsert(projected(entry))
@@ -506,7 +498,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         #endif
         guard !isTerminating else { return [] }
         var candidates = independentLinkCandidates(includeLocation: includeLocation)
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             guard modelRoutingWindow(withID: window.windowID) === window else { continue }
             candidates.append(
                 contentsOf: window.agentModeViewModel.agentSessionLinkCandidates(isWindowClosing: false, includeLocation: includeLocation)
@@ -517,7 +509,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     func agentSessionLinkPublishCreatorNames(_ names: [UUID: String]) {
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkPublishCreatorNames(names)
         }
     }
@@ -557,7 +549,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                 result[sessionID, default: []].append(candidate)
             }
         }
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             guard modelRoutingWindow(withID: window.windowID) === window else { continue }
             let local = window.agentModeViewModel.agentSessionLinkCandidates(
                 forSessionIDs: sessionIDs, includeLocation: includeLocation
@@ -587,7 +579,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
             return runtime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
         }
         guard !isTerminating, let window = modelRoutingWindow(withID: candidate.windowID), !window.isClosing else { return nil }
-        return window.agentModeViewModel.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
+        return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkRunFacts(for: candidate, capturedStatus: capturedStatus)
     }
 
     func agentSessionLinkObservationSnapshot(
@@ -646,7 +638,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID) {
         guard !isTerminating else { return }
         schedulePreparedOversightCleanup()
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkForgetDeletedSubagent(sessionID)
         }
     }
@@ -1129,7 +1121,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         guard !isTerminating else { return nil }
         if let runtime = independentLinkRuntime(for: endpoint) { return runtime.agentSessionLinkBootstrapState(for: endpoint) }
         guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return nil }
-        return window.agentModeViewModel.agentSessionLinkBootstrapState(for: endpoint)
+        return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)
     }
 
     func agentSessionLinkBootstrapRefusal(
@@ -1138,7 +1130,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         guard !isTerminating else { return .terminating }
         if let runtime = independentLinkRuntime(for: endpoint) { return runtime.agentSessionLinkBootstrapRefusal(for: endpoint) }
         guard let window = modelRoutingWindow(withID: endpoint.windowID), !window.isClosing else { return .notLoaded }
-        return window.agentModeViewModel.agentSessionLinkBootstrapRefusal(for: endpoint)
+        return window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkBootstrapRefusal(for: endpoint)
     }
 
     func agentSessionLinkActivateOverseer(
@@ -1273,7 +1265,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor] {
         guard !isTerminating else { return [] }
         var descriptors: [AgentSessionLinkComposeTabDescriptor] = []
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             descriptors.append(contentsOf: window.agentModeViewModel.agentSessionLinkComposeTabDescriptors())
         }
         return descriptors
@@ -1299,7 +1291,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// background; nothing is selected, focused, or activated.
     func agentSessionLinkRequestRestorationHydration(sessionIDs: Set<UUID>) {
         guard !isTerminating, !sessionIDs.isEmpty else { return }
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkRequestRestorationHydration(sessionIDs: sessionIDs)
         }
     }
@@ -1313,7 +1305,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ presentation: AgentSessionOversightPersistencePresentation
     ) {
         guard !isTerminating else { return }
-        for window in sessionRuntimeWindows where !window.isClosing {
+        for window in allWindows where !window.isClosing {
             window.agentModeViewModel.agentSessionLinkApplyPersistencePresentation(presentation)
         }
     }
@@ -1323,7 +1315,6 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// Attaches the process-wide bridge to this manager. Idempotent; safe to call on every window
     /// registration.
     func attachAgentSessionLinkBridge() {
-        AgentSessionCarrierResolver.preparedSessionRuntimes = preparedSessionRuntimes
         AgentSessionLinkRuntimeBridge.shared.attach(host: self)
     }
 

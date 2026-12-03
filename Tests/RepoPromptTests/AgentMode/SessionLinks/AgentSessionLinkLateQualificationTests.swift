@@ -272,7 +272,7 @@ import XCTest
                     XCTAssertNotNil(prior.returnedCatalog?[MCPWindowToolName.becomeOverseer])
                     let before = await manager.hasCurrentReturnedTool(AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition, routeToken: route, projectionRevision: prior.projectionRevision)
                     XCTAssertTrue(before)
-                    XCTAssertNotNil(vm.agentSessionLinkBootstrapState(for: endpoint))
+                    XCTAssertNotNil(vm.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                     let registry = AgentSessionDeletionRegistry.shared
                     let oldCommit = registry.commitObserver
                     let oldChange = registry.changeObserver
@@ -304,7 +304,7 @@ import XCTest
                     }
                     do {
                         XCTAssertTrue(registry.isPermanentlyDeleted(sessionID: endpoint.sessionID))
-                        XCTAssertNil(vm.agentSessionLinkBootstrapState(for: endpoint))
+                        XCTAssertNil(vm.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                         let currentInputs = await manager.debugCurrentRunCatalogOfferInputs(for: runID)
                         let retained = await manager.hasCurrentReturnedTool(AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition, routeToken: route, projectionRevision: prior.projectionRevision)
                         // Sample the independent physical fence before a fresh list can replace

@@ -841,7 +841,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             bridge.attach(host: host)
             defer { host.attachAgentSessionLinkBridge() }
             if activated {
-                let expected = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+                let expected = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 let enabled = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { true })
                 XCTAssertTrue(enabled)
                 XCTAssertNotNil(viewModel.ui.statusPills.snapshot.monitor.overseerBootstrapState?.activation)
@@ -907,7 +907,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                     seedIDs.append(sessionID)
                 }
                 let endpoint = try XCTUnwrap(host.agentSessionLinkCandidates().first { $0.sessionID == seedIDs[0] }).domainEndpoint
-                let expected = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+                let expected = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 let authority = DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
                     runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
                 ))
@@ -924,7 +924,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 invalidated.sessionIDs.removeAll()
                 let enabled = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { true })
                 XCTAssertFalse(enabled, "a lagging dashboard cannot opt in an already linked incarnation")
-                XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint)?.activation)
+                XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)?.activation)
                 XCTAssertTrue(invalidated.sessionIDs.isEmpty)
             }
         }
@@ -950,7 +950,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             ))
             let invalidated = AdvertisementRecorder()
             let bridge = AgentSessionLinkRuntimeBridge(authority: authority, host: host, toolAdvertisementInvalidator: { await invalidated.record($0) })
-            let expected = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+            let expected = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
             let disabled = await bridge.enableOverseerFromToolbar(endpoint: endpoint, expected: expected, isEnabled: { false })
             XCTAssertFalse(disabled)
             XCTAssertNil(session.oversight.overseerActivation)
@@ -1054,7 +1054,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 await bridge.test_auditObserverEligibility()
                 await bridge.test_settleLaunchReconciliation()
                 await viewModel.mcpDeactivateControlContext(sessionID: creatorID, cleanupSessionStore: true)
-                let returned = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+                let returned = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 XCTAssertNil(returned.activation, "real role release cannot restore an old opt-in")
             }
             let optIn: @MainActor () async throws -> AgentSessionOverseerActivation = {
@@ -1294,7 +1294,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                     await self.installDeniedRoleControlFixture(on: creator, sessionID: creatorID)
                     XCTAssertNil(creator.oversight.overseerActivation)
                     await viewModel.mcpDeactivateControlContext(sessionID: creatorID, cleanupSessionStore: true)
-                    XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint)?.activation)
+                    XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)?.activation)
                     let mutationParked = XCTestExpectation(description: "exact entry owner paused before cap release")
                     let mutatedPair = try XCTUnwrap(inserting ? otherPair : firstPair)
                     bridge.test_afterActivationBackedEstablishmentMutation = { pair, inserted in
@@ -1450,13 +1450,13 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 XCTAssertNotNil(creator.oversight.overseerActivation)
                 await self.installDeniedRoleControlFixture(on: creator, sessionID: creatorID)
                 XCTAssertNil(creator.oversight.overseerActivation)
-                XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+                XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 await bridge.test_auditObserverEligibility()
                 await bridge.test_settleLaunchReconciliation()
                 let duringControl = await authority.hasActiveLink(endpoint: endpoint)
                 XCTAssertTrue(duringControl, "the pending A grant is not yet in the completed-observer audit set")
                 await viewModel.mcpDeactivateControlContext(sessionID: creatorID, cleanupSessionStore: true)
-                let ordinaryAgain = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+                let ordinaryAgain = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
                 XCTAssertNil(ordinaryAgain.activation, "real control release must not restore opt-in")
                 await bridge.test_auditObserverEligibility()
                 await bridge.test_settleLaunchReconciliation()
@@ -1598,15 +1598,15 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             guard case let .created(sessionID, tabID, _) = outcome else { return XCTFail("seed must save") }
             let session = try XCTUnwrap(viewModel.sessions[tabID])
             let endpoint = try XCTUnwrap(host.agentSessionLinkCandidates().first { $0.sessionID == sessionID }).domainEndpoint
-            XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint), "lane-created sessions are excluded")
+            XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint), "lane-created sessions are excluded")
             // Model an ordinary user-created session using the owning real memory/binding fixture.
             session.createdByOverseerSessionID = nil
-            let initial = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+            let initial = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
             XCTAssertTrue(viewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: initial))
             let activation = try XCTUnwrap(session.oversight.overseerActivation)
             session.oversight.retirePeriodicScheduling()
             session.selectedAgent = .codexExec
-            XCTAssertEqual(viewModel.agentSessionLinkBootstrapState(for: endpoint)?.activation, activation, "controller/provider repair is not a binding change")
+            XCTAssertEqual(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint)?.activation, activation, "controller/provider repair is not a binding change")
             XCTAssertFalse(viewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: initial), "stale pre-activation state cannot activate twice")
             let staleEndpoint = DomainAgentSessionLinkEndpointIdentity(
                 windowID: endpoint.windowID, workspaceID: endpoint.workspaceID,
@@ -1617,7 +1617,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let staleActivation = AgentSessionOverseerActivation(endpoint: staleEndpoint, token: UUID())
             session.oversight.overseerActivation = staleActivation
             for _ in 0 ..< 2 {
-                XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint), "stale activation cannot qualify for this binding")
+                XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint), "stale activation cannot qualify for this binding")
                 XCTAssertEqual(session.oversight.overseerActivation, staleActivation, "bootstrap reads must not retire stored state")
                 XCTAssertNil(host.agentSessionLinkBootstrapState(for: endpoint), "catalog forwarding must refuse stale activation")
                 XCTAssertEqual(session.oversight.overseerActivation, staleActivation, "catalog reads must not retire stored state")
@@ -1631,7 +1631,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
                 default: XCTFail("uncovered exclusion")
                 }
                 XCTAssertNil(session.oversight.overseerActivation, exclusion)
-                XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint), exclusion)
+                XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint), exclusion)
                 session.isMCPOriginated = false
                 session.parentSessionID = nil
                 session.createdByOverseerSessionID = nil
@@ -1644,10 +1644,10 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             XCTAssertEqual(session.mcpControlContext?.taskLabelKind, .explore)
             XCTAssertFalse(session.isMCPOriginated, "exercise control ownership, not the origin hook")
             XCTAssertNil(session.oversight.overseerActivation, "production denied-role attachment consumes activation")
-            XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+            XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
             await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
             XCTAssertNil(session.mcpControlContext)
-            let returnedToDirect = try XCTUnwrap(viewModel.agentSessionLinkBootstrapState(for: endpoint))
+            let returnedToDirect = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint))
             XCTAssertNil(returnedToDirect.activation, "production role release must not resurrect the old opt-in")
             XCTAssertTrue(viewModel.agentSessionLinkActivateOverseer(for: endpoint, expected: returnedToDirect), "direct requires a fresh opt-in")
             let retiredBeforeRebind = retired.sessionIDs.count
@@ -1655,7 +1655,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             XCTAssertNil(session.oversight.overseerActivation, "rebind consumes activation immediately")
             XCTAssertEqual(retired.sessionIDs.count, retiredBeforeRebind + 1)
             XCTAssertTrue(retired.sessionIDs.allSatisfy { $0 == sessionID }, "retirement names only this session")
-            XCTAssertNil(viewModel.agentSessionLinkBootstrapState(for: endpoint), "suspended binding is ineligible")
+            XCTAssertNil(viewModel.linkExecutionRuntime.agentSessionLinkBootstrapState(for: endpoint), "suspended binding is ineligible")
             let restarted = AgentTabSession(tabID: tabID)
             XCTAssertNil(restarted.oversight.overseerActivation, "new object/restart never restores activation")
         }
