@@ -5,12 +5,6 @@ import RepoPromptFoundation
 import RepoPromptShared
 import RepoPromptWorkspaceContext
 
-enum OracleSendOrigin: String {
-    case askOracle
-    case oracleSend
-    case compatibility
-}
-
 #if DEBUG
     struct OracleReviewPackagingContentFingerprint: Equatable {
         enum State: String {
@@ -124,7 +118,7 @@ enum OracleSendOrigin: String {
 
         @MainActor
         static func makeTraceContext(
-            tabContext: OracleViewModel.OracleSendTabContext?,
+            tabContext: OracleSendTabContext?,
             observer: OracleReviewPackagingTraceContext.Observer?
         ) -> OracleReviewPackagingTraceContext? {
             guard let tabContext, let observer else { return nil }

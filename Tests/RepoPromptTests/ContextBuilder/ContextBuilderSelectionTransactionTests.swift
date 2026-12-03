@@ -1777,7 +1777,7 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         )
 
         let stabilized = await fixture.window.mcpServer.stabilizedVirtualContext(for: context)
-        let packaging = OracleViewModel.OracleSendPackagingContext(
+        let packaging = OracleSendPackagingContext(
             sourceTabID: stabilized.tabID,
             sourceWorkspaceID: stabilized.workspaceID,
             sourceSelectionRevision: stabilized.selectionRevision,

@@ -125,7 +125,7 @@ import XCTest
             await manager.debugRemoveConnection(id)
         }
 
-        func testTerminationRevokesApprovalLivenessBeforeTransportCloseCompletes() async {
+        func testTerminationRevokesApprovalAndOracleHistoryBeforeTransportCloseCompletes() async throws {
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
             let id = UUID()
             let gate = RemovalGate()
@@ -140,6 +140,26 @@ import XCTest
             let initiallyLive = await manager.isConnectionLiveForApproval(id)
             XCTAssertTrue(initiallyLive)
 
+            let workspace = WorkspaceModel(name: "Revoked Oracle", repoPaths: [])
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let history = OracleConversationHistory(workspace: workspace, data: ChatDataService(workspaceStorageDirectory: directory), tabID: UUID(), sessionID: nil, runID: nil)
+            let chat = ChatSession(workspaceID: workspace.id, composeTabID: history.tabID)
+            let ticket = try OracleHistoryAdmission.shared.capture(workspaceID: workspace.id)
+            let publishGate = RemovalGate()
+            let staged = expectation(description: "Oracle history staged before its final caller check")
+            var validations = 0
+            let write = Task {
+                try await history.save(chat, ticket: ticket) {
+                    validations += 1
+                    if validations == 2 {
+                        staged.fulfill()
+                        await publishGate.wait()
+                    }
+                    guard await manager.isConnectionLiveForApproval(id) else { throw MCPFileToolAuthorityFailure.superseded }
+                }
+            }
+            await fulfillment(of: [staged], timeout: 5)
             let termination = Task {
                 await manager.terminateConnection(id, reason: .approvalDenied, message: "Denied by user")
             }
@@ -147,6 +167,13 @@ import XCTest
             let liveDuringTermination = await manager.isConnectionLiveForApproval(id)
             XCTAssertFalse(liveDuringTermination, "termination must revoke admission before transport closure becomes observable")
 
+            publishGate.release()
+            do {
+                _ = try await write.value
+                XCTFail("Revoked foreground Oracle installed history")
+            } catch MCPFileToolAuthorityFailure.superseded {}
+            let stored = try await history.data.chatSessionFiles(for: workspace)
+            XCTAssertTrue(stored.isEmpty)
             gate.release()
             await termination.value
             let after = await manager.debugDirectAdmissionStateForTesting(connectionID: id)

@@ -174,7 +174,7 @@
         "behavior": "source_declares_typed_invalid_params",
         "error_type": "MCPError.invalidParams",
         "source_evidence": {
-          "path": "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift",
+          "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
           "marker": "oracle_utils requires an 'op' parameter.",
           "type_marker": "MCPError.invalidParams"
         }
@@ -415,9 +415,9 @@
         "symbol": "MCPExternalEventsMonitor"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift",
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
         "kind": "struct",
-        "symbol": "MCPOracleToolService"
+        "symbol": "MCPPhysicalOracleToolService"
       },
       {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/Policies/MCPGitArtifactAdvertisementRegistry.swift",
@@ -663,10 +663,10 @@
     "reviewed_delegated_hops": {
       "evidence_status": "reviewed_non_executable_inventory",
       "tools": {
-        "oracle_utils": ["MCPOracleToolService"],
-        "ask_oracle": ["MCPOracleToolService"],
-        "oracle_send": ["MCPOracleToolService"],
-        "oracle_chat_log": ["MCPOracleToolService"],
+        "oracle_utils": ["MCPPhysicalOracleToolService"],
+        "ask_oracle": ["MCPPhysicalOracleToolService"],
+        "oracle_send": ["MCPPhysicalOracleToolService"],
+        "oracle_chat_log": ["MCPPhysicalOracleToolService"],
         "context_builder": ["ContextBuilderAgentViewModel"],
         "agent_explore": ["AgentExploreMCPToolService"],
         "agent_run": ["AgentRunMCPToolService", "AgentExternalMCPRunStarter", "AgentMCPStartWorktreeCoordinator"],

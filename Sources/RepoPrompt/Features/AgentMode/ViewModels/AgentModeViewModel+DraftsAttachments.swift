@@ -551,9 +551,14 @@ extension AgentModeViewModel {
               session.activeAgentSessionID == agentSessionID,
               let workspaceDirectory = attachmentWorkspaceDirectoryURL()
         else { return [] }
-        let storagePrefix = AgentAttachmentStore.managedStorageRootURL(for: workspaceDirectory).path + "/"
-        // Earlier turns' images now live in this session's own retained folder.
-        let retainedStore = sessionAttachmentsRootURL().map { AgentSessionAttachmentStore(rootURL: $0) }
+        return Self.oracleAuthorizedAttachmentPaths(session: session, agentSessionID: agentSessionID, location: .init(
+            workspaceDirectory: workspaceDirectory, retainedRoot: sessionAttachmentsRootURL()
+        ))
+    }
+
+    static func oracleAuthorizedAttachmentPaths(session: AgentTabSession, agentSessionID: UUID, location: AgentSessionAttachmentLocation) -> [String] {
+        let storagePrefix = AgentAttachmentStore.managedStorageRootURL(for: location.workspaceDirectory).path + "/"
+        let retainedStore = location.retainedRoot.map { AgentSessionAttachmentStore(rootURL: $0) }
 
         var candidates: [AgentFileAttachment] = []
         switch session.attachmentTurnState {

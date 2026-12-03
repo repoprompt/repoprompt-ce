@@ -67,8 +67,8 @@ import XCTest
                 ),
                 targetRunID: childRunID
             )
-            let packaging = try OracleViewModel.OracleSendPackagingContext(delegated: delegated)
-            let context = OracleViewModel.OracleSendTabContext(
+            let packaging = try OracleSendPackagingContext(delegated: delegated)
+            let context = OracleSendTabContext(
                 tabID: childTabID,
                 workspaceID: childWorkspaceID,
                 origin: .askOracle,
@@ -118,49 +118,49 @@ import XCTest
             let unownedLegacy = ChatSession(composeTabID: tabID)
 
             XCTAssertTrue(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     owned,
                     agentModeSessionID: sessionID,
                     agentModeRunID: runID
                 )
             )
             XCTAssertFalse(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     owned,
                     agentModeSessionID: sessionID,
                     agentModeRunID: UUID()
                 )
             )
             XCTAssertFalse(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     owned,
                     agentModeSessionID: UUID(),
                     agentModeRunID: runID
                 )
             )
             XCTAssertFalse(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     unownedLegacy,
                     agentModeSessionID: sessionID,
                     agentModeRunID: runID
                 )
             )
             XCTAssertFalse(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     owned,
                     agentModeSessionID: nil,
                     agentModeRunID: nil
                 )
             )
             XCTAssertFalse(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     owned,
                     agentModeSessionID: sessionID,
                     agentModeRunID: nil
                 )
             )
             XCTAssertTrue(
-                OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                     unownedLegacy,
                     agentModeSessionID: nil,
                     agentModeRunID: nil
@@ -220,13 +220,13 @@ import XCTest
 
             for chat in [earlierRun, sessionOnlyStamp] {
                 XCTAssertFalse(
-                    OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                    OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
                         chat,
                         agentModeSessionID: sessionID,
                         agentModeRunID: runID
                     )
                 )
-                let message = OracleViewModel.oracleOwnerRefusalMessage(
+                let message = OracleConversationHistory.oracleOwnerRefusalMessage(
                     chatID: "c1",
                     session: chat,
                     agentModeSessionID: sessionID
@@ -238,19 +238,19 @@ import XCTest
                 XCTAssertTrue(message.contains("Start a new Oracle chat (new_chat: true)"), message)
             }
             XCTAssertEqual(
-                OracleViewModel.oracleOwnerRefusalMessage(chatID: "c1", session: otherSession, agentModeSessionID: sessionID),
+                OracleConversationHistory.oracleOwnerRefusalMessage(chatID: "c1", session: otherSession, agentModeSessionID: sessionID),
                 generic
             )
             XCTAssertEqual(
-                OracleViewModel.oracleOwnerRefusalMessage(chatID: "c1", session: earlierRun, agentModeSessionID: nil),
+                OracleConversationHistory.oracleOwnerRefusalMessage(chatID: "c1", session: earlierRun, agentModeSessionID: nil),
                 generic
             )
 
             XCTAssertEqual(
-                OracleViewModel.oracleChatLogNoEligibleChatMessage(agentModeSessionID: nil, agentModeRunID: nil),
+                OracleConversationHistory.oracleChatLogNoEligibleChatMessage(agentModeSessionID: nil, agentModeRunID: nil),
                 "No chats found in the current tab"
             )
-            let scoped = OracleViewModel.oracleChatLogNoEligibleChatMessage(
+            let scoped = OracleConversationHistory.oracleChatLogNoEligibleChatMessage(
                 agentModeSessionID: sessionID,
                 agentModeRunID: runID
             )

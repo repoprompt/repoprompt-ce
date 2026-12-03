@@ -10447,75 +10447,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
-    /// Resolves only an exact child tab/workspace/session/run delegation. A pending, stale, or
-    /// provenance-invalid delegation throws so callers cannot fall back to blank child packaging.
     func mcpDelegatedAgentRunOracleReviewContext(
-        tabID: UUID,
-        workspaceID: UUID,
-        sessionID: UUID,
-        runID: UUID
+        tabID: UUID, workspaceID: UUID, sessionID: UUID, runID: UUID
     ) throws -> DelegatedAgentRunOracleReviewContext? {
-        let key = AgentRunOracleReviewKey(sessionID: sessionID, runID: runID)
-        guard let delegated = delegatedAgentRunOracleReviewContextsByKey[key] else {
-            if pendingAgentRunOracleReviewContextsBySessionID[sessionID] != nil {
-                throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
-            }
-            if delegatedAgentRunOracleReviewContextsByKey.keys.contains(where: { $0.sessionID == sessionID }) {
-                throw AgentRunOracleReviewUnavailableReason.pendingContextAlreadyConsumed
-            }
-            return nil
-        }
-        guard delegated.target.tabID == tabID,
-              delegated.target.workspaceID == workspaceID,
-              delegated.target.agentSessionID == sessionID,
-              delegated.targetRunID == runID
-        else {
-            throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
-        }
-        guard let session = sessions[tabID],
-              session.activeAgentSessionID == sessionID,
-              session.parentSessionID == delegated.target.expectedParentSessionID,
-              session.mcpControlContext?.sessionID == sessionID,
-              session.mcpControlContext?.activationID == delegated.target.activationID
-        else {
-            throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
-        }
-        guard Self.agentRunOracleReviewBindingsMatch(
-            source: delegated.target.worktreeBindings,
-            target: session.worktreeBindings
-        ) else {
-            throw AgentRunOracleReviewUnavailableReason.targetBindingMismatch
-        }
-        if let reason = delegated.unavailableReason {
-            throw reason
-        }
-        return delegated
+        try mcpRuntime.mcpDelegatedAgentRunOracleReviewContext(tabID: tabID, workspaceID: workspaceID, sessionID: sessionID, runID: runID)
     }
 
     func mcpHasAgentRunOracleReviewContextExpectation(tabID: UUID) -> Bool {
-        guard let sessionID = sessions[tabID]?.activeAgentSessionID else { return false }
-        return pendingAgentRunOracleReviewContextsBySessionID[sessionID] != nil
-            || delegatedAgentRunOracleReviewContextsByKey.keys.contains { $0.sessionID == sessionID }
-    }
-
-    private static func agentRunOracleReviewBindingsMatch(
-        source: [AgentSessionWorktreeBinding],
-        target: [AgentSessionWorktreeBinding]
-    ) -> Bool {
-        func identities(_ bindings: [AgentSessionWorktreeBinding]) -> [String] {
-            bindings.map { binding in
-                [
-                    binding.repositoryID,
-                    binding.repoKey,
-                    StandardizedPath.absolute((binding.logicalRootPath as NSString).expandingTildeInPath),
-                    binding.worktreeID,
-                    StandardizedPath.absolute((binding.worktreeRootPath as NSString).expandingTildeInPath),
-                    binding.commonGitDir.map(StandardizedPath.absolute) ?? "",
-                    binding.isMainWorktree.map { String($0) } ?? ""
-                ].joined(separator: "\u{1F}")
-            }.sorted()
-        }
-        return identities(source) == identities(target)
+        mcpRuntime.mcpHasAgentRunOracleReviewContextExpectation(tabID: tabID)
     }
 
     @discardableResult
@@ -20301,32 +20240,7 @@ extension AgentModeViewModel {
     }
 }
 
-@MainActor
-struct OracleBackgroundCaller {
-    let window: WindowState
-    let session: AgentTabSession
-    let owner: OracleBackgroundInvocationRegistry.Owner
-    let runID: UUID
-    let bindingTransitionGeneration: UInt64
-    let stopFence: AgentRunStartStopFence
-
-    var isCurrent: Bool {
-        !window.isClosing && !WindowStatesManager.shared.isTerminating && !window.workspaceManager.isSwitchingWorkspace
-            && !session.bindingTransitionInProgress && !session.worktreeBindingTransitionInProgress && !session.isChangingExecutionLocation
-            && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: owner.binding.sessionID)
-            && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: owner.binding.sessionID)
-            && window.workspaceManager.activeWorkspaceID == owner.workspaceID
-            && window.agentModeViewModel.session(for: owner.binding.tabID, createIfNeeded: false) === session
-            && session.persistentSessionBindingIdentity == owner.binding
-    }
-
-    var admitsStart: Bool {
-        isCurrent && session.bindingTransitionGeneration == bindingTransitionGeneration
-            && session.runID == runID && session.runState.isActive && stopFence.permitsStart(of: session)
-    }
-}
-
-extension MCPOracleToolService {
+extension MCPPhysicalOracleToolService {
     func backgroundCaller(args: [String: Value], invocation: ToolInvocationContext, tool: String) async throws -> OracleBackgroundCaller? {
         guard let connectionID = invocation.connectionID, await liveRunPurpose(connectionID) == .agentModeRun else { return nil }
         guard let context = try? await requireCurrentTabContext(tool),
@@ -20344,6 +20258,39 @@ extension MCPOracleToolService {
               session.authoritativeHydratedBindingTransitionGeneration == session.bindingTransitionGeneration
         else { return nil }
         let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspaceID, binding: binding)
-        return OracleBackgroundCaller(window: window, session: session, owner: owner, runID: runID, bindingTransitionGeneration: session.bindingTransitionGeneration, stopFence: .init(session: session))
+        return OracleBackgroundCaller(session: session, owner: owner, runID: runID, bindingTransitionGeneration: session.bindingTransitionGeneration, stopFence: .init(session: session)) {
+            !window.isClosing && !WindowStatesManager.shared.isTerminating && !window.workspaceManager.isSwitchingWorkspace
+                && !session.bindingTransitionInProgress && !session.worktreeBindingTransitionInProgress && !session.isChangingExecutionLocation
+                && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: owner.binding.sessionID)
+                && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: owner.binding.sessionID)
+                && window.workspaceManager.activeWorkspaceID == owner.workspaceID
+                && window.agentModeViewModel.session(for: owner.binding.tabID, createIfNeeded: false) === session
+                && session.persistentSessionBindingIdentity == owner.binding
+        }
+    }
+}
+
+extension OracleBackgroundCaller {
+    init(
+        session: AgentTabSession,
+        owner: OracleBackgroundInvocationRegistry.Owner,
+        runID: UUID,
+        bindingTransitionGeneration: UInt64,
+        stopFence: AgentRunStartStopFence,
+        settled: @escaping @MainActor @Sendable () -> Void = {},
+        validate: @escaping @MainActor () -> Bool
+    ) {
+        let attempt = session.activeRunAttemptID
+        let current: @MainActor () -> Bool = {
+            validate() && session.runID == runID && session.activeRunAttemptID == attempt && stopFence.permitsStart(of: session)
+        }
+        self.init(owner: owner, runID: runID, validate: current, bindingIsCurrent: validate, admitsStart: {
+            current() && session.bindingTransitionGeneration == bindingTransitionGeneration && session.runState.isActive
+        }, installStopOwner: {
+            if let previous = session.oracleBackgroundOwner, previous != owner,
+               !OracleBackgroundInvocationRegistry.shared.isDrained(previous) { return false }
+            session.oracleBackgroundOwner = owner
+            return true
+        }, settled: settled)
     }
 }

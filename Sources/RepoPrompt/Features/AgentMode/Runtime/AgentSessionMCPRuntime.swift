@@ -5,6 +5,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 
 struct AgentRunEpochTransitionIntent: Equatable {
     let token: UUID
@@ -1536,6 +1537,77 @@ final class AgentSessionMCPRuntime {
         }
         delegatedAgentRunOracleReviewContextsByKey[key] = delegated
         return delegated
+    }
+
+    /// Resolves only an exact child tab/workspace/session/run delegation. A pending, stale, or
+    /// provenance-invalid delegation throws so callers cannot fall back to blank child packaging.
+    func mcpDelegatedAgentRunOracleReviewContext(
+        tabID: UUID,
+        workspaceID: UUID,
+        sessionID: UUID,
+        runID: UUID
+    ) throws -> DelegatedAgentRunOracleReviewContext? {
+        let key = AgentRunOracleReviewKey(sessionID: sessionID, runID: runID)
+        guard let delegated = delegatedAgentRunOracleReviewContextsByKey[key] else {
+            if pendingAgentRunOracleReviewContextsBySessionID[sessionID] != nil {
+                throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
+            }
+            if delegatedAgentRunOracleReviewContextsByKey.keys.contains(where: { $0.sessionID == sessionID }) {
+                throw AgentRunOracleReviewUnavailableReason.pendingContextAlreadyConsumed
+            }
+            return nil
+        }
+        guard delegated.target.tabID == tabID,
+              delegated.target.workspaceID == workspaceID,
+              delegated.target.agentSessionID == sessionID,
+              delegated.targetRunID == runID
+        else {
+            throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
+        }
+        guard let session = scope?.sessions[tabID],
+              session.activeAgentSessionID == sessionID,
+              session.parentSessionID == delegated.target.expectedParentSessionID,
+              session.mcpControlContext?.sessionID == sessionID,
+              session.mcpControlContext?.activationID == delegated.target.activationID
+        else {
+            throw AgentRunOracleReviewUnavailableReason.targetActivationMismatch
+        }
+        guard Self.agentRunOracleReviewBindingsMatch(
+            source: delegated.target.worktreeBindings,
+            target: session.worktreeBindings
+        ) else {
+            throw AgentRunOracleReviewUnavailableReason.targetBindingMismatch
+        }
+        if let reason = delegated.unavailableReason {
+            throw reason
+        }
+        return delegated
+    }
+
+    func mcpHasAgentRunOracleReviewContextExpectation(tabID: UUID) -> Bool {
+        guard let sessionID = scope?.sessions[tabID]?.activeAgentSessionID else { return false }
+        return pendingAgentRunOracleReviewContextsBySessionID[sessionID] != nil
+            || delegatedAgentRunOracleReviewContextsByKey.keys.contains { $0.sessionID == sessionID }
+    }
+
+    private static func agentRunOracleReviewBindingsMatch(
+        source: [AgentSessionWorktreeBinding],
+        target: [AgentSessionWorktreeBinding]
+    ) -> Bool {
+        func identities(_ bindings: [AgentSessionWorktreeBinding]) -> [String] {
+            bindings.map { binding in
+                [
+                    binding.repositoryID,
+                    binding.repoKey,
+                    StandardizedPath.absolute((binding.logicalRootPath as NSString).expandingTildeInPath),
+                    binding.worktreeID,
+                    StandardizedPath.absolute((binding.worktreeRootPath as NSString).expandingTildeInPath),
+                    binding.commonGitDir.map(StandardizedPath.absolute) ?? "",
+                    binding.isMainWorktree.map { String($0) } ?? ""
+                ].joined(separator: "\u{1F}")
+            }.sorted()
+        }
+        return identities(source) == identities(target)
     }
 
     /// Detach this exact receipt synchronously. All suspension below names only resources

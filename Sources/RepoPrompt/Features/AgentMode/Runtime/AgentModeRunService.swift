@@ -1923,3 +1923,8 @@ final class AgentModeRunService {
         }
     #endif
 }
+
+struct OracleToolSettlementCallbacks {
+    let prepared: @MainActor @Sendable (_ groupID: OracleGroupID, _ turnID: OracleTurnID) async -> Void
+    let settled: @MainActor @Sendable (_ result: OracleGroupResult, _ turnID: OracleTurnID, _ reconciliationGuidance: String?) -> Void
+}

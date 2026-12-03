@@ -476,7 +476,7 @@ final class MCPServerViewModel: ObservableObject {
     let logger = Logger(label: "com.repoprompt.mcp")
 
     #if DEBUG
-        private var oracleChatSendOverrideForTesting: MCPOracleToolService.SendChat?
+        private var oracleChatSendOverrideForTesting: MCPPhysicalOracleToolService.SendChat?
         var requestMetadataOverrideForTesting: RequestMetadata?
         var agentRunDispatchOverrideForTesting: AgentExternalMCPRunStarter.DispatchInstruction?
         private var contextBuilderFollowUpOverrideForTesting: MCPAppPhysicalCapabilityAdapters.RunMCPPlanOrQuestion?
@@ -499,7 +499,7 @@ final class MCPServerViewModel: ObservableObject {
             debugBeforeDomainReadContextResolutionForTesting = handler
         }
 
-        func setOracleChatSendOverrideForTesting(_ override: MCPOracleToolService.SendChat?) {
+        func setOracleChatSendOverrideForTesting(_ override: MCPPhysicalOracleToolService.SendChat?) {
             oracleChatSendOverrideForTesting = override
         }
 
@@ -555,7 +555,7 @@ final class MCPServerViewModel: ObservableObject {
         func executeAskOracleForTesting(args: [String: Value]) async throws -> Value {
             let context = await trustedLocalInvocationForTesting(toolName: MCPWindowToolName.askOracle)
             return try await MCPInvocationContextBridge.withInvocation(context) {
-                try await oracleToolService(route: routeResources).executeAskOracle(args: args, invocationContext: context)
+                try await oracleToolService(route: routeResources, invocation: context).executeAskOracle(args: args, invocationContext: context)
             }
         }
 
@@ -603,8 +603,17 @@ final class MCPServerViewModel: ObservableObject {
         }
     #endif
 
-    private func oracleToolService(route routeResources: MCPHostRouteResources) -> MCPOracleToolService {
-        MCPOracleToolService(
+    private func oracleToolService(route routeResources: MCPHostRouteResources, invocation: ToolInvocationContext? = nil) -> MCPPhysicalOracleToolService {
+        let workspaceID = oracleVM.workspaceManager.activeWorkspaceID
+        let requireCaller: @MainActor @Sendable () async throws -> Void = { [weak self] in
+            guard let invocation else { return }
+            try Task.checkCancellation()
+            guard let self,
+                  await ServerNetworkManager.shared.validateToolInvocationContext(invocation, expectedWindowID: windowID, expectedServerViewModelIdentity: ObjectIdentifier(self)),
+                  let window = try? requireTargetWindow(), !window.isClosing,
+                  window.workspaceManager.activeWorkspaceID == workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
+        }
+        return MCPPhysicalOracleToolService(
             askOracleToolName: MCPWindowToolName.askOracle,
             oracleSendToolName: MCPWindowToolName.oracleSend,
             oracleChatLogToolName: MCPWindowToolName.oracleChatLog,
@@ -640,7 +649,7 @@ final class MCPServerViewModel: ObservableObject {
                 else {
                     return nil
                 }
-                return try OracleViewModel.OracleSendPackagingContext(delegated: context)
+                return try OracleSendPackagingContext(delegated: context)
             },
             rebindChatSessionIfNeeded: { [self] metadata, chatIDString in
                 try rebindOracleChatSessionIfNeeded(route: routeResources, metadata: metadata, chatIDString: chatIDString)
@@ -668,6 +677,15 @@ final class MCPServerViewModel: ObservableObject {
                         return try await override(args, promptVM, tabContext)
                     }
                 #endif
+                if let context = tabContext, context.origin == .askOracle {
+                    let window = try requireTargetWindow()
+                    let execution = try oracleVM.agentOracleExecution(context: context) {
+                        try await requireCaller()
+                        try Task.checkCancellation()
+                        guard !window.isClosing, window.workspaceManager.activeWorkspaceID == context.workspaceID else { throw MCPFileToolAuthorityFailure.superseded }
+                    }
+                    return try await execution.send(args, context: context)
+                }
                 return try await oracleVM.tool_chatSendWithConfiguredRoster(
                     args: args,
                     promptVM: promptVM,
@@ -675,8 +693,8 @@ final class MCPServerViewModel: ObservableObject {
                 )
             },
             exportOracleResponse: { [self] request in
-                try await exportOracleResponse(request)
-            }
+                try await GeneratedOracleExportFileWriter(store: promptVM.workspaceFileContextStore, requireCreateAuthority: requireCaller).exportOracleResponse(request)
+            }, requireLiveReply: requireCaller
         )
     }
 
@@ -1370,6 +1388,10 @@ final class MCPServerViewModel: ObservableObject {
             executeAskOracle: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing ask_oracle") }
                 let invocationContext = try service.captureInvocationContext(toolName: MCPWindowToolName.askOracle, expectedWindowID: windowID)
+                let (oracle, admission) = try await MainActor.run {
+                    let oracle = self.oracleToolService(route: routeResources, invocation: invocationContext)
+                    return try (oracle, oracle.captureHistoryAdmission(args))
+                }
                 let metadata = invocationContext.metadata
                 try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
                     try await self.drainReadFileAutoSelection(
@@ -1378,7 +1400,7 @@ final class MCPServerViewModel: ObservableObject {
                         requirement: .mirroredSelectionAndMetrics
                     )
                 }
-                return try await oracleToolService(route: routeResources).executeAskOracle(args: args, invocationContext: invocationContext)
+                return try await oracle.executeAskOracle(args: args, invocationContext: invocationContext, historyTicket: admission)
             },
             executeOracleSend: { [weak self, service = self.service, windowID = routeResources.identity.routeID] args in
                 guard let self else { throw MCPError.internalError("Window deallocated while executing oracle_send") }
@@ -6053,145 +6075,16 @@ final class MCPServerViewModel: ObservableObject {
         }
     }
 
-    private func exportOracleResponse(_ request: OracleExportRequest) async throws -> OracleExportFile {
-        guard let destination = request.destination else {
-            throw MCPError.internalError("Missing Oracle export destination metadata for generated export.")
-        }
-        let path = try resolvedDefaultOracleExportPath(
-            mode: request.mode,
-            chatID: request.chatID,
-            destination: destination
-        )
-        let markdown = AgentOracleExport.oracleMarkdown(request: request)
-        let resolvedPath = try await writeGeneratedOracleExportFile(
-            path: path,
-            content: markdown,
-            destination: destination
-        )
-        return OracleExportFile(
-            path: resolvedPath,
-            instruction: AgentOracleExport.instruction(
-                path: resolvedPath,
-                oracleLaneCount: request.groupResult?.oracleResults.count
-            )
-        )
+    private func resolvedDefaultOracleExportPath(mode: String, chatID: String?, destination: OracleExportDestination) throws -> String {
+        try GeneratedOracleExportFileWriter(store: promptVM.workspaceFileContextStore).resolvedDefaultOracleExportPath(mode: mode, chatID: chatID, destination: destination)
     }
 
-    private func defaultOracleExportPath(mode: String, chatID: String?) -> String {
-        let timestamp = Self.oracleExportTimestampFormatter.string(from: Date())
-        let normalizedMode = slugForOracleExport(mode, fallback: "response")
-        let chatSlug = slugForOracleExport(chatID ?? "", fallback: "chat")
-        let nonce = UUID().uuidString.prefix(4).lowercased()
-        return "prompt-exports/oracle-\(normalizedMode)-\(timestamp)-\(chatSlug)-\(nonce).md"
-    }
-
-    private func resolvedDefaultOracleExportPath(
-        mode: String,
-        chatID: String?,
-        destination: OracleExportDestination
-    ) throws -> String {
-        let relativePath = defaultOracleExportPath(mode: mode, chatID: chatID)
-        return try Self.resolveGeneratedOracleExportPath(
-            relativePath: relativePath,
-            destination: destination
-        )
-    }
-
-    static func makeOracleExportDestination(
-        workspace: WorkspaceModel?,
-        windowID: Int,
-        tabID: UUID?,
-        lookupContext: WorkspaceLookupContext = .visibleWorkspace
-    ) throws -> OracleExportDestination {
+    static func makeOracleExportDestination(workspace: WorkspaceModel?, windowID: Int, tabID: UUID?, lookupContext: WorkspaceLookupContext = .visibleWorkspace) throws -> OracleExportDestination {
         guard let workspace else {
             throw MCPError.invalidParams("Cannot create generated Oracle export: no active workspace is available.")
         }
-        guard let rawPrimaryRoot = workspace.repoPaths.first?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !rawPrimaryRoot.isEmpty
-        else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export: active workspace has no primary root (workspace.repoPaths.first is missing).")
-        }
-        let expandedRoot = (rawPrimaryRoot as NSString).expandingTildeInPath
-        guard expandedRoot.hasPrefix("/") else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export: workspace primary root must be an absolute path, got '\(rawPrimaryRoot)'.")
-        }
-        let standardizedRoot = (expandedRoot as NSString).standardizingPath
-        try validateOracleExportPrimaryRoot(standardizedRoot)
-        return OracleExportDestination(
-            workspaceID: workspace.id,
-            windowID: windowID,
-            tabID: tabID,
-            primaryRootPath: standardizedRoot,
-            lookupContext: lookupContext
-        )
+        return try GeneratedOracleExportFileWriter.makeOracleExportDestination(workspaceID: workspace.id, repoPaths: workspace.repoPaths, windowID: windowID, tabID: tabID, lookupContext: lookupContext)
     }
-
-    static func resolveGeneratedOracleExportPath(
-        relativePath rawRelativePath: String,
-        destination: OracleExportDestination
-    ) throws -> String {
-        try validateOracleExportPrimaryRoot(destination.primaryRootPath)
-
-        let trimmed = rawRelativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export: export path is empty.")
-        }
-        guard !trimmed.hasPrefix("/") else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export: generated export path must be relative, got '\(trimmed)'.")
-        }
-
-        let rootPath = (destination.primaryRootPath as NSString).standardizingPath
-        let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
-        let resolvedPath = rootURL.appendingPathComponent(trimmed).standardizedFileURL.path
-        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        guard resolvedPath.hasPrefix(rootPrefix) else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export: generated path escapes the workspace primary root.")
-        }
-        return resolvedPath
-    }
-
-    private static func validateOracleExportPrimaryRoot(_ rawRootPath: String) throws {
-        let rootPath = (rawRootPath as NSString).standardizingPath
-        var isDirectory = ObjCBool(false)
-        guard FileManager.default.fileExists(atPath: rootPath, isDirectory: &isDirectory), isDirectory.boolValue else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export: workspace primary root is unavailable: \(rootPath).")
-        }
-    }
-
-    private func slugForOracleExport(_ raw: String, fallback: String) -> String {
-        let maxLength = 20
-        let lower = raw.lowercased()
-        var scalars: [UnicodeScalar] = []
-        scalars.reserveCapacity(min(lower.unicodeScalars.count, maxLength))
-        var lastWasSeparator = false
-
-        for scalar in lower.unicodeScalars {
-            let isASCIIAlphanumeric = (48 ... 57).contains(Int(scalar.value))
-                || (97 ... 122).contains(Int(scalar.value))
-            if isASCIIAlphanumeric {
-                if scalars.count >= maxLength { break }
-                scalars.append(scalar)
-                lastWasSeparator = false
-            } else if !lastWasSeparator, !scalars.isEmpty {
-                if scalars.count >= maxLength { break }
-                scalars.append("-")
-                lastWasSeparator = true
-            }
-        }
-
-        var slug = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        if slug.isEmpty {
-            slug = fallback
-        }
-        return slug
-    }
-
-    private static let oracleExportTimestampFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        return formatter
-    }()
 
     private func writeGeneratedOracleExportFile(
         path rawPath: String,

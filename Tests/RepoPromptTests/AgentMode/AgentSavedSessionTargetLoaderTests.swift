@@ -390,8 +390,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         )
         provider.usesDefaultNormalizer = true
         let keys = KeyManager()
-        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+        let oracleTransport = ControlledHostOracleTransport()
+        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: { await oracleTransport.send($0, model: $1) }), keyManager: keys, loadStoredDataOnInit: false)
         settings.isOpenCodeConnected = true
+        settings.isOpenAIKeyValid = true
         let providerEnvironment = AppSavedAgentSessionExecution.ProviderEnvironment(resources: .init(
             headless: { _, _ in preconditionFailure("The saved target must use its restored ACP provider") },
             acp: { _, _ in provider }, controller: {
@@ -435,6 +437,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
 
                 let windows = WindowStatesManager.shared
                 let count = WindowState.windowCounter
+                let oracleCount = OracleViewModel.constructionCountForTesting
                 let promptCount = PromptViewModel.constructionCountForTesting
                 let workspaceCount = WorkspaceManagerViewModel.constructionCountForTesting
                 windows.beginPreparedOversightPreparation(fixture.sessionID)
@@ -500,7 +503,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                             workspaceID: workspace.id, authorizedCanonicalRoots: [root.path],
                             ephemeralGrantedToolNames: grantingAccess ? [name] : []
                         )
-                        let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: source)
+                        let request = ToolInvocationContext.trustedLocal(toolName: name, metadata: .init(connectionID: sourceConnectionID, clientName: source.clientName, windowID: routeID, invocationID: invocationID))
                         do {
                             return try await MCPInvocationContextBridge.withInvocation(request) {
                                 try await runtime.domainHost.invoke(.init(
@@ -548,6 +551,16 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(autoSelected.objectValue?["tree"]?.stringValue?.contains("Witness.swift") == true, "\(autoSelected)")
                     let structure = try await invoke("get_code_structure", ["paths": .array([.string(file.path)])])
                     XCTAssertTrue(String(describing: structure).contains("Witness.swift"), "\(structure)")
+                    let oracleModel = AIModel.gpt54Mini.rawValue
+                    let firstID = try await verifySavedOracleCalls(
+                        workspace: workspace,
+                        workspaceStorageDirectory: runtime.configuration.workspaceStorageDirectory,
+                        session: writer.session,
+                        interactions: XCTUnwrap(host.scope.installedInteractions),
+                        sessionID: fixture.sessionID,
+                        runID: receipt.runID,
+                        oracleTransport: oracleTransport
+                    ) { try await invoke($0, $1) }
                     let worktrees = try await invoke("manage_worktree", ["op": .string("list")])
                     XCTAssertEqual(worktrees.objectValue?["total_count"]?.intValue, useManuallyAddedWorktree ? 2 : 1, "\(worktrees)")
                     if let manuallyAddedWorktree {
@@ -634,6 +647,9 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("{ 42 }"))
                     // Reproduce both pieces of A → B handoff at the shared host boundary:
                     // the presenter's ordinary A save and its newer B activation epoch.
+                    let switchingOracle = Task { @MainActor in try await invoke("ask_oracle", ["message": .string("Hold Oracle across workspace switch"), "model": .string(oracleModel), "additional_oracles": .array([])]) }
+                    defer { switchingOracle.cancel() }
+                    try await AsyncTestWait.waitUntil("Oracle admitted on workspace A") { await oracleTransport.isWaitingForSwitch }
                     let activation = try XCTUnwrap(host.workspaceActivation)
                     let beforeSwitchRead = await activation.authority.canonicalWorkspaceSnapshot(workspace.id)
                     let beforeSwitch = try XCTUnwrap(beforeSwitchRead)
@@ -654,6 +670,12 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(activation.activations.latestSessionIndexOwner?.workspaceID, otherWorkspace.id)
                     XCTAssertFalse(activation.isPresenterCurrent)
                     XCTAssertTrue(activation.owns(scope: writer.scope, route: host.route))
+                    await oracleTransport.finishSwitch()
+                    let switched = try await switchingOracle.value
+                    XCTAssertEqual(switched.objectValue?["context_id"], .string(stash.tab.id.uuidString))
+                    let switchedID = try XCTUnwrap(switched.objectValue?["chat_id"])
+                    let stillOnA = try await invoke("oracle_chat_log", ["chat_id": switchedID])
+                    XCTAssertEqual(stillOnA.objectValue?["messages"]?.arrayValue?.count, 1)
                     let review = try XCTUnwrap(writer.session.pendingApplyEditsReview)
                     let applied = await interactions.submitApplyEditsReviewDecision(command: command, reviewID: review.id, decision: .accept)
                     XCTAssertTrue(applied)
@@ -689,7 +711,6 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(listed.compactMap { $0.objectValue?["id"]?.stringValue }, AgentWorkflowStore.shared.allWorkflows.filter(\.isCustom).map(\.id))
                     for (name, args): (String, [String: Value]) in [
                         ("context_builder", [:]),
-                        ("ask_oracle", [:]),
                         ("agent_manage", ["op": .string("list_sessions")]),
                         ("agent_manage", [:])
                     ] {
@@ -962,6 +983,43 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(wake.snapshot.sessionID, launchedID)
                     XCTAssertEqual(wake.steeringOriginRunID, receipt.runID)
                     let childMetadata = MCPRequestMetadata(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
+                    _ = try await invoke("manage_selection", ["op": .string("clear")], asChild: (childMetadata, childReceipt.runID))
+                    let callsBeforeRefusal = await oracleTransport.count
+                    do {
+                        _ = try await invoke("ask_oracle", ["message": .string("Read sibling"), "chat_id": firstID], asChild: (childMetadata, childReceipt.runID))
+                        XCTFail("A child must not continue its parent's Oracle conversation")
+                    } catch {}
+                    let afterRefusal = await oracleTransport.count
+                    XCTAssertEqual(afterRefusal, callsBeforeRefusal)
+                    let childReview = try await invoke("ask_oracle", ["message": .string("Review the captured parent selection"), "mode": .string("review"), "model": .string(oracleModel), "additional_oracles": .array([])], asChild: (childMetadata, childReceipt.runID))
+                    XCTAssertEqual(childReview.objectValue?["context_id"], .string(launchedWriter.session.tabID.uuidString))
+                    XCTAssertEqual(childReview.objectValue?["agent_session_id"], .string(launchedID.uuidString))
+                    let captured = await oracleTransport.reviewBlocks.joined()
+                    XCTAssertTrue(captured.contains("savedHostNeedle"), "The provider received the frozen parent selection even after the child cleared its own selection")
+                    try launchedHost.scope.mcp.stageAgentRunOracleReviewSource(
+                        .unavailable(.init(
+                            delegationID: UUID(),
+                            sourceTabID: stash.tab.id,
+                            workspaceID: workspace.id,
+                            sourceAgentSessionID: fixture.sessionID,
+                            sourceAgentRunID: receipt.runID,
+                            reason: .sourceCaptureFailed("controlled parent capture")
+                        )),
+                        session: launchedWriter.session,
+                        sessionID: launchedID,
+                        workspaceID: workspace.id,
+                        expectedParentSessionID: fixture.sessionID
+                    )
+                    _ = launchedHost.scope.mcp.mcpBindPendingAgentRunOracleReviewContext(tabID: launchedWriter.session.tabID, runID: childReceipt.runID)
+                    let countBeforeFailure = await oracleTransport.count
+                    do {
+                        _ = try await invoke("ask_oracle", ["mode": .string("review"), "message": .string("Missing parent review")], asChild: (childMetadata, childReceipt.runID))
+                        XCTFail("Failed parent source capture must refuse")
+                    } catch {
+                        XCTAssertTrue(error.localizedDescription.contains("controlled parent capture"), error.localizedDescription)
+                    }
+                    let countAfterFailure = await oracleTransport.count
+                    XCTAssertEqual(countBeforeFailure, countAfterFailure)
                     let childQuestion = Task { @MainActor in
                         try await invoke(
                             "ask_user",
@@ -1221,6 +1279,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertEqual(unchanged.activeComposeTabID, departingWorkspace.activeComposeTabID)
                     XCTAssertEqual(unchanged.stashedTabs, [stash])
                     XCTAssertEqual(unchanged.lastSearchQuery, "flushed while leaving A")
+                    XCTAssertEqual(OracleViewModel.constructionCountForTesting, oracleCount)
                     XCTAssertEqual(WindowState.windowCounter, count)
                     XCTAssertEqual(PromptViewModel.constructionCountForTesting, promptCount)
                     XCTAssertEqual(WorkspaceManagerViewModel.constructionCountForTesting, workspaceCount)
@@ -1295,6 +1354,150 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
         XCTAssertEqual(session.autoEditEnabled, autoEdit)
         XCTAssertEqual(session.items.count, rowCount)
         XCTAssertFalse(session.mcpFollowUpRunPending)
+    }
+
+    private func verifySavedOracleCalls(
+        workspace: WorkspaceModel,
+        workspaceStorageDirectory: URL,
+        session: AgentTabSession,
+        interactions: AgentSessionInteractionRuntime,
+        sessionID: UUID,
+        runID: UUID,
+        oracleTransport: ControlledHostOracleTransport,
+        invoke: @escaping @MainActor (String, [String: Value]) async throws -> Value
+    ) async throws -> Value {
+        let oracleModel = AIModel.gpt54Mini.rawValue
+        let preferences = GlobalSettingsStore.shared
+        let witness = try URL(fileURLWithPath: XCTUnwrap(workspace.repoPaths.first)).appendingPathComponent("Witness.swift")
+        let first = try await invoke("ask_oracle", [
+            "message": .string("First Oracle question"),
+            "model": .string(oracleModel),
+            "additional_oracles": .array([]),
+            "attachments": .array([.object(["path": .string(witness.path)])])
+        ])
+        let firstAttachments = await oracleTransport.lastAttachmentNames
+        XCTAssertEqual(firstAttachments, ["Witness.swift"])
+        let firstID = try XCTUnwrap(first.objectValue?["chat_id"])
+        XCTAssertEqual(first.objectValue?["agent_run_id"], .string(runID.uuidString))
+        let follow = try await invoke("ask_oracle", ["chat_id": firstID, "message": .string("Follow up"), "mode": .string("plan"), "export_response": .bool(true)])
+        XCTAssertEqual(follow.objectValue?["chat_id"], firstID)
+        let followAttachments = await oracleTransport.lastAttachmentNames
+        XCTAssertTrue(followAttachments.isEmpty, "Attachments are scoped to the invoking turn")
+        XCTAssertNotNil(follow.objectValue?["oracle_export_instruction"]?.stringValue)
+        let path = try XCTUnwrap(follow.objectValue?["oracle_export_path"])
+        let exported = try await invoke("read_file", ["path": path])
+        XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+        let log = try await invoke("oracle_chat_log", ["include_user": .bool(true), "limit": .int(100)])
+        XCTAssertEqual(log.objectValue?["messages"]?.arrayValue?.count, 4)
+        let latest = try await invoke("oracle_chat_log", ["chat_id": firstID, "limit": .int(0)])
+        XCTAssertEqual(latest.objectValue?["messages"]?.arrayValue?.count, 1)
+        XCTAssertTrue(latest.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"]?.stringValue?.hasSuffix("… [truncated]") == true)
+        do {
+            _ = try await invoke("oracle_chat_log", ["chat_id": .int(42)])
+            XCTFail("An explicit non-string chat ID must not read the latest chat")
+        } catch MCPError.invalidParams {}
+
+        let priorAdditional = preferences.additionalOracleModelRaws()
+        try preferences.setAdditionalOracleModelRaws([AIModel.gpt54.rawValue], commit: false)
+        defer { try? preferences.setAdditionalOracleModelRaws(priorAdditional, commit: false) }
+        let data = ChatDataService(workspaceStorageDirectory: workspaceStorageDirectory)
+        for (message, reason) in [("Explicit incomplete", "fixture length limit"), ("Markerless exhaustion", "before reporting completion"), ("Completed title only", "without a response")] {
+            var args: [String: Value] = ["message": .string(message), "model": .string(oracleModel), "additional_oracles": .array([]), "export_response": .bool(true)]
+            let before = try await data.chatSessionFiles(for: workspace)
+            do {
+                _ = try await invoke("ask_oracle", args)
+                XCTFail("Unexpected single answer for \(message)")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains(reason), error.localizedDescription)
+            }
+            let after = try await data.chatSessionFiles(for: workspace)
+            XCTAssertEqual(Set(before), Set(after))
+            args["additional_oracles"] = .array([.string(AIModel.gpt54.rawValue)])
+            let failed = try await invoke("ask_oracle", args)
+            let lanes = try XCTUnwrap(failed.objectValue?["oracle_results"]?.arrayValue)
+            XCTAssertEqual(lanes.compactMap { $0.objectValue?["status"]?.stringValue }, ["failed", "failed"])
+            XCTAssertNil(failed.objectValue?["oracle_export_path"])
+            for lane in lanes {
+                let row = try XCTUnwrap(lane.objectValue)
+                XCTAssertNil(row["response"]?.stringValue)
+                let log = try await invoke("oracle_chat_log", ["chat_id": XCTUnwrap(row["chat_id"])])
+                XCTAssertEqual(log.objectValue?["messages"]?.arrayValue, [])
+            }
+        }
+        let priorCount = await oracleTransport.count
+        let chatData = ChatDataService(workspaceStorageDirectory: workspaceStorageDirectory)
+        for (tab, owner, run): (UUID, UUID?, UUID?) in [(session.tabID, nil, nil), (session.tabID, sessionID, UUID()), (session.tabID, UUID(), runID), (UUID(), sessionID, runID)] {
+            let foreign = ChatSession(workspaceID: workspace.id, composeTabID: tab, agentModeSessionID: owner, agentModeRunID: run, messages: [.init(isUser: false, rawText: "private history")])
+            _ = try await chatData.saveChatSession(foreign, for: workspace)
+            for tool in ["oracle_chat_log", "ask_oracle"] {
+                var arguments: [String: Value] = ["chat_id": .string(foreign.shortID)]
+                if tool == "ask_oracle" { arguments["message"] = .string("Foreign continuation") }
+                do {
+                    _ = try await invoke(tool, arguments)
+                    XCTFail("Foreign chat was accepted by \(tool)")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("Agent Mode owner") || error.localizedDescription.contains("current run") || error.localizedDescription.contains("different tab"), error.localizedDescription)
+                }
+            }
+        }
+        let afterOwnerChecks = await oracleTransport.count
+        XCTAssertEqual(afterOwnerChecks, priorCount)
+        let groupArgs: [String: Value] = ["message": .string("Grouped Oracle"), "model": .string(oracleModel), "additional_oracles": .array([.string(AIModel.gpt54.rawValue)])]
+        let roster = try ModelPreset(name: "Controlled saved-host roster", modelStrings: [oracleModel, AIModel.gpt54.rawValue])
+        let priorExposure = preferences.mcpShowModelPresets()
+        let priorDisabled = preferences.mcpTemporarilyDisablePresets()
+        preferences.setMCPShowModelPresets(true, commit: false)
+        preferences.setMCPTemporarilyDisablePresets(false, commit: false)
+        ModelPresetsManager.shared.presets.append(roster)
+        defer {
+            ModelPresetsManager.shared.presets.removeAll { $0.id == roster.id }
+            preferences.setMCPShowModelPresets(priorExposure, commit: false)
+            preferences.setMCPTemporarilyDisablePresets(priorDisabled, commit: false)
+        }
+        let presetReply = try await invoke("ask_oracle", ["message": .string("Plan with preset"), "mode": .string("plan"), "model": .string(roster.id.uuidString)])
+        XCTAssertEqual(presetReply.objectValue?["oracle_results"]?.arrayValue?.count, 2)
+        let grouped = try await invoke("ask_oracle", groupArgs)
+        XCTAssertEqual(grouped.objectValue?["oracle_results"]?.arrayValue?.count, 2)
+        let primary = try XCTUnwrap(grouped.objectValue?["chat_id"])
+        let continued = try await invoke("ask_oracle", ["chat_id": primary, "message": .string("Continue the group"), "export_response": .bool(true)])
+        XCTAssertEqual(continued.objectValue?["chat_id"], primary)
+        XCTAssertEqual(continued.objectValue?["oracle_group_id"], grouped.objectValue?["oracle_group_id"])
+        XCTAssertEqual(continued.objectValue?["oracle_results"]?.arrayValue?.compactMap { $0.objectValue?["status"]?.stringValue }, ["completed", "completed"])
+        let groupExport = try await invoke("read_file", ["path": XCTUnwrap(continued.objectValue?["oracle_export_path"])])
+        let markdown = try XCTUnwrap(groupExport.objectValue?["content"]?.stringValue)
+        XCTAssertTrue(markdown.contains("Controlled Oracle reply from " + oracleModel))
+        XCTAssertTrue(markdown.contains("Controlled Oracle reply from " + AIModel.gpt54.rawValue))
+        let bg = try await invoke("ask_oracle", groupArgs.merging(["message": .string("Hold Oracle"), "background": .bool(true)]) { _, new in new })
+        XCTAssertEqual(bg.objectValue?["status"], .string("running"))
+        let handles: [String: Value] = try ["oracle_group_id": XCTUnwrap(bg.objectValue?["oracle_group_id"]), "oracle_turn_id": XCTUnwrap(bg.objectValue?["oracle_turn_id"])]
+        try await AsyncTestWait.waitUntil("both background Oracle streams reached the provider") { await oracleTransport.heldCount == 2 }
+        let cancelledOracle = try await invoke("ask_oracle", handles.merging(["op": .string("cancel")]) { _, new in new })
+        XCTAssertEqual(cancelledOracle.objectValue?["status"], .string("cancelling"))
+        let bgOwner = try XCTUnwrap(session.oracleBackgroundOwner)
+        let ref = try XCTUnwrap(OracleBackgroundInvocationRegistry.shared.snapshot(for: bgOwner).invocations.first?.reference)
+        try await OracleBackgroundInvocationRegistry.shared.join(owner: bgOwner, reference: ref)
+        let collected = try await invoke("oracle_chat_log", handles.merging(["op": .string("collect")]) { _, new in new })
+        XCTAssertEqual(collected.objectValue?["oracle_results"]?.arrayValue?.compactMap { $0.objectValue?["status"]?.stringValue }, ["cancelled", "cancelled"])
+        let stopped = try await invoke("ask_oracle", groupArgs.merging(["message": .string("Hold Oracle"), "background": .bool(true)]) { _, new in new })
+        XCTAssertEqual(stopped.objectValue?["status"], .string("running"))
+        try await AsyncTestWait.waitUntil("second pair of background streams reached the provider") { await oracleTransport.heldCount == 4 }
+        let drained = await interactions.awaitOracleBackgroundDrain(for: session)
+        XCTAssertTrue(drained)
+        XCTAssertTrue(OracleBackgroundInvocationRegistry.shared.isDrained(bgOwner))
+        try await AsyncTestWait.waitUntil("both targeted cancellation and Stop joined the upstream streams") { await oracleTransport.abortedStreams == 4 }
+        session.isChangingExecutionLocation = true
+        let blockedBackground = try await invoke("ask_oracle", groupArgs.merging(["message": .string("Transitioning"), "background": .bool(true)]) { _, new in new })
+        let blockedCollect = try await invoke("oracle_chat_log", ["op": .string("collect")])
+        session.isChangingExecutionLocation = false
+        XCTAssertEqual(blockedBackground.objectValue?["code"], .string("oracle_background_unsupported"))
+        XCTAssertEqual(blockedBackground.objectValue?["reason"], .string("session"))
+        XCTAssertEqual(blockedCollect.objectValue?["code"], .string("oracle_background_unsupported"))
+        XCTAssertEqual(blockedCollect.objectValue?["reason"], .string("session"))
+        let history = OracleConversationHistory(workspace: workspace, data: chatData, tabID: session.tabID, sessionID: sessionID, runID: runID)
+        let blankLookup = try await history.lookup("   ")
+        let omittedLookup = try await history.lookup(nil)
+        XCTAssertEqual(blankLookup.id, omittedLookup.id)
+        return firstID
     }
 
     func testIndependentModelCatalogRetainsIdleRouteWithoutAdmittingToolBodies() async throws {
@@ -1847,5 +2050,57 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
             scope.replaceSessions([:])
             try? FileManager.default.removeItem(at: root)
         }
+    }
+}
+
+actor ControlledHostOracleTransport {
+    private(set) var count = 0
+    private(set) var reviewBlocks: [String] = []
+    private(set) var lastAttachmentNames: [String] = []
+    private(set) var heldCount = 0
+    private(set) var abortedStreams = 0
+    var isWaitingForSwitch: Bool {
+        switchStream != nil
+    }
+
+    private var switchStream: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
+
+    func send(_ prompt: AIMessage, model: AIModel) -> (id: UUID, stream: AsyncThrowingStream<ChatStreamOutput, Error>) {
+        count += 1
+        lastAttachmentNames = prompt.attachments.map(\.fileName)
+        let (stream, output) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        let instruction = prompt.conversationMessages.last?.content.split(separator: "\n").dropFirst().first.map(String.init)
+        if instruction == "Review the captured parent selection" { reviewBlocks = prompt.fileBlocks }
+        output.onTermination = { [weak self] termination in
+            if case .cancelled = termination { Task { await self?.recordCancellation() } }
+        }
+        switch instruction {
+        case "Explicit incomplete":
+            output.yield(.init(text: "unfinished answer", reasoning: nil, tokens: .init(), terminalOutcome: .incomplete(reason: "fixture length limit")))
+            output.finish()
+        case "Markerless exhaustion":
+            output.yield(.init(text: "unfinished answer", reasoning: nil, tokens: .init()))
+            output.finish()
+        case "Completed title only":
+            output.yield(.init(text: "  <chatName=Metadata>  ", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        case "Hold Oracle": heldCount += 1
+        case "Hold Oracle across workspace switch": switchStream = output
+        default:
+            let reply = "Controlled Oracle reply from " + model.rawValue
+            output.yield(.init(text: reply + (prompt.conversationMessages.count > 1 ? String(repeating: "x", count: 8100) : ""), reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+            output.finish()
+        }
+        return (UUID(), stream)
+    }
+
+    private func recordCancellation() {
+        abortedStreams += 1
+    }
+
+    func finishSwitch() {
+        switchStream?.yield(.init(text: "Workspace A", reasoning: nil, tokens: .init(), terminalOutcome: .completed))
+        switchStream?.finish()
+        switchStream = nil
     }
 }

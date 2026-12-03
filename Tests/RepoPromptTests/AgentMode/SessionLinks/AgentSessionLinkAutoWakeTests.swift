@@ -1953,8 +1953,16 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: true, heldTool: .fileEdit)
     }
 
+    func testLastWindowCloseKeepsOriginatingOracleAndHistory() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, heldTool: .oracle)
+    }
+
+    func testWorkspaceSwitchKeepsOriginatingOracleAndHistory() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: true, heldTool: .oracle)
+    }
+
     private enum VisibleHeldTool: Equatable {
-        case question, fileEdit
+        case question, fileEdit, oracle
 
         static let uneditedSource = "func visibleHostWitness() -> Int { 42 }\n"
         static let editedSource = "func visibleHostWitness() -> Int { 43 }\n"
@@ -2246,7 +2254,9 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             )
             XCTAssertEqual(result.disposition, .applied)
         }
-        let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport)
+        let oracle = heldTool == .oracle ? ControlledHostOracleTransport() : nil
+        let window = makeVisibleLifetimeWindow(runtime: runtime, providerResources: providerResources, transport: transport, oracle: oracle)
+        if oracle != nil { window.apiSettingsViewModel.isOpenAIKeyValid = true }
         try await activateVisibleLifetimeWorkspace(workspace, in: window)
         let agent = window.agentModeViewModel
         let host = agent.runtimeHost
@@ -2490,7 +2500,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         let completeHeldTool: (@MainActor () async throws -> Void)? = if let heldTool {
             try await holdVisibleTool(
                 heldTool, runtime: runtime, host: host, session: session, workspaceID: workspace.id,
-                root: root, otherRoot: otherRoot, receipt: routingReceipt
+                root: root, otherRoot: otherRoot, receipt: routingReceipt, oracle: oracle
             )
         } else {
             nil
@@ -2735,7 +2745,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
     private func holdVisibleTool(
         _ heldTool: VisibleHeldTool, runtime: MCPDomainRuntime, host: AgentSessionRuntimeHost, session: AgentTabSession,
-        workspaceID: UUID, root: URL, otherRoot: URL?, receipt: MCPRunRoutingCleanupReceipt
+        workspaceID: UUID, root: URL, otherRoot: URL?, receipt: MCPRunRoutingCleanupReceipt, oracle: ControlledHostOracleTransport?
     ) async throws -> @MainActor () async throws -> Void {
         let connectionID = UUID()
         let installation = await host.route.installPendingPolicy(receipt, connectionID: connectionID, clientName: nil, tabID: session.tabID)
@@ -2773,6 +2783,24 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             return try XCTUnwrap(invocationResult)
         }
 
+        if let oracle {
+            let task = Task { @MainActor in try await invoke("ask_oracle", [
+                "message": .string("Hold Oracle across workspace switch"),
+                "model": .string(AIModel.gpt54Mini.rawValue),
+                "additional_oracles": .array([])
+            ]) }
+            addTeardownBlock { task.cancel() }
+            try await AsyncTestWait.waitUntil("visible Oracle is streaming") { await oracle.isWaitingForSwitch }
+            return {
+                XCTAssertFalse(host.scope.presentation.hasPresenter(for: session))
+                await oracle.finishSwitch()
+                let result = try await task.value
+                XCTAssertEqual(result.objectValue?["response"], .string("Workspace A"))
+                let history = try await invoke("oracle_chat_log", ["chat_id": XCTUnwrap(result.objectValue?["chat_id"])])
+                XCTAssertEqual(history.objectValue?["context_id"], .string(session.tabID.uuidString))
+                XCTAssertEqual(history.objectValue?["messages"]?.arrayValue?.last?.objectValue?["text"], .string("Workspace A"))
+            }
+        }
         if heldTool == .fileEdit {
             return try await holdVisibleFileEdit(host: host, session: session, root: root, otherRoot: otherRoot, invoke: invoke)
         }
@@ -3339,9 +3367,14 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
     }
 
     private func makeVisibleLifetimeWindow(
-        runtime: MCPDomainRuntime, providerResources: AgentRunProviderComposition, transport: MCPService
+        runtime: MCPDomainRuntime, providerResources: AgentRunProviderComposition, transport: MCPService, oracle: ControlledHostOracleTransport? = nil
     ) -> WindowState {
-        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        let window = WindowState(
+            domainRuntime: runtime,
+            visibleAgentProviderResources: providerResources,
+            mcpTransport: transport,
+            aiQueriesServiceFactory: oracle.map { probe in { keys in AIQueriesService(keyManager: keys, sendPromptOverride: { await probe.send($0, model: $1) }) } }
+        )
         window.apiSettingsViewModel.isOpenCodeConnected = true
         WindowStatesManager.shared.registerWindowState(window)
         addTeardownBlock { @MainActor in
