@@ -5733,6 +5733,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             userInfo: [
                 "tabID": tabID,
                 "windowID": windowID,
+                "routeID": runtimeHost.routeID,
                 "previousSessionID": previousSessionID as Any,
                 "sessionID": sessionID as Any
             ]
@@ -16212,7 +16213,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard case let .claimed(claim) = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: false) else { return .retry }
             let isCurrent: @MainActor () -> Bool = {
                 !WindowStatesManager.shared.isTerminating
-                    && WindowStatesManager.shared.allWindows.contains { $0.windowID == endpoint.windowID && !$0.isClosing && $0.agentModeViewModel === self }
+                    && WindowStatesManager.shared.allWindows.contains { $0.windowID == self.windowID && !$0.isClosing && $0.agentModeViewModel === self }
+                    && self.runtimeHost.routeID == endpoint.windowID && !self.runtimeHost.route.isClosing
                     && self.sessions[tabID] === session && stopFence.permitsStart(of: session)
                     && self.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID) == endpoint
                     && self.composerSubmitRuntime.isCurrent(claim)

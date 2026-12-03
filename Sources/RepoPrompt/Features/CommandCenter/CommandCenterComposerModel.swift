@@ -246,7 +246,15 @@ final class CommandCenterComposerModel: ObservableObject {
         guard isActive, GlobalSettingsStore.shared.experimentalCommandCenter() else { return }
         guard case let .session(id) = target, let owner = CommandCenterSubmissionHost.owner(id) else { return }
         runtimeOwner = owner
-        changes = owner.session.objectWillChange.throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true).receive(on: RunLoop.main).sink { [weak self] _ in self?.refresh() }
+        let vm = owner.location.window.agentModeViewModel
+        let sessionChanges = owner.session.objectWillChange.map { _ in () }
+        let oversightChanges = NotificationCenter.default
+            .publisher(for: .agentSessionLinkOverseerProjectionDidChange, object: vm)
+            .map { _ in () }
+        changes = Publishers.Merge(sessionChanges, oversightChanges)
+            .throttle(for: .milliseconds(100), scheduler: RunLoop.main, latest: true)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
     }
 
     func refresh() {

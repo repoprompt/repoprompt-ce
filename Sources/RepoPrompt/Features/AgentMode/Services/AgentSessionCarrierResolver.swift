@@ -101,11 +101,13 @@ enum AgentSessionCarrierResolver {
         @MainActor
         func isCurrent() -> Bool {
             fences.allSatisfy { fence in
-                let store = fence.window.agentModeViewModel.sessionIndexStore
+                let viewModel = fence.window.agentModeViewModel
+                let store = viewModel.sessionIndexStore
                 return !fence.window.isClosing
                     && fence.window.workspaceManager.activeWorkspaceID == fence.workspaceID
                     && store.sessionIndexOwner == fence.owner
                     && store.latestSessionIndexOwner == fence.latestOwner
+                    && viewModel.isAwaitingWorkspaceAdoption == fence.isAwaitingWorkspaceAdoption
             }
         }
     }
@@ -115,6 +117,7 @@ enum AgentSessionCarrierResolver {
         let workspaceID: UUID?
         let owner: AgentModeViewModel.SessionIndexOwner?
         let latestOwner: AgentModeViewModel.SessionIndexOwner?
+        let isAwaitingWorkspaceAdoption: Bool
     }
 
     private struct PhysicalKey: Hashable {
@@ -224,9 +227,12 @@ enum AgentSessionCarrierResolver {
             let vm = window.agentModeViewModel
             let store = vm.sessionIndexStore
             let owner = store.sessionIndexOwner
-            let validOwner = owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false
+            let isAwaitingWorkspaceAdoption = vm.isAwaitingWorkspaceAdoption
+            let validOwner = !isAwaitingWorkspaceAdoption
+                && (owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false)
             snapshot.fences.append(WindowFence(
-                window: window, workspaceID: workspace?.id, owner: owner, latestOwner: store.latestSessionIndexOwner
+                window: window, workspaceID: workspace?.id, owner: owner, latestOwner: store.latestSessionIndexOwner,
+                isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption
             ))
             let ownerEntries = validOwner ? store.ownerValidatedSessionIndex : [:]
             var entries: [UUID: AgentSessionIndexEntry] = [:]

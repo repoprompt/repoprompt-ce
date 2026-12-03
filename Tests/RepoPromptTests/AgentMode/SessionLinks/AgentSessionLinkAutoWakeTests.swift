@@ -1888,6 +1888,10 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .oversightProjection)
     }
 
+    func testCanonicalDelegationDecisionResumesIdleSessionAcrossSeparatedHostRoute() async throws {
+        try await runVisibleLifetimeWitness(switchWorkspace: false, submission: .delegationDecisionResume)
+    }
+
     func testWakePolicyRequiresTheRestoredWriterAfterRebind() throws {
         let f = try fixture()
         let transition = f.session.beginPersistentBindingTransition()
@@ -1988,7 +1992,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
 
     private enum VisibleSubmission: Equatable {
         case composer, composerWithHiddenRow, remoteFollowUp, composerWhileSwitchingTabs
-        case oversightProjection, oversightWhileSwitchingTabs
+        case oversightProjection, oversightWhileSwitchingTabs, delegationDecisionResume
         case firstMessage(FirstSaveAction)
 
         var createsSession: Bool {
@@ -2361,11 +2365,52 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
         }
         let target = try XCTUnwrap(presentedTarget)
         XCTAssertEqual(target.expectedWriterIdentity, command.identity)
+        if submission == .delegationDecisionResume {
+            XCTAssertNotEqual(
+                agent.runtimeHost.routeID, window.windowID,
+                "Canonical visible host must exercise a route ID distinct from the physical window ID"
+            )
+            let batch = AgentDelegationDecisionBatch(decisions: [
+                .init(outcome: "granted", targetSessionID: siblingTab.activeAgentSessionID, text: "Approval granted for oversight link.")
+            ])
+            let outcome = await agent.submitDelegationDecision(
+                batch, tabID: tab.id, expectedSessionID: sessionID, stopFence: .init(session: session)
+            )
+            XCTAssertEqual(outcome, .submitted)
+            try await AsyncTestWait.waitUntil("delegation decision launches the canonical ACP attempt") {
+                session.agentTask != nil && session.runID != nil && session.acpController != nil
+            }
+            let resumeTask = try XCTUnwrap(session.agentTask)
+            _ = try await routeScriptedHostProvider(session)
+            try await gate.waitUntilEntered()
+            XCTAssertEqual(provider.promptedMessages.count, 1)
+            XCTAssertTrue(provider.promptedMessages[0].userMessage.contains("Approval granted for oversight link."))
+            XCTAssertFalse(session.items.contains { $0.kind == .error && $0.text.contains("after five retries") })
+            gate.release()
+            await resumeTask.value
+            XCTAssertEqual(session.runState, .completed)
+
+            // Closing the physical presentation window must still fence a later decision start.
+            window.beginClose()
+            let closedBatch = AgentDelegationDecisionBatch(decisions: [
+                .init(outcome: "granted", targetSessionID: siblingTab.activeAgentSessionID, text: "After window close.")
+            ])
+            let closedOutcome = await agent.submitDelegationDecision(
+                closedBatch, tabID: tab.id, expectedSessionID: sessionID, stopFence: .init(session: session)
+            )
+            if case .submitted = closedOutcome {
+                XCTFail("Closing physical window must not dispatch a delegation decision")
+            }
+            XCTAssertEqual(provider.promptedMessages.count, 1)
+            return
+        }
         if submission == .oversightProjection {
             let observerID = try XCTUnwrap(siblingTab.activeAgentSessionID)
             let (bridge, observer) = try await addVisibleLink(
                 agent: agent, observerTab: siblingTab, workspace: workspace, targetSessionID: sessionID
             )
+            XCTAssertEqual(observer.windowID, host.routeID)
+            XCTAssertNotEqual(observer.windowID, window.windowID)
             await bridge.test_settleProjections()
             let observed = agent.currentMonitorPillProps(tabID: tab.id)
             let overseer = agent.currentMonitorPillProps(tabID: siblingTab.id)
@@ -2376,16 +2421,40 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             XCTAssertEqual(roles[tab.id]?.isOverseen, true)
             XCTAssertEqual(roles[siblingTab.id]?.overseeingCount, 1)
             XCTAssertTrue(agent.sidebarLiveOverseerRelations().contains(.init(overseerSessionID: observerID, overseenSessionID: sessionID)))
-            XCTAssertTrue(WindowStatesManager.shared.agentSessionLinkSetRoutineWakeInterval(enabled: true, seconds: 300, for: observer))
+            let enableOutcome = await bridge.setAutoWakeOnOversightUpdates(true, observerEndpoint: observer)
+            XCTAssertEqual(enableOutcome, .changed(enabled: true, activeLinkCount: 1))
+            XCTAssertTrue(agent.currentMonitorPillProps(tabID: siblingTab.id).autoWakeOnUpdatesEnabled)
+            XCTAssertTrue(bridge.setRoutineWakeInterval(enabled: true, seconds: 300, observerEndpoint: observer))
             XCTAssertTrue(agent.currentMonitorPillProps(tabID: siblingTab.id).routineWakeIntervalEnabled)
             let poll = try await bridge.authorizeTarget(
                 operation: .monitorPoll, observerEndpoint: observer, targetSessionID: sessionID
             ).get()
+            let reference = DomainAgentSessionLinkReference(linkID: poll.lease.linkID, generation: poll.lease.linkGeneration)
             let snooze = await bridge.autoWakeSnoozeProjection(
                 observerEndpoint: observer, targetSessionID: sessionID,
-                expectedReference: .init(linkID: poll.lease.linkID, generation: poll.lease.linkGeneration)
+                expectedReference: reference
             )
             XCTAssertNil(try snooze.get())
+            let snoozeSet = await bridge.mutateAutoWakeSnooze(
+                observerEndpoint: observer, targetSessionID: sessionID,
+                expectedReference: reference, command: .set(durationSeconds: 300), origin: .user
+            )
+            XCTAssertNoThrow(try snoozeSet.get())
+            let disableOutcome = await bridge.setAutoWakeOnOversightUpdates(false, observerEndpoint: observer)
+            XCTAssertEqual(disableOutcome, .changed(enabled: false, activeLinkCount: 1))
+            XCTAssertFalse(agent.currentMonitorPillProps(tabID: siblingTab.id).autoWakeOnUpdatesEnabled)
+
+            // A transiently unhydrated canonical session must not leak a physical-window alias.
+            let observerSession = try XCTUnwrap(host.scope.sessions[siblingTab.id])
+            observerSession.hasLoadedPersistedState = false
+            let transition = observerSession.beginPersistentBindingTransition()
+            let leakedPhysicalAlias = WindowStatesManager.shared.agentSessionLinkCandidates().contains {
+                $0.sessionID == observerID && $0.windowID == window.windowID
+            }
+            XCTAssertFalse(leakedPhysicalAlias, "Unhydrated canonical session must not leak a physical window alias")
+            observerSession.finishPersistentBindingTransition(generation: transition)
+            observerSession.recordRestorationAuthoritative(.persistedPayloadApplied)
+            observerSession.hasLoadedPersistedState = true
             return
         }
         let prompt = "Retain the originating provider"
@@ -2451,7 +2520,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                         sessionID: sessionID, message: prompt
                     ), authorizeDispatch: {})
                 }
-            case .firstMessage, .oversightProjection, .oversightWhileSwitchingTabs:
+            case .firstMessage, .oversightProjection, .oversightWhileSwitchingTabs, .delegationDecisionResume:
                 return XCTFail("First messages must enter through the unlinked composer")
             }
         }
