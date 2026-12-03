@@ -6,6 +6,8 @@ import RepoPromptProcess
 /// Google Antigravity's official ACP runtime provider.
 /// Uses the installed CLI or the managed runtime retained for existing profiles.
 package struct AntigravityACPAgentProvider: ACPAgentProvider {
+    static let yoloLaunchArgument = "--dangerously-skip-permissions"
+
     package let providerID: ACPProviderID = .antigravity
     package let executablePath: String
     package let harnessPath: String?
@@ -59,6 +61,9 @@ package struct AntigravityACPAgentProvider: ACPAgentProvider {
         if managed == nil || isolatedProfile != nil, let cli = installedCLI() {
             let identity = try ExecutableFileIdentity.captureForTrustedPathLaunch(atPath: cli)
             var arguments = ["acp"]
+            if request.autoApproveAllToolPermissions {
+                arguments.append(Self.yoloLaunchArgument)
+            }
             if let isolatedProfile {
                 arguments += ["--gemini-dir", isolatedProfile.path]
             }

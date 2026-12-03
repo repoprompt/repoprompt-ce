@@ -742,6 +742,7 @@ enum AgentSessionLinkACPServerScript {
     /// - `ACP_RPC_LOG` (path): actual JSON-RPC requests and successful responses.
     /// - `ACP_FAIL_METHOD`: rejects the named RPC after any response gate has released.
     /// - `ACP_DEVIN_FIXTURE` (`1`): advertises SWE-2 with medium/high/max thinking choices.
+    /// - `ACP_ADVERTISE_DEFAULT_MODE` (`1`): advertises the provider's native Default mode and starts in it.
     /// - `ACP_USAGE_UPDATE_ON_PROMPT` (`used,size`): a `usage_update` during each prompt.
     /// - `ACP_ASSISTANT_TEXT_ON_PROMPT`: emits one assistant text delta on a successful prompt.
     /// - `ACP_FOREIGN_ADVERTISE_AFTER_PROMPT` (comma list): a list for another session during each prompt.
@@ -768,7 +769,8 @@ enum AgentSessionLinkACPServerScript {
         devin_fixture = os.environ.get("ACP_DEVIN_FIXTURE") == "1"
         current_model = "swe-2-high" if devin_fixture else "model-a"
         current_thinking = "high"
-        current_mode = "ask"
+        default_mode = os.environ.get("ACP_ADVERTISE_DEFAULT_MODE") == "1"
+        current_mode = "default" if default_mode else "ask"
         prompt_count = 0
         overlap_first = os.environ.get("ACP_OVERLAP_FIRST_PROMPT")
         first_prompt_id = None
@@ -802,7 +804,7 @@ enum AgentSessionLinkACPServerScript {
                         {"value": "repoprompt_acp", "name": "RepoPrompt"},
                         {"value": "repoprompt_acp_full_access", "name": "RepoPrompt Full Access"},
                         {"value": "auto_edit", "name": "Auto Edit"}
-                    ]
+                    ] + ([{"value": "default", "name": "Default"}] if default_mode else [])
                 }
             ]
             if devin_fixture:

@@ -106,7 +106,9 @@ private struct OwnerHost: ClaudeNativeSessionHosting {
     func clearExpectedAgentPID(_: pid_t, clientName _: String, runID _: UUID) async {}
 }
 
-private func ownerConfig(command: String = "/usr/bin/false", toolContext: AgentCLIToolContext = .discoverRun) -> ClaudeCodeAgentConfig {
+private func ownerConfig(
+    command: String = "/usr/bin/false", toolContext: AgentCLIToolContext = .discoverRun, permissionMode: String = "default"
+) -> ClaudeCodeAgentConfig {
     ClaudeCodeAgentConfig(
         commandName: command,
         additionalPathHints: [],
@@ -115,7 +117,7 @@ private func ownerConfig(command: String = "/usr/bin/false", toolContext: AgentC
         enableDebugLogging: false,
         sdkConnectTimeoutSeconds: 10,
         sdkRelaunchMaxAttempts: 1,
-        permissionMode: "bypassPermissions",
+        permissionMode: permissionMode,
         allowNativeBashTool: false,
         toolContext: toolContext,
         disallowedBuiltInTools: [],
@@ -231,6 +233,231 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         let suppressed = await controller.shouldSuppressUserFacingStreamResult(AIStreamResult(type: "error", text: "host-abort"))
         XCTAssertTrue(suppressed)
         await controller.shutdown()
+    }
+
+    func testFullAccessAnswersToolPermissionOnlyAfterHostAdmission() async throws {
+        let controller = ClaudeNativeProcessSessionController(
+            host: OwnerHost(), runID: UUID(), tabID: UUID(), windowID: 1,
+            workspacePath: nil, config: ownerConfig(permissionMode: "bypassPermissions"), environmentResolver: OwnerResolver()
+        )
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "full-access", tool: "Bash"), to: controller)
+        let request = try await nextApproval(controller)
+        XCTAssertEqual(writes.count, 0)
+        let receipt = request.requestID.displayValue
+        let refused = await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { _ in .stale })
+        XCTAssertTrue(refused, "An unowned receipt must not surface as a manual prompt")
+        XCTAssertEqual(writes.count, 0, "An unowned receipt must not be answered")
+        let stopped = await Task {
+            await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .automatic
+            })
+        }.value
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(writes.count, 0, "Stop must block a write even if ownership has not been detached")
+        let admitted = await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { _ in .automatic })
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(writes.count, 1)
+        await controller.shutdown()
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        XCTAssertEqual((envelope["response"] as? [String: Any])?["behavior"] as? String, "allow")
+    }
+
+    func testExplicitSessionApprovalMatchesOnlyThatToolAndController() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "first", tool: "Bash"), to: controller)
+        let first = try await nextApproval(controller)
+        await controller.respondToPermissionRequest(id: first.requestID.displayValue, decision: .accept)
+        try await feed(permissionFrame(id: "second", tool: "Bash", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
+        let second = try await nextApproval(controller)
+        XCTAssertEqual(second.sessionApprovalScope, .toolSession)
+        let oneTimeDidNotPersist = await controller.autoApproveAdmittedPermissionRequest(
+            id: second.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(oneTimeDidNotPersist)
+        XCTAssertEqual(writes.count, 1)
+        await controller.respondToPermissionRequest(id: second.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true)
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        XCTAssertNil(response["updatedPermissions"], "A local grant must not forward provider persistence suggestions")
+        try await feed(permissionFrame(id: "third", tool: "Bash"), to: controller)
+        let third = try await nextApproval(controller)
+        XCTAssertEqual(writes.count, 2, "A remembered grant must wait for host admission")
+        let admitted = await controller.autoApproveAdmittedPermissionRequest(
+            id: third.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(writes.count, 3)
+        try await feed(permissionFrame(id: "other", tool: "Write"), to: controller)
+        let other = try await nextApproval(controller, expectedCancellations: [third.requestID.displayValue])
+        let otherWasApproved = await controller.autoApproveAdmittedPermissionRequest(
+            id: other.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(otherWasApproved)
+        XCTAssertEqual(writes.count, 3)
+        await controller.shutdown()
+
+        let replacement = await self.controller()
+        let replacementWrites = OwnerWrittenLines()
+        await replacement.test_installConfigurationTransport(write: { replacementWrites.append($0) })
+        addTeardownBlock { await replacement.shutdown() }
+        try await feed(initFrame, to: replacement)
+        try await feed(permissionFrame(id: "replacement", tool: "Bash"), to: replacement)
+        let replacementRequest = try await nextApproval(replacement)
+        let replacementWasApproved = await replacement.autoApproveAdmittedPermissionRequest(
+            id: replacementRequest.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(replacementWasApproved)
+        XCTAssertEqual(replacementWrites.count, 0)
+    }
+
+    func testNativeSessionAndAmendmentDecisionsReplyOnceWithoutProviderPermissionUpdates() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        let decisions: [AgentApprovalDecision] = [.acceptForSession, .acceptWithExecpolicyAmendment(#"["echo","fixture"]"#)]
+        for (index, decision) in decisions.enumerated() {
+            let id = "synthetic-allow-\(index)"
+            try await feed(permissionFrame(id: id, tool: "Read", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
+            let request = try await nextApproval(controller)
+            let alreadyAllowed = await controller.autoApproveAdmittedPermissionRequest(
+                id: request.requestID.displayValue, admission: { _ in .automatic }
+            )
+            XCTAssertFalse(alreadyAllowed, "The prior non-card response did not remember the tool")
+            await controller.respondToPermissionRequest(id: request.requestID.displayValue, decision: decision)
+            XCTAssertEqual(writes.count, index + 1)
+            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: index))) as? [String: Any])
+            let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+            XCTAssertEqual(envelope["request_id"] as? String, id)
+            let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+            XCTAssertEqual(response["behavior"] as? String, "allow")
+            XCTAssertEqual((response["updatedInput"] as? [String: Any])?["command"] as? String, "echo fixture")
+            XCTAssertNil(response["updatedPermissions"])
+        }
+    }
+
+    func testSafeDefaultsRevokesRememberedGrantAndFencesOldCard() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "explicit", tool: "Read"), to: controller)
+        let explicit = try await nextApproval(controller)
+        await controller.respondToPermissionRequest(
+            id: explicit.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        )
+        try await feed(permissionFrame(id: "old-card", tool: "Read", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
+        let oldCard = try await nextApproval(controller)
+
+        let safe = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "default", allowsSessionToolGrants: false)))
+        let allowedWhileChanging = await controller.autoApproveAdmittedPermissionRequest(
+            id: oldCard.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(allowedWhileChanging)
+        XCTAssertEqual(writes.count, 1)
+        let safeApplied = await controller.applyStagedPermissionPolicy(revision: safe)
+        XCTAssertTrue(safeApplied)
+        await controller.respondToPermissionRequest(
+            id: oldCard.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        )
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        XCTAssertNil(response["updatedPermissions"])
+
+        try await feed(permissionFrame(id: "safe-card", tool: "Read"), to: controller)
+        let safeCard = try await nextApproval(controller)
+        XCTAssertEqual(safeCard.sessionApprovalScope, .oneTime)
+        let safeAuto = await controller.autoApproveAdmittedPermissionRequest(
+            id: safeCard.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(safeAuto)
+        let configured = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "default", allowsSessionToolGrants: true)))
+        let configuredApplied = await controller.applyStagedPermissionPolicy(revision: configured)
+        XCTAssertTrue(configuredApplied)
+        let oldToolGrantSurvived = await controller.autoApproveAdmittedPermissionRequest(
+            id: safeCard.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(oldToolGrantSurvived)
+        XCTAssertEqual(writes.count, 2)
+    }
+
+    func testLivePermissionDowngradeRequiresItsNativeAcknowledgment() async throws {
+        for accepted in [true, false] {
+            let controller = ClaudeNativeProcessSessionController(
+                host: OwnerHost(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePath: nil, config: ownerConfig(permissionMode: "bypassPermissions"), environmentResolver: OwnerResolver()
+            )
+            let writes = OwnerWrittenLines()
+            let modeSent = expectation(description: "Live permission mode request written")
+            await controller.test_installConfigurationTransport(controlRequest: nil, write: { data in
+                writes.append(data)
+                if writes.count == 1 { modeSent.fulfill() }
+            })
+            addTeardownBlock { await controller.shutdown() }
+            try await feed(initFrame, to: controller)
+            try await feed(permissionFrame(id: "restricted", tool: "Read"), to: controller)
+            let request = try await nextApproval(controller)
+            let receipt = request.requestID.displayValue
+
+            let revision = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "default", allowsSessionToolGrants: true)))
+            let change = Task { await controller.applyStagedPermissionPolicy(revision: revision) }
+            await fulfillment(of: [modeSent], timeout: 2)
+            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+            let command = try XCTUnwrap(frame["request"] as? [String: Any])
+            XCTAssertEqual(frame["type"] as? String, "control_request")
+            XCTAssertEqual(command["subtype"] as? String, "set_permission_mode")
+            XCTAssertEqual(command["mode"] as? String, "default")
+            try await feed([
+                "type": "control_response",
+                "response": ["request_id": "unrelated-control", "subtype": "error", "error": "Unrelated fixture request"]
+            ], to: controller)
+            let deniedBeforeAck = await controller.autoApproveAdmittedPermissionRequest(
+                id: receipt, admission: { _ in .automatic }
+            )
+            XCTAssertFalse(deniedBeforeAck)
+            XCTAssertEqual(writes.count, 1)
+            let requestID = try XCTUnwrap(frame["request_id"] as? String)
+            var ack: [String: Any] = ["request_id": requestID, "subtype": accepted ? "success" : "error"]
+            if !accepted { ack["error"] = "Fixture rejected permission change" }
+            try await feed(["type": "control_response", "response": ack], to: controller)
+            let applied = await change.value
+            XCTAssertEqual(applied, accepted)
+            if accepted {
+                let deniedAfterAck = await controller.autoApproveAdmittedPermissionRequest(
+                    id: receipt, admission: { _ in .automatic }
+                )
+                XCTAssertFalse(deniedAfterAck, "Full Access no longer authorizes new writes")
+                XCTAssertEqual(writes.count, 1)
+            } else {
+                let denial = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+                let envelope = try XCTUnwrap(denial["response"] as? [String: Any])
+                XCTAssertEqual(envelope["request_id"] as? String, "restricted")
+                XCTAssertEqual((envelope["response"] as? [String: Any])?["behavior"] as? String, "deny")
+                await controller.respondToPermissionRequest(id: receipt, decision: .accept)
+                XCTAssertEqual(writes.count, 2, "The retired request cannot be accepted")
+            }
+        }
+    }
+
+    private func permissionFrame(id: String, tool: String, suggestions: [[String: String]]? = nil) -> [String: Any] {
+        var request: [String: Any] = ["subtype": "can_use_tool", "tool_name": tool, "input": ["command": "echo fixture"]]
+        request["permission_suggestions"] = suggestions
+        return ["type": "control_request", "request_id": id, "request": request]
     }
 
     func testCancelledPermissionReceiptCannotAnswerReusedNativeID() async throws {

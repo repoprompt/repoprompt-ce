@@ -711,7 +711,14 @@ final class AgentTabSession: ObservableObject {
     var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation] = []
     /// Permission profile for the current session. Set to `.mcpSafeDefaults`
     /// when MCP control is active, `.userConfigured` otherwise.
-    var permissionProfile: AgentProviderPermissionProfile = .userConfigured
+    var permissionProfile: AgentProviderPermissionProfile = .userConfigured {
+        didSet {
+            if permissionProfile != oldValue { permissionProfileDidChange?() }
+        }
+    }
+
+    var permissionProfileDidChange: (() -> Void)?
+    var antigravityPermissionUpdateID: UUID?
 
     typealias PendingInstruction = AgentRunPendingInstruction
 

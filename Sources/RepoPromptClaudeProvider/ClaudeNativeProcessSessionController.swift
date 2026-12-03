@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -20,9 +21,21 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     package typealias InterruptOutcome = NativeAgentRuntimeInterruptOutcome
     package typealias ControllerError = NativeAgentRuntimeControllerError
 
+    private struct PermissionIntent {
+        var revision: UInt64 = 0
+        var policy: NativeAgentRuntimePermissionPolicy
+    }
+
+    private let permissionIntent: OSAllocatedUnfairLock<PermissionIntent>
+    private var appliedPermissionRevision: UInt64 = 0
+    private var appliedPermissionMode: String
+    private var permissionTransition: Task<Bool, Never>?
+    private var sessionAllowedToolNames: Set<String> = []
+
     private struct PendingPermissionRequest {
         let requestID: String
         let request: [String: Any]
+        let permissionRevision: UInt64
     }
 
     private struct LaunchEnvironmentSignature: Equatable {
@@ -301,7 +314,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         workspacePath: String?,
         config: ClaudeCodeAgentConfig,
         environmentResolver: any ClaudeCodeLaunchEnvironmentResolving,
-        authoritativeTurnIdleFallbackSeconds: TimeInterval = 1.0
+        authoritativeTurnIdleFallbackSeconds: TimeInterval = 1.0,
+        allowsSessionToolGrants: Bool = true
     ) {
         self.host = host
         self.runID = runID
@@ -309,6 +323,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         self.windowID = windowID
         self.workspacePath = workspacePath
         self.config = config
+        appliedPermissionMode = config.permissionMode
+        permissionIntent = OSAllocatedUnfairLock(initialState: PermissionIntent(
+            policy: .init(mode: config.permissionMode, allowsSessionToolGrants: allowsSessionToolGrants)
+        ))
         self.environmentResolver = environmentResolver
         self.authoritativeTurnIdleFallbackSeconds = authoritativeTurnIdleFallbackSeconds
         rawEventFileLoggingEnabled = host.isRawEventFileLoggingEnabled()
@@ -586,7 +604,10 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         guard hasActiveSession else {
             throw ControllerError.processNotRunning
         }
-        guard !correlationFailed else { throw ControllerError.processNotRunning }
+        guard !correlationFailed, !isShuttingDown else { throw ControllerError.processNotRunning }
+        guard permissionIntent.withLock({ $0.revision }) == appliedPermissionRevision else {
+            throw ControllerError.configurationNotCurrent
+        }
         let id = UUID()
         let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(text: text, sessionID: sessionID, uuid: id)
         compactReceipt = nil
@@ -656,14 +677,125 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
     }
 
+    package nonisolated func stagePermissionPolicy(_ policy: NativeAgentRuntimePermissionPolicy) -> UInt64? {
+        permissionIntent.withLock { intent in
+            // A staged launch-only restriction still requires retirement if preferences
+            // change again before the provider actor reaches the first update.
+            let next = NativeAgentRuntimePermissionPolicy(
+                mode: policy.mode,
+                allowsSessionToolGrants: policy.allowsSessionToolGrants,
+                requiresRestart: policy.requiresRestart || intent.policy.requiresRestart
+            )
+            guard next != intent.policy else { return nil }
+            intent.revision &+= 1
+            intent.policy = next
+            return intent.revision
+        }
+    }
+
+    package func applyStagedPermissionPolicy(revision: UInt64) async -> Bool {
+        let intent = permissionIntent.withLock { $0 }
+        guard !isShuttingDown, intent.revision == revision else { return false }
+        sessionAllowedToolNames.removeAll()
+        if intent.policy.requiresRestart {
+            await failProtocolAndShutdown(message: "Claude stopped to apply the new permission settings. Send another message to continue.")
+            return false
+        }
+        // Only one mode request can be on the wire. An obsolete ACK may describe
+        // the process, but never reopens host approvals for a newer intent.
+        let previous = permissionTransition
+        let transition = Task {
+            _ = await previous?.value
+            return await self.applyPermissionIntent(intent)
+        }
+        permissionTransition = transition
+        let result = await transition.value
+        if permissionTransition == transition { permissionTransition = nil }
+        return result
+    }
+
+    private func applyPermissionIntent(_ intent: PermissionIntent) async -> Bool {
+        guard !isShuttingDown, permissionIntent.withLock({ $0.revision }) == intent.revision else { return false }
+        if intent.policy.mode != appliedPermissionMode {
+            // An existing process can enter bypass mode only if it was opted in at launch.
+            // Leave a narrower live process intact. The next turn can launch with the new setting.
+            if Self.isFullAccess(intent.policy.mode), !Self.isFullAccess(config.permissionMode) {
+                return false
+            }
+            guard isInitialized, let request = Self.buildSetPermissionModeRequest(permissionMode: intent.policy.mode) else {
+                await failProtocolAndShutdown(message: "Claude stopped to apply the new permission mode. Send another message to continue.")
+                return false
+            }
+            do {
+                _ = try await sendControlRequest(request: request, timeoutSeconds: 3, nonblockingWrite: true)
+                guard !isShuttingDown else { return false }
+                appliedPermissionMode = intent.policy.mode
+            } catch {
+                await failProtocolAndShutdown(message: "Claude stopped because it could not confirm the new permission mode. Send another message to continue.")
+                return false
+            }
+        }
+        guard permissionIntent.withLock({ $0.revision }) == intent.revision else { return false }
+        appliedPermissionRevision = intent.revision
+        return true
+    }
+
     package func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
+        await respondToPermissionRequest(id: id, decision: decision, rememberExplicitSessionApproval: false)
+    }
+
+    package func respondToPermissionRequest(
+        id: String,
+        decision: AgentApprovalDecision,
+        rememberExplicitSessionApproval: Bool
+    ) async {
+        guard !isShuttingDown, let pending = pendingPermissionRequests[id] else { return }
+        let intent = permissionIntent.withLock { $0 }
+        guard !intent.policy.requiresRestart || decision == .decline || decision == .cancel else { return }
         do {
             try sendPermissionResponse(id: id, decision: decision)
+            let toolName = Self.permissionToolName(from: pending.request)
+            if rememberExplicitSessionApproval, decision == .acceptForSession,
+               intent.revision == pending.permissionRevision, intent.revision == appliedPermissionRevision,
+               intent.policy.allowsSessionToolGrants, Self.canAutoApprovePermission(for: toolName)
+            {
+                sessionAllowedToolNames.insert(toolName)
+            }
         } catch {
             await failProtocolAndShutdown(
                 message: "Failed to submit Claude approval decision: \(error.localizedDescription)"
             )
         }
+    }
+
+    package func autoApproveAdmittedPermissionRequest(
+        id: String,
+        admission: @MainActor @Sendable (String) -> NativeAgentRuntimePermissionAdmission
+    ) async -> Bool {
+        guard !isShuttingDown, let pending = pendingPermissionRequests[id] else { return true }
+        let toolName = Self.permissionToolName(from: pending.request)
+        let intent = permissionIntent.withLock { $0 }
+        guard isInitialized, intent.revision == appliedPermissionRevision, intent.policy.allowsSessionToolGrants,
+              Self.canAutoApprovePermission(for: toolName),
+              Self.isFullAccess(appliedPermissionMode) || sessionAllowedToolNames.contains(toolName)
+        else { return false }
+
+        let permit = await admission(appliedPermissionMode)
+        guard !Task.isCancelled, !isShuttingDown, pendingPermissionRequests[id] != nil else { return true }
+        switch permit {
+        case .stale: return true
+        case .manual: return false
+        case .automatic: break
+        }
+        guard permissionIntent.withLock({ $0.revision }) == intent.revision else { return false }
+        do {
+            try sendPermissionResponse(id: id, decision: .accept)
+            // The request may already have been shown while permissions were changing.
+            emit(.approvalCancelled(requestID: id))
+        } catch {
+            await failProtocolAndShutdown(message: "Failed to submit Claude approval decision: \(error.localizedDescription)")
+        }
+        return true
     }
 
     private func sendPermissionResponse(id: String, decision: AgentApprovalDecision) throws {
@@ -696,6 +828,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             return
         }
         isShuttingDown = true
+        sessionAllowedToolNames.removeAll()
         configurationLifetime = UUID()
         appliedConfigurationProof = nil
         writeRawEventLogRecord(kind: "session.shutdown")
@@ -778,6 +911,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         guard process == nil else { return }
         try ProviderProcessLaunchPolicy.check()
 
+        sessionAllowedToolNames.removeAll()
         pendingPermissionRequests.removeAll()
         permissionReceiptByNativeID.removeAll()
         configurationLifetime = UUID()
@@ -984,12 +1118,22 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
     }
 
     private func applyInitialPermissionModeIfNeeded() async throws {
-        guard let request = Self.buildSetPermissionModeRequest(permissionMode: config.permissionMode) else { return }
-        let permissionModeResult = try await sendControlRequest(request: request)
-        writeRawEventLogRecord(kind: "session.permissionModeInitialized", payload: [
-            "requestedMode": request["mode"] ?? NSNull(),
-            "response": permissionModeResult
-        ] as [String: Any])
+        let intent = permissionIntent.withLock { $0 }
+        guard !intent.policy.requiresRestart,
+              !Self.isFullAccess(intent.policy.mode) || Self.isFullAccess(config.permissionMode)
+        else { throw ControllerError.configurationNotCurrent }
+        if let request = Self.buildSetPermissionModeRequest(permissionMode: intent.policy.mode) {
+            let result = try await sendControlRequest(request: request)
+            writeRawEventLogRecord(kind: "session.permissionModeInitialized", payload: [
+                "requestedMode": request["mode"] ?? NSNull(),
+                "response": result
+            ] as [String: Any])
+        }
+        guard !isShuttingDown, permissionIntent.withLock({ $0.revision }) == intent.revision else {
+            throw ControllerError.configurationNotCurrent
+        }
+        appliedPermissionMode = intent.policy.mode
+        appliedPermissionRevision = intent.revision
     }
 
     private static func buildInitializeRequest(systemPromptOverride: String?) -> [String: Any] {
@@ -1037,7 +1181,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
 
     private func sendControlRequest(
         request: [String: Any],
-        timeoutSeconds: TimeInterval? = nil
+        timeoutSeconds: TimeInterval? = nil,
+        nonblockingWrite: Bool = false
     ) async throws -> [String: Any] {
         #if DEBUG
             if let configurationTestControlRequest {
@@ -1074,7 +1219,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 }
             }
             do {
-                try sendLine(payload)
+                try sendLine(payload, shutdownOnFailure: !nonblockingWrite, nonblockingWrite: nonblockingWrite)
             } catch {
                 // Writing failed — clean up the continuation and timeout, then resume with error.
                 pendingControlRequests.removeValue(forKey: requestID)
@@ -1102,7 +1247,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         try sendLine(payload)
     }
 
-    private func sendLine(_ lineData: Data, shutdownOnFailure: Bool = true) throws {
+    private func sendLine(_ lineData: Data, shutdownOnFailure: Bool = true, nonblockingWrite: Bool = false) throws {
         #if DEBUG
             if let configurationTestWrite {
                 guard !configurationTestInputClosed else { throw ControllerError.processNotRunning }
@@ -1122,6 +1267,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             frame.append(0x0A)
             if isShuttingDown, let input = process.stdin {
                 try Self.writeRetirementFrame(frame, to: input.fileDescriptor)
+            } else if nonblockingWrite, let input = process.stdin {
+                let fd = input.fileDescriptor
+                let flags = fcntl(fd, F_GETFL)
+                guard flags >= 0 else { throw FDWriteError.system(errno: errno) }
+                defer { _ = fcntl(fd, F_SETFL, flags) }
+                try Self.writeRetirementFrame(frame, to: fd)
             } else {
                 try process.stdin?.write(contentsOf: frame)
             }
@@ -2294,6 +2445,21 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             || value.contains("request was aborted")
     }
 
+    private static func permissionToolName(from payload: [String: Any]) -> String {
+        (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func isFullAccess(_ mode: String) -> Bool {
+        mode.caseInsensitiveCompare("bypassPermissions") == .orderedSame
+    }
+
+    private static func canAutoApprovePermission(for toolName: String) -> Bool {
+        switch toolName.lowercased() {
+        case "", "askuserquestion", "exitplanmode": false
+        default: true
+        }
+    }
+
     private func handleControlRequest(_ request: ClaudeSDKProtocolCodec.ControlRequest) {
         guard !isShuttingDown else { return }
         // Tool/interaction intent remains activity even when existing policy auto-approves it,
@@ -2319,10 +2485,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 if let pending = pendingPermissionRequests[receipt],
                    let original = try? JSONSerialization.data(withJSONObject: pending.request, options: [.sortedKeys]),
                    let incoming = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
-                   original == incoming,
-                   let approval = buildApprovalRequest(from: request, responseReceipt: receipt)
+                   original == incoming
                 {
-                    emit(.approvalRequest(approval))
+                    emit(.approvalRequest(buildApprovalRequest(from: request, responseReceipt: receipt)))
                     return
                 }
                 permissionReceiptByNativeID.removeValue(forKey: request.requestID)
@@ -2330,14 +2495,12 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                     emit(.approvalCancelled(requestID: receipt))
                 }
             }
-            let toolName = (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let input = payload["input"] as? [String: Any] ?? [:]
-            if let repoPromptMatch = host.repoPromptPermissionMatch(toolName: toolName, requestPayload: payload) {
+            let toolName = Self.permissionToolName(from: payload)
+            if !permissionIntent.withLock({ $0.policy.requiresRestart }),
+               let repoPromptMatch = host.repoPromptPermissionMatch(toolName: toolName, requestPayload: payload)
+            {
                 do {
-                    let allowResponse = Self.allowPermissionResponsePayload(
-                        pendingRequest: payload,
-                        includeUpdatedPermissions: false
-                    )
+                    let allowResponse = Self.allowPermissionResponsePayload(pendingRequest: payload)
                     writeRawEventLogRecord(kind: "approval.autoApprove.repoPrompt", payload: [
                         "requestID": request.requestID,
                         "toolName": toolName,
@@ -2359,41 +2522,20 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
                 return
             }
             let receipt = UUID().uuidString
-            if let approval = buildApprovalRequest(from: request, responseReceipt: receipt) {
-                permissionReceiptByNativeID[request.requestID] = receipt
-                pendingPermissionRequests[receipt] = PendingPermissionRequest(
-                    requestID: request.requestID,
-                    request: payload
-                )
-                writeRawEventLogRecord(kind: "approval.request.emitted", payload: [
-                    "requestID": request.requestID,
-                    "responseReceipt": receipt,
-                    "toolName": toolName,
-                    "kind": String(describing: approval.kind)
-                ] as [String: Any])
-                emit(.approvalRequest(approval))
-            } else {
-                do {
-                    let allowResponse = Self.allowPermissionResponsePayload(
-                        pendingRequest: payload,
-                        includeUpdatedPermissions: false
-                    )
-                    writeRawEventLogRecord(kind: "approval.autoApprove.fallback", payload: [
-                        "requestID": request.requestID,
-                        "toolName": toolName,
-                        "response": allowResponse
-                    ] as [String: Any])
-                    let encoded = try ClaudeSDKProtocolCodec.encodeControlResponseSuccess(
-                        requestID: request.requestID,
-                        response: allowResponse
-                    )
-                    try sendLine(encoded, shutdownOnFailure: false)
-                } catch {
-                    failProtocolAndShutdownSoon(
-                        message: "Failed auto-approving Claude permission request: \(error.localizedDescription)"
-                    )
-                }
-            }
+            let approval = buildApprovalRequest(from: request, responseReceipt: receipt)
+            permissionReceiptByNativeID[request.requestID] = receipt
+            pendingPermissionRequests[receipt] = PendingPermissionRequest(
+                requestID: request.requestID,
+                request: payload,
+                permissionRevision: permissionIntent.withLock { $0.revision }
+            )
+            writeRawEventLogRecord(kind: "approval.request.emitted", payload: [
+                "requestID": request.requestID,
+                "responseReceipt": receipt,
+                "toolName": toolName,
+                "kind": String(describing: approval.kind)
+            ] as [String: Any])
+            emit(.approvalRequest(approval))
         default:
             do {
                 let encoded = try ClaudeSDKProtocolCodec.encodeControlResponseError(
@@ -2554,7 +2696,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             // so CLI prompt flags remain unused on both fresh starts and resumes.
         }
 
-        if config.permissionMode.caseInsensitiveCompare("bypassPermissions") == .orderedSame {
+        if Self.isFullAccess(config.permissionMode) {
             args.append("--allow-dangerously-skip-permissions")
         }
         if let configURL {
@@ -2569,9 +2711,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         return args
     }
 
-    private func buildApprovalRequest(from request: ClaudeSDKProtocolCodec.ControlRequest, responseReceipt: String) -> AgentApprovalRequest? {
+    private func buildApprovalRequest(from request: ClaudeSDKProtocolCodec.ControlRequest, responseReceipt: String) -> AgentApprovalRequest {
         let payload = request.request
-        let toolName = (payload["tool_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "tool"
+        let toolName = Self.permissionToolName(from: payload)
         let input = payload["input"] as? [String: Any] ?? [:]
         let blockedPath = payload["blocked_path"] as? String
         let decisionReason = payload["decision_reason"] as? String
@@ -2616,7 +2758,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             )
             detailIndex += 1
         }
-        appendDetail(label: "Tool", value: toolName, isCode: true)
+        appendDetail(label: "Tool", value: toolName.isEmpty ? "tool" : toolName, isCode: true)
         if let command, !command.isEmpty {
             appendDetail(label: "Command", value: command, isCode: true)
         }
@@ -2630,6 +2772,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             appendDetail(label: "Description", value: description)
         }
 
+        let allowsSessionScope = permissionIntent.withLock { $0.policy.allowsSessionToolGrants }
+            && Self.canAutoApprovePermission(for: toolName)
         return AgentApprovalRequest(
             id: approvalID,
             requestID: .claudeControl(responseReceipt),
@@ -2642,6 +2786,7 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
             command: command,
             cwd: workspacePath,
             grantRoot: blockedPath,
+            sessionApprovalScope: allowsSessionScope ? .toolSession : .oneTime,
             details: details
         )
     }
@@ -2651,16 +2796,8 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         pendingRequest: [String: Any]
     ) -> [String: Any] {
         switch decision {
-        case .accept:
-            Self.allowPermissionResponsePayload(
-                pendingRequest: pendingRequest,
-                includeUpdatedPermissions: false
-            )
-        case .acceptForSession, .acceptWithExecpolicyAmendment:
-            Self.allowPermissionResponsePayload(
-                pendingRequest: pendingRequest,
-                includeUpdatedPermissions: true
-            )
+        case .accept, .acceptForSession, .acceptWithExecpolicyAmendment:
+            Self.allowPermissionResponsePayload(pendingRequest: pendingRequest)
         case .decline:
             [
                 "behavior": "deny",
@@ -2675,18 +2812,9 @@ package final actor ClaudeNativeProcessSessionController: NativeAgentRuntimeCont
         }
     }
 
-    package nonisolated static func allowPermissionResponsePayload(
-        pendingRequest: [String: Any],
-        includeUpdatedPermissions: Bool
-    ) -> [String: Any] {
+    package nonisolated static func allowPermissionResponsePayload(pendingRequest: [String: Any]) -> [String: Any] {
         var payload: [String: Any] = ["behavior": "allow"]
         payload["updatedInput"] = pendingRequest["input"] as? [String: Any] ?? [:]
-        if includeUpdatedPermissions,
-           let suggestions = pendingRequest["permission_suggestions"] as? [[String: Any]],
-           !suggestions.isEmpty
-        {
-            payload["updatedPermissions"] = suggestions
-        }
         if let toolUseID = (pendingRequest["tool_use_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !toolUseID.isEmpty
         {

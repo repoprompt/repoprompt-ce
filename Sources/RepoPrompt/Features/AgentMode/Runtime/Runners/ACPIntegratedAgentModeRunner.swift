@@ -7,6 +7,8 @@ import RepoPromptSettingsCore
 
 @MainActor
 final class ACPIntegratedAgentModeRunner {
+    private let antigravityPermission: (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding
+
     private enum PromptPhase { case setup, entered, providerDispatch }
 
     private enum TransientOperationResult {
@@ -200,8 +202,13 @@ final class ACPIntegratedAgentModeRunner {
     init(
         hooks: AgentModeRunService.Hooks,
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
-        toolTrackingHooks: AgentToolTrackingHooks
+        toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
+            let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
+            return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
+        }
     ) {
+        self.antigravityPermission = antigravityPermission
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
@@ -284,6 +291,12 @@ final class ACPIntegratedAgentModeRunner {
             }
         }
         let freshRunRequest = runRequest
+        let installAntigravityPermissionAuthority: (ACPAgentSessionController) -> Void = { controller in
+            guard runRequest.agentKind == .antigravity else { return }
+            let authority = origin.writer.scope.executableHost?.providerBindingService
+                .antigravityFullAccessAuthority(for: session.permissionProfile) ?? { false }
+            controller.updateAntigravityFullAccessAuthority(authority)
+        }
         let admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool = { [self] probe, controller in
             #if DEBUG
                 testAfterExistingControllerProbe?(probe)
@@ -351,6 +364,7 @@ final class ACPIntegratedAgentModeRunner {
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
                 guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
+                installAntigravityPermissionAuthority(existingController)
                 launchReusedSessionRun(
                     tabID: tabID,
                     session: session,
@@ -479,6 +493,7 @@ final class ACPIntegratedAgentModeRunner {
                                     await refuse()
                                     return nil
                                 }
+                                installAntigravityPermissionAuthority(controller)
                                 session.acpController = controller
                                 let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
                                 session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
@@ -787,9 +802,16 @@ final class ACPIntegratedAgentModeRunner {
         targetRunAttemptID: UUID?,
         targetController: ACPAgentSessionController,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
-        inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
+        inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil
     ) async -> Bool {
+        let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
+            guard validateCurrentInput() else { return false }
+            guard runRequest.agentKind == .antigravity, let mode = runRequest.sessionModeID else { return true }
+            let current = antigravityPermission(session.permissionProfile)
+            return current.acpSessionModeID == mode
+                && current.autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
+        }
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
         guard runRequest.agentKind == session.selectedAgent,
@@ -806,7 +828,7 @@ final class ACPIntegratedAgentModeRunner {
             log("active prompt preflight rejected selected=\(session.selectedAgent.rawValue) request=\(runRequest.agentKind.rawValue) state=\(session.runState.rawValue) runID=\(String(describing: session.runID)) targetRunID=\(String(describing: targetRunID)) attempt=\(String(describing: session.activeRunAttemptID)) targetAttempt=\(String(describing: targetRunAttemptID)) hasController=\(session.acpController != nil) controllerMatches=\(session.acpController === targetController)", runID: diagnosticRunID)
             return false
         }
-        guard await controller.isCompatibleWith(request: runRequest) else {
+        guard await controller.isCompatibleWith(request: runRequest, forActiveSteering: true) else {
             log("active prompt preflight rejected incompatible ACP request model=\(runRequest.modelString ?? "default") workspace=\(runRequest.workspacePath ?? "nil")", runID: runID)
             return false
         }
@@ -1157,7 +1179,15 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let bootstrap = try await controller.bootstrap()
+                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
+                    { [self, session] in
+                        session.acpController === controller &&
+                            antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
+                    }
+                } else {
+                    nil
+                }
+                let bootstrap = try await controller.bootstrap(permitsLaunch: permitsLaunch)
                 providerInitializationCompleted = true
                 await lease.providerInitializationCompleted(provider: providerName, outcome: "ready")
                 log("bootstrap completed sessionID=\(bootstrap.sessionID)", runID: runID)
@@ -1516,6 +1546,18 @@ final class ACPIntegratedAgentModeRunner {
             attachmentReservationID: attachmentReservationID, retainsController: retainsControllerOnRefusal,
             dedicatedNoteID: dedicatedNoteID
         ) else { return .superseded }
+        let antigravityPermissionAtDispatch: AgentProviderRuntimePermissionBinding? = runRequest.agentKind == .antigravity
+            && runRequest.sessionModeID != nil ? antigravityPermission(session.permissionProfile) : nil
+        let antigravityPermissionIsCurrent = { [self] in
+            antigravityPermissionAtDispatch.map { antigravityPermission(session.permissionProfile) == $0 } ?? true
+        }
+        if let permission = antigravityPermissionAtDispatch {
+            let mode = permission.acpSessionModeID ?? runRequest.sessionModeID
+            guard await controller.hasConfiguredAntigravityPermissionMode(mode, yolo: permission.autoApproveAllACPToolPermissions),
+                  antigravityPermissionIsCurrent(), receipt.disposition(for: session) == .current,
+                  isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID), session.acpController === controller
+            else { return .cancelled }
+        }
         log("prompt turn begin", runID: runID)
         setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
         var carry = AgentSelfCompactParkedPrefix.prepare(initialMessageForRun, session: session) {
@@ -1590,7 +1632,9 @@ final class ACPIntegratedAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return .cancelled
             }
-            guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false else {
+            guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false,
+                  antigravityPermissionIsCurrent()
+            else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
             }
@@ -1949,7 +1993,7 @@ final class ACPIntegratedAgentModeRunner {
         runAttemptID: UUID,
         controller: ACPAgentSessionController,
         runRequest: ACPRunRequest,
-        admission: @escaping @MainActor () -> Bool
+        admission: @escaping @MainActor @Sendable () -> Bool
     ) async throws -> Bool {
         try await Self.performConfigurationSequenceIfCurrent(
             isCurrent: admission,
@@ -1971,15 +2015,29 @@ final class ACPIntegratedAgentModeRunner {
                     try report.validateNoSkippedSelections()
                 },
                 {
+                    guard runRequest.agentKind != .antigravity else { return }
                     await controller.setAutoApproveAllToolPermissions(
                         runRequest.autoApproveAllToolPermissions
                     )
                 },
                 { [self] in
-                    try await applyRequestedSessionModeIfNeeded(
-                        runRequest.sessionModeID,
-                        controller: controller
-                    )
+                    if runRequest.agentKind == .antigravity, let capturedMode = runRequest.sessionModeID {
+                        let profile = session.permissionProfile
+                        let permission = antigravityPermission(profile)
+                        let mode = permission.acpSessionModeID ?? capturedMode
+                        let yolo = permission.autoApproveAllACPToolPermissions
+                        let isCurrent: @MainActor @Sendable () -> Bool = { [self] in
+                            admission() && session.permissionProfile == profile && antigravityPermission(profile) == permission
+                        }
+                        try await controller.applyAntigravityPermissionMode(
+                            mode, yolo: yolo, allowPrivilegeIncrease: false, isCurrent: isCurrent
+                        )
+                        guard isCurrent(), await controller.hasConfiguredAntigravityPermissionMode(mode, yolo: yolo), isCurrent() else {
+                            throw ConfigurationInterrupted()
+                        }
+                    } else {
+                        try await applyRequestedSessionModeIfNeeded(runRequest.sessionModeID, controller: controller)
+                    }
                 }
             ]
         )

@@ -3818,6 +3818,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     }
                 }
                 .store(in: &cancellables)
+            NotificationCenter.default.publisher(for: .agentPermissionSecureStoreDidChange, object: secureStore)
+                .filter { notification in
+                    notification.userInfo?[AgentPermissionSecureStoreNotificationKey.domain] as? String == AgentPermissionSecureDomain.antigravity.rawValue
+                }
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.providerPreferenceDidChange(.antigravity, bumpProviderBindingRevision: false)
+                }
+                .store(in: &cancellables)
         }
         OracleBackgroundInvocationRegistry.shared.availabilityChanges
             .sink { [weak self] owner in self?.refreshOracleBackgroundCancelTarget(owner: owner) }
