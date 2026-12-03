@@ -1282,7 +1282,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         let file = try write(saved, in: root)
         let original = try Data(contentsOf: file)
         let originalFiles = try FileManager.default.subpathsOfDirectory(atPath: root.path)
-        let originalWindows = Set(WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID))
+        let originalWindows = Set(WindowStatesManager.shared.allWindows.map(\.windowID))
         let service = AgentSessionDataService()
         let loaded = try await service.readSavedConversation(id: saved.id, workspaceID: workspaceID, directory: root)
         let value = try XCTUnwrap(loaded)
@@ -1298,7 +1298,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         XCTAssertEqual(model.snapshot?.rows.map(\.text), ["Saved question", "Saved answer"])
         XCTAssertEqual(model.snapshot?.runState, "saved")
         XCTAssertNil(model.snapshot?.windowID, "History must not manufacture a workspace-action route")
-        XCTAssertEqual(Set(WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID)), originalWindows)
+        XCTAssertEqual(Set(WindowStatesManager.shared.allWindows.map(\.windowID)), originalWindows)
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: root.path), originalFiles)
         XCTAssertEqual(value.serializationVersion, 0, "Browsing must not run persistence migrations")
@@ -1358,7 +1358,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         let before = try Data(contentsOf: file)
         let index = file.deletingLastPathComponent().appendingPathComponent("AgentSessionIndex.json")
         let indexBefore = try Data(contentsOf: index)
-        let windows = WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID)
+        let windows = WindowStatesManager.shared.allWindows.map(\.windowID)
         XCTAssertNil(SessionAdminWindows.runtimeOwner(for: saved.id))
         let row = CommandCenterSessionRow(
             sessionID: saved.id, workspaceID: workspace.id, tabID: saved.composeTabID,
@@ -1382,7 +1382,7 @@ final class CommandCenterSavedConversationTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(model.snapshot).rows.map(\.text), ["Saved question", "Saved answer"])
         XCTAssertNil(model.snapshot?.windowID)
         XCTAssertNil(SessionAdminWindows.runtimeOwner(for: saved.id))
-        XCTAssertEqual(WindowStatesManager.shared.sessionRuntimeWindows.map(\.windowID), windows)
+        XCTAssertEqual(WindowStatesManager.shared.allWindows.map(\.windowID), windows)
         XCTAssertEqual(try Data(contentsOf: file), before)
         XCTAssertEqual(try Data(contentsOf: index), indexBefore)
     }

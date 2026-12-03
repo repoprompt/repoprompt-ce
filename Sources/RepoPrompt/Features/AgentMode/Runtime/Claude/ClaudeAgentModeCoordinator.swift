@@ -99,11 +99,11 @@ final class ClaudeAgentModeCoordinator {
         /// `AgentModeViewModel.qualifyProviderInputRoute(for:routeWait:)`.
         let qualifyAgentSessionLinkProviderInputRoute: @MainActor (
             _ session: AgentTabSession,
-            _ routeWait: AgentModeViewModel.ProviderInputRouteWait?
-        ) async -> AgentModeViewModel.ProviderInputRouteReadiness
+            _ routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
+        ) async -> AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
         let hasCurrentAgentSessionLinkProviderInputRoute: @MainActor (
             _ session: AgentTabSession,
-            _ qualification: AgentModeViewModel.ProviderInputRouteReadiness
+            _ qualification: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
         ) -> Bool
         let decorateAgentSessionLinkPrompt: @MainActor (
             _ text: String,
@@ -134,11 +134,11 @@ final class ClaudeAgentModeCoordinator {
             prependPendingHandoff: @escaping @MainActor (_ text: String, _ session: AgentTabSession) -> String,
             qualifyAgentSessionLinkProviderInputRoute: @escaping @MainActor (
                 _ session: AgentTabSession,
-                _ routeWait: AgentModeViewModel.ProviderInputRouteWait?
-            ) async -> AgentModeViewModel.ProviderInputRouteReadiness = { _, _ in .notRequired },
+                _ routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
+            ) async -> AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness = { _, _ in .notRequired },
             hasCurrentAgentSessionLinkProviderInputRoute: @escaping @MainActor (
                 _ session: AgentTabSession,
-                _ qualification: AgentModeViewModel.ProviderInputRouteReadiness
+                _ qualification: AgentSessionLinkExecutionRuntime.ProviderInputRouteReadiness
             ) -> Bool = { _, _ in true },
             decorateAgentSessionLinkPrompt: @escaping @MainActor (
                 _ text: String,
@@ -1727,7 +1727,7 @@ final class ClaudeAgentModeCoordinator {
             let mayWaitForRoute = !isMaintenance
                 && allowsCatalogRouteControllerRecovery
                 && controllersLaunchedBySend.contains(ensuredControllerID)
-            var routeWait: AgentModeViewModel.ProviderInputRouteWait?
+            var routeWait: AgentSessionLinkExecutionRuntime.ProviderInputRouteWait?
             let routeWaitBudget = min(
                 providerInputRouteWaitTimeoutSeconds,
                 providerInputRouteTotalWaitBudgetSeconds - routeWaitSecondsSpent

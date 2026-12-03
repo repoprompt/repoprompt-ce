@@ -406,18 +406,28 @@ final class AgentSessionLinkSteerTransactionLiveTests: XCTestCase {
                 )
             })
         )
-        let counts = try fixture.viewModel.mcpResidentLaneStateCounts(for: endpoint, hasOutboundLinks: true)
+        let counts = try fixture.viewModel.linkExecutionRuntime.mcpResidentLaneStateCounts(
+            for: endpoint, hasOutboundLinks: true, props: fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
+        )
         XCTAssertEqual(counts.idle, 1)
         XCTAssertEqual(counts.running, 1)
         XCTAssertEqual(counts.awaitingUser, 1)
         XCTAssertEqual(counts.unavailable, 1)
-        XCTAssertThrowsError(try fixture.viewModel.mcpResidentLaneStateCounts(for: endpoint, hasOutboundLinks: false))
+        XCTAssertThrowsError(try fixture.viewModel.linkExecutionRuntime.mcpResidentLaneStateCounts(
+            for: endpoint, hasOutboundLinks: false, props: fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
+        ))
         let hold = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
-        XCTAssertThrowsError(try fixture.viewModel.mcpResidentLaneStateCounts(for: endpoint, hasOutboundLinks: true))
+        XCTAssertThrowsError(try fixture.viewModel.linkExecutionRuntime.mcpResidentLaneStateCounts(
+            for: endpoint, hasOutboundLinks: true, props: fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
+        ))
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkReleasePromptInventoryHold(hold, for: endpoint, publishing: nil)
         fixture.viewModel.agentSessionLinkPromptInventoryBySessionID.removeValue(forKey: endpoint.sessionID)
-        XCTAssertThrowsError(try fixture.viewModel.mcpResidentLaneStateCounts(for: endpoint, hasOutboundLinks: true))
-        let zero = try fixture.viewModel.mcpResidentLaneStateCounts(for: endpoint, hasOutboundLinks: false)
+        XCTAssertThrowsError(try fixture.viewModel.linkExecutionRuntime.mcpResidentLaneStateCounts(
+            for: endpoint, hasOutboundLinks: true, props: fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
+        ))
+        let zero = try fixture.viewModel.linkExecutionRuntime.mcpResidentLaneStateCounts(
+            for: endpoint, hasOutboundLinks: false, props: fixture.viewModel.monitorPillPropsByEndpoint[endpoint]
+        )
         XCTAssertEqual(zero.idle + zero.running + zero.awaitingUser + zero.unavailable, 0)
     }
 

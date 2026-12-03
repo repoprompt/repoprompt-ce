@@ -1,0 +1,368 @@
+import Combine
+import Foundation
+import MCP
+import OSLog
+import RepoPromptAIContracts
+import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
+import RepoPromptFileSystem
+import RepoPromptFoundation
+import RepoPromptInstrumentation
+import RepoPromptSettingsCore
+import RepoPromptShared
+import RepoPromptVCS
+import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
+import SwiftUI
+
+extension AgentModeViewModel {
+    func remoteCodexToolBinding() -> (binding: AgentProviderControlsBinding, isMutable: Bool) {
+        let binding = providerBindingService.topLevelSettingsControlsBinding(providerID: .codex)
+        let hasActiveCodexRun = sessions.values.contains {
+            $0.selectedAgent == .codexExec && $0.runState.isActive
+        }
+        return (binding, !hasActiveCodexRun)
+    }
+
+    func mcpApplyRemoteCodexToolMutation(
+        settingID: String,
+        enabled: Bool,
+        expectedRevision: Int
+    ) throws -> AgentProviderControlsBinding {
+        let current = remoteCodexToolBinding()
+        guard current.isMutable else {
+            throw MCPError.invalidParams("Tool controls are locked during an active Codex run.")
+        }
+        guard current.binding.revision == expectedRevision else {
+            throw MCPError.invalidParams("Tool settings changed on the Mac. Refresh and try again.")
+        }
+        let mutation: CodexToolSettingMutation
+        switch settingID {
+        case "bash": mutation = .bashTool(enabled: enabled)
+        case "search": mutation = .searchTool(enabled: enabled)
+        case "goals": mutation = .goalSupport(enabled: enabled)
+        case "reasoning_summaries": mutation = .reasoningSummaries(enabled: enabled)
+        default:
+            guard settingID.hasPrefix("mcp:"),
+                  let tools = current.binding.codexTools
+            else { throw MCPError.invalidParams("Unknown Codex tool setting.") }
+            let serverName = String(settingID.dropFirst(4))
+            guard let entry = tools.mcpServerEntries.first(where: {
+                $0.normalizedName.caseInsensitiveCompare(serverName) == .orderedSame
+            }) else { throw MCPError.invalidParams("That MCP server is no longer available.") }
+            guard entry.normalizedName.caseInsensitiveCompare(MCPIntegrationHelper.repoPromptMCPServerName) != .orderedSame else {
+                throw MCPError.invalidParams("RepoPromptCE is required and cannot be disabled.")
+            }
+            mutation = .mcpServer(normalizedName: entry.normalizedName, enabled: enabled)
+        }
+        applyCodexToolSettingMutation(mutation)
+        return providerBindingService.topLevelSettingsControlsBinding(providerID: .codex)
+    }
+
+    func remoteSelectableDiscoveryAgent(
+        for agent: AgentProviderKind
+    ) -> AgentModelCatalog.DiscoveryAgent? {
+        guard availableAgents.contains(agent) else { return nil }
+        let options = modelOptions(for: agent, includeClaudeEffortVariants: false)
+        let visible = options.filter { !$0.isPlaceholderDefault }
+        let selectable = visible.isEmpty ? options : visible
+        guard !selectable.isEmpty else { return nil }
+
+        return AgentModelCatalog.discoveryAgent(
+            agent,
+            availability: agentAvailabilityContext,
+            modelOptions: selectable,
+            preferredModelRaw: defaultModelRaw(for: agent)
+        )
+    }
+
+    func remoteDiscoveryAgents() -> [AgentProviderKind: AgentModelCatalog.DiscoveryAgent] {
+        availableAgents.reduce(into: [:]) { result, agent in
+            result[agent] = remoteSelectableDiscoveryAgent(for: agent)
+        }
+    }
+
+    func mcpSessionSelectionCapabilities(
+        tabID: UUID,
+        sessionID: UUID,
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+    ) -> AgentSessionSelectionCapabilities? {
+        guard let session = sessions[tabID], session.activeAgentSessionID == sessionID else { return nil }
+        return remoteSessionSelectionCapabilities(
+            discoveryAgent: discoveryAgents[session.selectedAgent],
+            allowedAgents: availableAgents.filter { discoveryAgents[$0] != nil && canSelectAgent($0, for: session) },
+            modelRaw: session.selectedModelRaw,
+            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
+                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw,
+            isMutable: !session.runState.isActive && !Self.hasBlockingInteraction(session)
+                && session.pendingHandoff.providerSwitchDelivery == nil
+        )
+    }
+
+    func mcpPersistedSessionSelectionCapabilities(
+        agentRaw: String?,
+        modelRaw: String?,
+        reasoningEffortRaw: String?,
+        isMutable: Bool,
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+    ) -> AgentSessionSelectionCapabilities? {
+        guard let agentRaw,
+              let agent = AgentProviderKind(rawValue: agentRaw),
+              let modelRaw,
+              !modelRaw.isEmpty
+        else {
+            return nil
+        }
+        return remoteSessionSelectionCapabilities(
+            discoveryAgent: discoveryAgents[agent],
+            allowedAgents: availableAgents.filter {
+                discoveryAgents[$0] != nil && ($0 == agent || (agent.usesClaudeNativeRuntime && $0.usesClaudeNativeRuntime))
+            },
+            modelRaw: modelRaw,
+            reasoningEffortRaw: reasoningEffortRaw,
+            isMutable: isMutable
+        )
+    }
+
+    private func remoteSessionSelectionCapabilities(
+        discoveryAgent: AgentModelCatalog.DiscoveryAgent?,
+        allowedAgents: [AgentProviderKind],
+        modelRaw: String,
+        reasoningEffortRaw: String?,
+        isMutable: Bool
+    ) -> AgentSessionSelectionCapabilities? {
+        guard let discoveryAgent else { return nil }
+        let discoveryModel = Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
+        let efforts = discoveryModel?.remoteReasoningEfforts(for: discoveryAgent.agent).map(\.id) ?? []
+        let selectionReason = isMutable ? nil : "Model and reasoning controls are locked in the current chat state."
+        return AgentSessionSelectionCapabilities(
+            allowedAgentRawValues: allowedAgents.map(\.rawValue),
+            allowedModelRawValues: discoveryAgent.models.filter(\.available).map(\.id),
+            allowedReasoningEffortRawValues: efforts,
+            resolvedModelRaw: discoveryModel?.id ?? modelRaw,
+            resolvedReasoningEffortRaw: reasoningEffortRaw,
+            isMutable: isMutable,
+            agentUnavailableReason: allowedAgents.count > 1 ? selectionReason : "Start a new chat to switch providers.",
+            selectionUnavailableReason: selectionReason
+        )
+    }
+
+    static func resolveRemoteReasoningEffort(
+        for model: AgentModelCatalog.DiscoveryModel,
+        agent: AgentProviderKind,
+        requestedEffort: String? = nil,
+        currentEffort: String?
+    ) throws -> String? {
+        let allowed = model.remoteReasoningEfforts(for: agent).map(\.id)
+        if let requestedEffort {
+            let normalized = agent == .codexExec
+                ? CodexReasoningEffort.parse(requestedEffort)?.rawValue
+                : requestedEffort.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let normalized, allowed.contains(normalized) else {
+                throw MCPError.invalidParams("The requested reasoning effort is unavailable for \(model.name).")
+            }
+            return normalized
+        }
+        if let currentEffort, allowed.contains(currentEffort) { return currentEffort }
+        return model.remoteDefaultReasoningEffort(for: agent)
+    }
+
+    func resolveRemoteLaunchSelection(
+        tabID: UUID,
+        agentRaw: String?,
+        modelRaw: String?,
+        reasoningEffortRaw: String?
+    ) async throws -> AgentSessionResolvedConfiguration {
+        let session = await ensureSessionReady(tabID: tabID)
+        let requestedAgent: AgentProviderKind
+        if let agentRaw {
+            guard let exactAgent = availableAgents.first(where: {
+                $0.rawValue.caseInsensitiveCompare(agentRaw) == .orderedSame
+            }) else {
+                throw MCPError.invalidParams("The requested agent is unavailable on this Mac.")
+            }
+            requestedAgent = exactAgent
+        } else {
+            requestedAgent = session.selectedAgent
+        }
+        guard let discoveryAgent = remoteSelectableDiscoveryAgent(for: requestedAgent) else {
+            throw MCPError.invalidParams("The requested agent is unavailable on this Mac.")
+        }
+
+        let currentModel = requestedAgent == session.selectedAgent
+            ? Self.discoveryModel(matching: session.selectedModelRaw, in: discoveryAgent)
+            : nil
+        let requestedModel: AgentModelCatalog.DiscoveryModel
+        if let modelRaw {
+            guard let exactModel = Self.discoveryModel(matching: modelRaw, in: discoveryAgent),
+                  exactModel.available
+            else {
+                throw MCPError.invalidParams("The requested model is unavailable for \(requestedAgent.displayName).")
+            }
+            requestedModel = exactModel
+        } else if let currentModel {
+            requestedModel = currentModel
+        } else if let defaultModel = Self.defaultDiscoveryModel(in: discoveryAgent) {
+            requestedModel = defaultModel
+        } else {
+            throw MCPError.invalidParams("No configurable model is available for \(requestedAgent.displayName).")
+        }
+
+        let currentEffort: String? = if requestedModel.id == currentModel?.id {
+            requestedAgent.usesClaudeNativeRuntime ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+        } else {
+            nil
+        }
+        let requestedEffort = try Self.resolveRemoteReasoningEffort(
+            for: requestedModel, agent: requestedAgent, requestedEffort: reasoningEffortRaw, currentEffort: currentEffort
+        )
+
+        return AgentSessionResolvedConfiguration(
+            agentRaw: requestedAgent.rawValue,
+            modelRaw: requestedModel.id,
+            reasoningEffortRaw: requestedEffort
+        )
+    }
+
+    func currentRemoteSelection(tabID: UUID, sessionID: UUID) -> AgentSessionResolvedConfiguration? {
+        guard let session = sessions[tabID], session.activeAgentSessionID == sessionID else { return nil }
+        let model = remoteSelectableDiscoveryAgent(for: session.selectedAgent).flatMap {
+            Self.discoveryModel(matching: session.selectedModelRaw, in: $0)
+        }
+        return AgentSessionResolvedConfiguration(
+            agentRaw: session.selectedAgent.rawValue,
+            modelRaw: model?.id ?? session.selectedModelRaw,
+            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
+                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+        )
+    }
+
+    func mcpConfigureRemoteSession(
+        tabID: UUID,
+        sessionID: UUID,
+        agentRaw: String?,
+        modelRaw: String?,
+        reasoningEffortRaw: String?,
+        validateDispatch: (@MainActor () throws -> Void)? = nil,
+        workspaceAuthority: MCPWorkspaceTargetAuthority? = nil
+    ) async throws -> AgentSessionResolvedConfiguration {
+        if let existing = sessions[tabID],
+           existing.activeAgentSessionID == sessionID,
+           existing.runState.isActive || Self.hasBlockingInteraction(existing)
+        {
+            throw MCPError.invalidParams("Model and effort controls are locked during an active run.")
+        }
+        let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+        guard session.activeAgentSessionID == sessionID else {
+            throw MCPError.invalidParams("The requested agent session is not currently available.")
+        }
+        guard !session.runState.isActive, !Self.hasBlockingInteraction(session) else {
+            throw MCPError.invalidParams("Model and effort controls are locked during an active run.")
+        }
+
+        let requestedAgent: AgentProviderKind
+        if let agentRaw {
+            guard let exactAgent = availableAgents.first(where: {
+                $0.rawValue.caseInsensitiveCompare(agentRaw) == .orderedSame
+            }), canSelectAgent(exactAgent, for: session) else {
+                throw MCPError.invalidParams("The provider is locked for this chat. Start a new chat to switch providers.")
+            }
+            requestedAgent = exactAgent
+        } else {
+            requestedAgent = session.selectedAgent
+        }
+        guard let discoveryAgent = remoteSelectableDiscoveryAgent(for: requestedAgent) else {
+            throw MCPError.invalidParams("The requested agent is unavailable on this Mac.")
+        }
+
+        let currentModel = requestedAgent == session.selectedAgent
+            ? Self.discoveryModel(matching: session.selectedModelRaw, in: discoveryAgent)
+            : nil
+        let requestedModel: AgentModelCatalog.DiscoveryModel
+        if let modelRaw {
+            guard let exactModel = Self.discoveryModel(matching: modelRaw, in: discoveryAgent),
+                  exactModel.available
+            else {
+                throw MCPError.invalidParams("The requested model is unavailable for \(requestedAgent.displayName).")
+            }
+            requestedModel = exactModel
+        } else if let currentModel {
+            requestedModel = currentModel
+        } else if let defaultModel = Self.defaultDiscoveryModel(in: discoveryAgent) {
+            requestedModel = defaultModel
+        } else {
+            throw MCPError.invalidParams("No configurable model is available for \(requestedAgent.displayName).")
+        }
+
+        let currentEffort: String? = if requestedModel.id == currentModel?.id {
+            requestedAgent.usesClaudeNativeRuntime ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+        } else {
+            nil
+        }
+        let requestedEffort = try Self.resolveRemoteReasoningEffort(
+            for: requestedModel, agent: requestedAgent, requestedEffort: reasoningEffortRaw, currentEffort: currentEffort
+        )
+
+        try await mcpConfigureSession(
+            tabID: tabID,
+            agentRaw: requestedAgent.rawValue,
+            modelRaw: requestedModel.id,
+            reasoningEffortRaw: requestedEffort,
+            requireInactiveRunState: true,
+            validateDispatch: validateDispatch,
+            workspaceAuthority: workspaceAuthority
+        )
+        let resolvedModel = Self.discoveryModel(matching: session.selectedModelRaw, in: discoveryAgent)
+        return AgentSessionResolvedConfiguration(
+            agentRaw: session.selectedAgent.rawValue,
+            modelRaw: resolvedModel?.id ?? session.selectedModelRaw,
+            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
+                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw
+        )
+    }
+
+    static func discoveryModel(
+        matching rawModel: String,
+        in agent: AgentModelCatalog.DiscoveryAgent
+    ) -> AgentModelCatalog.DiscoveryModel? {
+        if let exact = agent.models.first(where: { $0.id.caseInsensitiveCompare(rawModel) == .orderedSame }) {
+            return exact
+        }
+        if let targetMatch = agent.models.first(where: { model in
+            model.startTargets.contains { $0.modelRaw.caseInsensitiveCompare(rawModel) == .orderedSame }
+        }) {
+            return targetMatch
+        }
+        guard agent.agent == .codexExec else { return nil }
+        let requestedSlug = CodexAgentToolPreferences.reasoningEffortPreferenceSlug(forModelRaw: rawModel)
+        return agent.models.first { model in
+            CodexAgentToolPreferences.reasoningEffortPreferenceSlug(forModelRaw: model.id)
+                .caseInsensitiveCompare(requestedSlug) == .orderedSame
+        }
+    }
+
+    private static func defaultDiscoveryModel(
+        in agent: AgentModelCatalog.DiscoveryAgent
+    ) -> AgentModelCatalog.DiscoveryModel? {
+        if let defaultTargetModel = agent.models.first(where: { $0.startTargets.contains(where: \.isDefault) }) {
+            return defaultTargetModel
+        }
+        if let defaultRaw = agent.defaults.modelRaw,
+           let match = discoveryModel(matching: defaultRaw, in: agent)
+        {
+            return match
+        }
+        return agent.models.first(where: \.available)
+    }
+
+    private static func hasBlockingInteraction(_ session: TabSession) -> Bool {
+        session.pendingAskUser != nil
+            || session.pendingUserInputRequest != nil
+            || session.pendingMCPElicitationRequest != nil
+            || session.pendingApproval != nil
+            || session.pendingPermissionsRequest != nil
+            || session.pendingCodexHookReview != nil
+            || session.pendingWorktreeMergeReview != nil
+            || session.pendingApplyEditsReview != nil
+    }
+}

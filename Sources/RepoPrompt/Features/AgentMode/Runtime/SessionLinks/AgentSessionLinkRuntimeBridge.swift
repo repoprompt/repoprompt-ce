@@ -163,7 +163,6 @@ struct AgentSessionLinkForkInheritanceSummary: Equatable {
 /// observing a target must never switch, activate, or focus its window.
 @MainActor
 protocol PreparedAgentSessionRuntimeRegistry: AnyObject {
-    func addingPreparedRuntimeCarriers(to snapshot: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>) -> AgentSessionCarrierResolver.Snapshot
     func hasPreparedRuntime(_ sessionID: UUID) -> Bool
     func claimPreparedRuntimeVisit(_ sessionID: UUID) -> Bool
     func finishPreparedRuntimeVisit(_ sessionID: UUID)

@@ -132,10 +132,6 @@ import XCTest
                 var issuedIntents = 0
                 var currentIntent: UUID?
 
-                func addingPreparedRuntimeCarriers(to snapshot: AgentSessionCarrierResolver.Snapshot, sessionIDs: Set<UUID>?, windowIDs: Set<Int>) -> AgentSessionCarrierResolver.Snapshot {
-                    snapshot
-                }
-
                 func hasPreparedRuntime(_ sessionID: UUID) -> Bool {
                     preparedID == sessionID
                 }

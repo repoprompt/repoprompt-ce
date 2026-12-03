@@ -35,7 +35,7 @@ enum CommandCenterSubmissionHost {
 
     static func owner(_ id: CommandCenterSessionRow.ID) -> AgentSessionCarrierResolver.RuntimeOwner? {
         let census = AgentSessionCarrierResolver.capture(
-            windows: WindowStatesManager.shared.sessionRuntimeWindows, sessionIDs: [id.sessionID], includeRuntimeOwners: true
+            windows: WindowStatesManager.shared.allWindows, sessionIDs: [id.sessionID], includeRuntimeOwners: true
         )
         guard !census.ambiguousSessionIDs.contains(id.sessionID), !census.replicatedSessionIDs.contains(id.sessionID),
               census.isCurrent(), let owner = census.uniqueRuntimeOwners[id.sessionID],
