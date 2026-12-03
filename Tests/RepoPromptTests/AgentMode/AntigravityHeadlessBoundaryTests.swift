@@ -21,7 +21,8 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         openCodeAvailable: true,
         cursorAvailable: true,
         grokBuildAvailable: true,
-        antigravityAvailable: true
+        antigravityAvailable: true,
+        antigravityCLIAvailable: true
     )
 
     @MainActor
@@ -148,9 +149,68 @@ final class AntigravityHeadlessBoundaryTests: XCTestCase {
         XCTAssertTrue(AntigravityChatProvider.forwardsChatEvent(.init(type: "message_stop", text: nil)))
     }
 
-    func testHeadlessFactoryRejectsAntigravity() {
+    func testContextBuilderAdmitsAntigravityWithoutChangingExplore() {
+        XCTAssertTrue(AgentOperationEligibility.AgentOperation.contextBuilder.supports(.antigravity))
+        XCTAssertFalse(AgentModelCatalog.AgentSelectionSurface.headless.allows(.antigravity))
         let provider = AgentRuntimeProviderService.shared.makeProvider(for: .antigravity, modelString: nil)
-        XCTAssertTrue(provider is UnsupportedHeadlessAgentProvider)
+        XCTAssertTrue(provider is AntigravityACPHeadlessAgentProvider)
+        XCTAssertTrue(AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).contains(.antigravity))
+        let bundledOnly = AgentModelCatalog.AvailabilityContext.none.assumingAvailable(.antigravity)
+        XCTAssertEqual(AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: .antigravity, availability: bundledOnly), .unavailableModel)
+        XCTAssertTrue(AgentModelCatalog.selectableAgents(availability: bundledOnly).contains(.antigravity))
+    }
+
+    @MainActor
+    func testContextBuilderOffersStandaloneRuntimeDefaultBeforeModelDiscovery() throws {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let defaultModel = AgentModel.defaultModel.rawValue
+        let standalone = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: false,
+            codexAvailable: false,
+            openCodeAvailable: false,
+            antigravityCLIAvailable: true
+        )
+        let managed = AgentModelCatalog.AvailabilityContext(antigravityAvailable: true)
+
+        XCTAssertEqual(
+            AgentModelCatalog.options(for: .antigravity, availability: standalone, surface: .contextBuilder).map(\.rawValue),
+            [defaultModel]
+        )
+        XCTAssertTrue(AgentModelCatalog.options(for: .antigravity, availability: standalone).isEmpty)
+        XCTAssertTrue(AgentModelCatalog.options(for: .antigravity, availability: managed, surface: .contextBuilder).isEmpty)
+
+        let discovery = AgentModelCatalog.discoveryAgent(.antigravity, availability: standalone, surface: .contextBuilder)
+        XCTAssertEqual(discovery.defaults.modelRaw, defaultModel)
+        XCTAssertEqual(discovery.models.map(\.id), [defaultModel])
+
+        let restored = try XCTUnwrap(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: AgentProviderKind.antigravity.rawValue,
+            persistedModelRaw: " DeFaUlT ",
+            availability: standalone
+        ))
+        XCTAssertEqual(restored, .init(agent: .antigravity, modelRaw: defaultModel))
+        XCTAssertNil(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: nil,
+            persistedModelRaw: nil,
+            availability: standalone
+        ))
+    }
+
+    func testIsolatedDiscoveryProfileExposesOnlyInjectedMCP() throws {
+        let profile = AntigravityIsolatedProfile(agentName: "fixture", description: "Fixture")
+        try profile.prepare()
+        let agent = profile.url.appendingPathComponent("antigravity-cli/agents/fixture.md")
+        let configuration = try String(contentsOf: agent, encoding: .utf8)
+        XCTAssertTrue(configuration.contains("\ntools: []\nsubagent: false\ncommandExecutionPolicy: off\n"))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: profile.workspace.path), [])
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: "fixture", workspacePath: profile.workspace.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let mcpServer = RepoPromptMCPServerConfiguration(command: "/usr/bin/true")
+        let discovery = try profile.makeProvider(includeRepoPromptMCPServer: true).makeSessionConfiguration(for: request, mcpServer: mcpServer)
+        let oracle = try profile.makeProvider(includeRepoPromptMCPServer: false).makeSessionConfiguration(for: request, mcpServer: mcpServer)
+        XCTAssertEqual(discovery.mcpServers, [mcpServer])
+        XCTAssertTrue(oracle.mcpServers.isEmpty)
     }
 }
 
