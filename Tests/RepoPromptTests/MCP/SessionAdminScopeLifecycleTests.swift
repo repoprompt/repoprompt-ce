@@ -6373,6 +6373,32 @@ final class SessionAdminOrganizingOperationTests: XCTestCase {
         }
     }
 
+    func testArchiveFilterUsesLoadedSidebarFactsWithSavedDescendants() async throws {
+        let fixture = Fixture()
+        let loaded = fixture.member("Open child")
+        let stashed = fixture.member("Stashed child", archived: true)
+        let savedOnly = UUID()
+        fixture.inventory.historyOnly = [DomainAgentSessionInventoryRecord(
+            sessionID: savedOnly, name: "Saved descendant", workspaceID: fixture.workspace, isLoaded: false,
+            organizationStateIsKnown: false, parentSessionID: loaded, lastActivityAt: fixture.now
+        )]
+        try fixture.grant()
+
+        let tree = try await fixture.call(["op": .string("tree")])
+        let root = try XCTUnwrap(tree["tree"]?.objectValue)
+        XCTAssertEqual(root["session_id"], .string(fixture.overseer.uuidString))
+
+        let result = try await fixture.call([
+            "op": .string("archive"), "filter": .object([
+                "root_overseer": .string(fixture.overseer.uuidString), "archived": .bool(false)
+            ])
+        ])
+        XCTAssertEqual(Set(items(result).keys), [loaded.uuidString])
+        XCTAssertEqual(fixture.organizer.states[loaded]?.isArchived, true)
+        XCTAssertEqual(fixture.organizer.states[stashed]?.isArchived, true)
+        XCTAssertNil(fixture.organizer.states[savedOnly])
+    }
+
     func testFilterResolvesOnlyLoadedMembersAndInventoryHidesNonMembers() async throws {
         let fixture = Fixture()
         let stale = fixture.member("Stale lane")

@@ -100,6 +100,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     var periodicIdleWakeIntervalSeconds: Int
     var parentSessionID: UUID?
     var createdByOverseerSessionID: UUID?
+    var ownedSubagentOf: UUID?
     /// Mutable organizational placement; `nil` follows spawn provenance. Deliberately **not** listed
     /// in `lacksTranscriptDerivedFields`: it is session configuration, not transcript-derived.
     var organizationalParentID: UUID?
@@ -181,6 +182,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds,
         parentSessionID: UUID?,
         createdByOverseerSessionID: UUID? = nil,
+        ownedSubagentOf: UUID? = nil,
         organizationalParentID: UUID? = nil,
         delegationScopeID: UUID? = nil,
         isMCPOriginated: Bool,
@@ -228,6 +230,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         self.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(periodicIdleWakeIntervalSeconds)
         self.parentSessionID = parentSessionID
         self.createdByOverseerSessionID = createdByOverseerSessionID
+        self.ownedSubagentOf = ownedSubagentOf
         self.organizationalParentID = organizationalParentID
         self.delegationScopeID = delegationScopeID
         self.isMCPOriginated = isMCPOriginated
@@ -274,6 +277,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         case periodicIdleWakeIntervalSeconds
         case parentSessionID
         case createdByOverseerSessionID
+        case ownedSubagentOf
         case organizationalParentID
         case delegationScopeID
         case isMCPOriginated
@@ -327,6 +331,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         periodicIdleWakeIntervalSeconds = wakePreferences.periodicIdleWakeIntervalSeconds
         parentSessionID = try container.decodeIfPresent(UUID.self, forKey: .parentSessionID)
         createdByOverseerSessionID = try container.decodeIfPresent(UUID.self, forKey: .createdByOverseerSessionID)
+        ownedSubagentOf = try container.decodeIfPresent(UUID.self, forKey: .ownedSubagentOf)
         organizationalParentID = try container.decodeIfPresent(UUID.self, forKey: .organizationalParentID)
         delegationScopeID = try container.decodeIfPresent(UUID.self, forKey: .delegationScopeID)
         isMCPOriginated = try container.decodeIfPresent(Bool.self, forKey: .isMCPOriginated) ?? false
@@ -427,6 +432,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             && periodicIdleWakeIntervalSeconds == other.periodicIdleWakeIntervalSeconds
             && parentSessionID == other.parentSessionID
             && createdByOverseerSessionID == other.createdByOverseerSessionID
+            && ownedSubagentOf == other.ownedSubagentOf
             && organizationalParentID == other.organizationalParentID
             && delegationScopeID == other.delegationScopeID
             && isMCPOriginated == other.isMCPOriginated
@@ -482,6 +488,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             periodicIdleWakeIntervalSeconds: session.periodicIdleWakeIntervalSeconds,
             parentSessionID: session.parentSessionID,
             createdByOverseerSessionID: session.createdByOverseerSessionID,
+            ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,
             delegationScopeID: session.delegationScopeID,
             isMCPOriginated: session.isMCPOriginated,

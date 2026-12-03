@@ -101,6 +101,10 @@ actor AgentSessionDiskWriter {
         return Self.receipt(sequence: sequence, data: data, url: url)
     }
 
+    func hasPendingWrite(for url: URL) -> Bool {
+        pendingByURL[url.standardizedFileURL] != nil
+    }
+
     func waitUntilIdle(for url: URL) async {
         let url = url.standardizedFileURL
         guard pendingByURL[url] != nil else { return }

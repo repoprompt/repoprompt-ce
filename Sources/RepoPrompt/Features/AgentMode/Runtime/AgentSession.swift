@@ -292,6 +292,7 @@ struct AgentSession: Codable, Identifiable {
 
     /// Immutable creation provenance for an overseer-created top-level lane.
     var createdByOverseerSessionID: UUID?
+    var ownedSubagentOf: UUID?
 
     /// Mutable organizational tree placement (delegation-scope `.tree` membership, re-parenting).
     ///
@@ -383,6 +384,7 @@ struct AgentSession: Codable, Identifiable {
         claudeWakeCompactionSpentConversation: String? = nil,
         parentSessionID: UUID? = nil,
         createdByOverseerSessionID: UUID? = nil,
+        ownedSubagentOf: UUID? = nil,
         organizationalParentID: UUID? = nil,
         delegationScopeID: UUID? = nil,
         pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery? = nil,
@@ -442,6 +444,7 @@ struct AgentSession: Codable, Identifiable {
         self.claudeWakeCompactionSpentConversation = claudeWakeCompactionSpentConversation
         self.parentSessionID = parentSessionID
         self.createdByOverseerSessionID = createdByOverseerSessionID
+        self.ownedSubagentOf = ownedSubagentOf
         self.organizationalParentID = organizationalParentID
         self.delegationScopeID = delegationScopeID
         self.pendingHandoffProviderSwitchDelivery = pendingHandoffProviderSwitchDelivery
@@ -503,6 +506,7 @@ struct AgentSession: Codable, Identifiable {
         case claudeWakeCompactionSpentConversation
         case parentSessionID
         case createdByOverseerSessionID
+        case ownedSubagentOf
         case organizationalParentID
         case delegationScopeID
         case pendingHandoffProviderSwitchDelivery
@@ -576,6 +580,7 @@ struct AgentSession: Codable, Identifiable {
         claudeWakeCompactionSpentConversation = try? container.decodeIfPresent(String.self, forKey: .claudeWakeCompactionSpentConversation)
         parentSessionID = try container.decodeIfPresent(UUID.self, forKey: .parentSessionID)
         createdByOverseerSessionID = try container.decodeIfPresent(UUID.self, forKey: .createdByOverseerSessionID)
+        ownedSubagentOf = try container.decodeIfPresent(UUID.self, forKey: .ownedSubagentOf)
         organizationalParentID = try container.decodeIfPresent(UUID.self, forKey: .organizationalParentID)
         delegationScopeID = try container.decodeIfPresent(UUID.self, forKey: .delegationScopeID)
         pendingHandoffProviderSwitchDelivery = try container.decodeIfPresent(AgentProviderSwitchDelivery.self, forKey: .pendingHandoffProviderSwitchDelivery)

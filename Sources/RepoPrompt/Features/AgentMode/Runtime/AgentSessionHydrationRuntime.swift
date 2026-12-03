@@ -263,6 +263,7 @@ enum AgentSessionHydrationRuntime {
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID
+        session.ownedSubagentOf = persisted.ownedSubagentOf
         // The index wins when placement changed while the payload was being read.
         session.organizationalParentID = indexedPlacement?.organizationalParentID ?? persisted.organizationalParentID
         session.delegationScopeID = indexedPlacement?.delegationScopeID ?? persisted.delegationScopeID

@@ -758,6 +758,20 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         }
     }
 
+    @discardableResult
+    func applyLocalRemovals(sessionIDs: Set<UUID>) -> Bool {
+        guard let owner = sessionIndexOwner, isOwnerCurrent(owner), !sessionIDs.isEmpty else { return false }
+        var replacement = sessionIndex
+        for id in sessionIDs {
+            sessionIndexLocalUpserts.removeValue(forKey: id)
+            sessionIndexLocalRemovals.insert(id)
+            replacement.removeValue(forKey: id)
+        }
+        guard replacement.count != sessionIndex.count else { return false }
+        setSessionIndexAndRebuildSortDates(replacement)
+        return true
+    }
+
     func rebuildSessionSortDatesFromIndex() {
         #if DEBUG
             let rebuildStartMS = perfRecorder.timestampMSIfEnabled()
