@@ -128,6 +128,10 @@ private enum ContextBuilderMCPRoutingError: LocalizedError {
 
 @MainActor
 final class ContextBuilderAgentViewModel: ObservableObject {
+    #if DEBUG
+        private(set) static var constructionCountForTesting = 0
+    #endif
+
     typealias ProviderFactory = (
         _ agent: AgentProviderKind,
         _ modelString: String?,
@@ -1094,6 +1098,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         automaticModelPollingEnabled: Bool = true,
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
+        #if DEBUG
+            Self.constructionCountForTesting += 1
+        #endif
         self.promptManager = promptManager
         self.workspaceManager = workspaceManager
         self.mcpServer = mcpServer
@@ -1259,15 +1266,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         else {
             return nil
         }
-        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID ?? currentWorkspaceID)
-        let agentRaw = profile.contextBuilderAgentRaw
-        let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
-        return AutoRecommendationEngine.resolveContextBuilderSelection(
-            persistedAgentRaw: agentRaw,
-            persistedModelRaw: modelRaw,
-            availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
-            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
-        )
+        return ContextBuilderExecutionService.discoverySelection(availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext, workspaceID: workspaceID ?? currentWorkspaceID, settingsManager: settingsManager)
     }
 
     private func handleAgentModelsSettingsDidChange(_ notification: Foundation.Notification) {
@@ -1982,90 +1981,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         #else
             await apiSettingsViewModel.validateCachedContextBuilderProvidersIfNeeded()
         #endif
-        guard apiSettingsViewModel.isContextBuilderProviderValidationComplete else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 6,
-                userInfo: [NSLocalizedDescriptionKey: "Context Builder provider validation is still in progress. Retry this request shortly."]
-            )
-        }
-
-        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID)
-        guard let selection = resolvedPersistedContextBuilderSelection(workspaceID: identity.workspaceID) else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 6,
-                userInfo: [NSLocalizedDescriptionKey: "The target workspace Context Builder provider is not available. Verify its Models settings and provider credentials."]
-            )
-        }
-        let behaviorSettings = settingsManager.contextBuilderBehaviorSettings()
-        let providerWorkspacePath = workspaceContext?.providerWorkspacePath ?? workspace.repoPaths.first
-        guard let providerWorkspacePath else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 7,
-                userInfo: [NSLocalizedDescriptionKey: "The target workspace has no usable provider root. Open or repair that workspace before running Context Builder."]
-            )
-        }
-        let directoryExists: Bool
-        if let workspaceContext {
-            directoryExists = try await workspaceContext.isProviderWorkspaceAvailableForRunAuthority()
-        } else {
-            // Preserve the existing context-free/UI path; bound MCP invocations probe off MainActor.
-            var isDirectory: ObjCBool = false
-            directoryExists = FileManager.default.fileExists(atPath: providerWorkspacePath, isDirectory: &isDirectory)
-                && isDirectory.boolValue
-        }
-        guard directoryExists else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 8,
-                userInfo: [NSLocalizedDescriptionKey: "The target workspace provider root is unavailable: \(providerWorkspacePath)"]
-            )
-        }
-        let parsedResponseType = responseType.flatMap {
-            ContextBuilderResponseType(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        }
-        let generatedResponseAuthority: ContextBuilderGeneratedResponseAuthority
-        if let mode = parsedResponseType?.headlessMode {
-            var oracleProfile = profile
-            oracleProfile.oracleReconciliationGuidance = reconciliationGuidance
-            let snapshot = OracleSelectionSnapshot.mcp(profile: oracleProfile)
-            let resolver = OracleExecutionResolver(promptViewModel: promptManager)
-            let execution = try resolver.resolve(
-                choice: oraclePreset.map(OracleStartChoice.contextBuilderPreset) ?? .automatic,
-                mode: mode.mcpModeName,
-                snapshot: snapshot
-            )
-            generatedResponseAuthority = .generate(mode: mode, execution: execution)
-        } else {
-            guard oraclePreset == nil else {
-                throw OracleExecutionResolutionError.invalidMode("clarify")
-            }
-            generatedResponseAuthority = .contextOnly
-        }
-        let runBehavior = ContextBuilderRunBehavior.mcp(
-            settings: behaviorSettings,
-            wantsResponse: parsedResponseType?.wantsResponse ?? false,
-            targetIsActive: manager.activeWorkspaceID == identity.workspaceID
-        )
-        let configuration = ContextBuilderMCPRunConfiguration(
-            identity: identity,
-            nestedTabContext: nestedTabContext,
-            providerWorkspacePath: StandardizedPath.absolute(providerWorkspacePath),
-            runBehavior: runBehavior,
-            responseType: responseType,
-            generatedResponseAuthority: generatedResponseAuthority,
-            isSystemWorkspace: workspace.isSystemWorkspace
-        )
-        return ContextBuilderResolvedRunAuthority(
-            configuration: configuration,
-            agentKind: selection.agent,
-            modelRaw: selection.modelRaw,
-            modelParameterSelections: profile.contextBuilderModelParameterSelections(
-                for: selection.agent,
-                modelRaw: selection.modelRaw
-            )
+        return try await ContextBuilderExecutionService.resolveAuthority(
+            identity: identity, nestedTabContext: nestedTabContext, workspaceContext: workspaceContext,
+            workspace: workspace, settingsManager: settingsManager, validationComplete: apiSettingsViewModel.isContextBuilderProviderValidationComplete, availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
+            reconciliationGuidance: reconciliationGuidance, targetIsActive: manager.activeWorkspaceID == identity.workspaceID,
+            responseType: responseType, oraclePreset: oraclePreset, resolver: OracleExecutionResolver(promptViewModel: promptManager)
         )
     }
 
@@ -2824,26 +2744,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             guard let runBehavior = session.runStartBehavior else {
                 return .failed(ContextBuilderRunError.missingRunBehavior.localizedDescription)
             }
-            let additionalTools = additionalToolsForContextBuilderAgent(runBehavior: runBehavior)
-            let windowID = mcpServer.windowID
-            let spec = AgentRunSpec(
-                type: .discover,
-                runID: runID,
-                agentKind: record.agentKind,
-                modelString: nil,
-                windowID: windowID,
-                restrictedTools: DiscoverMCPToolPolicy.restrictedTools,
-                connectionTTL: ContextBuilderDefaults.mcpBootstrapConnectionTTL
-            )
-
             let lease: MCPBootstrapLease
             do {
-                lease = try await AgentRunCoordinator.shared.prepareAndInstallPolicy(
-                    spec,
+                lease = try await ContextBuilderExecutionService.startDiscovery(
+                    runID: runID, agent: record.agentKind, routeID: mcpServer.windowID,
                     tabID: record.workspaceContext == nil && record.mcpConfiguration == nil ? record.tabID : nil,
-                    additionalTools: additionalTools,
-                    reason: "discover-run",
-                    gateID: runID
+                    behavior: runBehavior
                 )
             } catch is CancellationError {
                 return .cancelled
@@ -3499,12 +3405,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - MCP tool restrictions
 
-    private func additionalToolsForContextBuilderAgent(
-        runBehavior: ContextBuilderRunBehavior
-    ) -> Set<String>? {
-        runBehavior.allowClarifyingQuestions ? DiscoverMCPToolPolicy.grantedTools : nil
-    }
-
     private func restoreToolRestrictions(agent: AgentProviderKind, runID: UUID) async {
         debugLog("Clearing leftover client restriction policy (if any) for runID=\(runID)")
         guard let clientName = agent.mcpClientNameHint else {
@@ -4063,7 +3963,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         {
             let fileTree = await buildFileTree(from: selection, lookupContext: lookupContext)
             debugLog("Using run-start captured state for tab=\(session.tabID)")
-            return makeUserMessage(
+            return ContextBuilderExecutionService.makeUserMessage(
                 fileTree: fileTree,
                 userPrompt: promptText,
                 discoverInstructions: session.contextBuilderInstructions,
@@ -4076,7 +3976,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         if let snapshot = snapshotForTab(session.tabID) {
             let fileTree = await buildFileTree(from: snapshot.selection, lookupContext: lookupContext)
             debugLog("Using workspace snapshot for tab=\(session.tabID)")
-            return makeUserMessage(
+            return ContextBuilderExecutionService.makeUserMessage(
                 fileTree: fileTree,
                 userPrompt: snapshot.promptText,
                 discoverInstructions: session.contextBuilderInstructions,
@@ -4089,7 +3989,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         // If the tab is no longer active and we have no captured state, something went wrong.
         guard session.tabID == currentTabID else {
             debugLog("ERROR: Tab context unavailable - tab switched before state was captured")
-            return makeUserMessage(
+            return ContextBuilderExecutionService.makeUserMessage(
                 fileTree: "",
                 userPrompt: "[Error: Tab context was not available. Please try running Context Builder again.]",
                 discoverInstructions: session.contextBuilderInstructions,
@@ -4102,85 +4002,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         workspaceManager?.publishActiveComposeTabSnapshot(commitToMemory: true)
         let liveSelection = snapshotForTab(session.tabID)?.selection ?? StoredSelection()
         let fileTree = await buildFileTree(from: liveSelection, lookupContext: lookupContext)
-        return makeUserMessage(
+        return ContextBuilderExecutionService.makeUserMessage(
             fileTree: fileTree,
             userPrompt: promptManager.promptText,
             discoverInstructions: session.contextBuilderInstructions,
             adjustedBudget: adjustedBudget,
             contextBuilderPromptIDs: contextBuilderPromptIDs
         )
-    }
-
-    private func makeUserMessage(
-        fileTree: String,
-        userPrompt: String,
-        discoverInstructions: String,
-        adjustedBudget: Int,
-        contextBuilderPromptIDs: Set<UUID> = []
-    ) -> String {
-        var message = ""
-
-        if !fileTree.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            message += """
-            <file_map>
-            \(fileTree)
-            </file_map>
-
-            """
-        }
-
-        // Always include current prompt content if not empty - the system prompt controls what the agent does with it
-        // (augment mode: preserve verbatim, preserve mode: don't touch, fullRewrite mode: rewrite completely)
-        if !userPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            message += """
-            <current_prompt_content>
-            \(userPrompt)
-            </current_prompt_content>
-
-            """
-        }
-
-        // Include context builder custom prompts (meta prompts) before user instructions
-        if let metaPromptText = ContextBuilderPromptStorage.shared.promptText(for: contextBuilderPromptIDs) {
-            message += """
-            \(metaPromptText)
-
-            """
-            print(metaPromptText)
-        }
-
-        if !discoverInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            message += """
-            <discover_instructions>
-            \(discoverInstructions)
-            </discover_instructions>
-
-            """
-        }
-
-        message += """
-        <metadata>
-        <token_budget>\(adjustedBudget)</token_budget>
-        <token_budget_guidance>
-        Make a best effort to ensure the complete prompt (including all selected files and context) fits within the prescribed token budget of \(adjustedBudget) tokens.
-
-        Context Optimization Strategy:
-        - For MCP modes (like the current context_builder mode), selected files are automatically compressed to show only their codemaps (API signatures) instead of full content, dramatically reducing token usage
-        - Codemaps provide type definitions, function signatures, and structure without full implementation details
-        - Additional codemaps may be automatically included for types referenced by selected files (in 'auto' mode)
-        - Use the MCP tools to check current token counts and adjust selection as needed to stay within budget
-
-        Prioritize including files most relevant to the user's task while staying within the token budget.
-        For additional files that may not fit, but are important, mention them in the prompt, with a short description for what they contain that may be relevant to the task.
-        </token_budget_guidance>
-        <output_format>
-        The final prompt should be written with clear formatting, isolating important concepts in xml tags, and making use of clean markdown where possible.
-        Do not add any outer wrapping for the complete prompt, as it will already be wrapped in <user_instructions>.
-        </output_format>
-        </metadata>
-        """
-
-        return message
     }
 
     private func buildFileTree(
@@ -6204,19 +6032,7 @@ extension ContextBuilderAgentViewModel.TabSession {
             throw ChatToolError.internalError("Context Builder Oracle group result did not match its prepared members")
         }
         let primaryResult = groupReply.result.primary
-        let errors = groupReply.orderedResults.compactMap { result in
-            result.error.map {
-                "\(OracleConversationExecution.oracleLabel(laneIndex: result.laneIndex)) \(result.status.rawValue): \($0.message)"
-            }
-        }
-        let reply = ChatSendReply(
-            chatId: primary.sessionID,
-            shortId: primary.chatID,
-            mode: mode.mcpModeName,
-            response: primaryResult.status == .completed ? primaryResult.response : nil,
-            errors: errors.isEmpty ? nil : errors,
-            oracleGroup: groupReply
-        )
+        let reply = groupReply.chatReply(primarySessionID: primary.sessionID, mode: mode.mcpModeName)
         isBackgroundPlanGenerating = false
         backgroundPlanResponseText = reply.response ?? primaryResult.error?.partialResponse
         backgroundPlanReasoningText = nil

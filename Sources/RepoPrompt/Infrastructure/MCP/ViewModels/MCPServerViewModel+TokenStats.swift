@@ -9,22 +9,7 @@ extension MCPServerViewModel {
         codemapsTokens: Int? = nil,
         breakdown: TokenComponentBreakdown
     ) -> ToolResultDTOs.TokenStats {
-        let promptTokens = breakdown.promptDisplay
-        let metaTokens = breakdown.instructions
-        let treeTokens = breakdown.fileTree
-        let gitTokens = breakdown.gitDiff
-        let otherTokens = breakdown.other
-        return .init(
-            total: filesTokens + breakdown.totalNonFile,
-            files: filesTokens,
-            prompt: promptTokens > 0 ? promptTokens : nil,
-            fileTree: treeTokens > 0 ? treeTokens : nil,
-            meta: metaTokens > 0 ? metaTokens : nil,
-            git: gitTokens > 0 ? gitTokens : nil,
-            other: otherTokens > 0 ? otherTokens : nil,
-            filesContent: filesContentTokens,
-            codemaps: codemapsTokens
-        )
+        ToolResultDTOs.TokenStats.from(breakdown: breakdown, files: filesTokens, content: filesContentTokens, codemaps: codemapsTokens)
     }
 
     /// Computes workspace token stats (total breakdown including prompt, file tree, meta, git, etc.)

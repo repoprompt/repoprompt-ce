@@ -45,11 +45,19 @@ extension AgentSessionRuntimeHost {
         let settingsStore = modelRouterSettingsStore
         let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: origin.tab.id)
         var gitRootRetentions: [(root: WorkspaceRootRef, retention: WorkspaceFileContextStore.RootRetention)] = []
+        let advertisements = origin.discovery?.gitArtifactAdvertisements ?? activation.gitArtifactAdvertisements
         let config = MCPGitToolProvider.HostExecution(
             workspaceID: workspace.id, workspaceDirectory: directory, repoPaths: workspace.repoPaths,
             tabID: origin.tab.id, selection: origin.tab.selection, lookup: origin.lookup,
-            bindingSource: origin.connection.lookupSource, files: files, requireCurrent: requireCurrent,
-            ensureGitDataRoot: {
+            bindingSource: origin.connection.lookupSource, reviewTarget: origin.discovery?.workspaceContext.reviewTargetResolution, files: files, requireCurrent: requireCurrent,
+            validateArtifactSelection: { target in
+                guard let discovery = origin.discovery, discovery.workspaceContext.reviewTargetResolution == .available(target) else { throw MCPFileToolAuthorityFailure.superseded }
+                _ = try await discovery.workspaceContext.authorizeFinalReviewSelection(
+                    origin.tab.selection, workspaceID: workspace.id, tabID: origin.tab.id, selectionRevision: origin.contextRevision(in: snapshot), store: files
+                )
+                try await requireCurrent()
+                guard discovery.tab.selection == origin.tab.selection else { throw MCPFileToolAuthorityFailure.superseded }
+            }, ensureGitDataRoot: {
                 try await requireCurrent()
                 guard !workspace.isSystemWorkspace else { throw MCPFileToolAuthorityFailure.unavailable }
                 let path = directory.appendingPathComponent("_git_data", isDirectory: true).path
@@ -62,9 +70,8 @@ extension AgentSessionRuntimeHost {
             }, commitArtifacts: { candidates in
                 let current = try await origin.currentWorkspace()
                 let merge = WorkspaceGitDiffArtifactSelectionService().mergePrimaryArtifacts(existing: origin.tab.selection, candidates: candidates)
-                let committed = try await activation.commitHostSelection(
-                    merge.selection, replacing: origin.tab.selection, in: current, command: origin.command,
-                    connectionID: origin.connection.connectionID, validatesOrigin: {
+                let committed = try await self.commitToolSelection(
+                    merge.selection, origin: origin, in: current, validatesOrigin: {
                         do { try await requireCurrent()
                             return true
                         } catch { return false }
@@ -77,7 +84,7 @@ extension AgentSessionRuntimeHost {
             }, advertiseArtifacts: { artifacts, expectedRevision in
                 try await requireCurrent()
                 guard !artifacts.isEmpty else {
-                    activation.gitArtifactAdvertisements.invalidate(identity: identity)
+                    advertisements.invalidate(identity: identity)
                     return
                 }
                 #if DEBUG
@@ -92,7 +99,8 @@ extension AgentSessionRuntimeHost {
                 guard let index = gitRootRetentions.firstIndex(where: { $0.root == root }),
                       gitRootRetentions[index].retention.rootLifetimesAreCurrent
                 else { throw MCPFileToolAuthorityFailure.superseded }
-                _ = try activation.gitArtifactAdvertisements.replace(identity: identity, capability: capability, artifacts: artifacts)
+                _ = try advertisements.replace(identity: identity, capability: capability, artifacts: artifacts)
+                origin.discovery?.workspaceContext.adoptPublishedCapability(capability)
                 if activation.adoptAdvertisedGitRoot(id: root.id, retention: gitRootRetentions[index].retention) {
                     gitRootRetentions.remove(at: index)
                 }
@@ -160,6 +168,7 @@ extension AgentSessionRuntimeHost {
     }
 
     private static func hostGitArtifactCapability(for origin: HostFileInvocation, directory: URL) async -> SelectedGitArtifactCapability? {
+        if let capability = origin.discovery?.workspaceContext.reviewGitContext.artifactCapability { return capability }
         let snapshot = origin.lease.snapshot
         return await FrozenPromptGitReviewContext.make(
             workspaceID: snapshot.document.workspaceID, workspaceDirectoryPath: directory.path,

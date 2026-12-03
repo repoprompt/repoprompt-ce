@@ -1,7 +1,21 @@
 import Foundation
 import Logging
+import MCP
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
+import RepoPromptWorkspaceContext
+
+@MainActor
+protocol MCPDiscoveryRegistration: AnyObject {
+    var policyID: UUID? { get }
+    var toolSupport: MCPRouteToolSupport { get }
+    func accepts(_ connection: MCPHostRouteResources.FileReadConnection) -> Bool
+    func blocksSettlement(of owner: ObjectIdentifier) -> Bool
+    func validatedLookup() async throws -> WorkspaceLookupContext
+    func execute(name: String, args: [String: Value], invocation: ToolInvocationContext) async throws -> Value
+    func didCommit(connectionID: UUID, receipt: MCPRunRoutingCleanupReceipt)
+    func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool
+}
 
 /// Concrete route resources, independent of a server/presentation VM. DomainRoutingCoordinator
 /// and the domain tool registry remain the authorities; this owner retains their exact receipts.
@@ -58,6 +72,7 @@ final class MCPHostRouteResources {
     private let domainRuntime: MCPDomainRuntime
     private let logger = Logger(label: "com.repoprompt.mcp.host-route")
     let runRouteBindings: MCPRunRouteBindings
+    var contextBuilderRuns: [UUID: any MCPDiscoveryRegistration] = [:]
     let toolExecutionRuntime = MCPToolExecutionRuntime()
     var readFileAutoSelectionCoordinator: MCPReadFileAutoSelectionCoordinator?
     private var ownerLifetime: MCPRunRouteBindings.OwnerLifetime?
@@ -102,6 +117,7 @@ final class MCPHostRouteResources {
             && current.tabID == original.tabID && current.runID == original.runID
             && current.savedCarrierSessionID == original.savedCarrierSessionID
             && current.runAttemptIDAtBinding == original.runAttemptIDAtBinding
+            && current.modelWriterAtBinding == original.modelWriterAtBinding
             && current.readFileAutoSelectionGeneration == original.readFileAutoSelectionGeneration
             && current.routeOwnerIdentity == original.routeOwnerIdentity
             && current.fileToolAuthoritySourceIdentity == original.fileToolAuthoritySourceIdentity
@@ -158,6 +174,18 @@ final class MCPHostRouteResources {
         )
     }
 
+    func discoveryRun(_ metadata: MCPRequestMetadata) -> (any MCPDiscoveryRegistration)? {
+        guard !contextBuilderRuns.isEmpty, let connection = try? fileReadConnection(metadata: metadata) else { return nil }
+        return discoveryRun(connection)
+    }
+
+    func discoveryRun(_ connection: FileReadConnection) -> (any MCPDiscoveryRegistration)? {
+        guard let id = connection.runID, let registration = contextBuilderRuns[id],
+              let policyID = registration.policyID, policyID == connection.policyID,
+              fileReadConnectionIsCurrent(connection), registration.accepts(connection) else { return nil }
+        return registration
+    }
+
     func fileReadConnectionIsCurrent(_ connection: FileReadConnection) -> Bool {
         let connectionID = connection.registration.connectionID
         guard let retained = connections[connectionID] else { return false }
@@ -181,7 +209,7 @@ final class MCPHostRouteResources {
         return handle
     }
 
-    func drainFileReadSelection(for connection: FileReadConnection) async throws {
+    func drainFileReadSelection(for connection: FileReadConnection, requirement: MCPReadFileAutoSelectionCoordinator.DrainRequirement = .canonicalSelection) async throws {
         let context = connection.tab
         let connectionID = connection.registration.connectionID
         let key = MCPReadFileAutoSelectionCoordinator.ContextKey(
@@ -201,7 +229,7 @@ final class MCPHostRouteResources {
         for candidate in keys + [key] {
             guard fileReadConnectionIsCurrent(connection) else { throw MCPFileToolAuthorityFailure.superseded }
             try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
-                await coordinator.drain(.canonicalSelection, for: candidate)
+                await coordinator.drain(requirement, for: candidate)
             }
         }
     }
@@ -566,9 +594,15 @@ final class MCPHostRouteResources {
         catalog?.routeToolSupport
     }
 
-    func activeRouteToolSupport() async -> MCPRouteToolSupport {
+    func activeRouteToolSupport(connectionID: UUID, discovery: Bool, receipt: MCPRunRoutingCleanupReceipt?) async -> MCPRouteToolSupport {
         guard !isClosing, let handle = catalogHandle, await domainRuntime.toolRegistry.isActive(handle),
               !isClosing, catalogHandle == handle else { return .none }
+        if discovery {
+            guard let receipt, receipt.routeOwner === self, !receipt.mappingOwnership.isConsumed,
+                  let registration = discoveryRun(.init(connectionID: connectionID, clientName: nil, windowID: identity.routeID)),
+                  registration.policyID == receipt.policyID else { return .none }
+            return registration.toolSupport
+        }
         return catalogRouteToolSupport ?? .none
     }
 

@@ -36,6 +36,21 @@ final class DomainMutationPhysicalCapabilityTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outside.appendingPathComponent("created.txt").path))
     }
 
+    func testTrashURLIdentifiesTheAdmittedParentAfterDirectoryReplacement() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let source = fixture.parent.appendingPathComponent("draft.md")
+        try Data("original".utf8).write(to: source)
+        let fence = try await DomainMutationPathFence.admit(requestedPaths: [source.path], authorizedRoots: [fixture.root.path])
+        let capability = try DomainMutationPhysicalCapability.open(snapshot: fence)
+        try FileManager.default.moveItem(at: fixture.parent, to: fixture.heldParent)
+        try FileManager.default.createDirectory(at: fixture.parent, withIntermediateDirectories: false)
+        try Data("replacement".utf8).write(to: source)
+        let admitted = try capability.trashTarget(for: source.path).url
+        XCTAssertEqual(try String(contentsOf: admitted, encoding: .utf8), "original")
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "replacement")
+    }
+
     func testDescriptorCapabilityProvidesPositiveNoReplaceMove() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }

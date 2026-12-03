@@ -149,9 +149,13 @@ struct MCPFileReadResources {
             else {
                 throw MCPFileToolAuthorityFailure.mismatchedProjection
             }
-            let lookup = try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
-                source: source, visibleRoots: roots, store: store, usesRetainedRoots: usesRetainedRoots
-            )
+            let lookup: WorkspaceLookupContext = if let discovery = route.discoveryRun(connection) {
+                try await discovery.validatedLookup()
+            } else {
+                try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+                    source: source, visibleRoots: roots, store: store, usesRetainedRoots: usesRetainedRoots
+                )
+            }
             let lifetime: WorkspaceSessionRootLifetimeSnapshot?
             if let projection = lookup.bindingProjection {
                 lifetime = await store.sessionBoundRootScopeValidationSnapshot(

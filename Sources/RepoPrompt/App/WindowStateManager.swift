@@ -1515,7 +1515,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Signals that the app is terminating. Call this at the START of applicationWillTerminate
     /// to prevent SwiftUI observation crashes during shutdown.
-    nonisolated func signalTermination() {
+    nonisolated func signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry? = nil) {
         // Use MainActor.assumeIsolated since this is called from applicationWillTerminate
         // which runs on the main thread, but Swift doesn't know that statically.
         MainActor.assumeIsolated {
@@ -1532,7 +1532,7 @@ class WindowStatesManager: ObservableObject {
             for window in self.terminationWindowSnapshot {
                 window.freezeMCPToolsPreferenceForTermination()
             }
-            _ = OracleBackgroundInvocationRegistry.shared.beginShutdown()
+            _ = (oracleInvocations ?? .shared).beginShutdown()
             self.preparedOversightCleanupTask?.cancel()
             self.modelRouterRuntime.cancelAll()
             // Cancel any pending focus/workspace change notifications that might trigger updates
@@ -1656,7 +1656,7 @@ class WindowStatesManager: ObservableObject {
     /// Called during app termination to prevent orphaned child processes.
     /// Safe to call after `signalTermination()` — fences new work and joins provider/process
     /// teardown before MCP servers stop.
-    func shutdownAllAgentSessions() async {
+    func shutdownAllAgentSessions(oracleInvocations: OracleBackgroundInvocationRegistry? = nil) async {
         // Snapshot executable owners before any presenter close can clear membership. These
         // hosts include detached epochs that no longer occur in the presentation census.
         canonicalDeferredVisitTickets.removeAll()
@@ -1671,7 +1671,7 @@ class WindowStatesManager: ObservableObject {
             seenDrains.insert(ObjectIdentifier($0)).inserted
         }
         let hostShutdown = Task { await AgentSessionHostDrainRuntime.shutdown(hostDrains) }
-        let oracleDrain = OracleBackgroundInvocationRegistry.shared.beginShutdown()
+        let oracleDrain = (oracleInvocations ?? .shared).beginShutdown()
         _ = await OracleBackgroundInvocationRegistry.awaitDrain(oracleDrain, timeout: 2)
         closingWindowReferences.removeAll { $0.value == nil }
         let windows = deduplicatedWindows(

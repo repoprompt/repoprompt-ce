@@ -25,12 +25,14 @@ extension CodexExecAgentConfig {
 extension CodexExecAgentProvider {
     convenience init(
         config: CodexExecAgentConfig,
+        expectedPID: HeadlessExpectedPIDCallbacks = .live,
+        retryPID: (@Sendable () async throws -> HeadlessExpectedPIDCallbacks)? = nil,
         launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot = CodexRuntimeAuthority.currentLaunchSnapshot(),
         runtimeStatePreparer: @escaping @Sendable (CodexRuntimeAuthority.Runtime) throws -> Void = {
             try $0.prepareState()
         }
     ) {
-        self.init(config: config, host: CodexExecAppHost(launchSnapshot: launchSnapshot, runtimeStatePreparer: runtimeStatePreparer))
+        self.init(config: config, host: CodexExecAppHost(expectedPID: expectedPID, retryPID: retryPID, launchSnapshot: launchSnapshot, runtimeStatePreparer: runtimeStatePreparer))
     }
 }
 
@@ -39,7 +41,13 @@ private final class CodexExecAppHost: CodexExecAgentHost {
     private let runtimeStatePreparer: @Sendable (CodexRuntimeAuthority.Runtime) throws -> Void
     let toolTracking: any CodexExecToolTracking = CodexExecAppToolTracking()
 
-    init(launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot, runtimeStatePreparer: @escaping @Sendable (CodexRuntimeAuthority.Runtime) throws -> Void) {
+    let expectedPID: HeadlessExpectedPIDCallbacks
+
+    let retryPID: (@Sendable () async throws -> HeadlessExpectedPIDCallbacks)?
+
+    init(expectedPID: HeadlessExpectedPIDCallbacks, retryPID: (@Sendable () async throws -> HeadlessExpectedPIDCallbacks)?, launchSnapshot: CodexRuntimeAuthority.LaunchSnapshot, runtimeStatePreparer: @escaping @Sendable (CodexRuntimeAuthority.Runtime) throws -> Void) {
+        self.retryPID = retryPID
+        self.expectedPID = expectedPID
         self.launchSnapshot = launchSnapshot
         self.runtimeStatePreparer = runtimeStatePreparer
     }
@@ -130,12 +138,9 @@ private final class CodexExecAppHost: CodexExecAgentHost {
         CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage
     }
 
-    func registerExpectedPID(_ pid: Int32, runID: UUID) async {
-        await ServerNetworkManager.shared.registerExpectedAgentPID(pid, for: AgentProviderKind.codexMCPClientID, runID: runID)
-    }
-
-    func clearExpectedPID(_ pid: Int32, runID: UUID) async {
-        await ServerNetworkManager.shared.clearExpectedAgentPID(pid, for: AgentProviderKind.codexMCPClientID, runID: runID)
+    func pidCallbacks(runID: UUID, replacingProcess: Bool) async throws -> CodexExecPIDCallbacks {
+        let callbacks = try await replacingProcess ? retryPID?() ?? expectedPID : expectedPID
+        return (started: { await callbacks.register($0, AgentProviderKind.codexMCPClientID, runID) }, terminated: { await callbacks.clear($0, AgentProviderKind.codexMCPClientID, runID) })
     }
 }
 

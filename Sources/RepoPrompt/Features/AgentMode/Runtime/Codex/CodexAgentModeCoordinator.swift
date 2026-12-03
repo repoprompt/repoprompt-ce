@@ -7,6 +7,7 @@ import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptShared
 #if canImport(Darwin)
     import Darwin
 #endif
@@ -116,7 +117,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     static func composeGoalObjective(
         rawObjective: String,
         selectedWorkflow: AgentWorkflowDefinition?,
-        includeBuiltInSessionCleanupGuidance: Bool
+        housekeeping: RepoPromptWorkflowPrompts.Housekeeping
     ) -> GoalObjectiveCompositionResult {
         let rawObjective = rawObjective.trimmingCharacters(in: .whitespacesAndNewlines)
         if let message = goalObjectiveValidationMessage(rawObjective) {
@@ -146,7 +147,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         let instructionSourceCandidates = [
             selectedWorkflow.wrapUserText(
                 rawObjective,
-                includeBuiltInSessionCleanupGuidance: includeBuiltInSessionCleanupGuidance
+                housekeeping: housekeeping
             ),
             description,
             tooltip,
@@ -2480,7 +2481,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
                 switch Self.composeGoalObjective(
                     rawObjective: objective,
                     selectedWorkflow: selectedWorkflow,
-                    includeBuiltInSessionCleanupGuidance: includeBuiltInCleanupGuidance
+                    housekeeping: (routingOwner?.catalogRouteToolSupport ?? (routingOwner?.identity.kind == .independent ? .none : .unrestricted)).workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
                 ) {
                 case let .success(value):
                     composition = value

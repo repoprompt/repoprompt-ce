@@ -247,8 +247,12 @@ public struct AgentWorkflowDefinition: Sendable, Identifiable, Equatable, Hashab
         _ text: String,
         includeBuiltInSessionCleanupGuidance: Bool = true
     ) -> String {
+        wrapUserText(text, housekeeping: .init(enabled: includeBuiltInSessionCleanupGuidance))
+    }
+
+    func wrapUserText(_ text: String, housekeeping: RepoPromptWorkflowPrompts.Housekeeping) -> String {
         if let builtInWorkflow {
-            return builtInWorkflow.wrapUserText(text, includeSessionCleanupGuidance: includeBuiltInSessionCleanupGuidance)
+            return builtInWorkflow.wrapUserText(text, housekeeping: housekeeping)
         }
         guard let template else { return text }
         return Self.wrap(template: template, userText: text)
@@ -344,6 +348,17 @@ extension AgentWorkflowAvailability.SessionPolicy {
             role: AgentModeMCPToolAdvertisementPolicy.domainRole(taskLabelKind),
             isParented: isParented,
             allowsAgentExternalControlTools: isMCPControlled && !isParented
+        )
+    }
+}
+
+extension MCPRouteToolSupport {
+    @MainActor
+    func workflowHousekeeping(enabled: Bool) -> RepoPromptWorkflowPrompts.Housekeeping {
+        AgentWorkflowAvailability.housekeeping(
+            routeToolSupport: self,
+            disabledToolNames: ToolAvailabilityStore.shared.effectiveDisabledTools,
+            enabled: enabled && ServerNetworkManager.shared.toolsGloballyEnabled
         )
     }
 }

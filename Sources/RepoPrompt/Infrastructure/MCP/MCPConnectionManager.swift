@@ -3292,7 +3292,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             case .unavailable: return .none
             case let .available(owner):
                 guard origin == nil || origin === owner else { return .none }
-                return await owner.activeRouteToolSupport()
+                return await owner.activeRouteToolSupport(connectionID: connectionID, discovery: (runState?.purpose ?? runPurposeByConnection[connectionID]) == .discoverRun, receipt: runState?.cleanupReceipt)
             case .unregistered:
                 if origin?.identity.kind == .independent { return .none }
             }
@@ -8336,9 +8336,14 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         assignedWindowID: Int?,
         contextBuilderRunID: UUID?,
         detachContextBuilderRunID: UUID?,
+        independentOwner: MCPHostRouteResources?,
         closeContext: MCPConnectionCloseContext,
         responseDeliverySnapshot: MCPResponseDeliverySnapshot?
     ) async -> Bool {
+        if let independentOwner, independentOwner.identity.kind == .independent {
+            guard let runID = detachContextBuilderRunID, let run = independentOwner.contextBuilderRuns[runID] else { return false }
+            return run.detach(connectionID: connectionID, close: closeContext, delivery: responseDeliverySnapshot)
+        }
         let windows = WindowStatesManager.shared.allWindows
         let targets: [WindowState]
         let cleanupWindowID: Int?
@@ -8386,7 +8391,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     connectionID: connectionID,
                     runID: contextBuilderRunID
                 )
-                let outcome: MCPServerViewModel.ContextBuilderTeardownPublicationOutcome = if wasDetached {
+                let outcome: ContextBuilderTeardownPublicationOutcome = if wasDetached {
                     if isOrderlyPeerEOF {
                         .peerEOFDetached
                     } else if responseDeliverySnapshot?.acceptedRequestsFullyResponded == true {
@@ -8485,6 +8490,16 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         // actually initiated removal.
         persistAcceptedSocketTerminalRecord(connectionID: id, context: context)
 
+        // Capture run ownership before any suspension or connection-dictionary cleanup.
+        // A discovery child can finish successfully and then disappear through several
+        // transport shapes (server terminate, write hangup/stall, read error, TTL, etc.).
+        // Preserve its final tab context for commit whenever the connection still has
+        // authoritative discover-run ownership; cancellation/staleness is enforced later
+        // by the commit path's isStillCurrent checks.
+        let independentOwner = ownedRunRoutingRegistration(for: id)?.routeOwner
+        let cleanupRunPurpose = runPurposeByConnection[id] ?? .unknown
+        let cleanupRunID = runIDByConnectionID[id]
+
         // Fence this exact connection generation in the domain host before any
         // cleanup suspension can let a parked invocation cross final admission.
         let removedConnectionGeneration = connectionLifecycleGenerationByID[id]
@@ -8495,14 +8510,6 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             )
         }
 
-        // Capture run ownership before any suspension or connection-dictionary cleanup.
-        // A discovery child can finish successfully and then disappear through several
-        // transport shapes (server terminate, write hangup/stall, read error, TTL, etc.).
-        // Preserve its final tab context for commit whenever the connection still has
-        // authoritative discover-run ownership; cancellation/staleness is enforced later
-        // by the commit path's isStillCurrent checks.
-        let cleanupRunPurpose = runPurposeByConnection[id] ?? .unknown
-        let cleanupRunID = runIDByConnectionID[id]
         if let cleanupRunID, let removedConnectionGeneration {
             await terminateRunCatalogObservation(
                 runID: cleanupRunID,
@@ -8575,7 +8582,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             clientName: cleanupClientName,
             assignedWindowID: assignedWindowID,
             contextBuilderRunID: cleanupRunPurpose == .discoverRun ? cleanupRunID : nil,
-            detachContextBuilderRunID: detachContextBuilderRunID,
+            detachContextBuilderRunID: detachContextBuilderRunID, independentOwner: independentOwner,
             closeContext: context,
             responseDeliverySnapshot: finalResponseDeliverySnapshot
         )
@@ -13298,6 +13305,9 @@ actor ServerNetworkManager: MCPServerConnectionHost {
             // The run's route is committed here; wake any bounded route waiter for it.
             signalRunRouteChanged(runID: runID)
         }
+        if policy.purpose == .discoverRun, let receipt = policy.cleanupReceipt, let owner = receipt.routeOwner {
+            await MainActor.run { owner.contextBuilderRuns[receipt.runID]?.didCommit(connectionID: connectionID, receipt: receipt) }
+        }
         if let pendingPolicyRunIDMappingToken {
             schedulePendingPolicyConnectionReplacement(
                 pendingPolicyRunIDMappingToken,
@@ -13701,13 +13711,46 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         _ = await hydratePersistedAgentModePolicyForConnectionIfNeeded(connectionID: connectionID, reason: "workflow prompts")
         let policy = effectivePolicyState(for: connectionID)
         guard policy.purpose == .agentModeRun else { return nil }
-        let windowID = presentationWindowByConnection[connectionID] ?? runIDByConnectionID[connectionID].flatMap { runPolicyStateByRunID[$0]?.windowID }
-        let support: MCPRouteToolSupport = if let windowID { await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID) } else { .none }
+        let runID = runIDByConnectionID[connectionID]
+        let runPolicy = runID.flatMap { runPolicyStateByRunID[$0] }
+        let registration = runPolicy?.cleanupReceipt
+        let windowID = presentationWindowByConnection[connectionID] ?? runPolicy?.windowID
+        let policyGeneration = policyGenerationByConnectionID[connectionID, default: 0]
+        // Run cleanup can clear the policy before it clears the connection's purpose and window.
+        var support: MCPRouteToolSupport = if runPolicy?.purpose == .agentModeRun, let windowID {
+            await resolvedRouteToolSupport(forConnection: connectionID, windowID: windowID)
+        } else { .none }
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
+        var isParented = false
+        if let registration, let owner = registration.routeOwner, owner.identity.kind == .independent {
+            let runID = registration.runID
+            let policyID = registration.policyID
+            let parentage = await MainActor.run { () -> Bool? in
+                let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: nil, windowID: owner.identity.routeID)
+                guard owner.runRouteBindings.cleanupOwnership(for: connectionID)?.policyID == policyID,
+                      owner.runRouteBindings.hasCurrentMapping(runID: runID, connectionID: connectionID),
+                      let origin = owner.canonicalHostInvocation(metadata) else { return nil }
+                return origin.command.writer.session.workflowSessionPolicy.isParented
+            }
+            if let parentage, runIDByConnectionID[connectionID] == runID,
+               runCleanupOwnershipByConnectionID[connectionID]?.policyID == policyID
+            {
+                isParented = parentage
+            } else {
+                support = .none
+            }
+        }
+        if policyGenerationByConnectionID[connectionID, default: 0] != policyGeneration
+            || runID.flatMap({ runPolicyStateByRunID[$0]?.admissionRevision }) != runPolicy?.admissionRevision
+            || registration.map({ !ownsRunRegistration($0) }) == true
+        {
+            support = .none
+        }
         return .init(
             support: support,
             sessionPolicy: .init(
                 role: AgentModeMCPToolAdvertisementPolicy.domainRole(policy.taskLabelKind),
+                isParented: isParented,
                 allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
             ),
             disabledTools: disabled.union(policy.restricted).union(MCPPolicyGatedTools.names.subtracting(policy.additional)),
@@ -14206,17 +14249,25 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                     return Self.toolErrorResult(rawJSON: capturedRawJSON, message: memoryRouteUnavailableMessage)
                 }
             }
+            let builderRegistration = await contextBuilderDispatchRegistration(connectionID: connectionID, toolName: toolName)
+            if let receipt = builderRegistration {
+                guard await ownsRunRegistration(receipt), extractedWindowID.map({ $0 == receipt.routeID }) ?? true,
+                      extractedContextID == nil, extractedTabID == nil
+                else {
+                    return Self.toolErrorResult(rawJSON: capturedRawJSON, message: "Context Builder uses the originating Agent route and does not accept a context override.")
+                }
+            }
             var dispatchTabContextHint: MCPServerViewModel.TabContextHint? = modelRouteToken.map {
                 .init(tabID: $0.observerEndpoint.tabID, workspaceID: $0.observerEndpoint.workspaceID, windowID: $0.observerEndpoint.windowID)
             }
-            var preResolvedWindowID: Int? = modelRouteToken?.observerEndpoint.windowID
+            var preResolvedWindowID: Int? = builderRegistration?.routeID ?? modelRouteToken?.observerEndpoint.windowID
             do {
                 let logicalContextState = EditFlowPerf.begin(
                     EditFlowPerf.Stage.MCPToolCall.logicalContextResolution,
                     EditFlowPerf.Dimensions(toolName: toolName)
                 )
                 defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.logicalContextResolution, logicalContextState) }
-                if !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
+                if builderRegistration == nil, !isMemoryOnlyModelCall, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
                     do {
                         let logicalBinding: MCPLogicalContextBindingResolution? = if extractedContextID == nil,
                                                                                      extractedTabID == nil,
@@ -14473,7 +14524,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
 
             // Create immutable copies for Swift 6 concurrency safety
             let capturedTabContextHint = dispatchTabContextHint
-            let capturedWindowID = extractedWindowID
+            let capturedWindowID = builderRegistration == nil ? extractedWindowID : nil
             let capturedPreResolvedWindowID = preResolvedWindowID
             let capturedArguments = dispatchArguments
             let capturedArgsForFormatter = argsForFormatter
@@ -14523,7 +14574,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                 EditFlowPerf.Dimensions(toolName: toolName)
             ) {
                 await MainActor.run {
-                    guard !bypassWindowRoutingForSnapshot else {
+                    guard !bypassWindowRoutingForSnapshot, builderRegistration == nil else {
                         return (0, false)
                     }
                     let windows = WindowStatesManager.shared.allWindows
@@ -15125,7 +15176,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
                                 // ────────────────────────────────────────────────────────
                                 // Run-scoped tab rebind fallback on reconnect handovers
                                 // ────────────────────────────────────────────────────────
-                                let shouldAttemptRunScopedTabRebindFallback = !isMemoryOnlyModelCall && observerRunIDForCallbacksFinal != nil
+                                let shouldAttemptRunScopedTabRebindFallback = builderRegistration == nil && !isMemoryOnlyModelCall && observerRunIDForCallbacksFinal != nil
                                     && chosenID != nil
                                     && !Self.shouldSkipPerCallRunScopedTabRebindFallback(
                                         toolName: toolName,
@@ -16669,6 +16720,12 @@ actor ServerNetworkManager: MCPServerConnectionHost {
               let connection = connections[connectionID]
         else { return false }
         return ObjectIdentifier(connection as AnyObject) == resolution.connectionIdentity
+    }
+
+    private func contextBuilderDispatchRegistration(connectionID: UUID, toolName: String) -> MCPRunRoutingCleanupReceipt? {
+        guard toolName == MCPWindowToolName.contextBuilder || runPurposeByConnection[connectionID] == .discoverRun,
+              let receipt = ownedRunRoutingRegistration(for: connectionID), receipt.routeOwner?.identity.kind == .independent else { return nil }
+        return receipt
     }
 
     private func ownedRunRoutingRegistration(for connectionID: UUID) -> MCPRunRoutingCleanupReceipt? {

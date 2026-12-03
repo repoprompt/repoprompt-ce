@@ -2773,6 +2773,7 @@ extension ToolOutputFormatter {
                     out.append("- Git: \(formatTokenCount(git))")
                 }
             }
+            if let note = ctx.tokenStatsNote { out.append(note) }
             if let accounting = ctx.tokenAccounting {
                 out.append("- Token accounting: \(tokenAccountingSummaryText(accounting))")
             }
@@ -3551,7 +3552,7 @@ extension ToolOutputFormatter {
         fileCount: Int,
         accounting: ToolResultDTOs.TokenAccountingDTO?
     ) -> Bool {
-        guard fileCount > 0 else { return false }
+        guard fileCount > 0 || accounting?.incompleteComponents?.contains("files") == true else { return false }
         guard totalTokens.map({ $0 == 0 }) ?? true else { return false }
         guard let accounting else { return false }
         if accounting.status == "incomplete" { return true }

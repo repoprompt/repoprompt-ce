@@ -19,9 +19,34 @@ extension AgentSessionRuntimeHost {
         let lookup: WorkspaceLookupContext
         let command: AgentSessionRuntimeStore.Command
         let connection: MCPHostRouteResources.FileReadConnection
+        var discovery: AppHostContextBuilderRun?
+        var savedContextRevision: UInt64 = 0
         let requireRetainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
         let selectionCommit: HostSelectionCommitReceipt
         let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot
+
+        func mutationController(_ outer: DomainMutationCommitController) -> DomainMutationCommitController {
+            DomainMutationCommitController(
+                admitPhysicalTargets: { paths, mappings in
+                    try await requireCurrent()
+                    try await outer.admitPhysicalTargets(paths, rootMappings: mappings)
+                    try await requireCurrent()
+                }, physicalMutationGuard: {
+                    try await requireCurrent()
+                    let guardReceipt = try await outer.physicalMutationGuard()
+                    try await requireCurrent()
+                    return guardReceipt
+                }, physicalMutationCapability: {
+                    try await requireCurrent()
+                    let capability = try await outer.physicalMutationCapability()
+                    try await requireCurrent()
+                    return capability
+                }, willCommit: {
+                    try await requireCurrent()
+                    try await outer.willCommit()
+                }
+            )
+        }
 
         var requireCurrent: @MainActor @Sendable () async throws -> Void {
             let read = currentWorkspace
@@ -30,6 +55,9 @@ extension AgentSessionRuntimeHost {
     }
 
     func captureHostFileInvocation(_ invocation: ToolInvocationContext) async throws -> HostFileInvocation {
+        if let discovery = route.discoveryRun(invocation.metadata) as? AppHostContextBuilderRun {
+            return try await discovery.fileInvocation(invocation)
+        }
         guard let activation = workspaceActivation, let base = activation.catalogFileLease else {
             throw MCPFileToolAuthorityFailure.unavailable
         }
@@ -41,6 +69,7 @@ extension AgentSessionRuntimeHost {
         guard let tab = activation.executionTab(in: lease.snapshot, command: command) else {
             throw MCPFileToolAuthorityFailure.superseded
         }
+        let savedContextRevision = activation.savedContextRevision
         let store = lease.resources.files
         let lookup = try await lease.lookupContext(for: connection.lookupSource)
         let lifetime: WorkspaceSessionRootLifetimeSnapshot?
@@ -51,12 +80,15 @@ extension AgentSessionRuntimeHost {
         let selectionCommit = HostSelectionCommitReceipt()
         let originalPaths = Set(lease.roots.compactMap { StandardizedPath.canonicalWorkspaceRootPath($0.fullPath) })
         let handle = route.catalogHandle
-        let isOracle = invocation.toolName == MCPWindowToolName.askOracle || invocation.toolName == MCPWindowToolName.oracleChatLog
+        let frozenOrigin = [MCPWindowToolName.contextBuilder, MCPWindowToolName.askOracle, MCPWindowToolName.oracleChatLog].contains(invocation.toolName)
+        let isFileAction = invocation.toolName == MCPWindowToolName.fileActions
+        let requiresActiveCatalog = frozenOrigin || isFileAction
+        let requiresWritableWorkspace = isFileAction || lease.snapshot.health.acceptsMutations
         let stopFence = AgentRunStartStopFence(session: command.writer.session)
         let validate: @MainActor @Sendable (Bool) async throws -> DomainWorkspaceSnapshot = { [weak self] requiresConnection in
             try Task.checkCancellation()
             guard let self, await lease.retainedRootsAreCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
-            if isOracle, await !route.hasActiveCatalog() { throw MCPFileToolAuthorityFailure.superseded }
+            if requiresActiveCatalog, await !route.hasActiveCatalog() { throw MCPFileToolAuthorityFailure.superseded }
             if requiresConnection, await !ServerNetworkManager.shared.validateToolInvocationContext(
                 invocation, expectedWindowID: routeID, expectedServerViewModelIdentity: ObjectIdentifier(route)
             ) { throw MCPFileToolAuthorityFailure.superseded }
@@ -66,15 +98,15 @@ extension AgentSessionRuntimeHost {
             guard let current = await activation.authority.canonicalWorkspaceSnapshot(command.identity.workspaceID),
                   !Task.isCancelled, lease.rootsAreCurrent, workspaceActivation === activation,
                   command.isCurrent, !requiresConnection || hostFileCommand(connection)?.identity == command.identity,
-                  !isOracle || (route.catalogHandle == handle && stopFence.permitsStart(of: command.writer.session)),
+                  !requiresActiveCatalog || (route.catalogHandle == handle && !route.isClosing && stopFence.permitsStart(of: command.writer.session)),
                   connection.lookupSource.worktreeBindings == command.writer.session.worktreeBindings,
-                  !isOracle || current.document.metadata.customStoragePath == lease.snapshot.document.metadata.customStoragePath,
-                  !isOracle || current.document.metadata.consolidatedIntoWorkspaceID == nil,
-                  current.health != .removed, !lease.snapshot.health.acceptsMutations || current.health.acceptsMutations,
+                  !frozenOrigin || current.document.metadata.customStoragePath == lease.snapshot.document.metadata.customStoragePath,
+                  !frozenOrigin || current.document.metadata.consolidatedIntoWorkspaceID == nil,
+                  current.health != .removed, !requiresWritableWorkspace || current.health.acceptsMutations,
                   current.document.fileURL == lease.snapshot.document.fileURL,
                   current.document.metadata.canonicalLoadableRepoPathSet == originalPaths,
                   let currentTab = activation.executionTab(in: current, command: command),
-                  isOracle || currentTab.selection == (selectionCommit.selection ?? tab.selection)
+                  frozenOrigin || currentTab.selection == (selectionCommit.selection ?? tab.selection)
             else { throw MCPFileToolAuthorityFailure.superseded }
             // isCurrent() also checks disk before this last authority read. The lifetime
             // generation check below closes the extra suspension without replacing roots.
@@ -84,7 +116,7 @@ extension AgentSessionRuntimeHost {
         let currentWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(true) }
         let retainedWorkspace: @MainActor @Sendable () async throws -> DomainWorkspaceSnapshot = { try await validate(false) }
         _ = try await currentWorkspace()
-        return .init(lease: lease, tab: tab, lookup: lookup, command: command, connection: connection, requireRetainedWorkspace: retainedWorkspace, selectionCommit: selectionCommit, currentWorkspace: currentWorkspace)
+        return .init(lease: lease, tab: tab, lookup: lookup, command: command, connection: connection, savedContextRevision: savedContextRevision, requireRetainedWorkspace: retainedWorkspace, selectionCommit: selectionCommit, currentWorkspace: currentWorkspace)
     }
 
     func executeHostApplyEdits(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
@@ -98,26 +130,7 @@ extension AgentSessionRuntimeHost {
             throw MCPFileToolAuthorityFailure.unavailable
         }
         let requireCurrent = origin.requireCurrent
-        let controller = DomainMutationCommitController(
-            admitPhysicalTargets: { paths, mappings in
-                try await requireCurrent()
-                try await outer.admitPhysicalTargets(paths, rootMappings: mappings)
-                try await requireCurrent()
-            }, physicalMutationGuard: {
-                try await requireCurrent()
-                let guardReceipt = try await outer.physicalMutationGuard()
-                try await requireCurrent()
-                return guardReceipt
-            }, physicalMutationCapability: {
-                try await requireCurrent()
-                let capability = try await outer.physicalMutationCapability()
-                try await requireCurrent()
-                return capability
-            }, willCommit: {
-                try await requireCurrent()
-                try await outer.willCommit()
-            }
-        )
+        let controller = origin.mutationController(outer)
         let selection = origin.lookup.physicalizeSelection(origin.tab.selection)
         let context = MCPApplyEditsToolProvider.ExecutionContext(
             metadata: invocation.metadata, workspaceID: origin.command.identity.workspaceID, tabID: origin.tab.id,

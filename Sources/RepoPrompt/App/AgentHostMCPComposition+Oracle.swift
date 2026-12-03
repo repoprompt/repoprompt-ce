@@ -68,13 +68,10 @@ extension AgentSessionRuntimeHost {
             return result
         }
 
-        var chatSelection: [UUID]?
-        if let id = origin.tab.activeChatSessionID,
-           try OracleBackgroundContract.operation(args, read: false) == "send",
-           let active = try await history.data.oracleSession(id: id, workspace: workspace),
-           active.workspaceID == workspace.id, active.composeTabID == origin.tab.id
-        {
-            chatSelection = active.selectedPromptIDs
+        let chatSelection: [UUID]? = if let chatID = origin.tab.activeChatSessionID, try OracleBackgroundContract.operation(args, read: false) == "send" {
+            try await history.data.activeOraclePromptSelection(chatID: chatID, tabID: origin.tab.id, workspace: workspace)
+        } else {
+            nil
         }
         let resolver = OracleExecutionResolver(
             resolveModel: AIModel.fromModelName,

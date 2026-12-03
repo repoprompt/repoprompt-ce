@@ -57,6 +57,7 @@ enum MCPSelectionArguments {
                             let messages = invalidTokens.map { "Invalid slice '\($0)' for path '\(trimmed)'" }
                             sliceErrors.append(contentsOf: messages)
                         }
+                        guard !ranges.isEmpty else { continue }
                     }
                 }
             }
@@ -81,6 +82,7 @@ enum MCPSelectionArguments {
                 guard !rawPath.isEmpty else { continue }
 
                 var ranges: [LineRange] = []
+                let previousErrorCount = sliceErrors.count
                 var explicitRangeSpecified = false
 
                 if let rangesArray = obj["ranges"]?.arrayValue {
@@ -99,17 +101,22 @@ enum MCPSelectionArguments {
                         let end4 = rangeObj["end"]?.stringValue.flatMap(Int.init)
                         let endValue = end1 ?? end2 ?? end3 ?? end4
 
-                        if let start = startValue {
-                            let finalEnd = endValue ?? start
-                            let rawDescription = rangeObj["description"]?.stringValue
-                                ?? rangeObj["desc"]?.stringValue
-                                ?? rangeObj["label"]?.stringValue
-                            let trimmedDescription = rawDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let description = (trimmedDescription?.isEmpty == false) ? trimmedDescription : nil
-                            ranges.append(LineRange(start: start, end: finalEnd, description: description))
-                        } else {
-                            sliceErrors.append("Invalid slice range for path '\(rawPath)': missing start_line")
+                        guard let start = startValue, start > 0 else {
+                            sliceErrors.append("Invalid slice range for path '\(rawPath)': missing or invalid start_line")
+                            continue
                         }
+                        let suppliedEnd = rangeObj["end_line"] != nil || rangeObj["end"] != nil
+                        let end = endValue ?? start
+                        guard !suppliedEnd || endValue != nil, end >= start else {
+                            sliceErrors.append("Invalid slice range for path '\(rawPath)': invalid end_line")
+                            continue
+                        }
+                        let rawDescription = rangeObj["description"]?.stringValue
+                            ?? rangeObj["desc"]?.stringValue
+                            ?? rangeObj["label"]?.stringValue
+                        let trimmedDescription = rawDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let description = (trimmedDescription?.isEmpty == false) ? trimmedDescription : nil
+                        ranges.append(LineRange(start: start, end: end, description: description))
                     }
                 }
 
@@ -123,7 +130,7 @@ enum MCPSelectionArguments {
                     }
                 }
 
-                if explicitRangeSpecified {
+                if explicitRangeSpecified, !ranges.isEmpty || sliceErrors.count == previousErrorCount {
                     sliceInputs.append(.init(path: rawPath, ranges: ranges))
                 }
             }
@@ -163,13 +170,12 @@ enum MCPSelectionArguments {
             if let dashIndex = token.firstIndex(of: "-") {
                 let startPart = String(token[..<dashIndex])
                 let endPart = String(token[token.index(after: dashIndex)...])
-                if let start = Int(startPart) {
-                    let end = Int(endPart) ?? start
+                if let start = Int(startPart), let end = Int(endPart), start > 0, end >= start {
                     ranges.append(LineRange(start: start, end: end))
                 } else {
                     invalid.append(String(rawToken))
                 }
-            } else if let value = Int(token) {
+            } else if let value = Int(token), value > 0 {
                 ranges.append(LineRange(start: value, end: value))
             } else {
                 invalid.append(String(rawToken))
@@ -177,5 +183,97 @@ enum MCPSelectionArguments {
         }
 
         return (ranges, invalid)
+    }
+}
+
+extension MCPSelectionArguments {
+    /// Calculates the next physical selection. Callers own persistence and artifact fence checks.
+    static func applying(
+        op: String, mode: String, strict: Bool, to base: StoredSelection,
+        inputs: Inputs, artifacts: MCPManageSelectionArtifactResolution?, lookup: WorkspaceLookupContext,
+        service: WorkspaceSelectionMutationService,
+        hint: ([String], String) async -> String
+    ) async throws -> (selection: StoredSelection, invalid: [String]) {
+        let ordinary = artifacts?.ordinaryPaths ?? inputs.paths
+        let paths = lookup.translateInputPaths(ordinary)
+        let slices = lookup.translateSliceInputs(artifacts?.ordinarySliceInputs ?? inputs.sliceInputs)
+        let artifactPaths = artifacts?.absolutePaths ?? []
+        var invalid = inputs.sliceErrors + (artifacts?.invalidDiagnostics ?? [])
+        var unavailable: [String] = []
+        var resolved = !artifactPaths.isEmpty
+        var next = base
+        let scope = lookup.rootScope
+        guard ["full", "slices", "codemap_only"].contains(mode) else { throw MCPError.invalidParams("Unknown selection mode") }
+        if mode == "codemap_only", !slices.isEmpty { throw MCPError.invalidParams("mode 'codemap_only' cannot be used with slices") }
+        if strict, inputs.hadExplicitSliceSpec, inputs.sliceInputs.isEmpty, inputs.paths.isEmpty {
+            throw MCPError.invalidParams(inputs.sliceErrors.first ?? "No valid slices parsed from provided specification")
+        }
+        switch op {
+        case "get": return (base, invalid)
+        case "clear":
+            return (mode == "codemap_only" ? StoredSelection(selectedPaths: base.selectedPaths, slices: base.slices, codemapAutoEnabled: false) : StoredSelection(), invalid)
+        case "preview", "set":
+            let result = await service.buildManageSelectionSet(paths: paths, slices: slices, mode: mode, existing: base, hasFullFileArtifactInputs: !artifactPaths.isEmpty, rootScope: scope)
+            next = result.selection
+            invalid += result.invalidPaths
+            unavailable = result.codemapUnavailable
+            if op == "set", !invalid.isEmpty { throw MCPError.invalidParams("Invalid selection inputs: \(invalid.joined(separator: ", "))") }
+            resolved = resolved || !next.isEmptyForSelectedFileTree
+        case "add", "remove":
+            guard !inputs.paths.isEmpty || !inputs.sliceInputs.isEmpty || !inputs.sliceErrors.isEmpty else { throw MCPError.invalidParams("paths or slices required for \(op)") }
+            let slicePaths = Set(slices.map(\.path))
+            let fullPaths = paths.filter { !slicePaths.contains($0) }
+            if !fullPaths.isEmpty {
+                if op == "add" {
+                    let added = await service.addPaths(existing: next, paths: fullPaths, rawPaths: ordinary, mode: mode, rootScope: scope)
+                    next = added.selection
+                    invalid += added.invalidPaths
+                    unavailable = added.codemapUnavailable
+                    resolved = resolved || !added.resolvedMap.isEmpty || added.mutated
+                } else {
+                    let removed = await service.removePaths(existing: next, paths: fullPaths, rawPaths: ordinary, mode: mode, rootScope: scope)
+                    next = removed.selection
+                    invalid += removed.invalidPaths
+                    resolved = resolved || !removed.resolvedMap.isEmpty || removed.mutated
+                }
+            }
+            if !slices.isEmpty {
+                let sliced = await service.mutateSlices(base: next, entries: slices, mode: op == "remove" ? .remove : .add, rootScope: scope)
+                next = sliced.selection
+                invalid += sliced.invalidPaths
+                resolved = resolved || !sliced.resolvedMap.isEmpty || sliced.mutated
+            }
+        case "promote", "demote":
+            guard !paths.isEmpty, slices.isEmpty else { throw MCPError.invalidParams("\(op) requires paths and does not support slices") }
+            guard !ordinary.contains(where: { $0 == "_git_data" || $0.hasPrefix("_git_data/") }) else {
+                throw MCPError.invalidParams("Git artifact aliases support add, remove, set, and preview in mode 'full' only.")
+            }
+            if op == "promote" {
+                let result = await service.promotePaths(existing: base, paths: paths, rawPaths: ordinary, rootScope: scope)
+                next = result.selection
+                invalid += result.invalidPaths
+                resolved = result.validCandidateCount > 0
+            } else {
+                let result = await service.demotePaths(existing: base, paths: paths, rawPaths: ordinary, rootScope: scope)
+                next = result.selection
+                invalid += result.invalidPaths
+                unavailable = result.codemapUnavailable
+                resolved = result.validCandidateCount > 0
+            }
+        default: throw MCPError.invalidParams("Unsupported op '\(op)' for manage_selection when tab context is active")
+        }
+        try Task.checkCancellation()
+        if !resolved, (strict && op != "set") || op == "promote" || op == "demote" {
+            let reason = (invalid + unavailable).joined(separator: "; ")
+            let message = reason.isEmpty ? await hint(ordinary + slices.map(\.path), op) : reason
+            throw MCPError.invalidParams(message)
+        }
+        if !artifactPaths.isEmpty {
+            next = service.mutatePreResolvedFullFilePaths(base: next, absolutePaths: artifactPaths, mode: op == "remove" ? .remove : .add)
+        }
+        for issue in unavailable where !invalid.contains(issue) {
+            invalid.append(issue)
+        }
+        return (next, invalid)
     }
 }

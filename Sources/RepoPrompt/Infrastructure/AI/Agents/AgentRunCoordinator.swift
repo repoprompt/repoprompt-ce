@@ -77,7 +77,8 @@ final class AgentRunCoordinator {
         tabID: UUID? = nil,
         additionalTools: Set<String>? = nil,
         reason: String? = nil,
-        gateID: UUID? = nil
+        gateID: UUID? = nil,
+        makeLease: (MCPBootstrapLeaseSpec, any AgentModePerfRecording) -> MCPBootstrapLease = { MCPBootstrapLease(spec: $0, perfRecorder: $1) }
     ) async throws -> MCPBootstrapLease {
         guard let clientName = spec.agentKind.mcpClientNameHint else {
             throw NSError(domain: "AgentRunCoordinator", code: -1, userInfo: [
@@ -99,7 +100,7 @@ final class AgentRunCoordinator {
             requiresExpectedAgentPID: spec.agentKind.requiresExpectedPIDOwnedAgentModeMCPRouting
         )
 
-        let lease = MCPBootstrapLease(spec: leaseSpec, perfRecorder: perfRecorderBox.snapshot())
+        let lease = makeLease(leaseSpec, perfRecorderBox.snapshot())
         let acquired = await lease.acquire()
         guard acquired else {
             if await lease.lastAcquireWasTimeout {

@@ -156,7 +156,8 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                         let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
                         let ops = try XCTUnwrap((fields["op"] as? [String: Any])?["enum"] as? [String])
                         if client === endpoint {
-                            XCTAssertTrue(names.isDisjoint(with: ["context_builder", "ask_oracle", "oracle_send", "oracle_chat_log", "file_actions", "prompt", "workspace_context"]))
+                            XCTAssertTrue(names.isDisjoint(with: ["oracle_send", "prompt", "workspace_context"]))
+                            XCTAssertTrue(names.isSuperset(of: ["context_builder", "file_actions"]))
                             XCTAssertEqual(ops, ["list_agents", "list_workflows"])
                         } else {
                             XCTAssertTrue(names.isSuperset(of: ["context_builder", "oracle_send", "prompt"]))

@@ -189,12 +189,12 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             do {
                 _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
                     destinationWindowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
-                    creatorSessionID: UUID(), sessionName: "Unavailable review", selection: fixture.selection,
-                    workflow: AgentWorkflow.review.definition
+                    creatorSessionID: UUID(), sessionName: "Unavailable export", selection: fixture.selection,
+                    workflow: AgentWorkflow.oracleExport.definition
                 )
                 XCTFail("An unavailable workflow must refuse allocation")
             } catch let reason as AgentWorkflowAvailability.Reason {
-                XCTAssertEqual(reason, .missingRouteCapabilities(["context_builder"]))
+                XCTAssertEqual(reason, .missingRouteCapabilities(["prompt"]))
             }
             XCTAssertFalse(vm.isAwaitingWorkspaceAdoption)
             let current = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace).composeTabs

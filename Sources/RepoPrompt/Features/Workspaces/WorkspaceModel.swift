@@ -239,6 +239,16 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
         return Int(trimmed.dropFirst())
     }
 
+    static func taskTitle(from prompt: String) -> String? {
+        let pattern = #"^[ \t]*<taskname=(?:"([^"]*)"|'([^']*)'|([^/>]+?))\s*/?>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines]),
+              let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+              let range = (1 ..< match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: prompt) }).first else { return nil }
+        let title = prompt[range].components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+            .filter { !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }
+        return title.isEmpty ? nil : String(title.prefix(80))
+    }
+
     /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
     var hasDefaultName: Bool {
         if ChatSession.isPlaceholderName(name) { return true }

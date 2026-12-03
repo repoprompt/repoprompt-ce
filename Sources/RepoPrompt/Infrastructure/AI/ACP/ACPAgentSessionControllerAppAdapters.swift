@@ -13,7 +13,10 @@ final class ACPAgentSessionAppHost: ACPAgentSessionHost, @unchecked Sendable {
     private var routingCleanupTail: Task<Void, Never>?
     private var resourceShutdownTask: Task<Void, Never>?
 
-    init(allowsModelCatalogPublication: Bool = true) {
+    private let discoveryRegistration: MCPRunRoutingCleanupReceipt?
+
+    init(allowsModelCatalogPublication: Bool = true, discoveryRegistration: MCPRunRoutingCleanupReceipt? = nil) {
+        self.discoveryRegistration = discoveryRegistration
         self.allowsModelCatalogPublication = allowsModelCatalogPublication
     }
 
@@ -183,13 +186,13 @@ final class ACPAgentSessionAppHost: ACPAgentSessionHost, @unchecked Sendable {
     func registerExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID?) async {
         let origin = routingLock.withLock { (closed: resourceShutdownTask != nil, receipt: routingCleanupReceipt) }
         guard !origin.closed else { return }
-        await ServerNetworkManager.shared.registerExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt)
+        await ServerNetworkManager.shared.registerExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt ?? discoveryRegistration)
     }
 
     func clearExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID?) async {
         let origin = routingLock.withLock { (closed: resourceShutdownTask != nil, receipt: routingCleanupReceipt) }
         guard !origin.closed else { return }
-        await ServerNetworkManager.shared.clearExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt)
+        await ServerNetworkManager.shared.clearExpectedAgentPID(pid, for: clientName, runID: runID, registration: origin.receipt ?? discoveryRegistration)
     }
 
     func permissionIsAutoSelectable(optionID: String?, providerID: ACPProviderID) -> Bool {

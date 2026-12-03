@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 // The value model of one cross-session send: request, liveness probe, commit fence, outcomes, the
 // RepoPrompt-authored provider envelope, and the message digest.
@@ -525,12 +526,12 @@ enum AgentSessionLinkMessageEnvelope {
     static func providerPayload(
         envelope: String,
         workflow: AgentWorkflowDefinition?,
-        includeBuiltInSessionCleanupGuidance: Bool
+        housekeeping: RepoPromptWorkflowPrompts.Housekeeping
     ) -> String {
         guard let workflow else { return envelope }
         return workflow.wrapUserText(
             envelope,
-            includeBuiltInSessionCleanupGuidance: includeBuiltInSessionCleanupGuidance
+            housekeeping: housekeeping
         )
     }
 

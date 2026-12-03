@@ -86,19 +86,37 @@ struct MCPMutationRetryableFailure: Error, Equatable {
     }
 }
 
+extension MCPMutationRetryableFailure {
+    init(_ authority: MCPFileToolAuthorityFailure) {
+        if authority == .worktreeScopeUnavailable {
+            self = .worktreeScopeUnavailable(missingPhysicalRootPaths: [])
+        } else {
+            self.init(
+                errorCode: authority.errorCode,
+                errorMessage: authority.localizedDescription,
+                retryable: authority.retryable,
+                retryAfterMilliseconds: MCPFileToolAuthorityFailure.retryAfterMilliseconds,
+                suggestion: "Refresh the originating workspace or session binding before retrying."
+            )
+        }
+    }
+}
+
 extension ToolResultDTOs.FileActionReply {
     static func retryableFailure(
         action: String,
         path: String,
         newPath: String?,
-        failure: MCPMutationRetryableFailure
+        failure: MCPMutationRetryableFailure,
+        operationID: String
     ) -> ToolResultDTOs.FileActionReply {
         ToolResultDTOs.FileActionReply(
             status: "failed",
             action: action,
             path: path,
             newPath: newPath,
-            warning: nil,
+            operationID: operationID,
+            mutationState: "not_applied",
             errorMessage: failure.errorMessage,
             errorCode: failure.errorCode,
             retryable: failure.retryable,
