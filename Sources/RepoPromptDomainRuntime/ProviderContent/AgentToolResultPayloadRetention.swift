@@ -98,9 +98,20 @@ package enum AgentToolResultPayloadRetention {
         return Set(object.keys).isSubset(of: ["status", "title", "kind", "summary_only"])
     }
 
+    /// Lifecycle envelopes can update a tool card without delivering a result.
+    package static func isProviderLifecycleOnly(_ payload: String) -> Bool {
+        guard let object = jsonObject(payload) else { return false }
+        return isProviderLifecycle(object) || terminalMarkerStatus(object) != nil
+    }
+
     /// `completed` / `failed` for a bare `{"status":…}` terminal marker.
     package static func terminalMarkerStatus(_ payload: String?) -> String? {
-        guard let object = jsonObject(payload), object.count == 1,
+        guard let object = jsonObject(payload) else { return nil }
+        return terminalMarkerStatus(object)
+    }
+
+    private static func terminalMarkerStatus(_ object: [String: Any]) -> String? {
+        guard object.count == 1,
               let status = (object["status"] as? String)?.lowercased(),
               status == "completed" || status == "failed"
         else { return nil }
