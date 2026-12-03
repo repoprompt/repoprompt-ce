@@ -100,7 +100,7 @@ final class AgentRunMCPToolServiceRespondDiagnosticsTests: XCTestCase {
         addTeardownBlock { @MainActor in await fixture.cleanup() }
         fixture.session.permissionProfile = .mcpSafeDefaults
         let viewModel = fixture.window.agentModeViewModel
-        let command = try viewModel.runtimeCommand(sessionID: fixture.sessionID)
+        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
 
         let cases: [(AgentApprovalRequestID, Bool, AgentApprovalSessionScope?, [String])] = [
             (.claudeControl("claude"), true, .toolSession, ["accept", "decline", "cancel"]),
