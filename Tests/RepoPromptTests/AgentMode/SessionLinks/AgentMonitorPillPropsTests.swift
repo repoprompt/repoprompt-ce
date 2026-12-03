@@ -610,7 +610,7 @@ final class AgentMonitorPillPropsTests: XCTestCase {
         )
         XCTAssertEqual(AgentMonitorAutoWakeCopy.label, "Auto-wake on overseen lane updates")
         XCTAssertEqual(AgentMonitorRoutineWakeCopy.noDelayLabel, "No delay")
-        XCTAssertEqual(AgentMonitorPeriodicWakeCopy.label, "Wake after being idle for:")
+        XCTAssertEqual(AgentMonitorPeriodicWakeCopy.label, "Keep-alive interval")
     }
 
     func testOverlayStillDisablesAddWhenLiveStateSaysSo() {
