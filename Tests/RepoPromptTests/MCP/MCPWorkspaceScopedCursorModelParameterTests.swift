@@ -892,7 +892,10 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         defer { WindowStatesManager.shared.unregisterWindowState(window) }
         let catalog = try await makeManageService(window: window).execute(args: ["op": .string("list_workflows")])
         let workflows = try XCTUnwrap(catalog.objectValue?["workflows"]?.arrayValue)
-        XCTAssertEqual(Set(workflows.compactMap { $0.objectValue?["id"]?.stringValue }), Set(AgentWorkflowStore.shared.customWorkflows.map(\.id)))
+        let expectedWorkflowIDs = Set(AgentWorkflowStore.shared.allWorkflows.filter {
+            $0.builtInWorkflow != .oracleExport
+        }.map(\.id))
+        XCTAssertEqual(Set(workflows.compactMap { $0.objectValue?["id"]?.stringValue }), expectedWorkflowIDs)
         let vm = window.agentModeViewModel
         let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         let before = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
@@ -902,12 +905,12 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         do {
             _ = try await makeRunService(window: window).execute(args: [
                 "op": .string("start"), "message": .string("Refuse before preparing a worktree"),
-                "workflow_name": .string(AgentWorkflow.review.displayName), "worktree_create": .bool(true),
+                "workflow_name": .string(AgentWorkflow.oracleExport.displayName), "worktree_create": .bool(true),
                 "worktree_path": .string(path.path), "model_id": .string(cursorModelID)
             ])
             XCTFail("Unavailable workflow allocated a session")
         } catch let MCPError.invalidRequest(message) {
-            XCTAssertTrue(message?.contains("context_builder") == true, "\(String(describing: message))")
+            XCTAssertTrue(message?.contains("prompt") == true, "\(String(describing: message))")
         }
         let after = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
         XCTAssertEqual(Set(before), Set(after))

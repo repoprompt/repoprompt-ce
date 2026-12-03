@@ -53,8 +53,16 @@ enum MCPPromptRegistry {
         }
 
         let resolvedArgs = resolveArgumentsText(from: arguments, definition: definition)
-        let isAgentWorkflow = agent != nil && RepoPromptBuiltInAgentWorkflow(rawValue: definition.id.rawValue) != nil
-        let template = RepoPromptWorkflowPrompts.render(id: definition.id, variant: isAgentWorkflow ? .agent : .mcp)
+        let template: String
+        if let agent, RepoPromptBuiltInAgentWorkflow(rawValue: definition.id.rawValue) != nil {
+            let housekeeping = AgentWorkflowAvailability.housekeeping(
+                routeToolSupport: agent.support, sessionPolicy: agent.sessionPolicy,
+                disabledToolNames: agent.disabledTools, enabled: agent.mcpEnabled
+            )
+            template = RepoPromptWorkflowPrompts.render(id: definition.id, variant: .agent, housekeeping: housekeeping)
+        } else {
+            template = RepoPromptWorkflowPrompts.render(id: definition.id, variant: .mcp)
+        }
         let renderedContent = template.replacingOccurrences(of: "$ARGUMENTS", with: resolvedArgs)
 
         // Strip YAML frontmatter if present (between --- markers at the start)

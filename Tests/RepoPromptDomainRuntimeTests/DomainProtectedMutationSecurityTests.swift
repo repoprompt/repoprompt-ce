@@ -884,6 +884,43 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
         XCTAssertEqual(callCount, 0)
     }
 
+    func testConfirmedFileActionReplySettlesAsAppliedAfterCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try RuntimeFixture(mode: .app, storage: root)
+        for supplied: String? in [" confirmed ", "  ", nil] {
+            let target = root.appendingPathComponent(UUID().uuidString)
+            let context = fixture.context(kind: .runScoped, assurance: .hostLaunchToken, authorizedCanonicalRoots: [root.path], ephemeralGrantedToolNames: ["file_actions"])
+            let expectedID = supplied == " confirmed " ? "confirmed" : context.invocationID.uuidString
+            let binding = MCPDomainToolBinding(definition: try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))) { args in
+                XCTAssertEqual(args["operation_id"], .string(expectedID))
+                try await MCPDomainMutationCommitContext.admitPhysicalTargets([target.path], rootMappings: [.init(canonicalRoot: root.path, physicalRoot: root.path)])
+                let captured = try await MCPDomainMutationCommitContext.physicalMutationCapability()
+                let capability = try XCTUnwrap(captured)
+                try await MCPDomainMutationCommitContext.willCommit()
+                try capability.writeFile(at: target.path, data: Data("applied".utf8), overwrite: false, expectedContentDigest: nil, requireExisting: false)
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .object(["status": .string("ok"), "operation_id": .string(expectedID), "mutation_state": .string("applied")])
+            }
+            var arguments = ["action": Value.string("create")]
+            arguments["operation_id"] = supplied.map(Value.string)
+            let request = arguments
+            let wrapped = fixture.runtime.protectedMutationProvider.protectedBinding(binding)
+            let result = try await Task {
+                try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(context) { try await wrapped(request) }
+            }.value
+            let replay = try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(context) { try await wrapped(request) }
+            XCTAssertEqual(replay, result)
+            XCTAssertEqual(result.objectValue?["operation_id"], .string(expectedID))
+            XCTAssertTrue(result.objectValue?["warning"]?.stringValue?.contains(expectedID) == true)
+            XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "applied")
+            XCTAssertEqual(result.objectValue?["mutation_state"], .string("applied"))
+            XCTAssertTrue(result.objectValue?["warning"]?.stringValue?.contains("do not blindly replay") == true)
+            let journal = try await fixture.runtime.mutationJournal.snapshot()
+            XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == expectedID }?.status, .applied)
+        }
+    }
+
     func testPartialSuccessAfterCommitCarriesUnderlyingErrorCategory() async throws {
         let fixture = try RuntimeFixture(mode: .standalone)
         // manage_worktree.select is a durable mutation that does not require physical admission,

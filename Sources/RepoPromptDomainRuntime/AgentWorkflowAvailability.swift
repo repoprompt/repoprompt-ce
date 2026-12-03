@@ -21,6 +21,7 @@ package enum AgentWorkflowAvailability: Equatable {
         }
     }
 
+    // swiftformat:disable:next redundantSendable
     package struct SessionPolicy: Sendable {
         package var role: MCPClientTaskRole
         package var isParented: Bool
@@ -38,6 +39,24 @@ package enum AgentWorkflowAvailability: Equatable {
                 toolName: requirement.toolName, role: role, allowsAgentExternalControlTools: allowsAgentExternalControlTools
             )
         }
+    }
+
+    package static func housekeeping(
+        routeToolSupport: MCPRouteToolSupport,
+        sessionPolicy: SessionPolicy = .init(),
+        disabledToolNames: Set<String>,
+        enabled: Bool
+    ) -> RepoPromptWorkflowPrompts.Housekeeping {
+        func isAvailable(_ requirement: RepoPromptBuiltInAgentWorkflow.Requirement) -> Bool {
+            routeToolSupport.supports(requirement)
+                && sessionPolicy.allows(requirement)
+                && !disabledToolNames.contains(requirement.toolName)
+        }
+        return .init(
+            enabled: enabled,
+            sessionCleanupAvailable: isAvailable(.agentManage(["cleanup_sessions", "list_sessions"])),
+            fileDeletionAvailable: isAvailable(.fileActions(["delete"]))
+        )
     }
 
     package static func evaluate(

@@ -42,6 +42,9 @@ final class AgentSessionHostWorkspaceActivation {
         _ = await files.releaseSessionWorktreeOwnership(ifOwnedBy: token)
     }
 
+    private var savedTitle: String?
+    private var savedPrompt: (text: String, clearsOverride: Bool)?
+    private(set) var savedContextRevision: UInt64 = 0
     private var savedSelection: StoredSelection?
     private var advertisedGitRootRetentions: [UUID: WorkspaceFileContextStore.RootRetention] = [:]
     private(set) var workspaceLease: AgentHostWorkspaceResources.Lease?
@@ -162,7 +165,13 @@ final class AgentSessionHostWorkspaceActivation {
                   let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
                   var tab = savedTarget.carrier(in: workspace) else { return nil }
             tab.activeAgentSessionID = sessionID
+            if tab.hasDefaultName, let savedTitle { tab.name = savedTitle }
             if let savedSelection { tab.selection = savedSelection }
+            if let savedPrompt { tab.promptText = savedPrompt.text
+                if savedPrompt.clearsOverride { tab.contextOverrides.useOverridePrompt = false
+                    tab.contextOverrides.overridePromptText = ""
+                }
+            }
             return tab
         }
         let matches = snapshot.contexts.filter { $0.metadata.identity.contextID == tabID && $0.health != .removed }
@@ -313,16 +322,29 @@ final class AgentSessionHostWorkspaceActivation {
         in snapshot: DomainWorkspaceSnapshot, command: AgentSessionRuntimeStore.Command,
         connectionID: UUID, validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
     ) async throws -> DomainWorkspaceSnapshot? {
+        try await commitHostContext(selection: selection, previous: previous, in: snapshot, command: command, connectionID: connectionID, validatesOrigin: validatesOrigin)
+    }
+
+    func commitHostContext(
+        selection: StoredSelection, previous: StoredSelection, prompt: String? = nil, clearsPromptOverride: Bool = false, expectedSavedRevision: UInt64? = nil,
+        in snapshot: DomainWorkspaceSnapshot, command: AgentSessionRuntimeStore.Command, connectionID: UUID,
+        validatesOrigin: @escaping @MainActor @Sendable () async -> Bool
+    ) async throws -> DomainWorkspaceSnapshot? {
         guard await authority.canonicalWorkspaceSnapshot(command.identity.workspaceID) == snapshot,
               await validatesOrigin() else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
         try command.requireCurrent()
         guard !Task.isCancelled, isCurrent, hostBinding?.scope === command.writer.scope,
-              executionTab(in: snapshot, command: command)?.selection == previous
+              let original = executionTab(in: snapshot, command: command), original.selection == previous,
+              expectedSavedRevision.map({ $0 == savedContextRevision }) ?? true
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
-        guard selection != previous else { return nil }
+        let title = original.hasDefaultName && prompt != original.promptText ? prompt.flatMap(ComposeTabState.taskTitle(from:)) : nil
+        guard selection != previous || prompt.map({ $0 != original.promptText || (clearsPromptOverride && original.contextOverrides.useOverridePrompt) }) == true else { return nil }
         if savedTarget != nil {
             // Historical execution cannot publish a selection into a different displayed chat.
+            if let title { savedTitle = title }
             savedSelection = selection
+            if let prompt { savedPrompt = (prompt, clearsPromptOverride || savedPrompt?.clearsOverride == true) }
+            savedContextRevision &+= 1
             return nil
         }
         let tabID = command.writer.session.tabID
@@ -330,7 +352,15 @@ final class AgentSessionHostWorkspaceActivation {
               var workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
               let index = workspace.composeTabs.firstIndex(where: { $0.id == tabID && $0.activeAgentSessionID == command.identity.sessionID })
         else { throw AgentHostWorkspaceResources.Failure.contextChanged }
+        if let title { workspace.composeTabs[index].name = title }
         workspace.composeTabs[index].selection = selection
+        if let prompt {
+            workspace.composeTabs[index].promptText = prompt
+            if clearsPromptOverride {
+                workspace.composeTabs[index].contextOverrides.useOverridePrompt = false
+                workspace.composeTabs[index].contextOverrides.overridePromptText = ""
+            }
+        }
         let document = try DomainWorkspaceDocument.decode(documentBytes: JSONEncoder().encode(workspace), fileURL: snapshot.document.fileURL)
         let outcome = await authority.store.replaceWorkingContext(
             document: document, workspaceRevision: snapshot.revisions.workingRevision, contextRevision: context.revisions.workingRevision,

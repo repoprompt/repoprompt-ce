@@ -4,6 +4,7 @@ import MCP
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptPersistence
@@ -15,6 +16,275 @@ import SQLite3
 import XCTest
 
 final class AppDomainRuntimeCompositionTests: XCTestCase {
+    @MainActor
+    func testVisibleClaudeCompletesInvestigationThroughItsRegisteredRoute() async throws {
+        try await verifyVisibleInvestigation(.claudeCode)
+    }
+
+    @MainActor
+    func testVisibleCodexCompletesInvestigationThroughItsRegisteredRoute() async throws {
+        try await verifyVisibleInvestigation(.codexExec)
+    }
+
+    @MainActor
+    private func verifyVisibleInvestigation(_ agent: AgentProviderKind) async throws {
+        let network = ServerNetworkManager.shared
+        let wasRunning = await network.isRunning()
+        addTeardownBlock { if !wasRunning { await network.stop() } }
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID, oracle: ControlledHostOracleTransport())
+        let git = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
+        try git.initializeRepository(at: fixture.root)
+        try git.write("func savedHostNeedle() {}\n", to: "Witness.swift", at: fixture.root)
+        try git.stage("Witness.swift", at: fixture.root)
+        try git.commit("Add witness", at: fixture.root)
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+                resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: fixture.settingsStore, runtime: fixture.runtime
+            ) { host, roots in
+                try await self.installTestVisibleExecution(host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService)
+            }
+            do {
+                try await self.runVisibleInvestigation(agent: agent, sessionID: sessionID, host: host, fixture: fixture)
+            } catch {
+                await self.retireVisibleHost(host)
+                throw error
+            }
+            await self.retireVisibleHost(host)
+        }
+    }
+
+    @MainActor
+    private func runVisibleInvestigation(agent: AgentProviderKind, sessionID: UUID, host: AgentSessionRuntimeHost, fixture: VisibleHostPreparationFixture) async throws {
+        let network = ServerNetworkManager.shared
+        let settings = fixture.apiSettings
+        settings.isOpenAIKeyValid = true
+        settings.isClaudeCodeConnected = true
+        settings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+        var profile = fixture.settingsStore.globalAgentModelsProfile()
+        profile.contextBuilderAgentRaw = AgentProviderKind.claudeCode.rawValue
+        profile.planningModelRaw = AIModel.gpt54Mini.rawValue
+        fixture.settingsStore.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated)
+
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let session = host.scope.makeSession(tabID: tab.id)
+        session.selectedAgent = agent
+        session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: fixture.workspace.id))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        let run = UUID()
+        session.installRunID(run)
+        let attempt = session.beginRunAttempt(source: "visible-investigation")
+        defer { _ = session.endRunAttempt(ifCurrent: attempt, source: "visible-investigation") }
+        host.scope.replaceSessions([tab.id: session])
+
+        let name = try XCTUnwrap(agent.mcpClientNameHint)
+        let policy = await network.installClientConnectionPolicy(
+            for: name, windowID: host.routeID, restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
+            tabID: tab.id, runID: run, additionalTools: AgentModeMCPPolicyInstaller.additionalTools(for: agent),
+            purpose: .agentModeRun, taskLabelKind: .engineer, requiresExpectedAgentPID: true,
+            routingOwner: host.route, originatingContextSource: host.originatingContextSource
+        )
+        let receipt = try XCTUnwrap(policy)
+        await network.registerExpectedAgentPID(getpid(), for: name, runID: run, registration: receipt)
+        let client: ContextBuilderMultiRootDiscoveryDriver.RoutedConnection
+        do {
+            client = try await ContextBuilderMultiRootDiscoveryDriver.openConnection(name: name, purpose: .agentModeRun)
+        } catch {
+            await network.cleanupRunRoutingState(ownedBy: receipt)
+            throw error
+        }
+        // The in-process discovery provider shares this PID and authenticates its own run below.
+        await network.clearExpectedAgentPID(getpid(), for: name, runID: run, registration: receipt)
+        let sample = fixture.root.appendingPathComponent("Witness.swift")
+        host.discoveryProviderForTesting = { authority, registration, _ in
+            RoutedDiscoveryProvider(registration: registration, name: authority.agentKind.mcpClientNameHint!) { child in
+                let prompt = try await child.client.callTool(name: "prompt", arguments: ["op": .string("set"), "text": .string("Inspect the witness")])
+                XCTAssertNotEqual(prompt.isError, true)
+                let select = try await child.client.callTool(name: "manage_selection", arguments: ["op": .string("set"), "paths": .array([.string(sample.path)])])
+                XCTAssertNotEqual(select.isError, true)
+                let context = try await child.client.callTool(name: "workspace_context", arguments: ["include": .array([.string("prompt"), .string("selection")])])
+                XCTAssertTrue(ContextBuilderMultiRootDiscoveryDriver.text(context).contains("Witness.swift"))
+            }
+        }
+        defer { host.discoveryProviderForTesting = nil }
+        do {
+            @MainActor func call(_ tool: String, _ args: [String: Value]) async throws -> Value {
+                let result = try await client.client.callTool(name: tool, arguments: args.merging(["_rawJSON": .bool(true)]) { _, new in new })
+                let body = ContextBuilderMultiRootDiscoveryDriver.text(result)
+                guard result.isError != true else { throw MCPError.invalidRequest("\(tool): \(body)") }
+                return try JSONDecoder().decode(Value.self, from: Data(body.utf8))
+            }
+            let advertised = try await Set(client.client.listTools().tools.map(\.name))
+            XCTAssertTrue(advertised.isSuperset(of: ["file_actions", "context_builder", "ask_oracle", "oracle_chat_log", "manage_selection"]))
+            for mode: String? in [nil, "clarify", "review", "plan", "question"] {
+                var args: [String: Value] = ["instructions": .string("Inspect the witness")]
+                args["response_type"] = mode.map(Value.string)
+                if mode == "plan" { args["export_response"] = .bool(true) }
+                let reply = try await call("context_builder", args)
+                XCTAssertEqual(reply.objectValue?["status"], .string("completed"))
+                if mode == "plan" {
+                    let exported = try await call("read_file", ["path": XCTUnwrap(reply.objectValue?["oracle_export_path"])])
+                    XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+                }
+            }
+            _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(sample.path)])])
+            let synthesis = try await call("ask_oracle", ["message": .string("Independently investigate the finding"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])])
+            let history = try await call("oracle_chat_log", ["chat_id": XCTUnwrap(synthesis.objectValue?["chat_id"])])
+            XCTAssertFalse(history.objectValue?["messages"]?.arrayValue?.isEmpty ?? true)
+            let conclusion = try XCTUnwrap(synthesis.objectValue?["response"]?.stringValue)
+            XCTAssertEqual(conclusion, "Witness.swift defines savedHostNeedle.")
+            let report = fixture.root.appendingPathComponent("investigation.md")
+            let write = try await call("file_actions", ["action": .string("create"), "path": .string(report.path), "content": .string(conclusion)])
+            XCTAssertEqual(write.objectValue?["mutation_state"], .string("applied"))
+            XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), conclusion)
+
+            // The active run can still read its roots after an external document error, but a
+            // fresh mutation cannot derive writable authority from the already read-only snapshot.
+            let workspaceBytes = try Data(contentsOf: fixture.workspaceURL)
+            defer { try? workspaceBytes.write(to: fixture.workspaceURL, options: .atomic) }
+            try Data("malformed workspace".utf8).write(to: fixture.workspaceURL, options: .atomic)
+            _ = await fixture.runtime.workspaceStore.reloadExternalChanges()
+            let degraded = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+            XCTAssertEqual(degraded?.health, .degradedReadOnly(reason: "external_workspace_decode_failed"))
+
+            let witness = try await call("read_file", ["path": .string(sample.path)])
+            XCTAssertTrue(witness.objectValue?["content"]?.stringValue?.contains("savedHostNeedle") == true)
+            let refusedPath = fixture.root.appendingPathComponent("read-only.md")
+            let refused = try await call("file_actions", ["action": .string("create"), "path": .string(refusedPath.path), "content": .string("should not be written")])
+            XCTAssertEqual(refused.objectValue?["mutation_state"], .string("not_applied"))
+            XCTAssertEqual(refused.objectValue?["error_code"], .string("workspace_authority_superseded"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: refusedPath.path))
+        } catch {
+            await client.cleanup()
+            await network.cleanupRunRoutingState(ownedBy: receipt)
+            throw error
+        }
+        await client.cleanup()
+        await network.cleanupRunRoutingState(ownedBy: receipt)
+    }
+
+    @MainActor
+    func testProtectedTrashSettlesOnlyAnAttributedResult() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let root = fixture.root
+        let service = try await FileSystemService(path: root.path)
+        let runtime = fixture.runtime
+        for scenario in ["replacement", "unrelated-removal", "missing-result", "wrong-result", "confirmed"] {
+            let source = root.appendingPathComponent(scenario)
+            let elsewhere = root.appendingPathComponent(scenario + "-elsewhere")
+            try Data("admitted".utf8).write(to: source)
+            await service.setMutationIOWillExecuteHandlerForTesting { _ in
+                if scenario == "replacement" {
+                    do {
+                        try FileManager.default.moveItem(at: source, to: elsewhere)
+                        try Data("replacement".utf8).write(to: source)
+                    } catch { XCTFail("Preparing replacement: \(error)") }
+                }
+            }
+            await service.setMoveItemToTrashIOForTesting { url in
+                switch scenario {
+                case "replacement":
+                    XCTFail("A changed leaf reached Finder Trash")
+                    return nil
+                case "unrelated-removal":
+                    try FileManager.default.moveItem(at: url, to: elsewhere)
+                    throw CocoaError(.fileNoSuchFile)
+                case "missing-result": return nil
+                case "wrong-result": return root
+                default:
+                    try FileManager.default.moveItem(at: url, to: elsewhere)
+                    return elsewhere
+                }
+            }
+            do {
+                let reply = try await protectedTrash(source, service: service, runtime: runtime)
+                XCTAssertEqual(scenario, "confirmed")
+                XCTAssertEqual(reply.objectValue?["mutation_state"], .string("applied"))
+            } catch {
+                if scenario == "replacement" {
+                    XCTAssertEqual(error as? DomainMutationPathFenceError, .pathResolutionChanged(source.path))
+                    XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "replacement")
+                } else {
+                    guard case .partialSuccessAfterCommit = error as? DomainProtectedMutationError else {
+                        return XCTFail("Unexpected Trash error for \(scenario): \(error)")
+                    }
+                }
+            }
+            let journal = try await runtime.mutationJournal.snapshot()
+            let status: DomainMutationJournalStatus = switch scenario {
+            case "replacement": .failedBeforeCommit
+            case "confirmed": .applied
+            default: .indeterminateAfterCommit
+            }
+            XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == scenario }?.status, status)
+        }
+    }
+
+    @MainActor
+    private func protectedTrash(_ source: URL, service: FileSystemService, runtime: MCPDomainRuntime) async throws -> Value {
+        let root = source.deletingLastPathComponent().path
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+        let binding = MCPDomainToolBinding(definition: definition) { args in
+            try await MCPFileActionExecution.reply(args: args) { _, path, _, _, _, id in
+                try await MCPDomainMutationCommitContext.admitPhysicalTargets([path], rootMappings: [.init(canonicalRoot: root, physicalRoot: root)])
+                try await service.moveItemToTrash(atRelativePath: source.lastPathComponent)
+                return .init(warning: nil, operationID: id, mutationState: "applied", freshness: "fresh")
+            }
+        }
+        let security = DomainToolInvocationSecurityContext(
+            principal: .init(principalID: UUID(), stableKey: "trash", displayName: "Trash fixture", kind: .runScoped, assurance: .hostLaunchToken, processID: nil, runID: UUID(), provider: "fixture", verifiedIdentityFingerprint: nil),
+            connectionID: UUID(), connectionGeneration: 1, invocationID: UUID(),
+            runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
+            authorizedCanonicalRoots: [root], ephemeralGrantedToolNames: ["file_actions"]
+        )
+        return try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+            try await runtime.protectedMutationProvider.protectedBinding(binding)([
+                "action": .string("delete"), "path": .string(source.path), "operation_id": .string(source.lastPathComponent)
+            ])
+        }
+    }
+
+    @MainActor
+    func testCancelledProtectedTrashReconcilesOnceAndPreservesCompletedPlan() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let export = fixture.root.appendingPathComponent("superseded.md")
+        let plan = fixture.root.appendingPathComponent("plan.md")
+        let destination = fixture.directory.appendingPathComponent("trashed.md")
+        try Data("draft".utf8).write(to: export)
+        try Data("completed".utf8).write(to: plan)
+        let service = try await FileSystemService(path: fixture.root.path)
+        let gate = TestReleaseFence()
+        defer { gate.release() }
+        await service.setMutationIOWillBeginHandlerForTesting { _ in await gate.enterAndWait() }
+        await service.setMoveItemToTrashIOForTesting { url in
+            try FileManager.default.moveItem(at: url, to: destination)
+            return destination
+        }
+        let waiter = Task { try await protectedTrash(export, service: service, runtime: fixture.runtime) }
+        await gate.waitUntilEntered()
+        try await AsyncTestWait.waitUntil("protected Trash waiter registered") { await service.pendingMutationWaiterCountForTesting() == 1 }
+        waiter.cancel()
+        do {
+            _ = try await waiter.value
+            XCTFail("Cancellation while Finder is pending must report an indeterminate outcome")
+        } catch let error as DomainProtectedMutationError {
+            guard case .partialSuccessAfterCommit = error else { throw error }
+        }
+        let journal = try await fixture.runtime.mutationJournal.snapshot()
+        XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == export.lastPathComponent }?.status, .indeterminateAfterCommit)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: export.path))
+        gate.release()
+        await service.awaitMutationDrain(conflictingWith: [export.lastPathComponent])
+        let reconciled = await service.mutationMonitorCompletionCountForTesting()
+        XCTAssertEqual(reconciled, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: export.path))
+        XCTAssertEqual(try Data(contentsOf: destination), Data("draft".utf8))
+        XCTAssertEqual(try Data(contentsOf: plan), Data("completed".utf8))
+    }
+
     @MainActor
     func testWindowCompositionInstallsLinkExecutionInItsHostScope() throws {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
@@ -173,12 +443,12 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         do {
             _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
                 destinationWindowID: host.routeID, workspaceID: working.id, creatorSessionID: creatorID,
-                sessionName: "Unavailable review", selection: selection, workflow: AgentWorkflow.review.definition,
+                sessionName: "Unavailable export", selection: selection, workflow: AgentWorkflow.oracleExport.definition,
                 authorizesPublication: { true }
             )
-            XCTFail("The managed host must refuse Review before publishing its carrier")
+            XCTFail("The managed host must refuse Oracle Export before publishing its carrier")
         } catch let reason as AgentWorkflowAvailability.Reason {
-            XCTAssertEqual(reason, .missingRouteCapabilities(["context_builder"]))
+            XCTAssertEqual(reason, .missingRouteCapabilities(["prompt"]))
         }
         let afterRefusal = await fixture.authority.canonicalWorkspaceSnapshot(working.id)
         let unchanged = try XCTUnwrap(afterRefusal)
@@ -1424,6 +1694,21 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             ).first
         )
 
+        let support = try await host.route.activeRouteToolSupport(connectionID: XCTUnwrap(metadata.connectionID), discovery: false, receipt: nil)
+        for profile: MCPClientToolPolicyProfile in [.agentModeClaudeEngineer, .agentModeCodexEngineer] {
+            let policy = MCPClientToolPolicyCatalog.classification(for: profile)
+            let catalog = await fixture.runtime.domainHost.advertisedCatalog(.init(
+                isGloballyEnabled: true, disabledToolNames: [], policy: .init(
+                    restrictedToolNames: MCPDomainToolCatalog.toolNames(for: policy.restrictedCapabilities),
+                    additionalToolNames: MCPDomainToolCatalog.toolNames(for: policy.grantedCapabilities),
+                    role: policy.role, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
+                ), routeToolSupport: support
+            ))
+            let names = Set(catalog.definitions.map(\.name))
+            XCTAssertTrue(names.isSuperset(of: ["file_actions", "context_builder", "ask_oracle", "oracle_chat_log"]), "\(profile)")
+            XCTAssertTrue(names.isDisjoint(with: ["prompt", "workspace_context", "oracle_send"]), "\(profile)")
+        }
+
         // The same retained visible host can admit an Oracle on its exact roots. Closing the
         // presenter settings owner leaves the host lease in force until execution retires.
         let connectionID = try XCTUnwrap(metadata.connectionID)
@@ -1439,16 +1724,68 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         await oracle.finishSwitch()
         let answer = try await accepted.value
         XCTAssertEqual(answer.objectValue?["response"], .string("Workspace A"))
-        func assertRevoked(_ reason: String, beforeLateResponse: () async throws -> Void) async throws {
+        func assertRevoked(_ reason: String, beforeLateResponse: @escaping @MainActor @Sendable () async throws -> Void) async throws {
             let rejected = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
             defer { rejected.cancel() }
             try await AsyncTestWait.waitUntil("Oracle has started before " + reason) { await oracle.isWaitingForSwitch }
-            try await beforeLateResponse()
+            let discovery = ParkedHostDiscovery()
+            host.discoveryProviderForTesting = { _, _, _ in discovery }
+            defer { host.discoveryProviderForTesting = nil }
+            fixture.apiSettings.isClaudeCodeConnected = true
+            fixture.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+            var builderProfile = fixture.settingsStore.globalAgentModelsProfile()
+            builderProfile.contextBuilderAgentRaw = AgentProviderKind.claudeCode.rawValue
+            fixture.settingsStore.setGlobalAgentModelsProfile(builderProfile, contextBuilderWriteIntent: .userInitiated)
+            let builderInvocation = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.contextBuilder, metadata: ask.metadata)
+            let building = Task { @MainActor in try await host.executeHostContextBuilder([:], invocation: builderInvocation) }
+            defer { building.cancel() }
+            try await AsyncTestWait.waitUntil("discovery has started before " + reason) { discovery.started }
+            let file = fixture.root.appendingPathComponent("revoked.md")
+            let afterFence = reason != "canonical roots removed"
+            let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+            let binding = MCPDomainToolBinding(definition: definition) { args in
+                let outer = try XCTUnwrap(MCPDomainMutationCommitContext.controller)
+                let controller = DomainMutationCommitController(admitPhysicalTargets: { paths, mappings in
+                    try await outer.admitPhysicalTargets(paths, rootMappings: mappings)
+                    if !afterFence { try await beforeLateResponse() }
+                }, physicalMutationGuard: {
+                    let receipt = try await outer.physicalMutationGuard()
+                    if afterFence { try await beforeLateResponse() }
+                    return receipt
+                }, physicalMutationCapability: { try await outer.physicalMutationCapability() }, willCommit: { try await outer.willCommit() })
+                return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+                    try await host.executeHostFileActions(args, invocation: .trustedLocal(toolName: "file_actions", metadata: ask.metadata))
+                }
+            }
+            let security = DomainToolInvocationSecurityContext(
+                principal: .init(principalID: UUID(), stableKey: "visible-action", displayName: "visible fixture", kind: .runScoped, assurance: .hostLaunchToken, processID: nil, runID: runID, provider: "fixture", verifiedIdentityFingerprint: nil),
+                connectionID: connectionID, connectionGeneration: 1, invocationID: UUID(),
+                runtimeID: fixture.runtime.identity.runtimeID, runtimeGeneration: fixture.runtime.identity.lifecycleGeneration,
+                workspaceID: canonicalWorkspace.id, authorizedCanonicalRoots: [canonicalRoot], ephemeralGrantedToolNames: ["file_actions"]
+            )
+            let refused = try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                try await fixture.runtime.protectedMutationProvider.protectedBinding(binding)([
+                    "action": .string("create"), "path": .string(file.path), "content": .string(reason)
+                ])
+            }
+            XCTAssertEqual(refused.objectValue?["error_code"], .string("workspace_authority_superseded"))
+            XCTAssertEqual(refused.objectValue?["retryable"], .bool(true))
+            XCTAssertEqual(refused.objectValue?["operation_id"], .string(security.invocationID.uuidString))
+            XCTAssertNotNil(refused.objectValue?["suggestion"]?.stringValue)
+            let journal = try await fixture.runtime.mutationJournal.snapshot()
+            XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == security.invocationID.uuidString }?.status, .failedBeforeCommit)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
             await oracle.finishSwitch()
             do {
                 _ = try await rejected.value
                 XCTFail("Revocation must fence an in-flight Oracle: " + reason)
             } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
+            do {
+                _ = try await building.value
+                XCTFail("Discovery accepted a revoked origin: " + reason)
+            } catch {}
+            XCTAssertTrue(discovery.disposed)
+            XCTAssertTrue(host.route.contextBuilderRuns.isEmpty)
         }
         func setCanonicalPaths(_ paths: [String]) async throws {
             let current = await fixture.authority.canonicalWorkspaceSnapshot(canonicalWorkspace.id)
@@ -1481,7 +1818,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             let handle = try XCTUnwrap(host.route.catalogHandle)
             await host.route.unregisterCatalog(handle)
             // A silent stream has to observe revocation without a final provider chunk.
-            try await AsyncTestWait.waitUntil("revoked provider stream was cancelled", timeout: 6) { await oracle.abortedStreams > 0 }
+            try await AsyncTestWait.waitUntil("revoked provider stream was cancelled", timeout: 6) { await oracle.abortedStreams["Hold Oracle across workspace switch", default: 0] > 0 }
         }
         let data = ChatDataService(workspaceStorageDirectory: fixture.runtime.configuration.workspaceStorageDirectory)
         let files = try await data.chatSessionFiles(for: canonicalWorkspace)

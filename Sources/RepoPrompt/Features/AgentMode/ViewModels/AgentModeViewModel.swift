@@ -16188,7 +16188,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         return workflow?.wrapUserText(
             effectiveUserText,
-            includeBuiltInSessionCleanupGuidance: includeBuiltInCleanupGuidance
+            housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
         ) ?? effectiveUserText
     }
 
@@ -17210,7 +17210,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     switch CodexAgentModeCoordinator.composeGoalObjective(
                         rawObjective: objective,
                         selectedWorkflow: activeWorkflow,
-                        includeBuiltInSessionCleanupGuidance: includeBuiltInCleanupGuidance
+                        housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: includeBuiltInCleanupGuidance)
                     ) {
                     case .success:
                         break

@@ -127,7 +127,7 @@ extension AgentSessionLinkExecutionRuntime {
         let wrapped = workflow?.wrapUserText(
             session.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: turn.providerText) : turn.providerText,
-            includeBuiltInSessionCleanupGuidance: environment.settings.showBuiltInWorkflowCleanupGuidance()
+            housekeeping: (owner.executableHost?.effectiveWorkflowRouteToolSupport ?? .unrestricted).workflowHousekeeping(enabled: environment.settings.showBuiltInWorkflowCleanupGuidance())
         ) ?? (
             session.isCodexComputerUseArmed
                 ? CodexComputerUseWorkflow.renderProviderPrompt(userInstructions: turn.providerText) : turn.providerText

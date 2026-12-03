@@ -1518,12 +1518,12 @@ final class OracleGroupDeliveryContractTests: XCTestCase {
         let continuation = "Continue this plan conversation with ask_oracle(chat_id: \"chat-0\", new_chat: false). In Agent Mode, continuation requires the run that created this chat; after that run changes, start a new chat instead."
         for count in [nil, 1] as [Int?] {
             XCTAssertEqual(
-                MCPContextBuilderToolProvider.generatedResponseFollowUpHint(modeLabel: "plan", chatID: "chat-0", oracleCount: count),
+                ContextBuilderExecutionService.generatedResponseFollowUpHint(modeLabel: "plan", chatID: "chat-0", oracleCount: count),
                 continuation
             )
         }
 
-        let grouped = MCPContextBuilderToolProvider.generatedResponseFollowUpHint(modeLabel: "plan", chatID: "chat-0", oracleCount: 3)
+        let grouped = ContextBuilderExecutionService.generatedResponseFollowUpHint(modeLabel: "plan", chatID: "chat-0", oracleCount: 3)
         XCTAssertTrue(grouped.hasPrefix("The 3 Oracle lanes above are independent answers"), grouped)
         XCTAssertTrue(grouped.hasSuffix("\n\nOptional later follow-up: " + continuation), grouped)
     }

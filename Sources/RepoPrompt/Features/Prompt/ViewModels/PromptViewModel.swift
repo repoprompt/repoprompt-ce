@@ -6925,6 +6925,24 @@ extension PromptViewModel {
 
     /// Internal resolver that merges a preset with working customizations and current UI defaults.
     func resolvePromptContext(_ preset: CopyPreset, custom: CopyCustomizations?) -> PromptContextResolved {
+        Self.resolvePromptContext(
+            preset,
+            custom: custom,
+            fileTreeOption: fileTreeOption,
+            codeMapUsage: codeMapUsage,
+            codeMapsGloballyDisabled: codeMapsGloballyDisabled,
+            gitMode: gitViewModel.gitDiffInclusionMode
+        )
+    }
+
+    static func resolvePromptContext(
+        _ preset: CopyPreset,
+        custom: CopyCustomizations?,
+        fileTreeOption: FileTreeOption,
+        codeMapUsage: CodeMapUsage,
+        codeMapsGloballyDisabled: Bool,
+        gitMode: GitDiffInclusionMode
+    ) -> PromptContextResolved {
         // Manual preset is the only place where per-workspace overrides apply
         let isManualPreset = (preset.builtInKind == .manual) || (preset.id == BuiltInCopyPresets.manual.id)
         let effectiveCustom = isManualPreset ? custom : nil
@@ -6938,7 +6956,7 @@ extension PromptViewModel {
         // File-tree and code-map behaviour (fallback to current UI)
         let desiredFileTreeMode = effectiveCustom?.fileTreeMode ?? preset.fileTreeMode ?? fileTreeOption
 
-        let desiredCodeMapUsage = Self.resolveCopyCodeMapUsage(
+        let desiredCodeMapUsage = PromptViewModel.resolveCopyCodeMapUsage(
             isManualPreset: isManualPreset,
             customCodeMapUsage: effectiveCustom?.codeMapUsage,
             presetCodeMapUsage: preset.codeMapUsage,
@@ -6946,10 +6964,10 @@ extension PromptViewModel {
             globallyDisabled: codeMapsGloballyDisabled
         )
 
-        let desiredGitInclusion = Self.mapGitInclusion(
+        let desiredGitInclusion = PromptViewModel.mapGitInclusion(
             custom: effectiveCustom?.gitInclusion,
             preset: preset.gitInclusion,
-            uiMode: gitViewModel.gitDiffInclusionMode,
+            uiMode: gitMode,
             isManualPreset: isManualPreset
         )
 

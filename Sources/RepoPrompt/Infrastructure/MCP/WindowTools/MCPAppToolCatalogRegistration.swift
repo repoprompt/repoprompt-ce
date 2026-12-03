@@ -88,7 +88,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
         files: MCPAppPhysicalCapabilityAdapters.Files,
         execution: MCPAppPhysicalCapabilityAdapters.Execution,
         fileProvider: MCPFileToolProvider,
-        oracleProvider: MCPOracleToolProvider,
+        oracleProvider: MCPOracleToolProvider, contextBuilderProvider: MCPContextBuilderToolProvider,
         sharedBindings: [MCPDomainToolBinding],
         resolveSpawnParentSessionID: @escaping AgentSessionTargetOperationGuard.SpawnParentSessionResolver,
         resolveObserverEndpoint: @escaping AgentSessionTargetOperationGuard.ObserverEndpointResolver,
@@ -107,7 +107,7 @@ final class MCPAppToolCatalogRegistration: WindowScopedService {
                     resolveSpawnParentSessionID: resolveSpawnParentSessionID,
                     resolveObserverEndpoint: resolveObserverEndpoint
                 ),
-                MCPContextBuilderToolProvider(runtime: runtime, execution: execution, context: context, files: files),
+                contextBuilderProvider,
                 MCPAskUserToolProvider(runtime: runtime, execution: execution),
                 MCPAgentControlToolProvider(runtime: runtime, execution: execution),
                 MCPSessionAdminToolProvider(runtime: runtime, execution: execution),

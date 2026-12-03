@@ -334,7 +334,7 @@ extension AgentModeViewModel {
             let stopFence = AgentRunStartStopFence(session: session)
             let payload = AgentSessionLinkMessageEnvelope.providerPayload(
                 envelope: frame, workflow: workflow,
-                includeBuiltInSessionCleanupGuidance: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance()
+                housekeeping: runtimeHost.effectiveWorkflowRouteToolSupport.workflowHousekeeping(enabled: GlobalSettingsStore.shared.showBuiltInWorkflowCleanupGuidance())
             )
             let outcome = await linkExecutionRuntime.persistAndStartNoncomposerTurn(
                 session: session, tabID: session.tabID, workspaceID: endpoint.workspaceID,

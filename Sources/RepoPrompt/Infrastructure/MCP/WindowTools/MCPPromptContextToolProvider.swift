@@ -164,21 +164,21 @@ final class MCPPromptContextToolProvider {
         let tabContext = resolvedContext.snapshot
         switch operation {
         case .get:
-            return try Value(simplePromptReply(tabContext.promptText, op: operation.rawValue))
+            return try Value(Self.simplePromptReply(tabContext.promptText, op: operation.rawValue))
         case .set:
             guard let text = args["text"]?.stringValue else { throw MCPError.invalidParams("text required for set") }
             try await MCPDomainMutationCommitContext.willCommit()
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 = text }
-            return try Value(simplePromptReply(prompt, op: operation.rawValue))
+            return try Value(Self.simplePromptReply(prompt, op: operation.rawValue))
         case .append:
             guard let text = args["text"]?.stringValue else { throw MCPError.invalidParams("text required for append") }
             try await MCPDomainMutationCommitContext.willCommit()
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 += text }
-            return try Value(simplePromptReply(prompt, op: operation.rawValue))
+            return try Value(Self.simplePromptReply(prompt, op: operation.rawValue))
         case .clear:
             try await MCPDomainMutationCommitContext.willCommit()
             let prompt = try await dependencies.context.updateCurrentTabPrompt(MCPWindowToolName.prompt) { $0 = "" }
-            return try Value(simplePromptReply(prompt, op: operation.rawValue))
+            return try Value(Self.simplePromptReply(prompt, op: operation.rawValue))
         case .export:
             return try await exportPrompt(
                 args: args,
@@ -223,7 +223,7 @@ final class MCPPromptContextToolProvider {
         return refreshed
     }
 
-    private func simplePromptReply(_ text: String, op: String) -> ToolResultDTOs.PromptToolEnvelope {
+    nonisolated static func simplePromptReply(_ text: String, op: String) -> ToolResultDTOs.PromptToolEnvelope {
         let lines = text.isEmpty ? 0 : text.components(separatedBy: "\n").count
         return .forPrompt(ToolResultDTOs.PromptReply(prompt: text, lines: lines, copyPresetName: nil, chatPresetName: nil, chatMode: nil, includesFiles: nil, includesFileTree: nil, includesCodemaps: nil, includesGitDiff: nil, includesUserPrompt: nil, includesMetaPrompts: nil, includesStoredPrompts: nil, fileTreeMode: nil, codeMapUsage: nil, gitInclusion: nil, effectiveTokens: nil, fullFilesTokens: nil, codeMapFileCount: nil, codeMapTokens: nil, codeMapFiles: nil), op: op)
     }

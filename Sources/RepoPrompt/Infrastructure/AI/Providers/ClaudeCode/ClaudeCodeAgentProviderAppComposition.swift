@@ -19,6 +19,7 @@ extension ClaudeCodeAgentProvider {
     convenience init(
         runner: CLIProcessRunner,
         config: ClaudeCodeAgentConfig,
+        expectedPID: HeadlessExpectedPIDCallbacks = .live,
         environmentResolver: any ClaudeCodeLaunchEnvironmentResolving = ClaudeCodeLaunchEnvironmentResolver(),
         configService: MCPConfigExportService = .shared,
         serverReadiness: @escaping @Sendable () async -> Bool = {
@@ -32,7 +33,7 @@ extension ClaudeCodeAgentProvider {
             config: config,
             environmentResolver: environmentResolver,
             configService: configService,
-            host: ClaudeHeadlessAppHost(),
+            host: ClaudeHeadlessAppHost(expectedPID: expectedPID),
             serverReadiness: serverReadiness,
             processStarted: processStarted,
             cleanupStarted: cleanupStarted
@@ -42,6 +43,7 @@ extension ClaudeCodeAgentProvider {
 
 /// Retains exactly one existing tracker; no observer or lease state is duplicated.
 private struct ClaudeHeadlessAppHost: ClaudeHeadlessHosting {
+    let expectedPID: HeadlessExpectedPIDCallbacks
     private let toolTracking = AgentToolTrackingController()
 
     func currentPromptDelivery() -> ClaudeHeadlessPromptDelivery {
@@ -69,11 +71,11 @@ private struct ClaudeHeadlessAppHost: ClaudeHeadlessHosting {
     }
 
     func registerExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID) async {
-        await ServerNetworkManager.shared.registerExpectedAgentPID(pid, for: clientName, runID: runID)
+        await expectedPID.register(pid, clientName, runID)
     }
 
     func clearExpectedAgentPID(_ pid: pid_t, clientName: String, runID: UUID) async {
-        await ServerNetworkManager.shared.clearExpectedAgentPID(pid, for: clientName, runID: runID)
+        await expectedPID.clear(pid, clientName, runID)
     }
 
     func startTracking(runID: UUID, clientNameHint: String, continuation: AsyncThrowingStream<RepoPromptDomainRuntime.AIStreamResult, Error>.Continuation) {

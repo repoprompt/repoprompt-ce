@@ -152,30 +152,6 @@ extension MCPServerViewModel {
     }
 
     @MainActor
-    func buildManageSelectionSetSelection(
-        from inputs: MCPSelectionArguments.Inputs,
-        mode: String,
-        existing: StoredSelection,
-        hasFullFileArtifactInputs: Bool = false,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> BuildStoredSelectionResult {
-        let result = await mcpSelectionMutationService().buildManageSelectionSet(
-            paths: inputs.paths,
-            slices: inputs.sliceInputs.map(\.self),
-            sliceErrors: inputs.sliceErrors,
-            mode: mode,
-            existing: existing,
-            hasFullFileArtifactInputs: hasFullFileArtifactInputs,
-            rootScope: lookupRootScope
-        )
-        return BuildStoredSelectionResult(
-            selection: result.selection,
-            invalidPaths: result.invalidPaths,
-            codemapUnavailable: result.codemapUnavailable
-        )
-    }
-
-    @MainActor
     func mutatePreResolvedFullFilePaths(
         base: StoredSelection,
         absolutePaths: [String],
@@ -365,78 +341,6 @@ extension MCPServerViewModel {
             resolvedMap: result.resolvedMap,
             mutated: result.mutated,
             codemapUnavailable: result.codemapUnavailable
-        )
-    }
-
-    @MainActor
-    func removeStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        mode: String = "full",
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> (StoredSelection, [String], [String: String], Bool) {
-        let result = await mcpSelectionMutationService().removePaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            mode: mode,
-            rootScope: lookupRootScope
-        )
-        return (result.selection, result.invalidPaths, result.resolvedMap, result.mutated)
-    }
-
-    @MainActor
-    func promoteStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        strict _: Bool,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> (selection: StoredSelection, invalidPaths: [String], mutated: Bool, validCandidateCount: Int) {
-        let result = await mcpSelectionMutationService().promotePaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            rootScope: lookupRootScope
-        )
-        return (
-            result.selection,
-            result.invalidPaths,
-            result.mutated,
-            result.validCandidateCount
-        )
-    }
-
-    /// Result of demoting paths to codemap mode
-    struct DemoteStoredSelectionResult {
-        let selection: StoredSelection
-        let invalidPaths: [String]
-        let codemapUnavailable: [String]
-        let mutated: Bool
-        let validCandidateCount: Int
-    }
-
-    @MainActor
-    func demoteStoredSelectionPaths(
-        existing: StoredSelection,
-        paths: [String],
-        rawPaths: [String],
-        strict _: Bool,
-        lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> DemoteStoredSelectionResult {
-        let result = await mcpSelectionMutationService().demotePaths(
-            existing: existing,
-            paths: paths,
-            rawPaths: rawPaths,
-            rootScope: lookupRootScope
-        )
-        return DemoteStoredSelectionResult(
-            selection: result.selection,
-            invalidPaths: result.invalidPaths,
-            codemapUnavailable: result.codemapUnavailable,
-            mutated: result.mutated,
-            validCandidateCount: result.validCandidateCount
         )
     }
 }

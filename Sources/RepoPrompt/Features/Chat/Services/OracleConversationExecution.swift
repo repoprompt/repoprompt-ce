@@ -29,6 +29,7 @@ struct OracleConversationExecution {
         let lanes: [Lane]
         let group: OracleGroupRuntime.Intent?
         let guidance: String?
+        var frozenInput: OracleInput?
     }
 
     private func prepare(_ args: [String: Value], context: Context) async throws -> Preparation {
@@ -36,7 +37,7 @@ struct OracleConversationExecution {
         catch let error as OracleExecutionResolutionError { throw ChatToolError.invalidParams(error.localizedDescription) }
     }
 
-    private func resolvePreparation(_ args: [String: Value], context: Context) async throws -> Preparation {
+    private func resolvePreparation(_ args: [String: Value], context: Context, resolvedExecution: ResolvedOracleExecution? = nil) async throws -> Preparation {
         let ticket = try context.historyTicket ?? OracleHistoryAdmission.shared.capture(workspaceID: history.workspace.id)
         try OracleHistoryAdmission.shared.require(ticket)
         try await requireCurrent()
@@ -85,7 +86,7 @@ struct OracleConversationExecution {
                 intent = nil
             }
         } else {
-            let execution = try resolver.resolve(
+            let execution = try resolvedExecution ?? resolver.resolve(
                 choice: args["model"]?.stringValue.map(OracleStartChoice.oracleSend) ?? .automatic,
                 mode: mode,
                 snapshot: snapshot,
@@ -132,7 +133,7 @@ struct OracleConversationExecution {
         for lane in lanes {
             try OracleHistoryAdmission.shared.require(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID)
         }
-        return .init(ticket: ticket, lanes: lanes, group: intent, guidance: profile.oracleReconciliationGuidance)
+        return .init(ticket: ticket, lanes: lanes, group: intent, guidance: resolvedExecution.map(\.reconciliationGuidance) ?? profile.oracleReconciliationGuidance)
     }
 
     func prepareBackground(_ args: [String: Value], context: Context, worker: Self) async throws -> OracleBackgroundControl.Prepared {
@@ -145,13 +146,41 @@ struct OracleConversationExecution {
 
     func send(_ args: [String: Value], context: Context) async throws -> [String: Value] {
         let prepared = try await prepare(args, context: context)
-        return try await execute(prepared, args: args, context: context)
+        return try await execute(prepared, args: args, context: context).fields
     }
 
-    func execute(_ prepared: Preparation, args: [String: Value], context: Context, job: OracleBackgroundInvocationRegistry.Job? = nil) async throws -> [String: Value] {
+    func sendContextBuilder(_ execution: ResolvedOracleExecution, mode: HeadlessMode, context: Context) async throws -> ChatSendReply {
+        let args: [String: Value] = ["mode": .string(mode.mcpModeName), "message": .string(context.packaging.promptText), "chat_name": .string("Context Builder")]
+        var prepared = try await resolvePreparation(args, context: context, resolvedExecution: execution)
+        guard prepared.group != nil else { return try await execute(prepared, args: args, context: context).reply }
+        guard let message = context.packaging.prebuiltAIMessage else { throw ChatToolError.internalError("Missing frozen Context Builder message") }
+        let pack = try await ContextBuilderFrozenOraclePack.make(
+            mode: mode,
+            prompt: context.packaging.promptText,
+            selection: context.packaging.selection,
+            message: message,
+            store: store
+        )
+        prepared.frozenInput = pack.input
+        do {
+            let reply = try await execute(prepared, args: args, context: context).reply
+            try await store.releaseArtifactReservation(pack.reservation, removeIfUnreferenced: false)
+            return reply
+        } catch {
+            try await store.releaseArtifactReservation(pack.reservation, removeIfUnreferenced: true)
+            throw error
+        }
+    }
+
+    private struct Delivery {
+        let reply: ChatSendReply
+        let fields: [String: Value]
+    }
+
+    private func execute(_ prepared: Preparation, args: [String: Value], context: Context, job: OracleBackgroundInvocationRegistry.Job? = nil) async throws -> Delivery {
         // Roots or the catalog can be revoked while an upstream provider is silent. Race
         // execution against the captured authority and join both tasks before returning.
-        try await withThrowingTaskGroup(of: [String: Value].self) { group in
+        try await withThrowingTaskGroup(of: Delivery.self) { group in
             group.addTask {
                 while true {
                     try await Task.sleep(for: .seconds(2))
@@ -166,7 +195,7 @@ struct OracleConversationExecution {
         }
     }
 
-    private func dispatch(_ prepared: Preparation, args: [String: Value], context: Context, job: OracleBackgroundInvocationRegistry.Job?) async throws -> [String: Value] {
+    private func dispatch(_ prepared: Preparation, args: [String: Value], context: Context, job: OracleBackgroundInvocationRegistry.Job?) async throws -> Delivery {
         let message = args["message"]?.stringValue ?? ""
         guard let mode = OracleMode(rawValue: args["mode"]?.stringValue ?? "chat") else { throw ChatToolError.invalidParams("Invalid Oracle mode") }
         try await requireCurrent()
@@ -182,14 +211,14 @@ struct OracleConversationExecution {
             value["context_id"] = .string(history.tabID.uuidString)
             value["agent_session_id"] = history.sessionID.map { .string($0.uuidString) }
             value["agent_run_id"] = history.runID.map { .string($0.uuidString) }
-            return value
+            return .init(reply: reply, fields: value)
         }
         let id = job?.provenance.invocationID ?? UUID()
         let request = try OracleGroupRuntime.Request(
             invocationID: id,
             runID: history.runID ?? id,
             claimID: UUID(),
-            input: OracleInput(mode: mode, userMessage: message),
+            input: prepared.frozenInput ?? OracleInput(mode: mode, userMessage: message),
             intent: intent,
             agentSessionID: history.sessionID,
             backgroundExecution: job?.provenance
@@ -241,7 +270,9 @@ struct OracleConversationExecution {
         try await requireCurrent()
         try OracleHistoryAdmission.shared.require(prepared.ticket, groupID: completion.result.groupID.rawValue)
         try Task.checkCancellation()
-        return OracleConversationExecution.oracleGroupValue(completion.result, mode: mode.rawValue, tabContext: context, reconciliationGuidance: prepared.guidance)
+        let group = ContextBuilderOracleGroupReply(result: completion.result, reconciliationGuidance: prepared.guidance)
+        let reply = group.chatReply(primarySessionID: prepared.lanes[0].session.id, mode: mode.rawValue)
+        return .init(reply: reply, fields: Self.oracleGroupValue(completion.result, mode: mode.rawValue, tabContext: context, reconciliationGuidance: prepared.guidance))
     }
 
     private func executeStreamingLane(

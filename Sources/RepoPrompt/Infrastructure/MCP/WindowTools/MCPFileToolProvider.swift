@@ -287,46 +287,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 required: ["action", "path"]
             )
         ) { [self] _, args in
-            try Task.checkCancellation()
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks)
-            guard let action = args["action"]?.stringValue,
-                  let path = args["path"]?.stringValue
-            else { throw MCPError.invalidParams("missing required fields") }
-
-            let content = args["content"]?.stringValue
-            let newPath = args["new_path"]?.stringValue
-            let ifExists = args["if_exists"]?.stringValue?.lowercased() ?? "error"
-            let suppliedOperationID = args["operation_id"]?.stringValue?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let operationID = suppliedOperationID.flatMap { $0.isEmpty ? nil : $0 } ?? UUID().uuidString
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks, transition: .completed)
-            try Task.checkCancellation()
-
-            let reply: ToolResultDTOs.FileActionReply
-            do {
-                let acknowledgement = try await dependencies.files.performFileAction(action, path, content, newPath, ifExists, operationID)
-                reply = ToolResultDTOs.FileActionReply(
-                    status: "ok",
-                    action: action,
-                    path: path,
-                    newPath: newPath,
-                    warning: acknowledgement.warning,
-                    operationID: acknowledgement.operationID,
-                    mutationState: acknowledgement.mutationState,
-                    freshness: acknowledgement.freshness
-                )
-            } catch let failure as MCPMutationRetryableFailure {
-                reply = ToolResultDTOs.FileActionReply.retryableFailure(
-                    action: action,
-                    path: path,
-                    newPath: newPath,
-                    failure: failure
-                )
-            }
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsReplyConstruction)
-            let value = try Value(reply)
-            await MCPToolExecutionHandlerPhaseContext.report(.fileActionsReplyConstruction, transition: .completed)
-            return value
+            try await MCPFileActionExecution.reply(args: args, perform: dependencies.files.performFileAction)
         }
     }
 

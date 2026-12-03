@@ -490,8 +490,11 @@ package struct DomainMutationCommitController {
 
 package struct DomainMutationRefusedBeforeEffects: LocalizedError {
     package let underlying: Error
-    package init(_ underlying: Error) {
+    package let reply: (@Sendable () throws -> Value)?
+
+    package init(_ underlying: Error, reply: (@Sendable () throws -> Value)? = nil) {
         self.underlying = underlying
+        self.reply = reply
     }
 
     package var errorDescription: String? {

@@ -98,6 +98,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
     func testManagerShutdownIncludesWindowUnregisteredBeforeTerminationSignal() async {
         let manager = WindowStatesManager.shared
+        let oracleInvocations = OracleBackgroundInvocationRegistry()
         let window = makeWindow()
         let viewModel = window.contextBuilderAgentViewModel
         let firstEvent = ContextBuilderTestFirstEvent()
@@ -122,7 +123,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
         let shutdownFinished = ContextBuilderTestFlag()
         let shutdown = Task {
-            await manager.shutdownAllAgentSessions()
+            await manager.shutdownAllAgentSessions(oracleInvocations: oracleInvocations)
             await shutdownFinished.set()
             await firstEvent.signal(.managerShutdownFinished)
         }
@@ -156,6 +157,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
 
     func testTerminationSignalRetainsMCPRunOwnerUntilManagerShutdownJoinsProvider() async {
         let manager = WindowStatesManager.shared
+        let oracleInvocations = OracleBackgroundInvocationRegistry()
         defer { manager.setTerminatingForTesting(false) }
         var window: WindowState? = makeWindow()
         weak var weakWindow: WindowState?
@@ -175,7 +177,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
                 makeCurrent: true
             ))
             manager.registerWindowState(registeredWindow)
-            manager.signalTermination()
+            manager.signalTermination(oracleInvocations: oracleInvocations)
             manager.unregisterWindowState(registeredWindow)
         } else {
             XCTFail("Expected test window")
@@ -184,7 +186,7 @@ final class ContextBuilderGracefulShutdownTests: XCTestCase {
         window = nil
 
         let shutdown = Task {
-            await manager.shutdownAllAgentSessions()
+            await manager.shutdownAllAgentSessions(oracleInvocations: oracleInvocations)
             await firstEvent.signal(.managerShutdownFinished)
         }
         let observedFirstEvent = await firstEvent.wait()

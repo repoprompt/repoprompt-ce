@@ -1393,7 +1393,10 @@ final class RemoteMutationBehaviorTests: XCTestCase {
         ), authorizeDispatch: {})
         XCTAssertTrue(upload.accepted)
         let catalog = await DesktopRemoteCatalogService(agentModes: [agentMode]).remoteCatalog()
-        XCTAssertEqual(Set(catalog.workflows.map(\.id)), Set(AgentWorkflowStore.shared.customWorkflows.map(\.id)))
+        let expectedWorkflowIDs = Set(AgentWorkflowStore.shared.allWorkflows.filter {
+            $0.builtInWorkflow != .oracleExport
+        }.map(\.id))
+        XCTAssertEqual(Set(catalog.workflows.map(\.id)), expectedWorkflowIDs)
         let priorSessions = Set(agentMode.sessions.keys)
         let priorTabs = window.promptManager.currentComposeTabs.map(\.id)
         let savedBefore = try await AgentSessionDataService.shared.listAgentSessions(for: workspace)
@@ -1404,12 +1407,12 @@ final class RemoteMutationBehaviorTests: XCTestCase {
                 workspaceID: workspace.id.uuidString,
                 message: "Review uploaded file",
                 agentID: "claudeCode",
-                workflowID: AgentWorkflow.review.canonicalID,
+                workflowID: AgentWorkflow.oracleExport.canonicalID,
                 attachmentIDs: [attachmentID]
             ), authorizeDispatch: {})
             XCTFail("Unavailable workflow allocated a Remote session")
         } catch let RemoteAgentControlServiceError.commandRejected(message) {
-            XCTAssertTrue(message.contains("context_builder"), message)
+            XCTAssertTrue(message.contains("prompt"), message)
         }
         XCTAssertEqual(Set(agentMode.sessions.keys), priorSessions)
         XCTAssertEqual(window.promptManager.currentComposeTabs.map(\.id), priorTabs)

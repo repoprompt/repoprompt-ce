@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -9,7 +10,7 @@ struct ContextBuilderWorkspaceContext {
     let lookupContext: WorkspaceLookupContext
     let primaryRootSnapshot: WorkspacePrimaryRootSnapshot?
     let providerWorkspacePath: String
-    let reviewGitContext: FrozenPromptGitReviewContext
+    private(set) var reviewGitContext: FrozenPromptGitReviewContext
     let reviewTargetResolution: ContextBuilderReviewTargetResolution
     private let boundWorkspaceProbe: ContextBuilderBoundWorkspaceProbe
     private let reviewDiagnosticSink: ContextBuilderReviewDiagnosticSink?
@@ -90,60 +91,16 @@ struct ContextBuilderWorkspaceContext {
                 sink: readinessDiagnosticSink
             )
             phase = .resolved
-            let frozenRootPaths = primaryRootSnapshot?.roots.map(\.standardizedFullPath) ?? workspaceRepoPaths
-            let reviewGitContext = await FrozenPromptGitReviewContext.make(
+            let context = try await resolved(
+                snapshot: snapshot,
                 workspaceID: workspaceID,
-                workspaceDirectoryPath: workspaceDirectoryPath,
-                workspaceRootPaths: frozenRootPaths,
-                tabID: snapshot.tabID,
-                sessionID: parentAgentSessionID,
-                bindings: bindings,
-                base: "HEAD",
-                store: store
-            )
-            let reviewTargetResolution = try await ContextBuilderReviewTargetResolver(
-                diagnosticSink: reviewDiagnosticSink
-            ).resolve(
-                input: ContextBuilderReviewTargetInput(
-                    workspaceID: workspaceID,
-                    tabID: snapshot.tabID,
-                    selectionRevision: snapshot.selectionRevision,
-                    selection: snapshot.selection,
-                    lookupContext: lookupContext,
-                    reviewGitContext: reviewGitContext
-                ),
-                store: store
-            )
-
-            let providerWorkspacePath: String
-            if let target = reviewTargetResolution.availableTarget {
-                providerWorkspacePath = target.primaryCheckout.checkoutRootPath
-            } else if !bindings.isEmpty {
-                let fallback = workspaceRepoPaths.first ?? workspaceDirectoryPath
-                guard let projected = try await boundWorkspaceProbe.effectiveWorkspacePath(
-                    bindings: bindings,
-                    fallback: fallback
-                ) else {
-                    throw ContextBuilderWorkspaceContextError.missingWorkspaceRoot
-                }
-                providerWorkspacePath = projected
-            } else if frozenRootPaths.count == 1, let onlyRoot = frozenRootPaths.first {
-                providerWorkspacePath = onlyRoot
-            } else {
-                // A neutral CWD is not Git authority. Nested Agent Context Builder Git calls use the
-                // frozen selected-repository target carried in the run-scoped tab snapshot.
-                providerWorkspacePath = workspaceDirectoryPath
-            }
-
-            let context = ContextBuilderWorkspaceContext(
                 parentAgentSessionID: parentAgentSessionID,
-                frozenTabContext: snapshot,
-                worktreeBindings: bindings,
-                lookupContext: lookupContext,
+                bindings: bindings,
+                workspaceRepoPaths: workspaceRepoPaths,
+                workspaceDirectoryPath: workspaceDirectoryPath,
                 primaryRootSnapshot: primaryRootSnapshot,
-                providerWorkspacePath: StandardizedPath.absolute(providerWorkspacePath),
-                reviewGitContext: reviewGitContext,
-                reviewTargetResolution: reviewTargetResolution,
+                lookupContext: lookupContext,
+                store: store,
                 boundWorkspaceProbe: boundWorkspaceProbe,
                 reviewDiagnosticSink: reviewDiagnosticSink,
                 readinessDiagnosticSink: readinessDiagnosticSink
@@ -165,6 +122,87 @@ struct ContextBuilderWorkspaceContext {
             }
             throw error
         }
+    }
+
+    @MainActor
+    static func resolved(
+        snapshot: MCPTabContextSnapshot,
+        workspaceID: UUID,
+        parentAgentSessionID: UUID,
+        bindings: [AgentSessionWorktreeBinding],
+        workspaceRepoPaths: [String],
+        workspaceDirectoryPath: String,
+        primaryRootSnapshot: WorkspacePrimaryRootSnapshot? = nil,
+        lookupContext: WorkspaceLookupContext,
+        store: WorkspaceFileContextStore,
+        boundWorkspaceProbe: ContextBuilderBoundWorkspaceProbe = .init(),
+        reviewDiagnosticSink: ContextBuilderReviewDiagnosticSink? = nil,
+        readinessDiagnosticSink: ContextBuilderWorkspaceReadinessDiagnosticSink? = nil
+    ) async throws -> Self {
+        let frozenRootPaths = primaryRootSnapshot?.roots.map(\.standardizedFullPath) ?? workspaceRepoPaths
+        let singleUnboundRoot = bindings.isEmpty && frozenRootPaths.count == 1 ? frozenRootPaths.first.map(GitRepoRootAuthorization.canonicalPath) : nil
+        let reviewGitContext = await FrozenPromptGitReviewContext.make(
+            workspaceID: workspaceID,
+            workspaceDirectoryPath: workspaceDirectoryPath,
+            workspaceRootPaths: frozenRootPaths,
+            tabID: snapshot.tabID,
+            sessionID: parentAgentSessionID,
+            bindings: bindings,
+            base: "HEAD",
+            store: store
+        ).capturingCompleteDiffRoot(singleUnboundRoot)
+        let reviewTargetResolution = try await ContextBuilderReviewTargetResolver(
+            diagnosticSink: reviewDiagnosticSink
+        ).resolve(
+            input: ContextBuilderReviewTargetInput(
+                workspaceID: workspaceID,
+                tabID: snapshot.tabID,
+                selectionRevision: snapshot.selectionRevision,
+                selection: snapshot.selection,
+                lookupContext: lookupContext,
+                reviewGitContext: reviewGitContext
+            ),
+            store: store
+        )
+
+        let completeDiffRootPath: String? = switch reviewTargetResolution {
+        case let .available(target): target.primaryCheckout.checkoutRootPath
+        case .deferred: reviewGitContext.completeDiffRootPath
+        case .unavailable: nil
+        }
+        let providerWorkspacePath: String
+        if let target = reviewTargetResolution.availableTarget {
+            providerWorkspacePath = target.primaryCheckout.checkoutRootPath
+        } else if !bindings.isEmpty {
+            let fallback = workspaceRepoPaths.first ?? workspaceDirectoryPath
+            guard let projected = try await boundWorkspaceProbe.effectiveWorkspacePath(
+                bindings: bindings,
+                fallback: fallback
+            ) else {
+                throw ContextBuilderWorkspaceContextError.missingWorkspaceRoot
+            }
+            providerWorkspacePath = projected
+        } else if frozenRootPaths.count == 1, let onlyRoot = frozenRootPaths.first {
+            providerWorkspacePath = onlyRoot
+        } else {
+            // A neutral CWD is not Git authority. Nested Agent Context Builder Git calls use the
+            // frozen selected-repository target carried in the run-scoped tab snapshot.
+            providerWorkspacePath = workspaceDirectoryPath
+        }
+
+        return ContextBuilderWorkspaceContext(
+            parentAgentSessionID: parentAgentSessionID,
+            frozenTabContext: snapshot,
+            worktreeBindings: bindings,
+            lookupContext: lookupContext,
+            primaryRootSnapshot: primaryRootSnapshot,
+            providerWorkspacePath: StandardizedPath.absolute(providerWorkspacePath),
+            reviewGitContext: reviewGitContext.capturingCompleteDiffRoot(completeDiffRootPath),
+            reviewTargetResolution: reviewTargetResolution,
+            boundWorkspaceProbe: boundWorkspaceProbe,
+            reviewDiagnosticSink: reviewDiagnosticSink,
+            readinessDiagnosticSink: readinessDiagnosticSink
+        )
     }
 
     /// Unbound admission and every later startup check share the manager's bounded probe owner.
@@ -255,6 +293,15 @@ struct ContextBuilderWorkspaceContext {
         if let reason = await ContextBuilderReviewTargetResolver().revalidate(target, store: store) {
             throw reason
         }
+    }
+
+    mutating func adoptPublishedCapability(_ capability: SelectedGitArtifactCapability) {
+        guard reviewGitContext.artifactCapability == nil, let target = reviewTargetResolution.availableTarget,
+              capability.workspaceID == target.workspaceID, capability.creatorTabID == target.tabID,
+              capability.sessionID == parentAgentSessionID else { return }
+        var scoped = capability
+        scoped.permittedCheckouts = target.checkouts.map { .init(checkoutRootPath: $0.checkoutRootPath, repoKey: $0.repoKey, repositoryID: $0.repositoryID, worktreeID: $0.worktreeID, kind: $0.kind) }
+        reviewGitContext.artifactCapability = scoped
     }
 
     func authorizeFinalReviewSelection(
