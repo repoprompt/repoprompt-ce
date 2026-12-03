@@ -1756,11 +1756,16 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - Tab Close Cleanup
 
+    func hasActiveWork(forTabID tabID: UUID) -> Bool {
+        sessions[tabID]?.isBackgroundPlanGenerating == true
+            || runRegistry.records(tabID: tabID).contains { !$0.isTerminal }
+    }
+
     /// Called before compose tabs are closed. Cancels all running tasks for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {
         for tabID in tabIDs {
-            guard let session = sessions[tabID] else { continue }
+            guard PromptViewModel.permitsPostStashCleanup(tabID: tabID), let session = sessions[tabID] else { continue }
 
             debugLog("handleComposeTabsWillClose: cleaning up tab \(tabID)")
 
@@ -1774,9 +1779,18 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 session.backgroundPlanGenerationID = nil
                 session.backgroundPlanTask = nil
                 session.isBackgroundPlanGenerating = false
-                if let followUpSessionID = session.followUpOracleSessionID {
-                    await oracleViewModel?.cancelStreaming(in: followUpSessionID)
+                let cleanupOwnerIsCurrent: (@MainActor () -> Bool)? = if PromptViewModel.hasExactPostStashCleanup {
+                    { PromptViewModel.permitsPostStashCleanup(tabID: tabID) && self.sessions[tabID] === session }
+                } else {
+                    nil
                 }
+                if let followUpSessionID = session.followUpOracleSessionID {
+                    await oracleViewModel?.cancelAIResponse(
+                        in: followUpSessionID, skipPartialParseAndSave: cleanupOwnerIsCurrent != nil,
+                        cleanupOwnerIsCurrent: cleanupOwnerIsCurrent, preserveGlobalRetryTask: cleanupOwnerIsCurrent != nil
+                    )
+                }
+                guard cleanupOwnerIsCurrent?() != false else { continue }
                 session.followUpOracleSessionID = nil
             }
 

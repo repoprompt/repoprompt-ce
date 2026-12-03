@@ -45,6 +45,22 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         }
     }
 
+    func testBulkLocalRemovalPublishesOneSettledIndexAndSortDateChange() {
+        let fixture = makeInstalledStore()
+        let first = entry(id(101), tabID: id(11))
+        let second = entry(id(102), tabID: id(12))
+        let retained = entry(id(103), tabID: id(13))
+        fixture.store.setSessionIndexAndRebuildSortDates([first.id: first, second.id: second, retained.id: retained])
+        fixture.delegate.notifications.removeAll()
+
+        fixture.store.applyLocalRemovals(sessionIDs: [first.id, second.id])
+
+        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.sessionIndex])
+        XCTAssertEqual(fixture.delegate.notifications.first?.indexCount, 1)
+        XCTAssertEqual(fixture.delegate.notifications.first?.sortDateCount, 1)
+        XCTAssertEqual(Set(fixture.store.ownerValidatedSessionIndex.keys), [retained.id])
+    }
+
     // MARK: - Restoration baseline join (§5.2/§5.5/§5.6)
 
     func testInstallCapturesMetadataOnlyBaselineAndPendingJoinWithOneNotification() {

@@ -39,7 +39,7 @@ enum AgentSessionPayloadBuilder {
                 codexRolloutPath: session.codexRolloutPath
             ),
             subscriptionAccountBinding: session.subscriptionAccountBinding,
-            autoEditEnabled: session.autoEditEnabled,
+            autoEditEnabled: persistedAutoEditEnabled(session),
             autoWakeOnOversightUpdates: session.oversight.autoWakeOnUpdates,
             agentSessionLinkAutoWakeTargetSessionIDs: session.oversight.autoWakeTargetSessionIDs,
             routineWakeIntervalEnabled: session.oversight.routineWakeIntervalEnabled,
@@ -50,6 +50,7 @@ enum AgentSessionPayloadBuilder {
             automationTurnAudit: session.automationTurnAudit,
             parentSessionID: session.parentSessionID,
             createdByOverseerSessionID: session.createdByOverseerSessionID,
+            ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,
             delegationScopeID: session.delegationScopeID,
             pendingHandoffProviderSwitchDelivery: session.pendingHandoff.providerSwitchDelivery,
@@ -67,6 +68,14 @@ enum AgentSessionPayloadBuilder {
         )
         applyCodexPersistence(from: session, to: &agentSession)
         return agentSession
+    }
+
+    /// Owned children can be restored outside MCP control. The forced runtime value is not
+    /// their user preference, including during archive's required save.
+    private static func persistedAutoEditEnabled(_ session: AgentTabSession) -> Bool {
+        guard session.ownedSubagentOf != nil, let context = session.mcpControlContext,
+              context.forceAutoEditEnabled else { return session.autoEditEnabled }
+        return context.autoEditEnabledBeforeOverride
     }
 
     /// Freeze the actual initial payload. Write bookkeeping is excluded; unordered UUID targets
@@ -102,7 +111,7 @@ enum AgentSessionPayloadBuilder {
             providerSessionID: session.providerSessionID, codexConversationID: session.codexConversationID,
             codexRolloutPath: session.codexRolloutPath
         )
-        payload.autoEditEnabled = session.autoEditEnabled
+        payload.autoEditEnabled = persistedAutoEditEnabled(session)
         payload.autoWakeOnOversightUpdates = session.oversight.autoWakeOnUpdates
         payload.agentSessionLinkAutoWakeTargetSessionIDs = session.oversight.autoWakeTargetSessionIDs
         payload.routineWakeIntervalEnabled = session.oversight.routineWakeIntervalEnabled
@@ -111,6 +120,7 @@ enum AgentSessionPayloadBuilder {
         payload.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(session.oversight.periodicIdleWakeIntervalSeconds)
         payload.parentSessionID = session.parentSessionID
         payload.createdByOverseerSessionID = session.createdByOverseerSessionID
+        payload.ownedSubagentOf = session.ownedSubagentOf
         payload.organizationalParentID = session.organizationalParentID
         payload.delegationScopeID = session.delegationScopeID
         payload.isMCPOriginated = session.isMCPOriginated

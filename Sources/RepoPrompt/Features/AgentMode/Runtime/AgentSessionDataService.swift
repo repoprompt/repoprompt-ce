@@ -96,6 +96,7 @@ actor AgentSessionDataService {
     var attachmentFileTasksByFileURL: [URL: [UUID: Task<Void, Never>]] = [:]
     /// Only an irreversible deletion may withdraw an already-admitted write and its metadata.
     private var committedSessionDeletionFileURLs: Set<URL> = []
+    private var pendingOwnedSubagentIndexPrunes: Set<URL> = []
     /// Overlapping reversible deletions share the local save fence; one failure cannot clear another.
     var deletionAttemptsByFileURL: [URL: DeletionAttempts] = [:]
     #if DEBUG
@@ -194,6 +195,7 @@ actor AgentSessionDataService {
         let claudeWakeCompactionSpentConversation: String?
         let parentSessionID: UUID?
         let createdByOverseerSessionID: UUID?
+        let ownedSubagentOf: UUID?
         let organizationalParentID: UUID?
         let delegationScopeID: UUID?
         let worktreeBindings: [AgentSessionWorktreeBinding]?
@@ -834,6 +836,13 @@ actor AgentSessionDataService {
         matching shouldRemove: (AgentSessionMetadataRecord) -> Bool,
         folder: URL
     ) async {
+        try? await pruneMetadataRecords(matching: shouldRemove, folder: folder)
+    }
+
+    private func pruneMetadataRecords(
+        matching shouldRemove: (AgentSessionMetadataRecord) -> Bool,
+        folder: URL
+    ) async throws {
         #if DEBUG
             let removeStartMS = perfRecorder.timestampMSIfEnabled()
             var debugEntriesBefore = 0
@@ -864,7 +873,7 @@ actor AgentSessionDataService {
         #endif
         guard index.entries.count != originalCount else { return }
         index.generatedAt = Date()
-        try? await writeMetadataIndex(index, folder: folder)
+        try await writeMetadataIndex(index, folder: folder)
     }
 
     private func agentSessionFiles(in folder: URL) throws -> [URL] {
@@ -1142,6 +1151,55 @@ actor AgentSessionDataService {
         return FastMetadataRecordsResult(
             records: index.entries.sortedForAgentSessionMetadataIndex(), source: .diskIndex
         )
+    }
+
+    /// Freezes a read-only candidate set. Index membership does not authorize a mutation;
+    /// an actionable candidate must still pass `ownedSubagentHeader` at admission.
+    func ownedSubagentCensus(
+        ownerID: UUID, workspace: WorkspaceModel, checkBudget: @Sendable () throws -> Void
+    ) async throws -> [UUID] {
+        try checkBudget()
+        guard let folder = try existingAgentSessionsFolder(for: workspace) else { return [] }
+        var candidates = Set<UUID>()
+        var indexedFilenames = Set<String>()
+        if let index = try await fastMetadataRecordsIfAvailable(for: workspace) {
+            for record in index.records {
+                try checkBudget()
+                guard record.workspaceID == workspace.id, record.filename == agentSessionFilename(for: record.id) else { continue }
+                indexedFilenames.insert(record.filename)
+                if record.id != ownerID, record.ownedSubagentOf == ownerID,
+                   canonicalAgentSessionFile(folder.appendingPathComponent(record.filename), in: folder) != nil
+                {
+                    candidates.insert(record.id)
+                }
+            }
+        }
+        // A payload may reach disk before its index row. Verify coverage without hydrating
+        // transcripts or rebuilding the index; only uncovered canonical files need a header read.
+        let entries = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        for entry in entries {
+            try checkBudget()
+            guard !indexedFilenames.contains(entry.lastPathComponent),
+                  let candidate = canonicalAgentSessionFile(entry, in: folder), candidate.sessionID != ownerID else { continue }
+            let header = try await loadAgentSessionStub(from: candidate.fileURL, recoverMissingMetadata: false, persistRecoveredMetadata: false)
+            if header.id == candidate.sessionID, header.workspaceID == workspace.id, header.ownedSubagentOf == ownerID {
+                candidates.insert(candidate.sessionID)
+            }
+        }
+        let ordered = candidates.sorted { $0.uuidString < $1.uuidString }
+        try checkBudget()
+        return ordered
+    }
+
+    func ownedSubagentHeader(
+        sessionID: UUID, ownerID: UUID, workspace: WorkspaceModel
+    ) async throws -> AgentSession? {
+        guard sessionID != ownerID, let folder = try existingAgentSessionsFolder(for: workspace),
+              let candidate = canonicalAgentSessionFile(agentSessionFileURL(id: sessionID, in: folder), in: folder)
+        else { return nil }
+        let header = try await loadAgentSessionStub(from: candidate.fileURL, recoverMissingMetadata: false, persistRecoveredMetadata: false)
+        guard header.id == sessionID, header.workspaceID == workspace.id, header.ownedSubagentOf == ownerID else { return nil }
+        return header
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: WorkspaceModel) async throws -> AgentSessionMetadataRecord? {
@@ -1554,6 +1612,7 @@ actor AgentSessionDataService {
                 claudeWakeCompactionSpentConversation: header.claudeWakeCompactionSpentConversation,
                 parentSessionID: header.parentSessionID,
                 createdByOverseerSessionID: header.createdByOverseerSessionID,
+                ownedSubagentOf: header.ownedSubagentOf,
                 organizationalParentID: header.organizationalParentID,
                 delegationScopeID: header.delegationScopeID,
                 pendingHandoffProviderSwitchDelivery: header.pendingHandoffProviderSwitchDelivery,
@@ -1807,10 +1866,87 @@ actor AgentSessionDataService {
         return failures
     }
 
+    struct OwnedSubagentBecameActive: Error {}
+
+    struct OwnedSubagentDeletionResult {
+        var deleted: [UUID] = []
+        var skippedActive = 0
+        var failedSessionID: UUID?
+        var indexWriteFailed = false
+        var stoppedEarly = false
+    }
+
+    /// The caller supplies the frozen admission order and rechecks its runtime/carrier proof
+    /// at the destructive fence. Only confirmed unlinks are published to the index.
+    func deleteOwnedSubagents(
+        _ sessionIDs: [UUID], ownerID: UUID, workspace: WorkspaceModel,
+        deadline: ContinuousClock.Instant,
+        commitIsCurrent: @escaping @MainActor @Sendable (UUID) throws -> Bool = { _ in true },
+        canUnlink: @escaping @Sendable (UUID) async throws -> Bool
+    ) async throws -> OwnedSubagentDeletionResult {
+        var result = OwnedSubagentDeletionResult()
+        guard let first = sessionIDs.first else { return result }
+        let clock = ContinuousClock()
+        guard clock.now < deadline, !Task.isCancelled else {
+            result.stoppedEarly = true
+            return result
+        }
+        guard let folder = try existingAgentSessionsFolder(for: workspace) else {
+            result.failedSessionID = first
+            return result
+        }
+        for id in sessionIDs {
+            guard !Task.isCancelled, clock.now < deadline else {
+                result.stoppedEarly = true
+                break
+            }
+            do {
+                guard let header = try await ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace),
+                      let fileURL = header.fileURL
+                else { throw AgentSessionDestructiveCommitRefused() }
+                try await deleteSessionFileDurably(sessionID: id, fileURL: fileURL, origin: .agentCleanup(ownerID), exactOwner: (ownerID, workspace.id), deadline: deadline, commitIsCurrent: { try commitIsCurrent(id) }, idleOnly: {
+                    guard try await canUnlink(id) else { return false }
+                    return clock.now < deadline
+                })
+                result.deleted.append(id)
+            } catch is OwnedSubagentBecameActive {
+                result.skippedActive += 1
+            } catch {
+                if clock.now >= deadline || Task.isCancelled {
+                    result.stoppedEarly = true
+                } else {
+                    result.failedSessionID = id
+                }
+                break
+            }
+        }
+        if !result.deleted.isEmpty {
+            let ids = Set(result.deleted)
+            let filenames = Set(ids.map { agentSessionFilename(for: $0) })
+            defer {
+                for filename in filenames {
+                    pendingOwnedSubagentIndexPrunes.remove(folder.appendingPathComponent(filename).standardizedFileURL)
+                }
+            }
+            do {
+                try await pruneMetadataRecords(matching: { ids.contains($0.id) || filenames.contains($0.filename) }, folder: folder)
+            } catch {
+                result.indexWriteFailed = true
+            }
+        }
+        return result
+    }
+
     /// Admission precedes writer draining and irreversible removal. Failure clears only its own
     /// attempt; successful removal or an already-absent file commits the permanent fence before
     /// metadata cleanup or view-model teardown (see AgentSessionDeletionRegistry).
-    private func deleteSessionFileDurably(sessionID: UUID, fileURL: URL, origin: AgentSessionDeletionOrigin = .current) async throws {
+    private func deleteSessionFileDurably(
+        sessionID: UUID, fileURL: URL, origin: AgentSessionDeletionOrigin = .current,
+        exactOwner: (sessionID: UUID, workspaceID: UUID)? = nil,
+        deadline: ContinuousClock.Instant? = nil,
+        commitIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil,
+        idleOnly: (@Sendable () async throws -> Bool)? = nil
+    ) async throws {
         #if DEBUG
             if let testBeforeDeletionAdmissionHook {
                 await testBeforeDeletionAdmissionHook(fileURL)
@@ -1819,7 +1955,10 @@ actor AgentSessionDataService {
         // Admission must precede the local save fence. Already-admitted writes are drained, but
         // must remain durable while the destructive fence can still refuse this deletion.
         try AppProfileLocations.current.validateMetadataFile(fileURL)
-        let attempt = try await AgentSessionDurableDeletionReporter.beginDurableDeletion(sessionID: sessionID, origin: origin)
+        if let idleOnly, try await !idleOnly() { throw AgentSessionDestructiveCommitRefused() }
+        let attempt = try await AgentSessionDurableDeletionReporter.beginDurableDeletion(
+            sessionID: sessionID, origin: origin, admissionIsCurrent: commitIsCurrent
+        )
         deletedSessionFileURLs.insert(fileURL)
         deletionAttemptsByFileURL[fileURL, default: DeletionAttempts()].activeCount += 1
         #if DEBUG
@@ -1828,23 +1967,51 @@ actor AgentSessionDataService {
                 waiter.resume()
             }
         #endif
-        await diskWriter.waitUntilIdle(for: fileURL)
-        // Tombstone admission is closed, so this covers all source/destination image operations.
-        let attachmentOperations = Array(attachmentFileTasksByFileURL[fileURL]?.values ?? [:].values)
-        for operation in attachmentOperations {
-            await operation.value
-        }
         var fileRemoved = false
         do {
-            let oracleDrain = await MainActor.run {
-                OracleBackgroundInvocationRegistry.shared.closeAll(sessionID: sessionID)
+            if let idleOnly {
+                guard try await idleOnly(),
+                      await !diskWriter.hasPendingWrite(for: fileURL),
+                      attachmentFileTasksByFileURL[fileURL]?.isEmpty != false
+                else { throw AgentSessionDestructiveCommitRefused() }
+                guard await MainActor.run(body: { OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(sessionID) }) else {
+                    throw OwnedSubagentBecameActive()
+                }
+            } else {
+                await diskWriter.waitUntilIdle(for: fileURL)
+                // Tombstone admission is closed, so this covers all source/destination image operations.
+                let attachmentOperations = Array(attachmentFileTasksByFileURL[fileURL]?.values ?? [:].values)
+                for operation in attachmentOperations {
+                    await operation.value
+                }
+                let oracleDrain = await MainActor.run {
+                    OracleBackgroundInvocationRegistry.shared.closeAll(sessionID: sessionID)
+                }
+                await oracleDrain.value
             }
-            await oracleDrain.value
             try Task.checkCancellation()
             if let fence = Self.destructiveCommitFence.get(), await !fence() {
                 throw AgentSessionDestructiveCommitRefused()
             }
-            if FileManager.default.fileExists(atPath: fileURL.path) {
+            if let exactOwner, let idleOnly {
+                guard try await idleOnly(),
+                      canonicalAgentSessionFile(fileURL, in: fileURL.deletingLastPathComponent())?.sessionID == sessionID
+                else { throw AgentSessionDestructiveCommitRefused() }
+                let header = try decoder.decode(AgentSessionHeader.self, from: validatedSessionData(from: fileURL))
+                guard header.id == sessionID, header.workspaceID == exactOwner.workspaceID,
+                      header.ownedSubagentOf == exactOwner.sessionID,
+                      let deadline, let commitIsCurrent
+                else { throw AgentSessionDestructiveCommitRefused() }
+                try await MainActor.run {
+                    try Task.checkCancellation()
+                    guard try commitIsCurrent(), ContinuousClock().now < deadline else {
+                        throw AgentSessionDestructiveCommitRefused()
+                    }
+                    try AppProfileLocations.current.validateMetadataFile(fileURL)
+                    try FileManager.default.removeItem(at: fileURL)
+                }
+                fileRemoved = true
+            } else if FileManager.default.fileExists(atPath: fileURL.path) {
                 try AppProfileLocations.current.validateMetadataFile(fileURL)
                 try FileManager.default.removeItem(at: fileURL)
                 fileRemoved = true
@@ -1857,8 +2024,16 @@ actor AgentSessionDataService {
         // Publish the irreversible fact before the reporter hop: a late admitted write must be
         // withdrawn even while committed cleanup is suspended. A refused attempt never sets this.
         committedSessionDeletionFileURLs.insert(fileURL)
+        if exactOwner != nil { pendingOwnedSubagentIndexPrunes.insert(fileURL) }
         await AgentSessionDurableDeletionReporter.didCommitDurableDeletion(attempt, fileRemoved: fileRemoved)
-        await MainActor.run { OracleBackgroundInvocationRegistry.shared.removeSettledSession(sessionID) }
+        let idleOnlyDeletion = exactOwner != nil
+        await MainActor.run {
+            if idleOnlyDeletion {
+                OracleBackgroundInvocationRegistry.shared.removeIdleDeletedSession(sessionID)
+            } else {
+                OracleBackgroundInvocationRegistry.shared.removeSettledSession(sessionID)
+            }
+        }
         // Retained images belong to the committed session; a refused attempt never reaches here.
         AgentSessionAttachmentStore.removeSessionFolder(sessionID: sessionID, agentSessionsFolder: fileURL.deletingLastPathComponent())
         finishDeletionAttempt(for: fileURL, committed: true)
@@ -1872,10 +2047,12 @@ actor AgentSessionDataService {
         guard committedSessionDeletionFileURLs.contains(fileURL) else { return }
         try AppProfileLocations.current.validateMetadataFile(fileURL)
         try? FileManager.default.removeItem(at: fileURL)
-        await removeMetadataRecords(
-            matching: { $0.id == sessionID || $0.filename == fileURL.lastPathComponent },
-            folder: folder
-        )
+        if !pendingOwnedSubagentIndexPrunes.contains(fileURL) {
+            await removeMetadataRecords(
+                matching: { $0.id == sessionID || $0.filename == fileURL.lastPathComponent },
+                folder: folder
+            )
+        }
         throw AgentSessionDataError.sessionDeleted(sessionID)
     }
 
