@@ -21,13 +21,20 @@ final class AppDeepLinkRouter {
 
     private let windowStatesManager: WindowStatesManager
     private var workspaceRoutesInFlight: Set<UUID> = []
+    private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
+    private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
     private init() {
         windowStatesManager = WindowStatesManager.shared
+        oversightPreview = nil
     }
 
-    init(windowStatesManager: WindowStatesManager) {
+    init(
+        windowStatesManager: WindowStatesManager,
+        oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)? = nil
+    ) {
         self.windowStatesManager = windowStatesManager
+        self.oversightPreview = oversightPreview
     }
 
     func route(url: URL) async {
@@ -40,11 +47,17 @@ final class AppDeepLinkRouter {
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
         case let .route(.agentSession(route)):
             await routeAgentSession(route, sourceURL: url)
+        case let .route(.agentOversight(operations)):
+            if let oversightPreview {
+                await oversightPreview(operations)
+            } else {
+                await oversightConfirmation.present(operations, showPanel: true)
+            }
         case .invalidScopedRoute:
             NSApp.activate(ignoringOtherApps: true)
         case let .route(.workspace(route)):
             await routeWorkspace(route, sourceURL: url)
-        case .invalidWorkspaceRoute, .unsupported:
+        case .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
             return
         }
     }
@@ -58,7 +71,7 @@ final class AppDeepLinkRouter {
         switch route {
         case let .agentSession(agentRoute):
             await self.route(notificationRoute: agentRoute)
-        case .workspace:
+        case .workspace, .agentOversight:
             return
         case .legacyURL:
             NSApp.activate(ignoringOtherApps: true)
