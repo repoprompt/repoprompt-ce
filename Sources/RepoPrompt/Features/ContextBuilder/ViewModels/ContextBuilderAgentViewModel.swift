@@ -2000,6 +2000,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         #else
             await apiSettingsViewModel.validateCachedContextBuilderProvidersIfNeeded()
         #endif
+        if apiSettingsViewModel.isContextBuilderProviderValidationComplete {
+            try await apiSettingsViewModel.awaitInitialCLIAvailability()
+        }
         return try await ContextBuilderExecutionService.resolveAuthority(
             identity: identity, nestedTabContext: nestedTabContext, workspaceContext: workspaceContext,
             workspace: workspace, settingsManager: settingsManager, validationComplete: apiSettingsViewModel.isContextBuilderProviderValidationComplete, availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
@@ -5532,6 +5535,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             contextBuilderUIModelStrings: [primaryModelRaw] + profile.additionalOracleModelRaws,
             contextBuilderUIChatPreset: defaultChatPreset
         )
+        try await promptManager.apiSettingsViewModel?.awaitInitialCLIAvailability()
         let resolver = OracleExecutionResolver(promptViewModel: promptManager)
         let execution = try resolver.resolve(
             choice: .automatic,

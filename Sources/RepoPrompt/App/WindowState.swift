@@ -1274,10 +1274,19 @@ class WindowState: ObservableObject {
         }
     }
 
+    private var hasHadInitialFocus = false
+
     private func setFocused(_ focused: Bool) {
         guard !shouldSuppressObservationSideEffects else { return }
         guard isCurrentlyFocused != focused else { return }
         isCurrentlyFocused = focused
+        if focused {
+            let forceDevinRefresh = hasHadInitialFocus
+            hasHadInitialFocus = true
+            Task { [weak apiSettingsViewModel] in
+                await apiSettingsViewModel?.refreshDirectCLIProviderConnectionState(forceDevinRefresh: forceDevinRefresh)
+            }
+        }
         NotificationService.shared.agentNotifications.visibilityMayHaveChanged()
         workspaceFilesViewModel.setWindowFocused(focused)
         scheduleFocusSideEffects(focused)
