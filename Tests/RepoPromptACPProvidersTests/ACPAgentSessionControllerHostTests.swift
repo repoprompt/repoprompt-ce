@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 @testable import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
@@ -49,6 +50,53 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             await controller.shutdown()
             XCTAssertFalse(FileManager.default.fileExists(atPath: recordURL.path), "Refusal must precede ACP initialization")
         }
+    }
+
+    @MainActor
+    func testAntigravityBootstrapRefusesYoloRevokedDuringEnvironmentResolution() async throws {
+        try await assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: false)
+    }
+
+    @MainActor
+    func testAntigravityBootstrapCannotSpawnAfterShutdownDuringEnvironmentResolution() async throws {
+        try await assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: true)
+    }
+
+    @MainActor
+    private func assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: Bool) async throws {
+        let entered = expectation(description: "bootstrap is resolving the launch environment")
+        let (release, continuation) = AsyncStream<Void>.makeStream()
+        let host = RecordingHost(beforeFilter: {
+            entered.fulfill()
+            for await _ in release {
+                break
+            }
+        })
+        let provider = FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
+        let request = ACPRunRequest(
+            agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+            attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+        )
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
+        var yoloEnabled = true
+        let bootstrap = Task {
+            try await controller.bootstrap(permitsLaunch: { yoloEnabled == request.autoApproveAllToolPermissions })
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        if shutdown {
+            await controller.shutdown()
+        } else {
+            yoloEnabled = false
+        }
+        continuation.finish()
+        switch await bootstrap.result {
+        case .success:
+            XCTFail("Bootstrap must stop before launching the stale request")
+        case let .failure(error):
+            XCTAssertTrue(error is CancellationError, "Expected launch refusal, got \(error)")
+        }
+        XCTAssertFalse(host.events().contains("register"), "A refused launch must not spawn or register a process")
+        await controller.shutdown()
     }
 
     func testAntigravitySteeringKeepsTheSuccessorRunningAcrossTheEarlierPromptResponse() async throws {
@@ -212,6 +260,7 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let script = directory.appendingPathComponent("agy-acp-fixture")
+        let observations = directory.appendingPathComponent("requests.jsonl")
         try #"""
         #!/usr/bin/python3
         import json, sys
@@ -223,9 +272,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             return {"configOptions": [
                 selector("model", base, ["gemini-pro", "gemini-flash"]),
                 selector("thought_level", level, ["low", "high", "xhigh"]),
-                selector("mode", mode, ["default", "accept-edits", "auto", "plan"])]}
+                selector("mode", mode, ["default", "accept-edits", "auto", "plan", "yolo"])]}
         for line in sys.stdin:
             request = json.loads(line)
+            with open(r"\#(observations.path)", "a", encoding="utf-8") as output:
+                output.write(json.dumps(request) + "\n")
             method = request.get("method")
             if "id" not in request: continue
             if method == "session/new":
@@ -239,9 +290,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 if params["configId"] == "model":
                     base, level = "gemini-flash", "low"
                 elif params["configId"] == "mode":
-                    assert params["value"] == "accept-edits"
+                    assert params["value"] in ["default", "accept-edits", "yolo"]
                     mode = params["value"]
                 result = configuration()
+            elif method == "session/prompt":
+                result = {"stopReason": "end_turn"}
             else:
                 result = {}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -261,14 +314,64 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             includeRepoPromptMCPServer: false
         )
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
-        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        let fullAccess = OSAllocatedUnfairLock(initialState: true)
+        let controller = try ACPAgentSessionController(
+            provider: provider, runRequest: request, host: RecordingHost(),
+            diagnosticSink: { event in
+                guard case let .outboundJSON(line) = event,
+                      let frame = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      frame["method"] as? String == "session/prompt"
+                else { return }
+                fullAccess.withLock { $0 = false }
+            },
+            allowsProviderProcessLaunchForTesting: true
+        )
+        controller.updateAntigravityFullAccessAuthority { fullAccess.withLock { $0 } }
         do {
             _ = try await controller.bootstrap()
             let initial = await controller.currentDiscoveredSessionModels()
             XCTAssertEqual(initial?.currentModelRaw, "gemini-pro-high")
             XCTAssertEqual(initial?.options.map(\.rawValue), ["gemini-pro-high", "gemini-flash-low", "gemini-flash-xhigh"])
             try await controller.setSessionModel("gemini-flash-low")
-            try await controller.setSessionMode("auto_edit")
+            try await controller.applyAntigravityPermissionMode("default", yolo: false)
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false, allowPrivilegeIncrease: false)
+            let defaultAfterProfileChange = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultAfterProfileChange, "A programmatic profile change cannot grant Auto Edit")
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false, isCurrent: { false })
+            let defaultAfterStaleUpdate = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultAfterStaleUpdate, "A queued stale mode update cannot change the current selection")
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false)
+            let autoEditIsConfigured = await controller.hasConfiguredAntigravityPermissionMode("auto_edit", yolo: false)
+            XCTAssertTrue(autoEditIsConfigured)
+            try await controller.applyAntigravityPermissionMode("yolo", yolo: true)
+            let yoloRequest = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil,
+                sessionModeID: "yolo", autoApproveAllToolPermissions: true
+            )
+            let canSteer = await controller.isCompatibleWith(request: yoloRequest, forActiveSteering: true)
+            let canReuse = await controller.isCompatibleWith(request: yoloRequest)
+            XCTAssertTrue(canSteer, "Use the granted live permission mode for the current turn")
+            XCTAssertFalse(canReuse, "A fresh Yolo turn requires the appropriate launch configuration")
+
+            // Host auto-approval can be cleared before the restrictive native mode is verified.
+            await controller.setAutoApproveAllToolPermissions(false)
+            let revokedReceipt = ACPAgentSessionController.PromptWriteReceipt()
+            do {
+                try await controller.prompt(AgentMessage(userMessage: "Revoked"), writeReceipt: revokedReceipt)
+                XCTFail("Revoking Full Access before the write must refuse the elevated prompt")
+            } catch is CancellationError {}
+            XCTAssertFalse(fullAccess.withLock { $0 }, "The fixture withdrew authority at the pipe write boundary")
+            XCTAssertFalse(revokedReceipt.wasWritten)
+            let beforeDowngrade = try recordedMethods(at: observations)
+            XCTAssertFalse(beforeDowngrade.contains("session/prompt"))
+
+            try await controller.applyAntigravityPermissionMode("default", yolo: false, allowPrivilegeIncrease: false)
+            let defaultIsRestored = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultIsRestored, "A restrictive transition replaces a broader live mode")
+            try await controller.prompt(AgentMessage(userMessage: "Safe"))
+            let afterDowngrade = try recordedMethods(at: observations)
+            XCTAssertEqual(afterDowngrade.filter { $0 == "session/prompt" }, ["session/prompt"])
             let selected = await controller.currentDiscoveredSessionModels()
             XCTAssertEqual(selected?.currentModelRaw, "gemini-flash-low")
 
@@ -899,7 +1002,15 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     private let allowsDiagnostics: Bool
     private let beforeClear: (@Sendable () async -> Void)?
 
-    init(clearedExpectation: XCTestExpectation? = nil, allowsDiagnostics: Bool = false, beforeClear: (@Sendable () async -> Void)? = nil) {
+    private let beforeFilter: (@Sendable () async -> Void)?
+
+    init(
+        clearedExpectation: XCTestExpectation? = nil,
+        allowsDiagnostics: Bool = false,
+        beforeClear: (@Sendable () async -> Void)? = nil,
+        beforeFilter: (@Sendable () async -> Void)? = nil
+    ) {
+        self.beforeFilter = beforeFilter
         self.clearedExpectation = clearedExpectation
         self.allowsDiagnostics = allowsDiagnostics
         self.beforeClear = beforeClear
@@ -1001,6 +1112,7 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
 
     func filterEnvironment(_ environment: [String: String], launchConfiguration _: ACPLaunchConfiguration, kind _: AgentProviderKind) async -> [String: String] {
         record("filter")
+        await beforeFilter?()
         var result = environment
         result["FIXTURE_ROUTE"] = "filtered"
         return result

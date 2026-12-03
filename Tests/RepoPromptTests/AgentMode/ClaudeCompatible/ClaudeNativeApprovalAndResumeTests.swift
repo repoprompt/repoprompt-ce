@@ -1146,20 +1146,11 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         XCTAssertEqual(match.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue)
         XCTAssertEqual(match.normalizedToolName, "read_file")
 
-        let allowOnce = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-            pendingRequest: repoPromptPayload,
-            includeUpdatedPermissions: false
-        )
+        let allowOnce = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(pendingRequest: repoPromptPayload)
         XCTAssertEqual(allowOnce["behavior"] as? String, "allow")
         XCTAssertEqual(allowOnce["toolUseID"] as? String, "toolu_read_1")
         XCTAssertNil(allowOnce["updatedPermissions"])
         XCTAssertEqual((allowOnce["updatedInput"] as? [String: Any])?["path"] as? String, "Sources/App.swift")
-
-        let allowForSession = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-            pendingRequest: repoPromptPayload,
-            includeUpdatedPermissions: true
-        )
-        XCTAssertEqual((allowForSession["updatedPermissions"] as? [[String: Any]])?.first?["name"] as? String, "mcp__RepoPromptCE__read_file")
 
         // A RepoPrompt permission suggestion must not authorize a different actual invocation.
         XCTAssertNil(ClaudeNativeSessionAppHost().repoPromptPermissionMatch(
@@ -1192,10 +1183,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
             XCTAssertEqual(match?.source, MCPIntegrationHelper.RepoPromptPermissionAutoApprovalMatch.Source.topLevelToolName.rawValue, tool)
             XCTAssertEqual(match?.normalizedToolName, tool, tool)
 
-            let response = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-                pendingRequest: payload,
-                includeUpdatedPermissions: false
-            )
+            let response = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(pendingRequest: payload)
             XCTAssertEqual(response["behavior"] as? String, "allow", tool)
             XCTAssertEqual(response["toolUseID"] as? String, toolUseID, tool)
             XCTAssertEqual((response["updatedInput"] as? [String: Any])?["op"] as? String, operation, tool)
@@ -1585,7 +1573,11 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         let listener: ClaudeControllerEventListener
     }
 
-    private func fixture(mcp: Bool = false, write: @escaping @Sendable (Data) throws -> Void = { _ in }) async throws -> Fixture {
+    private func fixture(
+        mcp: Bool = false,
+        config: ClaudeCodeAgentConfig = .discovery(commandName: "/usr/bin/false"),
+        write: @escaping @Sendable (Data) throws -> Void = { _ in }
+    ) async throws -> Fixture {
         let harness = AgentSessionLinkRunnerHarness(headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() })
         let session = harness.host.session(for: UUID())
         // A live provider conversation already has a persistent runtime writer, whether or
@@ -1604,7 +1596,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         let controller = ClaudeNativeProcessSessionController(
             host: ClaudeNativeSessionAppHost(),
             runID: runID, tabID: session.tabID, windowID: 1, workspacePath: nil,
-            config: .discovery(commandName: "/usr/bin/false")
+            config: config
         )
         await controller.test_installConfigurationTransport(write: write)
         session.claudeController = controller
@@ -1712,7 +1704,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     }
 
     func testApprovalFirstAdoptsBeforePermissionAndStopRetiresListener() async throws {
-        let f = try await fixture()
+        let f = try await fixture(config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default"))
         try await feed(["type": "control_request", "request_id": "permission-first", "request": ["subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo fixture"]]], f.controller)
         await until("Approval-first cannot hang invisibly") { f.session.runState == .waitingForApproval }
         if case let .claudeControl(receipt) = f.session.pendingApproval?.requestID {
@@ -1727,6 +1719,37 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertFalse(f.listener.isBusy)
         try await feed(assistant("late"), f.controller)
         XCTAssertEqual(f.session.runState, .cancelled)
+        await cleanup(f)
+    }
+
+    func testMCPSafeDefaultsTurnsClaudeSessionApprovalIntoOneTimeWireAllow() async throws {
+        let writes = ClaudeNativeApprovalAndResumeTests.WrittenLines()
+        let f = try await fixture(mcp: true, config: .agentMode(commandName: "/usr/bin/false", permissionMode: "default"), write: { writes.append($0) })
+        f.session.permissionProfile = .mcpSafeDefaults
+        func permission(_ id: String) -> [String: Any] {
+            ["type": "control_request", "request_id": id, "request": [
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": ["command": "echo fixture"],
+                "permission_suggestions": [["type": "addRules", "destination": "userSettings"]]
+            ]]
+        }
+        try await feed(permission("first"), f.controller)
+        await until("First request is presented for approval") { f.session.pendingApproval?.itemID == "first" }
+        let first = try XCTUnwrap(f.session.pendingApproval)
+        let command = try XCTUnwrap(f.harness.host.runtimeCommand(sessionID: XCTUnwrap(f.session.activeAgentSessionID)))
+        XCTAssertTrue(f.harness.host.interactionRuntime.submitApprovalDecision(
+            command: command, requestID: first.id, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        ))
+        await until("Provider receives the one-time decision") { writes.count == 1 }
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        XCTAssertEqual(envelope["request_id"] as? String, "first")
+        let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        XCTAssertNil(response["updatedPermissions"])
+
+        try await feed(permission("second"), f.controller)
+        await until("Same tool still needs a fresh approval") { f.session.pendingApproval?.itemID == "second" }
+        XCTAssertEqual(writes.count, 1, "Safe Defaults must not remember the tool locally")
         await cleanup(f)
     }
 

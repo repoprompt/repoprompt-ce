@@ -9,7 +9,8 @@ extension ClaudeNativeProcessSessionController {
         windowID: Int,
         workspacePath: String?,
         config: ClaudeCodeAgentConfig,
-        authoritativeTurnIdleFallbackSeconds: TimeInterval = 1.0
+        authoritativeTurnIdleFallbackSeconds: TimeInterval = 1.0,
+        allowsSessionToolGrants: Bool = true
     ) {
         self.init(
             host: host,
@@ -19,7 +20,8 @@ extension ClaudeNativeProcessSessionController {
             workspacePath: workspacePath,
             config: config,
             environmentResolver: ClaudeCodeLaunchEnvironmentResolver(),
-            authoritativeTurnIdleFallbackSeconds: authoritativeTurnIdleFallbackSeconds
+            authoritativeTurnIdleFallbackSeconds: authoritativeTurnIdleFallbackSeconds,
+            allowsSessionToolGrants: allowsSessionToolGrants
         )
     }
 }
