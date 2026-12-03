@@ -7,6 +7,7 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
     let viewModel: AgentModeViewModel?
     let tabID: UUID?
     let content: Content
+    let bannerGap: CGFloat
     @Binding var bannerHeight: CGFloat
 
     var body: some View {
@@ -15,13 +16,24 @@ struct AgentProviderSwitchPresentation<Content: View>: View {
         #endif
         VStack(spacing: 0) {
             if let viewModel {
+                // A tab change can leave the measured height unchanged. Let the
+                // mounted chrome report its height for both visible and empty tabs.
                 AgentProviderSwitchChrome(viewModel: viewModel, tabID: tabID)
                     .background(GeometryReader { geometry in
                         Color.clear.onAppear { bannerHeight = geometry.size.height }
                             .onChange(of: geometry.size.height) { _, height in bannerHeight = height }
                     })
+                    .zIndex(2)
+            } else {
+                Color.clear.frame(height: 0)
+                    .onAppear { bannerHeight = 0 }
             }
-            content
+            if bannerGap > 0 {
+                Color.clear
+                    .frame(height: bannerGap)
+                    .allowsHitTesting(false)
+            }
+            content.zIndex(1)
         }
     }
 }
