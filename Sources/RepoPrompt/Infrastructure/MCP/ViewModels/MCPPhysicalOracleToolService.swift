@@ -178,12 +178,22 @@ struct MCPPhysicalOracleToolService {
             )
         }
 
+        // Both foreground and background sends resolve models after this capture.
+        let settings = promptVM.apiSettingsViewModel
+        try await settings?.awaitInitialCLIAvailability()
+        try await requireLiveReply()
+        try Task.checkCancellation()
+        guard (try? requireTargetWindow()) === targetWindow, !targetWindow.isClosing,
+              targetWindow.workspaceManager.activeWorkspaceID == workspace?.id,
+              tabContext.workspaceID == workspace?.id,
+              promptVM.apiSettingsViewModel === settings
+        else { throw MCPFileToolAuthorityFailure.superseded }
+        if let historyTicket { try OracleHistoryAdmission.shared.require(historyTicket) }
+
         if let invocationID = request.invocation.metadata.invocationID {
             tabContext.toolSettlement = targetWindow.agentModeViewModel.oracleToolSettlementCallbacks(tabID: tabID, sessionID: owner.agentSessionID, runID: owner.runID, invocationID: invocationID, toolName: askOracleToolName)
         }
 
-        guard targetWindow.workspaceManager.activeWorkspaceID == workspace?.id,
-              tabContext.workspaceID == workspace?.id else { throw MCPFileToolAuthorityFailure.superseded }
         let exportDestination: OracleExportDestination? = if request.exportResponse {
             try MCPServerViewModel.makeOracleExportDestination(
                 workspace: workspace,
@@ -347,6 +357,7 @@ struct MCPPhysicalOracleToolService {
     }
 
     private func executeOracleModelsUtility() async throws -> Value {
+        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
         let window = try requireTargetWindow()
         let primaryLabel = OracleRosterContract.displayLabel(laneIndex: 0)
         let settingsStore = GlobalSettingsStore.shared

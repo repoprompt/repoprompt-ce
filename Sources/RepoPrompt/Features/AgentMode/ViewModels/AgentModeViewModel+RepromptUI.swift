@@ -85,12 +85,6 @@ extension AgentModeViewModel {
         repromptModelResolution(session: session).model
     }
 
-    /// One fresh menu projection; actions still resolve availability independently.
-    func repromptMenuModels() -> (configured: [AIModel], resolved: AIModel?) {
-        let configured = configuredRepromptModels()
-        return (configured, repromptModelResolution(configured: configured).model)
-    }
-
     /// Automatic defaults are pinned only once Re-prompt is enabled or a preparation begins, so
     /// rendering the pill while availability is still loading never freezes a worse billing route.
     func repromptModelResolution(session: TabSession? = nil, pinningDefault: Bool = false) -> AgentRepromptModelResolution {
@@ -154,7 +148,8 @@ extension AgentModeViewModel {
     }
 
     func repromptPillProps() -> AgentRepromptPillProps {
-        let resolution = repromptModelResolution()
+        let configured = configuredRepromptModels()
+        let resolution = repromptModelResolution(configured: configured)
         let model = resolution.model
         return .init(
             isOn: repromptEnabled && (model.map { repromptCanRewriteOnSend(model: $0) } ?? true),
@@ -165,8 +160,22 @@ extension AgentModeViewModel {
                     modelName: model.displayName, routeName: repromptRouteName(for: model),
                     includesRecentChat: repromptIncludesRecentChat
                 )
-            } ?? []
+            } ?? [],
+            configuredModels: configured, resolvedModel: model, modelSelectionRaw: repromptModelSelectionRaw()
         )
+    }
+
+    /// A click authorizes the recipient and payload shown at render time, not a new default.
+    func validateRepromptPillDisclosure(_ shown: AgentRepromptPillProps) -> Bool {
+        let snapshot = makeStatusPillsSnapshot()
+        let current = snapshot.reprompt
+        guard current.resolvedModel != nil, current.resolvedModel == shown.resolvedModel,
+              current.dataDisclosure == shown.dataDisclosure
+        else {
+            ui.statusPills.update(snapshot)
+            return false
+        }
+        return true
     }
 
     func setRepromptEnabled(_ enabled: Bool) {
