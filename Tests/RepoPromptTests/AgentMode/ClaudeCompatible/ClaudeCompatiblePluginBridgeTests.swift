@@ -135,9 +135,7 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
                 return XCTFail("Expected production SDK control request")
             }
             XCTAssertEqual(request.subtype, "can_use_tool")
-            let allow = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(
-                pendingRequest: request.request, includeUpdatedPermissions: false
-            )
+            let allow = ClaudeNativeProcessSessionController.allowPermissionResponsePayload(pendingRequest: request.request)
             let encoded = try ClaudeSDKProtocolCodec.encodeControlResponseSuccess(requestID: request.requestID, response: allow)
             guard case let .controlResponse(response)? = try ClaudeSDKProtocolCodec.decodeLine(encoded) else {
                 return XCTFail("Expected production SDK allow response")

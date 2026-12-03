@@ -70,6 +70,31 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
     }
 
     @MainActor
+    func testAntigravitySecurePermissionNotificationRefreshesBothWindows() async throws {
+        let first = effortViewModel()
+        let second = effortViewModel(windowID: 2)
+        first.test_setupObservers()
+        second.test_setupObservers()
+        let firstPreferences = first.providerBindingService.preferences
+        let secondPreferences = second.providerBindingService.preferences
+        let secureStore = try XCTUnwrap(firstPreferences.securePermissions)
+        XCTAssertTrue(secondPreferences.securePermissions === secureStore)
+        let firstRevision = firstPreferences.revision(for: .antigravity)
+        let secondRevision = secondPreferences.revision(for: .antigravity)
+
+        NotificationCenter.default.post(
+            name: .agentPermissionSecureStoreDidChange, object: secureStore,
+            userInfo: [AgentPermissionSecureStoreNotificationKey.domain: AgentPermissionSecureDomain.antigravity.rawValue]
+        )
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        XCTAssertEqual(firstPreferences.revision(for: .antigravity), firstRevision + 1)
+        XCTAssertEqual(secondPreferences.revision(for: .antigravity), secondRevision + 1)
+    }
+
+    @MainActor
     func testClaudeEffortChangeKeepsOtherWindowSessionAndControlsUnchanged() {
         withClaudeDefaults {
             let first = effortViewModel()
