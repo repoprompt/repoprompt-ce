@@ -90,6 +90,10 @@ package enum MCPRouteToolSupport: Hashable, Sendable {
                 if !required.contains(.string(key)) { required.append(.string(key)) }
             }
             properties[key] = .object(field)
+            // The canonical cleanup action is intentionally enum-only, so it has no description tag.
+            if name == MCPWindowToolName.agentManage, !offered.contains("cleanup_subagents") {
+                properties.removeValue(forKey: "action")
+            }
             for (parameter, value) in properties {
                 guard case var .object(field) = value, let text = field["description"]?.stringValue,
                       text.first == "[", let end = text.firstIndex(of: "]") else { continue }

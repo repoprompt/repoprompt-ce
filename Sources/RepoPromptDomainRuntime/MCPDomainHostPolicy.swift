@@ -39,15 +39,18 @@ package struct MCPDomainCatalogAdvertisementRequest: Sendable {
     package let policy: MCPDomainClientPolicySnapshot
     package let routeToolSupport: MCPRouteToolSupport
     package let agentSessionLinkSurface: AgentSessionLinkToolSurface
+    package let hasActiveAgentRoute: Bool
 
     package init(
         isGloballyEnabled: Bool,
         disabledToolNames: Set<String>,
         policy: MCPDomainClientPolicySnapshot,
         agentSessionLinkSurface: AgentSessionLinkToolSurface = .full,
-        routeToolSupport: MCPRouteToolSupport = .unrestricted
+        routeToolSupport: MCPRouteToolSupport = .unrestricted,
+        hasActiveAgentRoute: Bool = false
     ) {
         self.routeToolSupport = routeToolSupport
+        self.hasActiveAgentRoute = hasActiveAgentRoute
         self.agentSessionLinkSurface = agentSessionLinkSurface
         self.isGloballyEnabled = isGloballyEnabled
         self.disabledToolNames = disabledToolNames
@@ -177,7 +180,12 @@ package extension MCPDomainHost {
                 continue
             }
             let surface: AgentSessionLinkToolSurface = request.policy.hasActivatedOverseer ? .full : request.agentSessionLinkSurface
-            visible.append(routeSupport.project(surface.project(definition)))
+            let hidesOwnedCleanup = toolName == MCPWindowToolName.agentManage && !request.hasActiveAgentRoute
+            let routeDefinition = hidesOwnedCleanup
+                && definition.inputSchema.objectValue?["properties"]?.objectValue?["action"] != nil
+                ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup ?? definition
+                : definition
+            visible.append(routeSupport.project(surface.project(routeDefinition)))
         }
 
         return MCPDomainCatalogAdvertisementResult(

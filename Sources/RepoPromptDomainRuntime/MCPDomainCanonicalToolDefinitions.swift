@@ -8,7 +8,9 @@ import RepoPromptShared
 /// resource or recorded from a live app window. Both app and standalone compositions bind
 /// these values, and fingerprint tests cover every catalog entry.
 package enum MCPDomainCanonicalToolDefinitions {
-    package static let definitions: [MCPDomainToolDefinition] = decodeDefinitions()
+    private static let baseDefinitions = decodeDefinitions()
+    package static let definitions: [MCPDomainToolDefinition] = baseDefinitions.map(advertiseOwnedSubagentCleanup)
+    package static let agentManageWithoutOwnedSubagentCleanup = baseDefinitions.first { $0.name == MCPWindowToolName.agentManage }
 
     package static func definition(named name: String) -> MCPDomainToolDefinition? {
         definitionsByName[name]
@@ -1166,6 +1168,37 @@ package enum MCPDomainCanonicalToolDefinitions {
         return MCPDomainToolDefinition(
             name: definition.name, description: description, inputSchema: .object(schema),
             annotations: definition.annotations, isEnabledByDefault: definition.isEnabledByDefault
+        )
+    }
+
+    private static func advertiseOwnedSubagentCleanup(_ definition: MCPDomainToolDefinition) -> MCPDomainToolDefinition {
+        guard definition.name == MCPWindowToolName.agentManage,
+              var schema = definition.inputSchema.objectValue,
+              var properties = schema["properties"]?.objectValue,
+              var op = properties["op"]?.objectValue,
+              var operations = op["enum"]?.arrayValue
+        else { return definition }
+        operations.append(.string("cleanup_subagents"))
+        op["enum"] = .array(operations)
+        properties["op"] = .object(op)
+        properties["action"] = .object(["type": .string("string"), "enum": .array([.string("delete"), .string("archive")])])
+        schema["properties"] = .object(properties)
+        var lines = definition.description.components(separatedBy: "\n")
+        if let index = lines.firstIndex(where: { $0.hasPrefix("**Operations**:") }) {
+            lines[index] += " | cleanup_subagents"
+        }
+        if let index = lines.lastIndex(where: { $0.hasPrefix("- `list_workflows`:") }) {
+            lines.insert("- `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100).", at: index + 1)
+        }
+        return MCPDomainToolDefinition(
+            name: definition.name,
+            description: lines.joined(separator: "\n").replacingOccurrences(
+                of: "they cannot delete persisted sessions, including their own children.",
+                with: "they cannot delete persisted sessions with `cleanup_sessions`."
+            ),
+            inputSchema: .object(schema),
+            annotations: definition.annotations,
+            isEnabledByDefault: definition.isEnabledByDefault
         )
     }
 

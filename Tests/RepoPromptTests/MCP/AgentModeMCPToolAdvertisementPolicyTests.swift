@@ -155,6 +155,9 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                         let schema = try XCTUnwrap(manage["inputSchema"] as? [String: Any])
                         let fields = try XCTUnwrap(schema["properties"] as? [String: Any])
                         let ops = try XCTUnwrap((fields["op"] as? [String: Any])?["enum"] as? [String])
+                        XCTAssertNil(fields["action"])
+                        XCTAssertFalse(ops.contains("cleanup_subagents"))
+                        XCTAssertFalse(try XCTUnwrap(manage["description"] as? String).contains("cleanup_subagents"))
                         if client === endpoint {
                             XCTAssertTrue(names.isDisjoint(with: ["oracle_send", "prompt", "workspace_context"]))
                             XCTAssertTrue(names.isSuperset(of: ["context_builder", "file_actions"]))
@@ -162,6 +165,7 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                         } else {
                             XCTAssertTrue(names.isSuperset(of: ["context_builder", "oracle_send", "prompt"]))
                             XCTAssertTrue(ops.contains("create_session"))
+                            XCTAssertTrue(ops.contains("cleanup_sessions"))
                         }
                     }
                     XCTAssertEqual(ToolAvailabilityStore.shared.disabledTools, disabled)
@@ -184,8 +188,42 @@ final class AgentSessionLinkToolSchemaCacheTests: XCTestCase {
                 for support in order {
                     let actual = try await manager.debugCachedToolSchema(definition: full, purpose: .agentModeRun, surface: .full, routeToolSupport: support)
                     XCTAssertEqual(actual, support.project(full).inputSchema)
-                    XCTAssertEqual(actual.objectValue?["properties"]?.objectValue?["model_parameters"] != nil, support == .unrestricted)
+                    let fields = try XCTUnwrap(actual.objectValue?["properties"]?.objectValue)
+                    XCTAssertEqual(fields["model_parameters"] != nil, support == .unrestricted)
+                    XCTAssertEqual(fields["action"] != nil, support == .unrestricted)
+                    XCTAssertEqual(fields["op"]?.objectValue?["enum"]?.arrayValue?.contains(.string("cleanup_subagents")), support == .unrestricted)
                 }
+            }
+        #endif
+    }
+
+    func testAgentManageSchemaCacheDoesNotShareCleanupAcrossPhysicalRouteEligibility() async throws {
+        #if DEBUG
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "owned-subagent-schema-test", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"), externalReloadInterval: nil
+            ))
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let registry = runtime.toolRegistry
+            let host = runtime.domainHost
+            let name = MCPWindowToolName.agentManage
+            let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
+            _ = try await registry.register(registrationID: .init(), scope: .window(id: 1), bindings: [.init(definition: full) { _ in .null }])
+            let policy = MCPDomainClientPolicySnapshot(
+                restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: false
+            )
+            let manager = ServerNetworkManager(domainHost: host)
+            for active in [true, false, true, false] {
+                let catalog = await host.advertisedCatalog(.init(
+                    isGloballyEnabled: true, disabledToolNames: [], policy: policy, hasActiveAgentRoute: active
+                ))
+                let definition = try XCTUnwrap(catalog.definitions.first { $0.name == name })
+                let schema = try await manager.debugCachedToolSchema(definition: definition, purpose: .agentModeRun, surface: .full)
+                XCTAssertEqual(schema, definition.inputSchema)
+                XCTAssertEqual(schema.objectValue?["properties"]?.objectValue?["action"] != nil, active)
             }
         #endif
     }

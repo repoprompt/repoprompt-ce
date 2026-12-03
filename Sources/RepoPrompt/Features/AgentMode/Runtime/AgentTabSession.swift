@@ -663,8 +663,17 @@ final class AgentTabSession: ObservableObject {
     var mcpStateObservationCancellable: AnyCancellable?
     var mcpControlCleanupTask: Task<Void, Never>?
     var mcpControlActivationGeneration: UInt64 = 0
+    private var mcpControlPreparationHolds: [UUID: AgentSessionRestorationBindingToken] = [:]
     private(set) var codexComputerUseOwnershipTransitionHolds: Set<UUID> = []
     var codexComputerUseRevocationDepth = 0
+
+    /// The domain registration can change before MCP control or its next epoch becomes visible.
+    /// Keep that preparation busy for cleanup only while this exact binding owns it.
+    func holdMCPControlPreparation(for binding: AgentSessionRestorationBindingToken) -> @MainActor () -> Void {
+        let token = UUID()
+        mcpControlPreparationHolds[token] = binding
+        return { [weak self] in self?.mcpControlPreparationHolds.removeValue(forKey: token) }
+    }
 
     /// A scoped eligibility fence, not link authority. Independent ownership transitions cannot
     /// release each other's hold, and a rebound endpoint still releases its captured session.
@@ -1848,6 +1857,17 @@ final class AgentTabSession: ObservableObject {
             if parentSessionID != nil { oversight.overseerActivation = nil }
             if (oldValue == nil) != (parentSessionID == nil) { AgentSessionLinkCandidateReadinessSignal.didChange() }
         }
+    }
+
+    var ownedSubagentOf: UUID?
+
+    var blocksOwnedSubagentCleanup: Bool {
+        let isPreparingMCPControl = currentRestorationBindingToken.map { mcpControlPreparationHolds.values.contains($0) } == true
+        return isPreparingMCPControl || runState.isActive || activeRunOwnership != nil || mcpFollowUpRunPending || isComposerSubmissionInFlight
+            || pendingSupersedingTurnCompletions > 0 || hasBindingBlockingInteraction
+            || !codexFallbackQueue.isEmpty || codexFallbackDispatchInFlight != nil
+            || !pendingInstructions.isEmpty || !pendingClaudeSteeringInstructions.isEmpty
+            || !pendingACPSteeringInstructions.isEmpty || isSettlingACPBackgroundCompaction
     }
 
     var createdByOverseerSessionID: UUID? {

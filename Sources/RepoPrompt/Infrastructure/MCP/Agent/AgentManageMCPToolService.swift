@@ -12,6 +12,10 @@ struct AgentManageMCPToolService {
 
     static let maxCleanupSessionIDs = 256
 
+    #if DEBUG
+        @TaskLocal static var beforeArchiveHeaderReadForTesting: (@MainActor @Sendable (UUID) async throws -> Void)?
+    #endif
+
     struct CleanupDependencies {
         let loadPersistedMetadata: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> AgentSessionMeta?
         let loadPersistedSession: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> AgentSession?
@@ -195,6 +199,8 @@ struct AgentManageMCPToolService {
             return try await executeStopSession(args: args)
         case "cleanup_sessions":
             return try await executeCleanupSessions(args: args)
+        case "cleanup_subagents":
+            return try await executeCleanupSubagents(args: args, dispatchedAt: ContinuousClock().now)
         case "list_pinned_sessions":
             return try await executeListPinnedSessions()
         case "set_session_pin":
@@ -204,6 +210,356 @@ struct AgentManageMCPToolService {
         default:
             throw MCPError.invalidParams("Unsupported agent_manage op '\(op)'. Use list_agents, list_sessions, get_log, extract_handoff, create_session, resume_session, stop_session, cleanup_sessions, list_pinned_sessions, set_session_pin, reorder_pinned_sessions, or list_workflows.")
         }
+    }
+
+    private struct OwnedSubagentCarrier: Equatable {
+        let windowID: Int
+        let tabID: UUID
+        let stashID: UUID?
+        let lifecycle: AgentSessionLifecycleAuthority.Identity?
+    }
+
+    private static func cleanupRunIsActive(sessionID: UUID) async -> Bool {
+        guard let registration = await AgentRunSessionStore.currentRegistration(for: sessionID) else { return false }
+        guard let snapshot = await AgentRunSessionStore.snapshot(for: registration) else { return true }
+        return !snapshot.status.isTerminal || snapshot.interaction != nil
+    }
+
+    private static func writerBlocksCleanup(_ writer: AgentSessionRuntimeStore.Writer?) -> Bool {
+        guard let writer else { return false }
+        // A dedicated host still owns its control and workspace resources after its run ends.
+        // The window cleanup path cannot settle that owner; wait for its normal drain or handoff.
+        return writer.session.blocksOwnedSubagentCleanup
+            || writer.session.selfCompactState.blocksOverseerDelivery
+            || writer.scope.linkExecution?.hasPendingSelfCompactEffects(for: writer.session) == true
+            || writer.scope.executableHost?.workspaceActivation?.retainedCarrierSessionID == writer.identity.sessionID
+    }
+
+    private static func cleanupTabHasActiveWork(_ carrier: OwnedSubagentCarrier?, windows: [WindowState]) -> Bool {
+        guard let carrier, let window = windows.first(where: { $0.windowID == carrier.windowID }) else { return false }
+        return window.contextBuilderAgentViewModel.hasActiveWork(forTabID: carrier.tabID)
+            || window.oracleViewModel.hasActiveWork(forTabID: carrier.tabID)
+    }
+
+    private static func cleanupLocallyActive(
+        _ id: UUID, workspaceID: UUID, carrier: OwnedSubagentCarrier?, windows: [WindowState]
+    ) -> Bool {
+        !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id)
+            || writerBlocksCleanup(try? cleanupWriter(id, workspaceID: workspaceID))
+            || cleanupTabHasActiveWork(carrier, windows: windows)
+    }
+
+    private static func cleanupWriter(
+        _ id: UUID, workspaceID: UUID
+    ) throws -> AgentSessionRuntimeStore.Writer? {
+        let store = AgentSessionRuntimeStore.shared
+        guard !store.hasRetiringWriter(sessionID: id) else { throw AgentSessionDestructiveCommitRefused() }
+        switch store.resolveWriter(workspaceID: workspaceID, sessionID: id) {
+        case let .unique(writer): return writer
+        case .unavailable(.absent): return nil
+        case .conflicting, .unavailable: throw AgentSessionDestructiveCommitRefused()
+        }
+    }
+
+    private static func cleanupCarrier(
+        _ id: UUID, in census: AgentSessionCarrierResolver.Snapshot, workspaceID: UUID
+    ) throws -> OwnedSubagentCarrier? {
+        guard !census.ambiguousSessionIDs.contains(id), !census.replicatedSessionIDs.contains(id),
+              !census.placementConflictSessionIDs.contains(id),
+              census.affectedWorkspaceIDs(for: id).allSatisfy({ $0 == workspaceID })
+        else { throw AgentSessionDestructiveCommitRefused() }
+        guard let location = census.uniqueLocations[id] else { return nil }
+        guard location.workspaceID == workspaceID, location.tab.activeAgentSessionID == id else {
+            throw AgentSessionDestructiveCommitRefused()
+        }
+        return OwnedSubagentCarrier(
+            windowID: location.window.windowID, tabID: location.tab.id, stashID: location.stashedTabID,
+            lifecycle: location.window.agentModeViewModel.agentSessionLifecycleIdentity(tabID: location.tab.id, expectedSessionID: id)
+        )
+    }
+
+    private func executeCleanupSubagents(args: [String: Value], dispatchedAt: ContinuousClock.Instant) async throws -> Value {
+        guard Set(args.keys).isSubset(of: ["op", "action", "limit"]),
+              let action = args["action"]?.stringValue, action == "delete" || action == "archive",
+              args["limit"] == nil || args["limit"]?.intValue != nil,
+              (1 ... Self.maxCleanupSessionIDs).contains(args["limit"]?.intValue ?? 100)
+        else { throw MCPError.invalidParams("cleanup_subagents requires action delete or archive and accepts only limit 1–256.") }
+        let limit = args["limit"]?.intValue ?? 100
+        let clock = ContinuousClock()
+        let deadline = dispatchedAt.advanced(by: .seconds(20))
+        let metadata = await captureRequestMetadata()
+        let window = try requireTargetWindow()
+        guard case let .agentSession(ownerID) = await operationCaller(metadata: metadata, targetWindow: window),
+              let sourceTabID = await resolveSpawnSourceTabID(metadata),
+              let workspace = window.workspaceManager.activeWorkspace, !window.isClosing,
+              let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID),
+              endpoint.sessionID == ownerID, endpoint.workspaceID == workspace.id
+        else { throw MCPError.invalidParams("cleanup_subagents requires an active routed Agent Mode session.") }
+        let workspaceID = workspace.id
+        let data = AgentSessionDataService.shared
+        let ids = try await data.ownedSubagentCensus(ownerID: ownerID, workspace: workspace, checkBudget: {
+            try Task.checkCancellation()
+            guard clock.now < deadline else { throw MCPError.internalError("cleanup_subagents census did not complete before the deadline.") }
+        })
+        let visibleWindows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing }
+        let census = AgentSessionCarrierResolver.capture(windows: visibleWindows, sessionIDs: Set(ids))
+        var carriers: [UUID: OwnedSubagentCarrier] = [:]
+        var writers: [UUID: AgentSessionRuntimeStore.WriterIdentity] = [:]
+        var actionable: [UUID] = []
+        var refused = Set<UUID>()
+        var active = 0
+        var stashed = 0
+        var noTab = 0
+        for id in ids {
+            try Task.checkCancellation()
+            guard clock.now < deadline else {
+                throw MCPError.internalError("cleanup_subagents census did not complete before the deadline.")
+            }
+            let registered = await Self.cleanupRunIsActive(sessionID: id)
+            try Task.checkCancellation()
+            if registered || !OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(id) {
+                active += 1
+                continue
+            }
+            do {
+                let writer = try Self.cleanupWriter(id, workspaceID: workspaceID)
+                if Self.writerBlocksCleanup(writer) {
+                    active += 1
+                    continue
+                }
+                let carrier = try Self.cleanupCarrier(id, in: census, workspaceID: workspaceID)
+                if Self.cleanupTabHasActiveWork(carrier, windows: visibleWindows) {
+                    active += 1
+                    continue
+                }
+                carriers[id] = carrier
+                writers[id] = writer?.identity
+                if action == "archive", carrier == nil { noTab += 1 }
+                else if action == "archive", carrier?.stashID != nil { stashed += 1 }
+                else { actionable.append(id) }
+            } catch {
+                refused.insert(id)
+                actionable.append(id)
+            }
+        }
+        let frozenCarriers = carriers
+        let frozenWriters = writers
+        let callerBindingIsCurrent: @MainActor @Sendable () -> Bool = {
+            !window.isClosing && window.workspaceManager.activeWorkspaceID == workspaceID
+                && window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: sourceTabID) == endpoint
+        }
+        let authority: @MainActor @Sendable () async -> Bool = {
+            guard !Task.isCancelled, clock.now < deadline,
+                  callerBindingIsCurrent(),
+                  await resolveSpawnSourceTabID(metadata) == sourceTabID,
+                  case let .agentSession(current) = await operationCaller(metadata: metadata, targetWindow: window), current == ownerID
+            else { return false }
+            return callerBindingIsCurrent() && clock.now < deadline
+        }
+        let liveProof: @MainActor @Sendable (Set<UUID>) -> Bool = { targets in
+            let windows = WindowStatesManager.shared.allWindows.filter { !$0.isClosing }
+            let current = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: targets)
+            for id in targets {
+                do {
+                    let writer = try Self.cleanupWriter(id, workspaceID: workspaceID)
+                    guard writer?.identity == frozenWriters[id], !Self.writerBlocksCleanup(writer),
+                          try Self.cleanupCarrier(id, in: current, workspaceID: workspaceID) == frozenCarriers[id]
+                    else { return false }
+                } catch { return false }
+            }
+            return true
+        }
+        let proposed = Array(actionable.prefix(limit))
+        let eligible = Array(proposed.prefix { !refused.contains($0) })
+        var failed = Set<UUID>()
+        var deleted = 0
+        var archived = 0
+        var attempted = 0
+        var stoppedEarly = clock.now >= deadline || Task.isCancelled
+        if !stoppedEarly, action == "delete" {
+            // Keep the admitted physical owners even if unlink's commit observer closes one.
+            let runtimeOwners = WindowStatesManager.shared.allWindows
+            let physicalOwners = Set(visibleWindows.map(ObjectIdentifier.init))
+            let workspaceFileURL = workspace.isEphemeral ? nil : window.workspaceManager.workspaceFileURL(for: workspace)
+            let result = try await data.deleteOwnedSubagents(
+                eligible, ownerID: ownerID, workspace: workspace, deadline: deadline,
+                commitIsCurrent: { id in
+                    if Self.cleanupLocallyActive(id, workspaceID: workspaceID, carrier: frozenCarriers[id], windows: visibleWindows) {
+                        throw AgentSessionDataService.OwnedSubagentBecameActive()
+                    }
+                    return callerBindingIsCurrent() && liveProof([id])
+                },
+                canUnlink: { id in
+                    if await Self.cleanupRunIsActive(sessionID: id) { throw AgentSessionDataService.OwnedSubagentBecameActive() }
+                    return await authority()
+                }
+            )
+            let committed = Set(result.deleted)
+            deleted = committed.count
+            active += result.skippedActive
+            attempted = deleted + result.skippedActive
+            if let id = result.failedSessionID { failed.insert(id)
+                attempted += 1
+            }
+            stoppedEarly = result.stoppedEarly
+            if result.indexWriteFailed { failed.formUnion(committed) }
+            if !committed.isEmpty {
+                let expectedTabIDs = frozenCarriers.mapValues(\.tabID)
+                let connectionID = metadata.connectionID
+                let deletedIDs = result.deleted
+                // An unlink is irreversible. Finish its settlement independently of request
+                // cancellation and recover the exact carrier in the canonical journal if needed.
+                let unsettled = await Task { @MainActor in
+                    var referenceFailures = committed
+                    var runtimeFailures = Set<UUID>()
+                    let requiredByWindow = Dictionary(grouping: committed) {
+                        frozenCarriers[$0]?.windowID ?? window.windowID
+                    }.mapValues(Set.init)
+                    var seen = Set<ObjectIdentifier>()
+                    for owner in runtimeOwners where seen.insert(ObjectIdentifier(owner.agentModeViewModel)).inserted {
+                        let required = requiredByWindow[owner.windowID] ?? []
+                        let verifyWorkspace = physicalOwners.contains(ObjectIdentifier(owner)) && !owner.isClosing
+                        let unsettled = await owner.agentModeViewModel.finalizeOwnedSubagentDeletions(
+                            committed, workspaceID: workspaceID, workspaceReferenceIDs: verifyWorkspace ? required : [],
+                            expectedTabIDs: expectedTabIDs
+                        )
+                        runtimeFailures.formUnion(unsettled.runtime)
+                        if verifyWorkspace, !owner.isClosing, WindowStatesManager.shared.allWindows.contains(where: { $0 === owner }) {
+                            referenceFailures.subtract(required.subtracting(unsettled.references))
+                        }
+                    }
+                    if let workspaceFileURL, !referenceFailures.isEmpty {
+                        referenceFailures = await window.workspaceManager.settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+                            referenceFailures, expectedTabIDs: expectedTabIDs, workspaceID: workspaceID,
+                            fileURL: workspaceFileURL, connectionID: connectionID
+                        )
+                    }
+                    // Registration is process-owned; the view models own local bindings.
+                    for id in deletedIDs {
+                        if let registration = await AgentRunSessionStore.currentRegistration(for: id) {
+                            await AgentRunSessionStore.cleanup(registration: registration)
+                        }
+                    }
+                    return runtimeFailures.union(referenceFailures)
+                }.value
+                failed.formUnion(unsettled)
+            }
+        } else if !stoppedEarly {
+            var verified: [UUID] = []
+            var deferredHeaderFailure: UUID?
+            for id in eligible {
+                guard clock.now < deadline, !Task.isCancelled else { stoppedEarly = true
+                    break
+                }
+                do {
+                    #if DEBUG
+                        try await Self.beforeArchiveHeaderReadForTesting?(id)
+                    #endif
+                    let header = try await data.ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace)
+                    try Task.checkCancellation()
+                    guard clock.now < deadline, header != nil else { throw AgentSessionDestructiveCommitRefused() }
+                    verified.append(id)
+                } catch {
+                    if error is CancellationError || clock.now >= deadline || Task.isCancelled {
+                        stoppedEarly = true
+                    } else {
+                        // Charge a read refusal only if the verified prefix settles first.
+                        deferredHeaderFailure = id
+                    }
+                    break
+                }
+            }
+            let organizer = OpenWindowsAgentSessionOrganizer()
+            // The first UUID in each group determines order; one stash/save per carrier.
+            let groups = Dictionary(grouping: verified, by: { frozenCarriers[$0]?.windowID })
+            var admittedWindows = Set<Int>()
+            archiveWindows: for first in verified where !stoppedEarly {
+                guard let windowID = frozenCarriers[first]?.windowID, admittedWindows.insert(windowID).inserted else { continue }
+                guard await authority() else {
+                    stoppedEarly = clock.now >= deadline || Task.isCancelled
+                    if !stoppedEarly { failed.insert(first)
+                        attempted += 1
+                    }
+                    break
+                }
+                guard let carrier = frozenCarriers[first], let carrierWindow = visibleWindows.first(where: { $0.windowID == carrier.windowID }) else {
+                    failed.insert(first)
+                    attempted += 1
+                    break
+                }
+                var pending = Set(groups[windowID] ?? [])
+                while !pending.isEmpty {
+                    let group = pending
+                    var becameActive = Set<UUID>()
+                    let outcome = await organizer.archiveOwnedSubagents(
+                        group, in: carrierWindow, workspaceID: workspaceID,
+                        validateBeforeRequiredSave: {
+                            for id in group {
+                                guard clock.now < deadline, !Task.isCancelled else { return false }
+                                if await Self.cleanupRunIsActive(sessionID: id) {
+                                    becameActive.insert(id)
+                                    return false
+                                }
+                                guard await (try? data.ownedSubagentHeader(sessionID: id, ownerID: ownerID, workspace: workspace)) != nil
+                                else { return false }
+                            }
+                            return await authority()
+                        },
+                        isAuthorized: {
+                            guard clock.now < deadline, !Task.isCancelled, callerBindingIsCurrent() else { return false }
+                            becameActive.formUnion(group.filter {
+                                Self.cleanupLocallyActive($0, workspaceID: workspaceID, carrier: frozenCarriers[$0], windows: visibleWindows)
+                            })
+                            return becameActive.isEmpty
+                                && group.allSatisfy { !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: $0) }
+                                && liveProof(group)
+                        }
+                    )
+                    if outcome.archived.isEmpty, outcome.failures.isEmpty {
+                        if clock.now >= deadline || Task.isCancelled {
+                            stoppedEarly = true
+                            break archiveWindows
+                        }
+                        // No stash committed. Remove the busy rows and retry only their idle peers.
+                        if !becameActive.isEmpty {
+                            active += becameActive.count
+                            attempted += becameActive.count
+                            pending.subtract(becameActive)
+                            continue
+                        }
+                    }
+                    archived += outcome.archived.count
+                    attempted += group.count
+                    let unresolved = group.subtracting(outcome.archived)
+                    failed.formUnion(unresolved)
+                    if !unresolved.isEmpty { break archiveWindows }
+                    break
+                }
+            }
+            if let id = deferredHeaderFailure, failed.isEmpty, attempted == verified.count {
+                if clock.now >= deadline || Task.isCancelled {
+                    stoppedEarly = true
+                } else if !stoppedEarly {
+                    failed.insert(id)
+                    attempted += 1
+                }
+            }
+        }
+        if !stoppedEarly, failed.isEmpty, attempted == eligible.count, let id = proposed.dropFirst(eligible.count).first {
+            if clock.now >= deadline || Task.isCancelled {
+                stoppedEarly = true
+            } else {
+                failed.insert(id)
+                attempted += 1
+            }
+        }
+        var receipt: [String: Value] = [
+            "deleted_count": .int(deleted), "archived_count": .int(archived), "skipped_active_count": .int(active),
+            "already_archived_count": .int(stashed), "no_tab_count": .int(noTab), "failed_count": .int(failed.count),
+            "remaining_count": .int(actionable.count - attempted)
+        ]
+        if stoppedEarly { receipt["stopped_early"] = .bool(true) }
+        return .object(receipt)
     }
 
     private func executeListAgents(args: [String: Value]) async throws -> Value {

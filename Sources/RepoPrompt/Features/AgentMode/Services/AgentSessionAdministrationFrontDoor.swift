@@ -695,9 +695,13 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
                     .filter { visibility.isVisible($0, in: full) }
                     .map(\.sessionID)
             ))
+            let loadedCandidates = snapshot.records.values.filter(\.isLoaded)
             if filter.requiresOrganizationState || filter.query != nil {
-                guard full.unresolvedSessionCount == 0,
-                      snapshot.records.values.allSatisfy(\.organizationStateIsKnown)
+                // Archive can only write loaded carriers. Saved-only rows still contribute ancestry.
+                let organizationStateIsKnown = request.operation == .adminArchive
+                    ? loadedCandidates.allSatisfy(\.organizationStateIsKnown)
+                    : snapshot.records.values.allSatisfy(\.organizationStateIsKnown)
+                guard full.unresolvedSessionCount == 0, organizationStateIsKnown
                 else {
                     // History rows do not contain sidebar state. Treating their defaults as
                     // unpinned/unarchived/ungrouped would produce a false empty or partial batch.
@@ -714,8 +718,7 @@ final class AgentSessionAdministrationFrontDoor: AgentSessionAdministrationServi
             // One fresh synchronous region after the read/authority fence. The census cannot
             // escape or span a suspension; handlers still re-prove live membership at each write.
             let matches = projector.withSynchronousCensus { census in
-                snapshot.records.values
-                    .filter(\.isLoaded)
+                loadedCandidates
                     .filter { filter.matchesStructured($0, in: snapshot, now: now) }
                     .filter { AgentSessionInventoryRendering.matchesQuery(filter.query, record: $0) }
                     .filter { !(excludeCaller && $0.sessionID == callerSessionID) }

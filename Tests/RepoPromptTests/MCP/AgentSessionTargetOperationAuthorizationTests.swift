@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MCP
 import RepoPromptAIContracts
@@ -689,6 +690,990 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
 
     // MARK: - Helpers
 
+    func testCleanupSubagentsOnlyDeletesExplicitlyOwnedSavedRowsRegardlessOfFullAccess() async throws {
+        let previous = OverseerGlobalAutoApprove.isEnabled
+        defer { OverseerGlobalAutoApprove.isEnabled = previous }
+        for fullAccess in [false, true] {
+            OverseerGlobalAutoApprove.isEnabled = { fullAccess }
+            let window = try await makeWindow()
+            defer { WindowStatesManager.shared.unregisterWindowState(window) }
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let parent = UUID(), owned = UUID(), legacy = UUID(), unrelated = UUID()
+            let parentTabID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+            let parentRuntime = window.agentModeViewModel.session(for: parentTabID)
+            _ = try XCTUnwrap(window.agentModeViewModel.test_installPersistentSessionBinding(
+                sessionID: parent, on: parentRuntime, updateWorkspaceMetadata: true
+            ))
+            var urls: [UUID: URL] = [:]
+            for (id, owner) in [(parent, parent), (owned, parent), (legacy, nil), (unrelated, UUID())] as [(UUID, UUID?)] {
+                let session = AgentSession(
+                    id: id, workspaceID: workspace.id, name: "Cleanup fixture", itemCount: 0,
+                    parentSessionID: parent, ownedSubagentOf: owner, isMCPOriginated: true
+                )
+                urls[id] = try await AgentSessionDataService.shared.saveAgentSession(session, for: workspace)
+            }
+            let service = makeManageService(window: window, callerSessionID: parent, sourceTabID: parentTabID)
+            let archived = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
+            XCTAssertEqual(archived.objectValue?["no_tab_count"], .int(1))
+            XCTAssertEqual(archived.objectValue?["archived_count"], .int(0))
+            let clock = ContinuousClock()
+            let dispatched = clock.now
+            let deleted = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete"), "limit": .int(1)])
+            XCTAssertLessThan(dispatched.duration(to: clock.now), .seconds(25), "Healthy no-tab cleanup must return with watchdog margin")
+            XCTAssertEqual(deleted.objectValue?["deleted_count"], .int(1))
+            XCTAssertEqual(deleted.objectValue?["failed_count"], .int(0))
+            XCTAssertEqual(deleted.objectValue?["remaining_count"], .int(0))
+            for (id, url) in urls {
+                XCTAssertEqual(FileManager.default.fileExists(atPath: url.path), id != owned)
+            }
+        }
+    }
+
+    func testCleanupSubagentsLoadedTabFencesCompetingStartAndSkipsProviderCleanup() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let parentTabID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+        let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
+        let childTab = try XCTUnwrap(created)
+        let parent = UUID(), child = UUID()
+        let vm = window.agentModeViewModel
+        let parentRuntime = vm.session(for: parentTabID)
+        let childRuntime = vm.session(for: childTab.id)
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: parent, on: parentRuntime, updateWorkspaceMetadata: true))
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: child, on: childRuntime, updateWorkspaceMetadata: true))
+        let handle = ProviderConversationCleanupHandle(provider: AgentProviderKind.codexExec.rawValue, conversationID: UUID().uuidString)
+        childRuntime.providerCleanupHandle = handle
+        vm.test_setPersistedProviderConversationCleaner { _, _ in
+            XCTFail("Owned subagent deletion must not invoke provider conversation cleanup")
+            return .failed(message: "Unexpected conversation cleanup")
+        }
+        let saved = AgentSession(
+            id: child, workspaceID: workspace.id, composeTabID: childTab.id,
+            name: "Loaded Codex child", itemCount: 0, agentKind: AgentProviderKind.codexExec.rawValue,
+            providerCleanupHandle: handle, parentSessionID: parent, ownedSubagentOf: parent, isMCPOriginated: true
+        )
+        let url = try await AgentSessionDataService.shared.saveAgentSession(saved, for: workspace)
+        let service = makeManageService(window: window, callerSessionID: parent, sourceTabID: parentTabID)
+        let fence: @Sendable () async -> Bool = { @MainActor in
+            XCTAssertTrue(AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: child))
+            let start = await vm.startAgentRun(tabID: childTab.id, initialMessage: "Must not start")
+            XCTAssertNil(start)
+            XCTAssertNil(childRuntime.activeRunOwnership)
+            XCTAssertNil(childRuntime.codexController)
+            return true
+        }
+        let clock = ContinuousClock()
+        let dispatched = clock.now
+        let result = try await AgentSessionDataService.destructiveCommitFence.withValue(fence) {
+            try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+        }
+        XCTAssertLessThan(dispatched.duration(to: clock.now), .seconds(25))
+        XCTAssertEqual(result.objectValue?["deleted_count"], .int(1))
+        XCTAssertEqual(result.objectValue?["failed_count"], .int(0))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(vm.sessions[childTab.id] === childRuntime)
+        XCTAssertNil(window.workspaceManager.activeAgentSessionID(forTabID: childTab.id, inWorkspaceID: workspace.id))
+    }
+
+    func testCleanupSubagentsLoadedBatchRetiresRetainedControllersWithinAdmissionBudget() async throws {
+        try await assertCleanupSubagentsRetiresLoadedControllersConcurrently(archive: false)
+    }
+
+    func testCleanupSubagentsLoadedArchiveRetiresRetainedControllersConcurrently() async throws {
+        try await assertCleanupSubagentsRetiresLoadedControllersConcurrently(archive: true)
+    }
+
+    private func assertCleanupSubagentsRetiresLoadedControllersConcurrently(archive: Bool) async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let parentTab = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+        let vm = window.agentModeViewModel
+        let ownerID = UUID()
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(
+            sessionID: ownerID, on: vm.session(for: parentTab), updateWorkspaceMetadata: true
+        ))
+        let recorder = LifecycleRecorder()
+        let count = 16
+        var childIDs = Set<UUID>()
+        var files: [URL] = []
+        for _ in 0 ..< count {
+            let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
+            let tabID = try XCTUnwrap(created?.id)
+            let id = UUID()
+            let runtime = vm.session(for: tabID)
+            _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: id, on: runtime, updateWorkspaceMetadata: true))
+            runtime.recordRestorationAuthoritative(.persistedPayloadApplied)
+            runtime.markCurrentBindingHydrated()
+            runtime.codexController = LifecycleNoopCodexController(recorder: recorder, shutdownDelay: .milliseconds(40))
+            let session = AgentSession(
+                id: id, workspaceID: workspace.id, composeTabID: tabID, name: "Retained controller",
+                itemCount: 0, parentSessionID: ownerID, ownedSubagentOf: ownerID, isMCPOriginated: true
+            )
+            let file = try await AgentSessionDataService.shared.saveAgentSession(session, for: workspace)
+            files.append(file)
+            childIDs.insert(id)
+        }
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: parentTab)
+        let start = ContinuousClock().now
+        let action = archive ? "archive" : "delete"
+        let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string(action)])
+        XCTAssertLessThan(start.duration(to: ContinuousClock().now), .seconds(20))
+        XCTAssertEqual(receipt.objectValue?[archive ? "archived_count" : "deleted_count"], .int(count))
+        XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0))
+        XCTAssertEqual(receipt.objectValue?["remaining_count"], .int(0))
+        let events = recorder.events
+        XCTAssertEqual(events.count(where: { $0 == "codex:shutdown-start" }), count)
+        XCTAssertEqual(events.count(where: { $0 == "codex:shutdown" }), count)
+        XCTAssertGreaterThan(try XCTUnwrap(events.firstIndex(of: "codex:shutdown")), 1, "Delayed controller shutdowns must overlap")
+        for file in files {
+            XCTAssertEqual(FileManager.default.fileExists(atPath: file.path), archive)
+        }
+        if archive {
+            let current = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            XCTAssertEqual(Set(current.stashedTabs.compactMap(\.tab.activeAgentSessionID)), childIDs)
+            XCTAssertTrue(Set(current.composeTabs.compactMap(\.activeAgentSessionID)).isDisjoint(with: childIDs))
+        }
+    }
+
+    func testCleanupSubagentsArchivePreservesChildWithMCPControlActivationInFlight() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        let archiveSave = TestReleaseFence(name: "owned subagent archive required save")
+        let controlPublication = TestReleaseFence(name: "child MCP control publication")
+        vm.test_setAgentSessionSaver { payload, workspace, count in
+            if payload.id == childID { await archiveSave.enterAndWait() }
+            return try await AgentSessionDataService.shared.saveAgentSession(
+                payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+            )
+        }
+        vm.test_afterMCPControlRegistration = { _ in await controlPublication.enterAndWait() }
+        defer { vm.test_afterMCPControlRegistration = nil }
+        child.isDirty = true
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let archive = Task { @MainActor in
+            try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
+        }
+        guard await archiveSave.waitUntilEntered() else {
+            archive.cancel()
+            archiveSave.release()
+            _ = await archive.result
+            return
+        }
+
+        let activation = Task { @MainActor in
+            try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
+        }
+        guard await controlPublication.waitUntilEntered() else {
+            archive.cancel()
+            activation.cancel()
+            archiveSave.release()
+            controlPublication.release()
+            _ = await archive.result
+            _ = await activation.result
+            return
+        }
+        archiveSave.release()
+        let receipt = await archive.result
+        XCTAssertNil(child.mcpControlContext, "The competing registration is established but unpublished")
+        controlPublication.release()
+        let context = try await activation.value
+        _ = await vm.mcpDeactivateOwnedControlContext(sessionID: childID, expectedContext: context)
+        await AgentRunSessionStore.cleanup(registration: context.registration)
+
+        let result = try receipt.get().objectValue
+        XCTAssertEqual(result?["archived_count"], .int(0))
+        XCTAssertEqual(result?["skipped_active_count"], .int(1))
+        XCTAssertEqual(window.workspaceManager.activeAgentSessionID(forTabID: child.tabID, inWorkspaceID: workspace.id), childID)
+        XCTAssertTrue(vm.sessions[child.tabID] === child)
+    }
+
+    func testCleanupSubagentsArchiveReleasesMCPControlAndRestoresUserAutoEditPreference() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        let approvalScope = vm.applyEditsScope(for: child.tabID)
+        await vm.applyEditsApprovalStore.setAutoEditEnabled(false, for: approvalScope, updateGlobalDefault: false)
+        let context = try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
+        addTeardownBlock { @MainActor in
+            _ = await vm.mcpDeactivateOwnedControlContext(sessionID: childID, expectedContext: context)
+            await AgentRunSessionStore.cleanup(registration: context.registration)
+        }
+        XCTAssertFalse(context.autoEditEnabledBeforeOverride)
+        XCTAssertTrue(child.autoEditEnabled)
+        XCTAssertTrue(vm.isMCPControlled(tabID: child.tabID))
+        let forced = await vm.applyEditsApprovalStore.autoEditEnabled(for: approvalScope)
+        XCTAssertTrue(forced)
+        try await AsyncTestWait.waitUntil("idle MCP control publishes a terminal snapshot") {
+            await AgentRunSessionStore.snapshot(for: context.registration)?.status.isTerminal == true
+        }
+        child.isDirty = true // Exercise the required archive save while the MCP override is active.
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
+        XCTAssertEqual(receipt.objectValue?["archived_count"], .int(1))
+        XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0))
+        XCTAssertNil(child.mcpControlContext)
+        let retained = await AgentRunSessionStore.currentRegistration(for: childID)
+        XCTAssertNil(retained)
+        let saved = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
+        XCTAssertFalse(try XCTUnwrap(saved).autoEditEnabled)
+        let restoredTab = await window.promptManager.restoreStashedComposeTab(containingTabID: child.tabID)
+        XCTAssertEqual(restoredTab?.id, child.tabID)
+        let restored = await vm.ensureSessionReady(tabID: child.tabID)
+        XCTAssertFalse(restored === child)
+        XCTAssertNil(restored.mcpControlContext)
+        XCTAssertFalse(vm.isMCPControlled(tabID: restored.tabID))
+        XCTAssertFalse(restored.autoEditEnabled)
+        try await AsyncTestWait.waitUntil("the restored tab seeds the user approval preference") {
+            await !vm.applyEditsApprovalStore.autoEditEnabled(for: approvalScope)
+        }
+    }
+
+    func testCleanupSubagentsSkipsOracleBusyChildAndDeletesLaterIdleChild() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window, childID: ids[0])
+        let idle = AgentSession(id: ids[1], workspaceID: workspace.id, ownedSubagentOf: ownerID)
+        let idleFile = try await AgentSessionDataService.shared.saveAgentSession(idle, for: workspace)
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let binding = try XCTUnwrap(child.persistentSessionBindingIdentity)
+        let backgroundOwner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspace.id, binding: binding)
+        let preparing = TestReleaseFence(name: "owned child's Oracle background preparation")
+        let startup = Task {
+            try await registry.start(owner: backgroundOwner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
+                await preparing.enterAndWait()
+                XCTAssertFalse(job.isCancellationRequested, "Archive must not cancel the independent Oracle invocation")
+                throw CancellationError()
+            }
+        }
+        defer { preparing.release() }
+        addTeardownBlock { @MainActor in
+            _ = await startup.result
+            try? registry.remove(backgroundOwner)
+        }
+        guard await preparing.waitUntilEntered() else { return }
+        XCTAssertFalse(registry.isIdleForDeletion(childID))
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let args: [String: Value] = ["op": .string("cleanup_subagents"), "action": .string("archive")]
+        let skipped = try await service.execute(args: args)
+        XCTAssertEqual(skipped.objectValue?["archived_count"], .int(0))
+        XCTAssertEqual(skipped.objectValue?["skipped_active_count"], .int(1))
+        XCTAssertEqual(skipped.objectValue?["failed_count"], .int(0))
+        XCTAssertTrue(registry.hasLiveOwner(backgroundOwner))
+        XCTAssertEqual(window.workspaceManager.activeAgentSessionID(forTabID: child.tabID, inWorkspaceID: workspace.id), childID)
+        XCTAssertTrue(window.workspaceManager.activeWorkspace?.stashedTabs.isEmpty == true)
+        let deleted = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+        XCTAssertEqual(deleted.objectValue?["deleted_count"], .int(1))
+        XCTAssertEqual(deleted.objectValue?["skipped_active_count"], .int(1))
+        XCTAssertEqual(deleted.objectValue?["failed_count"], .int(0))
+        XCTAssertEqual(deleted.objectValue?["remaining_count"], .int(0))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: idleFile.path))
+        XCTAssertTrue(registry.hasLiveOwner(backgroundOwner))
+        preparing.release()
+        _ = await startup.result
+        XCTAssertTrue(registry.isIdleForDeletion(childID))
+        let archived = try await service.execute(args: args)
+        XCTAssertEqual(archived.objectValue?["archived_count"], .int(1))
+        XCTAssertEqual(archived.objectValue?["failed_count"], .int(0))
+    }
+
+    func testCleanupSubagentsSkipsWorkThatBecomesActiveAfterCensus() async throws {
+        for action in ["delete", "archive"] {
+            let window = try await makeWindow(waitForInitialization: true)
+            defer { WindowStatesManager.shared.unregisterWindowState(window) }
+            let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+            let (workspace, ownerID, ownerTab, busy, busyID) = try await makeLoadedOwnedSubagent(in: window, childID: ids[0])
+            let idle = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: ids[1])
+            let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+            let args: [String: Value] = ["op": .string("cleanup_subagents"), "action": .string(action)]
+            let receipt: Value
+            if action == "delete" {
+                let fence: @Sendable () async -> Bool = { @MainActor in
+                    if AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: busyID) { busy.runState = .running }
+                    return true
+                }
+                receipt = try await AgentSessionDataService.destructiveCommitFence.withValue(fence) { try await service.execute(args: args) }
+            } else {
+                receipt = try await AgentManageMCPToolService.$beforeArchiveHeaderReadForTesting.withValue({ id in
+                    if id == busyID { busy.runState = .running }
+                }) { try await service.execute(args: args) }
+            }
+            busy.runState = .idle
+            XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1), action)
+            XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0), action)
+            XCTAssertEqual(receipt.objectValue?["remaining_count"], .int(0), action)
+            XCTAssertEqual(receipt.objectValue?[action == "archive" ? "archived_count" : "deleted_count"], .int(1))
+            XCTAssertEqual(window.workspaceManager.activeAgentSessionID(forTabID: busy.tabID, inWorkspaceID: workspace.id), busyID)
+            XCTAssertNil(window.agentModeViewModel.sessions[idle.tabID])
+        }
+    }
+
+    func testCleanupSubagentsPreservesPostTerminalSelfCompaction() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        let context = try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
+        addTeardownBlock { @MainActor in
+            _ = await vm.mcpDeactivateOwnedControlContext(sessionID: childID, expectedContext: context)
+            await AgentRunSessionStore.cleanup(registration: context.registration)
+        }
+        try await AsyncTestWait.waitUntil("idle MCP control publishes a terminal snapshot") {
+            await AgentRunSessionStore.snapshot(for: context.registration)?.status.isTerminal == true
+        }
+        let compaction = AgentSelfCompactAttempt(idempotencyKey: "pending-compact", note: "Continue", phase: .compactDispatchPending)
+        child.selfCompactState = AgentSelfCompactState(active: compaction)
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        for action in ["archive", "delete"] {
+            let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string(action)])
+            XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1), action)
+            XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0), action)
+            XCTAssertEqual(child.selfCompactState.active?.id, compaction.id)
+        }
+
+        // Terminal publication can clear the state while an exact producer still owns effects.
+        let settlement = AsyncStream<Void>.makeStream()
+        let producer = Task {
+            var iterator = settlement.stream.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+        defer { settlement.continuation.finish() }
+        vm.linkExecutionRuntime.trackSelfCompactProducer(producer, for: child, requestID: compaction.id)
+        child.selfCompactState = AgentSelfCompactState()
+        let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+        XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(1))
+        XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(0))
+        XCTAssertEqual(window.workspaceManager.activeAgentSessionID(forTabID: child.tabID, inWorkspaceID: workspace.id), childID)
+    }
+
+    func testCleanupSubagentsArchivePreservesActiveContextBuilderAndOracleTabs() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, ownerTab, builderChild, builderChildID) = try await makeLoadedOwnedSubagent(in: window)
+        let oracleChild = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: UUID())
+        let idleChild = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: UUID())
+        let oracle = window.oracleViewModel
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+        let chat = await oracle.startNewChatSession(tabID: oracleChild.tabID, activateInUI: false, reuseBlankSession: false)
+        let chatID = try XCTUnwrap(chat)
+        let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream.stream) }
+        defer {
+            oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+            stream.continuation.finish()
+        }
+        let sent = await oracle.sendMessage("Keep this Oracle stream active", sessionID: chatID, overrideModel: .gpt54)
+        _ = try XCTUnwrap(sent)
+        try await AsyncTestWait.waitUntil("Oracle stream is active") { oracle.isSessionStreaming(chatID) }
+
+        let builder = window.contextBuilderAgentViewModel
+        let builderSession = ContextBuilderAgentViewModel.TabSession(tabID: builderChild.tabID)
+        let builderRun = ContextBuilderRunRecord(
+            runID: UUID(), tabID: builderChild.tabID, session: builderSession,
+            ownership: builderSession.beginRunAttempt(source: "owned-subagent-cleanup-test"),
+            origin: .ui, agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue,
+            continuation: nil
+        )
+        defer {
+            if !builderRun.isTerminal { builder.cancelRunForTesting(builderRun) }
+        }
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let receipt = try await AgentManageMCPToolService.$beforeArchiveHeaderReadForTesting.withValue({ id in
+            // The exact-tab activity fence must also run after the otherwise idle census.
+            if id == builderChildID { XCTAssertTrue(builder.registerRunRecordForTesting(builderRun, makeCurrent: true)) }
+        }) {
+            try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
+        }
+        XCTAssertEqual(receipt.objectValue?["archived_count"], .int(1))
+        XCTAssertEqual(receipt.objectValue?["skipped_active_count"], .int(2))
+        XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0))
+        XCTAssertFalse(builderRun.isTerminal)
+        XCTAssertTrue(oracle.isSessionStreaming(chatID))
+        XCTAssertTrue(window.agentModeViewModel.sessions[builderChild.tabID] === builderChild)
+        XCTAssertTrue(window.agentModeViewModel.sessions[oracleChild.tabID] === oracleChild)
+        XCTAssertNil(window.agentModeViewModel.sessions[idleChild.tabID])
+    }
+
+    func testRefusedExactArchiveLeavesPendingAutosaveIntact() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, _, _, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        var saved: [UUID] = []
+        vm.test_setAgentSessionSaver { session, _, _ in
+            saved.append(session.id)
+            return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
+        }
+        child.isDirty = true
+        vm.persistenceRuntime.scheduleSave(for: child)
+        let debounce = try XCTUnwrap(child.saveDebounceTask)
+        var proofChecks = 0
+        let result = await vm.persistenceRuntime.flushSaveRequired(for: child.tabID, workspaceID: workspace.id, operationIsCurrent: {
+            proofChecks += 1
+            return proofChecks <= 3 // Expire at storage revalidation, not initial write admission.
+        })
+        guard case .failure = result else { return XCTFail("The expired archive proof must refuse the required save") }
+        XCTAssertGreaterThanOrEqual(proofChecks, 4)
+        XCTAssertFalse(debounce.isCancelled)
+        await debounce.value
+        XCTAssertEqual(saved, [childID], "The ordinary autosave, not the refused archive, must still write")
+    }
+
+    func testCleanupSubagentsArchiveDoesNotChargeLaterHeaderRefusalBeforeEarlierFailure() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+        let (workspace, ownerID, ownerTab, first, firstID) = try await makeLoadedOwnedSubagent(in: window, childID: ids[0])
+        _ = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: ids[1])
+        first.isDirty = true
+        var saves: [UUID] = []
+        window.agentModeViewModel.test_setAgentSessionSaver { session, _, _ in
+            saves.append(session.id)
+            throw AgentSessionDestructiveCommitRefused()
+        }
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let receipt = try await AgentManageMCPToolService.$beforeArchiveHeaderReadForTesting.withValue({ id in
+            if id == ids[1] { throw AgentSessionDestructiveCommitRefused() }
+        }) {
+            try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
+        }
+        XCTAssertEqual(saves, [firstID])
+        XCTAssertEqual(receipt.objectValue?["archived_count"], .int(0))
+        XCTAssertEqual(receipt.objectValue?["failed_count"], .int(1))
+        XCTAssertEqual(receipt.objectValue?["remaining_count"], .int(1))
+    }
+
+    func testCleanupSubagentsArchiveHeaderCancellationLeavesCandidateUnattempted() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (_, ownerID, ownerTab, _, _) = try await makeLoadedOwnedSubagent(in: window)
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let receipt = try await AgentManageMCPToolService.$beforeArchiveHeaderReadForTesting.withValue({ _ in throw CancellationError() }) {
+            try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("archive")])
+        }
+        XCTAssertEqual(receipt.objectValue?["stopped_early"], .bool(true))
+        XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0))
+        XCTAssertEqual(receipt.objectValue?["archived_count"], .int(0))
+        XCTAssertEqual(receipt.objectValue?["remaining_count"], .int(1))
+    }
+
+    func testCleanupSubagentsDeleteDoesNotCarryMCPFlagIntoHumanSuccessor() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (_, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        let context = try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
+        addTeardownBlock { await AgentRunSessionStore.cleanup(registration: context.registration) }
+        try await AsyncTestWait.waitUntil("idle MCP control publishes a terminal snapshot") {
+            await AgentRunSessionStore.snapshot(for: context.registration)?.status.isTerminal == true
+        }
+        XCTAssertTrue(vm.isMCPControlled(tabID: child.tabID))
+        let successor = AgentTabSession(tabID: child.tabID)
+        vm.test_providerSwitchRetirement = { discarded in
+            XCTAssertTrue(discarded === child)
+            XCTAssertNil(vm.sessions[child.tabID])
+            vm.test_installLiveSession(successor)
+            XCTAssertFalse(vm.isMCPControlled(tabID: successor.tabID))
+        }
+        defer { vm.test_providerSwitchRetirement = nil }
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+        XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(1))
+        XCTAssertTrue(vm.sessions[child.tabID] === successor)
+        XCTAssertNil(successor.mcpControlContext)
+        XCTAssertFalse(vm.isMCPControlled(tabID: successor.tabID))
+    }
+
+    func testOwnedStashRejectsPersistenceConfirmationEvenWhenReadbackMatches() throws {
+        let id = UUID()
+        var outcome = AgentSessionArchiveOutcome()
+        outcome.recordOwnedStash(id, saveAccepted: false, matchesReadback: true, runtimeSettled: true)
+        XCTAssertTrue(outcome.archived.isEmpty)
+        let failure = try XCTUnwrap(outcome.failures[id])
+        XCTAssertEqual(failure.reason, "persistence_unconfirmed")
+        XCTAssertTrue(failure.localChanges)
+        XCTAssertFalse(failure.persistenceConfirmed)
+    }
+
+    private func makeLoadedOwnedSubagent(
+        in window: WindowState, childID: UUID = UUID()
+    ) async throws -> (WorkspaceModel, UUID, UUID, AgentTabSession, UUID) {
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let ownerTab = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+        let vm = window.agentModeViewModel
+        let ownerID = UUID()
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: ownerID, on: vm.session(for: ownerTab), updateWorkspaceMetadata: true))
+        let child = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: childID)
+        return (workspace, ownerID, ownerTab, child, childID)
+    }
+
+    private func addLoadedOwnedSubagent(in window: WindowState, workspace: WorkspaceModel, ownerID: UUID, childID: UUID) async throws -> AgentTabSession {
+        let vm = window.agentModeViewModel
+        let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
+        let tabID = try XCTUnwrap(created?.id)
+        let child = vm.session(for: tabID)
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: childID, on: child, updateWorkspaceMetadata: true))
+        child.hasLoadedPersistedState = true
+        child.recordRestorationAuthoritative(.persistedPayloadApplied)
+        child.markCurrentBindingHydrated()
+        child.ownedSubagentOf = ownerID
+        child.autoEditEnabled = false
+        _ = vm.session(for: tabID)
+        let payload = AgentSession(
+            id: childID, workspaceID: workspace.id, composeTabID: tabID, name: "Owned subagent",
+            itemCount: 0, autoEditEnabled: false, parentSessionID: ownerID, ownedSubagentOf: ownerID, isMCPOriginated: true
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
+        return child
+    }
+
+    func testCleanupSubagentsSettlesCanonicalCarrierAfterOwningWindowCloses() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("owned-subagent-settlement-\(UUID())", isDirectory: true)
+        let workspaceRoot = root.appendingPathComponent("workspaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "owned-subagent-settlement",
+            storageDirectory: root.appendingPathComponent("authority", isDirectory: true),
+            workspaceStorageDirectory: workspaceRoot,
+            eventDirectory: root.appendingPathComponent("events", isDirectory: true),
+            temporaryDirectory: root.appendingPathComponent("tmp", isDirectory: true),
+            externalReloadInterval: nil
+        ))
+        let previousStorage = UserDefaults.standard.string(forKey: "GlobalCustomStorageURL")
+        UserDefaults.standard.set(workspaceRoot.path, forKey: "GlobalCustomStorageURL")
+        addTeardownBlock { @MainActor in
+            _ = await runtime.shutdown()
+            if let previousStorage {
+                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+            }
+            try FileManager.default.removeItem(at: root)
+        }
+        try await runtime.start()
+
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        let window = WindowState(domainRuntime: runtime, automaticProviderModelDiscoveryEnabled: false)
+        WindowStatesManager.shared.registerWindowState(window)
+        GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        addTeardownBlock { @MainActor in
+            if !window.isClosing { WindowStatesManager.shared.unregisterWindowState(window) }
+            await window.tearDown()
+        }
+        let manager = window.workspaceManager
+        await manager.awaitInitialized()
+        let creation = try manager.createPersistentWorkspace(name: "Owned subagent settlement", repoPaths: [])
+        let created = try await creation.publishedWorkspace()
+        let switched = await manager.switchWorkspace(to: created, saveState: false)
+        XCTAssertTrue(switched.didSwitch)
+        let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: created.id)
+        XCTAssertTrue(adopted)
+        let (workspace, ownerID, ownerTab, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let save = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspace.id)
+        XCTAssertTrue(save.acceptedForLifecycleAdmission)
+        let before = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+        let previousModel = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(before).document.documentBytes)
+        XCTAssertEqual(previousModel.composeTabs.first(where: { $0.id == child.tabID })?.activeAgentSessionID, childID)
+
+        let registry = AgentSessionDeletionRegistry.shared
+        let original = registry.commitObserver
+        registry.commitObserver = { id, origin, removed in
+            if id == childID {
+                XCTAssertEqual(removed, true)
+                WindowStatesManager.shared.unregisterWindowState(window)
+            }
+            await original?(id, origin, removed)
+        }
+        defer { registry.commitObserver = original }
+        let service = makeManageService(window: window, callerSessionID: ownerID, sourceTabID: ownerTab)
+        let receipt = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+        XCTAssertTrue(window.isClosing)
+        XCTAssertEqual(receipt.objectValue?["deleted_count"], .int(1))
+        XCTAssertEqual(receipt.objectValue?["failed_count"], .int(0))
+        let after = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+        let readback = try JSONDecoder().decode(WorkspaceModel.self, from: XCTUnwrap(after).document.documentBytes)
+        let retainedTab = try XCTUnwrap(readback.composeTabs.first { $0.id == child.tabID })
+        XCTAssertNil(retainedTab.activeAgentSessionID)
+        XCTAssertEqual(readback.composeTabs.first(where: { $0.id == ownerTab })?.activeAgentSessionID, ownerID)
+        let deleted = try await AgentSessionDataService.shared.loadAgentSession(id: childID, for: workspace)
+        XCTAssertNil(deleted)
+    }
+
+    func testBulkWorkspaceSettlementPublishesCarrierReplacementOnce() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let manager = window.workspaceManager
+        let workspace = try XCTUnwrap(manager.activeWorkspace)
+        let activeID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+        let created = await window.promptManager.createBackgroundComposeTab(strategy: .blank)
+        let backgroundID = try XCTUnwrap(created?.id)
+        let ids = [UUID(), UUID()]
+        for (tabID, sessionID) in zip([activeID, backgroundID], ids) {
+            XCTAssertTrue(manager.compareAndSetActiveAgentSessionID(
+                expected: nil, replacement: sessionID, forTabID: tabID, inWorkspaceID: workspace.id
+            ))
+        }
+        let rebuilds = manager.test_sessionCarrierIndexRebuildCount
+        var bindingPublications: [Int] = []
+        let observer = manager.$workspaces.dropFirst().sink { workspaces in
+            guard let value = workspaces.first(where: { $0.id == workspace.id }) else { return }
+            bindingPublications.append(value.composeTabs.compactMap(\.activeAgentSessionID).filter(ids.contains).count)
+        }
+        defer { observer.cancel() }
+        let failures = await manager.settleDeletedAgentSessionReferences(Set(ids), workspaceID: workspace.id)
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(bindingPublications, [0])
+        XCTAssertEqual(manager.test_sessionCarrierIndexRebuildCount, rebuilds, "bulk replacement must avoid a full catalog rebuild")
+    }
+
+    func testIdentityFencedStashExcludesRestoredTabFromDidRemoveListeners() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let prompt = window.promptManager
+        let created = await prompt.createBackgroundComposeTab(strategy: .blank)
+        let tabID = try XCTUnwrap(created?.id)
+        let willClose = prompt.addComposeTabsWillCloseListener { @MainActor ids, _ in
+            guard ids.contains(tabID) else { return }
+            XCTAssertTrue(PromptViewModel.permitsPostStashCleanup(tabID: tabID))
+            let restored = await prompt.restoreStashedComposeTab(containingTabID: tabID)
+            XCTAssertEqual(restored?.id, tabID)
+            XCTAssertFalse(PromptViewModel.permitsPostStashCleanup(tabID: tabID))
+        }
+        let didRemove = prompt.addComposeTabsDidRemoveListener { ids, _, _ in
+            XCTAssertFalse(ids.contains(tabID), "A restored tab must not reach deferred removal listeners")
+            return []
+        }
+        defer {
+            prompt.removeComposeTabsWillCloseListener(willClose)
+            prompt.removeComposeTabsDidRemoveListener(didRemove)
+        }
+        _ = await prompt.stashComposeTabs(withIDs: [tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+        XCTAssertTrue(window.workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tabID } == true)
+    }
+
+    func testCommittedStashSettlesOldRuntimeEvenIfAListenerRestoresOrDeletesIt() async throws {
+        for restore in [true, false] {
+            let window = try await makeWindow(waitForInitialization: true)
+            defer { WindowStatesManager.shared.unregisterWindowState(window) }
+            let (_, _, _, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+            let vm = window.agentModeViewModel
+            let prompt = window.promptManager
+            let context = try await vm.mcpActivateControlContext(forTabID: child.tabID, sessionID: childID, originatingConnectionID: nil)
+            addTeardownBlock { await AgentRunSessionStore.cleanup(registration: context.registration) }
+            var retired = false
+            vm.test_providerSwitchRetirement = { old in
+                XCTAssertTrue(old === child)
+                retired = true
+            }
+            defer { vm.test_providerSwitchRetirement = nil }
+            var interleaved = false
+            var successor: AgentTabSession?
+            let token = prompt.addComposeTabsWillCloseListener { @MainActor ids, _ in
+                guard ids.contains(child.tabID), !interleaved else { return }
+                interleaved = true
+                XCTAssertNil(vm.sessions[child.tabID], "The old runtime must detach before any listener can re-enter")
+                XCTAssertNil(child.mcpControlContext)
+                if restore {
+                    let tab = await prompt.restoreStashedComposeTab(containingTabID: child.tabID)
+                    XCTAssertEqual(tab?.id, child.tabID)
+                    successor = vm.session(for: child.tabID)
+                    XCTAssertFalse(successor === child)
+                } else if let stash = window.workspaceManager.activeWorkspace?.stashedTabs.first(where: { $0.tab.id == child.tabID }) {
+                    _ = await prompt.deleteStashedTab(stash.id)
+                } else {
+                    XCTFail("The committed stash must be visible before listeners run")
+                }
+            }
+            defer { prompt.removeComposeTabsWillCloseListener(token) }
+            _ = await prompt.stashComposeTabs(withIDs: [child.tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+            XCTAssertTrue(interleaved)
+            XCTAssertTrue(retired)
+            XCTAssertTrue(vm.sessions[child.tabID] === successor)
+            XCTAssertFalse(vm.isMCPControlled(tabID: child.tabID))
+            let registration = await AgentRunSessionStore.currentRegistration(for: childID)
+            XCTAssertNil(registration)
+        }
+    }
+
+    func testExactStashWorktreeReleaseCannotInvalidateRestoredOwnership() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (_, _, _, child, childID) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        let prompt = window.promptManager
+        let store = window.workspaceFileContextStore
+        let fixture = try ReviewGitRepositoryFixture(name: #function)
+        addTeardownBlock { fixture.cleanup() }
+        let root = try fixture.makeRepository(named: "repo", files: ["hello.txt": "hello"])
+        let fingerprint = "restored-binding"
+        let original = try await store.prepareSessionWorktreeOwnership(
+            ownerID: childID, bindingFingerprint: fingerprint, physicalRootPaths: [root.path]
+        )
+        _ = try await store.commitSessionWorktreeOwnership(original)
+        addTeardownBlock { await store.releaseSessionWorktreeOwnership(ownerID: childID) }
+        var resumed: WorkspaceSessionWorktreeOwnershipToken?
+        vm.test_beforeExactStashWorktreeRelease = { ownerID in
+            XCTAssertEqual(ownerID, childID)
+            let restored = await prompt.restoreStashedComposeTab(containingTabID: child.tabID)
+            XCTAssertEqual(restored?.activeAgentSessionID, childID)
+            do {
+                let successor = try await store.prepareSessionWorktreeOwnership(
+                    ownerID: childID, bindingFingerprint: fingerprint, physicalRootPaths: [root.path]
+                )
+                _ = try await store.commitSessionWorktreeOwnership(successor)
+                // Reuse intentionally shares the token; generation equality alone cannot fence this race.
+                XCTAssertTrue(successor.reusesInstalledOwnership)
+                resumed = successor.token
+            } catch {
+                XCTFail("Restored worktree acquisition failed: \(error)")
+            }
+        }
+        defer { vm.test_beforeExactStashWorktreeRelease = nil }
+        _ = await prompt.stashComposeTabs(withIDs: [child.tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+        XCTAssertEqual(try XCTUnwrap(resumed), original.token)
+        let stillOwned = await store.sessionWorktreeOwnershipCovers(ownerID: childID, bindingFingerprint: fingerprint, physicalRootPaths: [root.path])
+        XCTAssertTrue(stillOwned, "The archived runtime must not release ownership reacquired by its restored successor")
+        vm.test_beforeExactStashWorktreeRelease = nil
+        _ = await vm.ensureSessionReady(tabID: child.tabID)
+        _ = await prompt.stashComposeTabs(withIDs: [child.tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+        let withoutRestore = await store.sessionWorktreeOwnershipCovers(ownerID: childID, bindingFingerprint: fingerprint, physicalRootPaths: [root.path])
+        XCTAssertFalse(withoutRestore, "Without a successor, the old ownership must still be released")
+    }
+
+    func testExactStashCancelsItsOracleStreamWithoutCancellingSharedRetry() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let prompt = window.promptManager
+        let oracle = window.oracleViewModel
+        let created = await prompt.createBackgroundComposeTab(strategy: .blank)
+        let tabID = try XCTUnwrap(created?.id)
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+        let chat = await oracle.startNewChatSession(tabID: tabID, activateInUI: false, reuseBlankSession: false)
+        let chatID = try XCTUnwrap(chat)
+        let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream.stream) }
+        let sent = await oracle.sendMessage("Archived Oracle stream", sessionID: chatID, overrideModel: .gpt54)
+        _ = try XCTUnwrap(sent)
+        try await AsyncTestWait.waitUntil("Oracle stream is active") { oracle.isSessionStreaming(chatID) }
+        let retry = Task<Void, Error> { try await Task.sleep(for: .seconds(60)) }
+        oracle.setOracleRetryTaskForTesting(retry)
+        defer {
+            retry.cancel()
+            oracle.setOracleRetryTaskForTesting(nil)
+            oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+            stream.continuation.finish()
+        }
+        _ = await prompt.stashComposeTabs(withIDs: [tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+        XCTAssertFalse(oracle.isSessionStreaming(chatID))
+        XCTAssertFalse(retry.isCancelled)
+    }
+
+    func testScopedStashDoesNotClearSuccessorOracleStreamDuringNestedCancellation() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let prompt = window.promptManager
+        let oracle = window.oracleViewModel
+        let builder = window.contextBuilderAgentViewModel
+        let created = await prompt.createBackgroundComposeTab(strategy: .blank)
+        let tabID = try XCTUnwrap(created?.id)
+        window.apiSettingsViewModel.openAIApiKey = "test-key"
+        window.apiSettingsViewModel.isOpenAIKeyValid = true
+        // Bind the follow-up to a distinct compose tab to isolate the builder's nested listener.
+        let chat = await oracle.startNewChatSession(reuseBlankSession: false)
+        let chatID = try XCTUnwrap(chat)
+        var streams: [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = []
+        oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+            (UUID(), AsyncThrowingStream { streams.append($0) })
+        }
+        defer {
+            oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+            oracle.workspaceChatSessionCancellationBeforeCleanupForTesting = nil
+            for stream in streams {
+                stream.finish()
+            }
+        }
+        let sent = await oracle.sendMessage("Archived plan", sessionID: chatID, overrideModel: .gpt54)
+        let oldQueryID = try XCTUnwrap(sent)
+        try await AsyncTestWait.waitUntil("Original Oracle stream installed") { streams.count == 1 }
+        builder.replaceSessionForTesting(tabID: tabID)
+        let tab = try XCTUnwrap(builder.sessions[tabID])
+        tab.isBackgroundPlanGenerating = true
+        tab.followUpOracleSessionID = chatID
+        var successorQueryID: UUID?
+        oracle.workspaceChatSessionCancellationBeforeCleanupForTesting = { sessionID, queryID in
+            guard sessionID == chatID, queryID == oldQueryID else { return }
+            oracle.workspaceChatSessionCancellationBeforeCleanupForTesting = nil
+            let restored = await prompt.restoreStashedComposeTab(containingTabID: tabID)
+            XCTAssertEqual(restored?.id, tabID)
+            builder.replaceSessionForTesting(tabID: tabID)
+            successorQueryID = await oracle.sendMessage("Restored plan", sessionID: chatID, overrideModel: .gpt54)
+        }
+        _ = await prompt.stashComposeTabs(withIDs: [tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+        XCTAssertEqual(oracle.activeQueryId(for: chatID), try XCTUnwrap(successorQueryID))
+        XCTAssertTrue(oracle.isSessionStreaming(chatID))
+        XCTAssertNotNil(builder.sessions[tabID])
+        XCTAssertFalse(builder.sessions[tabID] === tab)
+    }
+
+    func testExactStashPreflightNeverSavesAReplacementBinding() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let prompt = window.promptManager
+        let initialTab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
+        let created = await prompt.createBackgroundComposeTab(strategy: .blank)
+        let ordered = try [initialTab, XCTUnwrap(created?.id)].sorted { $0.uuidString < $1.uuidString }
+        let vm = window.agentModeViewModel
+        let first = vm.session(for: ordered[0]), second = vm.session(for: ordered[1])
+        let firstID = UUID(), secondID = UUID(), replacementID = UUID()
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: firstID, on: first, updateWorkspaceMetadata: true))
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: secondID, on: second, updateWorkspaceMetadata: true))
+        for runtime in [first, second] {
+            runtime.recordRestorationAuthoritative(.persistedPayloadApplied)
+            runtime.markCurrentBindingHydrated()
+            runtime.isDirty = true
+        }
+        var saves: [UUID] = []
+        vm.test_setAgentSessionSaver { session, _, _ in
+            saves.append(session.id)
+            if session.id == firstID {
+                _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: replacementID, on: second, updateWorkspaceMetadata: true))
+                second.recordRestorationAuthoritative(.persistedPayloadApplied)
+                second.markCurrentBindingHydrated()
+                second.isDirty = true
+            }
+            return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
+        }
+        let report = await prompt.stashComposeTabs(withIDs: Set(ordered), validateBeforeRequiredSave: { true }, expandCascade: false)
+        XCTAssertTrue(report.removedComposeTabIDs.isEmpty)
+        XCTAssertEqual(saves, [firstID], "The first write's suspension must not authorize a different second writer")
+        XCTAssertTrue(second.isDirty)
+        XCTAssertEqual(second.activeAgentSessionID, replacementID)
+    }
+
+    func testExactStashPreflightStopsSavingWhenAuthorityChangesBetweenTabs() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (workspace, ownerID, _, child, _) = try await makeLoadedOwnedSubagent(in: window)
+        let other = try await addLoadedOwnedSubagent(in: window, workspace: workspace, ownerID: ownerID, childID: UUID())
+        let tabs = [child, other].sorted { $0.tabID.uuidString < $1.tabID.uuidString }
+        tabs.forEach { $0.isDirty = true }
+        var current = true
+        var saves: [UUID] = []
+        window.agentModeViewModel.test_setAgentSessionSaver { session, _, _ in
+            saves.append(session.id)
+            current = false
+            return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
+        }
+        let report = await window.promptManager.stashComposeTabs(
+            withIDs: Set(tabs.map(\.tabID)), isMutationContextCurrent: { current },
+            validateBeforeRequiredSave: { true }, expandCascade: false
+        )
+        XCTAssertTrue(report.removedComposeTabIDs.isEmpty)
+        XCTAssertEqual(saves, try [XCTUnwrap(tabs[0].activeAgentSessionID)])
+        XCTAssertTrue(tabs[1].isDirty)
+    }
+
+    func testExactStashPreflightRefusesAnInFlightWriterWithoutWaiting() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let (_, _, _, child, _) = try await makeLoadedOwnedSubagent(in: window)
+        let vm = window.agentModeViewModel
+        let gate = TestReleaseFence(name: "existing session write")
+        vm.test_setAgentSessionSaver { session, _, _ in
+            await gate.enterAndWait()
+            return FileManager.default.temporaryDirectory.appendingPathComponent(session.id.uuidString)
+        }
+        child.isDirty = true
+        let writer = Task { await vm.persistenceRuntime.saveSession(for: child.tabID) }
+        defer { gate.release() }
+        guard await gate.waitUntilEntered() else { return }
+        var report: PromptViewModel.ComposeTabMutationReport?
+        let archive = Task {
+            report = await window.promptManager.stashComposeTabs(withIDs: [child.tabID], validateBeforeRequiredSave: { true }, expandCascade: false)
+        }
+        try await AsyncTestWait.waitUntil("stash refusal without waiting for the writer") { await MainActor.run { report != nil } }
+        XCTAssertTrue(try XCTUnwrap(report).removedComposeTabIDs.isEmpty)
+        gate.release()
+        _ = await writer.value
+        await archive.value
+    }
+
+    func testStashRefusesAuthorityBeforeRequiredSaveWithoutRemovingTab() async throws {
+        let window = try await makeWindow(waitForInitialization: true)
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let tabID = try XCTUnwrap(workspace.activeComposeTabID ?? workspace.composeTabs.first?.id)
+        var validationRan = false
+        let report = await window.promptManager.stashComposeTabs(
+            withIDs: [tabID],
+            validateBeforeRequiredSave: {
+                validationRan = true
+                return false
+            },
+            expandCascade: false
+        )
+        XCTAssertTrue(validationRan)
+        XCTAssertTrue(report.removedComposeTabIDs.isEmpty)
+        let current = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        XCTAssertTrue(current.composeTabs.contains { $0.id == tabID })
+        XCTAssertFalse(current.stashedTabs.contains { $0.tab.id == tabID })
+    }
+
+    func testCleanupSubagentsRejectsMissingRouteAndInvalidArguments() async throws {
+        let window = try await makeWindow()
+        defer { WindowStatesManager.shared.unregisterWindowState(window) }
+        for purpose: MCPRunPurpose? in [nil, .agentModeRun] {
+            let service = makeManageService(window: window, callerSessionID: nil, runPurpose: purpose)
+            do {
+                _ = try await service.execute(args: ["op": .string("cleanup_subagents"), "action": .string("delete")])
+                XCTFail("Unrouted clients cannot clean up subagents")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("active routed Agent Mode session"))
+            }
+        }
+        let service = makeManageService(window: window, callerSessionID: UUID())
+        for extra: [String: Value] in [
+            [:],
+            ["action": .string("purge")],
+            ["action": .string("delete"), "limit": .int(0)],
+            ["action": .string("archive"), "limit": .int(257)],
+            ["action": .string("delete"), "session_id": .string(UUID().uuidString)]
+        ] {
+            do {
+                _ = try await service.execute(args: extra.merging(["op": .string("cleanup_subagents")]) { left, _ in left })
+                XCTFail("Invalid input must fail before mutation")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("accepts only limit"))
+            }
+        }
+    }
+
+    func testCleanupSubagentsMCPTextReceiptPreservesOutcomeAndRetryCounts() throws {
+        let receipt: Value = .object([
+            "deleted_count": .int(0), "archived_count": .int(2), "skipped_active_count": .int(1),
+            "already_archived_count": .int(1), "no_tab_count": .int(1), "failed_count": .int(1),
+            "remaining_count": .int(4), "stopped_early": .bool(true)
+        ])
+        let content = ToolOutputFormatter.buildContentBlocks(
+            toolName: MCPWindowToolName.agentManage,
+            args: ["op": .string("cleanup_subagents"), "action": .string("archive")],
+            result: receipt, emitResources: false
+        )
+        guard case let .text(text, _, _) = try XCTUnwrap(content.first) else {
+            return XCTFail("Expected the cleanup receipt in the MCP text result.")
+        }
+        let json = text.split(separator: "\n").dropFirst().dropLast().joined(separator: "\n")
+        XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(json.utf8)), receipt)
+    }
+
     func testCleanupFullAccessDeletesNonMCPOriginsAndReportsMixedDiagnostics() async throws {
         let previous = OverseerGlobalAutoApprove.isEnabled
         OverseerGlobalAutoApprove.isEnabled = { true }
@@ -1018,7 +2003,8 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
         callerSessionID: UUID?,
         runPurpose: MCPRunPurpose? = .agentModeRun,
         metadataByID: [UUID: AgentSessionMeta] = [:],
-        deleted: DeletionRecorder = DeletionRecorder()
+        deleted: DeletionRecorder = DeletionRecorder(),
+        sourceTabID: UUID? = nil
     ) -> AgentManageMCPToolService {
         AgentManageMCPToolService(
             toolName: MCPWindowToolName.agentManage,
@@ -1031,7 +2017,7 @@ final class AgentSessionTargetOperationAuthorizationTests: XCTestCase {
                 )
             },
             requireTargetWindow: { window },
-            resolveSpawnSourceTabID: { _ in nil },
+            resolveSpawnSourceTabID: { _ in sourceTabID },
             resolveSpawnParentSessionID: { _, _ in callerSessionID },
             bindCurrentRequestToTab: { _, _ in },
             cleanupDependencies: AgentManageMCPToolService.CleanupDependencies(

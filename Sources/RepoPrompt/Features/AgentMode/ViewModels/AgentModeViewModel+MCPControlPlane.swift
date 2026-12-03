@@ -32,7 +32,8 @@ extension AgentModeViewModel {
         for session: TabSession,
         cleanupSessionStore: Bool,
         publishChanges: Bool = true,
-        deactivateLiveControlContext: Bool = true
+        deactivateLiveControlContext: Bool = true,
+        publishDetachedControlChange: Bool = true
     ) async {
         codexCoordinator.handleMCPControlReset(
             for: session,
@@ -59,7 +60,8 @@ extension AgentModeViewModel {
             if deactivateLiveControlContext {
                 await mcpRuntime.deactivateControlContext(
                     session: session, expectedContext: context,
-                    approvalStore: applyEditsApprovalStore, cleanupRegistration: cleanupSessionStore
+                    approvalStore: applyEditsApprovalStore, cleanupRegistration: cleanupSessionStore,
+                    publishChanges: publishDetachedControlChange
                 )
             } else if cleanupSessionStore {
                 await AgentRunSessionStore.cleanup(registration: context.registration)

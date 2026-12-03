@@ -556,9 +556,14 @@ extension AgentModeViewModel {
                 guard hydrated === publishedFreshSession.session,
                       freshSessionCreationIsCurrent(publishedFreshSession)
                 else { throw MCPError.invalidParams("The fresh Agent session binding changed during hydration.") }
-                if case let .oversightLane(creatorSessionID, _) = creationKind {
+                switch creationKind {
+                case let .oversightLane(creatorSessionID, _):
                     // Set provenance before configuration can dirty or save this fresh session.
                     hydrated.createdByOverseerSessionID = creatorSessionID
+                case .mcpControlled:
+                    hydrated.ownedSubagentOf = parentSessionID
+                case .human:
+                    break
                 }
                 provisionalTarget = MCPSessionTarget(
                     tabID: hydrated.tabID,

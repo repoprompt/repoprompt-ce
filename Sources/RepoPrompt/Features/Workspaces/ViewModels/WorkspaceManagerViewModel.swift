@@ -11254,6 +11254,120 @@ class WorkspaceManagerViewModel: ObservableObject {
         )
     }
 
+    /// Bulk delete acknowledges only the current, verified workspace projection, without queuing
+    /// an older workspace value that could overwrite an intervening binding.
+    func settleDeletedAgentSessionReferences(
+        _ sessionIDs: Set<UUID>, workspaceID: UUID, expectedTabIDs: [UUID: UUID]? = nil
+    ) async -> Set<UUID> {
+        guard !sessionIDs.isEmpty else { return [] }
+        guard var workspace = composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace else { return sessionIDs }
+        if !Self.clearDeletedAgentSessionReferences(sessionIDs, expectedTabIDs: expectedTabIDs, in: &workspace).isEmpty {
+            guard replaceComposeTabCarriers(
+                workspaceID: workspaceID, composeTabs: workspace.composeTabs, stashedTabs: workspace.stashedTabs,
+                dateModified: workspace.dateModified
+            ) else { return sessionIDs }
+            bumpStateVersion(for: workspaceID)
+        }
+        let readback: WorkspaceModel?
+        if workspace.isEphemeral {
+            readback = composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+        } else {
+            let save = await pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID, allowRetainedAgentAdmissionRecoveryRetry: false)
+            guard save.acceptedForLifecycleAdmission, save.workspaceID == workspaceID else { return sessionIDs }
+            readback = await durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+        }
+        guard let readback, composeTabCarrierWorkspace(workspaceID: workspaceID) != nil else { return sessionIDs }
+        return Self.remainingDeletedAgentSessionReferences(sessionIDs, in: readback)
+    }
+
+    /// A committed unlink can outlive its window. Recover only the admitted bindings from the
+    /// current canonical document, using the durable Agent carrier journal and its revision CAS.
+    func settleDeletedAgentSessionReferencesInCanonicalWorkspace(
+        _ sessionIDs: Set<UUID>, expectedTabIDs: [UUID: UUID], workspaceID: UUID,
+        fileURL: URL, connectionID: UUID?
+    ) async -> Set<UUID> {
+        guard !sessionIDs.isEmpty else { return [] }
+        guard let authority = domainWorkspaceAuthorityClient else { return sessionIDs }
+        let origin = DomainCommandOrigin.appMCP(connectionID: connectionID)
+        func readWorkspace() async -> (DomainWorkspaceSnapshot, WorkspaceModel)? {
+            guard let snapshot = await authority.canonicalWorkspaceSnapshot(workspaceID),
+                  snapshot.document.workspaceID == workspaceID, snapshot.document.fileURL == fileURL,
+                  snapshot.health.acceptsMutations, !snapshot.document.metadata.isEphemeral,
+                  let workspace = try? await WorkspaceFileDecodeCache.shared.documentPreparation.decode([snapshot]).models[workspaceID],
+                  workspace.id == workspaceID, !workspace.composeTabsDecodeWasLossy
+            else { return nil }
+            return (snapshot, workspace)
+        }
+        for _ in 0 ..< 3 {
+            guard let (snapshot, current) = await readWorkspace() else { return sessionIDs }
+            var proposed = current
+            let clearing = Self.clearDeletedAgentSessionReferences(sessionIDs, expectedTabIDs: expectedTabIDs, in: &proposed)
+            guard !clearing.isEmpty else {
+                return Self.remainingDeletedAgentSessionReferences(sessionIDs, in: current)
+            }
+            guard let document = try? await WorkspaceFileDecodeCache.shared.documentPreparation.document(for: proposed, fileURL: fileURL)
+            else { return sessionIDs }
+            let outcome = await authority.store.replaceWorkingAgentCarrier(
+                document: document, workspaceRevision: snapshot.revisions.workingRevision,
+                origin: origin, operationID: UUID(), validatesOrigin: {
+                    await MainActor.run {
+                        clearing.allSatisfy { AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0) }
+                    }
+                }
+            )
+            if outcome.errorCode == .stateConflict, outcome.diagnostic == "workspace_revision_mismatch" { continue }
+            guard outcome.errorCode == nil, [.applied, .unchanged, .deduplicated].contains(outcome.disposition),
+                  (outcome.resultingDigest ?? outcome.workspace?.document.contentDigest) == document.contentDigest,
+                  let revision = outcome.after ?? outcome.workspace?.revisions
+            else { return sessionIDs }
+            if snapshot.revisions.dirtyRevision == nil {
+                _ = try? await authority.saveFailClosed(
+                    document, expectedWorkspaceRevision: revision.workingRevision,
+                    expectedContentDigest: document.contentDigest, origin: origin
+                )
+            }
+            guard let (_, readback) = await readWorkspace() else { return sessionIDs }
+            let remaining = Self.remainingDeletedAgentSessionReferences(sessionIDs, in: readback)
+            if remaining.isDisjoint(with: clearing) { return remaining }
+        }
+        return sessionIDs
+    }
+
+    private static func clearDeletedAgentSessionReferences(
+        _ sessionIDs: Set<UUID>, expectedTabIDs: [UUID: UUID]?, in workspace: inout WorkspaceModel
+    ) -> Set<UUID> {
+        func matchingSessionID(_ tab: ComposeTabState) -> UUID? {
+            guard let id = tab.activeAgentSessionID, sessionIDs.contains(id),
+                  expectedTabIDs == nil || expectedTabIDs?[id] == tab.id
+            else { return nil }
+            return id
+        }
+        let now = Date()
+        var changed = Set<UUID>()
+        for index in workspace.composeTabs.indices {
+            guard let id = matchingSessionID(workspace.composeTabs[index]) else { continue }
+            workspace.composeTabs[index].activeAgentSessionID = nil
+            workspace.composeTabs[index].lastModified = now
+            changed.insert(id)
+        }
+        for index in workspace.stashedTabs.indices {
+            guard let id = matchingSessionID(workspace.stashedTabs[index].tab) else { continue }
+            workspace.stashedTabs[index].tab.activeAgentSessionID = nil
+            workspace.stashedTabs[index].tab.lastModified = now
+            changed.insert(id)
+        }
+        if !changed.isEmpty { workspace.dateModified = now }
+        return changed
+    }
+
+    private static func remainingDeletedAgentSessionReferences(
+        _ sessionIDs: Set<UUID>, in workspace: WorkspaceModel
+    ) -> Set<UUID> {
+        Set(workspace.composeTabs.compactMap(\.activeAgentSessionID))
+            .union(workspace.stashedTabs.compactMap(\.tab.activeAgentSessionID))
+            .intersection(sessionIDs)
+    }
+
     @MainActor
     @discardableResult
     func compareAndSetActiveAgentSessionID(
