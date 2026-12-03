@@ -1430,12 +1430,14 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
             departing.agentModeViewModel.test_installLiveSession(departingSession)
             let controlled = AsyncThrowingStream<Int, Error>.makeStream()
             let cleanupGate = OracleFoundationGate()
+            let workerReady = expectation(description: "departing worker passed its handoff")
             let cleanupStarted = expectation(description: "departing worker cleanup started")
             defer { controlled.continuation.finish()
                 cleanupGate.release()
             }
             let departingReference = try await registry.start(owner: departingOwner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }) { job in
                 try await job.prepared(self.registryPrepared(job))
+                workerReady.fulfill()
                 do { for try await _ in controlled.stream {} } catch {}
                 cleanupStarted.fulfill()
                 await cleanupGate.wait()
@@ -1444,6 +1446,7 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
                 await registry.close(departingOwner).value
                 try registry.remove(departingOwner)
             }
+            await fulfillment(of: [workerReady], timeout: 3)
             if change == .otherWindowWithChat { departing.workspaceManager.isChatBusy = true }
             var cleanupReturned = false
             let cleanup = Task { @MainActor in
