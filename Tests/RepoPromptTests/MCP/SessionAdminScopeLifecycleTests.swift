@@ -11271,7 +11271,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 let target = UUID(), parent = UUID()
                 let tab = ComposeTabState(name: "Adopted Replica", activeAgentSessionID: target)
                 let workspace = WorkspaceModel(name: "Replicas", repoPaths: [], ephemeralFlag: true, composeTabs: [tab])
-                var populated = carrierEntry(target, tabID: tab.id, savedAt: 25)
+                var populated = carrierEntry(target, tabID: tab.id, savedAt: 25, state: "completed")
                 populated.parentSessionID = parent
                 installCarrierWindow(windows[0], workspace: workspace, entries: [target: populated])
                 // Simulate a second window whose destination owner was installed before host preparation finished.
@@ -11288,9 +11288,45 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                     let snapshot = try await source.snapshot(read: .init(loadedOnly: true))
                     XCTAssertEqual(Set(snapshot.records.keys), [target])
                     XCTAssertEqual(snapshot.records[target]?.parentSessionID, parent)
+                    XCTAssertEqual(snapshot.records[target]?.runState, .completed)
                     XCTAssertTrue(snapshot.unresolvedSessions.isEmpty)
                     XCTAssertTrue(snapshot.recordsComplete)
                 }
+            }
+        }
+    }
+
+    func testLoadedCaptureRetriesWhenAdoptionSettlesWithoutChangingIndexOwner() async throws {
+        try await MCPSharedServerTestLease.shared.withLease { _ in
+            try await withCarrierWindows(count: 1) { windows in
+                let target = UUID(), parent = UUID()
+                let tab = ComposeTabState(name: "Adoption capture", activeAgentSessionID: target)
+                let workspace = WorkspaceModel(name: "Adoption", repoPaths: [], ephemeralFlag: true, composeTabs: [tab])
+                var entry = carrierEntry(target, tabID: tab.id)
+                entry.parentSessionID = parent
+                let window = windows[0]
+                installCarrierWindow(window, workspace: workspace, entries: [target: entry])
+                let viewModel = window.agentModeViewModel
+                let scope = viewModel.runtimeSessionStore
+                let owner = try XCTUnwrap(viewModel.sessionIndexStore.sessionIndexOwner)
+                scope.setWorkspaceAdoptionPending(true)
+                defer { scope.setWorkspaceAdoptionPending(false) }
+
+                var attempts = 0
+                let source = LiveAgentSessionInventorySource(
+                    scanner: Scanner(), windows: { windows },
+                    loadedProjectionCheckpoint: {
+                        attempts += 1
+                        if attempts == 1 { scope.setWorkspaceAdoptionPending(false) }
+                    },
+                    links: { ([], []) }
+                )
+                let snapshot = try await source.snapshot(read: .init(loadedOnly: true))
+                XCTAssertEqual(viewModel.sessionIndexStore.sessionIndexOwner, owner)
+                XCTAssertEqual(viewModel.sessionIndexStore.latestSessionIndexOwner, owner)
+                XCTAssertEqual(attempts, 2)
+                XCTAssertEqual(snapshot.records[target]?.parentSessionID, parent)
+                XCTAssertTrue(snapshot.recordsComplete)
             }
         }
     }
