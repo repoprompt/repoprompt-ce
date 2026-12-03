@@ -30,6 +30,12 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         "Sources/RepoPrompt/Features/Diagnostics/App/WorkspaceProjectionDecodeDiagnostics.swift#attempt": "final class",
         "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore.swift#activePublicationInvalidationRecorder":
             "final class",
+        "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel.swift#exactRemovalPreflightProof":
+            "closure (optional @MainActor @Sendable preflight proof)",
+        "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel.swift#stashedTabCleanupProof":
+            "closure (optional @MainActor @Sendable stash-ownership proof)",
+        "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentManageMCPToolService.swift#beforeArchiveHeaderReadForTesting":
+            "closure (optional @MainActor @Sendable function; DEBUG-only archive read hook)",
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolWorkCountDiagnostics.swift#currentGitCapture": "final class",
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolWorkCountDiagnostics.swift#currentReadFileCapture": "final class",
         "Sources/RepoPrompt/Infrastructure/MCP/MCPToolObserverDiagnostics.swift#recorder": "final class",
