@@ -926,45 +926,64 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         addTeardownBlock { @MainActor in await context.cleanup() }
         let viewModel = context.window.agentModeViewModel
         let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: XCTUnwrap(context.session.activeAgentSessionID)))
-        for available in [false, true] {
-            let request = approval(available: available)
-            context.session.pendingApproval = request
-            context.session.runState = .waitingForApproval
-            XCTAssertEqual(request.supportsPlainApprove, available)
-            let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
-            XCTAssertEqual(interaction.options.map(\.label).contains("accept"), available)
-            XCTAssertTrue(interaction.options.map(\.label).contains("accept_for_session"))
-            let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: context.session))
-            let actions = AgentNotificationActionEligibility.actions(
-                for: descriptor, isMCPControlled: false, preferences: .defaults
-            )
-            XCTAssertEqual(actions.contains(.approve), available)
-            for response in ["accept", "approve"] {
-                let payload = AgentModeViewModel.MCPInteractionResponsePayload(
-                    text: nil, skip: false, responseArgument: .scalar(response), amendment: nil, answersByQuestionID: [:]
-                )
-                if available {
-                    _ = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
-                        for: context.session, kind: .approval, interactionID: request.id, payload: payload
-                    )
-                } else {
-                    XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
-                        for: context.session, kind: .approval, interactionID: request.id, payload: payload
-                    ))
-                    XCTAssertEqual(context.session.pendingApproval, request)
-                }
-            }
-            let submitted = viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: .accept)
-            XCTAssertEqual(submitted, available)
-            if !available {
-                XCTAssertEqual(context.session.pendingApproval, request)
-                XCTAssertEqual(context.session.runState, .waitingForApproval)
-                XCTAssertFalse(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: .accept))
-                XCTAssertEqual(context.session.pendingApproval, request, "Repeated rejected responses must not consume the prompt")
-            }
-            for decision: AgentApprovalDecision in [.acceptForSession, .acceptWithExecpolicyAmendment("remember"), .decline] {
+        for profile: AgentProviderPermissionProfile in [.mcpSafeDefaults, .userConfigured] {
+            context.session.permissionProfile = profile
+            let supportsScopedApproval = profile == .userConfigured
+            for available in [false, true] {
+                let request = approval(available: available)
                 context.session.pendingApproval = request
-                XCTAssertTrue(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision))
+                context.session.runState = .waitingForApproval
+                XCTAssertEqual(request.supportsPlainApprove, available)
+                let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
+                let labels = interaction.options.map(\.label)
+                XCTAssertEqual(labels.contains("accept"), available)
+                XCTAssertEqual(labels.contains("accept_for_session"), supportsScopedApproval)
+                XCTAssertEqual(labels.contains("accept_with_amendment"), supportsScopedApproval)
+                let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: context.session))
+                let actions = AgentNotificationActionEligibility.actions(
+                    for: descriptor, isMCPControlled: false, preferences: .defaults
+                )
+                XCTAssertEqual(actions.contains(.approve), available)
+                for (response, amendment, supported): (String, String?, Bool) in [
+                    ("accept", nil, available),
+                    ("approve", nil, available),
+                    ("accept_for_session", nil, supportsScopedApproval),
+                    ("accept_with_amendment", "remember", supportsScopedApproval)
+                ] {
+                    let payload = AgentModeViewModel.MCPInteractionResponsePayload(
+                        text: nil, skip: false, responseArgument: .scalar(response), amendment: amendment, answersByQuestionID: [:]
+                    )
+                    if supported {
+                        _ = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
+                            for: context.session, kind: .approval, interactionID: request.id, payload: payload
+                        )
+                    } else {
+                        XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
+                            for: context.session, kind: .approval, interactionID: request.id, payload: payload
+                        ))
+                        XCTAssertEqual(context.session.pendingApproval, request)
+                        XCTAssertEqual(context.session.runState, .waitingForApproval)
+                    }
+                }
+                for (decision, supported): (AgentApprovalDecision, Bool) in [
+                    (.accept, available),
+                    (.acceptForSession, supportsScopedApproval),
+                    (.acceptWithExecpolicyAmendment("remember"), supportsScopedApproval),
+                    (.decline, true)
+                ] {
+                    context.session.pendingApproval = request
+                    context.session.runState = .waitingForApproval
+                    let submitted = viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision)
+                    XCTAssertEqual(submitted, supported)
+                    if supported {
+                        XCTAssertNil(context.session.pendingApproval)
+                    } else {
+                        XCTAssertEqual(context.session.pendingApproval, request)
+                        XCTAssertEqual(context.session.runState, .waitingForApproval)
+                        XCTAssertFalse(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision))
+                        XCTAssertEqual(context.session.pendingApproval, request, "Repeated rejected responses must not consume the prompt")
+                    }
+                }
             }
         }
     }
@@ -976,6 +995,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         )
         addTeardownBlock { @MainActor in await context.cleanup() }
         let viewModel = context.window.agentModeViewModel
+        context.session.permissionProfile = .userConfigured
         for available in [false, true] {
             let request = approval(available: available, sessionApprovalScope: .oneTime)
             context.session.pendingApproval = request
@@ -1056,20 +1076,26 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
             if let label = testCase.label {
                 XCTAssertEqual(request.sessionApprovalLabel, label)
             }
-            context.session.pendingApproval = request
-            context.session.runState = .waitingForApproval
-            let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
-            XCTAssertEqual(
-                interaction.options.map(\.label), testCase.options,
-                "\(String(describing: testCase.scope)): \(testCase.kind), plain approval: \(testCase.available)"
-            )
-            if let sessionDescription = testCase.sessionDescription {
-                let sessionOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_for_session" })
-                XCTAssertEqual(sessionOption.description, sessionDescription)
-            }
-            if testCase.scope == nil, request.kind == .commandExecution {
-                let amendmentOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_with_amendment" })
-                XCTAssertEqual(amendmentOption.description, "Allow with exec policy amendment (provide amendment field)")
+            for profile: AgentProviderPermissionProfile in [.mcpSafeDefaults, .userConfigured] {
+                context.session.permissionProfile = profile
+                context.session.pendingApproval = request
+                context.session.runState = .waitingForApproval
+                let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
+                let expectedOptions = profile == .mcpSafeDefaults
+                    ? testCase.options.filter { $0 != "accept_for_session" && $0 != "accept_with_amendment" }
+                    : testCase.options
+                XCTAssertEqual(
+                    interaction.options.map(\.label), expectedOptions,
+                    "\(profile), \(String(describing: testCase.scope)): \(testCase.kind), plain approval: \(testCase.available)"
+                )
+                if profile == .userConfigured, let sessionDescription = testCase.sessionDescription {
+                    let sessionOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_for_session" })
+                    XCTAssertEqual(sessionOption.description, sessionDescription)
+                }
+                if profile == .userConfigured, testCase.scope == nil, request.kind == .commandExecution {
+                    let amendmentOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_with_amendment" })
+                    XCTAssertEqual(amendmentOption.description, "Allow with exec policy amendment (provide amendment field)")
+                }
             }
         }
     }
