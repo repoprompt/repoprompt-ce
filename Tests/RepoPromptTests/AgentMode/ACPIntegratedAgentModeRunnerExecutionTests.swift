@@ -1330,6 +1330,71 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         session.saveDebounceTask?.cancel()
     }
 
+    func testAntigravitySteeringSettlesOriginalPromptInputFromItsDeliveryEvidence() async throws {
+        let scenarios: [(firstResponse: String, steerRejects: Bool, delivery: AgentSelfCompactSettlement.NoteDelivery, acceptances: Int)] = [
+            ("hold", false, .prepended, 2),
+            ("reject", false, .deliveryUnknown, 1),
+            ("hold", true, .deliveryUnknown, 0)
+        ]
+        for scenario in scenarios {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let promptLog = directory.appendingPathComponent("prompts.jsonl")
+            let steer = "Acknowledge the steer"
+            let note = "Resume the previous work"
+            var environment = ["ACP_OVERLAP_FIRST_PROMPT": scenario.firstResponse, "ACP_PROMPT_LOG": promptLog.path]
+            if scenario.steerRejects { environment["ACP_FAIL_PROMPTS_CONTAINING"] = steer }
+            let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: environment)
+            let harness = AgentSessionLinkRunnerHarness(
+                headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+                acpProviderFactory: { _, _ in provider },
+                workspacePath: directory.path
+            )
+            let session = try harness.makeBoundSession(agent: .antigravity)
+            harness.publishInventory(revision: 1, targetCount: 1)
+            var state = AgentSelfCompactState()
+            _ = state.reserve(note: note, idempotencyKey: "overlapping-steer", maximumNoteUTF8Bytes: AgentSessionSelfCompactNotePolicy.fallbackMaximumUTF8Bytes)
+            state.active?.phase = .parked
+            state.active?.compactTurnSucceeded = true
+            session.selfCompactState = state
+
+            let command = try harness.startCommand(for: session)
+            await harness.composition.startRun(
+                tabID: session.tabID, session: session, origin: command,
+                initialUserMessage: "Start the work", initialMessageForRun: "Start the work", attachments: []
+            )
+            let controller = try XCTUnwrap(session.acpController)
+            addTeardownBlock { await controller.shutdown() }
+            let runTask = try XCTUnwrap(session.agentTask)
+            try await AsyncTestWait.waitUntil("first Antigravity prompt to reach the provider", timeout: 15) {
+                FileManager.default.fileExists(atPath: promptLog.path)
+            }
+            let steering = Task {
+                await harness.service.submitActiveACPPromptIfSupported(
+                    session: session, messageForRun: steer, attachments: [], targetRunID: session.runID,
+                    targetRunAttemptID: session.activeRunAttemptID, targetController: controller
+                )
+            }
+            try await AsyncTestWait.waitUntil("Antigravity steering to settle the run", timeout: 15) { !session.runState.isActive }
+            let sent = await steering.value
+            await runTask.value
+
+            let label = "first response=\(scenario.firstResponse), steer rejected=\(scenario.steerRejects)"
+            XCTAssertEqual(sent, !scenario.steerRejects, label)
+            XCTAssertEqual(session.runState, scenario.steerRejects ? .failed : .completed, label)
+            XCTAssertEqual(session.selfCompactState.latest?.noteDelivery, scenario.delivery, label)
+            XCTAssertEqual(harness.acceptedDispatchCount, scenario.acceptances, label)
+            XCTAssertEqual(provider.promptedMessages.count, 2, label)
+            XCTAssertTrue(provider.promptedMessages.first?.userMessage.contains(note) == true, label)
+            XCTAssertTrue(provider.promptedMessages.last?.userMessage.contains(steer) == true, label)
+            XCTAssertFalse(provider.promptedMessages.last?.userMessage.contains(note) == true, label)
+            await controller.shutdown()
+            session.saveDebounceTask?.cancel()
+        }
+    }
+
     func testACPControllerShutdownConsumesOnlyItsOriginalRoutingRegistration() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

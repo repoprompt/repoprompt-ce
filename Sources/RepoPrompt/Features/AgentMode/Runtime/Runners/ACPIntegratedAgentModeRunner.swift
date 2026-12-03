@@ -824,16 +824,19 @@ final class ACPIntegratedAgentModeRunner {
         // locks provider selection while a run is active, and reapplying Cursor/OpenCode
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
-        setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
-        log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
-        do {
-            try await controller.interruptActivePromptForSteering()
-            log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
-        } catch {
-            let normalized = await controller.normalizeError(error)
-            let normalizedText = displayText(for: normalized)
-            log("active steering interrupt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
-            return false
+        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        if !steersWithoutCancel {
+            setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
+            log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
+            do {
+                try await controller.interruptActivePromptForSteering()
+                log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
+            } catch {
+                let normalized = await controller.normalizeError(error)
+                let normalizedText = displayText(for: normalized)
+                log("active steering interrupt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
+                return false
+            }
         }
 
         guard inputResourcesAreCurrent(), session.runState == .running,
@@ -930,7 +933,10 @@ final class ACPIntegratedAgentModeRunner {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
-            try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt)
+            try await controller.prompt(
+                oracle?.decorating(outbound) ?? outbound, request: runRequest,
+                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel
+            )
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
@@ -1635,9 +1641,13 @@ final class ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
-            try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            do {
+                try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
+            }
+            // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
-            // A non-throwing `controller.prompt` return is ACP's acceptance signal.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
             let identity = await controller.currentProviderSessionIdentity()
@@ -1673,6 +1683,9 @@ final class ACPIntegratedAgentModeRunner {
             let normalizedText = displayText(for: normalizedError)
             log("controller.prompt failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
             let outcome = await consumeTask.value
+            if error is ACPAgentSessionController.SupersededPromptFailure {
+                return await retainingPreservedSession(outcome, controller: controller, agentKind: runRequest.agentKind)
+            }
             return await retainingPreservedSession(
                 .failed(errorText: promptFailureErrorText(outcome: outcome, fallback: normalizedText)),
                 controller: controller, agentKind: runRequest.agentKind
