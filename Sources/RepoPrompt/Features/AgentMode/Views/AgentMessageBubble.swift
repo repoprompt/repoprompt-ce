@@ -363,17 +363,23 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
         .environment(\.agentLiveBashExecutionByItemID, inputs.liveBashExecution.map { [inputs.item.id: $0] } ?? [:])
         .environment(\.agentApprovalVisible, inputs.approvalVisible)
         .contextMenu {
+            // The item count depends only on the row kind, which never changes for a row.
+            // Streaming tool output and text only toggle enablement, so SwiftUI re-evaluating
+            // this builder while AppKit measures the open menu cannot shrink the item array
+            // underneath it (REPOPROMPT-DK: NSRangeException in preferredViewHeightForMenuItemAtIndex).
             if isToolRow {
                 let content = retainedContent
-                if content.hasSections {
-                    Button("View Retained Content…") { showingRetainedContent = true }
-                    Button("Copy Content") { copyContent(content.readableText) }
-                    if let source = content.source {
-                        Button("Copy Source") { copyContent(source) }
-                    }
+                Button("View Retained Content…") { showingRetainedContent = true }
+                    .disabled(!content.hasSections)
+                Button("Copy Content") { copyContent(retainedContent.readableText) }
+                    .disabled(!content.hasSections)
+                Button("Copy Source") {
+                    if let source = retainedContent.source { copyContent(source) }
                 }
-            } else if !inputs.item.text.isEmpty {
+                .disabled(!content.hasSections || content.source == nil)
+            } else {
                 Button("Copy Text") { copyContent(inputs.item.text) }
+                    .disabled(inputs.item.text.isEmpty)
             }
         }
         .sheet(isPresented: $showingRetainedContent) {
