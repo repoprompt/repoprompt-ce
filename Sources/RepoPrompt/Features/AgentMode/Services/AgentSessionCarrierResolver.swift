@@ -224,7 +224,8 @@ enum AgentSessionCarrierResolver {
             let vm = window.agentModeViewModel
             let store = vm.sessionIndexStore
             let owner = store.sessionIndexOwner
-            let validOwner = owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false
+            let validOwner = !vm.isAwaitingWorkspaceAdoption
+                && (owner.map { $0.workspaceID == workspace?.id && store.isOwnerCurrent($0) } ?? false)
             snapshot.fences.append(WindowFence(
                 window: window, workspaceID: workspace?.id, owner: owner, latestOwner: store.latestSessionIndexOwner
             ))

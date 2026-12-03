@@ -573,10 +573,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     /// session UUID: genuinely distinct writer claims must still fail closed as ambiguous.
     private func isCanonicalPresentationAlias(_ candidate: AgentSessionLinkEndpointCandidate, in window: WindowState) -> Bool {
         let host = window.agentModeViewModel.runtimeHost
-        guard host.scope.executableHost?.route.identity.kind == .independent,
-              let session = host.scope.sessions[candidate.tabID], session.activeAgentSessionID == candidate.sessionID,
-              let runtime = host.scope.linkExecution, let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: candidate.tabID),
-              endpoint.workspaceID == candidate.workspaceID, independentLinkRuntime(for: endpoint) === runtime else { return false }
+        guard host.route.identity.kind == .independent,
+              let session = host.scope.sessions[candidate.tabID],
+              session.activeAgentSessionID == candidate.sessionID,
+              session.persistentSessionBindingIdentity?.workspaceID == candidate.workspaceID else { return false }
         return true
     }
 
@@ -719,7 +719,13 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         _ change: AgentSessionLinkExecutionRuntime.WakePolicyChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint) else { return false }
+        let operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation = switch change {
+        case .automaticUpdates: .automaticUpdates
+        case .selectedTargets: .selectedTargets
+        case .routineInterval: .routineInterval
+        case .periodicIdle: .periodicIdle
+        }
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: operation) else { return false }
         if runtime.scope?.persistence.composition == nil,
            let legacyPresenter = agentSessionLinkOwningViewModel(for: endpoint)
         {
@@ -736,7 +742,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     func agentSessionLinkRequestManualWakeNow(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentMonitorWakeNowOutcome {
-        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint) else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: .wakeNow) else {
             return .refused(.observerUnavailable)
         }
         return runtime.agentSessionLinkRequestManualWakeNow(for: endpoint)
@@ -769,7 +775,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         targetSessionID: UUID,
         expectedReference: DomainAgentSessionLinkReference
     ) -> Result<AgentSessionLinkAutoWakeSnoozeProjection?, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint) else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: .snoozeRead) else {
             return .failure(.observerUnavailable)
         }
         return runtime.agentSessionLinkAutoWakeSnoozeProjection(
@@ -791,7 +797,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         command: AgentSessionLinkAutoWakeSnoozeCommand,
         origin: AgentSessionLinkAutoWakeSnoozeOrigin
     ) -> Result<AgentSessionLinkAutoWakeSnoozeMutationOutcome, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint) else {
+        guard let runtime = agentSessionLinkCommandRuntime(for: endpoint, wakePolicyOperation: .snoozeMutate) else {
             return .failure(.observerUnavailable)
         }
         return runtime.agentSessionLinkMutateAutoWakeSnooze(
@@ -979,16 +985,79 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     private func agentSessionLinkCommandRuntime(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        wakePolicyOperation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation? = nil
     ) -> AgentSessionLinkExecutionRuntime? {
-        guard !isTerminating,
-              case let .unique(writer) = agentRuntimeStore.resolveWriter(
-                  sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
-              ), let runtime = writer.scope.linkExecution else { return nil }
-        if let host = writer.scope.executableHost, host.route.identity.kind == .independent {
-            guard host.routeID == endpoint.windowID, host.workspaceActivation?.isCurrent == true else { return nil }
+        func logFailure(
+            _ reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason,
+            isIndependentHost: Bool? = nil
+        ) {
+            if let wakePolicyOperation {
+                AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(
+                    operation: wakePolicyOperation,
+                    reason: reason,
+                    isIndependentHost: isIndependentHost
+                )
+            }
         }
-        guard runtime.admit(endpoint: endpoint) != nil else { return nil }
+        guard !isTerminating else {
+            logFailure(.managerTerminating)
+            return nil
+        }
+        let writer: AgentSessionRuntimeStore.Writer
+        switch agentRuntimeStore.resolveWriter(
+            sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
+        ) {
+        case let .unique(resolved):
+            writer = resolved
+        case .unavailable(.absent):
+            logFailure(.writerAbsent)
+            return nil
+        case .unavailable(.unscopedBinding):
+            logFailure(.writerUnscopedBinding)
+            return nil
+        case .unavailable(.bindingTransition):
+            logFailure(.writerBindingTransition)
+            return nil
+        case .conflicting:
+            logFailure(.writerConflicting)
+            return nil
+        }
+        let isIndependentHost = writer.scope.executableHost?.route.identity.kind == .independent
+        guard let runtime = writer.scope.linkExecution else {
+            logFailure(.missingLinkExecution, isIndependentHost: isIndependentHost)
+            return nil
+        }
+        if let host = writer.scope.executableHost, host.route.identity.kind == .independent {
+            guard host.routeID == endpoint.windowID else {
+                logFailure(.independentRouteIDMismatch, isIndependentHost: true)
+                return nil
+            }
+            guard host.workspaceActivation?.isCurrent == true else {
+                logFailure(.independentActivationNotCurrent, isIndependentHost: true)
+                return nil
+            }
+        }
+        guard runtime.admit(endpoint: endpoint) != nil else {
+            let reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason = if runtime.scope == nil {
+                .runtimeScopeMissing
+            } else if writer.session.tabID != endpoint.tabID
+                || runtime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) != endpoint
+            {
+                .runtimeEndpointMismatch
+            } else if case let .failure(rejection) = writer.admitCommand() {
+                switch rejection {
+                case .staleWriter: .runtimeCommandStaleWriter
+                case .retiring: .runtimeCommandRetiring
+                case .deleted: .runtimeCommandDeleted
+                case .restorationUnavailable: .runtimeCommandRestorationUnavailable
+                }
+            } else {
+                .runtimeEndpointMismatch
+            }
+            logFailure(reason, isIndependentHost: isIndependentHost)
+            return nil
+        }
         return runtime
     }
 

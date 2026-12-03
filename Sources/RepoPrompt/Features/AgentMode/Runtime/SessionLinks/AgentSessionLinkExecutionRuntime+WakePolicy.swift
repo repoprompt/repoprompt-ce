@@ -13,7 +13,28 @@ extension AgentSessionLinkExecutionRuntime {
     /// A presentation observes the committed values and can update its index afterward.
     @discardableResult
     func setWakePolicy(_ change: WakePolicyChange, for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard let command = admit(endpoint: endpoint), command.writer.session.hasLoadedPersistedState else { return false }
+        let operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation = switch change {
+        case .automaticUpdates: .automaticUpdates
+        case .selectedTargets: .selectedTargets
+        case .routineInterval: .routineInterval
+        case .periodicIdle: .periodicIdle
+        }
+        guard let command = admit(endpoint: endpoint) else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(
+                operation: operation,
+                reason: .runtimeEndpointMismatch,
+                isIndependentHost: scope?.executableHost?.route.identity.kind == .independent
+            )
+            return false
+        }
+        guard command.writer.session.hasLoadedPersistedState else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(
+                operation: operation,
+                reason: .persistedStateNotLoaded,
+                isIndependentHost: command.writer.scope.executableHost?.route.identity.kind == .independent
+            )
+            return false
+        }
         let owner = command.writer.scope
         let session = command.writer.session
         let previous = session.oversight

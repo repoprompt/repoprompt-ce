@@ -1798,7 +1798,7 @@ final class AgentSessionLinkRuntimeBridge {
         bindingChangeCancellable = NotificationCenter.default
             .publisher(for: .agentSessionBindingDidChange)
             .compactMap { note -> (Int, UUID)? in
-                guard let windowID = note.userInfo?["windowID"] as? Int,
+                guard let windowID = (note.userInfo?["routeID"] as? Int) ?? (note.userInfo?["windowID"] as? Int),
                       let tabID = note.userInfo?["tabID"] as? UUID
                 else { return nil }
                 return (windowID, tabID)
@@ -5900,15 +5900,33 @@ final class AgentSessionLinkRuntimeBridge {
     // MARK: - Lane status notices
 
     private func autoWakeConfigurationTarget(
-        _ observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        _ observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation
     ) async -> (AgentSessionLinkEndpointHost, AgentSessionLinkEndpointCandidate, Int)? {
-        guard let host,
-              let candidate = host.agentSessionLinkCandidates()
-              .first(where: { $0.domainEndpoint == observerEndpoint }) else { return nil }
+        guard let host else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeHostMissing)
+            return nil
+        }
+        guard let candidate = host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false),
+              candidate.domainEndpoint == observerEndpoint
+        else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeCandidateMissingPreHop)
+            return nil
+        }
         let activeLinkCount = await authority.projectionInputs(forEndpoint: observerEndpoint).outbound.items.count
         // Re-prove the exact endpoint after the authority hop, retaining the original candidate.
-        guard !isFrozenForTermination, let host = self.host,
-              host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == observerEndpoint }) else { return nil }
+        guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeFrozen)
+            return nil
+        }
+        guard let host = self.host else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeHostMissing)
+            return nil
+        }
+        guard host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false)?.domainEndpoint == observerEndpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeCandidateMissingPostHop)
+            return nil
+        }
         return (host, candidate, activeLinkCount)
     }
 
@@ -5929,9 +5947,13 @@ final class AgentSessionLinkRuntimeBridge {
     ) async -> AgentMonitorPassiveNoticeOutcome {
         let staleMessage = "That Agent session is no longer active."
         guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .automaticUpdates, reason: .bridgeFrozen)
             return .failed(message: "RepoPrompt is shutting down, so auto-wake wasn’t changed.")
         }
-        guard let (host, candidate, activeLinkCount) = await autoWakeConfigurationTarget(observerEndpoint) else {
+        guard let (host, candidate, activeLinkCount) = await autoWakeConfigurationTarget(
+            observerEndpoint,
+            operation: .automaticUpdates
+        ) else {
             return .failed(message: staleMessage)
         }
         guard host.agentSessionLinkAutoWakeOnUpdatesEnabled(for: candidate) != enabled else {
@@ -5952,8 +5974,14 @@ final class AgentSessionLinkRuntimeBridge {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) async -> AgentMonitorPassiveNoticeOutcome {
         let staleMessage = "That Agent session is no longer active."
-        guard !isFrozenForTermination,
-              let (host, candidate, activeLinkCount) = await autoWakeConfigurationTarget(observerEndpoint)
+        guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .selectedTargets, reason: .bridgeFrozen)
+            return .failed(message: staleMessage)
+        }
+        guard let (host, candidate, activeLinkCount) = await autoWakeConfigurationTarget(
+            observerEndpoint,
+            operation: .selectedTargets
+        )
         else { return .failed(message: staleMessage) }
         let current = host.agentSessionLinkAutoWakeTargetSessionIDs(for: candidate)
         guard current != targetSessionIDs else {
@@ -6278,11 +6306,16 @@ final class AgentSessionLinkRuntimeBridge {
         seconds: Int,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard !isFrozenForTermination,
-              let host,
-              host.agentSessionLinkCandidates()
-              .contains(where: { $0.domainEndpoint == observerEndpoint })
-        else {
+        guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .routineInterval, reason: .bridgeFrozen)
+            return false
+        }
+        guard let host else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .routineInterval, reason: .bridgeHostMissing)
+            return false
+        }
+        guard host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false)?.domainEndpoint == observerEndpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .routineInterval, reason: .bridgeCandidateMissingPreHop)
             return false
         }
         return host.agentSessionLinkSetRoutineWakeInterval(
@@ -6299,7 +6332,12 @@ final class AgentSessionLinkRuntimeBridge {
         seconds: Int,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard isPeriodicWakeObserverLive(for: observerEndpoint), let host else { return false }
+        guard isPeriodicWakeObserverLive(for: observerEndpoint), let host else {
+            let reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason = isFrozenForTermination
+                ? .bridgeFrozen : (host == nil ? .bridgeHostMissing : .bridgeCandidateMissingPreHop)
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: reason)
+            return false
+        }
         return host.agentSessionLinkSetPeriodicIdleWake(
             enabled: enabled,
             seconds: seconds,
@@ -6308,8 +6346,10 @@ final class AgentSessionLinkRuntimeBridge {
     }
 
     func isPeriodicWakeObserverLive(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        guard !isFrozenForTermination, let host else { return false }
-        return host.agentSessionLinkCandidates().contains { $0.domainEndpoint == endpoint && !$0.isClosing }
+        guard !isFrozenForTermination, let host,
+              let candidate = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false)
+        else { return false }
+        return candidate.domainEndpoint == endpoint && !candidate.isClosing
     }
 
     /// Requests one manual wake for pending updates on the exact live incarnation.
@@ -6320,11 +6360,16 @@ final class AgentSessionLinkRuntimeBridge {
     func wakeNowForPendingOversightUpdates(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> AgentMonitorWakeNowOutcome {
-        guard !isFrozenForTermination,
-              let host,
-              host.agentSessionLinkCandidates()
-              .contains(where: { $0.domainEndpoint == observerEndpoint })
-        else {
+        guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .wakeNow, reason: .bridgeFrozen)
+            return .refused(.observerUnavailable)
+        }
+        guard let host else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .wakeNow, reason: .bridgeHostMissing)
+            return .refused(.observerUnavailable)
+        }
+        guard host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false)?.domainEndpoint == observerEndpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .wakeNow, reason: .bridgeCandidateMissingPreHop)
             return .refused(.observerUnavailable)
         }
         return host.agentSessionLinkRequestManualWakeNow(for: observerEndpoint)
@@ -6346,7 +6391,8 @@ final class AgentSessionLinkRuntimeBridge {
         switch await resolveAutoWakeSnoozeHost(
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID,
-            expectedReference: expectedReference
+            expectedReference: expectedReference,
+            operation: .snoozeRead
         ) {
         case let .failure(failure):
             .failure(failure)
@@ -6375,7 +6421,8 @@ final class AgentSessionLinkRuntimeBridge {
         switch await resolveAutoWakeSnoozeHost(
             observerEndpoint: observerEndpoint,
             targetSessionID: targetSessionID,
-            expectedReference: expectedReference
+            expectedReference: expectedReference,
+            operation: .snoozeMutate
         ) {
         case let .failure(failure):
             return .failure(failure)
@@ -6415,13 +6462,23 @@ final class AgentSessionLinkRuntimeBridge {
     private func resolveAutoWakeSnoozeHost(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         targetSessionID: UUID,
-        expectedReference: DomainAgentSessionLinkReference
+        expectedReference: DomainAgentSessionLinkReference,
+        operation: AgentSessionLinkAutoWakeDiagnostics.WakePolicyOperation
     ) async -> Result<AgentSessionLinkEndpointHost, AgentSessionLinkAutoWakeSnoozeFailure> {
-        guard !isFrozenForTermination else { return .failure(.shuttingDown) }
-        guard let host,
-              host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == observerEndpoint })
-        else { return .failure(.observerUnavailable) }
+        guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeFrozen)
+            return .failure(.shuttingDown)
+        }
+        guard let host else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeHostMissing)
+            return .failure(.observerUnavailable)
+        }
+        guard host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false)?.domainEndpoint == observerEndpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeCandidateMissingPreHop)
+            return .failure(.observerUnavailable)
+        }
         guard await revalidateObserver(endpoint: observerEndpoint) else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeObserverRevalidationFailed)
             return .failure(.observerUnavailable)
         }
         let outbound = await authority.projectionInputs(forEndpoint: observerEndpoint).outbound
@@ -6430,11 +6487,21 @@ final class AgentSessionLinkRuntimeBridge {
                 && $0.generation == expectedReference.generation
                 && $0.targetSessionID == targetSessionID
         }) else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeStaleReference)
             return .failure(.staleReference)
         }
-        guard !isFrozenForTermination, let host = self.host,
-              host.agentSessionLinkCandidates().contains(where: { $0.domainEndpoint == observerEndpoint })
-        else { return .failure(.observerUnavailable) }
+        guard !isFrozenForTermination else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeFrozen)
+            return .failure(.observerUnavailable)
+        }
+        guard let host = self.host else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeHostMissing)
+            return .failure(.observerUnavailable)
+        }
+        guard host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false)?.domainEndpoint == observerEndpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: operation, reason: .bridgeCandidateMissingPostHop)
+            return .failure(.observerUnavailable)
+        }
         return .success(host)
     }
 
@@ -7169,8 +7236,8 @@ final class AgentSessionLinkRuntimeBridge {
             return false
         }
         if registry.isDeletionInProgress(sessionID: endpoint.sessionID) { return false }
-        guard let observer = host.agentSessionLinkCandidates()
-            .first(where: { $0.domainEndpoint == endpoint })
+        guard let observer = host.agentSessionLinkCandidate(for: endpoint, includeLocation: false),
+              observer.domainEndpoint == endpoint
         else {
             await invalidate(endpoint: endpoint, reason: .observerIdentityDrift)
             return false

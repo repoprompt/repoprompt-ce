@@ -1652,6 +1652,50 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testSwitchPreWriteSendingSaveFailureRestoresReadyWithoutStranding() async throws {
+            enum Fault: Error { case duringWrite }
+            // Case 1: save is deferred before touching disk (.beforeWrite) -> revert to .ready cleanly.
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                try installSwitch(fixture)
+                let preparation = try await switchPreparation(fixture)
+                var writes = 0
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+                    writes += 1
+                    return fixture.rootURL.appendingPathComponent("switch.json")
+                }
+                session.isInstallingHandoffWorktreeBindings = true
+                defer { session.isInstallingHandoffWorktreeBindings = false }
+                let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
+                    preparation, session: session, stopFence: .init(session: session)
+                )
+                XCTAssertNil(messages)
+                XCTAssertEqual(writes, 0)
+                XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+                XCTAssertFalse(session.pendingHandoff.isStagedForSend)
+                XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
+            }
+            // Case 2: saver throws (.writeMayHaveCommitted) -> keep .sending inert because disk state is uncertain.
+            try await withFixture { fixture in
+                let session = fixture.sourceSession
+                try installSwitch(fixture)
+                let preparation = try await switchPreparation(fixture)
+                var writes = 0
+                fixture.viewModel.test_setAgentSessionSaver { _, _, _ in
+                    writes += 1
+                    throw Fault.duringWrite
+                }
+                let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
+                    preparation, session: session, stopFence: .init(session: session)
+                )
+                XCTAssertNil(messages)
+                XCTAssertEqual(writes, 1)
+                XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+                XCTAssertFalse(session.pendingHandoff.isStagedForSend)
+                XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
+            }
+        }
+
         func testSwitchAcceptedClearKeepsSuccessfulWriteDespitePostWriteDeferral() async throws {
             enum Fault: Error { case afterWrite }
             for drift in ["saveRequest", "transcript", "throwAfterWrite"] {
