@@ -173,17 +173,28 @@ extension AgentSessionLinkExecutionRuntime {
         session.pendingHandoff.providerSwitchDispatch = preparation.physicalDispatch
         let sending = session.pendingHandoff
         session.isDirty = true
-        var sendingSaverReturned = false
+        var sendingSavePhase: AgentSessionRequiredSavePhase = .beforeWrite
         let sendingSave = await flushSaveRequired(writer: writer, observingSavePhase: {
-            if case .writeReturned = $0 { sendingSaverReturned = true }
+            sendingSavePhase = $0
         })
         guard case .success = sendingSave else {
-            if sendingSaverReturned, writer.isCurrent, sessions[session.tabID] === session,
+            if writer.isCurrent, sessions[session.tabID] === session,
                session.currentRestorationBindingToken == preparation.binding, session.pendingHandoff == sending
             {
-                // This runtime has not released input to a runner. A known returned write may re-save
-                // ready, but never authorizes dispatch or replay of the accepted input.
-                await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                switch sendingSavePhase {
+                case .beforeWrite:
+                    // Storage was never written, so disk still holds `.ready`. Revert only the
+                    // in-memory staging mutation without inventing a fresh disk write.
+                    session.pendingHandoff.providerSwitchDelivery = .ready
+                    session.pendingHandoff.isStagedForSend = false
+                    session.pendingHandoff.providerSwitchDispatch = nil
+                case .writeReturned, .durablySaved:
+                    // This runtime has not released input to a runner. A known returned write may re-save
+                    // ready, but never authorizes dispatch or replay of the accepted input.
+                    await providerSwitchRestoreReadyBeforeDispatch(writer: writer, sending: sending)
+                case .writeMayHaveCommitted:
+                    break
+                }
             }
             // Unknown writes or loss of writer currency remain inert sending. Equality includes
             // the originating writer incarnation, so this only releases our transient proof.

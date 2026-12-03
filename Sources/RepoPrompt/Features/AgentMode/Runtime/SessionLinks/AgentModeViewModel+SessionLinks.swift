@@ -1206,7 +1206,7 @@ extension AgentModeViewModel {
         agentSessionLinkPruneProjections()
         for tabID in closedTabIDs {
             AgentSessionLinkInvalidationSink.bindingEnded(
-                windowID: windowID,
+                windowID: runtimeHost.routeID,
                 tabID: tabID,
                 reason: .tabClosed
             )

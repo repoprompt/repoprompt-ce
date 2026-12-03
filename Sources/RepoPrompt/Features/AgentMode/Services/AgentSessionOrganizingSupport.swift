@@ -715,14 +715,44 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     private struct LoadedCarrierProjection {
         /// Physical uniqueness is established by the shared carrier capture. Runtime is compared
         /// separately here; every other rendered fact must still agree across window replicas.
-        let record: DomainAgentSessionInventoryRecord
+        /// A replica whose metadata owner is not current (loading, suspended, or refused adoption)
+        /// still agrees on carrier fields while yielding metadata fields to an authoritative replica.
+        var record: DomainAgentSessionInventoryRecord
+        var hasCurrentMetadataOwner: Bool
         var lastActivityAt: Date
         var runtime = LoadedRuntimeEvidence()
 
-        mutating func merge(
-            record: DomainAgentSessionInventoryRecord, lastActivityAt: Date, observation: LoadedRuntimeObservation
+        private static func carrierFieldsMatch(
+            _ lhs: DomainAgentSessionInventoryRecord,
+            _ rhs: DomainAgentSessionInventoryRecord
         ) -> Bool {
-            guard self.record == record else { return false }
+            lhs.sessionID == rhs.sessionID
+                && lhs.name == rhs.name
+                && lhs.workspaceID == rhs.workspaceID
+                && lhs.workspaceName == rhs.workspaceName
+                && lhs.isLoaded == rhs.isLoaded
+                && lhs.isArchived == rhs.isArchived
+                && lhs.isPinned == rhs.isPinned
+                && lhs.pinnedOrder == rhs.pinnedOrder
+                && lhs.sidebarGroup == rhs.sidebarGroup
+                && lhs.sidebarGroupOrder == rhs.sidebarGroupOrder
+        }
+
+        mutating func merge(
+            record: DomainAgentSessionInventoryRecord,
+            hasCurrentMetadataOwner: Bool,
+            lastActivityAt: Date,
+            observation: LoadedRuntimeObservation
+        ) -> Bool {
+            if self.hasCurrentMetadataOwner == hasCurrentMetadataOwner {
+                guard self.record == record else { return false }
+            } else {
+                guard Self.carrierFieldsMatch(self.record, record) else { return false }
+                if hasCurrentMetadataOwner {
+                    self.record = record
+                    self.hasCurrentMetadataOwner = true
+                }
+            }
             self.lastActivityAt = max(self.lastActivityAt, lastActivityAt)
             runtime.observe(observation)
             return true
@@ -839,13 +869,22 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                 worktreeCount: entry?.worktreeBindingSummaries.count ?? history?.worktreeBindingSummaries.count ?? 0
             )
             if var existing = projections[sessionID] {
-                if existing.merge(record: record, lastActivityAt: lastActivity, observation: observation) {
+                if existing.merge(
+                    record: record,
+                    hasCurrentMetadataOwner: row.hasCurrentMetadataOwner,
+                    lastActivityAt: lastActivity,
+                    observation: observation
+                ) {
                     projections[sessionID] = existing
                 } else {
                     unresolved[sessionID] = AgentSessionInventoryReadFailure.Reason.replicaMismatch.rawValue
                 }
             } else {
-                var projection = LoadedCarrierProjection(record: record, lastActivityAt: lastActivity)
+                var projection = LoadedCarrierProjection(
+                    record: record,
+                    hasCurrentMetadataOwner: row.hasCurrentMetadataOwner,
+                    lastActivityAt: lastActivity
+                )
                 projection.runtime.observe(observation)
                 projections[sessionID] = projection
             }

@@ -91,7 +91,7 @@ struct AgentMonitorPill: View {
         .accessibilityValue(props.accessibilityValue)
         .accessibilityHint("Opens cross-window session oversight")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            AgentMonitorPopoverView(props: props)
+            AgentMonitorPopoverView(statusPillsUI: statusPillsUI)
         }
     }
 }
@@ -99,7 +99,10 @@ struct AgentMonitorPill: View {
 // MARK: - Popover
 
 struct AgentMonitorPopoverView: View {
-    let props: AgentMonitorPillProps
+    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    private var props: AgentMonitorPillProps {
+        statusPillsUI.snapshot.monitor
+    }
 
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -259,7 +262,10 @@ struct AgentMonitorPopoverView: View {
             refreshPreview()
         }
         .onChange(of: props.sessionID) { _, _ in refreshPreview() }
-        .onChange(of: props.endpoint) { _, endpoint in overseerEnableState.rebind(to: endpoint) }
+        .onChange(of: props.endpoint) { _, endpoint in
+            overseerEnableState.rebind(to: endpoint)
+            autoWakeFailureMessage = nil
+        }
         .onChange(of: existingOutboundTargetIDs) { _, _ in refreshPreview() }
         .onDisappear {
             // Presentation only. The revocation itself already committed and stays committed.
@@ -1280,6 +1286,7 @@ struct AgentMonitorPopoverView: View {
     ) {
         guard !busyRowKeys.contains(row.rowKey) else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .snoozeMutate, reason: .uiMissingEndpoint)
             setRowFeedback(
                 row.rowKey,
                 .failure(AgentMonitorAutoWakeSnoozeCopy.unavailableMessage)
@@ -1354,6 +1361,7 @@ struct AgentMonitorPopoverView: View {
     private func setAutoWakeOnUpdates(_ enabled: Bool) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .automaticUpdates, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1375,6 +1383,7 @@ struct AgentMonitorPopoverView: View {
     private func setRoutineWakeInterval(enabled: Bool, seconds: Int) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .routineInterval, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1389,6 +1398,7 @@ struct AgentMonitorPopoverView: View {
     private func setPeriodicIdleWake(enabled: Bool, seconds: Int) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1406,6 +1416,7 @@ struct AgentMonitorPopoverView: View {
     /// because the pending section is about to show it.
     private func wakeNowForPendingUpdates() {
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .wakeNow, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1438,6 +1449,7 @@ struct AgentMonitorPopoverView: View {
     private func setAutoWakeTargets(_ targetSessionIDs: Set<UUID>) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .selectedTargets, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
