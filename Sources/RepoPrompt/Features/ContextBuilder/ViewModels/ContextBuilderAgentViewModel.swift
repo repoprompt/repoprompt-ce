@@ -710,7 +710,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     @Published private(set) var runModelRaw: String?
     @Published private(set) var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
     @Published private(set) var acpDynamicModelRevision: Int = 0
-    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .headless)
+    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue else { return }
@@ -1020,7 +1020,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func modelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.options(
+            for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
+        )
     }
 
     func selectModel(rawModel: String) {
@@ -1247,7 +1249,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func defaultModelRaw(for agent: AgentProviderKind) -> String {
-        AgentModelCatalog.defaultModelRaw(for: agent, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.defaultModelRaw(
+            for: agent, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
+        )
     }
 
     private func normalizedSelection(agentRaw: String?, modelRaw: String?) -> AgentModelCatalog.NormalizedAgentSelection {
@@ -1256,7 +1260,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             modelRaw: modelRaw,
             availability: agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels,
-            surface: .headless
+            surface: .contextBuilder
         )
     }
 
@@ -1281,7 +1285,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func refreshAvailableAgents() {
-        availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .headless)
+        availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func isModelRawValidForSelectedAgent(_ rawModel: String) -> Bool {
@@ -1289,7 +1293,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             rawModel: rawModel,
             for: selectedAgent,
             availability: agentAvailabilityContext,
-            codexDynamicModels: codexDynamicModels
+            codexDynamicModels: codexDynamicModels,
+            surface: .contextBuilder
         )
     }
 
@@ -2807,13 +2812,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 return .cancelled
             }
 
-            let modelString = record.modelRaw == AgentModel.defaultModel.rawValue ? nil : record.modelRaw
             let providerWorkspacePath = record.mcpConfiguration?.providerWorkspacePath
                 ?? record.workspaceContext?.providerWorkspacePath
                 ?? currentWorkspacePath
             let provider = providerFactory(
                 record.agentKind,
-                modelString,
+                record.providerModelOverride,
                 providerWorkspacePath,
                 record.modelParameterSelections
             )
