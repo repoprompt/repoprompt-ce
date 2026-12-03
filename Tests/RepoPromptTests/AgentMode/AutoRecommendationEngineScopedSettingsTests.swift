@@ -16,7 +16,8 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
             aiQueriesService: AIQueriesService(keyManager: keyManager),
             keyManager: keyManager,
             loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { runtimeInstalled }
+            antigravityRuntimeInstalledProvider: { runtimeInstalled },
+            antigravityCLIInstalledProvider: { false }
         )
         defer { settings.prepareForWindowClose() }
 
@@ -29,6 +30,42 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
 
         XCTAssertEqual(settings.antigravitySetupStatus, .notInstalled)
         XCTAssertFalse(settings.agentModeAvailabilityContext.antigravityAvailable)
+    }
+
+    func testRestoringSavedAntigravityDiscoveryRequiresStandaloneCLI() {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let model = "fixture-discovery-model"
+        _ = registry.updateDiscoveredModels(.init(
+            options: [.init(rawValue: model, displayName: model, description: nil, isDefault: true)],
+            currentModelRaw: model
+        ), for: .antigravity)
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        var standaloneInstalled = true
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { true },
+            antigravityCLIInstalledProvider: { standaloneInstalled }
+        )
+        defer { settings.prepareForWindowClose() }
+
+        func restoredSelection() -> AgentModelCatalog.NormalizedAgentSelection? {
+            AutoRecommendationEngine.resolveContextBuilderSelection(
+                persistedAgentRaw: AgentProviderKind.antigravity.rawValue,
+                persistedModelRaw: model,
+                availability: settings.contextBuilderRestorationAvailabilityContext,
+                enabledRecommendationProviders: [.antigravity]
+            )
+        }
+
+        XCTAssertEqual(restoredSelection(), .init(agent: .antigravity, modelRaw: model))
+        XCTAssertFalse(settings.modelRouterAvailabilityContext.antigravityAvailable)
+        standaloneInstalled = false
+        XCTAssertNil(restoredSelection())
+        XCTAssertTrue(settings.agentModeAvailabilityContext.antigravityAvailable)
     }
 
     func testOperationIdentityRejectsWorkspaceAndInheritanceChanges() {

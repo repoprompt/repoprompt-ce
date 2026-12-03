@@ -332,6 +332,44 @@ final class ACPProviderSessionIdentityTests: XCTestCase {
         }
     }
 
+    func testAntigravityOneShotRefusesOversizeTextBeforeTransport() async throws {
+        let workspace = try makeTemporaryDirectory()
+        let record = workspace.appendingPathComponent("requests.jsonl")
+        let provider = try FakeACPProvider(
+            providerID: .antigravity,
+            commandPath: makeFakeACPServerScript().path,
+            environment: ["ACP_RECORD_PATH": record.path, "ACP_PROMPT_CAPABILITIES": "{}"],
+            builds: BuildObserver()
+        )
+        let bridge = ACPHeadlessAgentProviderBridge(
+            providerName: "Antigravity",
+            makeProvider: { provider },
+            makeRequest: { _, _ in self.makeRunRequest(agentKind: .antigravity, workspacePath: workspace.path) },
+            makeController: { provider, request, _ in
+                try ACPAgentSessionController(
+                    provider: provider,
+                    runRequest: request,
+                    requestTimeouts: .init(bootstrapSeconds: 5, operationalSeconds: 5),
+                    allowsProviderProcessLaunchForTesting: true
+                )
+            },
+            approvalPolicy: .declineUnsupported
+        )
+        let boundary = String(repeating: "🧪", count: 48000)
+        do {
+            let stream = try await bridge.streamAgentMessage(AgentMessage(userMessage: boundary + "!"))
+            for try await _ in stream {}
+            XCTFail("Oversized Antigravity text must be refused")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, AIProviderError.invalidConfiguration(detail: "Antigravity prompt exceeds 192,000 UTF-8 bytes.").localizedDescription)
+        }
+        XCTAssertTrue(recordedPrompts(at: record).isEmpty)
+        let stream = try await bridge.streamAgentMessage(AgentMessage(userMessage: boundary))
+        for try await _ in stream {}
+        XCTAssertEqual(recordedPrompts(at: record).count, 1)
+        await bridge.dispose()
+    }
+
     func testExplicitTextBudgetRefusesBeforeWritingAndLeavesControllerReusable() async throws {
         let workspace = try makeTemporaryDirectory()
         let record = workspace.appendingPathComponent("requests.jsonl")
