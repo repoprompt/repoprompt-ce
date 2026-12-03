@@ -684,7 +684,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
 
     private enum LoadedRuntimeObservation {
         case live(DomainAgentSessionInventoryRunState)
-        case fallback(DomainAgentSessionInventoryRunState)
+        case fallback(DomainAgentSessionInventoryRunState?)
         case bindingConflict
     }
 
@@ -698,7 +698,8 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         mutating func observe(_ observation: LoadedRuntimeObservation) {
             switch observation {
             case let .live(state): liveStates.insert(state)
-            case let .fallback(state): fallbackStates.insert(state)
+            case let .fallback(state):
+                if let state { fallbackStates.insert(state) }
             case .bindingConflict: break
             }
         }
@@ -818,13 +819,17 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         let observations: [LoadedRuntimeObservation] = rows.map { row in
             let candidateHistory = historyByID[row.sessionID]?.0
             let history = row.hasCurrentMetadataOwner && candidateHistory?.workspaceID == row.workspaceID ? candidateHistory : nil
-            let fallback = DomainAgentSessionInventoryRunState.classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw)
+            // The awaiting presenter has no saved run-state evidence. An independently
+            // qualified live binding can still contribute below.
+            let awaitingAdoption = row.window.agentModeViewModel.isAwaitingWorkspaceAdoption
+            let fallback: DomainAgentSessionInventoryRunState? = awaitingAdoption
+                ? nil : .classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw)
             if row.stashedTabID != nil { return .fallback(fallback) }
             let state = bindingStates[ObjectIdentifier(row.window)]?[row.sessionID]
             if state == .ambiguous { return .bindingConflict }
             if state == .idle || state == .running {
                 guard let session = row.window.agentModeViewModel.sessions[row.tab.id], session.activeAgentSessionID == row.sessionID else {
-                    return .fallback(.unknown)
+                    return .fallback(awaitingAdoption ? nil : .unknown)
                 }
                 return .live(.classify(rawValue: session.runState.rawValue))
             }
