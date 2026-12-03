@@ -134,7 +134,7 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
             message: AIMessage(systemPrompt: "system", userMessage: "prompt"),
             model: .claude4Sonnet,
             tabID: UUID(),
-            completionPolicy: .contextBuilderStrict,
+            completionPolicy: .providerCompleted,
             onProgress: { text, reasoning in progressCalls.append((text, reasoning)) }
         )
 
