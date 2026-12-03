@@ -429,7 +429,7 @@ struct AgentMonitorPendingUpdates: Equatable {
 }
 
 enum AgentMonitorPeriodicWakeCopy {
-    static let label = "Wake after being idle for:"
+    static let label = "Keep-alive interval"
     static let intervalLabel = "Periodic wake interval"
     static let tooltip = """
     While overseeing another session, wake after this much idle time, even without updates. \
