@@ -194,54 +194,6 @@ extension AgentSessionLinkRuntimeBridge {
     /// evaluated in the nonisolated context a default argument expression lives in.
     nonisolated static let defaultIntentSettlementSeconds: TimeInterval = 2
 
-    /// Synchronous freeze. Idempotent, and safe to call from `applicationWillTerminate`.
-    ///
-    /// After this, no Add/Stop/cleanup is admitted, launch reconciliation stops, and every teardown
-    /// callback is barred from deleting durable intent — quitting must preserve the user's saved
-    /// oversight, not tear it down one window-close notification at a time.
-    func freezeForTermination() {
-        guard !isFrozenForTermination else { return }
-        ServerNetworkManager.catalogAdvertisementDidChange()
-        isFrozenForTermination = true
-        // The deletion registry owns reported per-session removals. Closing its admission and
-        // checking both disk attempts and commit callbacks in this same MainActor turn proves that
-        // no later reported removal can invalidate a clean scope seal. If anything is pending, leave the
-        // scope document open and require fresh approval next launch. Ephemeral fixtures have no
-        // scope document to seal and must not freeze the process-global deletion fixture.
-        let mayRestoreScopes = delegationScopes.availability == .ready
-            && AgentSessionDeletionRegistry.shared.freezeNewDeletionAdmissionForTermination()
-        delegationScopes.freezeForTermination(allowRestoration: mayRestoreScopes)
-        // Presentation-only work is dropped rather than drained: a queued projection repaint has no
-        // durable or agent-visible consequence, so nothing about quitting has to wait for it.
-        pendingMonitorTargetEndpoints.removeAll()
-        pendingMonitorObserverEndpoints.removeAll()
-        monitorSeenByReference.removeAll()
-        menuCatalog = nil
-        sidebarObserverIndex = nil
-        projectedEndpoints.removeAll()
-        // Queued sends die with the process by design. They are pre-authorization for a delivery the
-        // user is not present for, and quitting ends the turn that authorized them; nothing about a
-        // queued message is expected back next launch.
-        pendingSendsByReference.removeAll()
-        pendingSendResultsByReference.removeAll()
-        // Queued notices die with the process by design: they were only ever owed to a *future*
-        // naturally started turn, and quitting means there is none.
-        passiveNoticesByObserver.removeAll()
-        monitorProjectionRefreshTask?.cancel()
-        launchCoordinator?.freeze()
-        // In-flight establishment is marked shutting-down. Cancellation is only the wake-up: none of
-        // the authority or store calls below check it, so the fence that actually holds is the
-        // freeze recheck every phase of `performFreshEstablishment` performs before it reserves,
-        // activates, or reports success.
-        for task in establishmentTasks.values {
-            task.cancel()
-        }
-        for entry in laneCreationTasks.values {
-            entry.task.cancel()
-        }
-        laneCreationTasks.removeAll()
-    }
-
     /// Waits, within one total deadline, for pre-freeze Add/Stop transactions to reach a settled
     /// durable state, then confirms the store's ordering.
     ///

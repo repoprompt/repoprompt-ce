@@ -986,22 +986,6 @@ extension AgentSessionLinkExecutionRuntime {
         return agentSessionLinkAutoWakeAttemptIsStillEligible(attempt, session: session)
     }
 
-    func agentSessionLinkSetAutoWakePhase(
-        _ phase: AgentSessionLinkAutoWakeAttempt.Phase,
-        wakeID: UUID,
-        endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) {
-        guard let session = sessions[endpoint.tabID],
-              var attempt = session.oversight.pendingAutoWake,
-              attempt.wakeID == wakeID
-        else {
-            return
-        }
-        guard attempt.phase != phase else { return }
-        attempt.phase = phase
-        session.oversight.pendingAutoWake = attempt
-    }
-
     func agentSessionLinkLogAutoWakeGate(
         _ endpoint: DomainAgentSessionLinkEndpointIdentity,
         _ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?,

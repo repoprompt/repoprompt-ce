@@ -40,9 +40,7 @@ final class AgentSessionLinkRuntimeBridge {
         authority: sharedLinkAuthority
     )
 
-    /// Explicit UI-only opt-in, exact-incarnation scoped and intentionally not persisted.
-    var readOnlyApprovalTokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
-    var readOnlyApprovalTasks: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    let readOnlyApprovalState = ReadOnlyApprovalState()
 
     var restorePerfRecorder: any WorkspaceRestorePerfRecording
 
@@ -321,7 +319,7 @@ final class AgentSessionLinkRuntimeBridge {
     let authority: DomainAgentSessionLinkAuthority
     var localInputGenerations: [DomainAgentSessionLinkEndpointIdentity: UInt64] = [:]
     var localInputReleaseTasks: [DomainAgentSessionLinkEndpointIdentity: Task<Void, Never>] = [:]
-    weak var host: AgentSessionLinkEndpointHost?
+    private(set) weak var host: AgentSessionLinkEndpointHost?
     var creatorNames = AgentSessionCreatorNames()
 
     /// Settles UI-only name changes at the source owner; no authority or candidate sweep on rename.
@@ -422,12 +420,12 @@ final class AgentSessionLinkRuntimeBridge {
     /// Deliberately not constructed here. The bridge is a process singleton, so a self-bootstrapping
     /// store would perform production Application Support I/O inside every focused test that builds a
     /// bridge. Until one is installed, Add and Stop still linearize by pair but persist nothing.
-    var intentStore: AgentSessionOversightIntentStore?
+    private(set) var intentStore: AgentSessionOversightIntentStore?
     private var didFinishInitialIntentLoad = false
     private var didSeedLaunchEntries = false
     /// Bounded automatic reauthorization of the launch snapshot. Created lazily so a bridge with no
     /// durable layer never allocates one.
-    var launchCoordinator: AgentSessionOversightLaunchCoordinator?
+    private(set) var launchCoordinator: AgentSessionOversightLaunchCoordinator?
     var launchPreparedTargetIDs: Set<UUID> = []
     weak var launchPreparationWindowHost: (any PreparedAgentSessionRuntimeRegistry)?
     var overseeWatchNow: @MainActor () -> Date = Date.init
@@ -438,7 +436,55 @@ final class AgentSessionLinkRuntimeBridge {
     var persistencePresentation = AgentSessionOversightPersistencePresentation.noDurableLayer
     /// Termination freeze. Set synchronously, before any async shutdown work, and never cleared:
     /// after it, no Add/Stop/cleanup is admitted and no teardown callback may delete durable intent.
-    var isFrozenForTermination = false
+    private(set) var isFrozenForTermination = false
+
+    /// Synchronous freeze. Idempotent, and safe to call from `applicationWillTerminate`.
+    ///
+    /// After this, no Add/Stop/cleanup is admitted, launch reconciliation stops, and every teardown
+    /// callback is barred from deleting durable intent — quitting must preserve the user's saved
+    /// oversight, not tear it down one window-close notification at a time.
+    func freezeForTermination() {
+        guard !isFrozenForTermination else { return }
+        ServerNetworkManager.catalogAdvertisementDidChange()
+        isFrozenForTermination = true
+        // The deletion registry owns reported per-session removals. Closing its admission and
+        // checking both disk attempts and commit callbacks in this same MainActor turn proves that
+        // no later reported removal can invalidate a clean scope seal. If anything is pending, leave the
+        // scope document open and require fresh approval next launch. Ephemeral fixtures have no
+        // scope document to seal and must not freeze the process-global deletion fixture.
+        let mayRestoreScopes = delegationScopes.availability == .ready
+            && AgentSessionDeletionRegistry.shared.freezeNewDeletionAdmissionForTermination()
+        delegationScopes.freezeForTermination(allowRestoration: mayRestoreScopes)
+        // Presentation-only work is dropped rather than drained: a queued projection repaint has no
+        // durable or agent-visible consequence, so nothing about quitting has to wait for it.
+        pendingMonitorTargetEndpoints.removeAll()
+        pendingMonitorObserverEndpoints.removeAll()
+        monitorSeenByReference.removeAll()
+        menuCatalog = nil
+        sidebarObserverIndex = nil
+        projectedEndpoints.removeAll()
+        // Queued sends die with the process by design. They are pre-authorization for a delivery the
+        // user is not present for, and quitting ends the turn that authorized them; nothing about a
+        // queued message is expected back next launch.
+        discardPendingSendsForTermination()
+        // Queued notices die with the process by design: they were only ever owed to a *future*
+        // naturally started turn, and quitting means there is none.
+        passiveNoticesByObserver.removeAll()
+        monitorProjectionRefreshTask?.cancel()
+        launchCoordinator?.freeze()
+        // In-flight establishment is marked shutting-down. Cancellation is only the wake-up: none of
+        // the authority or store calls below check it, so the fence that actually holds is the
+        // freeze recheck every phase of `performFreshEstablishment` performs before it reserves,
+        // activates, or reports success.
+        for task in establishmentTasks.values {
+            task.cancel()
+        }
+        for entry in laneCreationTasks.values {
+            entry.task.cancel()
+        }
+        laneCreationTasks.removeAll()
+    }
+
     /// Bridge-registered pre-freeze transactions. Bounded settlement waits only for these.
     var registeredTransactionIDs: Set<UUID> = []
     /// Resumed by whichever of "last transaction finished" and "deadline elapsed" happens first.
@@ -512,19 +558,7 @@ final class AgentSessionLinkRuntimeBridge {
     /// observation immediately produces a burst of identical rebuilds. Publishing those would advance
     /// the authority's `change_sequence` and wake waiters for a state that never changed.
     var lastPublishedSnapshotBySession: [UUID: DomainAgentSessionObservationSnapshot] = [:]
-    /// At most one pre-authorized send per **current link generation**.
-    ///
-    /// Deliberately a plain main-actor dictionary rather than a queue subsystem: there is no
-    /// persistence, no history, no priority, no second message, and no timer. Every entry is keyed by
-    /// the exact generation it was admitted under, so a revoked or re-added link starts empty rather
-    /// than inheriting work the user granted under authority they have since removed.
-    var pendingSendsByReference: [DomainAgentSessionLinkReference: AgentSessionLinkPendingSend] = [:]
-    /// The single terminal outcome each link retains for its observer's `poll`.
-    ///
-    /// Overwritten by the next queue mutation and dropped with the link. It exists so a queued
-    /// delivery that settled between two polls is still observable without a notification subsystem.
-    var pendingSendResultsByReference:
-        [DomainAgentSessionLinkReference: AgentSessionLinkPendingSendResult] = [:]
+    let pendingSendState = PendingSendState()
     /// Injected so the bridge never imports the MCP connection actor in tests.
     let toolAdvertisementInvalidator: @Sendable (UUID) async -> Void
     /// Reconciliation clock for status-edge timestamps. Injected so a test can assert that the

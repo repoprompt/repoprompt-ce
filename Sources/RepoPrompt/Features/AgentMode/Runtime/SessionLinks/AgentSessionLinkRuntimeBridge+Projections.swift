@@ -717,7 +717,7 @@ extension AgentSessionLinkRuntimeBridge {
                 isFrozenForTermination: isFrozenForTermination
             )
         )
-        props.readOnlyAutoApprovalEnabled = readOnlyApprovalTokens[endpoint] != nil
+        props.readOnlyAutoApprovalEnabled = isReadOnlyAutoApprovalEnabled(for: endpoint)
         return MonitorProjection(props: props, statusSamples: statusSamples, sampleOwners: sampleOwners)
     }
 

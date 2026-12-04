@@ -482,6 +482,22 @@ extension AgentSessionLinkExecutionRuntime {
         }
     }
 
+    private func agentSessionLinkSetAutoWakePhase(
+        _ phase: AgentSessionLinkAutoWakeAttempt.Phase,
+        wakeID: UUID,
+        endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        guard let session = sessions[endpoint.tabID],
+              var attempt = session.oversight.pendingAutoWake,
+              attempt.wakeID == wakeID
+        else {
+            return
+        }
+        guard attempt.phase != phase else { return }
+        attempt.phase = phase
+        session.oversight.pendingAutoWake = attempt
+    }
+
     private func cancelWakeAfterClaudeMaintenance(
         wakeID: UUID, endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession
     ) {

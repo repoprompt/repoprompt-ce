@@ -642,7 +642,7 @@ extension AgentSessionLinkRuntimeBridge {
             return .laneInUseInboundGeneration
         }
         guard relationships.outbound.items.isEmpty else { return .laneInUseOutbound }
-        guard pendingSendsByReference[lease.reference] == nil else { return .laneInUsePending }
+        guard !hasPendingSend(on: lease.reference) else { return .laneInUsePending }
         return nil
     }
 

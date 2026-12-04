@@ -11,6 +11,13 @@ import RepoPromptSettingsCore
 
 @MainActor
 extension AgentSessionLinkRuntimeBridge {
+    /// Explicit UI-only opt-in, exact-incarnation scoped and intentionally not persisted.
+    @MainActor
+    final class ReadOnlyApprovalState {
+        fileprivate var tokens: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
+        fileprivate var tasks: Set<DomainAgentSessionLinkEndpointIdentity> = []
+    }
+
     // MARK: - Lane status notices
 
     private func autoWakeConfigurationTarget(
@@ -308,7 +315,7 @@ extension AgentSessionLinkRuntimeBridge {
                 guard await managementLeaseIsStillAuthorized(lease) else { return false }
                 if request.readOnlyAutoApproval {
                     guard let readOnlyApprovalToken,
-                          readOnlyApprovalTokens[lease.observer] == readOnlyApprovalToken else { return false }
+                          readOnlyApprovalState.tokens[lease.observer] == readOnlyApprovalToken else { return false }
                 }
                 return true
             }
@@ -365,36 +372,40 @@ extension AgentSessionLinkRuntimeBridge {
         return true
     }
 
+    func isReadOnlyAutoApprovalEnabled(for observer: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+        readOnlyApprovalState.tokens[observer] != nil
+    }
+
     /// User consent only: this method has no MCP surface and changes no grant or wake setting.
     @discardableResult
     func setReadOnlyAutoApproval(_ enabled: Bool, observer: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         guard !isFrozenForTermination,
               host?.agentSessionLinkCandidate(for: observer, includeLocation: false) != nil else { return false }
         if enabled {
-            if readOnlyApprovalTokens[observer] == nil { readOnlyApprovalTokens[observer] = UUID() }
+            if readOnlyApprovalState.tokens[observer] == nil { readOnlyApprovalState.tokens[observer] = UUID() }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let links = await authority.links(forObserver: observer.sessionID)
                 scheduleReadOnlyApprovals(observer: observer, targetIDs: links.items.map(\.targetSessionID))
             }
         } else {
-            readOnlyApprovalTokens.removeValue(forKey: observer)
+            readOnlyApprovalState.tokens.removeValue(forKey: observer)
         }
         requestObserverLocalPolicyRepaint(for: observer)
         return true
     }
 
     func scheduleReadOnlyApprovals(observer: DomainAgentSessionLinkEndpointIdentity, targetIDs: [UUID]) {
-        guard let token = readOnlyApprovalTokens[observer], !readOnlyApprovalTasks.contains(observer) else { return }
-        readOnlyApprovalTasks.insert(observer)
+        guard let token = readOnlyApprovalState.tokens[observer], !readOnlyApprovalState.tasks.contains(observer) else { return }
+        readOnlyApprovalState.tasks.insert(observer)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { readOnlyApprovalTasks.remove(observer) }
+            defer { readOnlyApprovalState.tasks.remove(observer) }
             for targetID in targetIDs {
-                guard readOnlyApprovalTokens[observer] == token, !isFrozenForTermination else { return }
+                guard readOnlyApprovalState.tokens[observer] == token, !isFrozenForTermination else { return }
                 guard case let .success(target) = await authorizeTarget(
                     operation: .monitorRespond, observerEndpoint: observer, targetSessionID: targetID
-                ), readOnlyApprovalTokens[observer] == token,
+                ), readOnlyApprovalState.tokens[observer] == token,
                 let interaction = host?.agentSessionLinkPendingInteraction(for: target.candidate).interaction,
                 interaction.kind == .approval else { continue }
                 var request = AgentSessionLinkInteractionResponseRequest(

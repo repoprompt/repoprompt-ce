@@ -13,6 +13,33 @@ import RepoPromptSettingsCore
 extension AgentSessionLinkRuntimeBridge {
     // MARK: - One pending send per link generation
 
+    @MainActor
+    final class PendingSendState {
+        /// At most one pre-authorized send per **current link generation**.
+        ///
+        /// Deliberately a plain main-actor dictionary rather than a queue subsystem: there is no
+        /// persistence, no history, no priority, no second message, and no timer. Every entry is keyed by
+        /// the exact generation it was admitted under, so a revoked or re-added link starts empty rather
+        /// than inheriting work the user granted under authority they have since removed.
+        fileprivate var entries: [DomainAgentSessionLinkReference: AgentSessionLinkPendingSend] = [:]
+        /// The single terminal outcome each link retains for its observer's `poll`.
+        ///
+        /// Overwritten by the next queue mutation and dropped with the link. It exists so a queued
+        /// delivery that settled between two polls is still observable without a notification subsystem.
+        fileprivate var results:
+            [DomainAgentSessionLinkReference: AgentSessionLinkPendingSendResult] = [:]
+    }
+
+    func hasPendingSend(on reference: DomainAgentSessionLinkReference) -> Bool {
+        pendingSendState.entries[reference] != nil
+    }
+
+    func discardPendingSendsForTermination() {
+        guard isFrozenForTermination else { return }
+        pendingSendState.entries.removeAll()
+        pendingSendState.results.removeAll()
+    }
+
     /// Admits one pre-authorized send for delivery when the target next becomes sendable.
     ///
     /// Admission carries no proof about the caller's own turn. The user's exact direct grant is the
@@ -51,7 +78,7 @@ extension AgentSessionLinkRuntimeBridge {
         }
         @MainActor func arbitrateSlot() async -> SlotArbitration {
             switch AgentSessionLinkPendingSend.slotDecision(
-                current: pendingSendsByReference[reference],
+                current: pendingSendState.entries[reference],
                 idempotencyKey: idempotencyKey,
                 requestDigest: digest,
                 replacePending: replacePending
@@ -142,8 +169,8 @@ extension AgentSessionLinkRuntimeBridge {
             workflow: workflow,
             queuedAt: now()
         )
-        pendingSendsByReference[reference] = entry
-        pendingSendResultsByReference.removeValue(forKey: reference)
+        pendingSendState.entries[reference] = entry
+        pendingSendState.results.removeValue(forKey: reference)
         return await drainAndReport(
             reference: reference,
             revision: entry.revision,
@@ -171,21 +198,21 @@ extension AgentSessionLinkRuntimeBridge {
         // duplicate incarnation must not mutate a queue it does not hold the lease for.
         guard await authorizedObserver(target: target, host: host) != nil else { return .send(.rejected(.denied)) }
         let reference = target.lease.reference
-        guard let entry = pendingSendsByReference[reference] else { return .result(.notPending) }
+        guard let entry = pendingSendState.entries[reference] else { return .result(.notPending) }
         // Matched on both the current link reference and the key, so a stale cancel issued against an
         // entry that has since been replaced removes nothing.
         guard entry.idempotencyKey == idempotencyKey else { return .result(.pendingSendMismatch) }
         guard entry.phase.isCancellable else { return .result(.tooLate) }
-        pendingSendsByReference.removeValue(forKey: reference)
+        pendingSendState.entries.removeValue(forKey: reference)
         // A cancellation is a queue mutation like any other, so the outcome the slot was retaining
         // stops being current with it.
-        pendingSendResultsByReference.removeValue(forKey: reference)
+        pendingSendState.results.removeValue(forKey: reference)
         return .result(.cancelled)
     }
 
     /// A committed inbound drain cannot be withdrawn and must win before Stop admission.
     func hasCommittedInboundPendingSend(to targetEndpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
-        pendingSendsByReference.values.contains {
+        pendingSendState.entries.values.contains {
             $0.addresses(targetEndpoint) && !$0.phase.isCancellable
         }
     }
@@ -197,7 +224,7 @@ extension AgentSessionLinkRuntimeBridge {
         to targetEndpoint: DomainAgentSessionLinkEndpointIdentity,
         requiringNoCommittedDrain: Bool = true
     ) -> Bool {
-        let matching = pendingSendsByReference.filter { $0.value.addresses(targetEndpoint) }
+        let matching = pendingSendState.entries.filter { $0.value.addresses(targetEndpoint) }
         if requiringNoCommittedDrain, matching.values.contains(where: { !$0.phase.isCancellable }) {
             return false
         }
@@ -217,8 +244,8 @@ extension AgentSessionLinkRuntimeBridge {
         for lease: DomainAgentSessionLinkLease
     ) -> AgentSessionLinkPendingSendProjection {
         AgentSessionLinkPendingSendProjection(
-            pending: pendingSendsByReference[lease.reference],
-            lastResult: pendingSendResultsByReference[lease.reference]
+            pending: pendingSendState.entries[lease.reference],
+            lastResult: pendingSendState.results[lease.reference]
         )
     }
 
@@ -254,10 +281,10 @@ extension AgentSessionLinkRuntimeBridge {
         duplicate: Bool
     ) async -> QueueOutcome {
         await drainPendingSend(reference: reference)
-        if pendingSendsByReference[reference]?.revision == revision {
+        if pendingSendState.entries[reference]?.revision == revision {
             return .queued(replaced: replaced, duplicate: duplicate)
         }
-        guard let result = pendingSendResultsByReference[reference], result.revision == revision else {
+        guard let result = pendingSendState.results[reference], result.revision == revision else {
             // Cleared with no retained outcome: the link ended underneath the entry, which is the
             // same answer every other operation on a dead link gives.
             return .send(.rejected(.denied))
@@ -273,16 +300,16 @@ extension AgentSessionLinkRuntimeBridge {
     /// after every await it crosses.
     private func drainPendingSend(reference: DomainAgentSessionLinkReference) async {
         guard !isFrozenForTermination else {
-            pendingSendsByReference.removeValue(forKey: reference)
+            pendingSendState.entries.removeValue(forKey: reference)
             return
         }
-        guard var entry = pendingSendsByReference[reference], entry.phase == .pending else { return }
+        guard var entry = pendingSendState.entries[reference], entry.phase == .pending else { return }
         let revision = entry.revision
         // Opening the window also discards whatever it recorded earlier: this drain is about to
         // observe the target and the ledger for itself, so only edges that land from here on are
         // ones it can miss.
         entry.beginDrainWindow()
-        pendingSendsByReference[reference] = entry
+        pendingSendState.entries[reference] = entry
 
         let authorization = await authorizeTarget(
             operation: .monitorSend,
@@ -290,7 +317,7 @@ extension AgentSessionLinkRuntimeBridge {
             targetSessionID: entry.targetSessionID
         )
         // The authorization suspended; a replacement or cancellation may have landed in that window.
-        guard pendingSendsByReference[reference]?.revision == revision else { return }
+        guard pendingSendState.entries[reference]?.revision == revision else { return }
         guard case let .success(target) = authorization, target.lease.reference == reference else {
             // Either the grant is gone, or a *new* generation now owns this pair. A queued message
             // belongs to the exact generation that admitted it, so it is dropped rather than migrated
@@ -341,12 +368,12 @@ extension AgentSessionLinkRuntimeBridge {
         reference: DomainAgentSessionLinkReference,
         revision: UUID
     ) -> Bool {
-        guard var entry = pendingSendsByReference[reference],
+        guard var entry = pendingSendState.entries[reference],
               entry.revision == revision,
               entry.phase == .draining
         else { return false }
         entry.phase = .committing
-        pendingSendsByReference[reference] = entry
+        pendingSendState.entries[reference] = entry
         return true
     }
 
@@ -354,9 +381,9 @@ extension AgentSessionLinkRuntimeBridge {
         reference: DomainAgentSessionLinkReference,
         revision: UUID
     ) {
-        guard var entry = pendingSendsByReference[reference], entry.revision == revision else { return }
+        guard var entry = pendingSendState.entries[reference], entry.revision == revision else { return }
         entry.phase = .committed
-        pendingSendsByReference[reference] = entry
+        pendingSendState.entries[reference] = entry
     }
 
     /// Files one drain's outcome: park the entry for a later event, or end it and retain the single
@@ -370,7 +397,7 @@ extension AgentSessionLinkRuntimeBridge {
         // Past the cutoff the entry has to reach a terminal state. Re-parking it would resurrect a
         // delivery that already answered `too_late` to a cancel, and deliver a message the user
         // asked to stop.
-        let crossedCutoff = pendingSendsByReference[reference]
+        let crossedCutoff = pendingSendState.entries[reference]
             .map { $0.revision == revision && !$0.phase.isCancellable } ?? false
 
         func park(_ reason: AgentSessionLinkPendingSend.ParkReason, failure: AgentSessionLinkSendFailure?) {
@@ -383,9 +410,9 @@ extension AgentSessionLinkRuntimeBridge {
                 )
                 return
             }
-            guard var entry = pendingSendsByReference[reference], entry.revision == revision else { return }
+            guard var entry = pendingSendState.entries[reference], entry.revision == revision else { return }
             let releasedMidDrain = entry.park(reason: reason)
-            pendingSendsByReference[reference] = entry
+            pendingSendState.entries[reference] = entry
             guard releasedMidDrain else { return }
             // The only edge this park waits for already passed, inside the drain that just ended.
             // Re-driving it here is what makes the trigger lossless without a timer: the event is
@@ -467,10 +494,10 @@ extension AgentSessionLinkRuntimeBridge {
         idempotencyKey: String,
         retaining outcome: AgentSessionLinkPendingSendOutcome?
     ) {
-        guard pendingSendsByReference[reference]?.revision == revision else { return }
-        pendingSendsByReference.removeValue(forKey: reference)
+        guard pendingSendState.entries[reference]?.revision == revision else { return }
+        pendingSendState.entries.removeValue(forKey: reference)
         guard let outcome else { return }
-        pendingSendResultsByReference[reference] = AgentSessionLinkPendingSendResult(
+        pendingSendState.results[reference] = AgentSessionLinkPendingSendResult(
             revision: revision,
             idempotencyKey: idempotencyKey,
             outcome: outcome,
@@ -493,7 +520,7 @@ extension AgentSessionLinkRuntimeBridge {
 
     /// A changed target publication can resume delivery or settle input when a target becomes read-only.
     func notePendingSendReadiness(forTargetSession sessionID: UUID) {
-        let references = pendingSendsByReference
+        let references = pendingSendState.entries
             .filter { $0.value.targetSessionID == sessionID }
             .map(\.key)
         for reference in references {
@@ -511,7 +538,7 @@ extension AgentSessionLinkRuntimeBridge {
     /// retried across links. Detached rather than awaited so one settlement cannot recurse into the
     /// call stack of the send that produced it.
     func notePendingSendLedgerSettled(on reference: DomainAgentSessionLinkReference) {
-        for candidate in Array(pendingSendsByReference.keys) {
+        for candidate in Array(pendingSendState.entries.keys) {
             notePendingSendTrigger(
                 on: candidate,
                 releasing: AgentSessionLinkPendingSend.parkReasonsReleased(
@@ -533,14 +560,14 @@ extension AgentSessionLinkRuntimeBridge {
         on reference: DomainAgentSessionLinkReference,
         releasing reasons: Set<AgentSessionLinkPendingSend.ParkReason>
     ) {
-        guard var entry = pendingSendsByReference[reference] else { return }
+        guard var entry = pendingSendState.entries[reference] else { return }
         switch entry.phase {
         case .pending:
             guard reasons.contains(entry.parkReason) else { return }
             Task { [weak self] in await self?.drainPendingSend(reference: reference) }
         case .draining:
             entry.noteMissedDrainTriggers(reasons)
-            pendingSendsByReference[reference] = entry
+            pendingSendState.entries[reference] = entry
         case .committing, .committed:
             break
         }
@@ -555,8 +582,8 @@ extension AgentSessionLinkRuntimeBridge {
                 linkID: notice.linkID,
                 generation: notice.generation
             )
-            pendingSendsByReference.removeValue(forKey: reference)
-            pendingSendResultsByReference.removeValue(forKey: reference)
+            pendingSendState.entries.removeValue(forKey: reference)
+            pendingSendState.results.removeValue(forKey: reference)
         }
     }
 
@@ -572,7 +599,7 @@ extension AgentSessionLinkRuntimeBridge {
         // dropped. An entry admitted *during* those reads belongs to a link this pass never asked
         // about, so judging it by the membership this pass collected would delete the message a
         // caller was just told is queued.
-        let audited = pendingSendsByReference
+        let audited = pendingSendState.entries
         guard !audited.isEmpty else { return }
         var active: Set<DomainAgentSessionLinkReference> = []
         var queried: Set<UUID> = []
@@ -588,9 +615,9 @@ extension AgentSessionLinkRuntimeBridge {
         for (reference, entry) in audited where !active.contains(reference) {
             // Revision-checked as well, so a replacement installed during the reads survives even
             // though its predecessor was the entry this pass audited.
-            guard pendingSendsByReference[reference]?.revision == entry.revision else { continue }
-            pendingSendsByReference.removeValue(forKey: reference)
-            pendingSendResultsByReference.removeValue(forKey: reference)
+            guard pendingSendState.entries[reference]?.revision == entry.revision else { continue }
+            pendingSendState.entries.removeValue(forKey: reference)
+            pendingSendState.results.removeValue(forKey: reference)
         }
     }
 }
