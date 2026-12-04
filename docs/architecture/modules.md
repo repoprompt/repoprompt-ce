@@ -9,7 +9,7 @@ The app target (`RepoPromptApp`) is the composition and product-flow owner, not 
 | `RepoPrompt`, `RepoPromptMCP` | Thin executable entries | App or MCP core respectively |
 | `RepoPromptApp` | Product flow, UI, composition | May depend on lower app-free targets |
 | `RepoPromptMCPCore`, `RepoPromptDomainRuntime` | Headless CLI and domain runtime | Never depend on app |
-| `RepoPromptAgentRuntime` | Session incarnations, input routing, attempt identity, liveness, terminal settlement, core chat/transcript models, transcript engine, and pure runtime/link primitives | AIContracts, DomainRuntime, Instrumentation and Shared |
+| `RepoPromptAgentRuntime` | Session incarnations, input routing, attempt identity, liveness, terminal settlement, core chat/transcript/session models, transcript/handover builders, session-link transactions/sanitizers, and pure runtime/link primitives | AIContracts, DomainRuntime, Instrumentation, SettingsCore, Shared and VCS |
 | `RepoPromptMCPServer` | Unix/bootstrap transport, captured invocation dispatch, execution supervision and publication gates | DomainRuntime, Shared and Instrumentation; no app/UI/settings owner |
 | `RepoPromptCodeMapCore`, `RepoPromptRegexCore`, `RepoPromptWorkspaceCore`, `RepoPromptShared` | Narrow reusable cores | Never depend on app |
 | `RepoPromptFoundation`, `RepoPromptInstrumentation` | Reusable substrate and diagnostic sink contracts | Never depend on app |

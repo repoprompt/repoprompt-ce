@@ -142,13 +142,27 @@
     },
     "RepoPromptAgentRuntime": {
       "source_root": "Sources/RepoPromptAgentRuntime",
-      "allowed_dependencies": ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptInstrumentation", "RepoPromptShared"],
+      "allowed_dependencies": [
+        "RepoPromptAIContracts",
+        "RepoPromptDomainRuntime",
+        "RepoPromptInstrumentation",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
+        "RepoPromptVCS"
+      ],
       "test_target": "RepoPromptAgentRuntimeTests",
       "app_free_tests": true
     },
     "RepoPromptAgentRuntimeTests": {
       "source_root": "Tests/RepoPromptAgentRuntimeTests",
-      "allowed_dependencies": ["RepoPromptAgentRuntime", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptShared"]
+      "allowed_dependencies": [
+        "RepoPromptAgentRuntime",
+        "RepoPromptAIContracts",
+        "RepoPromptDomainRuntime",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
+        "RepoPromptVCS"
+      ]
     },
     "RepoPromptDomainRuntime": {
       "source_root": "Sources/RepoPromptDomainRuntime",
@@ -974,7 +988,27 @@
         "Sources/RepoPrompt/Features/AgentMode/Runtime/PerKeyTaskStore.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/WorkspaceLifetime/ListenerRegistry.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactInstantReturn.swift",
-        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactNoteEnvelope.swift"
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactNoteEnvelope.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AgentAutomationTurnAudit.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSession.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionMetadataIndex.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRestoreSupport.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionSubscriptionBinding.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionTranscriptBuilder.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeBinding.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeMergeOperation.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactState.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkAutoWakeModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkDeliveryReadiness.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkLocalInputDisclosure.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkManagedSteer.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPendingSend.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRetainedLocalInputIndex.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkSendTransaction.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkStopTransaction.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkTranscriptSanitizer.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentProviderHandover.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/Shared/CodexThreadInstructionMode.swift"
       ]
     }
   }

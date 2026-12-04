@@ -263,14 +263,31 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptAgentRuntime",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptInstrumentation", "RepoPromptShared"],
+            dependencies: [
+                "RepoPromptAIContracts",
+                "RepoPromptDomainRuntime",
+                "RepoPromptInstrumentation",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptVCS"
+            ],
             path: "Sources/RepoPromptAgentRuntime",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
-            dependencies: ["RepoPromptAgentRuntime", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptShared"],
-            path: "Tests/RepoPromptAgentRuntimeTests"
+            dependencies: [
+                "RepoPromptAgentRuntime",
+                "RepoPromptAIContracts",
+                "RepoPromptDomainRuntime",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptVCS"
+            ],
+            path: "Tests/RepoPromptAgentRuntimeTests",
+            resources: [
+                .copy("Fixtures/AgentTranscriptSpanAssemblyReference.json")
+            ]
         ),
         .target(
             name: "RepoPromptDomainRuntime",
@@ -585,7 +602,6 @@ let package = Package(
             dependencies: repoPromptTestDependencies,
             path: "Tests/RepoPromptTests",
             resources: [
-                .copy("Fixtures/AgentTranscriptSpanAssemblyReference.json"),
                 .copy("Fixtures/CodexNativeDeveloperNote.txt")
             ],
             swiftSettings: repoPromptTestSwiftSettings

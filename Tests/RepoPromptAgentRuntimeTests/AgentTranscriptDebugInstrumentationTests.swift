@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
-    @testable import RepoPromptApp
+    @testable import RepoPromptAgentRuntime
+    import RepoPromptAIContracts
     import XCTest
 
     final class AgentTranscriptDebugInstrumentationTests: XCTestCase {

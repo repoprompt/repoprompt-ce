@@ -1,11 +1,63 @@
 import Foundation
 import RepoPromptDomainRuntime
 
-extension AgentSessionLinkPassiveStatusNotices {
+package extension AgentSessionLinkPassiveStatusNotices {
+    struct LocalInputRange: Hashable {
+        package let queueEpoch: UUID
+        package let reference: DomainAgentSessionLinkReference
+        package let target: DomainAgentSessionLinkEndpointIdentity
+        package let indexEpoch: UUID
+        package let capturedFrontier: UInt64
+        package let throughOrdinal: UInt64
+
+        package init(
+            queueEpoch: UUID,
+            reference: DomainAgentSessionLinkReference,
+            target: DomainAgentSessionLinkEndpointIdentity,
+            indexEpoch: UUID,
+            capturedFrontier: UInt64,
+            throughOrdinal: UInt64
+        ) {
+            self.queueEpoch = queueEpoch
+            self.reference = reference
+            self.target = target
+            self.indexEpoch = indexEpoch
+            self.capturedFrontier = capturedFrontier
+            self.throughOrdinal = throughOrdinal
+        }
+    }
+
+    struct LocalInputOffer: Hashable {
+        package let range: LocalInputRange
+        package let totalCount: UInt64
+        /// Settlement order, oldest first; at most the newest four nonempty records.
+        package let candidates: [AgentSessionLinkRetainedLocalInputIndex.Record]
+
+        package init(
+            range: LocalInputRange,
+            totalCount: UInt64,
+            candidates: [AgentSessionLinkRetainedLocalInputIndex.Record]
+        ) {
+            self.range = range
+            self.totalCount = totalCount
+            self.candidates = candidates
+        }
+    }
+
     struct LocalInputSource {
-        let reference: DomainAgentSessionLinkReference
-        let target: DomainAgentSessionLinkEndpointIdentity
-        let snapshot: AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+        package let reference: DomainAgentSessionLinkReference
+        package let target: DomainAgentSessionLinkEndpointIdentity
+        package let snapshot: AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+
+        package init(
+            reference: DomainAgentSessionLinkReference,
+            target: DomainAgentSessionLinkEndpointIdentity,
+            snapshot: AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+        ) {
+            self.reference = reference
+            self.target = target
+            self.snapshot = snapshot
+        }
     }
 
     /// Paired with the existing authoritative lifecycle reconciliation, with metadata only.
@@ -90,4 +142,36 @@ extension AgentSessionLinkPassiveStatusNotices {
         }
         return true
     }
+}
+
+package struct AgentSessionLinkLocalInputDecoration: Hashable {
+    package struct Requirement: Hashable {
+        package let offer: AgentSessionLinkPassiveStatusNotices.LocalInputOffer
+        /// Only physically rendered records need content proof; omissions still require exact Read.
+        package let renderedRecords: [AgentSessionLinkRetainedLocalInputIndex.Record]
+
+        package init(
+            offer: AgentSessionLinkPassiveStatusNotices.LocalInputOffer,
+            renderedRecords: [AgentSessionLinkRetainedLocalInputIndex.Record]
+        ) {
+            self.offer = offer
+            self.renderedRecords = renderedRecords
+        }
+    }
+
+    package let fragment: String
+    /// Row markup only; the separately bounded guidance line is not charged here.
+    package let markupDeltaBytes: Int
+
+    package init(
+        fragment: String,
+        markupDeltaBytes: Int,
+        requirements: [Requirement]
+    ) {
+        self.fragment = fragment
+        self.markupDeltaBytes = markupDeltaBytes
+        self.requirements = requirements
+    }
+
+    package let requirements: [Requirement]
 }

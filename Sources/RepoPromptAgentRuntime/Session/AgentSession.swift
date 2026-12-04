@@ -1,19 +1,20 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
 /// Present-but-unreadable delivery evidence must never become legacy resend authority.
-enum AgentProviderSwitchDelivery: String, Codable, Equatable {
+package enum AgentProviderSwitchDelivery: String, Codable, Equatable {
     case ready
     case sending
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let value = try? decoder.singleValueContainer().decode(String.self)
         self = value.flatMap(Self.init(rawValue:)) ?? .sending
     }
 }
 
-extension KeyedDecodingContainer {
+package extension KeyedDecodingContainer {
     /// Also used by the synthesized lightweight header decoder. Only an absent key is legacy.
     func decodeIfPresent(_ type: AgentProviderSwitchDelivery.Type, forKey key: Key) throws -> AgentProviderSwitchDelivery? {
         guard contains(key) else { return nil }
@@ -23,7 +24,7 @@ extension KeyedDecodingContainer {
 
 // MARK: - Agent Session Error
 
-enum AgentSessionError: Error, LocalizedError {
+package enum AgentSessionError: Error, LocalizedError {
     case emptySession
     case invalidFilename(String)
     case decodingFailed(DecodingError)
@@ -32,7 +33,7 @@ enum AgentSessionError: Error, LocalizedError {
     case invalidHandoffCutoff
     case handoffExecutionLocationUnavailable(String)
 
-    var localizedDescription: String {
+    package var localizedDescription: String {
         switch self {
         case .emptySession:
             "Cannot save an empty agent session"
@@ -51,25 +52,25 @@ enum AgentSessionError: Error, LocalizedError {
         }
     }
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         localizedDescription
     }
 }
 
-struct AgentTokenUsagePersist: Codable, Equatable {
-    let runID: UUID?
-    let turnID: UUID?
-    let promptTokens: Int
-    let completionTokens: Int
-    let contextUsedTokens: Int?
+package struct AgentTokenUsagePersist: Codable, Equatable {
+    package let runID: UUID?
+    package let turnID: UUID?
+    package let promptTokens: Int
+    package let completionTokens: Int
+    package let contextUsedTokens: Int?
     /// A zero-cost boundary record: older occupancy cannot describe the compacted context.
-    let contextCompacted: Bool
-    let estimatedUserInputTokens: Int
-    let estimatedToolInputTokens: Int
-    let estimatedToolOutputTokens: Int
-    let timestamp: Date
+    package let contextCompacted: Bool
+    package let estimatedUserInputTokens: Int
+    package let estimatedToolInputTokens: Int
+    package let estimatedToolOutputTokens: Int
+    package let timestamp: Date
 
-    init(
+    package init(
         runID: UUID? = nil,
         turnID: UUID? = nil,
         promptTokens: Int,
@@ -98,15 +99,15 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         self.timestamp = timestamp
     }
 
-    var estimatedInputTokens: Int {
+    package var estimatedInputTokens: Int {
         estimatedUserInputTokens + estimatedToolInputTokens + estimatedToolOutputTokens
     }
 
-    var providerTotalTokens: Int {
+    package var providerTotalTokens: Int {
         promptTokens + completionTokens
     }
 
-    var totalTokens: Int {
+    package var totalTokens: Int {
         if let contextUsedTokens, contextUsedTokens > 0 {
             return contextUsedTokens
         }
@@ -117,7 +118,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         return estimatedInputTokens
     }
 
-    enum CodingKeys: String, CodingKey {
+    package enum CodingKeys: String, CodingKey {
         case runID
         case turnID
         case promptTokens
@@ -130,7 +131,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         case timestamp
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         runID = try container.decodeIfPresent(UUID.self, forKey: .runID)
         turnID = try container.decodeIfPresent(UUID.self, forKey: .turnID)
@@ -149,7 +150,7 @@ struct AgentTokenUsagePersist: Codable, Equatable {
         timestamp = try container.decode(Date.self, forKey: .timestamp)
     }
 
-    func encode(to encoder: Encoder) throws {
+    package func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(runID, forKey: .runID)
         try container.encodeIfPresent(turnID, forKey: .turnID)
@@ -168,85 +169,90 @@ struct AgentTokenUsagePersist: Codable, Equatable {
 
 /// A model's own context capacity, scoped to the provider and model it was reported for, so a
 /// value from another model never bounds or sizes this one.
-struct AgentContextWindowCapacity: Codable, Equatable {
-    var tokens: Int
-    var agentRaw: String
+package struct AgentContextWindowCapacity: Codable, Equatable {
+    package var tokens: Int
+    package var agentRaw: String
     /// The base model without its effort suffix (see `modelKey(forRaw:)`): effort does not change capacity.
-    var modelRaw: String
+    package var modelRaw: String
 
-    /// The identity a capacity is stored under: the base model, or the default model when none is named.
-    static func modelKey(forRaw raw: String?) -> String {
-        ClaudeModelSpecifier(raw: raw).baseModel ?? AgentModel.defaultModel.rawValue
+    package init(
+        tokens: Int,
+        agentRaw: String,
+        modelRaw: String
+    ) {
+        self.tokens = tokens
+        self.agentRaw = agentRaw
+        self.modelRaw = modelRaw
     }
 }
 
 /// Persisted agent mode session containing the chat transcript and configuration
-struct AgentSession: Codable, Identifiable {
+package struct AgentSession: Codable, Identifiable {
     // 9 adds the granular observer-session Auto-wake target UUID set.
     //
     // Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and
     // `decodeIfPresent` *without* a bump, matching the metadata index: a bump would make this build
     // rewrite every older session file on load and would not stop an older build from dropping the
     // fields on its own re-save. An older file decodes with no placement (spawn provenance applies).
-    static let currentSerializationVersion = 9
-    static let legacyUnversionedSerializationVersion = 0
+    package static let currentSerializationVersion = 9
+    package static let legacyUnversionedSerializationVersion = 0
 
-    let id: UUID
-    var serializationVersion: Int
-    var workspaceID: UUID?
-    var composeTabID: UUID?
-    var name: String
-    var savedAt: Date
-    var fileURL: URL?
+    package let id: UUID
+    package var serializationVersion: Int
+    package var workspaceID: UUID?
+    package var composeTabID: UUID?
+    package var name: String
+    package var savedAt: Date
+    package var fileURL: URL?
 
     /// Last user interaction timestamp (user message or answered question)
-    var lastUserMessageAt: Date?
+    package var lastUserMessageAt: Date?
 
     /// Mutable full-detail working suffix retained for runtime compatibility and legacy decode.
     /// Newly persisted sessions store this empty and rebuild it from the transcript when needed.
-    var items: [AgentChatItemPersist]
+    package var items: [AgentChatItemPersist]
 
     /// Structured transcript source of truth. Compacted turns may retain only summary shells.
-    var transcript: AgentTranscript?
+    package var transcript: AgentTranscript?
 
     /// Optional lightweight item count for sessions where transcript/items are unloaded.
-    var itemCount: Int?
+    package var itemCount: Int?
 
     /// Snapshot of canonical vs default-presented transcript counts.
-    var transcriptProjectionCounts: AgentTranscriptProjectionCounts?
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts?
 
     /// Agent kind used for this session (e.g., "claudeCode", "codexExec", "openCode")
-    var agentKind: String?
+    package var agentKind: String?
 
     /// Model used for this session (e.g., "sonnet", "opus", "codexMedium")
-    var agentModel: String?
+    package var agentModel: String?
 
     /// User-selected effort for this conversation (Codex or Claude-compatible providers).
-    var agentReasoningEffort: String?
+    package var agentReasoningEffort: String?
 
     /// Explicit provider-advertised ACP model parameters, stored independently from the base model.
-    var acpModelParameterSelections: [ACPModelParameterSelection]
+    package var acpModelParameterSelections: [ACPModelParameterSelection]
 
     /// State of the last run
-    var lastRunState: String?
+    package var lastRunState: String?
 
     /// Workflow applied to the first accepted run. The identity is write-once.
-    var originWorkflowID: String?
-    var originWorkflowDisplayName: String?
+    package var originWorkflowID: String?
+    package var originWorkflowDisplayName: String?
 
     /// Start time of the most recently accepted run. This is durable and is not
     /// the transient elapsed-timer value used while a run is active.
-    var lastRunStartedAt: Date?
+    package var lastRunStartedAt: Date?
 
     /// Provider-specific resumable session identifier (e.g., Claude CLI session_id)
     /// Used to resume conversations with --resume instead of replaying history
-    var providerSessionID: String?
+    package var providerSessionID: String?
 
     /// Provider-neutral cleanup metadata. This is distinct from resumability:
     /// a session ID may route cleanup, but does not imply remote deletion support.
-    var providerCleanupHandle: ProviderConversationCleanupHandle?
-    var subscriptionAccountBinding: AgentSessionSubscriptionBinding
-    var autoEditEnabled: Bool
+    package var providerCleanupHandle: ProviderConversationCleanupHandle?
+    package var subscriptionAccountBinding: AgentSessionSubscriptionBinding
+    package var autoEditEnabled: Bool
     /// Whether this observer session may reserve one system-origin follow-up turn when sessions it
     /// oversees change status.
     ///
@@ -254,91 +260,91 @@ struct AgentSession: Codable, Identifiable {
     /// with it, and inert while the session oversees nothing. Nothing else about oversight is
     /// gated on it — status collection and natural-turn delivery are always on for a live, eligible
     /// direct link.
-    var autoWakeOnOversightUpdates: Bool
+    package var autoWakeOnOversightUpdates: Bool
     /// Granular target selections preserved even while the master setting is on.
-    var agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
-    var routineWakeIntervalEnabled: Bool
-    var routineWakeIntervalSeconds: Int
-    var periodicIdleWakeEnabled: Bool
-    var periodicIdleWakeIntervalSeconds: Int
+    package var agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
+    package var routineWakeIntervalEnabled: Bool
+    package var routineWakeIntervalSeconds: Int
+    package var periodicIdleWakeEnabled: Bool
+    package var periodicIdleWakeIntervalSeconds: Int
 
     /// Persisted per-turn token usage for non-Codex providers.
     /// Used to rebuild context usage after reopen/resume when tool payloads are pruned.
-    var providerTokenUsageByTurn: [AgentTokenUsagePersist]
+    package var providerTokenUsageByTurn: [AgentTokenUsagePersist]
 
     /// Bounded, local-only Jev decision and provider-application evidence keyed by transcript turn ID.
-    var automationTurnAudit: [AgentAutomationTurnAudit]
+    package var automationTurnAudit: [AgentAutomationTurnAudit]
 
     /// Codex native session identifiers (v2 thread and rollout path)
-    var codexConversationID: String?
-    var codexRolloutPath: String?
+    package var codexConversationID: String?
+    package var codexRolloutPath: String?
     /// How the Codex conversation's base instructions were chosen; nil when unknown.
-    var codexInstructionMode: CodexThreadInstructionMode?
+    package var codexInstructionMode: CodexThreadInstructionMode?
 
     /// Codex native session metadata
-    var codexModel: String?
-    var codexReasoningEffort: String?
-    var codexContextWindow: Int?
-    var codexLastTotalTokens: Int?
-    var codexTotalTotalTokens: Int?
-    var codexMcpSessionKey: String?
+    package var codexModel: String?
+    package var codexReasoningEffort: String?
+    package var codexContextWindow: Int?
+    package var codexLastTotalTokens: Int?
+    package var codexTotalTotalTokens: Int?
+    package var codexMcpSessionKey: String?
     /// The model's own context capacity, before any Claude auto-compact cap. `codexContextWindow`
     /// keeps the effective window; this is the validation ceiling for the provider and model it names.
-    var contextWindowCapacity: AgentContextWindowCapacity?
-    var claudeWakeCompactionSpentConversation: String?
+    package var contextWindowCapacity: AgentContextWindowCapacity?
+    package var claudeWakeCompactionSpentConversation: String?
 
     /// Parent session ID for thread nesting (child sessions spawned from another session)
-    var parentSessionID: UUID?
+    package var parentSessionID: UUID?
 
     /// Immutable creation provenance for an overseer-created top-level lane.
-    var createdByOverseerSessionID: UUID?
-    var ownedSubagentOf: UUID?
+    package var createdByOverseerSessionID: UUID?
+    package var ownedSubagentOf: UUID?
 
     /// Mutable organizational tree placement (delegation-scope `.tree` membership, re-parenting).
     ///
     /// Distinct from spawn provenance, which stays write-once: `nil` means "follow spawn provenance"
     /// (`parentSessionID`, then `createdByOverseerSessionID`). Only scope administration writes it.
-    var organizationalParentID: UUID?
+    package var organizationalParentID: UUID?
 
     /// The delegation scope this session was created under, when one was live at creation.
-    var delegationScopeID: UUID?
+    package var delegationScopeID: UUID?
 
     /// Whether this session was originally created by an MCP client (vs the user in the UI).
     /// Used to scope cleanup operations to MCP-originated sessions only.
-    var isMCPOriginated: Bool
+    package var isMCPOriginated: Bool
 
     /// Persisted per-session logical-root to worktree bindings.
     /// Runtime cwd/path projection is resolved by downstream worktree-system layers.
-    var worktreeBindings: [AgentSessionWorktreeBinding]
+    package var worktreeBindings: [AgentSessionWorktreeBinding]
 
     /// Persisted resumable worktree-merge operations for this Agent session.
     /// Patch contents live in merge preview artifacts, not in the session JSON.
-    var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]
+    package var worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]
 
     /// Pending handoff payload (injected into the provider-facing text on the destination tab's
     /// first user send, then cleared). Persisted so it survives close/reopen.
-    var pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery?
-    var pendingHandoffPayload: String?
-    var pendingHandoffAwaitsLocalClaudeOverflowInput: Bool?
-    var pendingHandoffCreatedAt: Date?
-    var pendingHandoffSourceItemID: UUID?
-    var pendingHandoffDefersProviderLockUntilSend: Bool
+    package var pendingHandoffProviderSwitchDelivery: AgentProviderSwitchDelivery?
+    package var pendingHandoffPayload: String?
+    package var pendingHandoffAwaitsLocalClaudeOverflowInput: Bool?
+    package var pendingHandoffCreatedAt: Date?
+    package var pendingHandoffSourceItemID: UUID?
+    package var pendingHandoffDefersProviderLockUntilSend: Bool
     /// A non-nil marker blocks every provider send until the user closes this incomplete fork.
     /// Kept in the session payload so saving, reopening, and restarting cannot silently choose the
     /// primary checkout when inherited worktree preparation did not complete.
-    var pendingHandoffExecutionLocationFailure: String?
+    package var pendingHandoffExecutionLocationFailure: String?
 
-    static let incompleteHandoffExecutionLocationMessage =
+    package static let incompleteHandoffExecutionLocationMessage =
         "This fork did not finish preparing its worktree. Close this partial chat and create a new fork from the source after its worktree is ready."
 
     /// Optional recovery data. A decoded attempt is never authority to resume provider work.
-    var selfCompactState: AgentSelfCompactState?
+    package var selfCompactState: AgentSelfCompactState?
     /// Runtime-only: the decoded record was invalid and its original file needs preservation.
-    var selfCompactPersistenceWarning = false
+    package var selfCompactPersistenceWarning = false
     /// Runtime-only: decode-time reconciliation should be persisted after the source is safe to rewrite.
-    var selfCompactNeedsRecoveryRewrite = false
+    package var selfCompactNeedsRecoveryRewrite = false
 
-    init(
+    package init(
         id: UUID = UUID(),
         serializationVersion: Int = AgentSession.currentSerializationVersion,
         workspaceID: UUID? = nil,
@@ -460,7 +466,7 @@ struct AgentSession: Codable, Identifiable {
         self.worktreeMergeOperations = worktreeMergeOperations
     }
 
-    enum CodingKeys: String, CodingKey {
+    package enum CodingKeys: String, CodingKey {
         case id
         case serializationVersion
         case workspaceID
@@ -522,7 +528,7 @@ struct AgentSession: Codable, Identifiable {
         case worktreeMergeOperations
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
 
         id = try container.decode(UUID.self, forKey: .id)
@@ -622,7 +628,7 @@ struct AgentSession: Codable, Identifiable {
     }
 
     /// Coalesces whitespace and falls back to "Agent Session" when empty.
-    static func validatedName(_ raw: String) -> String {
+    package static func validatedName(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let collapsed = trimmed
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
@@ -632,7 +638,7 @@ struct AgentSession: Codable, Identifiable {
 
 // MARK: - AgentSession Extensions
 
-extension AgentSession {
+package extension AgentSession {
     /// Canonical item count for UI and sorting when `items` may be unloaded.
     var effectiveItemCount: Int {
         effectiveCanonicalItemCount
@@ -740,7 +746,7 @@ extension AgentSession {
 
 // MARK: - Conversation History Builder
 
-extension AgentSession {
+package extension AgentSession {
     /// Builds a conversation history string suitable for sending to an agent on session resume.
     /// This allows the agent to continue where it left off.
     func buildConversationHistory() -> String {
@@ -760,13 +766,13 @@ extension AgentSession {
 
 /// Shared additive wake-preference decoding for durable payloads and metadata indexes.
 /// Missing legacy fields remain off even though fresh live sessions may default on.
-struct AgentSessionWakePreferences: Decodable {
-    let autoWakeOnOversightUpdates: Bool
-    let agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
-    let routineWakeIntervalEnabled: Bool
-    let routineWakeIntervalSeconds: Int
-    let periodicIdleWakeEnabled: Bool
-    let periodicIdleWakeIntervalSeconds: Int
+package struct AgentSessionWakePreferences: Decodable {
+    package let autoWakeOnOversightUpdates: Bool
+    package let agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
+    package let routineWakeIntervalEnabled: Bool
+    package let routineWakeIntervalSeconds: Int
+    package let periodicIdleWakeEnabled: Bool
+    package let periodicIdleWakeIntervalSeconds: Int
 
     private enum CodingKeys: String, CodingKey {
         case autoWakeOnOversightUpdates
@@ -777,7 +783,7 @@ struct AgentSessionWakePreferences: Decodable {
         case periodicIdleWakeIntervalSeconds
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         autoWakeOnOversightUpdates = try container.decodeIfPresent(
             Bool.self,

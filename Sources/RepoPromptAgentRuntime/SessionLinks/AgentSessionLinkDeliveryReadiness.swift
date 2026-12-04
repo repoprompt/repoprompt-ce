@@ -22,7 +22,7 @@ import RepoPromptDomainRuntime
 /// `AgentModeViewModel` through every combination of run, wait, interaction, queue, and transition
 /// state. The target's MainActor assembles the snapshot immediately before claiming submission, and
 /// the same snapshot is re-evaluated after the authorization commit hop.
-enum AgentSessionLinkDeliveryReadiness {
+package enum AgentSessionLinkDeliveryReadiness {
     /// Every verified blocker, all of them facts about the **target**.
     ///
     /// Nothing about the caller appears here. The user's exact direct oversight grant is the
@@ -31,63 +31,63 @@ enum AgentSessionLinkDeliveryReadiness {
     ///
     /// Field-for-field this mirrors live `TabSession` state; nothing is derived here so a future
     /// blocker cannot be silently dropped by an intermediate projection.
-    struct Snapshot: Equatable {
+    package struct Snapshot: Equatable {
         // Target identity/lifecycle
-        var hasLoadedPersistedState: Bool
-        var restorationReadiness: AgentSessionRestorationReadiness
-        var bindingTransitionInProgress: Bool
-        var isClosing: Bool
-        var endpointMatchesGrant: Bool
+        package var hasLoadedPersistedState: Bool
+        package var restorationReadiness: AgentSessionRestorationReadiness
+        package var bindingTransitionInProgress: Bool
+        package var isClosing: Bool
+        package var endpointMatchesGrant: Bool
 
         // Target run state
-        var runStateIsActive: Bool
-        var terminalCommitInProgress: Bool
-        var mcpFollowUpRunPending: Bool
-        var isComposerSubmissionInFlight: Bool
-        var isPreparingInitialWorktree: Bool
-        var isChangingExecutionLocation: Bool
+        package var runStateIsActive: Bool
+        package var terminalCommitInProgress: Bool
+        package var mcpFollowUpRunPending: Bool
+        package var isComposerSubmissionInFlight: Bool
+        package var isPreparingInitialWorktree: Bool
+        package var isChangingExecutionLocation: Bool
         /// Exact stored receipts, never inferred from the visible busy flags.
-        var hasCancellableComposerStart: Bool = false
-        var composerStartHasLaunched: Bool = false
+        package var hasCancellableComposerStart: Bool = false
+        package var composerStartHasLaunched: Bool = false
 
         // Target queues
-        var pendingInstructionCount: Int
-        var pendingACPSteeringCount: Int
-        var pendingClaudeSteeringCount: Int
+        package var pendingInstructionCount: Int
+        package var pendingACPSteeringCount: Int
+        package var pendingClaudeSteeringCount: Int
         /// This session has already reserved its one automatic lane-update follow-up.
         ///
         /// Source-compatible default `false`. A reservation is work the session is committed to, so
         /// another observer must not `send` into it any more than into an active run — otherwise the
         /// wake and the send race for the same terminal boundary.
-        var pendingOversightAutoWake: Bool = false
+        package var pendingOversightAutoWake: Bool = false
         /// An in-flight self-compaction owns the next provider boundary.
-        var pendingSelfCompact: Bool = false
+        package var pendingSelfCompact: Bool = false
         /// Narrower than `pendingSelfCompact`: RepoPrompt itself owns an unsent self-compaction
         /// dispatch. Only this refuses managed Stop; the caller's originating turn, a parked note,
         /// and a note whose send already started remain stoppable.
-        var selfCompactBlocksManagedStop: Bool = false
+        package var selfCompactBlocksManagedStop: Bool = false
         /// A binding-qualified managed stop owns this target until cleanup releases its gate.
-        var stopInProgress: Bool = false
+        package var stopInProgress: Bool = false
         /// A fire-and-forget ACP compaction may still be running in the provider's background, where
         /// a new prompt would cancel it. Held off for its settle window like any other target work.
-        var backgroundCompactionSettling: Bool = false
+        package var backgroundCompactionSettling: Bool = false
 
-        var subscriptionAccountReadOnly: Bool
-        var providerSwitchUnconfirmed = false
-        var providerHandoverNeedsReview = false
+        package var subscriptionAccountReadOnly: Bool
+        package var providerSwitchUnconfirmed = false
+        package var providerHandoverNeedsReview = false
 
         // Target interactions. Waiting states are never ready: answering one would be a different
         // capability than sending a new instruction, and `send` never gains it.
-        var hasWaitingPrompt: Bool
-        var hasPendingAskUser: Bool
-        var hasPendingUserInputRequest: Bool
-        var hasPendingApproval: Bool
-        var hasPendingPermissionsRequest: Bool
-        var hasPendingMCPElicitationRequest: Bool
-        var hasPendingApplyEditsReview: Bool
-        var hasPendingWorktreeMergeReview: Bool
+        package var hasWaitingPrompt: Bool
+        package var hasPendingAskUser: Bool
+        package var hasPendingUserInputRequest: Bool
+        package var hasPendingApproval: Bool
+        package var hasPendingPermissionsRequest: Bool
+        package var hasPendingMCPElicitationRequest: Bool
+        package var hasPendingApplyEditsReview: Bool
+        package var hasPendingWorktreeMergeReview: Bool
 
-        init(
+        package init(
             hasLoadedPersistedState: Bool,
             restorationReadiness: AgentSessionRestorationReadiness,
             bindingTransitionInProgress: Bool,
@@ -159,7 +159,7 @@ enum AgentSessionLinkDeliveryReadiness {
         ///
         /// Only used to build test cases and as documentation of the ready shape; production always
         /// assembles from live state.
-        static let ready = Snapshot(
+        package static let ready = Snapshot(
             hasLoadedPersistedState: true,
             restorationReadiness: .authoritative(
                 AgentSessionRestorationBindingToken(
@@ -193,7 +193,7 @@ enum AgentSessionLinkDeliveryReadiness {
     }
 
     /// Why a send was refused. These are wire-stable: the observer's prompt guidance names them.
-    enum BlockReason: String, CaseIterable, Equatable {
+    package enum BlockReason: String, CaseIterable, Equatable {
         /// The exact endpoint incarnation is gone or no longer matches the grant.
         case endpointInvalidated = "endpoint_invalidated"
         /// Retryable: the target has not finished hydrating or is rebinding.
@@ -208,7 +208,7 @@ enum AgentSessionLinkDeliveryReadiness {
         case providerSwitchUnconfirmed = "provider_switch_unconfirmed"
         case providerHandoverNeedsReview = "provider_handover_needs_review"
 
-        var message: String {
+        package var message: String {
             switch self {
             case .endpointInvalidated:
                 "The overseen session is no longer available at the exact endpoint this link was granted for."
@@ -232,15 +232,15 @@ enum AgentSessionLinkDeliveryReadiness {
         }
     }
 
-    enum Decision: Equatable {
+    package enum Decision: Equatable {
         case ready
         case blocked(BlockReason)
 
-        var isReady: Bool {
+        package var isReady: Bool {
             self == .ready
         }
 
-        var blockReason: BlockReason? {
+        package var blockReason: BlockReason? {
             guard case let .blocked(reason) = self else { return nil }
             return reason
         }
@@ -251,7 +251,7 @@ enum AgentSessionLinkDeliveryReadiness {
     /// Order matters for the caller's next action, not just for the message: an invalidated endpoint
     /// is permanent for this grant and must never be reported as the retryable "still loading" or
     /// "busy" case that a caller would poll on.
-    static func evaluate(snapshot: Snapshot) -> Decision {
+    package static func evaluate(snapshot: Snapshot) -> Decision {
         if !snapshot.endpointMatchesGrant || snapshot.isClosing {
             return .blocked(.endpointInvalidated)
         }
@@ -274,7 +274,7 @@ enum AgentSessionLinkDeliveryReadiness {
     }
 
     /// Ordinary callers cannot borrow the creation owner's permission to configure or save.
-    static func restorationBlockReason(_ readiness: AgentSessionRestorationReadiness) -> BlockReason? {
+    package static func restorationBlockReason(_ readiness: AgentSessionRestorationReadiness) -> BlockReason? {
         switch readiness {
         case .authoritative: nil
         case .unbound, .pending: .targetLoading
@@ -283,7 +283,7 @@ enum AgentSessionLinkDeliveryReadiness {
         }
     }
 
-    static func failure(snapshot: Snapshot) -> AgentSessionLinkSendFailure? {
+    package static func failure(snapshot: Snapshot) -> AgentSessionLinkSendFailure? {
         switch evaluate(snapshot: snapshot) {
         case let .blocked(reason): AgentSessionLinkSendFailure(reason)
         case .ready: nil

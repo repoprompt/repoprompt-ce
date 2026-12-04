@@ -7,7 +7,7 @@ import RepoPromptProcess
 /// Uses the installed CLI or the managed runtime retained for existing profiles.
 package struct AntigravityACPAgentProvider: ACPAgentProvider {
     /// agy ACP 1.5.17 truncates model-facing prompt text after this many UTF-8 bytes.
-    package static let maximumPromptTextBytes = 192_000
+    package static let maximumPromptTextBytes = AgentToolDiffLimits.antigravityMaximumPromptTextBytes
 
     static let yoloLaunchArgument = "--dangerously-skip-permissions"
 

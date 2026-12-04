@@ -4,7 +4,7 @@
 /// started with. Later binds therefore follow this recorded mode rather than the session's
 /// current role, parent, or runtime version, so a native thread keeps its RepoPrompt developer
 /// note after compaction and a legacy thread does not receive duplicated guidance.
-enum CodexThreadInstructionMode: String, Codable, Equatable {
+package enum CodexThreadInstructionMode: String, Codable, Equatable {
     /// Codex resolved the base instructions; RepoPrompt guidance travels only in `developerInstructions`.
     case native
     /// RepoPrompt supplied `baseInstructions`.
@@ -12,21 +12,21 @@ enum CodexThreadInstructionMode: String, Codable, Equatable {
 }
 
 /// Per-bind RepoPrompt developer instructions, resolved by the Agent Mode coordinator.
-struct CodexDeveloperInstructionPlan: Equatable {
+package struct CodexDeveloperInstructionPlan: Equatable {
     /// Offered to `thread/start`. The controller uses it, and omits `baseInstructions`, only when the
     /// runtime supports native model instructions.
-    let newThread: String?
+    package let newThread: String?
     /// Sent with `thread/resume` for the session's current conversation.
-    let resume: String?
+    package let resume: String?
 
-    static let none = CodexDeveloperInstructionPlan(newThread: nil, resume: nil)
+    package static let none = CodexDeveloperInstructionPlan(newThread: nil, resume: nil)
 
     /// - Parameters:
     ///   - note: The RepoPrompt native developer note.
     ///   - eligibleForNativeStart: Whether a new thread for this session may use Codex's own base
     ///     instructions (currently: top-level, unlabeled sessions).
     ///   - conversationMode: The recorded mode of the conversation a resume would bind, if known.
-    static func resolve(
+    package static func resolve(
         note: String,
         eligibleForNativeStart: Bool,
         conversationMode: CodexThreadInstructionMode?
@@ -45,5 +45,13 @@ struct CodexDeveloperInstructionPlan: Equatable {
             newThread
         }
         return CodexDeveloperInstructionPlan(newThread: newThread, resume: resume)
+    }
+
+    package init(
+        newThread: String?,
+        resume: String?
+    ) {
+        self.newThread = newThread
+        self.resume = resume
     }
 }

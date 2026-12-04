@@ -15,7 +15,7 @@ import Foundation
 
 /// Roles an observer may ever see. Deliberately coarser than `AgentChatItemKind`: an observer learns
 /// *that* a tool ran, never what it was given or what it returned.
-enum AgentSessionLinkTranscriptRole: String, CaseIterable, Equatable {
+package enum AgentSessionLinkTranscriptRole: String, CaseIterable, Equatable {
     case user
     case assistant
     case tool
@@ -31,7 +31,7 @@ enum AgentSessionLinkTranscriptRole: String, CaseIterable, Equatable {
 /// uniform authorization denial exists to prevent. `thisSession` is safe because the reader already
 /// knows its own identity, and it is what makes a transcript honest: without it an observer cannot
 /// tell its own injected turns apart from what the target's user typed.
-enum AgentSessionLinkTranscriptCrossSessionOrigin: String, CaseIterable, Equatable {
+package enum AgentSessionLinkTranscriptCrossSessionOrigin: String, CaseIterable, Equatable {
     /// The reading observer sent this message.
     case thisSession = "this_session"
     /// Some other session with a link to this target sent it. No identity is disclosed.
@@ -39,7 +39,7 @@ enum AgentSessionLinkTranscriptCrossSessionOrigin: String, CaseIterable, Equatab
 }
 
 /// Terminal/status word for a tool row. No arguments, results, payloads, or interaction IDs.
-enum AgentSessionLinkToolStatusWord: String, CaseIterable, Equatable {
+package enum AgentSessionLinkToolStatusWord: String, CaseIterable, Equatable {
     case called
     case completed
     case failed
@@ -49,19 +49,19 @@ enum AgentSessionLinkToolStatusWord: String, CaseIterable, Equatable {
 ///
 /// Every textual field has already been redacted and capped; the MCP layer only escapes at the
 /// output boundary. `itemID` is the stable projection row ID used as a read-cursor anchor.
-struct AgentSessionLinkTranscriptItem: Equatable {
-    let itemID: String
-    let sequenceIndex: Int
-    let role: AgentSessionLinkTranscriptRole
-    let text: String?
-    let toolName: String?
-    let toolStatus: AgentSessionLinkToolStatusWord?
-    let attachmentNote: String?
-    let timestamp: Date
+package struct AgentSessionLinkTranscriptItem: Equatable {
+    package let itemID: String
+    package let sequenceIndex: Int
+    package let role: AgentSessionLinkTranscriptRole
+    package let text: String?
+    package let toolName: String?
+    package let toolStatus: AgentSessionLinkToolStatusWord?
+    package let attachmentNote: String?
+    package let timestamp: Date
     /// Set only on user rows delivered across an oversight link.
-    let crossSessionOrigin: AgentSessionLinkTranscriptCrossSessionOrigin?
+    package let crossSessionOrigin: AgentSessionLinkTranscriptCrossSessionOrigin?
 
-    init(
+    package init(
         itemID: String,
         sequenceIndex: Int,
         role: AgentSessionLinkTranscriptRole,
@@ -95,7 +95,7 @@ struct AgentSessionLinkTranscriptItem: Equatable {
     /// requested byte ceiling. Measuring the serialized form would mean encoding every candidate row
     /// on the `@MainActor` read path, so the budget is documented as approximate instead — see
     /// `AgentSessionLinkTranscriptBudget`.
-    var utf8Cost: Int {
+    package var utf8Cost: Int {
         var cost = AgentSessionLinkTranscriptBudget.perItemEnvelopeBytes
         cost += itemID.utf8.count
         cost += role.rawValue.utf8.count
@@ -108,7 +108,7 @@ struct AgentSessionLinkTranscriptItem: Equatable {
     }
 
     /// Everything in `utf8Cost` except the row text: envelope, identifiers, and enumerated metadata.
-    var nonTextUTF8Cost: Int {
+    package var nonTextUTF8Cost: Int {
         utf8Cost - (text?.utf8.count ?? 0)
     }
 
@@ -119,7 +119,7 @@ struct AgentSessionLinkTranscriptItem: Equatable {
     /// observer can never request again. The residual overshoot is therefore bounded by a small
     /// constant instead of by `narrativeItemMaxBytes`, and a grapheme too wide to clip becomes an
     /// explicit marker rather than an empty string.
-    func withTextTruncated(
+    package func withTextTruncated(
         toRemainingBudget remainingBudget: Int,
         minimumTextBytes: Int,
         maxOutputBytes: Int,
@@ -149,47 +149,75 @@ struct AgentSessionLinkTranscriptItem: Equatable {
 }
 
 /// Why a resumed cursor could not continue from its anchor.
-enum AgentSessionLinkReadCursorResetReason: String, Equatable {
+package enum AgentSessionLinkReadCursorResetReason: String, Equatable {
     /// Compaction or projection replacement removed the anchor row.
     case anchorMissing = "anchor_missing"
 }
 
 /// One sanitized page plus its paging/observability metadata.
-struct AgentSessionLinkTranscriptPage: Equatable {
-    let items: [AgentSessionLinkTranscriptItem]
+package struct AgentSessionLinkTranscriptPage: Equatable {
+    package let items: [AgentSessionLinkTranscriptItem]
     /// Anchor the caller should resume strictly after.
     ///
     /// `page(...)` always produces one — an empty transcript yields `.beforeStart` rather than `nil`,
     /// because a reader that consumed nothing still has a place to resume from. The optionality is a
     /// wire shape the read path deliberately treats as fail-closed: no anchor means no successor
     /// cursor, and a page with no successor cursor is never released.
-    let nextAnchor: AgentSessionLinkTranscriptAnchor?
-    let hasMore: Bool
-    let cursorReset: Bool
-    let cursorResetReason: AgentSessionLinkReadCursorResetReason?
+    package let nextAnchor: AgentSessionLinkTranscriptAnchor?
+    package let hasMore: Bool
+    package let cursorReset: Bool
+    package let cursorResetReason: AgentSessionLinkReadCursorResetReason?
     /// Thinking rows skipped **within this page's span**, not across the whole transcript.
-    let omittedThinkingCount: Int
-    let truncated: Bool
+    package let omittedThinkingCount: Int
+    package let truncated: Bool
     /// Approximate response size: raw UTF-8 payload plus fixed envelope allowances, measured before
     /// JSON serialization. See `AgentSessionLinkTranscriptItem.utf8Cost`.
-    let outputUTF8Bytes: Int
+    package let outputUTF8Bytes: Int
+
+    package init(
+        items: [AgentSessionLinkTranscriptItem],
+        nextAnchor: AgentSessionLinkTranscriptAnchor?,
+        hasMore: Bool,
+        cursorReset: Bool,
+        cursorResetReason: AgentSessionLinkReadCursorResetReason?,
+        omittedThinkingCount: Int,
+        truncated: Bool,
+        outputUTF8Bytes: Int
+    ) {
+        self.items = items
+        self.nextAnchor = nextAnchor
+        self.hasMore = hasMore
+        self.cursorReset = cursorReset
+        self.cursorResetReason = cursorResetReason
+        self.omittedThinkingCount = omittedThinkingCount
+        self.truncated = truncated
+        self.outputUTF8Bytes = outputUTF8Bytes
+    }
 }
 
 /// Stable transcript anchor. Mirrors the domain cursor record without importing it into the pure
 /// sanitizer, so paging can be golden-tested without an authority.
-struct AgentSessionLinkTranscriptAnchor: Equatable {
+package struct AgentSessionLinkTranscriptAnchor: Equatable {
     /// Empty means "before the first row"; a fresh `start` read resumes from the beginning.
-    let itemID: String
-    let sequenceIndex: Int
+    package let itemID: String
+    package let sequenceIndex: Int
 
-    static let beforeStart = AgentSessionLinkTranscriptAnchor(itemID: "", sequenceIndex: -1)
+    package static let beforeStart = AgentSessionLinkTranscriptAnchor(itemID: "", sequenceIndex: -1)
 
-    var isBeforeStart: Bool {
+    package var isBeforeStart: Bool {
         itemID.isEmpty
+    }
+
+    package init(
+        itemID: String,
+        sequenceIndex: Int
+    ) {
+        self.itemID = itemID
+        self.sequenceIndex = sequenceIndex
     }
 }
 
-enum AgentSessionLinkReadDirectionInput: String, CaseIterable, Equatable {
+package enum AgentSessionLinkReadDirectionInput: String, CaseIterable, Equatable {
     case tail
     case start
 }
@@ -205,23 +233,23 @@ enum AgentSessionLinkReadDirectionInput: String, CaseIterable, Equatable {
 /// in quotes, backslashes, newlines, or control characters can serialize larger than the caller's
 /// requested ceiling. Enforcing an exact serialized bound would require encoding each candidate row
 /// before deciding whether it fits.
-enum AgentSessionLinkTranscriptBudget {
-    static let defaultMaxItems = 30
-    static let maximumMaxItems = 100
-    static let defaultMaxOutputBytes = 8000
-    static let maximumMaxOutputBytes = 20000
+package enum AgentSessionLinkTranscriptBudget {
+    package static let defaultMaxItems = 30
+    package static let maximumMaxItems = 100
+    package static let defaultMaxOutputBytes = 8000
+    package static let maximumMaxOutputBytes = 20000
 
     /// Per-item cap for narrative rows (user/assistant/summary).
-    static let narrativeItemMaxBytes = 4000
+    package static let narrativeItemMaxBytes = 4000
     /// Per-item cap for system/error rows.
-    static let diagnosticItemMaxBytes = 500
+    package static let diagnosticItemMaxBytes = 500
     /// Fixed per-row envelope/separator allowance included in every item's cost.
-    static let perItemEnvelopeBytes = 96
+    package static let perItemEnvelopeBytes = 96
     /// Fixed page-level envelope allowance.
-    static let pageEnvelopeBytes = 256
+    package static let pageEnvelopeBytes = 256
     /// Bytes of row text the first item on a page keeps even when the caller's byte budget is
     /// smaller than the row. It guarantees forward cursor progress without silently blanking a row.
-    static let firstItemMinimumTextBytes = 256
+    package static let firstItemMinimumTextBytes = 256
 
     /// Upper bound on **source** rows a single page may walk before it stops and reports `has_more`.
     ///
@@ -231,7 +259,7 @@ enum AgentSessionLinkTranscriptBudget {
     /// but forward-moving page: the cursor advances to the last row walked and the reader continues
     /// with its next call. It is far above `maximumMaxItems`, so it can never cut a page short while
     /// that page still had room for content.
-    static let pageSourceRowScanLimit = 512
+    package static let pageSourceRowScanLimit = 512
 
     /// Stands in for row text that cannot be represented within its byte allowance without splitting
     /// a grapheme cluster.
@@ -241,17 +269,17 @@ enum AgentSessionLinkTranscriptBudget {
     /// keep. Emitting no text in that case would hand the observer a text-less row *and* advance the
     /// cursor past it, making the content permanently unrequestable. The marker keeps forward
     /// progress while stating, visibly, that something was dropped.
-    static let oversizedTextMarker = "[text omitted: exceeds byte budget]"
-    static let clippedRowMarker = "\n[row clipped; re-read with max_items: 1 and larger max_output_bytes]"
+    package static let oversizedTextMarker = "[text omitted: exceeds byte budget]"
+    package static let clippedRowMarker = "\n[row clipped; re-read with max_items: 1 and larger max_output_bytes]"
 
-    static let maximumBudgetClippedRowMarker = "\n[row clipped; exceeds maximum page budget (\(maximumMaxOutputBytes) bytes)]"
+    package static let maximumBudgetClippedRowMarker = "\n[row clipped; exceeds maximum page budget (\(maximumMaxOutputBytes) bytes)]"
 
-    static func clampedMaxItems(_ requested: Int?) -> Int {
+    package static func clampedMaxItems(_ requested: Int?) -> Int {
         guard let requested else { return defaultMaxItems }
         return min(maximumMaxItems, max(1, requested))
     }
 
-    static func clampedMaxOutputBytes(_ requested: Int?) -> Int {
+    package static func clampedMaxOutputBytes(_ requested: Int?) -> Int {
         guard let requested else { return defaultMaxOutputBytes }
         return min(maximumMaxOutputBytes, max(perItemEnvelopeBytes + pageEnvelopeBytes, requested))
     }
@@ -262,7 +290,7 @@ enum AgentSessionLinkTranscriptBudget {
     /// Every caller passes an allowance of at least `firstItemMinimumTextBytes` (256) or
     /// `diagnosticItemMaxBytes` (500), both far wider than the marker, so the substitution cannot
     /// itself overrun the allowance.
-    static func truncatedRowText(_ text: String, maxBytes: Int) -> String {
+    package static func truncatedRowText(_ text: String, maxBytes: Int) -> String {
         guard !text.isEmpty else { return text }
         let clipped = truncatedUTF8(text, maxBytes: maxBytes)
         return clipped.isEmpty ? oversizedTextMarker : clipped
@@ -273,7 +301,7 @@ enum AgentSessionLinkTranscriptBudget {
     ///
     /// Returns `""` when the first grapheme is already wider than `maxBytes`; row text goes through
     /// `truncatedRowText` so that case becomes a marker instead of a blank.
-    static func truncatedUTF8(_ text: String, maxBytes: Int) -> String {
+    package static func truncatedUTF8(_ text: String, maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
         guard text.utf8.count > maxBytes else { return text }
         var result = ""
@@ -298,8 +326,8 @@ enum AgentSessionLinkTranscriptBudget {
 /// paths so an observer cannot learn the operator's account name or checkout location.
 ///
 /// It deliberately prefers false-positive redaction over disclosure.
-enum AgentSessionLinkTextRedactor {
-    static let placeholder = "[redacted]"
+package enum AgentSessionLinkTextRedactor {
+    package static let placeholder = "[redacted]"
 
     private struct Rule {
         let regex: NSRegularExpression
@@ -347,7 +375,7 @@ enum AgentSessionLinkTextRedactor {
     private static let pemEndRegex = try? NSRegularExpression(pattern: #"-----END [A-Z ]*PRIVATE KEY-----"#)
 
     /// Redacts secrets, then normalizes home-directory paths.
-    static func redact(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
+    package static func redact(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
         var result = text
         for rule in rules {
             result = rule.regex.stringByReplacingMatches(
@@ -378,7 +406,7 @@ enum AgentSessionLinkTextRedactor {
     /// The percent-encoded spelling matters only when the path needs encoding at all — a home
     /// directory containing a space appears as `%20` inside a URL — so it is computed lazily and
     /// skipped when it is identical to the bare form.
-    static func normalizeHomePaths(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
+    package static func normalizeHomePaths(_ text: String, homeDirectory: String = NSHomeDirectory()) -> String {
         let trimmedHome = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
         guard trimmedHome.count > 1 else { return text }
         var spellings = ["file://\(trimmedHome)", trimmedHome]
@@ -406,9 +434,9 @@ enum AgentSessionLinkTextRedactor {
 /// to see them in their own window. A cross-session observer is not, so tool arguments, tool results,
 /// interaction identifiers, prompts/options, reasoning, provider metadata, and attachment content are
 /// stripped **structurally** here — never by pattern-matching a payload we then hope is safe.
-enum AgentSessionLinkTranscriptSanitizer {
+package enum AgentSessionLinkTranscriptSanitizer {
     /// Block kinds whose rows must be presented as compacted summaries rather than live narration.
-    static let summaryBlockKinds: Set<AgentTranscriptRenderBlockKind> = [
+    package static let summaryBlockKinds: Set<AgentTranscriptRenderBlockKind> = [
         .middleSummary,
         .groupedHistory,
         .collapsedHistoryRange
@@ -420,7 +448,7 @@ enum AgentSessionLinkTranscriptSanitizer {
     /// - Parameter readerSessionID: the reading observer's session ID, used only to classify a
     ///   cross-session user row as `thisSession` versus `otherSession`. It never emits an identity.
     /// - Returns: `nil` for thinking/reasoning rows, which are omitted and counted instead.
-    static func sanitize(
+    package static func sanitize(
         row: AgentChatItem,
         isSummaryRow: Bool = false,
         readerSessionID: UUID? = nil,
@@ -483,15 +511,27 @@ enum AgentSessionLinkTranscriptSanitizer {
         }
     }
 
-    struct SanitizedNarrative {
-        let readText: String
-        let boundedText: String
-        let fullCharacterCount: Int
-        let wasByteCapped: Bool
+    package struct SanitizedNarrative {
+        package let readText: String
+        package let boundedText: String
+        package let fullCharacterCount: Int
+        package let wasByteCapped: Bool
+
+        package init(
+            readText: String,
+            boundedText: String,
+            fullCharacterCount: Int,
+            wasByteCapped: Bool
+        ) {
+            self.readText = readText
+            self.boundedText = boundedText
+            self.fullCharacterCount = fullCharacterCount
+            self.wasByteCapped = wasByteCapped
+        }
     }
 
     /// Shared Read redaction/byte-bound primitive. XML hygiene is deliberately not applied to Read.
-    static func sanitizedNarrative(
+    package static func sanitizedNarrative(
         _ text: String,
         maxBytes: Int = AgentSessionLinkTranscriptBudget.narrativeItemMaxBytes,
         homeDirectory: String = NSHomeDirectory()
@@ -529,7 +569,7 @@ enum AgentSessionLinkTranscriptSanitizer {
     /// cancelled result only when the row is already `.toolResult`, and `normalizeLoadedSession`
     /// skips terminal-tool repair outright when the persisted run state was active. The walk
     /// therefore uses this predicate only at the live edge; see `page(...)`.
-    static func isFinalizedForOversight(row: AgentChatItem) -> Bool {
+    package static func isFinalizedForOversight(row: AgentChatItem) -> Bool {
         switch row.kind {
         case .assistant, .assistantInline, .thinking:
             !row.isStreaming
@@ -541,7 +581,7 @@ enum AgentSessionLinkTranscriptSanitizer {
     }
 
     /// Classifies a row's oversight-link provenance without disclosing who sent it.
-    static func crossSessionOrigin(
+    package static func crossSessionOrigin(
         for row: AgentChatItem,
         readerSessionID: UUID?
     ) -> AgentSessionLinkTranscriptCrossSessionOrigin? {
@@ -570,7 +610,7 @@ enum AgentSessionLinkTranscriptSanitizer {
 
     /// Tool names are an allowlist-free but shape-constrained value: they identify the capability, so
     /// they are normalized and capped rather than dropped.
-    static func normalizedToolName(_ raw: String?) -> String? {
+    package static func normalizedToolName(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let filtered = String(raw.unicodeScalars.filter {
             CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" || $0 == "."
@@ -591,7 +631,7 @@ enum AgentSessionLinkTranscriptSanitizer {
     }
 
     /// Count/type note only. Never a filename, path, URL, title, or byte of content.
-    static func attachmentNote(for row: AgentChatItem) -> String? {
+    package static func attachmentNote(for row: AgentChatItem) -> String? {
         var parts: [String] = []
         if !row.attachments.isEmpty {
             parts.append("\(row.attachments.count) image attachment\(row.attachments.count == 1 ? "" : "s")")
@@ -671,7 +711,7 @@ enum AgentSessionLinkTranscriptSanitizer {
     ///
     /// - Parameter anchor: `nil` means "fresh page". A supplied `.beforeStart` anchor is a *resumed*
     ///   cursor that has consumed nothing yet, so it pages forward from the first row.
-    static func page(
+    package static func page(
         rows: [AgentChatItem],
         summaryRowIDs: Set<UUID> = [],
         anchor: AgentSessionLinkTranscriptAnchor?,

@@ -3,26 +3,26 @@ import Foundation
 /// Target-local retained-data projection, not a queue or an oversight publication source.
 /// Fresh ordinals can only be allocated by exact composer settlement. Historical typed copies seed
 /// an epoch; deletion/edit reconciliation is bounded by the sixteen retained records.
-struct AgentSessionLinkRetainedLocalInputIndex {
-    static let capacity = 16
-    static let maximumCharacters = 600
+package struct AgentSessionLinkRetainedLocalInputIndex {
+    package static let capacity = 16
+    package static let maximumCharacters = 600
 
     private static func isEligibleUserInput(origin: AgentUserInputOrigin?, attribution: AgentCrossSessionAttribution?) -> Bool {
         origin == .localComposer && attribution == nil
     }
 
-    struct Content: Hashable {
-        let text: String?
-        let excerptStart: String
-        let excerptEnd: String
-        let keptCharacterCount: Int
-        let fullSanitizedCharacterCount: Int
-        let truncated: Bool
+    package struct Content: Hashable {
+        package let text: String?
+        package let excerptStart: String
+        package let excerptEnd: String
+        package let keptCharacterCount: Int
+        package let fullSanitizedCharacterCount: Int
+        package let truncated: Bool
         /// Derived only from the Read-bounded, sanitized representation. Keep escaping on the
         /// existing bounded settlement path, rather than repeating it for every claim candidate.
-        let escapedBody: String
+        package let escapedBody: String
 
-        static func project(_ item: AgentChatItem) -> Content? {
+        package static func project(_ item: AgentChatItem) -> Content? {
             guard item.kind == .user,
                   isEligibleUserInput(origin: item.userInputOrigin, attribution: item.crossSessionAttribution) else { return nil }
             return projectEligibleText(item.text)
@@ -62,41 +62,114 @@ struct AgentSessionLinkRetainedLocalInputIndex {
                 escapedBody: "<start>\(AgentSessionLinkMessageEnvelope.escaped(start))</start><end>\(AgentSessionLinkMessageEnvelope.escaped(end))</end>"
             )
         }
+
+        package init(
+            text: String?,
+            excerptStart: String,
+            excerptEnd: String,
+            keptCharacterCount: Int,
+            fullSanitizedCharacterCount: Int,
+            truncated: Bool,
+            escapedBody: String
+        ) {
+            self.text = text
+            self.excerptStart = excerptStart
+            self.excerptEnd = excerptEnd
+            self.keptCharacterCount = keptCharacterCount
+            self.fullSanitizedCharacterCount = fullSanitizedCharacterCount
+            self.truncated = truncated
+            self.escapedBody = escapedBody
+        }
     }
 
-    struct Record: Hashable {
-        let ordinal: UInt64
-        let itemID: UUID
-        var sourcePosition: Int?
-        var contentVersion: UUID
-        let messageTimestamp: Date
-        var content: Content?
-        var isDeleted = false
+    package struct Record: Hashable {
+        package let ordinal: UInt64
+        package let itemID: UUID
+        package var sourcePosition: Int?
+        package var contentVersion: UUID
+        package let messageTimestamp: Date
+        package var content: Content?
+        package var isDeleted = false
+
+        package init(
+            ordinal: UInt64,
+            itemID: UUID,
+            sourcePosition: Int? = nil,
+            contentVersion: UUID,
+            messageTimestamp: Date,
+            content: Content? = nil,
+            isDeleted: Bool = false
+        ) {
+            self.ordinal = ordinal
+            self.itemID = itemID
+            self.sourcePosition = sourcePosition
+            self.contentVersion = contentVersion
+            self.messageTimestamp = messageTimestamp
+            self.content = content
+            self.isDeleted = isDeleted
+        }
     }
 
-    struct Snapshot: Hashable {
-        let epoch: UUID
-        let revision: UInt64
-        let producedThrough: UInt64
-        let droppedThrough: UInt64
-        let records: [Record]
+    package struct Snapshot: Hashable {
+        package let epoch: UUID
+        package let revision: UInt64
+        package let producedThrough: UInt64
+        package let droppedThrough: UInt64
+        package let records: [Record]
+
+        package init(
+            epoch: UUID,
+            revision: UInt64,
+            producedThrough: UInt64,
+            droppedThrough: UInt64,
+            records: [Record]
+        ) {
+            self.epoch = epoch
+            self.revision = revision
+            self.producedThrough = producedThrough
+            self.droppedThrough = droppedThrough
+            self.records = records
+        }
     }
 
-    struct Seed {
-        struct Row {
-            let itemID: UUID
-            let timestamp: Date
-            let content: Content
+    package struct Seed {
+        package struct Row {
+            package let itemID: UUID
+            package let timestamp: Date
+            package let content: Content
+
+            package init(
+                itemID: UUID,
+                timestamp: Date,
+                content: Content
+            ) {
+                self.itemID = itemID
+                self.timestamp = timestamp
+                self.content = content
+            }
         }
 
-        var trackedIDs: Set<UUID> = []
-        var trackedRows: [UUID: Content] = [:]
-        var totalCount: UInt64 = 0
-        var rows: [Row] = []
+        package var trackedIDs: Set<UUID> = []
+        package var trackedRows: [UUID: Content] = [:]
+        package var totalCount: UInt64 = 0
+
+        package init(
+            trackedIDs: Set<UUID> = [],
+            trackedRows: [UUID: Content] = [:],
+            totalCount: UInt64 = 0,
+            rows: [Row] = []
+        ) {
+            self.trackedIDs = trackedIDs
+            self.trackedRows = trackedRows
+            self.totalCount = totalCount
+            self.rows = rows
+        }
+
+        package var rows: [Row] = []
     }
 
     /// Collects a complete seed for either install mode, without redacting rows that neither can use.
-    struct SeedBuilder {
+    package struct SeedBuilder {
         private struct Candidate {
             let itemID: UUID
             let timestamp: Date
@@ -109,11 +182,11 @@ struct AgentSessionLinkRetainedLocalInputIndex {
         private var suffix: [Candidate] = []
         private var totalCount: UInt64 = 0
 
-        init(trackedIDs: Set<UUID>) {
+        package init(trackedIDs: Set<UUID>) {
             self.trackedIDs = trackedIDs
         }
 
-        mutating func append(_ request: AgentTranscriptRequestAnchor) {
+        package mutating func append(_ request: AgentTranscriptRequestAnchor) {
             guard isEligibleUserInput(origin: request.userInputOrigin, attribution: request.crossSessionAttribution) else { return }
             totalCount += 1
             let candidate = Candidate(itemID: request.id, timestamp: request.timestamp, text: request.text, ordinal: totalCount)
@@ -126,7 +199,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
             suffix.append(candidate)
         }
 
-        func makeSeed(recordProjectedBytes: ((Int) -> Void)? = nil) -> Seed {
+        package func makeSeed(recordProjectedBytes: ((Int) -> Void)? = nil) -> Seed {
             func project(_ candidate: Candidate) -> Content {
                 recordProjectedBytes?(candidate.text.utf8.count)
                 return Content.projectEligibleText(candidate.text)
@@ -145,14 +218,16 @@ struct AgentSessionLinkRetainedLocalInputIndex {
         }
     }
 
-    private(set) var epoch = UUID()
-    private(set) var revision: UInt64 = 0
-    private(set) var producedThrough: UInt64 = 0
-    private(set) var droppedThrough: UInt64 = 0
-    private(set) var records: [Record] = []
-    private(set) var needsStructuralSeed = false
+    package private(set) var epoch = UUID()
+    package private(set) var revision: UInt64 = 0
+    package private(set) var producedThrough: UInt64 = 0
+    package private(set) var droppedThrough: UInt64 = 0
+    package private(set) var records: [Record] = []
+    package private(set) var needsStructuralSeed = false
 
-    var snapshot: Snapshot? {
+    package init() {}
+
+    package var snapshot: Snapshot? {
         guard !needsStructuralSeed else { return nil }
         return Snapshot(
             epoch: epoch,
@@ -163,7 +238,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
         )
     }
 
-    mutating func invalidateStructure() {
+    package mutating func invalidateStructure() {
         epoch = UUID()
         revision &+= 1
         records.removeAll()
@@ -173,7 +248,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
     }
 
     /// A structural seed is baseline-only. Reconciliation never allocates a fresh producer event.
-    mutating func install(_ seed: Seed) {
+    package mutating func install(_ seed: Seed) {
         if needsStructuralSeed {
             producedThrough = seed.totalCount
             droppedThrough = seed.totalCount - UInt64(seed.rows.count)
@@ -207,7 +282,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
     }
 
     /// Nil identifies an exact producer settlement retained only in the canonical transcript.
-    mutating func settle(_ item: AgentChatItem, at sourcePosition: Int?) {
+    package mutating func settle(_ item: AgentChatItem, at sourcePosition: Int?) {
         guard !needsStructuralSeed, let content = Content.project(item) else { return }
         if let index = records.firstIndex(where: { $0.itemID == item.id }) {
             guard !records[index].isDeleted else { return }
@@ -234,13 +309,13 @@ struct AgentSessionLinkRetainedLocalInputIndex {
 
     /// Mutable working-suffix pruning is not deletion from the canonical retained transcript.
     /// Its seed already owns content/deletion reconciliation; only source positions change here.
-    mutating func reconcileWorkingPositions(_ positions: [UUID: Int]) {
+    package mutating func reconcileWorkingPositions(_ positions: [UUID: Int]) {
         for index in records.indices {
             records[index].sourcePosition = records[index].isDeleted ? nil : positions[records[index].itemID]
         }
     }
 
-    mutating func replace(_ item: AgentChatItem, at position: Int) {
+    package mutating func replace(_ item: AgentChatItem, at position: Int) {
         for index in records.indices where records[index].sourcePosition == position || records[index].itemID == item.id {
             guard !records[index].isDeleted else { continue }
             let sameID = records[index].itemID == item.id
@@ -250,7 +325,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
         }
     }
 
-    mutating func remove(at position: Int, itemID: UUID) {
+    package mutating func remove(at position: Int, itemID: UUID) {
         for index in records.indices {
             if records[index].sourcePosition == position || records[index].itemID == itemID {
                 records[index].sourcePosition = nil
@@ -266,7 +341,7 @@ struct AgentSessionLinkRetainedLocalInputIndex {
     /// `remove(at:itemID:)`, no positions shift here — the batch reconciler recomputes every
     /// surviving record's position immediately afterwards, so positional matching would only
     /// risk deleting a survivor whose position had already moved.
-    mutating func markDeleted(_ itemIDs: Set<UUID>) {
+    package mutating func markDeleted(_ itemIDs: Set<UUID>) {
         for index in records.indices where !records[index].isDeleted && itemIDs.contains(records[index].itemID) {
             records[index].sourcePosition = nil
             records[index].isDeleted = true

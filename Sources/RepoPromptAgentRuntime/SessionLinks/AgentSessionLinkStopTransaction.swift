@@ -2,23 +2,37 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// Immutable identity and attribution captured from the authorized link before routing.
-struct AgentSessionLinkStopRequest: Equatable {
-    let requestID: UUID
-    let linkID: UUID
-    let linkGeneration: UInt64
-    let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    let observerDisplayName: String?
+package struct AgentSessionLinkStopRequest: Equatable {
+    package let requestID: UUID
+    package let linkID: UUID
+    package let linkGeneration: UInt64
+    package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    package let observerDisplayName: String?
 
-    var attribution: AgentCrossSessionAttribution {
+    package var attribution: AgentCrossSessionAttribution {
         AgentCrossSessionAttribution(
             sourceSessionID: observerEndpoint.sessionID,
             sourceName: observerDisplayName,
             linkID: linkID
         )
     }
+
+    package init(
+        requestID: UUID,
+        linkID: UUID,
+        linkGeneration: UInt64,
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        observerDisplayName: String?
+    ) {
+        self.requestID = requestID
+        self.linkID = linkID
+        self.linkGeneration = linkGeneration
+        self.observerEndpoint = observerEndpoint
+        self.observerDisplayName = observerDisplayName
+    }
 }
 
-enum AgentSessionLinkStopTransactionOutcome: Equatable {
+package enum AgentSessionLinkStopTransactionOutcome: Equatable {
     /// Includes a retained no-op or a failure after cancellation admission.
     case settled(DomainAgentSessionLinkStopReceipt)
     /// No cancellation was admitted; the ledger reservation can be abandoned.
@@ -26,13 +40,13 @@ enum AgentSessionLinkStopTransactionOutcome: Equatable {
 }
 
 /// Pure classification; pending interactions do not block stopping an active run.
-enum AgentSessionLinkStopAdmission: Equatable {
+package enum AgentSessionLinkStopAdmission: Equatable {
     case activeRun
     case pendingStart
     case notRunning
     case blocked(AgentSessionLinkSendFailure)
 
-    static func classify(_ snapshot: AgentSessionLinkDeliveryReadiness.Snapshot) -> Self {
+    package static func classify(_ snapshot: AgentSessionLinkDeliveryReadiness.Snapshot) -> Self {
         if !snapshot.endpointMatchesGrant || snapshot.isClosing { return .blocked(.endpointInvalidated) }
         if snapshot.bindingTransitionInProgress {
             return .blocked(.targetLoading)
@@ -64,11 +78,13 @@ enum AgentSessionLinkStopAdmission: Equatable {
 
 /// App-owned completion signal. A timed-out MCP waiter never cancels the cleanup task.
 @MainActor
-final class AgentSessionLinkStopSignal<Value> {
+package final class AgentSessionLinkStopSignal<Value> {
     private var result: Value?
     private var continuations: [CheckedContinuation<Value, Never>] = []
 
-    func finish(_ value: Value) {
+    package init() {}
+
+    package func finish(_ value: Value) {
         guard result == nil else { return }
         result = value
         let waiting = continuations
@@ -78,7 +94,7 @@ final class AgentSessionLinkStopSignal<Value> {
         }
     }
 
-    func value() async -> Value {
+    package func value() async -> Value {
         if let result { return result }
         return await withCheckedContinuation { continuations.append($0) }
     }

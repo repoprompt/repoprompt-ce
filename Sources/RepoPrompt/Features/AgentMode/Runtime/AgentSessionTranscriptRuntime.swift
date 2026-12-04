@@ -1,38 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
 
-/// Runtime hydration/build values. Neither is persisted or reflected into a wire schema;
-/// view-model aliases preserve source compatibility while loaders no longer name a VM.
-struct AgentBuiltTranscriptPresentation {
-    var localInputSeed = AgentSessionLinkRetainedLocalInputIndex.Seed()
-    let transcript: AgentTranscript
-    let baseProjection: AgentTranscriptProjection
-    let fullProjection: AgentTranscriptProjection
-    let workingProjection: AgentTranscriptProjection
-    let projection: AgentTranscriptProjection
-    let turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache]
-    let archivedSnapshot: AgentArchivedTranscriptSnapshot
-    /// Semantic reuse evidence from the validated sanitizer prefix, not a claim that
-    /// building the archive projection avoided traversal or reused its storage.
-    let reusesPreviousArchive: Bool
-    let projectionProtection: AgentTranscriptProjectionProtection
-    let canonicalVisibleRowCount: Int
-    let projectionCounts: AgentTranscriptProjectionCounts
-    let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
-    let sanitizedActivityCount: Int
-    let performanceSnapshot: AgentTranscriptPerformanceSnapshot
-    let rawToolResultPayloadRenderRevisionByItemID: [UUID: Int]
-}
-
-struct AgentDerivedTranscriptSyncState: Equatable {
-    let sourceItemsRevision: Int
-    let nextSequenceIndex: Int
-    let runState: AgentSessionRunState
-    let selectedAgent: AgentProviderKind
-    let hidePendingQuestionToolCall: Bool
-    let projectionProtection: AgentTranscriptProjectionProtection
-}
-
 /// The single synchronous application of a built transcript to runtime state. No active
 /// tab, UI publication, workspace model or provider factory participates in hydration.
 @MainActor

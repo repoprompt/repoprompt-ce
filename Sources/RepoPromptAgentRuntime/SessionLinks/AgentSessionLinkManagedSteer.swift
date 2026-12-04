@@ -1,5 +1,4 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // Value model for one managed cross-session `steer`: the provider route it was classified onto
@@ -17,10 +16,10 @@ import RepoPromptDomainRuntime
 /// Deliberately short. An idle target is not a route: it goes through the durable send transaction.
 /// The ACP route is a managed-aware serialized queue; only local draft text is recoverable into
 /// the target user's composer.
-typealias AgentSessionLinkManagedSteerRoute = AgentSessionInputRouting.ManagedSteerRoute
+package typealias AgentSessionLinkManagedSteerRoute = AgentSessionInputRouting.ManagedSteerRoute
 
 /// Provider-level outcome of one managed steer after its attributed row was appended.
-enum AgentSessionLinkManagedSteerOutcome: Equatable {
+package enum AgentSessionLinkManagedSteerOutcome: Equatable {
     /// The provider path accepted it in the given state.
     case delivered(DomainAgentSessionLinkDeliveryState)
     /// RepoPrompt withdrew the row before any provider accepted it. Nothing was delivered.
@@ -35,20 +34,20 @@ enum AgentSessionLinkManagedSteerOutcome: Equatable {
 /// reports whichever happened first. `awaitOutcome` is bounded: a route that never resolves reports
 /// `unconfirmed` rather than parking the observer's tool call forever.
 @MainActor
-final class AgentSessionLinkManagedSteerSink {
-    private(set) var outcome: AgentSessionLinkManagedSteerOutcome?
+package final class AgentSessionLinkManagedSteerSink {
+    package private(set) var outcome: AgentSessionLinkManagedSteerOutcome?
     /// The attributed row the submission appended, recorded synchronously at append time.
-    private(set) var appendedItemID: UUID?
+    package private(set) var appendedItemID: UUID?
     private var continuation: CheckedContinuation<AgentSessionLinkManagedSteerOutcome, Never>?
 
-    init() {}
+    package init() {}
 
-    func noteAppended(itemID: UUID) {
+    package func noteAppended(itemID: UUID) {
         guard appendedItemID == nil else { return }
         appendedItemID = itemID
     }
 
-    func resolve(_ value: AgentSessionLinkManagedSteerOutcome) {
+    package func resolve(_ value: AgentSessionLinkManagedSteerOutcome) {
         guard outcome == nil else { return }
         outcome = value
         let pending = continuation
@@ -56,7 +55,7 @@ final class AgentSessionLinkManagedSteerSink {
         pending?.resume(returning: value)
     }
 
-    func awaitOutcome(timeoutSeconds: TimeInterval) async -> AgentSessionLinkManagedSteerOutcome {
+    package func awaitOutcome(timeoutSeconds: TimeInterval) async -> AgentSessionLinkManagedSteerOutcome {
         if let outcome { return outcome }
         let timeout = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(0.1, timeoutSeconds) * 1_000_000_000))
@@ -77,19 +76,31 @@ final class AgentSessionLinkManagedSteerSink {
 }
 
 /// What a managed steer hands the ordinary submission path in place of composer state.
-struct AgentSessionLinkManagedTurn {
+package struct AgentSessionLinkManagedTurn {
     /// The exact endpoint the grant covers. A deferred provider dispatch re-proves it, so an in-place
     /// rebind between submission and dispatch cannot receive direction meant for this incarnation.
-    let candidate: AgentSessionLinkEndpointCandidate
+    package let candidate: AgentSessionLinkEndpointCandidate
     /// The provider-only framed text: the management envelope around the overseer's words.
-    let providerText: String
+    package let providerText: String
     /// Attribution persisted on the transcript row, identical to a `send` row's badge.
-    let attribution: AgentCrossSessionAttribution
-    let sink: AgentSessionLinkManagedSteerSink
+    package let attribution: AgentCrossSessionAttribution
+    package let sink: AgentSessionLinkManagedSteerSink
+
+    package init(
+        candidate: AgentSessionLinkEndpointCandidate,
+        providerText: String,
+        attribution: AgentCrossSessionAttribution,
+        sink: AgentSessionLinkManagedSteerSink
+    ) {
+        self.candidate = candidate
+        self.providerText = providerText
+        self.attribution = attribution
+        self.sink = sink
+    }
 }
 
 /// Pre-mutation admission for one managed steer, decided from live target facts alone.
-enum AgentSessionLinkSteerAdmission: Equatable {
+package enum AgentSessionLinkSteerAdmission: Equatable {
     /// The target is fully idle and send-ready: deliver through the attributed send transaction,
     /// which persists the row durably before starting the run.
     case idleTurn
@@ -99,7 +110,7 @@ enum AgentSessionLinkSteerAdmission: Equatable {
     case blocked(AgentSessionLinkSendFailure)
 }
 
-extension AgentSessionLinkSteerAdmission {
+package extension AgentSessionLinkSteerAdmission {
     /// Pure admission over facts read from one exact live target.
     ///
     /// Ordering is the contract: identity and loading first, then an idle target goes to the strict
@@ -158,13 +169,13 @@ extension AgentSessionLinkSteerAdmission {
 
 /// Immutable submission data shared by noncomposer callers. The exact endpoint is a dispatch
 /// fence, not a grant: each caller proves its own authority before entering submission.
-struct AgentNoncomposerTurn {
-    let endpoint: DomainAgentSessionLinkEndpointIdentity
-    let providerText: String
-    let attribution: AgentCrossSessionAttribution?
-    let sink: AgentSessionLinkManagedSteerSink
+package struct AgentNoncomposerTurn {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let providerText: String
+    package let attribution: AgentCrossSessionAttribution?
+    package let sink: AgentSessionLinkManagedSteerSink
 
-    init(
+    package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         providerText: String,
         attribution: AgentCrossSessionAttribution? = nil,
@@ -176,7 +187,7 @@ struct AgentNoncomposerTurn {
         self.sink = sink
     }
 
-    init(managed turn: AgentSessionLinkManagedTurn) {
+    package init(managed turn: AgentSessionLinkManagedTurn) {
         endpoint = turn.candidate.domainEndpoint
         providerText = turn.providerText
         attribution = turn.attribution

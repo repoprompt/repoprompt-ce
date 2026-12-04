@@ -29,20 +29,20 @@ import RepoPromptDomainRuntime
 ///
 /// The values captured here are frozen on purpose. `workflow` in particular is resolved once, at
 /// admission, so a later rename or delete cannot change what a queued message runs under.
-struct AgentSessionLinkPendingSend: Equatable {
+package struct AgentSessionLinkPendingSend: Equatable {
     /// How far the entry has travelled toward the authority commit fence.
     ///
     /// `committing` is the cancellation cutoff. It is taken on the bridge's main actor immediately
     /// before the authority hop, so a cancel or replace arriving while that hop is suspended reports
     /// `too_late` rather than claiming to have stopped a delivery that is already settling.
-    enum Phase: Equatable {
+    package enum Phase: Equatable {
         case pending
         case draining
         case committing
         case committed
 
         /// Whether replace/cancel may still invalidate this entry.
-        var isCancellable: Bool {
+        package var isCancellable: Bool {
             switch self {
             case .pending, .draining: true
             case .committing, .committed: false
@@ -54,7 +54,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     ///
     /// This is bookkeeping for event routing, never a retry timer: nothing re-drains an entry until
     /// one of these facts actually changes.
-    enum ParkReason: Equatable, Hashable {
+    package enum ParkReason: Equatable, Hashable {
         /// Freshly queued, or returned by a target that was busy or still loading. The next accepted
         /// readiness publication for that target retriggers it.
         case targetReadiness
@@ -69,26 +69,26 @@ struct AgentSessionLinkPendingSend: Equatable {
     ///
     /// A replacement allocates a new one rather than mutating in place, so a drain suspended across
     /// the replacement compares out and can never commit the message it superseded.
-    let revision: UUID
-    let reference: DomainAgentSessionLinkReference
+    package let revision: UUID
+    package let reference: DomainAgentSessionLinkReference
     /// The exact granted observer incarnation, not merely its session UUID: the drain reauthorizes
     /// against this, and a duplicate live incarnation of the same UUID must not inherit the entry.
-    let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    let targetSessionID: UUID
+    package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    package let targetSessionID: UUID
     /// Exact target incarnation captured from the authorizing grant, never a UUID-only lookup.
-    let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    package let targetEndpoint: DomainAgentSessionLinkEndpointIdentity
     /// Captured before the queued drain can suspend; a later user Stop invalidates it.
-    let startStopFence: AgentRunStartStopFence?
-    let message: String
-    let idempotencyKey: String
+    package let startStopFence: AgentRunStartStopFence?
+    package let message: String
+    package let idempotencyKey: String
     /// Message bytes plus the caller's canonical workflow selector — never the resolved workflow's
     /// mutable contents, so an idempotent retry survives an edit to the template it names.
-    let requestDigest: String
+    package let requestDigest: String
     /// Resolved once, at admission, and never re-read.
-    let workflow: AgentWorkflowDefinition?
-    let queuedAt: Date
-    var phase: Phase
-    var parkReason: ParkReason
+    package let workflow: AgentWorkflowDefinition?
+    package let queuedAt: Date
+    package var phase: Phase
+    package var parkReason: ParkReason
     /// Drain triggers that arrived while this entry was suspended in `.draining`.
     ///
     /// A drain reads the target and the ledger once and only decides how to park several awaits
@@ -100,9 +100,9 @@ struct AgentSessionLinkPendingSend: Equatable {
     /// than a single "something happened" flag: only a trigger that releases the park actually taken
     /// may re-drive it. A coarser record would let two entries draining over each other re-drive one
     /// another on their own settlements, which is a livelock rather than a fence.
-    var missedDrainTriggers: Set<ParkReason>
+    package var missedDrainTriggers: Set<ParkReason>
 
-    init(
+    package init(
         revision: UUID,
         reference: DomainAgentSessionLinkReference,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
@@ -135,7 +135,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     }
 
     /// Stop's inbound scan must match the exact captured endpoint, not a reused session UUID.
-    func addresses(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
+    package func addresses(_ endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         targetEndpoint == endpoint
     }
 
@@ -146,7 +146,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     /// Every reason, not just `.targetReadiness`: an entry may have parked on the ledger while the
     /// target happened to be busy, and proof that the target moved is worth re-evaluating whatever
     /// it parked on. This is the same breadth the immediate trigger has always had.
-    static let parkReasonsReleasedByTargetReadiness: Set<ParkReason> = [
+    package static let parkReasonsReleasedByTargetReadiness: Set<ParkReason> = [
         .targetReadiness,
         .sendInProgress,
         .ledgerSaturated
@@ -158,7 +158,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     /// on *any* link may free an authority-wide slot, so ledger-saturated entries are re-evaluated
     /// across links. A target-readiness park is untouched: nothing about the target changed, and its
     /// own readiness publication is still coming.
-    static func parkReasonsReleased(
+    package static func parkReasonsReleased(
         bySendSettlementOn settled: DomainAgentSessionLinkReference,
         forEntryOn reference: DomainAgentSessionLinkReference
     ) -> Set<ParkReason> {
@@ -166,13 +166,13 @@ struct AgentSessionLinkPendingSend: Equatable {
     }
 
     /// Opens a drain window: everything recorded so far is about to be observed first-hand.
-    mutating func beginDrainWindow() {
+    package mutating func beginDrainWindow() {
         phase = .draining
         missedDrainTriggers = []
     }
 
     /// Records triggers that raced this entry's in-flight drain.
-    mutating func noteMissedDrainTriggers(_ reasons: Set<ParkReason>) {
+    package mutating func noteMissedDrainTriggers(_ reasons: Set<ParkReason>) {
         missedDrainTriggers.formUnion(reasons)
     }
 
@@ -181,7 +181,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     /// The record is cleared either way. A trigger that does not release *this* park is genuinely
     /// spent: the entry is now waiting on a different fact, whose own event has not happened yet and
     /// will be delivered normally.
-    mutating func park(reason: ParkReason) -> Bool {
+    package mutating func park(reason: ParkReason) -> Bool {
         phase = .pending
         parkReason = reason
         let releasedMidDrain = missedDrainTriggers.contains(reason)
@@ -193,7 +193,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     ///
     /// Reuses the same normalizer every other agent-facing text field goes through, so a queued body
     /// cannot smuggle control characters or newlines into a response through this field.
-    var messagePreview: String? {
+    package var messagePreview: String? {
         DomainAgentSessionLinkTextBudget.normalized(
             message,
             maxBytes: DomainAgentSessionLinkTextBudget.assistantPreviewMaxBytes
@@ -203,7 +203,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     // MARK: Slot arbitration
 
     /// What one `when_sendable` admission does to the link's single slot.
-    enum SlotDecision: Equatable {
+    package enum SlotDecision: Equatable {
         /// Same key, same effective payload: an idempotent replay of the entry already installed.
         /// Nothing is re-resolved, so a retry survives a workflow the user renamed in between.
         case replay(revision: UUID)
@@ -221,7 +221,7 @@ struct AgentSessionLinkPendingSend: Equatable {
     /// Factored out because the caller has to run it twice — once before it resolves anything, and
     /// again after those awaits — and the two evaluations must be the same rules rather than two
     /// hand-written approximations of them.
-    static func slotDecision(
+    package static func slotDecision(
         current: AgentSessionLinkPendingSend?,
         idempotencyKey: String,
         requestDigest: String,
@@ -246,26 +246,15 @@ struct AgentSessionLinkPendingSend: Equatable {
 /// A strict subset of the immediate-send rejections: the transient ones (`send_already_in_progress`,
 /// `delivery_ledger_full`) park the entry and wait for a settlement instead of ending it, and the
 /// authorization failures end the link rather than the entry.
-enum AgentSessionLinkPendingSendRejection: String, Equatable {
+package enum AgentSessionLinkPendingSendRejection: String, Equatable {
     case idempotencyConflict = "idempotency_conflict"
     /// Not transient: retained outcomes are released only when a link generation is revoked or the
     /// runtime restarts, so re-queuing can only be re-rejected.
     case deliveryLedgerExhausted = "delivery_ledger_exhausted"
-
-    /// The immediate-send rejection this corresponds to.
-    ///
-    /// Mapped rather than duplicated so a queued failure and the identical immediate one keep one
-    /// set of wire strings, one retryability rule, and one explanatory sentence.
-    var sendRejection: AgentSessionLinkRuntimeBridge.SendRejection {
-        switch self {
-        case .idempotencyConflict: .idempotencyConflict
-        case .deliveryLedgerExhausted: .deliveryLedgerExhausted
-        }
-    }
 }
 
 /// How one queued entry finished.
-enum AgentSessionLinkPendingSendOutcome: Equatable {
+package enum AgentSessionLinkPendingSendOutcome: Equatable {
     case delivered(DomainAgentSessionLinkSendReceipt)
     /// The target transaction ran and refused.
     case failed(AgentSessionLinkSendFailure)
@@ -277,34 +266,54 @@ enum AgentSessionLinkPendingSendOutcome: Equatable {
 ///
 /// Deliberately one overwritable slot rather than a history or a notification subsystem: it is
 /// replaced by the next queue mutation, dropped with the link, and never persisted.
-struct AgentSessionLinkPendingSendResult: Equatable {
+package struct AgentSessionLinkPendingSendResult: Equatable {
     /// The entry incarnation this outcome settled. Lets an admission that just ran a drain tell its
     /// *own* terminal outcome apart from one an earlier entry left behind.
-    let revision: UUID
-    let idempotencyKey: String
-    let outcome: AgentSessionLinkPendingSendOutcome
-    let settledAt: Date
+    package let revision: UUID
+    package let idempotencyKey: String
+    package let outcome: AgentSessionLinkPendingSendOutcome
+    package let settledAt: Date
+
+    package init(
+        revision: UUID,
+        idempotencyKey: String,
+        outcome: AgentSessionLinkPendingSendOutcome,
+        settledAt: Date
+    ) {
+        self.revision = revision
+        self.idempotencyKey = idempotencyKey
+        self.outcome = outcome
+        self.settledAt = settledAt
+    }
 }
 
 /// One link's observer-facing queue state, read for `poll` and `wait`.
 ///
 /// Scoped to an exact link generation, so a re-added pair starts empty and no observer can ever see
 /// another observer's queue: the only way to obtain one is through a lease this observer holds.
-struct AgentSessionLinkPendingSendProjection: Equatable {
-    let pending: AgentSessionLinkPendingSend?
-    let lastResult: AgentSessionLinkPendingSendResult?
+package struct AgentSessionLinkPendingSendProjection: Equatable {
+    package let pending: AgentSessionLinkPendingSend?
+    package let lastResult: AgentSessionLinkPendingSendResult?
 
-    static let empty = AgentSessionLinkPendingSendProjection(pending: nil, lastResult: nil)
+    package static let empty = AgentSessionLinkPendingSendProjection(pending: nil, lastResult: nil)
 
-    var isEmpty: Bool {
+    package var isEmpty: Bool {
         pending == nil && lastResult == nil
+    }
+
+    package init(
+        pending: AgentSessionLinkPendingSend?,
+        lastResult: AgentSessionLinkPendingSendResult?
+    ) {
+        self.pending = pending
+        self.lastResult = lastResult
     }
 }
 
 // MARK: - Queue results
 
 /// Stable queue-state results. Raw values are the wire strings `agent_session_link` returns.
-enum AgentSessionLinkQueueResult: String, Equatable {
+package enum AgentSessionLinkQueueResult: String, Equatable {
     /// The entry is pending. `replaced`/`duplicate` are reported beside it.
     case queued
     /// A different entry already occupies this link's one slot and `replace_pending` was not set.
