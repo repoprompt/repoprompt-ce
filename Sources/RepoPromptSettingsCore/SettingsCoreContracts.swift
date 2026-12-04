@@ -80,8 +80,8 @@ extension GlobalSettingsStore: GlobalIgnoreSettingsProviding {
 }
 
 /// Retains the existing DEBUG XCTest isolation without depending on app launch wiring.
-enum SettingsProcessEnvironment {
-    static var isUnitTestProcess: Bool {
+package enum SettingsProcessEnvironment {
+    package static var isUnitTestProcess: Bool {
         #if DEBUG
             Bundle.main.bundleURL.pathExtension == "xctest"
                 || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil

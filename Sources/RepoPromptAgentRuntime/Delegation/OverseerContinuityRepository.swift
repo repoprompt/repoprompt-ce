@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
+import RepoPromptSettingsCore
 import RepoPromptShared
 
 /// Overseer-only integration point for the independent app-wide profile-isolation work. This does
@@ -51,9 +52,7 @@ package final class OverseerContinuityRepository: @unchecked Sendable {
         #if DEBUG
             // An XCTest process must never read or write the signed-in user's real overseer state
             // (grants, links, worktree ownership). Use one private per-process directory instead.
-            let isUnitTestProcess = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-                || NSClassFromString("XCTestCase") != nil
-            let base = isUnitTestProcess
+            let base = SettingsProcessEnvironment.isUnitTestProcess
                 ? testProcessBase
                 : AppProfileLocations.current.applicationSupportRoot
         #else
