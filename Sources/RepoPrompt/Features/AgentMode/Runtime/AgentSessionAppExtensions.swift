@@ -103,3 +103,19 @@ extension AgentSessionLinkPendingSendRejection {
         }
     }
 }
+
+extension WorktreeOwnershipStore {
+    func recordCreation(_ info: SessionAdminWorktreeInfo, createdBySessionID: UUID, delegationScopeID: UUID, at date: Date) {
+        let row = WorktreeOwnershipRecord(
+            worktreeID: info.worktreeID,
+            repositoryID: info.repositoryID,
+            path: info.path,
+            repoRootPath: info.repoRootPath,
+            branch: info.branch,
+            createdBySessionID: createdBySessionID,
+            delegationScopeID: delegationScopeID,
+            createdAt: date
+        )
+        record(row)
+    }
+}

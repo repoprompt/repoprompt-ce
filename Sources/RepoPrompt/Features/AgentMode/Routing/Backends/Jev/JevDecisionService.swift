@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Jev wire translation and acceptance only. Model Router policy is consumer-owned.
 struct JevDecisionService: DecisionService {
