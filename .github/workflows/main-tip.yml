@@ -733,7 +733,7 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v sentry-cli >/dev/null 2>&1; then
-            brew install getsentry/tools/sentry-cli
+            brew install --cask sentry-cli
           fi
 
       - name: Prepare Tip Sentry auth token file
