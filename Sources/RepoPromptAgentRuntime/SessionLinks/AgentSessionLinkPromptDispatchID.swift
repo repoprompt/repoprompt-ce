@@ -1,9 +1,10 @@
 import Foundation
 
-/// Stable identity for one provider dispatch attempt, used so a
-/// revision-stable retry reuses its already-rendered fragment instead of racing a membership change
-/// mid-retry. Each provider family builds its ID from the most stable identifier it owns for a
-/// single user-visible turn: a queue entry ID where one exists, otherwise the run/attempt identity.
+/// Identifies one logical outbound dispatch across transport retries.
+///
+/// At the same revision, retries reuse their previously rendered fragment. Each provider family
+/// builds its ID from the most stable identifier it owns for a user-visible turn, using the queue
+/// entry ID when available or the run/attempt identity.
 package struct AgentSessionLinkPromptDispatchID: Hashable, CustomStringConvertible {
     package let rawValue: String
 
