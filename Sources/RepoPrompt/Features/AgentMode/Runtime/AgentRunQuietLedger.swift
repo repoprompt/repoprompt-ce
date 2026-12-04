@@ -66,13 +66,7 @@ struct AgentRunQuietLedger {
 
     /// A transient input to local projection, derived from the sole attempt authority.
     /// It is never a certificate and never enters canonical source or persistence.
-    struct DisplayCandidate: Equatable {
-        let owner: AgentRunOwnership
-        let startKey: Int
-        let wakeID: UUID
-        let turnID: UUID
-        let local: AgentTranscriptQuietLocalTurn
-    }
+    typealias DisplayCandidate = AgentRunQuietDisplayCandidate
 
     var displayCandidate: DisplayCandidate? {
         guard let current = attempt, let start = candidateStartKey(owner: current.owner),

@@ -7,6 +7,7 @@
 
 import Combine
 import Foundation
+import RepoPromptDomainRuntime
 
 /// Info for each file/folder's tokens
 /// Stores both full file tokens and codemap tokens to support different rendering modes.
@@ -186,55 +187,7 @@ package actor TokenCalculationService {
         maxTokens: Int,
         marker: String = "\n\n[content truncated]\n\n"
     ) -> String {
-        let textBytes = text.utf8.count
-        guard textBytes / 4 > maxTokens else { return text }
-
-        let maxBytes = maxTokens * 4
-        let markerBytes = marker.utf8.count
-        let contentBytes = max(0, maxBytes - markerBytes)
-        guard contentBytes > 0 else { return marker }
-
-        let headBytes = contentBytes / 2
-        let tailBytes = contentBytes - headBytes
-
-        // Find grapheme-safe cut points via the UTF-8 view.
-        // Walk backward/forward when a byte offset lands inside a multi-byte cluster.
-        let utf8 = text.utf8
-        let headEnd = utf8.index(utf8.startIndex, offsetBy: min(headBytes, utf8.count))
-        let headCut = Self.alignedIndex(headEnd, in: text, direction: .backward)
-
-        let tailStart = utf8.index(utf8.endIndex, offsetBy: -min(tailBytes, utf8.count))
-        let tailCut = Self.alignedIndex(tailStart, in: text, direction: .forward)
-
-        let head = text[text.startIndex ..< headCut]
-        let tail = text[tailCut ..< text.endIndex]
-        return String(head) + marker + String(tail)
-    }
-
-    private enum AlignDirection { case forward, backward }
-
-    /// Walk a UTF-8 index backward or forward until it aligns to a grapheme cluster boundary.
-    private static func alignedIndex(
-        _ utf8Index: String.UTF8View.Index,
-        in text: String,
-        direction: AlignDirection
-    ) -> String.Index {
-        let utf8 = text.utf8
-        var cursor = utf8Index
-        switch direction {
-        case .backward:
-            while cursor > utf8.startIndex {
-                if let aligned = String.Index(cursor, within: text) { return aligned }
-                cursor = utf8.index(before: cursor)
-            }
-            return text.startIndex
-        case .forward:
-            while cursor < utf8.endIndex {
-                if let aligned = String.Index(cursor, within: text) { return aligned }
-                cursor = utf8.index(after: cursor)
-            }
-            return text.endIndex
-        }
+        TextMiddleTruncation.middleTruncate(text: text, maxTokens: maxTokens, marker: marker)
     }
 
     /// Join an array of strings with newline separators using reserved capacity to avoid churn.
