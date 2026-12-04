@@ -21,6 +21,70 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
+    @MainActor
+    final class WorkspaceAdoptionState {
+        /// Readiness stays withheld through teardown/discard after the queued owner is cleared.
+        fileprivate var destructiveOwner: SessionIndexOwner?
+        fileprivate var fencedLegacyScope: AgentSessionRuntimeStore.Scope?
+        fileprivate var current: WorkspaceAdoption?
+    }
+
+    var workspaceAdoption: WorkspaceAdoption? {
+        workspaceAdoptionState.current
+    }
+
+    @MainActor
+    final class WorkspaceAdoption {
+        enum Result {
+            case ready(ObjectIdentifier)
+            case refused
+        }
+
+        let owner: SessionIndexOwner
+        let canJoin: Bool
+        private(set) var result: Result?
+        private var waiters: [UUID: CheckedContinuation<Result, Never>] = [:]
+
+        fileprivate init(owner: SessionIndexOwner, canJoin: Bool) {
+            self.owner = owner
+            self.canJoin = canJoin
+        }
+
+        func refuse() {
+            finish(.refused)
+        }
+
+        fileprivate func finish(_ result: Result) {
+            guard self.result == nil else { return }
+            self.result = result
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending.values {
+                waiter.resume(returning: result)
+            }
+        }
+
+        func wait() async -> Result {
+            guard canJoin, !Task.isCancelled else { return .refused }
+            let id = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(returning: .refused)
+                    } else if let result {
+                        continuation.resume(returning: result)
+                    } else {
+                        waiters[id] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    self.waiters.removeValue(forKey: id)?.resume(returning: .refused)
+                }
+            }
+        }
+    }
+
     // MARK: - Transcript restoration presentation (§4.1)
 
     /// Projection ownership exists independently of classifier evidence. An unowned target
@@ -494,7 +558,7 @@ extension AgentModeViewModel {
     }
 
     var isAwaitingWorkspaceAdoption: Bool {
-        if destructiveWorkspaceAdoptionOwner != nil || runtimeSessionStore.isAwaitingWorkspaceAdoption { return true }
+        if workspaceAdoptionState.destructiveOwner != nil || runtimeSessionStore.isAwaitingWorkspaceAdoption { return true }
         if canonicalWorkspaceHostPreparation != nil, let workspaceAdoption {
             guard case let .ready(host) = workspaceAdoption.result, host == ObjectIdentifier(runtimeHost),
                   sessionIndexStore.isOwnerCurrent(workspaceAdoption.owner) else { return true }
@@ -509,27 +573,27 @@ extension AgentModeViewModel {
 
     func beginDestructiveWorkspaceAdoption(_ owner: SessionIndexOwner) {
         if workspaceAdoption?.owner != owner {
-            workspaceAdoption?.finish(.refused)
+            workspaceAdoption?.refuse()
             // Legacy teardown can join a tool/provider that is itself asking for readiness.
             // Independent hosts aren't drained by presentation adoption.
             let needsLegacyDrain = runtimeHost.workspaceActivation == nil && sessions.values.contains { session in
                 session.runState.isActive || session.oracleBackgroundOwner != nil
             }
-            workspaceAdoption = WorkspaceAdoption(owner: owner, canJoin: !needsLegacyDrain)
+            workspaceAdoptionState.current = WorkspaceAdoption(owner: owner, canJoin: !needsLegacyDrain)
         }
-        destructiveWorkspaceAdoptionOwner = owner
+        workspaceAdoptionState.destructiveOwner = owner
         // Activation changes fence the presenter, not the independent owner's commands.
         if runtimeHost.workspaceActivation == nil {
-            fencedLegacyAdoptionScope = runtimeSessionStore
+            workspaceAdoptionState.fencedLegacyScope = runtimeSessionStore
             runtimeSessionStore.setWorkspaceAdoptionPending(true)
         }
     }
 
     func finishDestructiveWorkspaceAdoption(_ owner: SessionIndexOwner) {
-        guard destructiveWorkspaceAdoptionOwner == owner else { return }
-        destructiveWorkspaceAdoptionOwner = nil
-        let fencedScope = fencedLegacyAdoptionScope
-        fencedLegacyAdoptionScope = nil
+        guard workspaceAdoptionState.destructiveOwner == owner else { return }
+        workspaceAdoptionState.destructiveOwner = nil
+        let fencedScope = workspaceAdoptionState.fencedLegacyScope
+        workspaceAdoptionState.fencedLegacyScope = nil
         fencedScope?.setWorkspaceAdoptionPending(false)
     }
 
@@ -1130,7 +1194,7 @@ extension AgentModeViewModel {
         }
         guard visitIsCurrent() else { return .blockedByActiveDifferentSession }
         if qualifiesForVisit, canonicalWorkspaceHostPreparation != nil, isAwaitingWorkspaceAdoption,
-           destructiveWorkspaceAdoptionOwner == nil, queuedWorkspaceSwitchOwner == nil,
+           workspaceAdoptionState.destructiveOwner == nil, queuedWorkspaceSwitchOwner == nil,
            workspaceManager?.activeWorkspaceID == workspace.id,
            !hasPreparedForWindowClose, !hasDetachedClosingPresentation
         {

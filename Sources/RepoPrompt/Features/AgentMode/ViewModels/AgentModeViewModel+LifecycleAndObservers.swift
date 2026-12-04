@@ -21,6 +21,21 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
+    @MainActor
+    final class WindowCloseState {
+        fileprivate var hasPrepared = false
+        fileprivate var hasDetachedPresentation = false
+        fileprivate var preparationTask: Task<Void, Never>?
+    }
+
+    var hasPreparedForWindowClose: Bool {
+        windowCloseState.hasPrepared
+    }
+
+    var hasDetachedClosingPresentation: Bool {
+        windowCloseState.hasDetachedPresentation
+    }
+
     /// Transitional app composition for the scope-owned link executor. Only the remaining
     /// canonical admission/start/switch commands depend on this adapter; inventories, claims,
     /// route proof, wake tasks, snoozes and physical settlement live in the runtime.
@@ -1358,7 +1373,7 @@ extension AgentModeViewModel {
               let host = preservableExecutionHost()
         else { return nil }
         host.scope.retainExecutableHost()
-        hasDetachedClosingPresentation = true
+        windowCloseState.hasDetachedPresentation = true
         withdrawUnpublishedComposerSubmissionsForPresentationLoss()
         detachRunPresentation()
         cleanUpClosingPresentation()
@@ -1372,7 +1387,7 @@ extension AgentModeViewModel {
     }
 
     func prepareForWindowClose() async {
-        if let task = windowClosePreparationTask {
+        if let task = windowCloseState.preparationTask {
             await task.value
             return
         }
@@ -1400,13 +1415,13 @@ extension AgentModeViewModel {
         autoWorkflowJudgments.removeAll()
         cancelReprompt()
         repromptUIStore.recoveries.removeAll()
-        if let task = windowClosePreparationTask {
+        if let task = windowCloseState.preparationTask {
             await task.value
             return
         }
         guard !hasPreparedForWindowClose else { return }
-        hasPreparedForWindowClose = true
-        workspaceAdoption?.finish(.refused)
+        windowCloseState.hasPrepared = true
+        workspaceAdoption?.refuse()
         // Explicit retirement and the legacy owner fence producers before the first await.
         // Final originating IO remains permitted.
         let canonicalDrain = runtimeHost.workspaceActivation == nil ? nil : runtimeHost.beginAuthorizedRetirement()
@@ -1416,7 +1431,7 @@ extension AgentModeViewModel {
             guard let self else { return }
             await performWindowClosePreparation(canonicalDrain: canonicalDrain)
         }
-        windowClosePreparationTask = task
+        windowCloseState.preparationTask = task
         await task.value
         // Preserve the legacy close path's terminal notifications/activity projection until
         // its existing drain finishes. Runtime-host detachment need not cancel that drain.
@@ -1425,7 +1440,7 @@ extension AgentModeViewModel {
     }
 
     private func cleanUpClosingPresentation() {
-        workspaceAdoption?.finish(.refused)
+        workspaceAdoption?.refuse()
         queuedWorkspaceSwitchOwner = nil
         unregisterObserverRegistrations()
         stopOpenCodeModelsSubscription()

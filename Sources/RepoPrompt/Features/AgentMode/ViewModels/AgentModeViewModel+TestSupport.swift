@@ -22,11 +22,6 @@ import SwiftUI
 @MainActor
 extension AgentModeViewModel {
     #if DEBUG
-        func test_setAgentSessionSaver(_ saver: @escaping AgentSessionSaver) {
-            bypassesAgentSessionPersistenceSuppressionForTesting = true
-            agentSessionSaver = saver
-        }
-
         func test_drainSessionPersistenceAfterWindowClose() async {
             precondition(hasPreparedForWindowClose)
             while true {

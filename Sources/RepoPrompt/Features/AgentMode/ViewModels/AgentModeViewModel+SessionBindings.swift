@@ -29,8 +29,7 @@ extension AgentModeViewModel {
         if let tabID, isDuplicateActivationOfLiveTarget(tabID) {
             return
         }
-        sessionActivationGeneration &+= 1
-        let activationGeneration = sessionActivationGeneration
+        let activationGeneration = advanceSessionActivationGeneration()
         noteSidebarRestoreSelection(tabID)
         let shouldDeferForWorkspaceSwitch = !allowDuringWorkspaceSwitch && workspaceManager?.isSwitchingWorkspace == true
         // Opening a session is the canonical "I've seen it" interaction —

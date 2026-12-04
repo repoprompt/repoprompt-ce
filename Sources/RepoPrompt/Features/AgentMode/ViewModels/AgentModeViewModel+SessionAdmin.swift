@@ -234,7 +234,7 @@ extension AgentModeViewModel {
         return outcome
     }
 
-    func providerCleanupHandle(
+    private func providerCleanupHandle(
         provider: String,
         explicit: ProviderConversationCleanupHandle?,
         providerSessionID: String?,

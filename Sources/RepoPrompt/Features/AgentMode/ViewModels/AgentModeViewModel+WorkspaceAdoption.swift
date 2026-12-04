@@ -21,6 +21,15 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
+    @MainActor
+    final class WorkspaceHostBinding {
+        fileprivate(set) var host: AgentSessionRuntimeHost
+
+        init(_ host: AgentSessionRuntimeHost) {
+            self.host = host
+        }
+    }
+
     // MARK: - Workspace Handling
 
     /// First, prepare phase of workspace-switch discard: bookkeeping and
@@ -217,7 +226,7 @@ extension AgentModeViewModel {
         defer {
             finishDestructiveWorkspaceAdoption(owner)
             if let adoption = workspaceAdoption, adoption.owner == owner, adoption.result == nil {
-                adoption.finish(.refused)
+                adoption.refuse()
                 if refusedWorkspaceActivationOwner == owner, !hasPreparedForWindowClose, !hasDetachedClosingPresentation {
                     activeSessionLoadInProgressTabID = nil
                     if !isActiveUISyncSuppressed { syncComposerUIState() }
@@ -495,7 +504,7 @@ extension AgentModeViewModel {
                 }
             }
             destination.scope.retainExecutableHost()
-            runtimeHost = destination
+            workspaceHostBinding.host = destination
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)
             synchronizeRunPresentationAttachments(previous: [:])

@@ -109,8 +109,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    var sessionActivationGeneration: Int = 0
+    private(set) var sessionActivationGeneration: Int = 0
     var workspaceSwitchInFlight = false
+
+    func advanceSessionActivationGeneration() -> Int {
+        sessionActivationGeneration &+= 1
+        return sessionActivationGeneration
+    }
 
     /// Working-thread rows for the active tab. This is the bounded equilibrium view.
     var items: [AgentChatItem] {
@@ -494,7 +499,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         Int
     ) async -> AsyncThrowingStream<AgentSessionSidebarBuildBatch, Error>
 
-    var runtimeHost: AgentSessionRuntimeHost
+    let workspaceHostBinding: WorkspaceHostBinding
+    var runtimeHost: AgentSessionRuntimeHost {
+        workspaceHostBinding.host
+    }
+
     /// Only installed by composition with a fully registered independent executable route.
     typealias CanonicalWorkspaceHostPreparation = @MainActor (
         WorkspaceModel, SessionIndexOwner, AgentWorkspaceSessionIndexStore
@@ -1010,8 +1019,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var workspaceSaveFlushTasks: [UUID: Task<Void, Never>] = [:]
-    var bypassesAgentSessionPersistenceSuppressionForTesting = false
-    var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
+    #if DEBUG
+        private(set) var bypassesAgentSessionPersistenceSuppressionForTesting = false
+    #else
+        let bypassesAgentSessionPersistenceSuppressionForTesting = false
+    #endif
+    private(set) var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
         try await AgentSessionDataService.shared.saveAgentSession(
             session,
             for: workspace,
@@ -1021,6 +1034,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     } {
         didSet { runtimeSessionStore.persistence.saver = agentSessionSaver }
     }
+
+    #if DEBUG
+        func test_setAgentSessionSaver(_ saver: @escaping AgentSessionSaver) {
+            bypassesAgentSessionPersistenceSuppressionForTesting = true
+            agentSessionSaver = saver
+        }
+    #endif
 
     var agentSessionsBatchDeleter: AgentSessionsBatchDeleter = { tabIDs, workspace in
         await AgentSessionDataService.shared.deleteAgentSessions(forComposeTabIDs: tabIDs, for: workspace)
@@ -1178,9 +1198,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     #endif
     weak var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
     var providerSwitchExactOwnerProbe: (@MainActor (TabSession) -> Bool)?
-    var hasPreparedForWindowClose = false
-    var hasDetachedClosingPresentation = false
-    var windowClosePreparationTask: Task<Void, Never>?
+    let windowCloseState = WindowCloseState()
     static let uiRefreshCoalesceDelayNanos: UInt64 = 75_000_000
     /// The restore service has already loaded and projected all metadata before
     /// it begins yielding preferred rows. Publishing those rows in fixed-size
@@ -1295,7 +1313,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     ) {
         self.windowID = windowID
-        self.runtimeHost = runtimeHost
+        workspaceHostBinding = WorkspaceHostBinding(runtimeHost)
         self.promptManager = promptManager
         workspaceFileContextStore = promptManager.workspaceFileContextStore
         self.workspaceManager = workspaceManager
@@ -1537,7 +1555,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 },
                 autoEffortConfigurationProvider: { [testModelRouterSettingsStore] in testModelRouterSettingsStore.autoEffortConfiguration() }
             )
-            runtimeHost = AgentSessionRuntimeHost(
+            let testRuntimeHost = AgentSessionRuntimeHost(
                 route: testMCPServer?.routeResources ?? MCPHostRouteResources(identity: .legacyWindow(testWindowID), coordinator: nil),
                 codexCoordinator: codexCoordinator, claudeCoordinator: claudeCoordinator,
                 providerResources: .init(headless: headlessProviderFactory, acp: acpProviderFactory, controller: acpControllerFactory),
@@ -1547,6 +1565,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 },
                 activeAgentRunWaitDrain: testCodexActiveAgentRunWaitDrain
             )
+            workspaceHostBinding = WorkspaceHostBinding(testRuntimeHost)
             self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
             installAdministrationComposition(runtimeSessionStore.administration)
             installWorktreeComposition(runtimeSessionStore.worktrees)
@@ -1637,61 +1656,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Owner minted by the real switch listener whose existing adoption task has not finished.
     var queuedWorkspaceSwitchOwner: SessionIndexOwner?
 
-    /// Separate from presentation adoption: installation clears queuedWorkspaceSwitchOwner before
-    /// teardown/discard. Readiness must stay withheld through that entire destructive slice.
-    var destructiveWorkspaceAdoptionOwner: SessionIndexOwner?
-    var fencedLegacyAdoptionScope: AgentSessionRuntimeStore.Scope?
-
-    @MainActor
-    final class WorkspaceAdoption {
-        enum Result {
-            case ready(ObjectIdentifier)
-            case refused
-        }
-
-        let owner: SessionIndexOwner
-        let canJoin: Bool
-        private(set) var result: Result?
-        private var waiters: [UUID: CheckedContinuation<Result, Never>] = [:]
-
-        init(owner: SessionIndexOwner, canJoin: Bool) {
-            self.owner = owner
-            self.canJoin = canJoin
-        }
-
-        func finish(_ result: Result) {
-            guard self.result == nil else { return }
-            self.result = result
-            let pending = waiters
-            waiters.removeAll()
-            for waiter in pending.values {
-                waiter.resume(returning: result)
-            }
-        }
-
-        func wait() async -> Result {
-            guard canJoin, !Task.isCancelled else { return .refused }
-            let id = UUID()
-            return await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    if Task.isCancelled {
-                        continuation.resume(returning: .refused)
-                    } else if let result {
-                        continuation.resume(returning: result)
-                    } else {
-                        waiters[id] = continuation
-                    }
-                }
-            } onCancel: {
-                Task { @MainActor in
-                    self.waiters.removeValue(forKey: id)?.resume(returning: .refused)
-                }
-            }
-        }
-    }
+    let workspaceAdoptionState = WorkspaceAdoptionState()
 
     static let performingWorkspaceAdoptionFor = BoxedTaskLocal<ObjectIdentifier?>(nil)
     static let workspaceActivationLog = Logger(subsystem: "com.repoprompt.agents", category: "WorkspaceActivation")
     static let workspaceActivationFailureMessage = "Agent Mode could not start for this workspace. Retry to load Agent Mode."
-    var workspaceAdoption: WorkspaceAdoption?
 }
