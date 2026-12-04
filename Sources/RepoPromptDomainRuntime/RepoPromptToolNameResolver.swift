@@ -156,6 +156,8 @@ public enum RepoPromptToolNameResolver: Sendable {
 public enum AgentToolDiffLimits: Sendable {
     public static let generatedDiffInputBytesLimit = 16384
     public static let generatedDiffInputLineLimit = 800
+    /// agy ACP 1.5.17 truncates model-facing prompt text after 192,000 UTF-8 bytes.
+    public static let antigravityMaximumPromptTextBytes = 192_000
 }
 
 /// Pure UTF-8 / grapheme-aligned middle-truncation helper shared across token accounting and transcript policies.

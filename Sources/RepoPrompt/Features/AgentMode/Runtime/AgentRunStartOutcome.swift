@@ -3,18 +3,6 @@ import RepoPromptAIContracts
 
 // MARK: - Provider control commands
 
-/// Immutable identity carried to the final provider input seam. A pipeline start is not an
-/// acknowledgment that the bytes reached the provider.
-struct AgentSelfCompactionDispatchID: Equatable {
-    enum Stage: Equatable {
-        case compact
-        case note
-    }
-
-    let requestID: UUID
-    let stage: Stage
-}
-
 /// A provider-native maintenance command that RepoPrompt itself constructs, bound to the exact
 /// provider conversation it was admitted for.
 ///

@@ -323,46 +323,6 @@ struct AgentSessionLinkOversightWakeDispatch: Equatable {
     let instant: ContinuousClock.Instant
 }
 
-/// The approved routine-wake interval durations and the one normalization every writer shares —
-/// decode paths, the durable setter, restoration, and the picker.
-///
-/// Ceiling to an approved option: a stored 61 becomes 3 minutes rather than 1, and anything past the
-/// largest option is capped rather than rejected.
-enum AgentSessionLinkRoutineWakeInterval {
-    static let optionsSeconds = [60, 180, 300, 600, 900, 1800, 3600, 10800]
-    static let defaultSeconds = 300
-    static let maximumSeconds = 10800
-
-    static func pickerSeconds(enabled: Bool, seconds: Int) -> Int {
-        enabled ? normalized(seconds) : 0
-    }
-
-    static func pickerSelection(_ seconds: Int, retaining currentSeconds: Int) -> (enabled: Bool, seconds: Int) {
-        seconds == 0 ? (false, normalized(currentSeconds)) : (true, normalized(seconds))
-    }
-
-    static func normalized(_ seconds: Int) -> Int {
-        for option in optionsSeconds where option >= seconds {
-            return option
-        }
-        return maximumSeconds
-    }
-}
-
-/// Approved periodic-idle durations. Unsupported values round up to the next option, capped at 24 hours.
-enum AgentSessionLinkPeriodicWakeInterval {
-    static let optionsSeconds = [600, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
-    static let defaultSeconds = 1800
-    static let maximumSeconds = 86400
-
-    static func normalized(_ seconds: Int) -> Int {
-        for option in optionsSeconds where option >= seconds {
-            return option
-        }
-        return maximumSeconds
-    }
-}
-
 extension AgentSessionLinkAutoWakeAttempt.Phase {
     /// Whether an attempt in this phase may already have crossed, or be about to cross, the provider
     /// transport boundary.

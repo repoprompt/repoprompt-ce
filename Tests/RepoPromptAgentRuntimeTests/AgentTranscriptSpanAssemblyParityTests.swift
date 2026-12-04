@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
-    @testable import RepoPromptApp
+    @testable import RepoPromptAgentRuntime
+    import RepoPromptDomainRuntime
     import XCTest
 
     final class AgentTranscriptSpanAssemblyParityTests: XCTestCase {

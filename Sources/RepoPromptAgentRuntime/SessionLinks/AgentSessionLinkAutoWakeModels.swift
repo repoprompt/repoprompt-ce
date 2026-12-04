@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 // The wake coordinator: temporary admission policy for one observer's automatic lane-update turns.
@@ -23,7 +24,7 @@ import RepoPromptInstrumentation
 /// task — never entries, previews, or overflow details. The bridge-owned reducer stays the only
 /// authority on what the turn will actually say, so a scheduled wake can never ship a stale payload
 /// it captured at scheduling time.
-enum AgentSessionLinkPhysicalDispatchOutcome: Equatable {
+package enum AgentSessionLinkPhysicalDispatchOutcome: Equatable {
     /// The dispatch was retracted before its provider transport boundary.
     case notAttempted
     /// The provider's existing acceptance signal settled the claim.
@@ -32,8 +33,8 @@ enum AgentSessionLinkPhysicalDispatchOutcome: Equatable {
     case ambiguous
 }
 
-struct AgentSessionLinkAutoWakeAttempt {
-    enum Phase: Equatable {
+package struct AgentSessionLinkAutoWakeAttempt {
+    package enum Phase: Equatable {
         /// Gates passed; waiting for the observer to become dispatchable.
         case scheduled
         /// Parked behind an active run, a terminal commit, or an accepted successor.
@@ -46,33 +47,43 @@ struct AgentSessionLinkAutoWakeAttempt {
         case dispatching
     }
 
-    let wakeID: UUID
-    let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    struct QueueEvidence {
-        let epoch: UUID
-        var revision: UInt64
-        var fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+    package let wakeID: UUID
+    package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    package struct QueueEvidence {
+        package let epoch: UUID
+        package var revision: UInt64
+        package var fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+
+        package init(
+            epoch: UUID,
+            revision: UInt64,
+            fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint
+        ) {
+            self.epoch = epoch
+            self.revision = revision
+            self.fingerprint = fingerprint
+        }
     }
 
     /// Periodic admission has no queue evidence. Notification admission always supplies it.
-    var queue: QueueEvidence?
+    package var queue: QueueEvidence?
     /// Periodic producer fence captured at reservation. Notification wakes capture at preparation.
-    var stopFence: AgentRunStartStopFence?
-    var queueEpoch: UUID? {
+    package var stopFence: AgentRunStartStopFence?
+    package var queueEpoch: UUID? {
         queue?.epoch
     }
 
-    var wakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
+    package var wakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
         queue?.fingerprint
     }
 
     /// Captured producer identity, independent of whether a supplement was owed.
     /// Nonsemantic shared lifetime, never claim/cache identity. Provider locals retain it across awaits.
-    var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
-    var periodicProducerDispatchID: AgentSessionLinkPromptDispatchID?
-    var periodicStartReturned = false
-    var periodicComposerAttemptID: UUID?
-    var periodicProducerTask: Task<Void, Never>?
+    package var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
+    package var periodicProducerDispatchID: AgentSessionLinkPromptDispatchID?
+    package var periodicStartReturned = false
+    package var periodicComposerAttemptID: UUID?
+    package var periodicProducerTask: Task<Void, Never>?
     /// Why this attempt was admitted: ordinary routine content, one exact purposeful-attention
     /// occurrence, or the user's own one-shot `Wake now`.
     ///
@@ -81,34 +92,34 @@ struct AgentSessionLinkAutoWakeAttempt {
     ///
     /// Stored rather than re-derived because every later gate evaluates the *same* basis the
     /// reservation was made under, and a manual basis has no queue state that could recover it.
-    var admissionBasis: AgentSessionLinkWakeAdmissionDecision.Basis
+    package var admissionBasis: AgentSessionLinkWakeAdmissionDecision.Basis
     /// Original idle-route candidacy, not catalog proof. Can upgrade only before acquisition.
-    var routineQuietCandidate = false
+    package var routineQuietCandidate = false
     /// Frozen only at the physical boundary, so a later edge can never be suppressed as though it
     /// had been included in already-immutable provider text.
-    var attemptedFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
-    var physicalOutcome: AgentSessionLinkPhysicalDispatchOutcome
-    var phase: Phase
-    var task: Task<Void, Never>?
+    package var attemptedFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?
+    package var physicalOutcome: AgentSessionLinkPhysicalDispatchOutcome
+    package var phase: Phase
+    package var task: Task<Void, Never>?
 
     /// The exact occurrence whose routine-policy exception this attempt requires, or `nil` for a
     /// routine or manual basis. Projection of `admissionBasis`, never a second stored truth.
-    var requiredAttentionOccurrence:
+    package var requiredAttentionOccurrence:
         AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity?
     {
         admissionBasis.requiredAttentionOccurrence
     }
 
     /// Whether the user's own `Wake now` reserved this attempt.
-    var isManual: Bool {
+    package var isManual: Bool {
         admissionBasis == .manual
     }
 
-    var isPeriodic: Bool {
+    package var isPeriodic: Bool {
         admissionBasis == .periodic
     }
 
-    init(
+    package init(
         wakeID: UUID,
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         queueEpoch: UUID?,
@@ -134,13 +145,13 @@ struct AgentSessionLinkAutoWakeAttempt {
         self.task = task
     }
 
-    var queueRevision: UInt64 {
+    package var queueRevision: UInt64 {
         queue?.revision ?? 0
     }
 }
 
 /// Why an unaccepted attempt was released.
-enum AgentSessionLinkAutoWakeCancellationReason: String {
+package enum AgentSessionLinkAutoWakeCancellationReason: String {
     case settingDisabled = "setting_disabled"
     case endpointInvalidated = "endpoint_invalidated"
     case queueCleared = "queue_cleared"
@@ -158,7 +169,7 @@ enum AgentSessionLinkAutoWakeCancellationReason: String {
     /// Queue changes do not prove that once dispatch ownership has been acquired: a natural receipt,
     /// unlink, or transient publication can race a suspended provider call. Only the dispatch path's
     /// own pre-call refusal or definitive return may release that identity.
-    var definitivelyNoPhysicalCall: Bool {
+    package var definitivelyNoPhysicalCall: Bool {
         switch self {
         case .requiredClaimUnavailable: true
         default: false
@@ -184,8 +195,8 @@ enum AgentSessionLinkAutoWakeCancellationReason: String {
 /// ride along in whatever claim an admitted wake, or a turn the observer's own user started, renders
 /// (`AgentSessionLinkAutoWakeAdmission.routineLaneAdmits` is the predicate that tells the two
 /// apart at the physical fence); this type answers only whether a turn may start.
-enum AgentSessionLinkWakeAdmissionDecision: Equatable {
-    enum Basis: Equatable {
+package enum AgentSessionLinkWakeAdmissionDecision: Equatable {
+    package enum Basis: Equatable {
         /// A selected, unsnoozed lane has a pending status entry, or unattributed overflow may wake
         /// on its own.
         case routineStatusOrOverflow
@@ -206,7 +217,7 @@ enum AgentSessionLinkWakeAdmissionDecision: Equatable {
     }
 
     /// Raw values are the DEBUG gate-log vocabulary, single-sourced here.
-    enum SuppressionReason: String, Equatable {
+    package enum SuppressionReason: String, Equatable {
         /// No selected, unsnoozed routine content and no exact attention occurrence.
         case noAdmissionBasis = "blocked.noAdmissionBasis"
         /// The only basis is the exact structural shape already parked in failure suppression.
@@ -222,7 +233,7 @@ enum AgentSessionLinkWakeAdmissionDecision: Equatable {
     case suppress(SuppressionReason)
 }
 
-extension AgentSessionLinkWakeAdmissionDecision.Basis {
+package extension AgentSessionLinkWakeAdmissionDecision.Basis {
     /// What the reserved attempt must carry: the exact occurrence for an attention-admitted wake,
     /// nothing for a routine or manual one.
     var requiredAttentionOccurrence: AgentSessionLinkPassiveStatusNotices.AttentionOccurrenceIdentity? {

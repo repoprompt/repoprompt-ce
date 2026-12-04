@@ -5,24 +5,56 @@ import RepoPromptSettingsCore
 // MARK: - Agent Session Metadata
 
 /// Lightweight metadata for agent session listing
-struct AgentSessionMeta {
-    let id: UUID
-    let composeTabID: UUID?
-    let name: String
-    let lastModified: Date
-    let itemCount: Int
-    let agentKind: String?
-    let agentModel: String?
-    let lastRunState: String?
-    let acpModelParameterSelections: [ACPModelParameterSelection]
-    let parentSessionID: UUID?
-    let createdByOverseerSessionID: UUID?
-    let isMCPOriginated: Bool
-    let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
-    let activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
+package struct AgentSessionMeta {
+    package let id: UUID
+    package let composeTabID: UUID?
+    package let name: String
+    package let lastModified: Date
+    package let itemCount: Int
+    package let agentKind: String?
+    package let agentModel: String?
+    package let lastRunState: String?
+    package let acpModelParameterSelections: [ACPModelParameterSelection]
+    package let parentSessionID: UUID?
+    package let createdByOverseerSessionID: UUID?
+    package let isMCPOriginated: Bool
+    package let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
+    package let activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
+
+    package init(
+        id: UUID,
+        composeTabID: UUID?,
+        name: String,
+        lastModified: Date,
+        itemCount: Int,
+        agentKind: String?,
+        agentModel: String?,
+        lastRunState: String?,
+        acpModelParameterSelections: [ACPModelParameterSelection],
+        parentSessionID: UUID?,
+        createdByOverseerSessionID: UUID?,
+        isMCPOriginated: Bool,
+        worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary],
+        activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
+    ) {
+        self.id = id
+        self.composeTabID = composeTabID
+        self.name = name
+        self.lastModified = lastModified
+        self.itemCount = itemCount
+        self.agentKind = agentKind
+        self.agentModel = agentModel
+        self.lastRunState = lastRunState
+        self.acpModelParameterSelections = acpModelParameterSelections
+        self.parentSessionID = parentSessionID
+        self.createdByOverseerSessionID = createdByOverseerSessionID
+        self.isMCPOriginated = isMCPOriginated
+        self.worktreeBindingSummaries = worktreeBindingSummaries
+        self.activeWorktreeMergeSummaries = activeWorktreeMergeSummaries
+    }
 }
 
-struct AgentSessionMetadataIndex: Codable, Equatable {
+package struct AgentSessionMetadataIndex: Codable, Equatable {
     /// 8 adds canonical transcript-turn counts for history analytics.
     ///
     /// Organizational placement (`organizationalParentID`, `delegationScopeID`) is additive and
@@ -30,15 +62,15 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
     /// index unreadable to the cross-workspace `history` scan until rebuilt, which would change
     /// external `history` output. A record missing the fields falls back to spawn provenance, and
     /// placement only ever exists after this build writes it.
-    static let currentSchemaVersion = 8
+    package static let currentSchemaVersion = 8
 
-    var schemaVersion: Int
-    var generatedAt: Date
-    var lastReconciledAt: Date?
-    var entries: [AgentSessionMetadataRecord]
-    var quarantinedFiles: [AgentSessionMetadataQuarantineRecord]
+    package var schemaVersion: Int
+    package var generatedAt: Date
+    package var lastReconciledAt: Date?
+    package var entries: [AgentSessionMetadataRecord]
+    package var quarantinedFiles: [AgentSessionMetadataQuarantineRecord]
 
-    init(
+    package init(
         schemaVersion: Int = Self.currentSchemaVersion,
         generatedAt: Date = Date(),
         lastReconciledAt: Date? = nil,
@@ -52,7 +84,7 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
         self.quarantinedFiles = quarantinedFiles
     }
 
-    enum CodingKeys: String, CodingKey {
+    package enum CodingKeys: String, CodingKey {
         case schemaVersion
         case generatedAt
         case lastReconciledAt
@@ -60,7 +92,7 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
         case quarantinedFiles
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? -1
         generatedAt = try container.decode(Date.self, forKey: .generatedAt)
@@ -70,71 +102,71 @@ struct AgentSessionMetadataIndex: Codable, Equatable {
     }
 }
 
-struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
-    var id: UUID
-    var filename: String
-    var workspaceID: UUID?
-    var composeTabID: UUID?
-    var name: String
-    var savedAt: Date
-    var lastUserMessageAt: Date?
-    var itemCount: Int
-    var transcriptProjectionCounts: AgentTranscriptProjectionCounts?
-    var hasUnknownConversationContent: Bool
-    var agentKindRaw: String?
-    var agentModelRaw: String?
-    var agentReasoningEffortRaw: String?
-    var acpModelParameterSelections: [ACPModelParameterSelection]
-    var lastRunStateRaw: String?
-    var originWorkflowID: String?
-    var originWorkflowDisplayName: String?
-    var lastRunStartedAt: Date?
-    var autoEditEnabled: Bool
+package struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
+    package var id: UUID
+    package var filename: String
+    package var workspaceID: UUID?
+    package var composeTabID: UUID?
+    package var name: String
+    package var savedAt: Date
+    package var lastUserMessageAt: Date?
+    package var itemCount: Int
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts?
+    package var hasUnknownConversationContent: Bool
+    package var agentKindRaw: String?
+    package var agentModelRaw: String?
+    package var agentReasoningEffortRaw: String?
+    package var acpModelParameterSelections: [ACPModelParameterSelection]
+    package var lastRunStateRaw: String?
+    package var originWorkflowID: String?
+    package var originWorkflowDisplayName: String?
+    package var lastRunStartedAt: Date?
+    package var autoEditEnabled: Bool
     /// Deliberately **not** listed in `lacksTranscriptDerivedFields`: this is session configuration,
     /// not a transcript-derived completeness signal, so a record missing it is not stale.
-    var autoWakeOnOversightUpdates: Bool
-    var agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
-    var routineWakeIntervalEnabled: Bool
-    var routineWakeIntervalSeconds: Int
-    var periodicIdleWakeEnabled: Bool
-    var periodicIdleWakeIntervalSeconds: Int
-    var parentSessionID: UUID?
-    var createdByOverseerSessionID: UUID?
-    var ownedSubagentOf: UUID?
+    package var autoWakeOnOversightUpdates: Bool
+    package var agentSessionLinkAutoWakeTargetSessionIDs: Set<UUID>
+    package var routineWakeIntervalEnabled: Bool
+    package var routineWakeIntervalSeconds: Int
+    package var periodicIdleWakeEnabled: Bool
+    package var periodicIdleWakeIntervalSeconds: Int
+    package var parentSessionID: UUID?
+    package var createdByOverseerSessionID: UUID?
+    package var ownedSubagentOf: UUID?
     /// Mutable organizational placement; `nil` follows spawn provenance. Deliberately **not** listed
     /// in `lacksTranscriptDerivedFields`: it is session configuration, not transcript-derived.
-    var organizationalParentID: UUID?
-    var delegationScopeID: UUID?
-    var isMCPOriginated: Bool
-    var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
-    var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
-    var serializationVersion: Int?
-    var observedFileSize: Int64?
-    var observedFileModificationDate: Date?
-    var lastIndexedAt: Date
-    var firstActivityAt: Date?
-    var lastActivityAt: Date?
-    var keyPaths: Set<String>
-    var coveredTurnDurationSeconds: Int
-    var interActiveIntervalGapSeconds: [Int]
-    var toolCallCount: Int
-    var transcriptTurnCount: Int
+    package var organizationalParentID: UUID?
+    package var delegationScopeID: UUID?
+    package var isMCPOriginated: Bool
+    package var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
+    package var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
+    package var serializationVersion: Int?
+    package var observedFileSize: Int64?
+    package var observedFileModificationDate: Date?
+    package var lastIndexedAt: Date
+    package var firstActivityAt: Date?
+    package var lastActivityAt: Date?
+    package var keyPaths: Set<String>
+    package var coveredTurnDurationSeconds: Int
+    package var interActiveIntervalGapSeconds: [Int]
+    package var toolCallCount: Int
+    package var transcriptTurnCount: Int
 
     /// Default idle threshold in minutes. Gaps between merged active intervals longer than this are idle.
-    static let defaultIdleThresholdMinutes = 10
+    package static let defaultIdleThresholdMinutes = 10
 
-    var activityDate: Date {
+    package var activityDate: Date {
         AgentSessionRestoreSupport.sidebarActivityDate(lastUserMessageAt: lastUserMessageAt, savedAt: savedAt)
     }
 
     /// Active duration at the default idle threshold, derived from the stored primitives.
-    var activeDurationSeconds: Int {
+    package var activeDurationSeconds: Int {
         activeDurationSeconds(thresholdMinutes: Self.defaultIdleThresholdMinutes)
     }
 
     /// Active duration at a custom idle threshold (minutes). Gaps greater than the threshold are idle;
     /// gaps less than or equal are active and merged in.
-    func activeDurationSeconds(thresholdMinutes: Int) -> Int {
+    package func activeDurationSeconds(thresholdMinutes: Int) -> Int {
         let thresholdSeconds = thresholdMinutes * 60
         let activeGaps = interActiveIntervalGapSeconds.reduce(0) { $0 + ($1 <= thresholdSeconds ? $1 : 0) }
         return coveredTurnDurationSeconds + activeGaps
@@ -147,7 +179,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     ///
     /// Maintenance: any new transcript-derived field must be added to this check, or a stub-built
     /// record carrying it would be misclassified as indexed and silently skip on-demand enrichment.
-    var lacksTranscriptDerivedFields: Bool {
+    package var lacksTranscriptDerivedFields: Bool {
         firstActivityAt == nil
             && lastActivityAt == nil
             && coveredTurnDurationSeconds == 0
@@ -157,7 +189,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             && transcriptTurnCount == 0
     }
 
-    init(
+    package init(
         id: UUID,
         filename: String,
         workspaceID: UUID?,
@@ -249,7 +281,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         self.transcriptTurnCount = transcriptTurnCount
     }
 
-    enum CodingKeys: String, CodingKey {
+    package enum CodingKeys: String, CodingKey {
         case id
         case filename
         case workspaceID
@@ -296,7 +328,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         case transcriptTurnCount
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         filename = try container.decode(String.self, forKey: .filename)
@@ -350,7 +382,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         transcriptTurnCount = try container.decodeIfPresent(Int.self, forKey: .transcriptTurnCount) ?? 0
     }
 
-    func sidebarEntry(tabID overrideTabID: UUID? = nil, displayName: String? = nil) -> AgentSessionIndexEntry? {
+    package func sidebarEntry(tabID overrideTabID: UUID? = nil, displayName: String? = nil) -> AgentSessionIndexEntry? {
         guard let tabID = overrideTabID ?? composeTabID else { return nil }
         return AgentSessionIndexEntry(
             id: id,
@@ -385,7 +417,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         )
     }
 
-    func agentSessionMeta(lastModifiedOverride: Date? = nil) -> AgentSessionMeta {
+    package func agentSessionMeta(lastModifiedOverride: Date? = nil) -> AgentSessionMeta {
         AgentSessionMeta(
             id: id,
             composeTabID: composeTabID,
@@ -404,7 +436,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         )
     }
 
-    func matchesIndexedSessionMetadata(_ other: AgentSessionMetadataRecord) -> Bool {
+    package func matchesIndexedSessionMetadata(_ other: AgentSessionMetadataRecord) -> Bool {
         id == other.id
             && filename == other.filename
             && workspaceID == other.workspaceID
@@ -450,7 +482,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             && transcriptTurnCount == other.transcriptTurnCount
     }
 
-    static func record(
+    package static func record(
         from session: AgentSession,
         fileURL: URL,
         observedFileSize: Int64?,
@@ -537,7 +569,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     /// shared `rebuildMetadataIndex` path — which feeds the agent-mode sidebar and workspace restore —
     /// never decodes full session transcripts just to precompute fields only history consumes. Records
     /// already fully indexed (via the save/load path) need not call this.
-    func enrichingTranscriptDerivedFields(from turns: [AgentTranscriptTurn]) -> AgentSessionMetadataRecord {
+    package func enrichingTranscriptDerivedFields(from turns: [AgentTranscriptTurn]) -> AgentSessionMetadataRecord {
         var copy = self
         let bounds = Self.computeActivityBounds(from: turns)
         let primitives = Self.computeDurationPrimitives(from: turns)
@@ -594,7 +626,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     /// Sorts and merges overlapping/contiguous intervals (sorted by start, then end) so nested
     /// or overlapping turns are never double-counted. Zero-duration (point) intervals are retained.
     /// Shared between persisted duration-primitive computation and per-group history attribution.
-    static func mergedIntervals(_ intervals: [(start: Date, end: Date)]) -> [(start: Date, end: Date)] {
+    package static func mergedIntervals(_ intervals: [(start: Date, end: Date)]) -> [(start: Date, end: Date)] {
         guard !intervals.isEmpty else { return [] }
         let sorted = intervals.sorted { lhs, rhs in
             lhs.start < rhs.start || (lhs.start == rhs.start && lhs.end < rhs.end)
@@ -614,7 +646,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     /// Active duration for an arbitrary interval set: merged covered time plus inter-interval gaps
     /// `<= thresholdMinutes`. Mirrors per-record ``activeDurationSeconds(thresholdMinutes:)`` so
     /// calendar `history.time` attribution agrees with session/workspace grouping.
-    static func activeDurationSeconds(intervals: [(start: Date, end: Date)], thresholdMinutes: Int) -> Int {
+    package static func activeDurationSeconds(intervals: [(start: Date, end: Date)], thresholdMinutes: Int) -> Int {
         let merged = mergedIntervals(intervals)
         guard !merged.isEmpty else { return 0 }
         let thresholdSeconds = thresholdMinutes * 60
@@ -634,7 +666,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     /// intervals; request, summary, turn-boundary, and individual activity timestamps are points.
     /// This preserves measured provider work without treating a turn that waits hours or days for
     /// an approval/resume as continuously active.
-    static func activityIntervals(from turn: AgentTranscriptTurn) -> [(start: Date, end: Date)] {
+    package static func activityIntervals(from turn: AgentTranscriptTurn) -> [(start: Date, end: Date)] {
         var timestamps: [Date] = [turn.startedAt]
         if let requestTimestamp = turn.request?.timestamp { timestamps.append(requestTimestamp) }
         if let lastUserInteractionAt = turn.summary?.lastUserInteractionAt { timestamps.append(lastUserInteractionAt) }
@@ -655,7 +687,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         return intervals
     }
 
-    static func computeDurationPrimitives(from turns: [AgentTranscriptTurn]) -> (coveredSeconds: Int, gapSeconds: [Int]) {
+    package static func computeDurationPrimitives(from turns: [AgentTranscriptTurn]) -> (coveredSeconds: Int, gapSeconds: [Int]) {
         let intervals = turns.flatMap(Self.activityIntervals(from:))
         let merged = mergedIntervals(intervals)
         guard !merged.isEmpty else { return (0, []) }
@@ -673,15 +705,29 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     }
 }
 
-struct AgentSessionMetadataQuarantineRecord: Codable, Equatable {
-    var filename: String
-    var observedFileSize: Int64?
-    var observedFileModificationDate: Date?
-    var errorDescription: String
-    var lastAttemptedAt: Date
+package struct AgentSessionMetadataQuarantineRecord: Codable, Equatable {
+    package var filename: String
+    package var observedFileSize: Int64?
+    package var observedFileModificationDate: Date?
+    package var errorDescription: String
+    package var lastAttemptedAt: Date
+
+    package init(
+        filename: String,
+        observedFileSize: Int64? = nil,
+        observedFileModificationDate: Date? = nil,
+        errorDescription: String,
+        lastAttemptedAt: Date
+    ) {
+        self.filename = filename
+        self.observedFileSize = observedFileSize
+        self.observedFileModificationDate = observedFileModificationDate
+        self.errorDescription = errorDescription
+        self.lastAttemptedAt = lastAttemptedAt
+    }
 }
 
-extension [AgentSessionMetadataRecord] {
+package extension [AgentSessionMetadataRecord] {
     func sortedForAgentSessionMetadataIndex() -> [AgentSessionMetadataRecord] {
         sorted { lhs, rhs in
             if lhs.activityDate != rhs.activityDate {

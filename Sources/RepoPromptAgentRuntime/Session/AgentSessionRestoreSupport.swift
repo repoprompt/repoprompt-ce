@@ -2,13 +2,13 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-enum AgentSessionRestoreSupport {
-    static func normalizedSessionTitle(_ raw: String?) -> String {
+package enum AgentSessionRestoreSupport {
+    package static func normalizedSessionTitle(_ raw: String?) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? "Agent Session" : trimmed
     }
 
-    static func shouldPreferSidebarEntry(_ lhs: AgentSessionIndexEntry, over rhs: AgentSessionIndexEntry) -> Bool {
+    package static func shouldPreferSidebarEntry(_ lhs: AgentSessionIndexEntry, over rhs: AgentSessionIndexEntry) -> Bool {
         if lhs.lastUserMessageAt != rhs.lastUserMessageAt {
             return shouldListBefore(
                 lhsID: lhs.id,
@@ -23,7 +23,7 @@ enum AgentSessionRestoreSupport {
         return lhs.id.uuidString < rhs.id.uuidString
     }
 
-    static func sidebarSortDates(
+    package static func sidebarSortDates(
         from sessionIndex: [UUID: AgentSessionIndexEntry]
     ) -> [UUID: Date] {
         var sortDates: [UUID: Date] = [:]
@@ -36,7 +36,7 @@ enum AgentSessionRestoreSupport {
         return sortDates
     }
 
-    static func preferredEntriesByTabID(
+    package static func preferredEntriesByTabID(
         from entries: some Sequence<AgentSessionIndexEntry>
     ) -> [UUID: AgentSessionIndexEntry] {
         var preferredEntryByTabID: [UUID: AgentSessionIndexEntry] = [:]
@@ -52,15 +52,15 @@ enum AgentSessionRestoreSupport {
         return preferredEntryByTabID
     }
 
-    static func sidebarActivityDate(for entry: AgentSessionIndexEntry) -> Date {
+    package static func sidebarActivityDate(for entry: AgentSessionIndexEntry) -> Date {
         sidebarActivityDate(lastUserMessageAt: entry.lastUserMessageAt, savedAt: entry.savedAt)
     }
 
-    static func sidebarActivityDate(lastUserMessageAt: Date?, savedAt: Date) -> Date {
+    package static func sidebarActivityDate(lastUserMessageAt: Date?, savedAt: Date) -> Date {
         lastUserMessageAt ?? savedAt
     }
 
-    static func normalizeColdRestoredRunState(_ persisted: AgentSessionRunState?) -> AgentSessionRunState {
+    package static func normalizeColdRestoredRunState(_ persisted: AgentSessionRunState?) -> AgentSessionRunState {
         guard let persisted else { return .idle }
         switch persisted {
         case .running, .waitingForUser, .waitingForQuestion, .waitingForApproval:
@@ -70,7 +70,7 @@ enum AgentSessionRestoreSupport {
         }
     }
 
-    static func coldRestoredLastRunStateRaw(_ raw: String?) -> String? {
+    package static func coldRestoredLastRunStateRaw(_ raw: String?) -> String? {
         guard let raw,
               let persisted = AgentSessionRunState(rawValue: raw),
               persisted.isActive
@@ -80,7 +80,7 @@ enum AgentSessionRestoreSupport {
         return normalizeColdRestoredRunState(persisted).rawValue
     }
 
-    static func sanitizeColdRestoredTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
+    package static func sanitizeColdRestoredTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
         var restored = transcript
         for turnIndex in restored.turns.indices {
             sanitizeColdRestoredTurn(&restored.turns[turnIndex])
@@ -261,17 +261,17 @@ enum AgentSessionRestoreSupport {
         )
     }
 
-    static func computeLastUserMessageDate(in items: [AgentChatItem]) -> Date? {
+    package static func computeLastUserMessageDate(in items: [AgentChatItem]) -> Date? {
         AgentTranscriptIO.lastUserInteractionDate(in: items)
     }
 
-    static func hasUnknownConversationContent(in session: AgentSession) -> Bool {
+    package static func hasUnknownConversationContent(in session: AgentSession) -> Bool {
         session.transcriptProjectionCounts == nil
             && session.lastUserMessageAt == nil
             && session.itemCount == 0
     }
 
-    static func transcriptProjectionProtection(
+    package static func transcriptProjectionProtection(
         for transcript: AgentTranscript,
         viewportState: AgentTranscriptViewportState
     ) -> AgentTranscriptProjectionProtection {
@@ -282,7 +282,7 @@ enum AgentSessionRestoreSupport {
         )
     }
 
-    static func buildTranscriptPresentation(
+    package static func buildTranscriptPresentation(
         from transcript: AgentTranscript,
         sourceItems: [AgentChatItem],
         selectedAgent: AgentProviderKind,
@@ -302,7 +302,7 @@ enum AgentSessionRestoreSupport {
         )
     }
 
-    static func buildSidebarIndexEntry(
+    package static func buildSidebarIndexEntry(
         from session: AgentSession,
         tabID: UUID,
         name: String,

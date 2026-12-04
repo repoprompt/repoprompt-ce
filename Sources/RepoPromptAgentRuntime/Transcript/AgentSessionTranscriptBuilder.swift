@@ -3,10 +3,94 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
+/// Runtime hydration/build values. Neither is persisted or reflected into a wire schema;
+/// view-model aliases preserve source compatibility while loaders no longer name a VM.
+package struct AgentBuiltTranscriptPresentation {
+    package var localInputSeed = AgentSessionLinkRetainedLocalInputIndex.Seed()
+    package let transcript: AgentTranscript
+    package let baseProjection: AgentTranscriptProjection
+    package let fullProjection: AgentTranscriptProjection
+    package let workingProjection: AgentTranscriptProjection
+    package let projection: AgentTranscriptProjection
+    package let turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache]
+    package let archivedSnapshot: AgentArchivedTranscriptSnapshot
+    /// Semantic reuse evidence from the validated sanitizer prefix, not a claim that
+    /// building the archive projection avoided traversal or reused its storage.
+    package let reusesPreviousArchive: Bool
+    package let projectionProtection: AgentTranscriptProjectionProtection
+    package let canonicalVisibleRowCount: Int
+    package let projectionCounts: AgentTranscriptProjectionCounts
+    package let analyticsSnapshot: AgentTranscriptAnalyticsSnapshot
+    package let sanitizedActivityCount: Int
+    package let performanceSnapshot: AgentTranscriptPerformanceSnapshot
+    package let rawToolResultPayloadRenderRevisionByItemID: [UUID: Int]
+
+    package init(
+        localInputSeed: AgentSessionLinkRetainedLocalInputIndex.Seed = AgentSessionLinkRetainedLocalInputIndex.Seed(),
+        transcript: AgentTranscript,
+        baseProjection: AgentTranscriptProjection,
+        fullProjection: AgentTranscriptProjection,
+        workingProjection: AgentTranscriptProjection,
+        projection: AgentTranscriptProjection,
+        turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache],
+        archivedSnapshot: AgentArchivedTranscriptSnapshot,
+        reusesPreviousArchive: Bool,
+        projectionProtection: AgentTranscriptProjectionProtection,
+        canonicalVisibleRowCount: Int,
+        projectionCounts: AgentTranscriptProjectionCounts,
+        analyticsSnapshot: AgentTranscriptAnalyticsSnapshot,
+        sanitizedActivityCount: Int,
+        performanceSnapshot: AgentTranscriptPerformanceSnapshot,
+        rawToolResultPayloadRenderRevisionByItemID: [UUID: Int]
+    ) {
+        self.localInputSeed = localInputSeed
+        self.transcript = transcript
+        self.baseProjection = baseProjection
+        self.fullProjection = fullProjection
+        self.workingProjection = workingProjection
+        self.projection = projection
+        self.turnProjectionCaches = turnProjectionCaches
+        self.archivedSnapshot = archivedSnapshot
+        self.reusesPreviousArchive = reusesPreviousArchive
+        self.projectionProtection = projectionProtection
+        self.canonicalVisibleRowCount = canonicalVisibleRowCount
+        self.projectionCounts = projectionCounts
+        self.analyticsSnapshot = analyticsSnapshot
+        self.sanitizedActivityCount = sanitizedActivityCount
+        self.performanceSnapshot = performanceSnapshot
+        self.rawToolResultPayloadRenderRevisionByItemID = rawToolResultPayloadRenderRevisionByItemID
+    }
+}
+
+package struct AgentDerivedTranscriptSyncState: Equatable {
+    package let sourceItemsRevision: Int
+    package let nextSequenceIndex: Int
+    package let runState: AgentSessionRunState
+    package let selectedAgent: AgentProviderKind
+    package let hidePendingQuestionToolCall: Bool
+    package let projectionProtection: AgentTranscriptProjectionProtection
+
+    package init(
+        sourceItemsRevision: Int,
+        nextSequenceIndex: Int,
+        runState: AgentSessionRunState,
+        selectedAgent: AgentProviderKind,
+        hidePendingQuestionToolCall: Bool,
+        projectionProtection: AgentTranscriptProjectionProtection
+    ) {
+        self.sourceItemsRevision = sourceItemsRevision
+        self.nextSequenceIndex = nextSequenceIndex
+        self.runState = runState
+        self.selectedAgent = selectedAgent
+        self.hidePendingQuestionToolCall = hidePendingQuestionToolCall
+        self.projectionProtection = projectionProtection
+    }
+}
+
 /// Pure transcript construction shared by live sessions and window-free saved payloads.
 /// Cache reuse, identity, sanitization and instrumentation stay single-sourced here.
-enum AgentSessionTranscriptBuilder {
-    nonisolated static func buildTranscriptPresentation(
+package enum AgentSessionTranscriptBuilder {
+    package nonisolated static func buildTranscriptPresentation(
         from transcript: AgentTranscript,
         sourceItems: [AgentChatItem],
         precomputedEphemeralPayloadByItemID: [UUID: String]? = nil,
@@ -22,7 +106,7 @@ enum AgentSessionTranscriptBuilder {
         isCompressedHistoryRevealed: Bool = false,
         isColdLoad: Bool = false,
         trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
-        quietDisplayCandidate: AgentRunQuietLedger.DisplayCandidate? = nil
+        quietDisplayCandidate: AgentRunQuietDisplayCandidate? = nil
     ) -> AgentBuiltTranscriptPresentation {
         let processingContext = AgentToolResultProcessingContext()
         #if DEBUG || EDIT_FLOW_PERF
@@ -332,7 +416,7 @@ enum AgentSessionTranscriptBuilder {
         )
     }
 
-    nonisolated static func rebuildEphemeralToolResultPayloadMap(
+    package nonisolated static func rebuildEphemeralToolResultPayloadMap(
         from items: [AgentChatItem],
         context: AgentToolResultProcessingContext? = nil,
         diagnosticContext: String? = nil
@@ -364,7 +448,7 @@ enum AgentSessionTranscriptBuilder {
         return payloadByItemID
     }
 
-    nonisolated static func commonEqualTurnPrefixCount(
+    package nonisolated static func commonEqualTurnPrefixCount(
         in transcript: AgentTranscript,
         previousTranscript: AgentTranscript?
     ) -> Int {

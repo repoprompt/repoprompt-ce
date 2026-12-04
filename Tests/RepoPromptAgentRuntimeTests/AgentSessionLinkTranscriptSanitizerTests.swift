@@ -1,5 +1,6 @@
 import Foundation
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 /// Golden coverage for the oversight-only transcript boundary.

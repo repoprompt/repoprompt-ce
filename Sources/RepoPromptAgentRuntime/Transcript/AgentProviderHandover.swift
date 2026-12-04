@@ -1,56 +1,56 @@
 import Foundation
-import RepoPromptACPProviders
+import RepoPromptDomainRuntime
 
 /// Value-only retained-history carrier. Capture an immutable transcript and run projection off-main;
 /// the lifecycle owner must reject stale snapshots and revalidate destination history access at send.
 /// This helper neither admits a switch nor inserts/delivers a pending handover.
-enum AgentProviderHandover {
-    static let maximumBytes = 1_048_576
-    static let maximumSummaryBytes = 65536
+package enum AgentProviderHandover {
+    package static let maximumBytes = 1_048_576
+    package static let maximumSummaryBytes = 65536
     /// Codex counts Unicode scalars in all text input items, not UTF-8 bytes.
-    static let codexMaximumInputScalars = 1_048_576
+    package static let codexMaximumInputScalars = 1_048_576
 
-    static func codexCarrierAllowance(composedInput: String, parkedNote: String?) -> Int {
+    package static func codexCarrierAllowance(composedInput: String, parkedNote: String?) -> Int {
         let note = parkedNote.map { $0.unicodeScalars.count + "\n\n".unicodeScalars.count } ?? 0
-        let link = AgentSessionLinkPrompts.maximumRenderedBytes
-            + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes
-            + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPrompts.localInputGuidance).utf8.count + 1
-        let late = link + "\n\n".count + OracleBackgroundAwareness.maximumTextScalars + "\n\n".count
+        let link = AgentSessionLinkPromptBudgets.maximumRenderedBytes
+            + AgentSessionLinkPromptBudgets.maximumLocalInputDeltaBytes
+            + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPromptBudgets.localInputGuidance).utf8.count + 1
+        let late = link + "\n\n".count + AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars + "\n\n".count
         return codexMaximumInputScalars - composedInput.unicodeScalars.count - "\n\n".count - note - late
     }
 
-    static let antigravityMaximumPromptBytes = AntigravityACPAgentProvider.maximumPromptTextBytes
-    static let antigravityBudgetRefusalMessage = "Too long to send with the handover."
+    package static let antigravityMaximumPromptBytes = AgentToolDiffLimits.antigravityMaximumPromptTextBytes
+    package static let antigravityBudgetRefusalMessage = "Too long to send with the handover."
 
-    static func antigravityCarrierAllowance(composedInput: String, instructions: [String]) -> Int {
+    package static func antigravityCarrierAllowance(composedInput: String, instructions: [String]) -> Int {
         // The final instruction slot is the current oversight supplement. Reserve its maximum
         // instead because the ACP runner builds the actual supplement just before dispatch.
         let prefixBytes = instructions.dropLast().reduce(0) { $0 + $1.utf8.count + "\n\n".utf8.count }
-        let linkBytes = AgentSessionLinkPrompts.maximumRenderedBytes
-            + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes
-            + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPrompts.localInputGuidance).utf8.count + 1
+        let linkBytes = AgentSessionLinkPromptBudgets.maximumRenderedBytes
+            + AgentSessionLinkPromptBudgets.maximumLocalInputDeltaBytes
+            + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPromptBudgets.localInputGuidance).utf8.count + 1
         let separatorBytes = "\n\n".utf8.count
         // The Oracle status uses only ASCII, so its scalar ceiling is also its byte ceiling.
-        let lateBytes = linkBytes + separatorBytes + OracleBackgroundAwareness.maximumTextScalars + separatorBytes
+        let lateBytes = linkBytes + separatorBytes + AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars + separatorBytes
         return antigravityMaximumPromptBytes - composedInput.utf8.count - separatorBytes - prefixBytes - lateBytes
     }
 
-    enum Mode: String {
+    package enum Mode: String {
         case history
         case newestTurns = "newest_turns"
         case summary
     }
 
-    enum ValidationError: Error, Equatable {
+    package enum ValidationError: Error, Equatable {
         case invalidXMLText
         case emptyIdentifier
     }
 
-    struct Source {
-        let provider: String
-        let model: String
+    package struct Source {
+        package let provider: String
+        package let model: String
 
-        init(provider: String, model: String) throws {
+        package init(provider: String, model: String) throws {
             try validateIdentifier(provider)
             try validateIdentifier(model)
             self.provider = provider
@@ -60,11 +60,11 @@ enum AgentProviderHandover {
 
     /// Request-local evidence from the destination's actual tool policy/configuration, not authority.
     /// Nil means no usable reference. Callers must compare this value again before first delivery.
-    struct HistoryReference: Equatable {
-        let server: String
-        let sessionID: UUID
+    package struct HistoryReference: Equatable {
+        package let server: String
+        package let sessionID: UUID
 
-        init?(server: String, sessionID: UUID, historyAllowed: Bool, indicesMatch: Bool) throws {
+        package init?(server: String, sessionID: UUID, historyAllowed: Bool, indicesMatch: Bool) throws {
             guard historyAllowed, indicesMatch else { return nil }
             try validateIdentifier(server)
             self.server = server
@@ -72,11 +72,11 @@ enum AgentProviderHandover {
         }
     }
 
-    struct Projection {
+    package struct Projection {
         fileprivate let turns: [Turn]
-        let excludedControlTurnIndices: [Int]
+        package let excludedControlTurnIndices: [Int]
 
-        var turnIndices: [Int] {
+        package var turnIndices: [Int] {
             turns.map(\.index)
         }
     }
@@ -90,16 +90,16 @@ enum AgentProviderHandover {
     }
 
     /// A frozen selection; metadata/measurement does not allocate the complete rendered carrier.
-    struct Carrier {
-        let mode: Mode
-        let turnIndices: [Int]
-        let omittedOlderTurns: ClosedRange<Int>?
-        let hasToolOutputOmission: Bool
-        let hasImageOmission: Bool
-        let historyReference: HistoryReference?
-        let utf8Bytes: Int
-        let unicodeScalarCount: Int
-        var estimatedTokens: Double {
+    package struct Carrier {
+        package let mode: Mode
+        package let turnIndices: [Int]
+        package let omittedOlderTurns: ClosedRange<Int>?
+        package let hasToolOutputOmission: Bool
+        package let hasImageOmission: Bool
+        package let historyReference: HistoryReference?
+        package let utf8Bytes: Int
+        package let unicodeScalarCount: Int
+        package var estimatedTokens: Double {
             estimate(bytes: utf8Bytes)
         }
 
@@ -107,25 +107,25 @@ enum AgentProviderHandover {
         fileprivate let body: [String]
     }
 
-    struct Budget {
-        enum WindowSource { case catalog, assumed }
-        let window: Int
-        let windowSource: WindowSource
-        let instructionTokens: Double
-        let inputTokens: Double
-        let codexCarrierScalars: Int?
-        let antigravityCarrierBytes: Int?
-        var marginTokens: Double {
+    package struct Budget {
+        package enum WindowSource { case catalog, assumed }
+        package let window: Int
+        package let windowSource: WindowSource
+        package let instructionTokens: Double
+        package let inputTokens: Double
+        package let codexCarrierScalars: Int?
+        package let antigravityCarrierBytes: Int?
+        package var marginTokens: Double {
             Double(window) * 0.1
         }
 
-        var remainingCarrierTokens: Double {
+        package var remainingCarrierTokens: Double {
             Double(window) - instructionTokens - inputTokens - 16384 - marginTokens
         }
 
         /// Only catalog/configured window metadata belongs here, never source occupancy/native usage.
         /// Instructions are existing RP-composed strings; hidden harness/tool overhead uses the margin.
-        init(
+        package init(
             catalogWindow: Int?, instructions: [String], composedInput: String, isPreview: Bool,
             codexCarrierScalars: Int? = nil, antigravityCarrierBytes: Int? = nil
         ) {
@@ -138,11 +138,11 @@ enum AgentProviderHandover {
             self.antigravityCarrierBytes = antigravityCarrierBytes
         }
 
-        func fits(_ carrier: Carrier) -> Bool {
+        package func fits(_ carrier: Carrier) -> Bool {
             fits(bytes: carrier.utf8Bytes, scalars: carrier.unicodeScalarCount, mode: carrier.mode)
         }
 
-        func fits(payload: String, mode: Mode) -> Bool {
+        package func fits(payload: String, mode: Mode) -> Bool {
             fits(bytes: payload.utf8.count, scalars: payload.unicodeScalars.count, mode: mode)
         }
 
@@ -160,18 +160,18 @@ enum AgentProviderHandover {
         }
     }
 
-    static func estimate(_ text: String) -> Double {
+    package static func estimate(_ text: String) -> Double {
         estimate(bytes: text.utf8.count)
     }
 
-    static func estimate(bytes: Int) -> Double {
+    package static func estimate(bytes: Int) -> Double {
         Double(bytes) / 4 * 1.05
     }
 
     /// Consume canonical retained turns and normalize through the persistent policy, never live
     /// card bodies or raw provider logs. Canonical import owns harness/meta-tool filtering; an
     /// unfiltered snapshot is conservatively retained. Original ordinals survive control exclusion.
-    static func project(_ transcript: AgentTranscript) throws -> Projection {
+    package static func project(_ transcript: AgentTranscript) throws -> Projection {
         let normalized = AgentTranscriptPolicyPipeline.persistedTranscript(from: transcript).transcript
         var turns: [Turn] = []
         var excluded: [Int] = []
@@ -185,13 +185,13 @@ enum AgentProviderHandover {
         return Projection(turns: turns, excludedControlTurnIndices: excluded)
     }
 
-    static func history(_ projection: Projection, source: Source, historyReference: HistoryReference?) -> Carrier {
+    package static func history(_ projection: Projection, source: Source, historyReference: HistoryReference?) -> Carrier {
         makeCarrier(projection.turns, source: source, mode: .history, omitted: nil, historyReference: historyReference)
     }
 
     /// Never cherry-pick past a too-large or unsettled turn. Each candidate includes its own measured
     /// omission framing, so readable-reference overhead can change the longest admissible suffix.
-    static func newestCompleteTurns(
+    package static func newestCompleteTurns(
         _ projection: Projection, source: Source, historyReference: HistoryReference?, budget: Budget
     ) -> Carrier? {
         // Measure each turn once, plus the candidate's small omission framing. Materialize only
@@ -226,7 +226,7 @@ enum AgentProviderHandover {
         return makeCarrier(Array(projection.turns[selectedStart...]), source: source, mode: .newestTurns, omitted: omitted, historyReference: historyReference)
     }
 
-    static func summary(
+    package static func summary(
         _ text: String, of projection: Projection, source: Source, historyReference: HistoryReference?
     ) throws -> Carrier {
         let omitted = projection.turns.first.flatMap { first in
@@ -242,7 +242,7 @@ enum AgentProviderHandover {
 
     /// N is the remaining serialized byte allowance *after* fixed framing/markers. The returned
     /// request is only an output-length instruction; measure the actual whole escaped result later.
-    static func summaryWordLimit(
+    package static func summaryWordLimit(
         for projection: Projection, source: Source, historyReference: HistoryReference?, budget: Budget
     ) -> Int? {
         // Empty summary text is valid framing, and cannot introduce escaping growth.
@@ -251,7 +251,7 @@ enum AgentProviderHandover {
         return words >= 25 ? words : nil
     }
 
-    static func summaryRequest(wordLimit: Int) -> String? {
+    package static func summaryRequest(wordLimit: Int) -> String? {
         guard wordLimit >= 25 else { return nil }
         return """
         <repoprompt_handover_request>
@@ -260,7 +260,7 @@ enum AgentProviderHandover {
         """
     }
 
-    static func render(_ carrier: Carrier) -> String {
+    package static func render(_ carrier: Carrier) -> String {
         var writer = Writer(collectText: true)
         serialize(source: carrier.source, mode: carrier.mode, body: carrier.body, into: &writer)
         return writer.text
@@ -268,7 +268,7 @@ enum AgentProviderHandover {
 
     // MARK: - Persistent turn projection
 
-    static func isZeroEffectfulToolControlTurn(_ turn: AgentTranscriptTurn) -> Bool {
+    package static func isZeroEffectfulToolControlTurn(_ turn: AgentTranscriptTurn) -> Bool {
         guard isSettled(turn), let request = turn.request,
               request.userInputOrigin == nil, request.crossSessionAttribution == nil,
               let limitText = request.text.components(separatedBy: "at most about ").last?
@@ -374,7 +374,7 @@ enum AgentProviderHandover {
     """
 
     /// Raw text for policy revalidation of a persisted readable marker; the serializer alone escapes it.
-    static func readableHistoryInstruction(_ range: ClosedRange<Int>, reference: HistoryReference) -> String {
+    package static func readableHistoryInstruction(_ range: ClosedRange<Int>, reference: HistoryReference) -> String {
         "If needed, use server \(reference.server)'s advertised history tool: op=\"get_session\", session_id=\"\(reference.sessionID.uuidString)\", turn_start=\(max(range.lowerBound, range.upperBound - 19)), turn_end=\(range.upperBound) (zero-based, inclusive; max 20 turns/call), roles=[\"user\",\"assistant\",\"tool\",\"error\",\"summary\",\"system\"], max_chars=20000."
     }
 

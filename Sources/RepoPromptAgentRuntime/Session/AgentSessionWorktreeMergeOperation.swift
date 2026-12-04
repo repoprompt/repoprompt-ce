@@ -5,8 +5,8 @@ import RepoPromptVCS
 ///
 /// The operation intentionally stores identifiers, endpoints, fingerprints, artifact references,
 /// and resume state only. Full patch text remains in the published preview artifacts.
-struct AgentSessionWorktreeMergeOperation: Codable, Equatable, Identifiable {
-    enum Status: String, Codable, Equatable {
+package struct AgentSessionWorktreeMergeOperation: Codable, Equatable, Identifiable {
+    package enum Status: String, Codable, Equatable {
         case previewed
         case awaitingApproval = "awaiting_approval"
         case applying
@@ -18,7 +18,7 @@ struct AgentSessionWorktreeMergeOperation: Codable, Equatable, Identifiable {
         case cancelled
         case aborted
 
-        var isTerminal: Bool {
+        package var isTerminal: Bool {
             switch self {
             case .stale, .completed, .failed, .cancelled, .aborted:
                 true
@@ -27,31 +27,31 @@ struct AgentSessionWorktreeMergeOperation: Codable, Equatable, Identifiable {
             }
         }
 
-        var isActive: Bool {
+        package var isActive: Bool {
             !isTerminal
         }
     }
 
-    let id: String
-    var source: GitWorktreeMergeEndpoint
-    var target: GitWorktreeMergeEndpoint
-    var mergeBase: String
-    var sourceHead: String
-    var targetHeadBefore: String
-    var sourceFingerprint: GitDiffFingerprint?
-    var targetFingerprint: GitDiffFingerprint?
-    var previewArtifacts: GitWorktreeMergePreviewArtifacts?
-    var summary: GitWorktreeMergeSummary?
-    var visualization: String?
-    var status: Status
-    var conflictFiles: [String]
-    var resultCommit: String?
-    var createdAt: Date
-    var updatedAt: Date
-    var completedAt: Date?
-    var lastError: String?
+    package let id: String
+    package var source: GitWorktreeMergeEndpoint
+    package var target: GitWorktreeMergeEndpoint
+    package var mergeBase: String
+    package var sourceHead: String
+    package var targetHeadBefore: String
+    package var sourceFingerprint: GitDiffFingerprint?
+    package var targetFingerprint: GitDiffFingerprint?
+    package var previewArtifacts: GitWorktreeMergePreviewArtifacts?
+    package var summary: GitWorktreeMergeSummary?
+    package var visualization: String?
+    package var status: Status
+    package var conflictFiles: [String]
+    package var resultCommit: String?
+    package var createdAt: Date
+    package var updatedAt: Date
+    package var completedAt: Date?
+    package var lastError: String?
 
-    init(
+    package init(
         id: String,
         source: GitWorktreeMergeEndpoint,
         target: GitWorktreeMergeEndpoint,
@@ -91,7 +91,7 @@ struct AgentSessionWorktreeMergeOperation: Codable, Equatable, Identifiable {
         self.lastError = lastError
     }
 
-    var activeSummary: AgentSessionWorktreeMergeSummary? {
+    package var activeSummary: AgentSessionWorktreeMergeSummary? {
         guard status.isActive else { return nil }
         return AgentSessionWorktreeMergeSummary(operation: self)
     }
@@ -99,23 +99,23 @@ struct AgentSessionWorktreeMergeOperation: Codable, Equatable, Identifiable {
 
 /// Lightweight merge state copied into session-list/header/index data so restored sessions can
 /// surface active merge attention without decoding transcripts or embedding patch contents.
-struct AgentSessionWorktreeMergeSummary: Codable, Equatable, Identifiable {
-    let id: String
-    let status: AgentSessionWorktreeMergeOperation.Status
-    let sourceWorktreeID: String
-    let sourceLabel: String
-    let sourceBranch: String?
-    let sourcePath: String
-    let targetWorktreeID: String
-    let targetLabel: String
-    let targetBranch: String?
-    let targetPath: String
-    let repositoryID: String
-    let repoKey: String
-    let conflictFileCount: Int
-    let updatedAt: Date
+package struct AgentSessionWorktreeMergeSummary: Codable, Equatable, Identifiable {
+    package let id: String
+    package let status: AgentSessionWorktreeMergeOperation.Status
+    package let sourceWorktreeID: String
+    package let sourceLabel: String
+    package let sourceBranch: String?
+    package let sourcePath: String
+    package let targetWorktreeID: String
+    package let targetLabel: String
+    package let targetBranch: String?
+    package let targetPath: String
+    package let repositoryID: String
+    package let repoKey: String
+    package let conflictFileCount: Int
+    package let updatedAt: Date
 
-    init(
+    package init(
         id: String,
         status: AgentSessionWorktreeMergeOperation.Status,
         sourceWorktreeID: String,
@@ -147,7 +147,7 @@ struct AgentSessionWorktreeMergeSummary: Codable, Equatable, Identifiable {
         self.updatedAt = updatedAt
     }
 
-    init(operation: AgentSessionWorktreeMergeOperation) {
+    package init(operation: AgentSessionWorktreeMergeOperation) {
         self.init(
             id: operation.id,
             status: operation.status,
@@ -167,14 +167,14 @@ struct AgentSessionWorktreeMergeSummary: Codable, Equatable, Identifiable {
     }
 }
 
-struct AgentSessionWorktreeMergeReconciliationInspection: Equatable {
-    var targetMergeInProgress: Bool
-    var targetHead: String?
-    var conflictFiles: [String]
-    var previewArtifactsAvailable: Bool?
-    var previewFingerprintsMatch: Bool?
+package struct AgentSessionWorktreeMergeReconciliationInspection: Equatable {
+    package var targetMergeInProgress: Bool
+    package var targetHead: String?
+    package var conflictFiles: [String]
+    package var previewArtifactsAvailable: Bool?
+    package var previewFingerprintsMatch: Bool?
 
-    init(
+    package init(
         targetMergeInProgress: Bool,
         targetHead: String?,
         conflictFiles: [String] = [],
@@ -189,63 +189,21 @@ struct AgentSessionWorktreeMergeReconciliationInspection: Equatable {
     }
 }
 
-struct AgentSessionWorktreeMergeReconciliationHooks {
-    var inspect: @Sendable (AgentSessionWorktreeMergeOperation) async throws -> AgentSessionWorktreeMergeReconciliationInspection
+package struct AgentSessionWorktreeMergeReconciliationHooks {
+    package var inspect: @Sendable (AgentSessionWorktreeMergeOperation) async throws -> AgentSessionWorktreeMergeReconciliationInspection
 
-    static func live(
-        vcsService: VCSService = .shared,
-        fileManager: FileManager = .default
-    ) -> AgentSessionWorktreeMergeReconciliationHooks {
-        AgentSessionWorktreeMergeReconciliationHooks { operation in
-            let git = await vcsService.gitBackend()
-            async let targetMergeState = git.inspectMergeState(at: operation.target.url)
-            async let targetHead = git.getHeadID(at: operation.target.url)
-            let previewValidity = try await Self.previewValidity(
-                for: operation,
-                vcsService: vcsService,
-                fileManager: fileManager
-            )
-            let state = try await targetMergeState
-            return try await AgentSessionWorktreeMergeReconciliationInspection(
-                targetMergeInProgress: state.inProgress,
-                targetHead: targetHead,
-                conflictFiles: state.conflictFiles,
-                previewArtifactsAvailable: previewValidity.artifactsAvailable,
-                previewFingerprintsMatch: previewValidity.fingerprintsMatch
-            )
-        }
-    }
-
-    private static func previewValidity(
-        for operation: AgentSessionWorktreeMergeOperation,
-        vcsService: VCSService,
-        fileManager: FileManager
-    ) async throws -> (artifactsAvailable: Bool, fingerprintsMatch: Bool) {
-        let artifactsAvailable = operation.previewArtifacts.map { artifacts in
-            let requiredPaths = [artifacts.manifestPath, artifacts.mapPath, artifacts.sidecarPath]
-            let optionalPaths = [artifacts.allPatchPath].compactMap(\.self)
-            return (requiredPaths + optionalPaths).allSatisfy { fileManager.fileExists(atPath: $0) }
-        } ?? false
-
-        guard operation.sourceFingerprint != nil || operation.targetFingerprint != nil else {
-            return (artifactsAvailable, true)
-        }
-
-        let inspection = try await vcsService.inspectGitWorktreeMerge(.init(
-            source: operation.source,
-            target: operation.target
-        ))
-        let sourceMatches = operation.sourceFingerprint.map { $0 == inspection.sourceFingerprint } ?? true
-        let targetMatches = operation.targetFingerprint.map { $0 == inspection.targetFingerprint } ?? true
-        return (artifactsAvailable, sourceMatches && targetMatches)
+    package init(
+        inspect: @escaping @Sendable (AgentSessionWorktreeMergeOperation) async throws -> AgentSessionWorktreeMergeReconciliationInspection
+    ) {
+        self.inspect = inspect
     }
 }
 
-enum AgentSessionWorktreeMergeReconciler {
-    static func reconcile(
+package enum AgentSessionWorktreeMergeReconciler {
+    package static func reconcile(
         _ operations: [AgentSessionWorktreeMergeOperation],
         now: Date = Date(),
-        hooks: AgentSessionWorktreeMergeReconciliationHooks = .live()
+        hooks: AgentSessionWorktreeMergeReconciliationHooks
     ) async -> [AgentSessionWorktreeMergeOperation] {
         var reconciled: [AgentSessionWorktreeMergeOperation] = []
         reconciled.reserveCapacity(operations.count)
@@ -255,7 +213,7 @@ enum AgentSessionWorktreeMergeReconciler {
         return reconciled
     }
 
-    static func reconcile(
+    package static func reconcile(
         _ operation: AgentSessionWorktreeMergeOperation,
         now: Date = Date(),
         hooks: AgentSessionWorktreeMergeReconciliationHooks
@@ -338,7 +296,7 @@ enum AgentSessionWorktreeMergeReconciler {
     }
 }
 
-extension Sequence<AgentSessionWorktreeMergeOperation> {
+package extension Sequence<AgentSessionWorktreeMergeOperation> {
     var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary] {
         compactMap(\.activeSummary)
     }

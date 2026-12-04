@@ -3,19 +3,19 @@ import RepoPromptSettingsCore
 
 /// Saved account provenance, not authorization. Managed records cannot contact any provider
 /// until a provider-specific, verified admission path is installed.
-enum AgentSessionSubscriptionBinding: Codable, Equatable {
+package enum AgentSessionSubscriptionBinding: Codable, Equatable {
     case legacy
     case pinned(profileID: SubscriptionProfileID, identityEpoch: UUID)
     case detached
     case unreadable
 
-    static let version = 1
+    package static let version = 1
 
-    var blocksProviderOperations: Bool {
+    package var blocksProviderOperations: Bool {
         self != .legacy
     }
 
-    static let notRunnableMessage = "Managed subscription sessions are read-only until their account can be verified."
+    package static let notRunnableMessage = "Managed subscription sessions are read-only until their account can be verified."
 
     private enum Kind: String, Codable {
         case pinned
@@ -29,7 +29,7 @@ enum AgentSessionSubscriptionBinding: Codable, Equatable {
         let identityEpoch: UUID?
     }
 
-    init(from decoder: any Decoder) throws {
+    package init(from decoder: any Decoder) throws {
         guard let wire = try? Wire(from: decoder), wire.version == Self.version else {
             self = .unreadable
             return
@@ -46,7 +46,7 @@ enum AgentSessionSubscriptionBinding: Codable, Equatable {
         }
     }
 
-    func encode(to encoder: any Encoder) throws {
+    package func encode(to encoder: any Encoder) throws {
         let wire: Wire
         switch self {
         case let .pinned(profileID, identityEpoch):
@@ -63,12 +63,12 @@ enum AgentSessionSubscriptionBinding: Codable, Equatable {
     }
 
     /// The debug baseline snapshot has a JSON-level transport, not a full session decoder.
-    static var detachedSnapshotValue: [String: Any] {
+    package static var detachedSnapshotValue: [String: Any] {
         ["version": version, "kind": Kind.detached.rawValue]
     }
 }
 
-extension KeyedDecodingContainer {
+package extension KeyedDecodingContainer {
     /// Only a genuinely absent key is legacy. Explicit null is not an authorization signal.
     func decode(_ type: AgentSessionSubscriptionBinding.Type, forKey key: Key) throws -> AgentSessionSubscriptionBinding {
         guard contains(key) else { return .legacy }
@@ -76,7 +76,7 @@ extension KeyedDecodingContainer {
     }
 }
 
-extension KeyedEncodingContainer {
+package extension KeyedEncodingContainer {
     mutating func encode(_ value: AgentSessionSubscriptionBinding, forKey key: Key) throws {
         guard value != .legacy else { return }
         try encodeIfPresent(Optional(value), forKey: key)

@@ -3,28 +3,39 @@ import RepoPromptDomainRuntime
 
 /// A request belongs to one live endpoint incarnation and one originating run attempt.
 /// Persisting this identity is evidence for recovery, never authority to dispatch after restore.
-struct AgentSelfCompactOwner: Codable, Equatable {
-    let windowID: Int
-    let workspaceID: UUID
-    let tabID: UUID
-    let sessionID: UUID
-    let persistentBindingGeneration: UUID
-    let bindingTransitionGeneration: UInt64
-    let runID: UUID
-    let runAttemptID: UUID
+package struct AgentSelfCompactOwner: Codable, Equatable {
+    package let windowID: Int
+    package let workspaceID: UUID
+    package let tabID: UUID
+    package let sessionID: UUID
+    package let persistentBindingGeneration: UUID
+    package let bindingTransitionGeneration: UInt64
+    package let runID: UUID
+    package let runAttemptID: UUID
 
-    @MainActor
-    func matchesLocalBinding(_ session: AgentTabSession) -> Bool {
-        session.tabID == tabID
-            && session.persistentSessionBindingIdentity?.sessionID == sessionID
-            && session.persistentSessionBindingIdentity?.generation == persistentBindingGeneration
-            && session.bindingTransitionGeneration == bindingTransitionGeneration
-            && !session.bindingTransitionInProgress
+    package init(
+        windowID: Int,
+        workspaceID: UUID,
+        tabID: UUID,
+        sessionID: UUID,
+        persistentBindingGeneration: UUID,
+        bindingTransitionGeneration: UInt64,
+        runID: UUID,
+        runAttemptID: UUID
+    ) {
+        self.windowID = windowID
+        self.workspaceID = workspaceID
+        self.tabID = tabID
+        self.sessionID = sessionID
+        self.persistentBindingGeneration = persistentBindingGeneration
+        self.bindingTransitionGeneration = bindingTransitionGeneration
+        self.runID = runID
+        self.runAttemptID = runAttemptID
     }
 }
 
-struct AgentSelfCompactAttempt: Codable, Equatable {
-    enum Phase: String, CaseIterable, Codable {
+package struct AgentSelfCompactAttempt: Codable, Equatable {
+    package enum Phase: String, CaseIterable, Codable {
         case scheduled
         case compactDispatchPending
         case dispatchingCompact
@@ -36,34 +47,34 @@ struct AgentSelfCompactAttempt: Codable, Equatable {
         case parked
     }
 
-    let id: UUID
-    let idempotencyKey: String
-    let noteDigest: String
-    let note: String
-    let owner: AgentSelfCompactOwner?
-    let acceptedAt: Date
-    var phase: Phase
-    var compactDispatchStarted = false
-    var admittedSupport: AgentSessionLinkCompactSupport?
-    var compactProviderConversation: String?
+    package let id: UUID
+    package let idempotencyKey: String
+    package let noteDigest: String
+    package let note: String
+    package let owner: AgentSelfCompactOwner?
+    package let acceptedAt: Date
+    package var phase: Phase
+    package var compactDispatchStarted = false
+    package var admittedSupport: AgentSessionLinkCompactSupport?
+    package var compactProviderConversation: String?
     /// Host maintenance never has a continuation note to carry, including after restore.
-    var claudeOverflowHoldID: UUID?
-    var claudePostCompactTokens: Int?
-    var noteDispatchStarted = false
-    var noteWasPrepended: Bool?
-    var compactRunID: UUID?
-    var compactRunAttemptID: UUID?
-    var compactTurnSucceeded: Bool?
+    package var claudeOverflowHoldID: UUID?
+    package var claudePostCompactTokens: Int?
+    package var noteDispatchStarted = false
+    package var noteWasPrepended: Bool?
+    package var compactRunID: UUID?
+    package var compactRunAttemptID: UUID?
+    package var compactTurnSucceeded: Bool?
     /// Vouched occupancy captured before the compact command withdrew it. Runtime evidence for an
     /// ACP drop check; a restored attempt never dispatches from this figure.
-    var usedTokensBeforeCompact: Int?
+    package var usedTokensBeforeCompact: Int?
     /// Set when compaction completion could not be verified: an ACP command turn that ended without
     /// a vouched drop, a native command that outlived its deadline, or runtime teardown before the
     /// command turn settled. The note stays parked until its live request confirms completion or
     /// ordinary input carries it. The persisted key predates the native cases.
-    var acpCompletionUnverified: Bool?
+    package var acpCompletionUnverified: Bool?
 
-    init(
+    package init(
         id: UUID = UUID(),
         idempotencyKey: String,
         note: String,
@@ -82,7 +93,7 @@ struct AgentSelfCompactAttempt: Codable, Equatable {
 
     /// A timeout releases the hold, not the request's ability to accept correlated confirmation.
     /// The live completion coordinator separately fences parked requests by its runtime binding.
-    var canAcceptCompactConfirmation: Bool {
+    package var canAcceptCompactConfirmation: Bool {
         guard !noteDispatchStarted else { return false }
         switch phase {
         case .dispatchingCompact, .awaitingCompactTurn:
@@ -94,15 +105,15 @@ struct AgentSelfCompactAttempt: Codable, Equatable {
         }
     }
 
-    var isValid: Bool {
+    package var isValid: Bool {
         guard case .valid = AgentSessionSelfCompactNotePolicy.validation(of: note, maximum: nil) else { return false }
         return AgentSessionSelfCompactNotePolicy.idempotencyKeyIsValid(idempotencyKey)
             && noteDigest == AgentSessionSelfCompactNotePolicy.digest(of: note)
     }
 }
 
-struct AgentSelfCompactSettlement: Codable, Equatable {
-    enum Outcome: String, Codable {
+package struct AgentSelfCompactSettlement: Codable, Equatable {
+    package enum Outcome: String, Codable {
         case noteAccepted
         case compacted
         case cancelled
@@ -112,7 +123,7 @@ struct AgentSelfCompactSettlement: Codable, Equatable {
         case recoveryRequired
     }
 
-    enum NoteDelivery: String, Codable {
+    package enum NoteDelivery: String, Codable {
         case accepted
         case deliveryUnknown
         case notSent
@@ -120,17 +131,17 @@ struct AgentSelfCompactSettlement: Codable, Equatable {
         case prepended
     }
 
-    let requestID: UUID?
-    let idempotencyKey: String?
-    let noteDigest: String?
-    let outcome: Outcome
-    let noteDelivery: NoteDelivery
-    let completionVerified: Bool
-    let settledAt: Date
+    package let requestID: UUID?
+    package let idempotencyKey: String?
+    package let noteDigest: String?
+    package let outcome: Outcome
+    package let noteDelivery: NoteDelivery
+    package let completionVerified: Bool
+    package let settledAt: Date
     /// Present when explicit recovery is needed; never stored in a system-row text.
-    let recoveryNote: String?
+    package let recoveryNote: String?
 
-    static func recoveryRequired(from attempt: AgentSelfCompactAttempt, at date: Date = Date()) -> Self {
+    package static func recoveryRequired(from attempt: AgentSelfCompactAttempt, at date: Date = Date()) -> Self {
         // The dispatching phase is durably saved before transport, but the later attempted
         // marker is debounced. A crash after provider acceptance can restore that older record.
         let delivery: NoteDelivery = if attempt.noteDispatchStarted
@@ -154,7 +165,7 @@ struct AgentSelfCompactSettlement: Codable, Equatable {
         )
     }
 
-    static func malformedRecovery(at date: Date = Date()) -> Self {
+    package static func malformedRecovery(at date: Date = Date()) -> Self {
         Self(
             requestID: nil,
             idempotencyKey: nil,
@@ -167,7 +178,7 @@ struct AgentSelfCompactSettlement: Codable, Equatable {
         )
     }
 
-    var isValid: Bool {
+    package var isValid: Bool {
         if let idempotencyKey {
             guard requestID != nil,
                   AgentSessionSelfCompactNotePolicy.idempotencyKeyIsValid(idempotencyKey),
@@ -178,14 +189,34 @@ struct AgentSelfCompactSettlement: Codable, Equatable {
         guard case .valid = AgentSessionSelfCompactNotePolicy.validation(of: recoveryNote, maximum: nil) else { return false }
         return noteDigest == nil || noteDigest == AgentSessionSelfCompactNotePolicy.digest(of: recoveryNote)
     }
+
+    package init(
+        requestID: UUID?,
+        idempotencyKey: String?,
+        noteDigest: String?,
+        outcome: Outcome,
+        noteDelivery: NoteDelivery,
+        completionVerified: Bool,
+        settledAt: Date,
+        recoveryNote: String?
+    ) {
+        self.requestID = requestID
+        self.idempotencyKey = idempotencyKey
+        self.noteDigest = noteDigest
+        self.outcome = outcome
+        self.noteDelivery = noteDelivery
+        self.completionVerified = completionVerified
+        self.settledAt = settledAt
+        self.recoveryNote = recoveryNote
+    }
 }
 
 /// At most one active request and one latest settlement. Older keys may be reused by design.
-struct AgentSelfCompactState: Codable, Equatable {
-    static let currentVersion = 1
+package struct AgentSelfCompactState: Codable, Equatable {
+    package static let currentVersion = 1
     private var version = currentVersion
 
-    enum Reservation: Equatable {
+    package enum Reservation: Equatable {
         case scheduled(AgentSelfCompactAttempt)
         case duplicate(UUID)
         case conflict
@@ -194,21 +225,21 @@ struct AgentSelfCompactState: Codable, Equatable {
         case invalidIdempotencyKey
     }
 
-    var active: AgentSelfCompactAttempt?
-    var latest: AgentSelfCompactSettlement?
+    package var active: AgentSelfCompactAttempt?
+    package var latest: AgentSelfCompactSettlement?
 
-    init(active: AgentSelfCompactAttempt? = nil, latest: AgentSelfCompactSettlement? = nil) {
+    package init(active: AgentSelfCompactAttempt? = nil, latest: AgentSelfCompactSettlement? = nil) {
         self.active = active
         self.latest = latest
     }
 
-    enum CodingKeys: String, CodingKey {
+    package enum CodingKeys: String, CodingKey {
         case version
         case active
         case latest
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(Int.self, forKey: .version)
         guard version == Self.currentVersion else {
@@ -228,7 +259,7 @@ struct AgentSelfCompactState: Codable, Equatable {
         }
     }
 
-    mutating func reserve(
+    package mutating func reserve(
         note: String,
         idempotencyKey: String,
         maximumNoteUTF8Bytes: Int,
@@ -267,7 +298,7 @@ struct AgentSelfCompactState: Codable, Equatable {
     }
 
     /// Binds the command before its provider RPC. A completion may arrive before the RPC returns.
-    mutating func bindCompactRun(_ dispatchID: AgentSelfCompactionDispatchID, runID: UUID?, attemptID: UUID?) -> Bool {
+    package mutating func bindCompactRun(_ dispatchID: AgentSelfCompactionDispatchID, runID: UUID?, attemptID: UUID?) -> Bool {
         guard dispatchID.stage == .compact,
               active?.id == dispatchID.requestID,
               active?.phase == .dispatchingCompact || active?.phase == .awaitingCompactTurn,
@@ -278,7 +309,7 @@ struct AgentSelfCompactState: Codable, Equatable {
         return true
     }
 
-    mutating func noteWillAttempt(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
+    package mutating func noteWillAttempt(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard dispatchID.stage == .note,
               active?.id == dispatchID.requestID,
               active?.phase == .dispatchingNote || active?.phase == .parked,
@@ -291,7 +322,7 @@ struct AgentSelfCompactState: Codable, Equatable {
         return true
     }
 
-    mutating func noteAccepted(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
+    package mutating func noteAccepted(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard dispatchID.stage == .note,
               active?.id == dispatchID.requestID,
               active?.phase == .dispatchingNote,
@@ -306,7 +337,7 @@ struct AgentSelfCompactState: Codable, Equatable {
         return true
     }
 
-    mutating func noteDefinitivelyNotAttempted(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
+    package mutating func noteDefinitivelyNotAttempted(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard dispatchID.stage == .note,
               active?.id == dispatchID.requestID,
               active?.phase == .dispatchingNote
@@ -316,7 +347,7 @@ struct AgentSelfCompactState: Codable, Equatable {
         return true
     }
 
-    mutating func noteTransportFailed(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
+    package mutating func noteTransportFailed(_ dispatchID: AgentSelfCompactionDispatchID) -> Bool {
         guard dispatchID.stage == .note,
               active?.id == dispatchID.requestID,
               active?.phase == .dispatchingNote
@@ -332,7 +363,7 @@ struct AgentSelfCompactState: Codable, Equatable {
         return true
     }
 
-    mutating func settle(
+    package mutating func settle(
         _ outcome: AgentSelfCompactSettlement.Outcome,
         noteDelivery: AgentSelfCompactSettlement.NoteDelivery,
         completionVerified: Bool,
@@ -356,20 +387,10 @@ struct AgentSelfCompactState: Codable, Equatable {
     /// a session record, including an in-process reload, not only on a cold launch: a decoded record
     /// has no live worker, so it is never authority to resume dispatch.
     @discardableResult
-    mutating func reconcileDecodedRecord(at date: Date = Date()) -> Bool {
+    package mutating func reconcileDecodedRecord(at date: Date = Date()) -> Bool {
         guard let active else { return false }
         latest = .recoveryRequired(from: active, at: date)
         self.active = nil
-        return true
-    }
-
-    /// A parked note belongs to its old incarnation, never to a rebound replacement tab.
-    @MainActor
-    mutating func cancelStaleParkedNote(for session: AgentTabSession) -> Bool {
-        guard let attempt = active, attempt.phase == .parked,
-              let owner = attempt.owner, !owner.matchesLocalBinding(session)
-        else { return false }
-        settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
         return true
     }
 
@@ -379,7 +400,7 @@ struct AgentSelfCompactState: Codable, Equatable {
     /// turn was already proven). A note whose physical send already started is left to its sender,
     /// which always settles it on acceptance or transport failure.
     @discardableResult
-    mutating func releaseForRuntimeTeardown() -> Bool {
+    package mutating func releaseForRuntimeTeardown() -> Bool {
         guard let attempt = active, !attempt.noteDispatchStarted else { return false }
         if attempt.claudeOverflowHoldID != nil {
             settle(.cancelled, noteDelivery: .notSent, completionVerified: false)
@@ -404,7 +425,7 @@ struct AgentSelfCompactState: Codable, Equatable {
     /// provider dispatch. The originating turn (`scheduled`) is the caller's own work, and a stop
     /// ending it non-completed already cancels the request; a parked note or a note whose send has
     /// started is ordinary provider work that Stop must be able to end.
-    var blocksManagedStop: Bool {
+    package var blocksManagedStop: Bool {
         guard let active else { return false }
         switch active.phase {
         case .scheduled, .parked:
@@ -419,19 +440,19 @@ struct AgentSelfCompactState: Codable, Equatable {
 
     /// Overseer delivery stays blocked while compaction or its settle hold owns the next input.
     /// A parked note does not: the next ordinary send carries it.
-    var blocksOverseerDelivery: Bool {
+    package var blocksOverseerDelivery: Bool {
         guard let phase = active?.phase else { return false }
         return phase != .parked
     }
 
     /// Periodic wakes stay blocked for every live attempt. Notification wakes may carry a verified,
     /// unattempted parked note after the app-side owner fence has been checked.
-    var blocksAutomaticWake: Bool {
+    package var blocksAutomaticWake: Bool {
         active != nil
     }
 
     /// Runtime evidence only: decoded attempts are reconciled to inert recovery before admission.
-    var verifiedParkedNoteOwner: AgentSelfCompactOwner? {
+    package var verifiedParkedNoteOwner: AgentSelfCompactOwner? {
         guard let attempt = active, attempt.phase == .parked,
               attempt.compactTurnSucceeded == true, attempt.acpCompletionUnverified != true,
               !attempt.noteDispatchStarted
@@ -440,13 +461,13 @@ struct AgentSelfCompactState: Codable, Equatable {
     }
 
     /// Reading the frame does not consume it; only final provider acknowledgment can do that.
-    var parkedNote: (dispatchID: AgentSelfCompactionDispatchID, frame: String)? {
+    package var parkedNote: (dispatchID: AgentSelfCompactionDispatchID, frame: String)? {
         guard let attempt = active, attempt.claudeOverflowHoldID == nil,
               attempt.phase == .parked, !attempt.noteDispatchStarted else { return nil }
         return (.init(requestID: attempt.id, stage: .note), AgentSelfCompactNoteEnvelope.frame(attempt.note))
     }
 
-    var status: AgentSelfCompactStatus? {
+    package var status: AgentSelfCompactStatus? {
         if let active {
             let unverified = active.acpCompletionUnverified == true && active.phase == .parked
             return AgentSelfCompactStatus(
@@ -471,16 +492,40 @@ struct AgentSelfCompactState: Codable, Equatable {
 }
 
 /// A stable context response model; the load itself remains the existing poll value.
-struct AgentSelfContextSnapshot {
-    let context: DomainAgentSessionContextLoad?
-    let selfCompact: AgentSelfCompactStatus?
+package struct AgentSelfContextSnapshot {
+    package let context: DomainAgentSessionContextLoad?
+    package let selfCompact: AgentSelfCompactStatus?
+
+    package init(
+        context: DomainAgentSessionContextLoad?,
+        selfCompact: AgentSelfCompactStatus?
+    ) {
+        self.context = context
+        self.selfCompact = selfCompact
+    }
 }
 
-struct AgentSelfCompactStatus: Equatable {
-    let requestID: UUID?
-    let phase: String?
-    let outcome: AgentSelfCompactSettlement.Outcome?
-    let completionVerified: Bool?
-    let noteDelivery: AgentSelfCompactSettlement.NoteDelivery?
-    let recoveryNote: String?
+package struct AgentSelfCompactStatus: Equatable {
+    package let requestID: UUID?
+    package let phase: String?
+    package let outcome: AgentSelfCompactSettlement.Outcome?
+    package let completionVerified: Bool?
+    package let noteDelivery: AgentSelfCompactSettlement.NoteDelivery?
+    package let recoveryNote: String?
+
+    package init(
+        requestID: UUID?,
+        phase: String?,
+        outcome: AgentSelfCompactSettlement.Outcome?,
+        completionVerified: Bool?,
+        noteDelivery: AgentSelfCompactSettlement.NoteDelivery?,
+        recoveryNote: String?
+    ) {
+        self.requestID = requestID
+        self.phase = phase
+        self.outcome = outcome
+        self.completionVerified = completionVerified
+        self.noteDelivery = noteDelivery
+        self.recoveryNote = recoveryNote
+    }
 }

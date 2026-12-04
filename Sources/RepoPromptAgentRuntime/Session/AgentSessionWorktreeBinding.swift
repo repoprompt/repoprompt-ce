@@ -4,11 +4,11 @@ import RepoPromptVCS
 
 /// Compatibility aliases while the app adapts presentation/session UI to the domain-owned
 /// persisted worktree-binding models.
-typealias AgentSessionWorktreeBinding = RepoPromptDomainRuntime.AgentSessionWorktreeBinding
-typealias AgentSessionWorktreeBindingSummary = RepoPromptDomainRuntime.AgentSessionWorktreeBindingSummary
-typealias AgentWorktreeRuntimeWorkspaceError = RepoPromptDomainRuntime.AgentWorktreeRuntimeWorkspaceError
+package typealias AgentSessionWorktreeBinding = RepoPromptDomainRuntime.AgentSessionWorktreeBinding
+package typealias AgentSessionWorktreeBindingSummary = RepoPromptDomainRuntime.AgentSessionWorktreeBindingSummary
+package typealias AgentWorktreeRuntimeWorkspaceError = RepoPromptDomainRuntime.AgentWorktreeRuntimeWorkspaceError
 
-extension AgentSessionWorktreeBinding {
+package extension AgentSessionWorktreeBinding {
     init(
         id: String,
         worktree: GitWorktreeDescriptor,
@@ -27,11 +27,5 @@ extension AgentSessionWorktreeBinding {
             worktreeName: worktree.name, branch: worktree.branch, head: worktree.head,
             visualLabel: visualLabel, visualColorHex: visualColorHex, boundAt: boundAt, source: source
         )
-    }
-}
-
-extension Sequence<AgentSessionWorktreeBinding> {
-    var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] {
-        map(\.summary)
     }
 }

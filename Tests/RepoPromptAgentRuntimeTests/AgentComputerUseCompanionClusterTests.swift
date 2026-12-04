@@ -1,5 +1,6 @@
 import Foundation
-@_spi(TestSupport) @testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import XCTest
 
 final class AgentComputerUseCompanionClusterTests: XCTestCase {
