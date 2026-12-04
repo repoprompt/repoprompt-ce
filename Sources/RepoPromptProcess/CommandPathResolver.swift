@@ -307,12 +307,13 @@ package enum CommandPathResolver {
         s.range(of: #"^[A-Za-z0-9._+-]+$"#, options: .regularExpression) != nil
     }
 
-    /// Spawn a shell command and drain stdout/stderr concurrently to avoid pipe back-pressure deadlocks.
-    /// Uses DispatchQueue to move blocking I/O off the caller's thread.
-    private static func runShellQuery(
+    /// Drain both pipes under the shell query deadline, even if the child exits before the readers finish.
+    static func runShellQuery(
         shellPath: String,
         arguments: [String],
-        environment: [String: String]
+        environment: [String: String],
+        beforeStdoutRead: (@Sendable () -> Void)? = nil,
+        beforeDrain: (@Sendable () -> Void)? = nil
     ) -> (status: Int32, stdout: Data, stderr: Data) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shellPath)
@@ -327,33 +328,13 @@ package enum CommandPathResolver {
         let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
-        let out = stdoutPipe.fileHandleForReading
-        let err = stderrPipe.fileHandleForReading
-
-        var stdoutAccum = Data()
-        var stderrAccum = Data()
-
-        let group = DispatchGroup()
-        let chunkSize = 64 * 1024
-
-        // Drain stdout concurrently to avoid blocking the child on pipe buffer fills
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            while true {
-                guard let chunk = try? out.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                stdoutAccum.append(chunk)
-            }
-        }
-
-        // Drain stderr concurrently (even if we don't use it) to prevent deadlock
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            while true {
-                guard let chunk = try? err.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                stderrAccum.append(chunk)
-            }
+        let stdoutCapture = ShellOutputCapture(fileHandle: stdoutPipe.fileHandleForReading, beforeRead: beforeStdoutRead)
+        let stderrCapture = ShellOutputCapture(fileHandle: stderrPipe.fileHandleForReading)
+        defer {
+            stdoutCapture.stop()
+            stderrCapture.stop()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
         }
 
         let terminationGroup = DispatchGroup()
@@ -366,33 +347,30 @@ package enum CommandPathResolver {
             try process.run()
         } catch {
             terminationGroup.leave()
-            out.closeFile()
-            err.closeFile()
-            group.wait()
-            return (127, stdoutAccum, stderrAccum)
+            return (127, Data(), Data())
         }
 
-        var timedOut = false
-        if terminationGroup.wait(timeout: .now() + shellLookupTimeout) == .timedOut {
-            timedOut = true
+        let deadline = DispatchTime.now() + shellLookupTimeout
+        if terminationGroup.wait(timeout: deadline) == .timedOut {
             if process.isRunning {
                 process.terminate()
             }
             if terminationGroup.wait(timeout: .now() + shellLookupTerminationGraceInterval) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                terminationGroup.wait()
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                _ = terminationGroup.wait(timeout: .now() + shellLookupTerminationGraceInterval)
             }
+            return (124, Data(), Data())
         }
 
-        // Wait for exit, then close to unblock readers and join them
-        process.waitUntilExit()
-        out.closeFile()
-        err.closeFile()
-        group.wait()
-        if timedOut {
-            return (124, stdoutAccum, stderrAccum)
+        beforeDrain?()
+        guard let stdout = stdoutCapture.drainedData(deadline: deadline),
+              let stderr = stderrCapture.drainedData(deadline: deadline)
+        else {
+            return (124, Data(), Data())
         }
-        return (process.terminationStatus, stdoutAccum, stderrAccum)
+        return (process.terminationStatus, stdout, stderr)
     }
 
     package static func sanitizedExecutableOutput(_ rawLine: String, originalCommand: String, preferredBasenames: [String]? = nil) -> (path: String, isAliasTarget: Bool)? {
