@@ -10038,6 +10038,28 @@ package enum AgentTranscriptProjectionBuilder {
 }
 
 package enum AgentTranscriptAnalyticsBuilder {
+    private struct ReadFileDisplayPathReply: Decodable {
+        let displayPath: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case content
+            case totalLines = "total_lines"
+            case firstLine = "first_line"
+            case lastLine = "last_line"
+            case displayPath = "display_path"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            // Validate the required read-file fields so an unrelated nested object cannot mask a valid outer reply.
+            _ = try container.decode(String.self, forKey: .content)
+            _ = try container.decode(Int.self, forKey: .totalLines)
+            _ = try container.decode(Int.self, forKey: .firstLine)
+            _ = try container.decode(Int.self, forKey: .lastLine)
+            displayPath = try container.decodeIfPresent(String.self, forKey: .displayPath)
+        }
+    }
+
     package static func build(from transcript: AgentTranscript, selectedAgent: AgentProviderKind?, visitRequest: ((AgentTranscriptRequestAnchor) -> Void)? = nil) -> AgentTranscriptAnalyticsSnapshot {
         var observedReadFiles = Set<String>()
         var latestWorkspaceContextItem: AgentChatItem?
@@ -10077,9 +10099,6 @@ package enum AgentTranscriptAnalyticsBuilder {
             case "context_builder":
                 latestContextBuilderItem = row
             case "read_file":
-                struct ReadFileDisplayPathReply: Decodable {
-                    package let displayPath: String?
-                }
                 if let dto = ToolJSON.decodeResult(ReadFileDisplayPathReply.self, from: row.toolResultJSON),
                    let path = dto.displayPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !path.isEmpty
