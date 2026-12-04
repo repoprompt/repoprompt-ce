@@ -267,6 +267,7 @@ let package = Package(
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptInstrumentation",
+                "RepoPromptPersistence",
                 "RepoPromptSettingsCore",
                 "RepoPromptShared",
                 "RepoPromptVCS"
@@ -280,6 +281,7 @@ let package = Package(
                 "RepoPromptAgentRuntime",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
+                "RepoPromptPersistence",
                 "RepoPromptSettingsCore",
                 "RepoPromptShared",
                 "RepoPromptVCS"

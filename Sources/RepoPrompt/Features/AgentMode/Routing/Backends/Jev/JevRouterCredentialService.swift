@@ -9,8 +9,8 @@ actor JevRouterCredentialService: DecisionServiceConfigurationController {
         case failed(String)
     }
 
-    static let pinnedModel = "jev-1.13.0"
-    static let routingPolicyVersion = "jev-1.13.0-rpce-session-routing-v7-bounded-excerpt"
+    static let pinnedModel = JevRoutingDefaults.pinnedModel
+    static let routingPolicyVersion = JevRoutingDefaults.routingPolicyVersion
 
     private let secureKeys: SecureKeysService
     private let client: any JevRoutingClientProtocol
