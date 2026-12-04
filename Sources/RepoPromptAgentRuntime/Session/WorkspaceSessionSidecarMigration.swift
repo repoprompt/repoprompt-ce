@@ -1,8 +1,8 @@
 import Foundation
 
-enum WorkspaceFileWrite {
+package enum WorkspaceFileWrite {
     /// Publishes a complete new file without replacing a destination that appeared concurrently.
-    static func atomicallyWithoutOverwriting(_ data: Data, to destinationURL: URL) throws {
+    package static func atomicallyWithoutOverwriting(_ data: Data, to destinationURL: URL) throws {
         let temporaryURL = destinationURL.deletingLastPathComponent().appendingPathComponent(
             ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp",
             isDirectory: false
@@ -13,12 +13,12 @@ enum WorkspaceFileWrite {
     }
 }
 
-enum WorkspaceSessionSidecarPreparedDestinationState {
+package enum WorkspaceSessionSidecarPreparedDestinationState {
     case absent
     case replace(expectedData: Data)
     case verifyOnly(expectedData: Data)
 
-    var requiresWrite: Bool {
+    package var requiresWrite: Bool {
         switch self {
         case .absent, .replace:
             true
@@ -28,23 +28,51 @@ enum WorkspaceSessionSidecarPreparedDestinationState {
     }
 }
 
-struct WorkspaceSessionSidecarPreparedCopy {
-    let sourceURL: URL
-    let expectedSourceData: Data
-    let destinationURL: URL
-    let data: Data
-    let modificationDate: Date?
-    let destinationState: WorkspaceSessionSidecarPreparedDestinationState
+package struct WorkspaceSessionSidecarPreparedCopy {
+    package let sourceURL: URL
+    package let expectedSourceData: Data
+    package let destinationURL: URL
+    package let data: Data
+    package let modificationDate: Date?
+    package let destinationState: WorkspaceSessionSidecarPreparedDestinationState
+
+    package init(
+        sourceURL: URL,
+        expectedSourceData: Data,
+        destinationURL: URL,
+        data: Data,
+        modificationDate: Date?,
+        destinationState: WorkspaceSessionSidecarPreparedDestinationState
+    ) {
+        self.sourceURL = sourceURL
+        self.expectedSourceData = expectedSourceData
+        self.destinationURL = destinationURL
+        self.data = data
+        self.modificationDate = modificationDate
+        self.destinationState = destinationState
+    }
 }
 
-struct WorkspaceSessionSidecarPreparedBatch {
-    let sourceFolder: URL
-    let destinationFolder: URL
-    let filenamePrefix: String
-    let copies: [WorkspaceSessionSidecarPreparedCopy]
+package struct WorkspaceSessionSidecarPreparedBatch {
+    package let sourceFolder: URL
+    package let destinationFolder: URL
+    package let filenamePrefix: String
+    package let copies: [WorkspaceSessionSidecarPreparedCopy]
+
+    package init(
+        sourceFolder: URL,
+        destinationFolder: URL,
+        filenamePrefix: String,
+        copies: [WorkspaceSessionSidecarPreparedCopy]
+    ) {
+        self.sourceFolder = sourceFolder
+        self.destinationFolder = destinationFolder
+        self.filenamePrefix = filenamePrefix
+        self.copies = copies
+    }
 }
 
-enum WorkspaceSessionSidecarMigrationError: LocalizedError {
+package enum WorkspaceSessionSidecarMigrationError: LocalizedError {
     case invalidSessionFile(URL)
     case oracleGroupOwnerChange(URL)
     case sessionIdentityMismatch(URL)
@@ -55,7 +83,7 @@ enum WorkspaceSessionSidecarMigrationError: LocalizedError {
     case sourceWriteInProgress(URL)
     case destinationWriteInProgress(URL)
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         switch self {
         case let .invalidSessionFile(url):
             "Invalid session sidecar: \(url.lastPathComponent)"
@@ -80,9 +108,9 @@ enum WorkspaceSessionSidecarMigrationError: LocalizedError {
     }
 }
 
-enum WorkspaceSessionSidecarMigration {
-    static func workspaceDirectory(
-        for workspace: WorkspaceModel,
+package enum WorkspaceSessionSidecarMigration {
+    package static func workspaceDirectory(
+        for workspace: some AgentSessionWorkspaceTarget,
         root: URL
     ) -> URL {
         if workspace.isEphemeral {
@@ -97,7 +125,7 @@ enum WorkspaceSessionSidecarMigration {
         )
     }
 
-    static func validateDistinctSessionFolders(
+    package static func validateDistinctSessionFolders(
         source sourceFolder: URL,
         destination destinationFolder: URL
     ) throws {
@@ -115,7 +143,7 @@ enum WorkspaceSessionSidecarMigration {
         }
     }
 
-    static func sessionFileURLs(in folder: URL, prefix: String) throws -> [URL] {
+    package static func sessionFileURLs(in folder: URL, prefix: String) throws -> [URL] {
         guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
         return try FileManager.default.contentsOfDirectory(
             at: folder,
@@ -129,7 +157,7 @@ enum WorkspaceSessionSidecarMigration {
         }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    static func prepareCopies(
+    package static func prepareCopies(
         from sourceFolder: URL,
         to destinationFolder: URL,
         filenamePrefix: String,
@@ -204,7 +232,7 @@ enum WorkspaceSessionSidecarMigration {
         return prepared
     }
 
-    static func validatePreparedSources(_ batch: WorkspaceSessionSidecarPreparedBatch) throws {
+    package static func validatePreparedSources(_ batch: WorkspaceSessionSidecarPreparedBatch) throws {
         let currentSourceURLs = try sessionFileURLs(
             in: batch.sourceFolder,
             prefix: batch.filenamePrefix
@@ -225,7 +253,7 @@ enum WorkspaceSessionSidecarMigration {
     }
 
     /// Performs the commit's complete destination validation before any filesystem mutation.
-    static func validatePreparedCopies(_ copies: [WorkspaceSessionSidecarPreparedCopy]) throws {
+    package static func validatePreparedCopies(_ copies: [WorkspaceSessionSidecarPreparedCopy]) throws {
         let fileManager = FileManager.default
         for copy in copies {
             switch copy.destinationState {
@@ -247,7 +275,7 @@ enum WorkspaceSessionSidecarMigration {
 
     /// Commits a prepared batch synchronously. Callers must invoke this inside their service's
     /// serialization boundary so validation cannot be interleaved with an in-process normal save.
-    static func commitPreparedBatch(_ batch: WorkspaceSessionSidecarPreparedBatch) throws {
+    package static func commitPreparedBatch(_ batch: WorkspaceSessionSidecarPreparedBatch) throws {
         try validateDistinctSessionFolders(
             source: batch.sourceFolder,
             destination: batch.destinationFolder
@@ -293,7 +321,7 @@ enum WorkspaceSessionSidecarMigration {
     /// Only bytes this batch published are withdrawn. A destination holding anything else belongs to
     /// a newer writer and is deliberately left alone; it is returned instead, so the caller reports
     /// the residue rather than claiming a clean withdrawal.
-    static func rollbackPreparedBatch(
+    package static func rollbackPreparedBatch(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) -> [URL] {
         var unresolved: [URL] = []

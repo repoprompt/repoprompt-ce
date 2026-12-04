@@ -1045,7 +1045,11 @@
         "Sources/RepoPrompt/Infrastructure/AI/Decisions/DecisionServiceSettings.swift",
         "Sources/RepoPrompt/Infrastructure/AI/Decisions/FiniteChoiceDecisionValidator.swift",
         "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexHookTrustModels.swift",
-        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexHookTrustService.swift"
+        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexHookTrustService.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionDiskWriter.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceSessionSidecarMigration.swift",
+        "Sources/RepoPrompt/Features/AgentMode/WorkspaceDirectoryName.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift"
       ]
     }
   }

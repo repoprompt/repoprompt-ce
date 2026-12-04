@@ -2,11 +2,23 @@ import Darwin
 import Foundation
 import RepoPromptShared
 
-actor AgentSessionDiskWriter {
-    struct Receipt {
-        let sequence: UInt64
-        let observedFileSize: Int64
-        let observedFileModificationDate: Date?
+package actor AgentSessionDiskWriter {
+    package init() {}
+
+    package struct Receipt {
+        package let sequence: UInt64
+        package let observedFileSize: Int64
+        package let observedFileModificationDate: Date?
+
+        package init(
+            sequence: UInt64,
+            observedFileSize: Int64,
+            observedFileModificationDate: Date?
+        ) {
+            self.sequence = sequence
+            self.observedFileSize = observedFileSize
+            self.observedFileModificationDate = observedFileModificationDate
+        }
     }
 
     private struct Write {
@@ -49,7 +61,7 @@ actor AgentSessionDiskWriter {
         let subscriptionAccountBinding: AgentSessionSubscriptionBinding
     }
 
-    enum ProtectedDestinationError: Error {
+    package enum ProtectedDestinationError: Error {
         case subscriptionAccountBinding
     }
 
@@ -69,7 +81,7 @@ actor AgentSessionDiskWriter {
     #endif
 
     /// Only the last actually committed submission receives publication authority; coalesced callers get nil.
-    func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false) async throws -> Receipt? {
+    package func enqueueAndWait(data: Data, url: URL, protectsSubscriptionBinding: Bool = false) async throws -> Receipt? {
         let url = url.standardizedFileURL
         sequence += 1
         let write = Write(sequence: sequence, data: data, protectsSubscriptionBinding: protectsSubscriptionBinding)
@@ -92,7 +104,7 @@ actor AgentSessionDiskWriter {
 
     /// A decoded snapshot may publish metadata only while it still describes the current bytes.
     /// Pending writers fail closed; checking and capturing the signature never suspend this owner.
-    func metadataReceiptIfUnchanged(data: Data, url: URL) -> Receipt? {
+    package func metadataReceiptIfUnchanged(data: Data, url: URL) -> Receipt? {
         let url = url.standardizedFileURL
         guard pendingByURL[url] == nil,
               let current = try? Data(contentsOf: url, options: .mappedIfSafe), current == data
@@ -101,11 +113,11 @@ actor AgentSessionDiskWriter {
         return Self.receipt(sequence: sequence, data: data, url: url)
     }
 
-    func hasPendingWrite(for url: URL) -> Bool {
+    package func hasPendingWrite(for url: URL) -> Bool {
         pendingByURL[url.standardizedFileURL] != nil
     }
 
-    func waitUntilIdle(for url: URL) async {
+    package func waitUntilIdle(for url: URL) async {
         let url = url.standardizedFileURL
         guard pendingByURL[url] != nil else { return }
         await withCheckedContinuation { continuation in
@@ -115,7 +127,7 @@ actor AgentSessionDiskWriter {
 
     /// Validates and conditionally commits one prepared rehome batch without suspending the actor.
     /// A normal write already queued or in flight for any destination makes the batch fail closed.
-    func commitPreparedWorkspaceSessionSidecarBatch(
+    package func commitPreparedWorkspaceSessionSidecarBatch(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) throws {
         let sourceFolder = batch.sourceFolder.standardizedFileURL
@@ -138,18 +150,18 @@ actor AgentSessionDiskWriter {
 
     /// Withdraws a committed batch on the same serialized boundary that published it, so a normal
     /// save cannot interleave between the two.
-    func rollbackPreparedWorkspaceSessionSidecarBatch(
+    package func rollbackPreparedWorkspaceSessionSidecarBatch(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) -> [URL] {
         WorkspaceSessionSidecarMigration.rollbackPreparedBatch(batch)
     }
 
     #if DEBUG
-        func test_setBeforeWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
+        package func test_setBeforeWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
             beforeWriteHook = hook
         }
 
-        func test_pendingWriteCount(for url: URL) -> Int {
+        package func test_pendingWriteCount(for url: URL) -> Int {
             // Preserve the admitted file URL's identity if a failure fixture replaces it with a
             // directory: re-standardizing then appends a slash and can falsely report idle.
             pendingByURL[url]?.waiters.count ?? pendingByURL[url.standardizedFileURL]?.waiters.count ?? 0

@@ -6,7 +6,7 @@ import RepoPromptShared
 /// sessions still need file-backed storage while open (attachments, tab switching, and handoff).
 /// Keep those files outside every profile/custom workspace root, with a stable identity across
 /// model copies and renames. Do not delete on model deinit: queued sidecar writes can outlive it.
-enum WorkspaceEphemeralStorage {
+package enum WorkspaceEphemeralStorage {
     private static let processRoot: URL = {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("RepoPromptEphemeralWorkspaces-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)", isDirectory: true)
@@ -27,7 +27,7 @@ enum WorkspaceEphemeralStorage {
         return root
     }()
 
-    static func directory(for workspaceID: UUID) -> URL {
+    package static func directory(for workspaceID: UUID) -> URL {
         processRoot.appendingPathComponent(workspaceID.uuidString, isDirectory: true)
     }
 }
