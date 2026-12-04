@@ -497,6 +497,11 @@ final class AgentPermissionSecureStore: @unchecked Sendable {
         presentationLock.withLock { presentedDocuments.codex }
     }
 
+    /// The committed permission is visible before observers schedule their runtime updates.
+    func cachedAntigravityAllowsFullAccess() -> Bool {
+        presentationLock.withLock { presentedDocuments.antigravity?.permissionLevel() == .yolo }
+    }
+
     private func loadProviderPermissionsLocked(
         _ providerID: AgentProviderBindingID,
         deferred effects: inout DeferredSideEffects

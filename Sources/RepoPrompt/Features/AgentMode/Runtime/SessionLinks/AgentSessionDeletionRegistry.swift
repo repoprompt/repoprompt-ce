@@ -336,8 +336,14 @@ final class AgentSessionDeletionRegistry {
 /// registry has to be MainActor-isolated because everything that consumes it — candidate
 /// construction, the runtime bridge, the launch coordinator — already is.
 enum AgentSessionDurableDeletionReporter {
-    static func beginDurableDeletion(sessionID: UUID, origin: AgentSessionDeletionOrigin = .current) async throws -> AgentSessionDeletionRegistry.AttemptToken {
-        try await MainActor.run { try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin) }
+    static func beginDurableDeletion(
+        sessionID: UUID, origin: AgentSessionDeletionOrigin = .current,
+        admissionIsCurrent: (@MainActor @Sendable () throws -> Bool)? = nil
+    ) async throws -> AgentSessionDeletionRegistry.AttemptToken {
+        try await MainActor.run {
+            guard try admissionIsCurrent?() != false else { throw AgentSessionDestructiveCommitRefused() }
+            return try AgentSessionDeletionRegistry.shared.beginDurableDeletion(sessionID: sessionID, origin: origin)
+        }
     }
 
     static func didFailDurableDeletion(_ token: AgentSessionDeletionRegistry.AttemptToken) async {

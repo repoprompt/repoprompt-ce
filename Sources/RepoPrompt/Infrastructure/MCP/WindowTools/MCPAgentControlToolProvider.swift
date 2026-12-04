@@ -319,7 +319,7 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             description: """
             List agents, manage sessions, and browse workflows.
 
-            **Operations**: list_agents | list_sessions | get_log | extract_handoff | handoff | create_session | resume_session | stop_session | cleanup_sessions | list_pinned_sessions | set_session_pin | reorder_pinned_sessions | list_workflows
+            **Operations**: list_agents | list_sessions | get_log | extract_handoff | handoff | create_session | resume_session | stop_session | cleanup_sessions | list_pinned_sessions | set_session_pin | reorder_pinned_sessions | list_workflows | cleanup_subagents
 
             - `list_agents`: Returns top-level `task_labels` as the authoritative role-label→model mapping (explore, engineer, pair, design), plus `agents[].models[]` with explicit compound `model_id` targets. Cursor model entries also include release-catalog `model_parameters` and exact choices; `current_value` describes the catalog default, not a live session value. The catalog does not synthesize model variants. Use `task_labels` entries for role-based routing; use `agents[].models[].model_id` for exact selections. Pass `roles_only=true` to return only `task_labels` and omit the explicit per-agent target catalog.
             - `list_sessions`: Browse sessions. Returns `session_id` for each session. Filter by MCP-facing `state` (e.g. `running`, `waiting_for_input`, `completed`, `failed`). When called from agent mode, automatically scopes to sessions spawned by the current agent session.
@@ -332,6 +332,7 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             - `set_session_pin`: Pin or unpin one open or index-only Agent session by UUID without running it. External administrative MCP connections only.
             - `reorder_pinned_sessions`: Replace the complete pinned Agent-session order. Supply the exact current `expected_session_ids` from `list_pinned_sessions` and a permutation as `session_ids`; a concurrent change rejects the request. External administrative MCP connections only.
             - `list_workflows`: Discover workflows usable with `agent_run` operations, including `orchestrate` for planning, decomposition, and sub-agent dispatch.
+            - `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100).
             """,
             annotations: .repoPromptLocalEphemeralState,
             inputSchema: .object(
@@ -354,7 +355,8 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
                 Default extraction behavior: `extract_handoff` (or alias `handoff`) returns `handoff_xml` inline when `output_path` is omitted. When `output_path` is provided, XML is written to disk and omitted from the response unless `inline=true`. `output_path` must be absolute (or `~/...`); CLI shorthand resolves relative paths before calling MCP.
                 """,
                 properties: [
-                    "op": .string(description: "Operation.", enum: ["list_agents", "list_sessions", "get_log", "extract_handoff", "handoff", "create_session", "resume_session", "stop_session", "cleanup_sessions", "list_pinned_sessions", "set_session_pin", "reorder_pinned_sessions", "list_workflows"]),
+                    "op": .string(description: "Operation.", enum: ["list_agents", "list_sessions", "get_log", "extract_handoff", "handoff", "create_session", "resume_session", "stop_session", "cleanup_sessions", "list_pinned_sessions", "set_session_pin", "reorder_pinned_sessions", "list_workflows", "cleanup_subagents"]),
+                    "action": .string(enum: ["delete", "archive"]),
                     "model_id": .string(description: "[create_session, resume_session] Role label from list_agents task_labels (explore, engineer, pair, design — resolved via global role defaults), or an explicit compound model_id from list_agents agents[].models[].model_id."),
                     "model_parameters": modelParametersSchema(operations: "create_session, resume_session"),
                     "session_id": .string(description: "[get_log, extract_handoff, resume_session, stop_session] Session UUID."),

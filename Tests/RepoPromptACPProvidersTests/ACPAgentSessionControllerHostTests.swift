@@ -1,11 +1,26 @@
 import Darwin
 import Foundation
+import os
 @testable import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptProcess
 import XCTest
+
+private func collectACPEvents(
+    _ stream: AsyncStream<NormalizedAgentRuntimeEvent>,
+    firstEvent: XCTestExpectation
+) -> Task<[NormalizedAgentRuntimeEvent], Never> {
+    Task {
+        var events: [NormalizedAgentRuntimeEvent] = []
+        for await event in stream {
+            events.append(event)
+            if events.count == 1 { firstEvent.fulfill() }
+        }
+        return events
+    }
+}
 
 final class ACPAgentSessionControllerHostTests: XCTestCase {
     func testACPBootstrapRefusesDevinNewAndColdResumeWithoutFixtureOptIn() async throws {
@@ -37,11 +52,215 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAntigravityBootstrapRefusesYoloRevokedDuringEnvironmentResolution() async throws {
+        try await assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: false)
+    }
+
+    @MainActor
+    func testAntigravityBootstrapCannotSpawnAfterShutdownDuringEnvironmentResolution() async throws {
+        try await assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: true)
+    }
+
+    @MainActor
+    private func assertAntigravityDoesNotSpawnAfterLaunchSuspension(shutdown: Bool) async throws {
+        let entered = expectation(description: "bootstrap is resolving the launch environment")
+        let (release, continuation) = AsyncStream<Void>.makeStream()
+        let host = RecordingHost(beforeFilter: {
+            entered.fulfill()
+            for await _ in release {
+                break
+            }
+        })
+        let provider = FixtureProvider(providerID: .antigravity, script: "/dev/null", observations: "/dev/null")
+        let request = ACPRunRequest(
+            agentKind: .antigravity, modelString: nil, workspacePath: nil, resumeSessionID: nil,
+            attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+        )
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: host, allowsProviderProcessLaunchForTesting: true)
+        var yoloEnabled = true
+        let bootstrap = Task {
+            try await controller.bootstrap(permitsLaunch: { yoloEnabled == request.autoApproveAllToolPermissions })
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        if shutdown {
+            await controller.shutdown()
+        } else {
+            yoloEnabled = false
+        }
+        continuation.finish()
+        switch await bootstrap.result {
+        case .success:
+            XCTFail("Bootstrap must stop before launching the stale request")
+        case let .failure(error):
+            XCTAssertTrue(error is CancellationError, "Expected launch refusal, got \(error)")
+        }
+        XCTAssertFalse(host.events().contains("register"), "A refused launch must not spawn or register a process")
+        await controller.shutdown()
+    }
+
+    func testAntigravitySteeringKeepsTheSuccessorRunningAcrossTheEarlierPromptResponse() async throws {
+        try await exerciseAntigravitySteering(stop: false)
+    }
+
+    func testAntigravityStopCancelsAfterOverlappingSteering() async throws {
+        try await exerciseAntigravitySteering(stop: true)
+    }
+
+    func testAntigravitySuccessorSettlesWhenTheEarlierPromptNeverReplies() async throws {
+        try await exerciseAntigravitySteering(stop: false, omitEarlierResponse: true)
+    }
+
+    private func exerciseAntigravitySteering(stop: Bool, omitEarlierResponse: Bool = false) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravitySteering-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("agy-acp-fixture")
+        try #"""
+        #!/usr/bin/python3
+        import json, sys
+        stop = \#(stop ? "True" : "False")
+        omit_earlier_response = \#(omitEarlierResponse ? "True" : "False")
+        first = second = None
+        def send(**frame):
+            print(json.dumps({"jsonrpc": "2.0", **frame}), flush=True)
+        def settle(request_id, reason):
+            send(id=request_id, result={"stopReason": reason})
+        def update(kind, **fields):
+            send(method="session/update", params={"sessionId": "fixture", "update": {"sessionUpdate": kind, **fields}})
+        for line in sys.stdin:
+            request = json.loads(line)
+            method = request.get("method")
+            request_id = request.get("id")
+            if method == "session/new":
+                send(id=request_id, result={"sessionId": "fixture"})
+            elif method == "session/prompt" and first is None:
+                first = request_id
+                update("tool_call", toolCallId="timer", name="schedule", title="Timer", status="in_progress")
+            elif method == "session/prompt" and second is None:
+                second = request_id
+                if not omit_earlier_response:
+                    settle(first, "end_turn")
+                update("agent_message_chunk", content={"type": "text", "text": "ACK"})
+                update("tool_call_update", toolCallId="timer", name="schedule", status="completed", rawOutput="TIMER")
+                if not stop:
+                    update("agent_message_chunk", content={"type": "text", "text": "TIMER"})
+                    settle(second, "end_turn")
+            elif method == "session/cancel":
+                assert stop and second is not None, "steering must send prompt before any cancel"
+                settle(second, "cancelled")
+            elif request_id is not None:
+                send(id=request_id, result={})
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let provider = AntigravityACPAgentProvider(
+            executablePath: script.path, harnessPath: nil, installedRuntime: { nil }, prepareSessionHome: { directory },
+            toolNames: ACPToolNameResolution(
+                isRepoPromptServerIdentifier: { _ in false },
+                canonicalRepoPromptToolName: { _ in nil },
+                isRepoPromptToolNameWithServerPrefix: { _ in false }
+            ), includeRepoPromptMCPServer: false
+        )
+        let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let firstEvent = XCTestExpectation(description: "Earlier prompt started streaming")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent)
+            let firstReturned = XCTestExpectation(description: "Earlier prompt returned")
+            let first = Task {
+                defer { firstReturned.fulfill() }
+                try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Start timer"))
+            }
+            guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
+                XCTFail("Fixture did not start a tool")
+                await controller.shutdown()
+                return
+            }
+            let receipt = ACPAgentSessionController.PromptWriteReceipt()
+            let secondReturned = XCTestExpectation(description: "Successor prompt returned")
+            let second = Task {
+                defer { secondReturned.fulfill() }
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Reply ACK"),
+                    writeReceipt: receipt, steeringActivePrompt: true
+                )
+            }
+            if stop {
+                guard await XCTWaiter.fulfillment(of: [firstReturned], timeout: 15) == .completed else {
+                    XCTFail("The earlier prompt did not settle before Stop")
+                    await controller.shutdown()
+                    return
+                }
+                await controller.cancelPrompt()
+            }
+            let remaining = stop ? [secondReturned] : [firstReturned, secondReturned]
+            guard await XCTWaiter.fulfillment(of: remaining, timeout: 15) == .completed else {
+                XCTFail("The overlapping prompts did not settle")
+                await controller.shutdown()
+                return
+            }
+            try await second.value
+            if omitEarlierResponse {
+                do {
+                    try await first.value
+                    XCTFail("No response was sent for the earlier prompt")
+                } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {}
+            } else {
+                try await first.value
+            }
+            XCTAssertTrue(receipt.wasWritten)
+            let lateReceipt = ACPAgentSessionController.PromptWriteReceipt()
+            do {
+                try await controller.prompt(
+                    AgentMessage(systemPrompt: "", userMessage: "Too late to steer"),
+                    writeReceipt: lateReceipt, steeringActivePrompt: true
+                )
+                XCTFail("A settled prompt cannot be steered")
+            } catch {
+                XCTAssertFalse(lateReceipt.mayHaveBeenWritten)
+            }
+            await controller.shutdown()
+            let captured = await events.value
+            let timerID = ACPRuntimeEventParsing.stableInvocationUUID(rawValue: "timer")
+            guard case let .stream(start)? = captured.first else { return XCTFail("Expected the timer start") }
+            XCTAssertEqual(start.type, "tool_call")
+            XCTAssertEqual(start.toolInvocationID, timerID)
+            var observed: [String] = []
+            for event in captured.dropFirst() {
+                switch event {
+                case let .stream(result):
+                    if result.type == "tool_result", result.toolInvocationID == timerID {
+                        observed.append("timer completed")
+                    }
+                    if let text = result.text, result.type == "content" {
+                        observed.append(text)
+                    }
+                    if result.type == "message_stop" {
+                        observed.append("message_stop")
+                    }
+                case let .terminal(state, _):
+                    XCTAssertEqual(state, stop ? .cancelled : .completed)
+                    observed.append("terminal")
+                default: break
+                }
+            }
+            XCTAssertEqual(
+                observed,
+                stop ? ["ACK", "timer completed", "message_stop", "terminal"] : ["ACK", "timer completed", "TIMER", "message_stop", "terminal"]
+            )
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
     func testAntigravityVerifiesCompoundSelectionAndMapsTheAdvertisedEditMode() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravitySelection-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let script = directory.appendingPathComponent("agy-acp-fixture")
+        let observations = directory.appendingPathComponent("requests.jsonl")
         try #"""
         #!/usr/bin/python3
         import json, sys
@@ -53,9 +272,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             return {"configOptions": [
                 selector("model", base, ["gemini-pro", "gemini-flash"]),
                 selector("thought_level", level, ["low", "high", "xhigh"]),
-                selector("mode", mode, ["default", "accept-edits", "auto", "plan"])]}
+                selector("mode", mode, ["default", "accept-edits", "auto", "plan", "yolo"])]}
         for line in sys.stdin:
             request = json.loads(line)
+            with open(r"\#(observations.path)", "a", encoding="utf-8") as output:
+                output.write(json.dumps(request) + "\n")
             method = request.get("method")
             if "id" not in request: continue
             if method == "session/new":
@@ -69,9 +290,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 if params["configId"] == "model":
                     base, level = "gemini-flash", "low"
                 elif params["configId"] == "mode":
-                    assert params["value"] == "accept-edits"
+                    assert params["value"] in ["default", "accept-edits", "yolo"]
                     mode = params["value"]
                 result = configuration()
+            elif method == "session/prompt":
+                result = {"stopReason": "end_turn"}
             else:
                 result = {}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -91,14 +314,64 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             includeRepoPromptMCPServer: false
         )
         let request = ACPRunRequest(agentKind: .antigravity, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
-        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        let fullAccess = OSAllocatedUnfairLock(initialState: true)
+        let controller = try ACPAgentSessionController(
+            provider: provider, runRequest: request, host: RecordingHost(),
+            diagnosticSink: { event in
+                guard case let .outboundJSON(line) = event,
+                      let frame = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      frame["method"] as? String == "session/prompt"
+                else { return }
+                fullAccess.withLock { $0 = false }
+            },
+            allowsProviderProcessLaunchForTesting: true
+        )
+        controller.updateAntigravityFullAccessAuthority { fullAccess.withLock { $0 } }
         do {
             _ = try await controller.bootstrap()
             let initial = await controller.currentDiscoveredSessionModels()
             XCTAssertEqual(initial?.currentModelRaw, "gemini-pro-high")
             XCTAssertEqual(initial?.options.map(\.rawValue), ["gemini-pro-high", "gemini-flash-low", "gemini-flash-xhigh"])
             try await controller.setSessionModel("gemini-flash-low")
-            try await controller.setSessionMode("auto_edit")
+            try await controller.applyAntigravityPermissionMode("default", yolo: false)
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false, allowPrivilegeIncrease: false)
+            let defaultAfterProfileChange = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultAfterProfileChange, "A programmatic profile change cannot grant Auto Edit")
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false, isCurrent: { false })
+            let defaultAfterStaleUpdate = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultAfterStaleUpdate, "A queued stale mode update cannot change the current selection")
+            try await controller.applyAntigravityPermissionMode("auto_edit", yolo: false)
+            let autoEditIsConfigured = await controller.hasConfiguredAntigravityPermissionMode("auto_edit", yolo: false)
+            XCTAssertTrue(autoEditIsConfigured)
+            try await controller.applyAntigravityPermissionMode("yolo", yolo: true)
+            let yoloRequest = ACPRunRequest(
+                agentKind: .antigravity, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil,
+                sessionModeID: "yolo", autoApproveAllToolPermissions: true
+            )
+            let canSteer = await controller.isCompatibleWith(request: yoloRequest, forActiveSteering: true)
+            let canReuse = await controller.isCompatibleWith(request: yoloRequest)
+            XCTAssertTrue(canSteer, "Use the granted live permission mode for the current turn")
+            XCTAssertFalse(canReuse, "A fresh Yolo turn requires the appropriate launch configuration")
+
+            // Host auto-approval can be cleared before the restrictive native mode is verified.
+            await controller.setAutoApproveAllToolPermissions(false)
+            let revokedReceipt = ACPAgentSessionController.PromptWriteReceipt()
+            do {
+                try await controller.prompt(AgentMessage(userMessage: "Revoked"), writeReceipt: revokedReceipt)
+                XCTFail("Revoking Full Access before the write must refuse the elevated prompt")
+            } catch is CancellationError {}
+            XCTAssertFalse(fullAccess.withLock { $0 }, "The fixture withdrew authority at the pipe write boundary")
+            XCTAssertFalse(revokedReceipt.wasWritten)
+            let beforeDowngrade = try recordedMethods(at: observations)
+            XCTAssertFalse(beforeDowngrade.contains("session/prompt"))
+
+            try await controller.applyAntigravityPermissionMode("default", yolo: false, allowPrivilegeIncrease: false)
+            let defaultIsRestored = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+            XCTAssertTrue(defaultIsRestored, "A restrictive transition replaces a broader live mode")
+            try await controller.prompt(AgentMessage(userMessage: "Safe"))
+            let afterDowngrade = try recordedMethods(at: observations)
+            XCTAssertEqual(afterDowngrade.filter { $0 == "session/prompt" }, ["session/prompt"])
             let selected = await controller.currentDiscoveredSessionModels()
             XCTAssertEqual(selected?.currentModelRaw, "gemini-flash-low")
 
@@ -729,7 +1002,15 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
     private let allowsDiagnostics: Bool
     private let beforeClear: (@Sendable () async -> Void)?
 
-    init(clearedExpectation: XCTestExpectation? = nil, allowsDiagnostics: Bool = false, beforeClear: (@Sendable () async -> Void)? = nil) {
+    private let beforeFilter: (@Sendable () async -> Void)?
+
+    init(
+        clearedExpectation: XCTestExpectation? = nil,
+        allowsDiagnostics: Bool = false,
+        beforeClear: (@Sendable () async -> Void)? = nil,
+        beforeFilter: (@Sendable () async -> Void)? = nil
+    ) {
+        self.beforeFilter = beforeFilter
         self.clearedExpectation = clearedExpectation
         self.allowsDiagnostics = allowsDiagnostics
         self.beforeClear = beforeClear
@@ -831,6 +1112,7 @@ private final class RecordingHost: ACPAgentSessionHost, @unchecked Sendable {
 
     func filterEnvironment(_ environment: [String: String], launchConfiguration _: ACPLaunchConfiguration, kind _: AgentProviderKind) async -> [String: String] {
         record("filter")
+        await beforeFilter?()
         var result = environment
         result["FIXTURE_ROUTE"] = "filtered"
         return result
@@ -1047,6 +1329,38 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
         }
     }
 
+    func testOpenCodeSteeringStillCancelsTheActivePromptBeforeWritingItsSuccessor() async throws {
+        let fixture = try makeFixture(consumer: .openCode, holdPrompt: true)
+        defer { try? FileManager.default.removeItem(at: fixture.directory) }
+        let request = ACPRunRequest(agentKind: .openCode, modelString: nil, workspacePath: nil, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        var provider = fixture.provider
+        provider.responseText = "OpenCode started"
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let firstEvent = XCTestExpectation(description: "Original OpenCode prompt started streaming")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent)
+            let message = AgentMessage(systemPrompt: "", userMessage: "First")
+            let first = Task { try await controller.prompt(message) }
+            guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
+                XCTFail("Fixture did not start the first prompt")
+                await controller.shutdown()
+                return
+            }
+            XCTAssertFalse(controller.steersWithoutCancellingPrompt)
+            try await controller.interruptActivePromptForSteering()
+            try await first.value
+            try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Second"))
+            let methods = try recordedMethods(at: fixture.observations).filter { $0 == "session/prompt" || $0 == "session/cancel" }
+            XCTAssertEqual(methods, ["session/prompt", "session/cancel", "session/prompt"])
+            await controller.shutdown()
+            guard case .stream? = await events.value.first else { return XCTFail("Expected the original prompt's update") }
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
     private func makeFixture(consumer: Consumer, holdPrompt: Bool) throws -> (directory: URL, observations: URL, provider: FixtureProvider) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPCLI-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1054,19 +1368,27 @@ final class ACPCLIProviderExecutionTests: XCTestCase {
         let script = directory.appendingPathComponent("server.py")
         try #"""
         import json, os, sys
+        first_prompt = True
+        held_prompt = None
         for line in sys.stdin:
             request = json.loads(line)
             with open(os.environ['OBS_FILE'], 'a') as output:
                 output.write(json.dumps(request) + '\n')
-            if 'id' not in request: continue
             method = request.get('method')
+            if method == 'session/cancel' and held_prompt is not None:
+                print(json.dumps({'jsonrpc': '2.0', 'id': held_prompt, 'result': {'stopReason': 'cancelled'}}), flush=True)
+                held_prompt = None
+            if 'id' not in request: continue
             if method == 'initialize':
                 result = {'agentCapabilities': {}}
             elif method == 'session/new':
                 result = {'sessionId': 'fixture-session', 'configOptions': [{'id': 'mode', 'name': 'Mode', 'category': 'mode', 'type': 'select', 'currentValue': '\#(consumer.sessionMode)', 'options': [{'value': '\#(consumer.sessionMode)', 'name': 'Fixture'}]}]}
             elif method == 'session/prompt':
                 print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': 'fixture-session', 'update': {'sessionUpdate': 'agent_message_chunk', 'fixtureText': os.environ['FIXTURE_RESPONSE']}}}), flush=True)
-                if os.environ['OBS_FILE'].endswith('hold.jsonl'): continue
+                if first_prompt and os.environ['OBS_FILE'].endswith('hold.jsonl'):
+                    first_prompt = False
+                    held_prompt = request['id']
+                    continue
                 result = {'stopReason': 'end_turn'}
             else:
                 result = {}

@@ -481,7 +481,8 @@ struct SettingsView: View {
             securePermissions: securePermissions,
             diagnostics: diagnostics,
             onProviderPreferenceChanged: { [weak agentModeVM] providerID in
-                guard let agentModeVM else { return }
+                guard let agentModeVM,
+                      providerID != .antigravity || agentModeVM.providerBindingService.preferences.securePermissions == nil else { return }
                 agentModeVM.providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
             },
             claudeEffortLevelProvider: { [weak agentModeVM] in

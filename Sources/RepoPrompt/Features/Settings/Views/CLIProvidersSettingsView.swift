@@ -182,13 +182,10 @@ struct CLIProvidersSettingsView: View {
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            viewModel.refreshDirectCLIProviderConnectionState()
+        .task {
+            guard await viewModel.refreshDirectCLIProviderConnectionState() else { return }
             viewModel.refreshDevinModels()
-            Task {
-                await viewModel.loadCompatibleBackendState()
-                await viewModel.refreshClaudeCodeBinaryStatus()
-            }
+            viewModel.refreshSettingsCLIStatus()
         }
         .alert(isPresented: $showAlert) {
             if showCodexSignOutConfirmation {
@@ -2286,8 +2283,8 @@ struct CLIProvidersSettingsView: View {
                             Task {
                                 do {
                                     _ = try await AntigravityRuntimeManager.shared.install()
+                                    await viewModel.refreshDirectCLIProviderConnectionState(afterProviderChange: true)
                                     await MainActor.run {
-                                        viewModel.refreshDirectCLIProviderConnectionState()
                                         isLoadingAntigravity = false
                                         alertMessage = "Antigravity runtime installed. It will be authenticated when you start the first session."
                                         showAlert = true
@@ -2340,7 +2337,7 @@ struct CLIProvidersSettingsView: View {
                         .foregroundColor(.secondary)
                 }
 
-                if viewModel.isAntigravityRuntimeInstalled, AntigravityCLILocator.installedCommand() == nil {
+                if viewModel.isAntigravityRuntimeInstalled, !viewModel.isAntigravityCLIInstalled {
                     Text("Install and sign in with agy to also use Antigravity in Oracle and Built-in Chat.")
                         .font(.caption)
                         .foregroundColor(.secondary)

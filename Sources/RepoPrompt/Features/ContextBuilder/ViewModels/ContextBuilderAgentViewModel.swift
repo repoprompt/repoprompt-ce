@@ -710,7 +710,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     @Published private(set) var runModelRaw: String?
     @Published private(set) var codexDynamicModels: [CodexAppServerClient.RemoteModel] = []
     @Published private(set) var acpDynamicModelRevision: Int = 0
-    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .headless)
+    @Published private(set) var availableAgents: [AgentProviderKind] = AgentModelCatalog.selectableAgents(availability: .none, surface: .contextBuilder)
     @Published var selectedAgent: AgentProviderKind = .claudeCode {
         didSet {
             guard selectedAgent != oldValue else { return }
@@ -1020,7 +1020,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func modelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.options(
+            for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
+        )
     }
 
     func selectModel(rawModel: String) {
@@ -1247,7 +1249,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func defaultModelRaw(for agent: AgentProviderKind) -> String {
-        AgentModelCatalog.defaultModelRaw(for: agent, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.defaultModelRaw(
+            for: agent, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels, surface: .contextBuilder
+        )
     }
 
     private func normalizedSelection(agentRaw: String?, modelRaw: String?) -> AgentModelCatalog.NormalizedAgentSelection {
@@ -1256,7 +1260,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             modelRaw: modelRaw,
             availability: agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels,
-            surface: .headless
+            surface: .contextBuilder
         )
     }
 
@@ -1281,7 +1285,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func refreshAvailableAgents() {
-        availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .headless)
+        availableAgents = AgentModelCatalog.selectableAgents(availability: agentAvailabilityContext, surface: .contextBuilder)
     }
 
     private func isModelRawValidForSelectedAgent(_ rawModel: String) -> Bool {
@@ -1289,7 +1293,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             rawModel: rawModel,
             for: selectedAgent,
             availability: agentAvailabilityContext,
-            codexDynamicModels: codexDynamicModels
+            codexDynamicModels: codexDynamicModels,
+            surface: .contextBuilder
         )
     }
 
@@ -1751,11 +1756,16 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - Tab Close Cleanup
 
+    func hasActiveWork(forTabID tabID: UUID) -> Bool {
+        sessions[tabID]?.isBackgroundPlanGenerating == true
+            || runRegistry.records(tabID: tabID).contains { !$0.isTerminal }
+    }
+
     /// Called before compose tabs are closed. Cancels all running tasks for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {
         for tabID in tabIDs {
-            guard let session = sessions[tabID] else { continue }
+            guard PromptViewModel.permitsPostStashCleanup(tabID: tabID), let session = sessions[tabID] else { continue }
 
             debugLog("handleComposeTabsWillClose: cleaning up tab \(tabID)")
 
@@ -1769,9 +1779,18 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 session.backgroundPlanGenerationID = nil
                 session.backgroundPlanTask = nil
                 session.isBackgroundPlanGenerating = false
-                if let followUpSessionID = session.followUpOracleSessionID {
-                    await oracleViewModel?.cancelStreaming(in: followUpSessionID)
+                let cleanupOwnerIsCurrent: (@MainActor () -> Bool)? = if PromptViewModel.hasExactPostStashCleanup {
+                    { PromptViewModel.permitsPostStashCleanup(tabID: tabID) && self.sessions[tabID] === session }
+                } else {
+                    nil
                 }
+                if let followUpSessionID = session.followUpOracleSessionID {
+                    await oracleViewModel?.cancelAIResponse(
+                        in: followUpSessionID, skipPartialParseAndSave: cleanupOwnerIsCurrent != nil,
+                        cleanupOwnerIsCurrent: cleanupOwnerIsCurrent, preserveGlobalRetryTask: cleanupOwnerIsCurrent != nil
+                    )
+                }
+                guard cleanupOwnerIsCurrent?() != false else { continue }
                 session.followUpOracleSessionID = nil
             }
 
@@ -1981,6 +2000,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         #else
             await apiSettingsViewModel.validateCachedContextBuilderProvidersIfNeeded()
         #endif
+        if apiSettingsViewModel.isContextBuilderProviderValidationComplete {
+            try await apiSettingsViewModel.awaitInitialCLIAvailability()
+        }
         return try await ContextBuilderExecutionService.resolveAuthority(
             identity: identity, nestedTabContext: nestedTabContext, workspaceContext: workspaceContext,
             workspace: workspace, settingsManager: settingsManager, validationComplete: apiSettingsViewModel.isContextBuilderProviderValidationComplete, availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
@@ -2807,13 +2829,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 return .cancelled
             }
 
-            let modelString = record.modelRaw == AgentModel.defaultModel.rawValue ? nil : record.modelRaw
             let providerWorkspacePath = record.mcpConfiguration?.providerWorkspacePath
                 ?? record.workspaceContext?.providerWorkspacePath
                 ?? currentWorkspacePath
             let provider = providerFactory(
                 record.agentKind,
-                modelString,
+                record.providerModelOverride,
                 providerWorkspacePath,
                 record.modelParameterSelections
             )
@@ -5514,6 +5535,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             contextBuilderUIModelStrings: [primaryModelRaw] + profile.additionalOracleModelRaws,
             contextBuilderUIChatPreset: defaultChatPreset
         )
+        try await promptManager.apiSettingsViewModel?.awaitInitialCLIAvailability()
         let resolver = OracleExecutionResolver(promptViewModel: promptManager)
         let execution = try resolver.resolve(
             choice: .automatic,

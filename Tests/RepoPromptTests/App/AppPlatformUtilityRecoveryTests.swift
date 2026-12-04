@@ -9,6 +9,51 @@ import os
 import RepoPromptSecureStorage
 import XCTest
 
+final class AppDeepLinkOversightTests: XCTestCase {
+    private let a = "80000000-0000-4000-8000-00000000000A"
+    private let b = "80000000-0000-4000-8000-00000000000B"
+
+    func testAcceptsBothSchemesAndPreservesFirstSeenOrder() throws {
+        let link = "op=link:\(a):\(b)"
+        let unlink = "op=unlink:\(b):\(a)"
+        let observer = try XCTUnwrap(UUID(uuidString: a))
+        let target = try XCTUnwrap(UUID(uuidString: b))
+        let forward = AgentOversightDeepLinkOperation(action: .link, pair: .init(observer: observer, target: target))
+        let reverse = AgentOversightDeepLinkOperation(action: .unlink, pair: forward.pair.reverse)
+        XCTAssertEqual(try parse("?\(link)"), .route(.agentOversight([forward])))
+        let batch = try parse("?\(unlink)&\(link)")
+        XCTAssertEqual(batch, .route(.agentOversight([reverse, forward])))
+        XCTAssertEqual(try parse("?\(unlink)&\(link)&\(link.lowercased())", scheme: "repoprompt"), batch)
+        XCTAssertNotEqual(try parse("?\(link)&\(unlink)"), batch)
+    }
+
+    func testRejectsEntireInvalidBatchIncludingRawCountBeforeDeduplication() throws {
+        let link = "op=link:\(a):\(b)"
+        for query in [
+            "",
+            "?",
+            "?op",
+            "?op=",
+            "?\(link)&extra=1",
+            "?\(link)&op=",
+            "?op=link:bad:\(b)",
+            "?op=link:\(a)%00junk:\(b)",
+            "?op=link:\(a):\(b)%00junk",
+            "?op=unlink:\(a):\(a.lowercased())",
+            "?op=other:\(a):\(b)",
+            "?\(link)&op=unlink:\(a):\(b)",
+            "?" + Array(repeating: link, count: 26).joined(separator: "&")
+        ] {
+            XCTAssertEqual(try parse(query), .invalidOversightRoute, query)
+        }
+        XCTAssertEqual(try parse("?" + Array(repeating: link, count: 25).joined(separator: "&")), try parse("?\(link)"))
+    }
+
+    private func parse(_ query: String, scheme: String = "repoprompt-ce") throws -> AppDeepLinkURLParseResult {
+        try AppDeepLinkRoute.parse(url: XCTUnwrap(URL(string: "\(scheme)://agent/oversight\(query)")))
+    }
+}
+
 final class AppPlatformUtilityRecoveryTests: XCTestCase {
     @MainActor
     func testMissingAgentLinkTabDoesNotTouchAnyWindow() async {

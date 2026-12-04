@@ -1254,6 +1254,8 @@ final class AgentTranscriptRestorationLifecycleTests: XCTestCase {
                 fixture.viewModel.setAgentModeActive(true)
                 let activationGeneration = fixture.viewModel.test_sessionActivationGeneration
                 await fixture.gate.waitUntilEntered()
+                // Let the sidebar index resume join the original loader while it is still held.
+                await fixture.viewModel.test_waitForSessionListCacheRefresh()
                 let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
                 let loading = try XCTUnwrap(session.persistedLoadTask)
                 guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(

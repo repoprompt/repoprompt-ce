@@ -9,14 +9,16 @@ import XCTest
 
 @MainActor
 final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
-    func testInstalledAntigravityIsAvailableBeforeConnectionVerification() {
+    func testInstalledAntigravityIsAvailableBeforeConnectionVerification() async {
         let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
         var runtimeInstalled = true
         let settings = APISettingsViewModel(
             aiQueriesService: AIQueriesService(keyManager: keyManager),
             keyManager: keyManager,
             loadStoredDataOnInit: false,
-            antigravityRuntimeInstalledProvider: { runtimeInstalled }
+            antigravityRuntimeInstalledProvider: { runtimeInstalled },
+            antigravityCLIInstalledProvider: { false },
+            devinRuntimeInstalledProvider: { false }
         )
         defer { settings.prepareForWindowClose() }
 
@@ -25,10 +27,165 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         XCTAssertFalse(settings.directConnectedCLIProviders.contains(.antigravity))
 
         runtimeInstalled = false
-        settings.refreshDirectCLIProviderConnectionState()
+        await settings.refreshDirectCLIProviderConnectionState()
 
         XCTAssertEqual(settings.antigravitySetupStatus, .notInstalled)
         XCTAssertFalse(settings.agentModeAvailabilityContext.antigravityAvailable)
+    }
+
+    func testRestoringSavedAntigravityDiscoveryRequiresStandaloneCLI() async {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let model = "fixture-discovery-model"
+        _ = registry.updateDiscoveredModels(.init(
+            options: [.init(rawValue: model, displayName: model, description: nil, isDefault: true)],
+            currentModelRaw: model
+        ), for: .antigravity)
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        var standaloneInstalled = true
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { true },
+            antigravityCLIInstalledProvider: { standaloneInstalled },
+            devinRuntimeInstalledProvider: { false }
+        )
+        defer { settings.prepareForWindowClose() }
+
+        func restoredSelection() -> AgentModelCatalog.NormalizedAgentSelection? {
+            AutoRecommendationEngine.resolveContextBuilderSelection(
+                persistedAgentRaw: AgentProviderKind.antigravity.rawValue,
+                persistedModelRaw: model,
+                availability: settings.contextBuilderRestorationAvailabilityContext,
+                enabledRecommendationProviders: [.antigravity]
+            )
+        }
+
+        XCTAssertEqual(restoredSelection(), .init(agent: .antigravity, modelRaw: model))
+        XCTAssertTrue(settings.agentAvailability.antigravityCLIAvailable)
+        XCTAssertFalse(settings.modelRouterAvailabilityContext.antigravityAvailable)
+        XCTAssertFalse(settings.modelRouterAvailabilityContext.antigravityCLIAvailable)
+        standaloneInstalled = false
+        await settings.refreshDirectCLIProviderConnectionState()
+
+        XCTAssertNil(restoredSelection())
+        XCTAssertFalse(settings.agentAvailability.antigravityCLIAvailable)
+        XCTAssertTrue(settings.agentAvailability.antigravityAvailable)
+    }
+
+    func testStandaloneAvailabilityReadsOnlyProbeOnExplicitRefresh() async {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let raw = "fixture-availability-model"
+        _ = registry.updateDiscoveredModels(.init(
+            options: [.init(rawValue: raw, displayName: raw, description: nil, isDefault: true)],
+            currentModelRaw: raw
+        ), for: .antigravity)
+        let antigravity = AIModel.antigravityCustom(name: raw)
+        let devin = AIModel.devinCustom(name: "fixture-devin-model")
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        var standaloneInstalled = true
+        var probes = 0
+        var devinProbes = 0
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { true },
+            antigravityCLIInstalledProvider: {
+                probes += 1
+                return standaloneInstalled
+            },
+            devinRuntimeInstalledProvider: {
+                devinProbes += 1
+                return standaloneInstalled
+            }
+        )
+        let prompt = PromptViewModel(
+            fileManager: WorkspaceFilesViewModel(), apiSettingsViewModel: settings, windowID: -1932,
+            settingsManager: WindowSettingsManager(windowID: -1932), refreshAvailableModelsOnInit: false
+        )
+        defer {
+            prompt.cancelInitialModelRefreshForWindowClose()
+            settings.prepareForWindowClose()
+        }
+
+        let startupProbes = probes
+        let startupDevinProbes = devinProbes
+        standaloneInstalled = false
+        for _ in 0 ..< 10 {
+            XCTAssertTrue(settings.isAntigravityCLIInstalled)
+            XCTAssertTrue(settings.agentModeAvailabilityContext.devinAvailable)
+            XCTAssertTrue(prompt.mcpOracleIsProviderConfigured(for: antigravity))
+            XCTAssertTrue(prompt.mcpOracleIsProviderConfigured(for: devin))
+        }
+        XCTAssertEqual(probes, startupProbes)
+        XCTAssertEqual(devinProbes, startupDevinProbes)
+
+        await settings.refreshDirectCLIProviderConnectionState()
+        XCTAssertFalse(settings.isAntigravityCLIInstalled)
+        XCTAssertTrue(settings.agentModeAvailabilityContext.antigravityAvailable)
+        XCTAssertFalse(settings.agentModeAvailabilityContext.devinAvailable)
+        XCTAssertFalse(prompt.mcpOracleIsProviderConfigured(for: antigravity))
+        XCTAssertFalse(prompt.mcpOracleIsProviderConfigured(for: devin))
+        XCTAssertEqual(probes, startupProbes + 1)
+        XCTAssertEqual(devinProbes, startupDevinProbes + 1)
+
+        standaloneInstalled = true
+        await settings.refreshDirectCLIProviderConnectionState()
+        XCTAssertTrue(settings.isAntigravityCLIInstalled)
+        XCTAssertTrue(prompt.mcpOracleIsProviderConfigured(for: antigravity))
+        XCTAssertEqual(probes, startupProbes + 2)
+        XCTAssertEqual(devinProbes, startupDevinProbes + 2)
+
+        let cancelled = Task { await settings.refreshDirectCLIProviderConnectionState(afterProviderChange: true) }
+        cancelled.cancel()
+        let didRefreshAfterCancellation = await cancelled.value
+        XCTAssertFalse(didRefreshAfterCancellation)
+        settings.prepareForWindowClose()
+        let didRefreshAfterClose = await settings.refreshDirectCLIProviderConnectionState()
+        XCTAssertFalse(didRefreshAfterClose)
+        XCTAssertEqual(probes, startupProbes + 2)
+        XCTAssertEqual(devinProbes, startupDevinProbes + 2)
+    }
+
+    func testModelRefreshUpdatesStandaloneAndRuntimeAvailabilityTogether() async {
+        let registry = AgentModelCatalogRuntime.shared.acpRegistry
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let raw = "fixture-standalone-model"
+        _ = registry.updateDiscoveredModels(.init(
+            options: [.init(rawValue: raw, displayName: raw, description: nil, isDefault: true)],
+            currentModelRaw: raw
+        ), for: .antigravity)
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        var standaloneInstalled = false
+        let settings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false,
+            antigravityRuntimeInstalledProvider: { standaloneInstalled },
+            antigravityCLIInstalledProvider: { standaloneInstalled },
+            devinRuntimeInstalledProvider: { false }
+        )
+        defer { settings.prepareForWindowClose() }
+
+        standaloneInstalled = true
+        await settings.updateAvailableModels()
+        XCTAssertTrue(settings.isAntigravityCLIInstalled)
+        XCTAssertTrue(settings.agentAvailability.antigravityAvailable)
+        XCTAssertEqual(settings.antigravitySetupStatus, .installed)
+        XCTAssertTrue(settings.availableModels.contains(.antigravityCustom(name: raw)))
+
+        standaloneInstalled = false
+        await settings.updateAvailableModels()
+        XCTAssertFalse(settings.isAntigravityCLIInstalled)
+        XCTAssertFalse(settings.agentAvailability.antigravityAvailable)
+        XCTAssertEqual(settings.antigravitySetupStatus, .notInstalled)
+        XCTAssertFalse(settings.availableModels.contains { $0.providerType == .antigravity })
     }
 
     func testOperationIdentityRejectsWorkspaceAndInheritanceChanges() {

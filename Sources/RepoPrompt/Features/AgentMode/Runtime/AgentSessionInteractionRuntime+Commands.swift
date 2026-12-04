@@ -364,7 +364,7 @@ extension AgentSessionInteractionRuntime {
                     "response must be one of: \(mcpApprovalDecisionLabels(for: approval, session: session, includeAliases: false).joined(separator: ", "))."
                 )
             }
-            guard CodexAgentModeCoordinator.allowsApprovalDecision(decision, request: approval, session: session) else {
+            guard Self.allowsApprovalDecision(decision, request: approval, session: session) else {
                 throw MCPError.invalidParams(
                     "response must be one of: \(mcpApprovalDecisionLabels(for: approval, session: session, includeAliases: false).joined(separator: ", ")). No response was applied."
                 )

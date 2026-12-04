@@ -842,6 +842,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let childID = provisional.command.identity.sessionID
                     let child = provisional.command.writer.session
                     XCTAssertEqual(child.parentSessionID, fixture.sessionID)
+                    XCTAssertEqual(child.ownedSubagentOf, fixture.sessionID)
                     XCTAssertNotEqual(provisional.host.routeID, host.routeID)
                     XCTAssertThrowsError(try provisional.command.writer.admitCommand().get(), "Publishing a carrier cannot admit provider execution") {
                         XCTAssertEqual($0 as? AgentSessionRuntimeStore.CommandRejection, .restorationUnavailable)
@@ -881,6 +882,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         from: spawn, name: "Do not rename the existing tab", bindingEmptyTabID: emptyTab.id
                     )
                     do {
+                        XCTAssertNil(emptyAdmission.command.writer.session.ownedSubagentOf)
                         let bound = try await spawn.canonicalWorkspace()
                         XCTAssertEqual(bound.composeTabs.map(\.id), [visible.id, unparented.id, emptyTab.id])
                         let carrier = try XCTUnwrap(bound.composeTabs.last)
@@ -1456,6 +1458,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     XCTAssertFalse(wrapped.userMessage.contains("agent_manage list_sessions"))
                     let durableChild = try await fixture.service.loadAgentSession(id: launchedID, for: workspace)
                     XCTAssertEqual(durableChild?.parentSessionID, fixture.sessionID)
+                    XCTAssertEqual(durableChild?.ownedSubagentOf, fixture.sessionID)
                     let childRows = try XCTUnwrap(durableChild).workingSourceItems()
                     XCTAssertTrue(childRows.contains { $0.kind == .assistant && $0.text.contains(assistantText) }, "Missing durable child reply: \(childRows.map(\.text))")
                     XCTAssertTrue(childRows.contains { $0.kind == .user && $0.text.contains(followUp) })

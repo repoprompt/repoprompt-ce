@@ -7,6 +7,8 @@ import RepoPromptSettingsCore
 
 @MainActor
 final class ACPIntegratedAgentModeRunner {
+    private let antigravityPermission: (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding
+
     private enum PromptPhase { case setup, entered, providerDispatch }
 
     private enum TransientOperationResult {
@@ -86,6 +88,8 @@ final class ACPIntegratedAgentModeRunner {
     private var acpProviderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
     private var acpProviderInvocationByTrackerInvocationIDByTabID: [UUID: [UUID: UUID]] = [:]
     private var acpProviderPlaceholderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
+    private var qualifiedAntigravitySelfNoopIDsByTabID: [UUID: Set<UUID>] = [:]
+    private var accountedAntigravitySelfNoopRowIDsByTabID: [UUID: Set<UUID>] = [:]
 
     private func log(_ message: String, runID: UUID) {
         guard AgentRuntimeProviderService.enableDebugLogging else { return }
@@ -198,8 +202,13 @@ final class ACPIntegratedAgentModeRunner {
     init(
         hooks: AgentModeRunService.Hooks,
         terminalCommitBarrier: AgentRunTerminalCommitBarrier,
-        toolTrackingHooks: AgentToolTrackingHooks
+        toolTrackingHooks: AgentToolTrackingHooks,
+        antigravityPermission: @escaping (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding = { profile in
+            let level = profile.antigravityPermissionLevel(loadUserConfigured: { AntigravityAgentToolPreferences.permissionLevel() })
+            return .init(acpSessionModeID: level.rawValue, autoApproveAllACPToolPermissions: level == .yolo)
+        }
     ) {
+        self.antigravityPermission = antigravityPermission
         self.hooks = hooks
         self.terminalCommitBarrier = terminalCommitBarrier
         self.toolTrackingHooks = toolTrackingHooks
@@ -282,6 +291,12 @@ final class ACPIntegratedAgentModeRunner {
             }
         }
         let freshRunRequest = runRequest
+        let installAntigravityPermissionAuthority: (ACPAgentSessionController) -> Void = { controller in
+            guard runRequest.agentKind == .antigravity else { return }
+            let authority = origin.writer.scope.executableHost?.providerBindingService
+                .antigravityFullAccessAuthority(for: session.permissionProfile) ?? { false }
+            controller.updateAntigravityFullAccessAuthority(authority)
+        }
         let admitExistingController: (ExistingControllerProbe, ACPAgentSessionController?) async -> Bool = { [self] probe, controller in
             #if DEBUG
                 testAfterExistingControllerProbe?(probe)
@@ -349,6 +364,7 @@ final class ACPIntegratedAgentModeRunner {
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
                 guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return nil }
+                installAntigravityPermissionAuthority(existingController)
                 launchReusedSessionRun(
                     tabID: tabID,
                     session: session,
@@ -477,6 +493,7 @@ final class ACPIntegratedAgentModeRunner {
                                     await refuse()
                                     return nil
                                 }
+                                installAntigravityPermissionAuthority(controller)
                                 session.acpController = controller
                                 let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
                                 session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
@@ -785,9 +802,16 @@ final class ACPIntegratedAgentModeRunner {
         targetRunAttemptID: UUID?,
         targetController: ACPAgentSessionController,
         writeReceipt: ACPAgentSessionController.PromptWriteReceipt? = nil,
-        inputResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
+        inputResourcesAreCurrent validateCurrentInput: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil
     ) async -> Bool {
+        let inputResourcesAreCurrent: @MainActor () -> Bool = { [self] in
+            guard validateCurrentInput() else { return false }
+            guard runRequest.agentKind == .antigravity, let mode = runRequest.sessionModeID else { return true }
+            let current = antigravityPermission(session.permissionProfile)
+            return current.acpSessionModeID == mode
+                && current.autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
+        }
         guard inputResourcesAreCurrent() else { return false }
         guard session.operationAdmissionFailureMessage == nil else { return false }
         guard runRequest.agentKind == session.selectedAgent,
@@ -804,7 +828,7 @@ final class ACPIntegratedAgentModeRunner {
             log("active prompt preflight rejected selected=\(session.selectedAgent.rawValue) request=\(runRequest.agentKind.rawValue) state=\(session.runState.rawValue) runID=\(String(describing: session.runID)) targetRunID=\(String(describing: targetRunID)) attempt=\(String(describing: session.activeRunAttemptID)) targetAttempt=\(String(describing: targetRunAttemptID)) hasController=\(session.acpController != nil) controllerMatches=\(session.acpController === targetController)", runID: diagnosticRunID)
             return false
         }
-        guard await controller.isCompatibleWith(request: runRequest) else {
+        guard await controller.isCompatibleWith(request: runRequest, forActiveSteering: true) else {
             log("active prompt preflight rejected incompatible ACP request model=\(runRequest.modelString ?? "default") workspace=\(runRequest.workspacePath ?? "nil")", runID: runID)
             return false
         }
@@ -822,16 +846,19 @@ final class ACPIntegratedAgentModeRunner {
         // locks provider selection while a run is active, and reapplying Cursor/OpenCode
         // dynamic model aliases (notably Cursor `auto`) can fail before session/cancel.
 
-        setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
-        log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
-        do {
-            try await controller.interruptActivePromptForSteering()
-            log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
-        } catch {
-            let normalized = await controller.normalizeError(error)
-            let normalizedText = displayText(for: normalized)
-            log("active steering interrupt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
-            return false
+        let steersWithoutCancel = controller.steersWithoutCancellingPrompt
+        if !steersWithoutCancel {
+            setRunningStatus("Interrupting…", source: .transport, session: session, urgent: true)
+            log("active steering interrupt begin attempt=\(runAttemptID)", runID: runID)
+            do {
+                try await controller.interruptActivePromptForSteering()
+                log("active steering interrupt settled attempt=\(runAttemptID)", runID: runID)
+            } catch {
+                let normalized = await controller.normalizeError(error)
+                let normalizedText = displayText(for: normalized)
+                log("active steering interrupt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
+                return false
+            }
         }
 
         guard inputResourcesAreCurrent(), session.runState == .running,
@@ -928,7 +955,10 @@ final class ACPIntegratedAgentModeRunner {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
-            try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, writeReceipt: writeReceipt)
+            try await controller.prompt(
+                oracle?.decorating(outbound) ?? outbound, request: runRequest,
+                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel
+            )
             session.oracleBackgroundAwareness.accept(oracle)
             acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
@@ -1149,7 +1179,15 @@ final class ACPIntegratedAgentModeRunner {
                 await lease.providerInitializationStarted(provider: providerName)
                 guard await admitFresh(.bootstrapStarting) else { return .superseded }
                 log("bootstrap begin", runID: runID)
-                let bootstrap = try await controller.bootstrap()
+                let permitsLaunch: (@MainActor @Sendable () -> Bool)? = if runRequest.agentKind == .antigravity {
+                    { [self, session] in
+                        session.acpController === controller &&
+                            antigravityPermission(session.permissionProfile).autoApproveAllACPToolPermissions == runRequest.autoApproveAllToolPermissions
+                    }
+                } else {
+                    nil
+                }
+                let bootstrap = try await controller.bootstrap(permitsLaunch: permitsLaunch)
                 providerInitializationCompleted = true
                 await lease.providerInitializationCompleted(provider: providerName, outcome: "ready")
                 log("bootstrap completed sessionID=\(bootstrap.sessionID)", runID: runID)
@@ -1508,6 +1546,18 @@ final class ACPIntegratedAgentModeRunner {
             attachmentReservationID: attachmentReservationID, retainsController: retainsControllerOnRefusal,
             dedicatedNoteID: dedicatedNoteID
         ) else { return .superseded }
+        let antigravityPermissionAtDispatch: AgentProviderRuntimePermissionBinding? = runRequest.agentKind == .antigravity
+            && runRequest.sessionModeID != nil ? antigravityPermission(session.permissionProfile) : nil
+        let antigravityPermissionIsCurrent = { [self] in
+            antigravityPermissionAtDispatch.map { antigravityPermission(session.permissionProfile) == $0 } ?? true
+        }
+        if let permission = antigravityPermissionAtDispatch {
+            let mode = permission.acpSessionModeID ?? runRequest.sessionModeID
+            guard await controller.hasConfiguredAntigravityPermissionMode(mode, yolo: permission.autoApproveAllACPToolPermissions),
+                  antigravityPermissionIsCurrent(), receipt.disposition(for: session) == .current,
+                  isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID), session.acpController === controller
+            else { return .cancelled }
+        }
         log("prompt turn begin", runID: runID)
         setRunningStatus("Thinking…", source: .transport, session: session, urgent: true)
         var carry = AgentSelfCompactParkedPrefix.prepare(initialMessageForRun, session: session) {
@@ -1582,7 +1632,9 @@ final class ACPIntegratedAgentModeRunner {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return .cancelled
             }
-            guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false else {
+            guard disposition == .current, providerLaunchInput?.isCurrent(for: session) != false,
+                  antigravityPermissionIsCurrent()
+            else {
                 hooks.providerInput.recordAgentSessionLinkPhysicalDispatchNotAttempted(session, oversightDispatch)
                 return retainsControllerOnRefusal ? .cancelledBeforeSend : .cancelled
             }
@@ -1633,9 +1685,13 @@ final class ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
-            try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            do {
+                try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+            } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
+            }
+            // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
-            // A non-throwing `controller.prompt` return is ACP's acceptance signal.
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
             acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
             let identity = await controller.currentProviderSessionIdentity()
@@ -1671,6 +1727,9 @@ final class ACPIntegratedAgentModeRunner {
             let normalizedText = displayText(for: normalizedError)
             log("controller.prompt failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
             let outcome = await consumeTask.value
+            if error is ACPAgentSessionController.SupersededPromptFailure {
+                return await retainingPreservedSession(outcome, controller: controller, agentKind: runRequest.agentKind)
+            }
             return await retainingPreservedSession(
                 .failed(errorText: promptFailureErrorText(outcome: outcome, fallback: normalizedText)),
                 controller: controller, agentKind: runRequest.agentKind
@@ -1934,7 +1993,7 @@ final class ACPIntegratedAgentModeRunner {
         runAttemptID: UUID,
         controller: ACPAgentSessionController,
         runRequest: ACPRunRequest,
-        admission: @escaping @MainActor () -> Bool
+        admission: @escaping @MainActor @Sendable () -> Bool
     ) async throws -> Bool {
         try await Self.performConfigurationSequenceIfCurrent(
             isCurrent: admission,
@@ -1956,15 +2015,29 @@ final class ACPIntegratedAgentModeRunner {
                     try report.validateNoSkippedSelections()
                 },
                 {
+                    guard runRequest.agentKind != .antigravity else { return }
                     await controller.setAutoApproveAllToolPermissions(
                         runRequest.autoApproveAllToolPermissions
                     )
                 },
                 { [self] in
-                    try await applyRequestedSessionModeIfNeeded(
-                        runRequest.sessionModeID,
-                        controller: controller
-                    )
+                    if runRequest.agentKind == .antigravity, let capturedMode = runRequest.sessionModeID {
+                        let profile = session.permissionProfile
+                        let permission = antigravityPermission(profile)
+                        let mode = permission.acpSessionModeID ?? capturedMode
+                        let yolo = permission.autoApproveAllACPToolPermissions
+                        let isCurrent: @MainActor @Sendable () -> Bool = { [self] in
+                            admission() && session.permissionProfile == profile && antigravityPermission(profile) == permission
+                        }
+                        try await controller.applyAntigravityPermissionMode(
+                            mode, yolo: yolo, allowPrivilegeIncrease: false, isCurrent: isCurrent
+                        )
+                        guard isCurrent(), await controller.hasConfiguredAntigravityPermissionMode(mode, yolo: yolo), isCurrent() else {
+                            throw ConfigurationInterrupted()
+                        }
+                    } else {
+                        try await applyRequestedSessionModeIfNeeded(runRequest.sessionModeID, controller: controller)
+                    }
                 }
             ]
         )
@@ -2557,7 +2630,7 @@ final class ACPIntegratedAgentModeRunner {
             allowNameOnlyFallback: true
         ) {
             var updated = session.items[index]
-            let hadResult = hasNonEmptyPayload(updated.toolResultJSON)
+            let previousResult = updated.toolResultJSON
             updated.kind = .toolResult
             if let existingInvocationID = updated.toolInvocationID,
                existingInvocationID != resolvedInvocationID
@@ -2578,14 +2651,9 @@ final class ACPIntegratedAgentModeRunner {
                 updated.toolIsError = isError
                 updated.text = payload
             }
-            if !hadResult, hasNonEmptyPayload(resultJSON) {
-                toolTrackingHooks.addToolOutputTokens(resultJSON, session)
-            }
+            accountToolOutput(resultJSON, item: updated, previousResult: previousResult, source: .tracker, session: session)
             session.replaceItem(at: index, with: updated)
         } else {
-            if hasNonEmptyPayload(resultJSON) {
-                toolTrackingHooks.addToolOutputTokens(resultJSON, session)
-            }
             var toolResultItem = AgentChatItem.toolResult(
                 name: storedToolName,
                 invocationID: resolvedInvocationID,
@@ -2594,6 +2662,7 @@ final class ACPIntegratedAgentModeRunner {
                 sequenceIndex: session.nextSequenceIndex
             )
             toolResultItem.toolArgsJSON = argsJSON
+            accountToolOutput(resultJSON, item: toolResultItem, previousResult: nil, source: .tracker, session: session)
             session.appendItem(toolResultItem)
         }
         toolTrackingHooks.requestUIRefresh(session, false)
@@ -2673,6 +2742,21 @@ final class ACPIntegratedAgentModeRunner {
                 return index
             }
         }
+        let isAntigravitySelfNoop = session.selectedAgent == .antigravity && storedToolName == MCPWindowToolName.selfNoop
+        let qualifiedSelfNoopIDs = qualifiedAntigravitySelfNoopIDsByTabID[session.tabID] ?? []
+        // Exact IDs can still update their own row. Cross-source guesses require
+        // the provider's original RepoPrompt scope, even for sparse results.
+        if isAntigravitySelfNoop, source == .provider, invocationID.map(qualifiedSelfNoopIDs.contains) != true {
+            MCPToolObserverAttributionContext.record(correlationPath: "none", scannedItemCount: inspectedItemCount)
+            return nil
+        }
+        func canPair(_ item: AgentChatItem) -> Bool {
+            if isAntigravitySelfNoop, source == .tracker, item.toolInvocationID.map(qualifiedSelfNoopIDs.contains) != true {
+                return false
+            }
+            return canPairObservation(item, source: source, tabID: session.tabID)
+        }
+
         let signature = toolInvocationSignature(toolName: storedToolName, argsJSON: argsJSON)
         if argsJSON != nil {
             // Lifecycle state cannot override FIFO: a delayed start can belong
@@ -2682,7 +2766,7 @@ final class ACPIntegratedAgentModeRunner {
                 session: session,
                 where: {
                     ($0.kind == .toolCall || $0.kind == .toolResult)
-                        && self.canPairObservation($0, source: source, tabID: session.tabID)
+                        && canPair($0)
                         && self.toolInvocationSignature(toolName: $0.toolName, argsJSON: $0.toolArgsJSON) == signature
                 }
             )
@@ -2696,8 +2780,12 @@ final class ACPIntegratedAgentModeRunner {
                 return index
             }
         }
+        // Antigravity attaches a summary to the ACP self_noop update but omits
+        // it from the MCP call. Treat it as empty only for cross-source pairing.
+        let providerHasSummary = isAntigravitySelfNoop && source == .provider && isToolSummaryOnly(argsJSON)
+        let trackerHasEmptyArgs = isAntigravitySelfNoop && source == .tracker && isPlaceholderToolArgs(argsJSON)
         if (source == .provider && isPlaceholderToolArgs(argsJSON))
-            || source == .tracker
+            || providerHasSummary || source == .tracker
         {
             // Either observation may arrive after the other source's terminal row.
             // Missing inputs cannot identify a signature; pair oldest unpaired
@@ -2705,9 +2793,13 @@ final class ACPIntegratedAgentModeRunner {
             let normalizedToolName = AgentTabSession.normalizedToolCorrelationName(storedToolName)
             let candidates = session.activeTurnToolItemIndices(where: {
                 ($0.kind == .toolCall || $0.kind == .toolResult)
-                    && (source == .provider || self.isPlaceholderToolArgs($0.toolArgsJSON))
-                    && self.canPairObservation($0, source: source, tabID: session.tabID)
                     && AgentTabSession.normalizedToolCorrelationName($0.toolName) == normalizedToolName
+                    && canPair($0)
+                    && (
+                        source == .provider && !providerHasSummary
+                            || self.isPlaceholderToolArgs($0.toolArgsJSON)
+                            || (trackerHasEmptyArgs && self.isToolSummaryOnly($0.toolArgsJSON))
+                    )
             })
             inspectedItemCount += candidates.scannedItemCount
             if let index = candidates.indices.first {
@@ -2720,7 +2812,7 @@ final class ACPIntegratedAgentModeRunner {
             let normalizedToolName = AgentTabSession.normalizedToolCorrelationName(storedToolName)
             let fallback = session.activeTurnToolItemIndices(where: {
                 $0.kind == .toolCall
-                    && self.canPairObservation($0, source: source, tabID: session.tabID)
+                    && canPair($0)
                     && AgentTabSession.normalizedToolCorrelationName($0.toolName) == normalizedToolName
             })
             inspectedItemCount += fallback.scannedItemCount
@@ -2819,6 +2911,8 @@ final class ACPIntegratedAgentModeRunner {
     private func resetACPToolCorrelation(for tabID: UUID) {
         acpProviderInvocationByTrackerInvocationIDByTabID[tabID] = nil
         acpProviderPlaceholderInvocationIDsByTabID[tabID] = nil
+        qualifiedAntigravitySelfNoopIDsByTabID[tabID] = nil
+        accountedAntigravitySelfNoopRowIDsByTabID[tabID] = nil
         acpTrackerInvocationIDsByTabID[tabID] = nil
         acpProviderInvocationIDsByTabID[tabID] = nil
     }
@@ -2834,8 +2928,45 @@ final class ACPIntegratedAgentModeRunner {
         payload?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
     }
 
+    private func accountToolOutput(
+        _ payload: String, item: AgentChatItem, previousResult: String?, source: ToolObservationSource, session: AgentTabSession
+    ) {
+        guard hasNonEmptyPayload(payload) else { return }
+        if session.selectedAgent == .antigravity, item.toolName == MCPWindowToolName.selfNoop {
+            // Pairing can change the invocation ID or store lifecycle JSON before a real result.
+            if source == .provider, AgentToolResultPayloadRetention.isProviderLifecycleOnly(payload) { return }
+            guard accountedAntigravitySelfNoopRowIDsByTabID[session.tabID, default: []].insert(item.id).inserted else { return }
+        } else {
+            guard !hasNonEmptyPayload(previousResult) else { return }
+        }
+        toolTrackingHooks.addToolOutputTokens(payload, session)
+    }
+
     private func hasAccountableToolPayload(_ payload: String?) -> Bool {
         hasNonEmptyPayload(payload) && !isPlaceholderToolArgs(payload)
+    }
+
+    private func normalizedProviderToolName(_ name: String, session: AgentTabSession) -> String {
+        let server = RepoPromptMCPServerConfiguration.defaultServerName
+        let tool = MCPWindowToolName.selfNoop
+        // Antigravity uses single underscores on the wire; keep the server qualification for pairing.
+        guard session.selectedAgent == .antigravity, name == "mcp_\(server)_\(tool)" else { return name }
+        return "mcp__\(server)__\(tool)"
+    }
+
+    private func recordQualifiedAntigravitySelfNoop(
+        _ invocationID: UUID?, toolName: String, storedToolName: String, session: AgentTabSession
+    ) {
+        // Rows store the canonical name, so preserve the ACP server qualification by invocation.
+        guard session.selectedAgent == .antigravity, storedToolName == MCPWindowToolName.selfNoop,
+              MCPIntegrationHelper.isRepoPromptToolNameWithServerPrefix(toolName), let invocationID else { return }
+        qualifiedAntigravitySelfNoopIDsByTabID[session.tabID, default: []].insert(invocationID)
+    }
+
+    private func isToolSummaryOnly(_ payload: String?) -> Bool {
+        guard let payload,
+              let args = (try? JSONSerialization.jsonObject(with: Data(payload.utf8))) as? [String: Any] else { return false }
+        return args.count == 1 && args["toolSummary"] is String
     }
 
     private func isPlaceholderToolArgs(_ payload: String?) -> Bool {
@@ -3015,8 +3146,9 @@ final class ACPIntegratedAgentModeRunner {
         // RepoPrompt tool cards here so AgentModeViewModel can remain provider-neutral.
         switch event {
         case let .toolCall(call):
-            guard AgentToolTrackingSupport.isRepoPromptTool(call.toolName) else { return false }
-            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(call.toolName) else { return true }
+            let toolName = normalizedProviderToolName(call.toolName, session: session)
+            guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return false }
+            guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return true }
             #if DEBUG
                 if MCPIntegrationHelper.normalizedRepoPromptToolName(call.toolName) == "agent_run" {
                     print("[ACPAgentRunToolTracking] ACP provider tool_call session=\(session.activeAgentSessionID?.uuidString ?? "nil") invocation=\(call.invocationID?.uuidString ?? "nil") tool=\(call.toolName) argsChars=\(call.argsJSON?.count ?? 0) itemCountBefore=\(session.items.count)")
@@ -3025,7 +3157,8 @@ final class ACPIntegratedAgentModeRunner {
             toolTrackingHooks.flushPendingAssistantDelta(session)
             toolTrackingHooks.endActiveAssistantSegment(session)
             toolTrackingHooks.endActiveReasoningSegment(session)
-            let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(call.toolName) ?? call.toolName
+            let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
+            recordQualifiedAntigravitySelfNoop(call.invocationID, toolName: toolName, storedToolName: storedToolName, session: session)
             if let id = call.invocationID { acpProviderInvocationIDsByTabID[session.tabID, default: []].insert(id) }
             if let index = correlatedToolItemIndex(
                 in: session,
@@ -3078,7 +3211,8 @@ final class ACPIntegratedAgentModeRunner {
             let knownToolName = result.invocationID.flatMap { id in
                 session.indexedToolItemIndices(invocationID: id).last.flatMap { session.items[$0].toolName }
             }
-            let toolName = AgentToolTrackingSupport.isRepoPromptTool(result.toolName) ? result.toolName : (knownToolName ?? result.toolName)
+            let providerToolName = normalizedProviderToolName(result.toolName, session: session)
+            let toolName = AgentToolTrackingSupport.isRepoPromptTool(providerToolName) ? providerToolName : (knownToolName ?? providerToolName)
             guard AgentToolTrackingSupport.isRepoPromptTool(toolName) else { return false }
             guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { return true }
             if let id = result.invocationID { acpProviderInvocationIDsByTabID[session.tabID, default: []].insert(id) }
@@ -3092,6 +3226,7 @@ final class ACPIntegratedAgentModeRunner {
             toolTrackingHooks.endActiveReasoningSegment(session)
             removeProviderPlaceholderInvocation(result.invocationID, tabID: session.tabID)
             let storedToolName = MCPIntegrationHelper.canonicalRepoPromptToolName(toolName) ?? toolName
+            recordQualifiedAntigravitySelfNoop(result.invocationID, toolName: providerToolName, storedToolName: storedToolName, session: session)
             if let index = correlatedToolItemIndex(
                 in: session,
                 storedToolName: storedToolName,
@@ -3101,7 +3236,7 @@ final class ACPIntegratedAgentModeRunner {
                 allowNameOnlyFallback: true
             ) {
                 var updated = session.items[index]
-                let hadResult = hasNonEmptyPayload(updated.toolResultJSON)
+                let previousResult = updated.toolResultJSON
                 updated.kind = .toolResult
                 updated.toolName = storedToolName
                 if let trackerID = updated.toolInvocationID, let providerID = result.invocationID, trackerID != providerID {
@@ -3124,14 +3259,9 @@ final class ACPIntegratedAgentModeRunner {
                     updated.text = payload
                 }
                 if result.isError == true { updated.toolIsError = true }
-                if !hadResult, hasNonEmptyPayload(result.resultJSON) {
-                    toolTrackingHooks.addToolOutputTokens(result.resultJSON, session)
-                }
+                accountToolOutput(result.resultJSON, item: updated, previousResult: previousResult, source: .provider, session: session)
                 session.replaceItem(at: index, with: updated)
             } else {
-                if hasNonEmptyPayload(result.resultJSON) {
-                    toolTrackingHooks.addToolOutputTokens(result.resultJSON, session)
-                }
                 var toolResultItem = AgentChatItem.toolResult(
                     name: storedToolName,
                     invocationID: result.invocationID,
@@ -3140,6 +3270,7 @@ final class ACPIntegratedAgentModeRunner {
                     sequenceIndex: session.nextSequenceIndex
                 )
                 toolResultItem.toolArgsJSON = result.argsJSON
+                accountToolOutput(result.resultJSON, item: toolResultItem, previousResult: nil, source: .provider, session: session)
                 session.appendItem(toolResultItem)
             }
             toolTrackingHooks.requestUIRefresh(session, false)

@@ -791,7 +791,7 @@ private enum AppSettingsMCPRegistry {
             group: "context_builder",
             description: "CLI agent used by the Context Builder MCP tool. Reads may return a saved ID outside allowed_values, which lists accepted writes.",
             allowedValues: AgentProviderKind.allCases
-                .filter { AgentModelCatalog.AgentSelectionSurface.headless.allows($0) }
+                .filter { AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows($0) }
                 .map(\.rawValue),
             read: { store in
                 let profile = store.globalAgentModelsProfile()
@@ -807,7 +807,7 @@ private enum AppSettingsMCPRegistry {
                 profile.contextBuilderAgentRaw = kind.rawValue
                 if profile.contextBuilderModelsByAgent?[kind.rawValue] == nil {
                     profile = profile.replacingContextBuilderModel(
-                        AgentModelCatalog.defaultModelRaw(for: kind),
+                        AgentModelCatalog.defaultModelRaw(for: kind, surface: .contextBuilder),
                         for: kind.rawValue
                     )
                 }
@@ -828,7 +828,9 @@ private enum AppSettingsMCPRegistry {
             write: { store, value in
                 var profile = store.globalAgentModelsProfile()
                 let agent = contextBuilderAgent(in: profile)
-                let modelRaw = try optionalString(from: value)
+                let modelRaw = try optionalString(from: value).map {
+                    AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw($0, for: agent)
+                }
                 if modelRaw != nil, profile.contextBuilderAgentRaw != agent.rawValue {
                     // Runtime resolution needs a usable agent as well as the model.
                     profile.contextBuilderAgentRaw = agent.rawValue
@@ -1712,7 +1714,7 @@ private enum AppSettingsMCPRegistry {
     private static func contextBuilderAgent(in profile: AgentModelsSettingsProfile) -> AgentProviderKind {
         guard let raw = profile.contextBuilderAgentRaw,
               let agent = AgentProviderKind(rawValue: raw),
-              AgentModelCatalog.AgentSelectionSurface.headless.allows(agent)
+              AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows(agent)
         else { return .claudeCode }
         return agent
     }
@@ -1733,7 +1735,7 @@ private enum AppSettingsMCPRegistry {
         } else {
             request.availability
         }
-        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .headless)
+        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .contextBuilder)
         let filteredAgents: [AgentModelCatalog.DiscoveryAgent] = if let agentFilter = request.agentFilter {
             discoveryAgents.filter { $0.agent == agentFilter && $0.available }
         } else {

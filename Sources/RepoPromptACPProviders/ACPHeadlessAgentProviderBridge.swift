@@ -145,7 +145,8 @@ package final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
                 _ = try await controller.bootstrap()
                 try await beforePrompt(controller, request)
                 try Task.checkCancellation()
-                try await controller.prompt(message, request: request)
+                let maximumTextBytes = provider.providerID == .antigravity ? AntigravityACPAgentProvider.maximumPromptTextBytes : nil
+                try await controller.prompt(message, request: request, maximumTextBytes: maximumTextBytes)
                 await controller.shutdown()
                 let terminalError = await forwardTask.value
                 try Task.checkCancellation()
@@ -162,6 +163,8 @@ package final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
             }
         } catch is CancellationError {
             continuation.finish(throwing: CancellationError())
+        } catch is ACPAgentSessionController.PromptTextBudgetExceeded {
+            continuation.finish(throwing: AIProviderError.invalidConfiguration(detail: "Antigravity prompt exceeds 192,000 UTF-8 bytes."))
         } catch {
             continuation.finish(throwing: provider.normalizeError(error))
         }

@@ -789,6 +789,20 @@ final class ClaudeIntegratedAgentModeRunner {
                     )
                 }
             case let .approvalRequest(request):
+                if case let .claudeControl(receipt) = request.requestID, let controller = session.claudeController {
+                    let isCurrent: @MainActor @Sendable () -> Bool = {
+                        !Task.isCancelled && session.claudeController === controller && session.runID == runID
+                            && session.activeRunAttemptID == runAttemptID
+                            && session.isCurrentRunAttemptForCurrentBinding(ingressOwner)
+                    }
+                    if await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { appliedMode in
+                        guard isCurrent() else { return .stale }
+                        return claudeCoordinator.claudeToolPermissionAdmission(for: session, appliedMode: appliedMode)
+                    }) {
+                        continue eventLoop
+                    }
+                    guard isCurrent() else { continue eventLoop }
+                }
                 if let ownership = session.activeRunOwnership, ownership.attemptID == runAttemptID {
                     session.recordRunProgress(ownership: ownership, kind: .interaction, stage: .waitingForInteraction)
                 }

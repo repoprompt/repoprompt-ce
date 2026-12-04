@@ -12,6 +12,50 @@
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
 
         @MainActor
+        func testProviderSwitchGeometryClearsPillsAndComposerWithoutMovingPills() {
+            let single = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 45, composerOnlyInset: 45, composerOnlyClearance: 65, statusPillHeight: 28
+            )
+            let multi = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 69, composerOnlyInset: 61, composerOnlyClearance: 81, statusPillHeight: 42
+            )
+            let expanded = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 28
+            )
+            XCTAssertEqual(single.bannerGap, 65)
+            XCTAssertEqual(single.effectiveComposerInset, 113)
+            XCTAssertEqual(single.effectiveTranscriptClearance, 133)
+            XCTAssertEqual(multi.bannerGap, 95)
+            XCTAssertEqual(multi.effectiveComposerInset, 143)
+            XCTAssertEqual(multi.effectiveTranscriptClearance, 163)
+            XCTAssertEqual(expanded.bannerGap, 141)
+            XCTAssertEqual(single.statusPillBottomPadding, 125)
+            XCTAssertEqual(multi.statusPillBottomPadding, 141)
+            for geometry in [single, multi, expanded] {
+                let barAndFooterHeight: CGFloat = 88
+                XCTAssertGreaterThanOrEqual(barAndFooterHeight + geometry.bannerGap, geometry.statusPillBottomPadding + geometry.statusPillHeight)
+                XCTAssertGreaterThanOrEqual(geometry.bannerGap, geometry.rawOverflow)
+            }
+        }
+
+        @MainActor
+        func testProviderSwitchGeometryHiddenBannerResetsToComposerOnlyValues() {
+            let hidden = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 42
+            )
+            XCTAssertFalse(hidden.hasBanner)
+            XCTAssertEqual(hidden.bannerGap, 0)
+            XCTAssertEqual(hidden.effectiveComposerInset, 109)
+            XCTAssertEqual(hidden.effectiveTranscriptClearance, 129)
+            let invalid = AgentProviderSwitchComposerGeometry(
+                bannerHeight: .infinity, rawOverflow: -.infinity, composerOnlyInset: .nan, composerOnlyClearance: 10, statusPillHeight: .nan
+            )
+            XCTAssertFalse(invalid.hasBanner)
+            XCTAssertEqual(invalid.effectiveComposerInset, 0)
+            XCTAssertEqual(invalid.effectiveTranscriptClearance, 10)
+        }
+
+        @MainActor
         func testTokenEstimateOmitsWindowForCatalogAndAssumedBudgets() {
             for window in [1_050_000, nil] as [Int?] {
                 let budget = Handover.Budget(catalogWindow: window, instructions: ["abcd"], composedInput: "", isPreview: true)

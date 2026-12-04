@@ -13,12 +13,13 @@ enum AgentOperationEligibility: Equatable {
 
     enum AgentOperation {
         case contextBuilder
+        case headlessExplore
         case subAgent
 
         func supports(_ provider: AgentProviderKind) -> Bool {
             switch self {
-            case .contextBuilder: provider != .antigravity
-            case .subAgent: true
+            case .headlessExplore: provider != .antigravity
+            case .contextBuilder, .subAgent: true
             }
         }
 

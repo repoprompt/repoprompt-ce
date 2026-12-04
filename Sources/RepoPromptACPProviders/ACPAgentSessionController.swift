@@ -19,6 +19,15 @@ package actor ACPAgentSessionController {
         }
 
         private let written = OSAllocatedUnfairLock(initialState: false)
+        private let writeAttempted = OSAllocatedUnfairLock(initialState: false)
+
+        package var mayHaveBeenWritten: Bool {
+            wasWritten || writeAttempted.withLock { $0 }
+        }
+
+        fileprivate func noteWriteAttempted() {
+            writeAttempted.withLock { $0 = true }
+        }
 
         package var wasWritten: Bool {
             written.withLock { $0 }
@@ -386,6 +395,10 @@ package actor ACPAgentSessionController {
     private var recentDevinToolCalls: [String: [String: Any]] = [:]
     private var recentDevinToolCallIDs: [String] = []
     private var activePromptTurnID: UUID?
+    private var activePromptRequestKey: String?
+    private var supersededPromptTurnID: UUID?
+    private var supersededPromptRequestKey: String?
+    private var retiredPromptRequestKeys: Set<String> = []
     private var activePromptOpenCodeStderrError: String?
     #if DEBUG
         private var activePromptSessionUpdateCounts: [String: Int] = [:]
@@ -420,6 +433,9 @@ package actor ACPAgentSessionController {
     private var suppressSessionLoadReplayUpdates = false
     private var fallbackResumeSessionIDForPromptClearing: String?
     private var autoApproveAllToolPermissions: Bool
+    private let antigravityFullAccessAuthority = OSAllocatedUnfairLock<(@Sendable () -> Bool)?>(initialState: nil)
+    private var antigravityPermissionChange: (id: UUID, modeID: String, yoloMayBeActive: Bool)?
+    private var configuredAntigravityPermissionModeID: String?
     private var expectedMCPRunID: UUID?
     private var registeredExpectedAgentPID: pid_t?
     #if DEBUG
@@ -544,7 +560,7 @@ package actor ACPAgentSessionController {
         }
     }
 
-    package func isCompatibleWith(request: ACPRunRequest) -> Bool {
+    package func isCompatibleWith(request: ACPRunRequest, forActiveSteering: Bool = false) -> Bool {
         guard let providerID = request.agentKind.acpProviderID,
               provider.providerID == providerID,
               normalizedWorkspacePath(runRequest.workspacePath) == normalizedWorkspacePath(request.workspacePath)
@@ -564,6 +580,12 @@ package actor ACPAgentSessionController {
             : request.launchPermissionMode
         guard launchedPermissionMode == requestedPermissionMode else {
             return false
+        }
+        if provider.providerID == .antigravity {
+            if forActiveSteering {
+                return hasConfiguredAntigravityPermissionMode(request.sessionModeID, yolo: request.autoApproveAllToolPermissions)
+            }
+            return runRequest.autoApproveAllToolPermissions == request.autoApproveAllToolPermissions
         }
         if provider.providerID == .grokBuild {
             // Grok full access is a launch flag and "default" sends no model RPC, so a live
@@ -608,8 +630,122 @@ package actor ACPAgentSessionController {
         return host
     }
 
-    package func setAutoApproveAllToolPermissions(_ enabled: Bool) {
+    private var antigravityLaunchedWithYolo: Bool {
+        provider.providerID == .antigravity && launchConfiguration.arguments.contains(AntigravityACPAgentProvider.yoloLaunchArgument)
+    }
+
+    package nonisolated func updateAntigravityFullAccessAuthority(
+        _ permitsFullAccess: @escaping @Sendable () -> Bool, allowPrivilegeIncrease: Bool = true
+    ) {
+        antigravityFullAccessAuthority.withLock { authority in
+            if allowPrivilegeIncrease || authority?() == true {
+                authority = permitsFullAccess
+            } else {
+                authority = { false }
+            }
+        }
+    }
+
+    private var antigravityFullAccessIsCurrent: Bool {
+        antigravityFullAccessAuthority.withLock { $0?() ?? true }
+    }
+
+    private var antigravityPromptRequiresFullAccess: Bool {
+        antigravityLaunchedWithYolo
+            || autoApproveAllToolPermissions
+            || configuredAntigravityPermissionModeID == "yolo"
+            || sessionModeSnapshot?.currentValue.caseInsensitiveCompare("yolo") == .orderedSame
+            || antigravityPermissionChange?.yoloMayBeActive == true
+    }
+
+    package func hasConfiguredAntigravityPermissionMode(_ modeID: String?, yolo: Bool) -> Bool {
+        hasLiveProviderSession && antigravityPermissionChange == nil
+            && configuredAntigravityPermissionModeID == modeID
+            && autoApproveAllToolPermissions == yolo
+            && (yolo ? antigravityFullAccessIsCurrent : !antigravityLaunchedWithYolo)
+    }
+
+    package func applyAntigravityPermissionMode(
+        _ modeID: String,
+        yolo: Bool,
+        allowPrivilegeIncrease: Bool = true,
+        isCurrent: (@MainActor @Sendable () -> Bool)? = nil
+    ) async throws {
+        guard provider.providerID == .antigravity, await isCurrent?() != false,
+              !yolo || antigravityFullAccessIsCurrent,
+              state != .closing, state != .closed, state != .failed else { return }
+        try Task.checkCancellation()
+        let previousMode = configuredAntigravityPermissionModeID ?? runRequest.sessionModeID
+        if !allowPrivilegeIncrease {
+            if yolo, !autoApproveAllToolPermissions { return }
+            if modeID == "auto_edit", previousMode != "auto_edit", previousMode != "yolo",
+               !autoApproveAllToolPermissions, !antigravityLaunchedWithYolo { return }
+        }
+        // Startup and the live observer may both apply the same current mode as ACP opens.
+        let changeID = if let pending = antigravityPermissionChange, pending.modeID == modeID,
+                          autoApproveAllToolPermissions == yolo
+        {
+            pending.id
+        } else {
+            UUID()
+        }
+        // A superseded upgrade can still reach the provider before the next mode is verified.
+        let yoloMayBeActive = yolo || antigravityPermissionChange?.yoloMayBeActive == true
+        antigravityPermissionChange = (changeID, modeID, yoloMayBeActive)
+        setAutoApproveAllToolPermissions(yolo, resolvingPending: yolo)
+        if !yolo, antigravityLaunchedWithYolo {
+            // A mode RPC cannot remove an approval bypass baked into the process argv.
+            await shutdown()
+            return
+        }
+        // Before the session opens, the runner will apply the latest complete permission mode.
+        guard hasLiveProviderSession else { return }
+        do {
+            try await configurationMutationMutex.withLock { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await applyAntigravityPermissionModeSerialized(modeID, yolo: yolo, changeID: changeID, isCurrent: isCurrent)
+            }
+        } catch {
+            guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID else { return }
+            // An unconfirmed restrictive mode may leave the previous native permissions active.
+            if !yolo { await shutdown() }
+            throw error
+        }
+    }
+
+    private func applyAntigravityPermissionModeSerialized(
+        _ modeID: String, yolo: Bool, changeID: UUID, isCurrent: (@MainActor @Sendable () -> Bool)?
+    ) async throws {
+        guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID,
+              !yolo || antigravityFullAccessIsCurrent else { return }
+        try Task.checkCancellation()
+        if modeID == "default", sessionModeSnapshot == nil,
+           let configuredAntigravityPermissionModeID, configuredAntigravityPermissionModeID != "default"
+        {
+            throw ControllerError.requestFailed("Antigravity no longer advertises the permission mode selector.")
+        }
+        do {
+            try await setSessionModeSerialized(modeID)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard yolo, hasLiveProviderSession else { throw error }
+            // Explicit Full Access can still answer one-time permission requests without a native mode selector.
+            log("Antigravity native Yolo unavailable; using per-request Full Access: \(error.localizedDescription)")
+        }
+        guard await isCurrent?() != false, antigravityPermissionChange?.id == changeID else { return }
+        configuredAntigravityPermissionModeID = modeID
+        antigravityPermissionChange = nil
+    }
+
+    package func setAutoApproveAllToolPermissions(_ enabled: Bool, resolvingPending: Bool = false) {
         autoApproveAllToolPermissions = enabled
+        guard enabled, resolvingPending else { return }
+        for pending in Array(pendingPermissionRequests.values) {
+            if respondToPendingPermissionRequestForFullAccess(id: pending.request.requestID.displayValue) {
+                emit(.approvalCancelled(pending.request.requestID))
+            }
+        }
     }
 
     #if DEBUG
@@ -677,7 +813,7 @@ package actor ACPAgentSessionController {
         openCodeLimitGrace = grace
     }
 
-    package func bootstrap() async throws -> BootstrapResult {
+    package func bootstrap(permitsLaunch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> BootstrapResult {
         guard state == .idle else {
             throw ControllerError.invalidState(expected: "idle", actual: state)
         }
@@ -687,11 +823,10 @@ package actor ACPAgentSessionController {
         log("Launching ACP transport")
         diagnose(.phaseStarted("launch"))
         var environment = await resolvedEnvironment()
+        guard state == .launching else { throw CancellationError() }
         if let oracleRequestContext {
-            if state == .closing || state == .closed || Task.isCancelled {
-                if state != .closing, state != .closed {
-                    state = .failed
-                }
+            guard !Task.isCancelled else {
+                state = .failed
                 throw CancellationError()
             }
             for (key, expectedValue) in oracleRequestContext.requiredEnvironment.sorted(by: { $0.key < $1.key })
@@ -739,6 +874,9 @@ package actor ACPAgentSessionController {
         )
         logLaunchContract(command: resolvedCommand, workingDirectory: workingDirectory)
         diagnose(.info("Launching ACP command: \(launchDescription ?? resolvedCommand)"))
+        if let permitsLaunch, await !permitsLaunch() { throw CancellationError() }
+        guard state == .launching, !Task.isCancelled,
+              !antigravityLaunchedWithYolo || antigravityFullAccessIsCurrent else { throw CancellationError() }
         let spawned: SpawnedProcess
         do {
             spawned = try ProcessLauncher.spawn(
@@ -772,11 +910,15 @@ package actor ACPAgentSessionController {
             throw ControllerError.protocolViolation("Failed to start ACP process readers: \(error.localizedDescription)")
         }
         await registerExpectedAgentPIDIfNeeded(spawned.pid)
-        if oracleRequestContext != nil, state == .closing || state == .closed || process == nil {
-            if state != .closing, state != .closed {
-                state = .failed
+        guard state == .launching, oracleRequestContext == nil || process != nil else {
+            await clearExpectedAgentPIDIfNeeded()
+            if oracleRequestContext != nil {
+                if state != .closing, state != .closed {
+                    state = .failed
+                }
+                throw CancellationError()
             }
-            throw CancellationError()
+            throw ControllerError.transportClosed
         }
         startProcessWaitTask(for: spawned)
         oracleRequestContext?.heartbeat?.start()
@@ -794,6 +936,7 @@ package actor ACPAgentSessionController {
             pid: spawned.pid,
             error: nil
         )
+        guard state == .launching else { throw ControllerError.transportClosed }
         diagnose(.phaseCompleted("launch"))
 
         log("ACP initialize")
@@ -819,6 +962,7 @@ package actor ACPAgentSessionController {
                 "clientCapabilities": clientCapabilities
             ]
         )
+        guard state == .launching else { throw ControllerError.transportClosed }
         diagnose(.phaseCompleted("initialize"))
         state = .initialized
 
@@ -837,6 +981,7 @@ package actor ACPAgentSessionController {
             diagnose(.phaseCompleted("authenticate"))
         }
 
+        guard state == .initialized else { throw ControllerError.transportClosed }
         let capabilities = initializeResponse["agentCapabilities"] as? [String: Any] ?? [:]
         loadSessionSupported = capabilities["loadSession"] as? Bool ?? false
         let promptCapabilities = capabilities["promptCapabilities"] as? [String: Any]
@@ -849,6 +994,7 @@ package actor ACPAgentSessionController {
         log("Opening ACP session")
         logSessionMCPInjection()
         let openSessionResult = try await openSession()
+        guard state == .openingSession else { throw ControllerError.transportClosed }
         if let notification = sessionConfiguration.postOpenNotification {
             try sendJSONLine([
                 "jsonrpc": "2.0",
@@ -892,21 +1038,43 @@ package actor ACPAgentSessionController {
 
     package struct PromptTextBudgetExceeded: Error {}
 
+    package enum SupersededPromptFailure: Error {
+        /// The previous prompt was written, and ACP replied to the overlapping successor.
+        case acknowledgedSuccessor
+        case unsettled(underlying: Error?)
+    }
+
+    package nonisolated var steersWithoutCancellingPrompt: Bool {
+        provider.providerID == .antigravity
+    }
+
     package func prompt(
         _ message: AgentMessage,
         request overrideRunRequest: ACPRunRequest? = nil,
         writeReceipt: PromptWriteReceipt? = nil,
-        maximumTextBytes: Int? = nil
+        maximumTextBytes: Int? = nil,
+        steeringActivePrompt: Bool = false
     ) async throws {
+        if steeringActivePrompt {
+            try Task.checkCancellation()
+            guard steersWithoutCancellingPrompt, state == .promptRunning,
+                  activePromptTurnID != nil, activePromptRequestKey != nil,
+                  supersededPromptTurnID == nil,
+                  retiredPromptRequestKeys.count < 64
+            else {
+                throw ControllerError.invalidState(expected: "active Antigravity prompt", actual: state)
+            }
+        }
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
-        if state == .promptRunning, activePromptTurnID != nil {
+        if !steeringActivePrompt, state == .promptRunning, activePromptTurnID != nil {
             throw ControllerError.invalidState(expected: "no active prompt turn", actual: state)
         }
         try await submitPromptTurn(
             .message(message), sessionID: sessionID, overrideRunRequest: overrideRunRequest,
-            writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes
+            writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes,
+            steeringActivePrompt: steeringActivePrompt
         )
     }
 
@@ -964,17 +1132,21 @@ package actor ACPAgentSessionController {
         sessionID: String,
         overrideRunRequest: ACPRunRequest?,
         writeReceipt: PromptWriteReceipt? = nil,
-        maximumTextBytes: Int? = nil
+        maximumTextBytes: Int? = nil,
+        steeringActivePrompt: Bool = false
     ) async throws {
-        suppressSessionLoadReplayUpdates = false
-        recentDevinToolCalls.removeAll()
-        recentDevinToolCallIDs.removeAll()
         let promptTurnID = UUID()
-        activePromptTurnID = promptTurnID
-        lastOpenCodePromptProgress = nil
-        lastPromptFailurePreservedSession = false
-        resetActivePromptTrace()
-        state = .promptRunning
+        if !steeringActivePrompt {
+            activePromptRequestKey = nil
+            suppressSessionLoadReplayUpdates = false
+            recentDevinToolCalls.removeAll()
+            recentDevinToolCallIDs.removeAll()
+            activePromptTurnID = promptTurnID
+            lastOpenCodePromptProgress = nil
+            lastPromptFailurePreservedSession = false
+            resetActivePromptTrace()
+            state = .promptRunning
+        }
         log("Submitting ACP prompt")
         diagnose(.phaseStarted("prompt"))
         let response: [String: Any]
@@ -983,7 +1155,7 @@ package actor ACPAgentSessionController {
             let promptRequest = effectivePromptRunRequest(override: overrideRunRequest)
             if case let .message(message) = payload,
                !promptImagesSupported,
-               message.attachments.contains { $0.kind == .image } || promptRequest.attachments.contains { $0.kind == .image }
+               message.attachments.contains(where: { $0.kind == .image }) || promptRequest.attachments.contains(where: { $0.kind == .image })
             {
                 refusedUnsupportedImages = true
                 throw AIProviderError.invalidConfiguration(
@@ -1019,13 +1191,14 @@ package actor ACPAgentSessionController {
             if case .message = payload {
                 try validatePromptModelParameterSelections(promptRequest)
             }
+            if steeringActivePrompt { try Task.checkCancellation() }
             response = try await sendRequest(
                 method: "session/prompt",
                 params: [
                     "sessionId": sessionID,
                     "prompt": promptBlocks
                 ],
-                onWritten: { writeReceipt?.noteWritten() }
+                promptDispatch: PromptDispatch(turnID: promptTurnID, overlaps: steeringActivePrompt, receipt: writeReceipt)
             )
             #if DEBUG
                 if isRawACPCaptureEnabled {
@@ -1054,12 +1227,22 @@ package actor ACPAgentSessionController {
                     )
                 }
             #endif
+            let ownsPrompt = activePromptTurnID == promptTurnID
+            let wasSuperseded = supersededPromptTurnID == promptTurnID
             settlePromptTurn(promptTurnID, result: .failure(error))
+            if error is SupersededPromptFailure { throw error }
+            if !ownsPrompt, steersWithoutCancellingPrompt {
+                if !wasSuperseded { throw error }
+                throw SupersededPromptFailure.unsettled(underlying: error)
+            }
+            retireSupersededPromptRequest(with: .unsettled(underlying: nil))
             // Latched when the response arrived; only the preserved branch below sets it again.
             lastPromptFailurePreservedSession = false
             // Local admission refused before construction or transport; the connection is intact.
             if refusedUnsupportedImages || error is PromptTextBudgetExceeded {
-                if state == .promptRunning { state = .sessionOpen }
+                if state == .promptRunning {
+                    state = .sessionOpen
+                }
                 throw error
             }
             if error is CancellationError {
@@ -1098,6 +1281,10 @@ package actor ACPAgentSessionController {
         // actor drain pending stderr so openCodeEmptyPromptDiagnosticMessage
         // sees the error line.
         await Task.yield()
+        if steersWithoutCancellingPrompt, activePromptTurnID != promptTurnID {
+            settlePromptTurn(promptTurnID, result: .success(()))
+            return
+        }
         if openCodeLimitGrace != nil, Task.isCancelled {
             let error = CancellationError()
             settlePromptTurn(promptTurnID, result: .failure(error))
@@ -1120,6 +1307,7 @@ package actor ACPAgentSessionController {
             #endif
             emit(.stream(AIStreamResult(type: "final_content", text: diagnosticMessage)))
         }
+        retireSupersededPromptRequest(with: .acknowledgedSuccessor)
         emit(.stream(messageStopResult(from: response, sessionID: sessionID, stopReason: stopReason)))
         emitTerminal(
             state: terminalState(for: stopReason),
@@ -1587,6 +1775,8 @@ package actor ACPAgentSessionController {
         guard state == .sessionOpen || state == .promptRunning else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
+        // Installed agy already owns Yolo at launch; not every version advertises a mode selector.
+        if antigravityLaunchedWithYolo, trimmedModeID == "yolo" { return }
         guard let snapshot = sessionModeSnapshot else {
             if let sessionModeFailureReason {
                 throw ControllerError.protocolViolation("malformed modern session mode config option: \(sessionModeFailureReason)")
@@ -1944,9 +2134,25 @@ package actor ACPAgentSessionController {
         }
     }
 
+    private func retireSupersededPromptRequest(with disposition: SupersededPromptFailure) {
+        // A live provider may never settle the earlier prompt. Release its caller at
+        // the successor's terminal, but still recognize a late reply by its exact RPC ID.
+        guard let key = supersededPromptRequestKey else { return }
+        supersededPromptRequestKey = nil
+        guard let request = pendingRequests.removeValue(forKey: key) else { return }
+        retiredPromptRequestKeys.insert(key)
+        request.timeoutTask?.cancel()
+        request.continuation.resume(throwing: disposition)
+    }
+
     private func settlePromptTurn(_ turnID: UUID, result: Result<Void, Error>) {
+        if supersededPromptTurnID == turnID {
+            supersededPromptTurnID = nil
+            supersededPromptRequestKey = nil
+        }
         if activePromptTurnID == turnID {
             activePromptTurnID = nil
+            activePromptRequestKey = nil
         }
         let waiters = promptSettlementWaitersByTurnID.removeValue(forKey: turnID) ?? []
         for waiter in waiters {
@@ -2199,7 +2405,10 @@ package actor ACPAgentSessionController {
                 return
             }
             for storageKey in candidateStorageKeys(for: id) {
+                if retiredPromptRequestKeys.remove(storageKey) != nil { return }
                 guard let pendingRequest = pendingRequests.removeValue(forKey: storageKey) else { continue }
+                if supersededPromptRequestKey == storageKey { supersededPromptRequestKey = nil }
+                if activePromptRequestKey == storageKey { activePromptRequestKey = nil }
                 pendingRequest.timeoutTask?.cancel()
                 if let result = json["result"] as? [String: Any] {
                     pendingRequest.continuation.resume(returning: RequestResponse(
@@ -2506,10 +2715,14 @@ package actor ACPAgentSessionController {
 
         let plainAllowOptionID = preferredAllowOptionID(for: options, sessionScoped: false)
         let plainAllowOptions = options.filter { $0.optionID == plainAllowOptionID }
-        let sessionApprovalScope: AgentApprovalSessionScope? = if provider.providerID == .grokBuild {
+        let sessionApprovalScope: AgentApprovalSessionScope? = switch provider.providerID {
+        case .antigravity:
+            // ACP tool kinds and names describe an invocation; neither provides a reusable grant scope.
+            .oneTime
+        case .grokBuild:
             normalizedPermissionOptionValue(preferredAllowOptionID(for: options, sessionScoped: true)) == "allow-edits-session"
                 ? .editsSession : .oneTime
-        } else {
+        case .cursor, .devin, .openCode:
             nil
         }
         let approvalID = UUID().uuidString
@@ -2543,14 +2756,14 @@ package actor ACPAgentSessionController {
         // Supported ACP contracts do not authenticate tool metadata as an invocation
         // of our injected RepoPrompt server. Names, titles, arguments, and `_meta`
         // (including Devin's cognition.ai/toolName) therefore require manual approval.
-        // Only the user's explicit full-access setting can select automatically below.
-        if let fullAccessOptionID = fullAccessAutoApprovalOptionID(for: options) {
+        // Automatic selection requires the user's explicit full-access setting.
+        if let optionID = fullAccessAutoApprovalOptionID(for: options) {
             do {
-                try sendPermissionSelectionResponse(id: id, optionID: fullAccessOptionID)
-                log("Auto-approved ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) full access option \(fullAccessOptionID)")
+                try sendPermissionSelectionResponse(id: id, optionID: optionID)
+                log("Auto-approved ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) option \(optionID)")
                 return
             } catch {
-                log("Failed to auto-approve ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue) full access: \(error.localizedDescription)")
+                log("Failed to auto-approve ACP permission request for \(toolTitle ?? toolCallID) via \(provider.providerID.rawValue): \(error.localizedDescription)")
             }
         }
 
@@ -2757,18 +2970,24 @@ package actor ACPAgentSessionController {
         return params
     }
 
+    private struct PromptDispatch {
+        let turnID: UUID
+        let overlaps: Bool
+        let receipt: PromptWriteReceipt?
+    }
+
     private func sendRequest(
         method: String,
         params: [String: Any],
-        onWritten: (@Sendable () -> Void)? = nil
+        promptDispatch: PromptDispatch? = nil
     ) async throws -> [String: Any] {
-        try await sendRequestResponse(method: method, params: params, onWritten: onWritten).result
+        try await sendRequestResponse(method: method, params: params, promptDispatch: promptDispatch).result
     }
 
     private func sendRequestResponse(
         method: String,
         params: [String: Any],
-        onWritten: (@Sendable () -> Void)? = nil
+        promptDispatch: PromptDispatch? = nil
     ) async throws -> RequestResponse {
         guard process != nil else { throw ControllerError.processNotRunning }
 
@@ -2788,8 +3007,12 @@ package actor ACPAgentSessionController {
                     "id": requestID.jsonValue,
                     "method": method,
                     "params": params
-                ])
-                onWritten?()
+                ]) { [self] in
+                    if let promptDispatch {
+                        try preparePromptWrite(promptDispatch, requestKey: requestID.storageKey)
+                    }
+                }
+                promptDispatch?.receipt?.noteWritten()
             } catch {
                 let pendingRequest = pendingRequests.removeValue(forKey: requestID.storageKey)
                 pendingRequest?.timeoutTask?.cancel()
@@ -2798,7 +3021,30 @@ package actor ACPAgentSessionController {
         }
     }
 
-    private func sendJSONLine(_ payload: [String: Any]) throws {
+    private func preparePromptWrite(_ dispatch: PromptDispatch, requestKey: String) throws {
+        if steersWithoutCancellingPrompt {
+            if dispatch.overlaps {
+                try Task.checkCancellation()
+                guard let activePromptRequestKey, pendingRequests[activePromptRequestKey] != nil,
+                      let activePromptTurnID,
+                      state == .promptRunning, supersededPromptTurnID == nil
+                else {
+                    throw ControllerError.invalidState(expected: "pending Antigravity prompt", actual: state)
+                }
+                // Transfer stream ownership only once the pipe write is attempted.
+                supersededPromptRequestKey = activePromptRequestKey
+                supersededPromptTurnID = activePromptTurnID
+                self.activePromptTurnID = dispatch.turnID
+                // The pipe writer reports errno, not whether a prefix was written.
+                dispatch.receipt?.noteWriteAttempted()
+            } else if activePromptTurnID != dispatch.turnID {
+                throw ControllerError.invalidState(expected: "current Antigravity prompt", actual: state)
+            }
+            activePromptRequestKey = requestKey
+        }
+    }
+
+    private func sendJSONLine(_ payload: [String: Any], onWriteAttempt: (() throws -> Void)? = nil) throws {
         guard let stdinDescriptor = process?.stdinDescriptor else {
             throw ControllerError.processNotRunning
         }
@@ -2813,10 +3059,20 @@ package actor ACPAgentSessionController {
         {
             diagnose(.outboundJSON(line))
         }
+        // Permission can change while an admitted prompt crosses to this actor.
+        if payload["method"] as? String == "session/prompt", provider.providerID == .antigravity,
+           antigravityPromptRequiresFullAccess, !antigravityFullAccessAuthority.withLock({ $0?() == true })
+        {
+            throw CancellationError()
+        }
+        try onWriteAttempt?()
         try FDWriteSupport.writeAll(frame, to: stdinDescriptor)
     }
 
     private func failPendingRequests(with error: Error) {
+        activePromptRequestKey = nil
+        supersededPromptRequestKey = nil
+        retiredPromptRequestKeys.removeAll()
         let permissions = pendingPermissionRequests.values
         pendingPermissionRequests.removeAll()
         permissionStorageKeyByApprovalID.removeAll()
@@ -4320,6 +4576,7 @@ package actor ACPAgentSessionController {
     /// `switch_*`/`plan_*` would collapse to submitting its `reject_once` (or an empty ID)
     /// for an accept decision — answering the opposite of what was decided.
     private func preferredAllowOptionID(for options: [PermissionOption], sessionScoped: Bool) -> String? {
+        if provider.providerID == .antigravity { return oneTimeAllowOptionID(for: options) }
         let filteredOptions = safePermissionOptionsForAutoSelection(options)
         // Devin is exact-ID only: broadening options (mode switches, persistent/global or
         // server-wide grants) are unreachable here, which is why the denylist needs no
@@ -4370,7 +4627,10 @@ package actor ACPAgentSessionController {
     }
 
     private func preferredRejectOptionID(for options: [PermissionOption]) -> String? {
-        optionID(for: options, preferences: [
+        if provider.providerID == .antigravity {
+            return host.permissionOneTimeReject(options: options.map { (optionID: $0.optionID, kind: $0.kind) })
+        }
+        return optionID(for: options, preferences: [
             .optionID("reject-once"),
             .optionID("reject_once"),
             .optionID("reject"),
@@ -4389,14 +4649,22 @@ package actor ACPAgentSessionController {
         ])
     }
 
+    private func oneTimeAllowOptionID(for options: [PermissionOption]) -> String? {
+        host.permissionOneTimeAllow(
+            options: options.map { (optionID: $0.optionID, kind: $0.kind) }, providerID: provider.providerID
+        )
+    }
+
     private func fullAccessAutoApprovalOptionID(for options: [PermissionOption]) -> String? {
         guard autoApproveAllToolPermissions else { return nil }
         switch provider.providerID {
-        case .cursor, .antigravity:
+        case .cursor:
             // Full access auto-approves each request once; it must not persist a grant.
-            return host.permissionOneTimeAllow(
-                options: options.map { (optionID: $0.optionID, kind: $0.kind) }, providerID: provider.providerID
-            )
+            return oneTimeAllowOptionID(for: options)
+        case .antigravity:
+            // Revocation reaches the committed permission before the actor processes its mode update.
+            guard let optionID = oneTimeAllowOptionID(for: options), antigravityFullAccessIsCurrent else { return nil }
+            return optionID
         case .openCode, .grokBuild, .devin:
             // Grok full access is provider-native (`grok agent --always-approve stdio`) and
             // Devin's is a launch-time `--permission-mode`; the controller never

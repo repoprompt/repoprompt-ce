@@ -88,6 +88,8 @@ extension AgentSessionRuntimeHost {
         let retained = execution { _ = try await origin.requireRetainedWorkspace() }
         let tool = MCPAgentOracleTool(
             capture: { [self] request in
+                try await settings.awaitInitialCLIAvailability()
+                try await origin.requireCurrent()
                 var context = try await captureHostOracleContext(origin: origin, workspace: workspace, runID: runID, mode: request.mode, requests: request.attachments, invocation: request.invocation)
                 context.historyTicket = ticket
                 let destination = try request.exportResponse ? GeneratedOracleExportFileWriter.makeOracleExportDestination(

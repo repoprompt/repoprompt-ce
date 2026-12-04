@@ -607,6 +607,12 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         let result = try await host.executeHostAgentManage(["op": .string("list_agents")], invocation: discovery)
         XCTAssertNotNil(result.objectValue?["task_labels"])
         XCTAssertNil(result.objectValue?["agents"])
+        do {
+            _ = try await host.executeHostAgentManage(["op": .string("cleanup_subagents"), "action": .string("delete")], invocation: discovery)
+            XCTFail("An independent route must not dispatch owned subagent cleanup")
+        } catch let MCPError.invalidRequest(message) {
+            XCTAssertEqual(message, "This independent Agent route requires agent_manage op list_agents or list_workflows")
+        }
     }
 
     #if DEBUG
