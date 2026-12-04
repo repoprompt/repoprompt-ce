@@ -6,18 +6,18 @@ import Foundation
 /// parsed by `HistorySessionScanner` (cross-workspace discovery). Centralizing it here
 /// keeps the single writer and the single reader in agreement on one shape, so the
 /// reader never drifts from how directories are actually laid down on disk.
-enum WorkspaceDirectoryName {
-    static let prefix = "Workspace-"
+package enum WorkspaceDirectoryName {
+    package static let prefix = "Workspace-"
 
     /// Build a directory name from a workspace name and UUID.
-    static func directoryName(name: String, id: UUID) -> String {
+    package static func directoryName(name: String, id: UUID) -> String {
         "\(prefix)\(name)-\(id.uuidString)"
     }
 
     /// Parse `Workspace-{name}-{uuid}` into `(name, id)`. Workspace names may contain
     /// hyphens, so the UUID is matched as the trailing hyphen-delimited segment that
     /// parses. Falls back to the raw directory name (with no id) when parsing fails.
-    static func parse(_ dirName: String) -> (name: String, id: UUID?) {
+    package static func parse(_ dirName: String) -> (name: String, id: UUID?) {
         guard dirName.hasPrefix(prefix) else {
             return (name: dirName, id: nil)
         }

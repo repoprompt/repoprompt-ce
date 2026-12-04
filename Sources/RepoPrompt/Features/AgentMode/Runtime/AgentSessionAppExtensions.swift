@@ -119,3 +119,5 @@ extension WorktreeOwnershipStore {
         record(row)
     }
 }
+
+extension WorkspaceModel: AgentSessionWorkspaceTarget {}
