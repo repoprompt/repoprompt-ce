@@ -8,12 +8,6 @@ extension AgentSessionLinkPassiveStatusNotices {
         let snapshot: AgentSessionLinkRetainedLocalInputIndex.Snapshot?
     }
 
-    struct LocalInputFrontier {
-        let target: DomainAgentSessionLinkEndpointIdentity
-        let indexEpoch: UUID?
-        var consumedThrough: UInt64
-    }
-
     /// Paired with the existing authoritative lifecycle reconciliation, with metadata only.
     /// A nil snapshot is unknown, not absent: it never moves a same-target frontier. Only a
     /// missing or rebound frontier gets the unresolved baseline — a nil epoch never catches up.

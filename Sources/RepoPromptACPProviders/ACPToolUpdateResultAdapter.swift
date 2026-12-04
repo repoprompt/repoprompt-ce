@@ -8,8 +8,8 @@ import RepoPromptDomainRuntime
 /// suppression rules (e.g. Cursor's placeholder tools) stay in the provider normalizers.
 package enum ACPToolUpdateResultAdapter {
     /// Generated-diff input limits shared by the persistence policy and provider enrichment.
-    package static let generatedDiffInputBytesLimit = 16384
-    package static let generatedDiffInputLineLimit = 800
+    package static let generatedDiffInputBytesLimit = AgentToolDiffLimits.generatedDiffInputBytesLimit
+    package static let generatedDiffInputLineLimit = AgentToolDiffLimits.generatedDiffInputLineLimit
 
     package static func adaptedTerminalToolUpdatePayload(_ payload: [String: Any], sessionUpdate: String) -> [String: Any] {
         guard sessionUpdate == "tool_call_update",

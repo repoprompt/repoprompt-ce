@@ -263,13 +263,13 @@ let package = Package(
         ),
         .target(
             name: "RepoPromptAgentRuntime",
-            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptInstrumentation"],
+            dependencies: ["RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptInstrumentation", "RepoPromptShared"],
             path: "Sources/RepoPromptAgentRuntime",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
-            dependencies: ["RepoPromptAgentRuntime", "RepoPromptAIContracts", "RepoPromptDomainRuntime"],
+            dependencies: ["RepoPromptAgentRuntime", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptShared"],
             path: "Tests/RepoPromptAgentRuntimeTests"
         ),
         .target(

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 import SwiftUI
@@ -32,36 +33,7 @@ func activeContextBuilderItems(in rows: [AgentChatItem]) -> (callID: UUID?, resu
 }
 
 func normalizedToolCardName(_ name: String?) -> String? {
-    guard let acceptedName = AgentToolNamePolicy.accepted(name) else { return nil }
-    let raw = acceptedName.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !raw.isEmpty else { return nil }
-    // Companion calls keep their server prefix in the transcript; cards show the bare action.
-    let canonical = MCPIntegrationHelper.computerUseCompanionToolName(raw)
-        ?? MCPIntegrationHelper.canonicalRepoPromptToolName(raw)
-        ?? raw
-    // External tools can be namespaced (for example, "functions.bash").
-    // Route by suffix so tool cards stay consistent.
-    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(canonical.lowercased()) {
-        return webCanonical
-    }
-    let suffix = canonical.split(separator: ".").last.map(String.init) ?? canonical
-    let lowered = suffix.lowercased()
-    if lowered == "local_shell" || lowered == "shell" || lowered == "unified_exec" || lowered == "exec_command" || lowered == "run_shell_command" {
-        return "bash"
-    }
-    if let webCanonical = AgentWebToolCanonicalNames.canonicalToolCardName(lowered) {
-        return webCanonical
-    }
-    if lowered == "filechange" || lowered == "file_change" {
-        return "apply_patch"
-    }
-    if lowered == "edit" || lowered == "edit file" {
-        return "edit"
-    }
-    if lowered == "request_user_input" || lowered == "requestuserinput" {
-        return "request_user_input"
-    }
-    return suffix
+    RepoPromptAgentRuntime.normalizedToolCardName(name)
 }
 
 func isAutoExpandableEditToolResult(_ item: AgentChatItem) -> Bool {
