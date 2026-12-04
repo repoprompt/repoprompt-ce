@@ -318,7 +318,7 @@ extension AgentSessionDataService {
         )
     }
 
-    func writeDataAtomically(_ data: Data, to fileURL: URL) async throws -> AgentSessionDiskWriter.Receipt? {
+    private func writeDataAtomically(_ data: Data, to fileURL: URL) async throws -> AgentSessionDiskWriter.Receipt? {
         try await diskWriter.enqueueAndWait(data: data, url: fileURL.standardizedFileURL, protectsSubscriptionBinding: true)
     }
 

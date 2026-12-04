@@ -1,9 +1,67 @@
+import Combine
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 @MainActor
+final class AgentTabSessionRestorationState {
+    fileprivate(set) var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
+    fileprivate(set) var bindingTransitionGeneration: UInt64 = 0
+    fileprivate(set) var bindingTransitionInProgress = false
+    fileprivate(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
+    fileprivate(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
+    fileprivate(set) var restorationReadiness: AgentSessionRestorationReadiness = .unbound
+}
+
+@MainActor
 extension AgentTabSession {
+    var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? {
+        bindingRestoration.persistentSessionBindingIdentity
+    }
+
+    var bindingTransitionGeneration: UInt64 {
+        bindingRestoration.bindingTransitionGeneration
+    }
+
+    private(set) var bindingTransitionInProgress: Bool {
+        get { bindingRestoration.bindingTransitionInProgress }
+        set {
+            let oldValue = bindingTransitionInProgress
+            bindingRestoration.bindingTransitionInProgress = newValue
+            if oldValue != bindingTransitionInProgress {
+                noteMonitorObservationInputsChanged()
+                AgentSessionLinkCandidateReadinessSignal.didChange()
+                if !bindingTransitionInProgress {
+                    onBindingTransitionSettled?(self)
+                }
+            }
+        }
+    }
+
+    var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity? {
+        bindingRestoration.authoritativeHydratedBinding
+    }
+
+    var authoritativeHydratedBindingTransitionGeneration: UInt64? {
+        bindingRestoration.authoritativeHydratedBindingTransitionGeneration
+    }
+
+    /// Binding-qualified hydration proof for automatic oversight restoration.
+    private(set) var restorationReadiness: AgentSessionRestorationReadiness {
+        get { bindingRestoration.restorationReadiness }
+        set {
+            let oldValue = restorationReadiness
+            if newValue != oldValue {
+                objectWillChange.send()
+            }
+            bindingRestoration.restorationReadiness = newValue
+            if oldValue != restorationReadiness {
+                noteMonitorObservationInputsChanged()
+                AgentSessionLinkCandidateReadinessSignal.didChange()
+            }
+        }
+    }
+
     @discardableResult
     func beginPersistentBindingTransition() -> UInt64 {
         // The existing full endpoint is retired by this generation change. No saved verdicts.
@@ -14,14 +72,14 @@ extension AgentTabSession {
         // Clear the outgoing proof before the generation moves so it cannot be observed under the
         // incoming incarnation.
         restorationReadiness = .unbound
-        bindingTransitionGeneration &+= 1
+        bindingRestoration.bindingTransitionGeneration &+= 1
         bindingTransitionInProgress = true
         // Terminal commit revisions are scoped to the binding captured by
         // their run ownership. A rebind must not carry that runtime-only
         // classification or publication result into another session.
         runLifecycle.invalidateTerminalRevisionForBindingTransition()
-        authoritativeHydratedBinding = nil
-        authoritativeHydratedBindingTransitionGeneration = nil
+        bindingRestoration.authoritativeHydratedBinding = nil
+        bindingRestoration.authoritativeHydratedBindingTransitionGeneration = nil
         return bindingTransitionGeneration
     }
 
@@ -33,7 +91,7 @@ extension AgentTabSession {
             oversight.clearWakeSuppression()
             resetQuietLedgerForBinding()
         }
-        persistentSessionBindingIdentity = binding
+        bindingRestoration.persistentSessionBindingIdentity = binding
         persistentSessionBindingDidChange?()
         bindingTransitionInProgress = false
         restorationReadiness = currentRestorationBindingToken.map { .pending($0) } ?? .unbound
@@ -256,13 +314,13 @@ extension AgentTabSession {
 
     func markCurrentBindingHydrated() {
         guard hasLoadedPersistedState, !bindingTransitionInProgress else { return }
-        authoritativeHydratedBinding = persistentSessionBindingIdentity
-        authoritativeHydratedBindingTransitionGeneration = bindingTransitionGeneration
+        bindingRestoration.authoritativeHydratedBinding = persistentSessionBindingIdentity
+        bindingRestoration.authoritativeHydratedBindingTransitionGeneration = bindingTransitionGeneration
     }
 
     func clearCurrentBindingHydration() {
-        authoritativeHydratedBinding = nil
-        authoritativeHydratedBindingTransitionGeneration = nil
+        bindingRestoration.authoritativeHydratedBinding = nil
+        bindingRestoration.authoritativeHydratedBindingTransitionGeneration = nil
     }
 
     var hasBindingBlockingInteraction: Bool {

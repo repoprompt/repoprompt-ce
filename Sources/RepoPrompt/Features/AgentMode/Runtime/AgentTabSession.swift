@@ -1579,20 +1579,9 @@ final class AgentTabSession: ObservableObject {
     var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     var oracleBackgroundDrain: Task<Void, Never>?
     var oracleBackgroundAwareness = OracleBackgroundAwareness()
-    var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
+    let bindingRestoration = AgentTabSessionRestorationState()
     var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID
-    }
-
-    var bindingTransitionGeneration: UInt64 = 0
-    var bindingTransitionInProgress: Bool = false {
-        didSet {
-            if oldValue != bindingTransitionInProgress {
-                noteMonitorObservationInputsChanged()
-                AgentSessionLinkCandidateReadinessSignal.didChange()
-                if !bindingTransitionInProgress { onBindingTransitionSettled?(self) }
-            }
-        }
     }
 
     private(set) var persistenceMutationGeneration: UInt64 = 0
@@ -1639,21 +1628,6 @@ final class AgentTabSession: ObservableObject {
         guard oversight.waitingOn != nil else { return }
         oversight.waitingOn = nil
         monitorObservationSignal.send(())
-    }
-
-    var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
-    var authoritativeHydratedBindingTransitionGeneration: UInt64?
-    /// Binding-qualified hydration proof for automatic oversight restoration.
-    var restorationReadiness: AgentSessionRestorationReadiness = .unbound {
-        willSet {
-            if newValue != restorationReadiness { objectWillChange.send() }
-        }
-        didSet {
-            if oldValue != restorationReadiness {
-                noteMonitorObservationInputsChanged()
-                AgentSessionLinkCandidateReadinessSignal.didChange()
-            }
-        }
     }
 
     var persistedLoadTask: Task<Void, Never>?

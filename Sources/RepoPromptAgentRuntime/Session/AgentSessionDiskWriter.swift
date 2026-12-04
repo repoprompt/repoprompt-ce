@@ -10,7 +10,7 @@ package actor AgentSessionDiskWriter {
         package let observedFileSize: Int64
         package let observedFileModificationDate: Date?
 
-        package init(
+        fileprivate init(
             sequence: UInt64,
             observedFileSize: Int64,
             observedFileModificationDate: Date?
