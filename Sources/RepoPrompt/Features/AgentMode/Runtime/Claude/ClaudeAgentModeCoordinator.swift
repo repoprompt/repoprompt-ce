@@ -209,7 +209,19 @@ final class ClaudeAgentModeCoordinator {
         /// detached; travels with the owner so a late transfer registration
         /// cannot inherit a successor cancellation's epoch.
         let contextEpoch: UUID?
-        var pendingPermissionIDs: [String] = []
+        let pendingPermissionIDs: [String]
+
+        fileprivate init(
+            controller: any NativeAgentRuntimeControlling,
+            toolHandler: ClaudeAgentToolTrackingHandler?,
+            contextEpoch: UUID?,
+            pendingPermissionIDs: [String] = []
+        ) {
+            self.controller = controller
+            self.toolHandler = toolHandler
+            self.contextEpoch = contextEpoch
+            self.pendingPermissionIDs = pendingPermissionIDs
+        }
     }
 
     struct ControllerLaunchSettings: Equatable {
@@ -225,8 +237,8 @@ final class ClaudeAgentModeCoordinator {
     private static let flagSettingsLogger = Logger(subsystem: "com.repoprompt.agents", category: "ClaudeFlagSettings")
 
     var controllerListeners: [UUID: ClaudeControllerEventListener] = [:]
-    weak var providerBindingService: AgentModeProviderBindingService?
-    var hostCapabilities: HostCapabilities = .noOp
+    private(set) weak var providerBindingService: AgentModeProviderBindingService?
+    private(set) var hostCapabilities: HostCapabilities = .noOp
     private let windowID: Int
     private let workspacePathProvider: (AgentTabSession) throws -> String?
     private let claudeControllerFactory: ClaudeControllerFactory
@@ -237,9 +249,9 @@ final class ClaudeAgentModeCoordinator {
     private let steeringInterruptSafePointTimeoutSeconds: TimeInterval
     let autoEffortConfigurationProvider: @MainActor () -> AutoEffortConfiguration
     /// Longest single wait for the exact oversight route of a controller this send launched.
-    var providerInputRouteWaitTimeoutSeconds: TimeInterval
+    private(set) var providerInputRouteWaitTimeoutSeconds: TimeInterval
     /// Cap on the total route waiting one send may do across its controller attempts.
-    var providerInputRouteTotalWaitBudgetSeconds: TimeInterval
+    private(set) var providerInputRouteTotalWaitBudgetSeconds: TimeInterval
 
     /// Per-tab tool tracking handler for Claude sessions.
     /// Each tab gets its own handler instance to isolate correlation state across concurrent sessions.
@@ -1154,6 +1166,19 @@ final class ClaudeAgentModeCoordinator {
             for session: AgentTabSession
         ) -> ControllerLaunchSettings? {
             controllerLaunchSettingsByTabID[session.tabID]
+        }
+
+        /// Builds a detached controller the way `detachClaudeController` would: the current
+        /// context epoch is captured into the owner at this point, not at registration.
+        func test_makeDetachedClaudeController(
+            for session: AgentTabSession,
+            controller: any NativeAgentRuntimeControlling
+        ) -> DetachedClaudeController {
+            DetachedClaudeController(
+                controller: controller,
+                toolHandler: nil,
+                contextEpoch: currentClaudeRuntimeEpoch(for: session)
+            )
         }
 
         func test_hasPendingOrRetiredResumeTransfers(

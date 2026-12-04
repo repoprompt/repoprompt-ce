@@ -1122,19 +1122,6 @@ extension ClaudeAgentModeCoordinator {
             )
         }
 
-        /// Builds a detached controller the way `detachClaudeController` would: the current
-        /// context epoch is captured into the owner at this point, not at registration.
-        func test_makeDetachedClaudeController(
-            for session: AgentTabSession,
-            controller: any NativeAgentRuntimeControlling
-        ) -> DetachedClaudeController {
-            DetachedClaudeController(
-                controller: controller,
-                toolHandler: nil,
-                contextEpoch: currentClaudeRuntimeEpoch(for: session)
-            )
-        }
-
         func test_registerResumeTransfer(for session: AgentTabSession, oldController: DetachedClaudeController) {
             beginClaudeResumeTransferIfNeeded(for: session, oldController: oldController)
         }

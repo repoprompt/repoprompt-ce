@@ -81,15 +81,7 @@ final class ACPIntegratedAgentModeRunner {
     let hooks: AgentModeRunService.Hooks
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     let toolTrackingHooks: AgentToolTrackingHooks
-    var toolTrackingByTabID: [UUID: AgentToolTrackingController] = [:]
-    var toolTrackingRunIDByTabID: [UUID: UUID] = [:]
-    enum ToolObservationSource: Equatable { case tracker, provider }
-    var acpTrackerInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-    var acpProviderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-    var acpProviderInvocationByTrackerInvocationIDByTabID: [UUID: [UUID: UUID]] = [:]
-    var acpProviderPlaceholderInvocationIDsByTabID: [UUID: Set<UUID>] = [:]
-    var qualifiedAntigravitySelfNoopIDsByTabID: [UUID: Set<UUID>] = [:]
-    var accountedAntigravitySelfNoopRowIDsByTabID: [UUID: Set<UUID>] = [:]
+    let toolTrackingState = ToolTrackingState()
 
     func log(_ message: String, runID: UUID) {
         guard AgentRuntimeProviderService.enableDebugLogging else { return }

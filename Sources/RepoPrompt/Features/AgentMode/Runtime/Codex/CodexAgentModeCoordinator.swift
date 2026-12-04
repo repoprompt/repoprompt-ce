@@ -56,10 +56,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         CodexGoalSlashPolicy.goalObjectiveValidationMessage(objective)
     }
 
-    private static func formattedCharacterCount(_ value: Int) -> String {
-        CodexGoalSlashPolicy.formattedCharacterCount(value)
-    }
-
     static func composeGoalObjective(
         rawObjective: String,
         selectedWorkflow: AgentWorkflowDefinition?,
@@ -208,25 +204,25 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     // Optional UI attachment only. Execution services are retained independently below.
-    weak var presentationOwner: AgentModeViewModel?
-    var draftRecovery: AgentModeRunService.QueuedWorkRecoveryHooks?
-    var mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler = { false }
-    var modelRouterSettingsStore: GlobalSettingsStore = .shared
-    var usageRuntime = AgentSessionUsageRuntime()
-    var presentationRuntime = AgentSessionPresentationRuntime()
-    var persistenceRuntime: AgentSessionPersistenceRuntime?
-    weak var interactions: AgentSessionInteractionRuntime?
-    var attachmentRuntime: AgentSessionAttachmentRuntime?
-    var mcpRuntime: AgentSessionMCPRuntime?
-    var terminalCommitBarrier: AgentRunTerminalCommitBarrier?
-    var terminalSessionBinder: (@MainActor (AgentTabSession) -> AgentRunTerminalSessionBinding)?
+    private(set) weak var presentationOwner: AgentModeViewModel?
+    private(set) var draftRecovery: AgentModeRunService.QueuedWorkRecoveryHooks?
+    private(set) var mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler = { false }
+    private(set) var modelRouterSettingsStore: GlobalSettingsStore = .shared
+    private(set) var usageRuntime = AgentSessionUsageRuntime()
+    private(set) var presentationRuntime = AgentSessionPresentationRuntime()
+    private(set) var persistenceRuntime: AgentSessionPersistenceRuntime?
+    private(set) weak var interactions: AgentSessionInteractionRuntime?
+    private(set) var attachmentRuntime: AgentSessionAttachmentRuntime?
+    private(set) var mcpRuntime: AgentSessionMCPRuntime?
+    private(set) var terminalCommitBarrier: AgentRunTerminalCommitBarrier?
+    private(set) var terminalSessionBinder: (@MainActor (AgentTabSession) -> AgentRunTerminalSessionBinding)?
     #if DEBUG
         var testWorkspaceResolutionFailurePublicationGate: (@Sendable () async -> Void)?
     #endif
     var toolTrackingByTabID: [UUID: AgentToolTrackingController] = [:]
     let windowID: Int
     let routingOwner: MCPHostRouteResources?
-    var originatingContextSource: MCPHostRouteResources.ProviderContextSource?
+    private(set) var originatingContextSource: MCPHostRouteResources.ProviderContextSource?
 
     func installOriginatingContextSource(_ source: @escaping MCPHostRouteResources.ProviderContextSource) {
         precondition(originatingContextSource == nil)
@@ -245,7 +241,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     let shouldManageCodexTooling: Bool
     let activeToolQuery: ActiveToolQuery
     let activeAgentRunWaitQuery: ActiveAgentRunWaitQuery
-    var activeAgentRunWaitDrain: ActiveAgentRunWaitDrain
+    private(set) var activeAgentRunWaitDrain: ActiveAgentRunWaitDrain
     #if DEBUG
         var testCodexSendObserverWaitEntered: (() -> Void)?
     #endif
@@ -497,7 +493,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         attachmentRuntime = runtime
     }
 
-    var linkExecutionRuntime: AgentSessionLinkExecutionRuntime?
+    private(set) var linkExecutionRuntime: AgentSessionLinkExecutionRuntime?
 
     func installLinkExecutionRuntime(_ runtime: AgentSessionLinkExecutionRuntime) {
         linkExecutionRuntime = runtime
