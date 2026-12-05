@@ -11,149 +11,14 @@ import XCTest
 /// place to pin it.
 @MainActor
 final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
-    // MARK: - Fake host
-
-    private final class FakeHost: AgentSessionLinkEndpointHost {
-        var candidates: [AgentSessionLinkEndpointCandidate] = []
-        var beforeUUIDCensus: ((Set<UUID>) -> Void)?
-        /// Lets a test land endpoint or eligibility drift in the final post-activation tail, when
-        /// the bridge invalidates the target's tool advertisement after projection publication.
-        var onToolAdvertisementInvalidation: ((UUID) -> Void)?
-
-        func agentSessionLinkCandidate(
-            for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation _: Bool
-        ) -> AgentSessionLinkEndpointCandidate? {
-            candidates.first { $0.domainEndpoint == endpoint }
-        }
-
-        func agentSessionLinkCandidates(
-            forSessionIDs sessionIDs: Set<UUID>, includeLocation _: Bool
-        ) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
-            beforeUUIDCensus?(sessionIDs)
-            return Dictionary(uniqueKeysWithValues: sessionIDs.map { id in (id, candidates.filter { $0.sessionID == id }) })
-        }
-
-        func agentSessionLinkCandidates(includeLocation _: Bool) -> [AgentSessionLinkEndpointCandidate] {
-            candidates
-        }
-
-        func agentSessionLinkObservationSnapshot(
-            for candidate: AgentSessionLinkEndpointCandidate
-        ) -> DomainAgentSessionObservationSnapshot {
-            DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: .empty,
-                idleForSend: true,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: nil,
-                visibleRowCount: 0,
-                lastActivityAt: Date(timeIntervalSince1970: 100)
-            )
-        }
-
-        func agentSessionLinkStatusProjection(
-            for _: AgentSessionLinkEndpointCandidate
-        ) -> AgentSessionLinkStatusProjection? {
-            AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
-        }
-
-        func agentSessionLinkInstallObservation(
-            for _: AgentSessionLinkEndpointCandidate,
-            onChange _: @escaping @MainActor () -> Void
-        ) -> AgentSessionLinkObservationToken? {
-            AgentSessionLinkObservationToken {}
-        }
-
-        func agentSessionLinkPublishProjection(
-            _: AgentMonitorPillProps,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkPublishPromptInventory(
-            _: AgentSessionLinkPromptInventory,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkPublishPassiveStatusNotices(
-            _: AgentSessionLinkPassiveStatusNotices.Snapshot,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkWithholdPromptInventory(
-            for _: DomainAgentSessionLinkEndpointIdentity
-        ) -> UInt64? {
-            nil
-        }
-
-        func agentSessionLinkReleasePromptInventoryHold(
-            _: UInt64?,
-            for _: DomainAgentSessionLinkEndpointIdentity,
-            publishing _: AgentSessionLinkPromptInventory?
-        ) {}
-
-        func agentSessionLinkTranscriptPage(
-            for _: AgentSessionLinkEndpointCandidate,
-            anchor _: AgentSessionLinkTranscriptAnchor?,
-            direction _: AgentSessionLinkReadDirectionInput,
-            maxItems _: Int,
-            maxOutputBytes _: Int,
-            readerSessionID _: UUID?
-        ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-            .failure(.endpointInvalidated)
-        }
-
-        func agentSessionLinkSendLiveness(
-            observer _: DomainAgentSessionLinkEndpointIdentity,
-            target _: DomainAgentSessionLinkEndpointIdentity
-        ) -> AgentSessionLinkSendLiveness {
-            .unavailable
-        }
-
-        func agentSessionLinkPerformSend(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkSendRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            .blocked(.shuttingDown)
-        }
-
-        func agentSessionLinkPerformCompact(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkCompactRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            .blocked(.shuttingDown)
-        }
-    }
-
-    /// Lets one test fail exactly the write it cares about, without failing the setup writes.
-    private final class WriteGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var shouldFail = false
-
-        var failsNextWrites: Bool {
-            get { lock.withLock { shouldFail } }
-            set { lock.withLock { shouldFail = newValue } }
-        }
-
-        func check() throws {
-            if failsNextWrites { throw CocoaError(.fileWriteOutOfSpace) }
-        }
-    }
-
     // MARK: - Fixture
 
     private struct Fixture {
         let bridge: AgentSessionLinkRuntimeBridge
         let authority: DomainAgentSessionLinkAuthority
-        let host: FakeHost
+        let host: TestAgentSessionLinkEndpointHost
         let store: AgentSessionOversightIntentStore
-        let gate: WriteGate
+        let gate: TestOversightWriteGate
         let observer: AgentSessionLinkEndpointCandidate
         let target: AgentSessionLinkEndpointCandidate
 
@@ -249,11 +114,11 @@ final class AgentSessionOversightPersistenceTransactionTests: XCTestCase {
             ),
             now: { Date(timeIntervalSince1970: 1000) }
         )
-        let host = FakeHost()
+        let host = TestAgentSessionLinkEndpointHost(compactBlockedOutcome: .blocked(.shuttingDown))
         let observer = makeCandidate(windowID: 1, displayName: "Planning")
         let target = makeCandidate(windowID: 2, displayName: "Build API")
         host.candidates = [observer, target]
-        let gate = WriteGate()
+        let gate = TestOversightWriteGate()
         let store = AgentSessionOversightIntentStore(
             fileURL: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
             backupsDirectoryURL: directory.appendingPathComponent("Backups", isDirectory: true),
