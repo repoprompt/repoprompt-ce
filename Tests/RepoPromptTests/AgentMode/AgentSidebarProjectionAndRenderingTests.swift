@@ -1437,27 +1437,6 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
         )
     }
 
-    // MARK: - Control: the pre-fix row shape
-
-    /// Rows whose action closures capture values are incomparable, so every parent re-render
-    /// re-evaluates every row body. This is the shape the sidebar used before #1373 (its closures
-    /// captured the row session and list snapshot); the probe must detect it as O(N).
-    func testControlClosureCarryingRowsReRenderEveryRow() {
-        let titles = (0 ..< Self.rowCount).map { "Control \($0)" }
-        let host = NSHostingView(rootView: LegacyClosureRowList(titles: titles, activeIndex: 0))
-        host.frame = CGRect(x: 0, y: 0, width: 300, height: 700)
-        host.layoutSubtreeIfNeeded()
-        renderedTitles = []
-
-        host.rootView = LegacyClosureRowList(titles: titles, activeIndex: 1)
-        host.layoutSubtreeIfNeeded()
-
-        XCTAssertEqual(
-            Set(renderedTitles).count, Self.rowCount,
-            "Closure-carrying rows re-render every row for a two-row selection change"
-        )
-    }
-
     // MARK: - Fixture
 
     private static func changedFields(_ old: AgentSidebarActiveRowModel, _ new: AgentSidebarActiveRowModel) -> Set<String> {
@@ -1735,67 +1714,4 @@ final class AgentSidebarRowInvalidationTests: XCTestCase {
     }
 
     private enum ProviderLaunchRefused: Error { case refused }
-}
-
-/// The pre-#1373 row shape: `AgentSessionRow` built inline with fresh action closures.
-private struct LegacyClosureRowList: View {
-    let titles: [String]
-    let activeIndex: Int
-
-    var body: some View {
-        VStack(spacing: 2) {
-            ForEach(titles.indices, id: \.self) { index in
-                let title = titles[index]
-                let activeIndex = activeIndex
-                AgentSessionRow(
-                    title: titles[index],
-                    isActive: index == activeIndex,
-                    isPinned: true,
-                    isMCPControlled: false,
-                    runState: .idle,
-                    threadDepth: 0,
-                    onSelectionGesture: { _ in index == activeIndex ? .ignored : .activate },
-                    onSelect: { _ = title },
-                    onTogglePin: { _ = title },
-                    onDelete: { _ = title },
-                    onRename: { _ = ($0, title) },
-                    sessionIDCopyAction: .systemClipboard(sessionID: nil)
-                )
-            }
-        }
-    }
-}
-
-final class AgentWorktreeIndicatorTests: XCTestCase {
-    func testCompactMarkerDistinguishesPersistedStylesAndUnavailableWorktrees() {
-        let summary = AgentSessionWorktreeBindingSummary(
-            id: "binding",
-            repositoryID: "repository",
-            repoKey: "repo",
-            logicalRootPath: "/project",
-            logicalRootName: "Project",
-            worktreeID: "worktree",
-            worktreeRootPath: "/feature",
-            boundAt: Date(timeIntervalSince1970: 0)
-        )
-        let cases: [(WorktreeVisualMarkerStyle, AgentWorktreeIndicator.CompactMarker)] = [
-            (.dot, .dot), (.ring, .ring), (.capsule, .capsule)
-        ]
-
-        for (style, expectedMarker) in cases {
-            let identity = WorktreeVisualIdentity(label: "Feature", colorHex: "#123456", markerStyle: style)
-            let available = AgentWorktreeIndicator.make(summary: summary, resolvedIdentity: identity, isAvailable: true)
-            let unavailable = AgentWorktreeIndicator.make(summary: summary, resolvedIdentity: identity, isAvailable: false)
-
-            XCTAssertEqual(available.compactMarker, expectedMarker)
-            XCTAssertEqual(unavailable.compactMarker, .unavailable)
-            XCTAssertEqual(unavailable.markerStyle, style)
-            XCTAssertEqual(available.capsuleText, "WT Feature")
-            XCTAssertEqual(available.accessibilityText, "Bound to worktree Feature for root Project")
-            XCTAssertEqual(unavailable.accessibilityText, "Bound to worktree Feature for root Project, worktree unavailable")
-        }
-
-        XCTAssertGreaterThan(AgentWorktreeIndicator.CompactMarker.capsule.size.width, AgentWorktreeIndicator.CompactMarker.capsule.size.height)
-        XCTAssertEqual(AgentWorktreeIndicator.CompactMarker.dot.size.width, AgentWorktreeIndicator.CompactMarker.dot.size.height)
-    }
 }

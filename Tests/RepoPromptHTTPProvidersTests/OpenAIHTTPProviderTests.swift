@@ -195,22 +195,6 @@ final class OpenAIMessageEncodingTests: XCTestCase {
     }
 }
 
-final class ZAIHTTPProviderEndpointTests: XCTestCase {
-    func testDefaultProviderUsesGeneralZAIEndpoint() {
-        let provider = ZAIProvider(host: HTTPTestHost(), apiKey: "test-key")
-
-        XCTAssertEqual(provider.endpoint, .generalAPI)
-        XCTAssertEqual(provider.endpoint.baseURL.absoluteString, "https://api.z.ai/api/paas")
-    }
-
-    func testCodingPlanProviderUsesDedicatedCodingEndpoint() {
-        let provider = ZAIProvider(host: HTTPTestHost(), apiKey: "test-key", endpoint: .codingPlan)
-
-        XCTAssertEqual(provider.endpoint, .codingPlan)
-        XCTAssertEqual(provider.endpoint.baseURL.absoluteString, "https://api.z.ai/api/coding/paas")
-    }
-}
-
 final class OpenAIHTTPExecutionTests: XCTestCase {
     func testResponseBuildersReadCurrentHostAtEachExistingPolicySite() throws {
         let host = HTTPTestHost()

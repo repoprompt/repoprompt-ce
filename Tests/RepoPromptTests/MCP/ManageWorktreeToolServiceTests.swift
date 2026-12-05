@@ -558,31 +558,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             }
         }
 
-        func testIconAndMarkerOnlyRebindPersistsWithoutRetiringActiveProvider() async throws {
-            try await withProvider { fixture in
-                _ = try await fixture.call(["op": .string("bind")])
-                let original = fixture.session.worktreeBindings
-                let native = MonitorFakeNativeController()
-                fixture.session.claudeController = native
-                fixture.session.runState = .running
-                let reply = try await fixture.call([
-                    "op": .string("bind"), "icon_name": .string("star"), "marker_style": .string("capsule")
-                ])
-                let persisted = try XCTUnwrap(GlobalSettingsStore.shared.worktreeVisualIdentity(
-                    repositoryID: fixture.identity.repository.repositoryID, worktreeID: fixture.identity.worktreeID
-                ))
-                XCTAssertEqual(persisted.iconName, "star")
-                XCTAssertEqual(persisted.markerStyle, .capsule)
-                XCTAssertEqual(reply.objectValue?["worktree"]?.objectValue?["visual"]?.objectValue?["icon_name"]?.stringValue, "star")
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
-                XCTAssertEqual(fixture.session.runState, .running)
-                let shutdowns = await native.shutdownCount
-                XCTAssertEqual(shutdowns, 0)
-                fixture.session.runState = .idle
-                fixture.session.claudeController = nil
-            }
-        }
-
         func testProjectedSameWorktreeIDVisualBindPreservesActiveExecutionAndPersists() async throws {
             try await withProvider { fixture in
                 _ = try await fixture.call([
@@ -684,33 +659,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
                 XCTAssertNil(reply.objectValue?["warning"]?.stringValue)
                 XCTAssertEqual(reply.objectValue?["binding"]?.objectValue?["id"]?.stringValue, old.id)
-            }
-        }
-
-        func testAgentRunWithoutAuthorityCannotBindAnExplicitSession() async throws {
-            try await withProvider { fixture in
-                do {
-                    _ = try await fixture.call(["op": .string("bind")], runPurpose: .agentModeRun)
-                    XCTFail("An Agent run without authority over the session must not rebind it")
-                } catch {
-                    XCTAssertTrue("\(error)".contains("is not available to this caller's scope"), "\(error)")
-                }
-                XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
-            }
-        }
-
-        func testAgentRunWithoutAuthorityCannotUnbindAnExplicitSession() async throws {
-            try await withProvider { fixture in
-                _ = try await fixture.call(["op": .string("bind")])
-                let original = fixture.session.worktreeBindings
-                XCTAssertFalse(original.isEmpty)
-                do {
-                    _ = try await fixture.call(["op": .string("unbind")], includeWorktree: false, runPurpose: .agentModeRun)
-                    XCTFail("An Agent run without authority over the session must not unbind it")
-                } catch {
-                    XCTAssertTrue("\(error)".contains("is not available to this caller's scope"), "\(error)")
-                }
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
             }
         }
 

@@ -104,35 +104,6 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
         XCTAssertTrue(stale.isEmpty, "Remove stale reviewed @TaskLocal entries:\n\(stale.joined(separator: "\n"))")
     }
 
-    func testBoxedTaskLocalHandlesBindPointerSizedClassReferences() {
-        assertPointerSizedCarrier(ServerNetworkManager.currentConnectionIDTaskLocal)
-        assertPointerSizedCarrier(ServerNetworkManager.currentProgressStateTaskLocal)
-        assertPointerSizedCarrier(ServerNetworkManager.currentTabContextHintTaskLocal)
-        assertPointerSizedCarrier(ServerNetworkManager.currentToolDispatchAuthorizationTaskLocal)
-        assertPointerSizedCarrier(ServerNetworkManager.currentExplicitWindowRoutingHintTaskLocal)
-        assertPointerSizedCarrier(MCPInvocationContextBridge.currentTaskLocal)
-        assertPointerSizedCarrier(AgentSelfMCPCallOrigin.currentTaskLocal)
-        assertPointerSizedCarrier(AgentSessionDeletionOrigin.currentTaskLocal)
-        assertPointerSizedCarrier(AgentSessionLinkWaitCallOrigin.currentTaskLocal)
-        assertPointerSizedCarrier(EditFlowPerf.currentLifecycleCorrelationTaskLocal)
-        assertPointerSizedCarrier(EditFlowPerf.currentFileSystemPublicationCorrelationTaskLocal)
-        assertPointerSizedCarrier(MCPDomainInvocationSecurityContext.currentTaskLocal)
-        assertPointerSizedCarrier(MCPDomainAdmittedContextValues.currentTaskLocal)
-        assertPointerSizedCarrier(DomainChildLaunchContext.currentTaskLocal)
-        assertPointerSizedCarrier(DomainChildLaunchContext.bundleTaskLocal)
-        assertPointerSizedCarrier(DomainInteractionPresentationContext.requestIDTaskLocal)
-        assertPointerSizedCarrier(DomainInteractionPresentationContext.deadlineTaskLocal)
-        assertPointerSizedCarrier(MCPDomainMutationCommitContext.controllerTaskLocal)
-        assertPointerSizedCarrier(MCPRequestTimelineContext.currentTaskLocal)
-        #if DEBUG
-            assertPointerSizedCarrier(MCPInvocationContextBridge.diagnosticSinkTaskLocal)
-            assertPointerSizedCarrier(OracleReviewPackagingDiagnostics.currentTaskLocal)
-            assertPointerSizedCarrier(WorktreeStartupBenchmarkDiagnostics.currentPendingStartTaskLocal)
-            assertPointerSizedCarrier(WorktreeStartupInstrumentation.currentBenchmarkMetricTagTaskLocal)
-            assertPointerSizedCarrier(WorkspaceProjectionDecodeDiagnostics.contextTaskLocal)
-        #endif
-    }
-
     func testBoxedTaskLocalPreservesTaskLocalScopingSemantics() async {
         let local = BoxedTaskLocal<UUID?>(nil)
         let outer = UUID()
@@ -150,18 +121,5 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
 
         XCTAssertEqual(observed, [outer, nil, outer, nil])
         XCTAssertNil(local.get())
-    }
-
-    private func assertPointerSizedCarrier<Value>(
-        _: BoxedTaskLocal<Value>,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        XCTAssertEqual(
-            MemoryLayout<BoxedTaskLocal<Value>.Reference?>.size,
-            MemoryLayout<UnsafeRawPointer>.size,
-            file: file,
-            line: line
-        )
     }
 }

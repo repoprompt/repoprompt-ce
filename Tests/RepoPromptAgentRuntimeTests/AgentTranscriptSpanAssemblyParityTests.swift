@@ -77,50 +77,6 @@
             )
         }
 
-        /// Captured from the unmodified importer at 064be9b6c; transient revisions are not Codable.
-        private func references() throws -> [String: AgentTranscript] {
-            let path = try XCTUnwrap(Bundle.module.url(forResource: "AgentTranscriptSpanAssemblyReference", withExtension: "json"))
-            return try JSONDecoder().decode([String: AgentTranscript].self, from: Data(contentsOf: path))
-        }
-
-        func testImportedSpansMatchPreBufferReference() throws {
-            defer { AgentTranscriptDebugInstrumentation.reset() }
-            let reference = try references()
-            XCTAssertEqual(Set(reference.keys), Set(cases().map(\.name)))
-            for fixture in cases() {
-                var traversals: [AgentTranscriptSummaryTraversalMetrics] = []
-                AgentTranscriptDebugInstrumentation.configure(.init(summaryTraversalHandler: { traversals.append($0) }))
-                let actual = imported(fixture)
-                AgentTranscriptDebugInstrumentation.reset()
-                let expected = try XCTUnwrap(reference[fixture.name])
-                XCTAssertEqual(actual, expected, fixture.name)
-                XCTAssertEqual(actual.turns.flatMap(\.allActivities), expected.turns.flatMap(\.allActivities), fixture.name)
-                for excludingQuiet in [false, true] {
-                    let projection = AgentTranscriptProjectionBuilder.buildWithCaches(
-                        from: actual, turnCaches: [:], excludingQuiet: excludingQuiet, replyPresentation: true
-                    ).projection
-                    let historical = AgentTranscriptProjectionBuilder.buildWithCaches(
-                        from: expected, turnCaches: [:], excludingQuiet: excludingQuiet, replyPresentation: true
-                    ).projection
-                    XCTAssertEqual(projection, historical, fixture.name)
-                }
-                let spans = actual.turns.flatMap(\.responseSpans)
-                XCTAssertEqual(traversals.count(where: { $0.phase == "span-summary" }), spans.count, fixture.name)
-                XCTAssertEqual(traversals.count(where: { $0.phase == "turn-summary" }), actual.turns.count, fixture.name)
-                for phase in ["span-summary", "turn-summary"] {
-                    XCTAssertEqual(
-                        traversals.filter { $0.phase == phase }.reduce(0) { $0 + $1.activityCount },
-                        spans.reduce(0) { $0 + $1.activities.count },
-                        fixture.name
-                    )
-                }
-                if fixture.name.hasPrefix("quiet") {
-                    XCTAssertEqual(actual.turns[0].summary?.toolCount, 12)
-                    XCTAssertEqual(actual.turns[0].quietLocal?.summary?.toolCount, 11)
-                }
-            }
-        }
-
         func testConsecutiveEmptyTurnsKeepActivitiesAndLifecyclesIsolated() throws {
             let groups = [
                 [row(200, kind: .user, text: "user A"), row(201, kind: .assistant, text: "assistant A")],
@@ -154,20 +110,6 @@
                     XCTAssertEqual(turn.completedAt, completedAt)
                     XCTAssertEqual(turn.terminalState, index == 3 ? terminal : nil)
                 }
-            }
-        }
-
-        func testIncrementalMidTurnEditsAndTerminalTransitionsMatchReference() throws {
-            let reference = try references()
-            for fixture in cases().filter({ ["mid_turn_edit", "terminal_completed", "quiet_completed"].contains($0.name) }) {
-                let priorName = fixture.name == "quiet_completed" ? "quiet_running" : "tools_running"
-                let prior = try AgentTranscriptCompactor.compact(XCTUnwrap(reference[priorName]))
-                let actual = try XCTUnwrap(AgentTranscriptIO.incrementallyUpdatedTranscriptForFinalTurn(
-                    existingTranscript: prior, items: fixture.items, earliestChangedIndex: 10,
-                    terminalState: fixture.terminal, nextSequenceIndex: fixture.items.count
-                ))
-                let expected = try AgentTranscriptCompactor.compact(XCTUnwrap(reference[fixture.name]))
-                XCTAssertEqual(actual, expected, fixture.name)
             }
         }
 

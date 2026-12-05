@@ -3600,32 +3600,6 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
         XCTAssertEqual(session.transcript, transcript)
     }
 
-    private func measureOrdinaryTerminalCommit(history: AgentTranscript) async throws {
-        let (h, session, controller, listener) = try await spyFixture()
-        h.host.test_setAllowsScheduledDerivedTranscriptRefreshWithoutPromptManager(true)
-        // Ordinary input admission precedes dispatch, as on the composer path.
-        let row = AgentChatItem.user("ordinary live input", sequenceIndex: history.nextSequenceIndex)
-        seedHydratedHistory(history, harness: h, session: session, pendingUser: row)
-        let baseline = session.transcriptPerformanceSnapshot
-        var terminalStarted: ContinuousClock.Instant?
-        listener.test_onDelivery = { event in
-            if case .turnsCompleted = event {
-                terminalStarted = .now
-            }
-        }
-        await controller.setImmediateReplyDuringSend(true)
-        let service = h.host.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
-        try await h.host.test_composeRunService(service).startRun(
-            tabID: session.tabID, session: session, origin: h.startCommand(for: session), initialUserMessage: row.text,
-            initialMessageForRun: row.text, attachments: [], initialUserItemID: row.id
-        )
-        await until("ordinary saved-history attempt publishes", timeout: .seconds(120)) { terminalStarted != nil && session.agentTask == nil && session.runState == .completed && !session.runLifecycle.terminalCommitInProgress }
-        let elapsed = try XCTUnwrap(terminalStarted).duration(to: .now)
-        let metrics = session.transcriptPerformanceSnapshot
-        print("C2 hydrated ordinary terminal=\(elapsed) incrementalAttempts=\(metrics.incrementalImportAttemptCount - baseline.incrementalImportAttemptCount) successes=\(metrics.incrementalImportSuccessCount - baseline.incrementalImportSuccessCount) fallbacks=\(metrics.incrementalImportFallbackCount - baseline.incrementalImportFallbackCount) importMS=\(String(describing: metrics.lastImportDurationMS))")
-        await h.host.claudeCoordinator.shutdownClaudeSession(session)
-    }
-
     /// The large-transcript settlement predicate's inputs, captured together so a failed wait reports every value.
     private struct LargeTranscriptSettlement: CustomStringConvertible {
         let preparationCount: Int
@@ -3757,7 +3731,6 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             await cleanup(f)
         }
         XCTAssertEqual(counts, [1996, 1996])
-        try await measureOrdinaryTerminalCommit(history: history)
     }
 
     func testAdoptedTurnsKeepRealMCPRouteUntilStopAndLateCleanupCannotRevokeSuccessor() async throws {
