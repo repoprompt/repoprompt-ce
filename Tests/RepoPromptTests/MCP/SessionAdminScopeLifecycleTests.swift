@@ -7613,77 +7613,71 @@ final class SessionAdminDeferredOutcomeTests: XCTestCase {
         XCTAssertEqual(restricted["deferred_outcomes"], .array([]), "A prior outcome must not disclose an out-of-scope target")
     }
 
-    func testDeferredBindLimitRefusalIsPermanentAndPointsAtScopeStatus() async throws {
-        let fixture = SessionAdminStructureTests.Fixture()
-        let caller = UUID(), target = UUID()
-        fixture.provenance.add(caller, parent: nil)
-        fixture.provenance.add(target, parent: caller)
-        try fixture.grant(caller)
-        let host = Host(base: fixture.worktrees)
-        host.bindingError = SessionAdminHostError.guardrailExceeded(limit: 1, current: 1)
-        let handler = SessionAdminWorktreeHandler(
-            context: .init(scopes: fixture.runtime, projector: fixture.projector), host: host, ownership: fixture.ownership
-        )
-        fixture.core.register(handler)
-        fixture.worktrees.idle[target] = false
-        let queued = try await fixture.value(
-            .adminWorktreeBind,
-            caller: caller,
-            targets: [target],
-            args: ["worktree": .string("test-worktree"), "apply": .string("next_boundary")]
-        )
-        XCTAssertEqual(queued["items"]?.arrayValue?.first?.objectValue?["result"], .string("queued"))
-        fixture.worktrees.becomeIdle(target)
-        await handler.settleDeferredBinds()
-        XCTAssertNil(handler.pendingBinds[target])
-        let inventory = try await fixture.value(.adminWorktreeInventory, caller: caller)
-        let outcome = try XCTUnwrap(inventory["deferred_outcomes"]?.arrayValue?.first?.objectValue)
-        XCTAssertEqual(outcome["session_id"], .string(target.uuidString))
-        XCTAssertEqual(outcome["result"], .string("not_applied"))
-        XCTAssertEqual(outcome["code"], .string("bind_failed"))
-        // A configured limit is permanent: no unchanged retry, and recovery points at the scope.
-        XCTAssertEqual(outcome["subreason"], .string("worktree_limit_reached"))
-        XCTAssertEqual(outcome["retryable"], .bool(false))
-        XCTAssertEqual(outcome["next_call"]?.objectValue?["arguments"]?.objectValue?["op"], .string("scope_status"))
-        XCTAssertEqual(inventory["pending_binds"], .array([]))
-    }
+    func testDeferredBindFailureOutcomesClassifyPermanentVsRetryableRecovery() async throws {
+        let cases: [(
+            label: String,
+            bindingError: SessionAdminHostError,
+            subreason: String,
+            retryable: Bool,
+            expectedNextOp: String,
+            includesOriginalBindTarget: Bool
+        )] = [
+            (
+                label: "permanent limit refusal points at scope_status",
+                bindingError: .guardrailExceeded(limit: 1, current: 1),
+                subreason: "worktree_limit_reached",
+                retryable: false,
+                expectedNextOp: "scope_status",
+                includesOriginalBindTarget: false
+            ),
+            (
+                label: "transient idle-boundary timeout retries complete bind call",
+                bindingError: .notIdle,
+                subreason: "no_idle_boundary",
+                retryable: true,
+                expectedNextOp: "worktree_bind",
+                includesOriginalBindTarget: true
+            )
+        ]
 
-    func testDeferredBindIdleTimeoutIsRetryableWithCompleteBindCall() async throws {
-        let fixture = SessionAdminStructureTests.Fixture()
-        let caller = UUID(), target = UUID()
-        fixture.provenance.add(caller, parent: nil)
-        fixture.provenance.add(target, parent: caller)
-        try fixture.grant(caller)
-        let host = Host(base: fixture.worktrees)
-        host.bindingError = SessionAdminHostError.notIdle
-        let handler = SessionAdminWorktreeHandler(
-            context: .init(scopes: fixture.runtime, projector: fixture.projector), host: host, ownership: fixture.ownership
-        )
-        fixture.core.register(handler)
-        fixture.worktrees.idle[target] = false
-        let queued = try await fixture.value(
-            .adminWorktreeBind,
-            caller: caller,
-            targets: [target],
-            args: ["worktree": .string("test-worktree"), "apply": .string("next_boundary")]
-        )
-        XCTAssertEqual(queued["items"]?.arrayValue?.first?.objectValue?["result"], .string("queued"))
-        fixture.worktrees.becomeIdle(target)
-        await handler.settleDeferredBinds()
-        XCTAssertNil(handler.pendingBinds[target])
-        let inventory = try await fixture.value(.adminWorktreeInventory, caller: caller)
-        let outcome = try XCTUnwrap(inventory["deferred_outcomes"]?.arrayValue?.first?.objectValue)
-        XCTAssertEqual(outcome["session_id"], .string(target.uuidString))
-        XCTAssertEqual(outcome["result"], .string("not_applied"))
-        XCTAssertEqual(outcome["code"], .string("bind_failed"))
-        // The idle-boundary timeout is transient: retry the complete original bind call.
-        XCTAssertEqual(outcome["subreason"], .string("no_idle_boundary"))
-        XCTAssertEqual(outcome["retryable"], .bool(true))
-        let recovery = outcome["next_call"]?.objectValue?["arguments"]?.objectValue
-        XCTAssertEqual(recovery?["op"], .string("worktree_bind"))
-        XCTAssertEqual(recovery?["session_id"], .string(target.uuidString))
-        XCTAssertEqual(recovery?["worktree"], .string("test-worktree"))
-        XCTAssertEqual(inventory["pending_binds"], .array([]))
+        for scenario in cases {
+            let fixture = SessionAdminStructureTests.Fixture()
+            let caller = UUID(), target = UUID()
+            fixture.provenance.add(caller, parent: nil)
+            fixture.provenance.add(target, parent: caller)
+            try fixture.grant(caller)
+            let host = Host(base: fixture.worktrees)
+            host.bindingError = scenario.bindingError
+            let handler = SessionAdminWorktreeHandler(
+                context: .init(scopes: fixture.runtime, projector: fixture.projector), host: host, ownership: fixture.ownership
+            )
+            fixture.core.register(handler)
+            fixture.worktrees.idle[target] = false
+            let queued = try await fixture.value(
+                .adminWorktreeBind,
+                caller: caller,
+                targets: [target],
+                args: ["worktree": .string("test-worktree"), "apply": .string("next_boundary")]
+            )
+            XCTAssertEqual(queued["items"]?.arrayValue?.first?.objectValue?["result"], .string("queued"), scenario.label)
+            fixture.worktrees.becomeIdle(target)
+            await handler.settleDeferredBinds()
+            XCTAssertNil(handler.pendingBinds[target], scenario.label)
+            let inventory = try await fixture.value(.adminWorktreeInventory, caller: caller)
+            let outcome = try XCTUnwrap(inventory["deferred_outcomes"]?.arrayValue?.first?.objectValue, scenario.label)
+            XCTAssertEqual(outcome["session_id"], .string(target.uuidString), scenario.label)
+            XCTAssertEqual(outcome["result"], .string("not_applied"), scenario.label)
+            XCTAssertEqual(outcome["code"], .string("bind_failed"), scenario.label)
+            XCTAssertEqual(outcome["subreason"], .string(scenario.subreason), scenario.label)
+            XCTAssertEqual(outcome["retryable"], .bool(scenario.retryable), scenario.label)
+            let recovery = outcome["next_call"]?.objectValue?["arguments"]?.objectValue
+            XCTAssertEqual(recovery?["op"], .string(scenario.expectedNextOp), scenario.label)
+            if scenario.includesOriginalBindTarget {
+                XCTAssertEqual(recovery?["session_id"], .string(target.uuidString), scenario.label)
+                XCTAssertEqual(recovery?["worktree"], .string("test-worktree"), scenario.label)
+            }
+            XCTAssertEqual(inventory["pending_binds"], .array([]), scenario.label)
+        }
     }
 
     func testWorktreeInventoryRefusesRevocationAndMembershipChangeDuringPrunabilityAwait() async throws {

@@ -9828,92 +9828,65 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         XCTAssertTrue(fixture.host.candidates.contains(fixture.target))
     }
 
-    func testRetiringFenceRejectsAddAlreadyPastPreflightAndReservation() async throws {
-        let fixture = makeFixture()
-        try installLaneIntentStore(fixture)
-        fixture.host.laneProvenance[fixture.target.domainEndpoint] = fixture.observer.sessionID
-        guard case .added = await addLink(fixture) else { return XCTFail("seed link failed") }
-        let other = makeCandidate(windowID: 4)
-        fixture.host.candidates.append(other)
-        let reserved = expectation(description: "racing Add owns a reservation")
-        var releaseAdd: CheckedContinuation<Void, Never>?
-        fixture.bridge.test_afterReservationBeforeActivation = { pair in
-            guard pair.observerSessionID == other.sessionID else { return }
-            reserved.fulfill()
-            await withCheckedContinuation { releaseAdd = $0 }
-        }
-        let addCompleted = expectation(description: "racing Add settled")
-        var addOutcome: AgentMonitorAddOutcome?
-        Task { @MainActor in
-            addOutcome = await fixture.bridge.addMonitorLink(
-                observerEndpoint: other.domainEndpoint,
-                targetEndpoint: fixture.target.domainEndpoint
-            )
-            addCompleted.fulfill()
-        }
-        await fulfillment(of: [reserved], timeout: 3)
-        fixture.host.beforeRetireCommit = {
-            releaseAdd?.resume()
-            await self.fulfillment(of: [addCompleted], timeout: 3)
-        }
-        let retired = expectation(description: "retire settled without Add joining its pair lane")
-        var retireOutcome: AgentSessionLaneRetireOutcome?
-        Task { @MainActor in
-            retireOutcome = await fixture.bridge.retireLane(
-                observerEndpoint: fixture.observer.domainEndpoint,
-                targetSessionID: fixture.target.sessionID
-            )
-            retired.fulfill()
-        }
-        await fulfillment(of: [retired], timeout: 3)
-        XCTAssertEqual(retireOutcome, .retired(sessionID: fixture.target.sessionID))
-        XCTAssertEqual(addOutcome, .failed(.closing))
-        let inbound = await fixture.authority.links(forTarget: fixture.target.sessionID)
-        XCTAssertTrue(inbound.items.isEmpty)
-    }
+    func testRetiringFenceRejectsRacingAddPastPreflightAndReservationForBothDirections() async throws {
+        let cases: [(label: String, windowID: Int, laneIsObserver: Bool)] = [
+            ("inbound Add targeting retiring lane", 4, false),
+            ("outbound Add observed by retiring lane", 45, true)
+        ]
 
-    func testRetiringFenceSettlesLaneObserverReservationBeforeStash() async throws {
-        let fixture = makeFixture()
-        try installLaneIntentStore(fixture)
-        fixture.host.laneProvenance[fixture.target.domainEndpoint] = fixture.observer.sessionID
-        guard case .added = await addLink(fixture) else { return XCTFail("seed link failed") }
-        let other = makeCandidate(windowID: 45)
-        fixture.host.candidates.append(other)
-        let reserved = expectation(description: "lane observer Add reserved before retirement")
-        var releaseAdd: CheckedContinuation<Void, Never>?
-        fixture.bridge.test_afterReservationBeforeActivation = { pair in
-            guard pair.observerSessionID == fixture.target.sessionID else { return }
-            reserved.fulfill()
-            await withCheckedContinuation { releaseAdd = $0 }
+        for scenario in cases {
+            let fixture = makeFixture()
+            try installLaneIntentStore(fixture)
+            fixture.host.laneProvenance[fixture.target.domainEndpoint] = fixture.observer.sessionID
+            guard case .added = await addLink(fixture) else {
+                XCTFail("seed link failed (\(scenario.label))")
+                continue
+            }
+            let other = makeCandidate(windowID: scenario.windowID)
+            fixture.host.candidates.append(other)
+            let observer = scenario.laneIsObserver ? fixture.target : other
+            let target = scenario.laneIsObserver ? other : fixture.target
+            let reserved = expectation(description: "racing Add owns a reservation (\(scenario.label))")
+            var releaseAdd: CheckedContinuation<Void, Never>?
+            fixture.bridge.test_afterReservationBeforeActivation = { pair in
+                guard pair.observerSessionID == observer.sessionID else { return }
+                reserved.fulfill()
+                await withCheckedContinuation { releaseAdd = $0 }
+            }
+            let addCompleted = expectation(description: "racing Add settled (\(scenario.label))")
+            var addOutcome: AgentMonitorAddOutcome?
+            Task { @MainActor in
+                addOutcome = await fixture.bridge.addMonitorLink(
+                    observerEndpoint: observer.domainEndpoint,
+                    targetEndpoint: target.domainEndpoint
+                )
+                addCompleted.fulfill()
+            }
+            await fulfillment(of: [reserved], timeout: 3)
+            fixture.host.beforeRetireCommit = {
+                releaseAdd?.resume()
+                await self.fulfillment(of: [addCompleted], timeout: 3)
+            }
+            let retired = expectation(description: "retire settled with racing Add fenced (\(scenario.label))")
+            var retireOutcome: AgentSessionLaneRetireOutcome?
+            Task { @MainActor in
+                retireOutcome = await fixture.bridge.retireLane(
+                    observerEndpoint: fixture.observer.domainEndpoint,
+                    targetSessionID: fixture.target.sessionID
+                )
+                retired.fulfill()
+            }
+            await fulfillment(of: [retired], timeout: 3)
+            XCTAssertEqual(retireOutcome, .retired(sessionID: fixture.target.sessionID), scenario.label)
+            XCTAssertEqual(addOutcome, .failed(.closing), scenario.label)
+            if scenario.laneIsObserver {
+                let outbound = await fixture.authority.links(forObserver: fixture.target.sessionID)
+                XCTAssertTrue(outbound.items.isEmpty, scenario.label)
+            } else {
+                let inbound = await fixture.authority.links(forTarget: fixture.target.sessionID)
+                XCTAssertTrue(inbound.items.isEmpty, scenario.label)
+            }
         }
-        let addCompleted = expectation(description: "observer-side Add settles")
-        var addOutcome: AgentMonitorAddOutcome?
-        Task { @MainActor in
-            addOutcome = await fixture.bridge.addMonitorLink(
-                observerEndpoint: fixture.target.domainEndpoint,
-                targetEndpoint: other.domainEndpoint
-            )
-            addCompleted.fulfill()
-        }
-        await fulfillment(of: [reserved], timeout: 3)
-        fixture.host.beforeRetireCommit = {
-            releaseAdd?.resume()
-            await self.fulfillment(of: [addCompleted], timeout: 3)
-        }
-        let completed = expectation(description: "retire settles with observer Add fenced")
-        var outcome: AgentSessionLaneRetireOutcome?
-        Task { @MainActor in
-            outcome = await fixture.bridge.retireLane(
-                observerEndpoint: fixture.observer.domainEndpoint,
-                targetSessionID: fixture.target.sessionID
-            )
-            completed.fulfill()
-        }
-        await fulfillment(of: [completed], timeout: 3)
-        XCTAssertEqual(outcome, .retired(sessionID: fixture.target.sessionID))
-        XCTAssertEqual(addOutcome, .failed(.closing))
-        let outbound = await fixture.authority.links(forObserver: fixture.target.sessionID)
-        XCTAssertTrue(outbound.items.isEmpty)
     }
 }
 
