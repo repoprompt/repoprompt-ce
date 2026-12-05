@@ -5,6 +5,7 @@
 //  Settings view for managing workspace operation permissions.
 //
 
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct PermissionsSettingsView: View {

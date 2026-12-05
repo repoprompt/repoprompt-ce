@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 
 @MainActor

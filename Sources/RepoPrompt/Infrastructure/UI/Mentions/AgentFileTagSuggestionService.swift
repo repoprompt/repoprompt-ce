@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
