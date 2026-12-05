@@ -954,14 +954,26 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         requestedWorkspaceID: String?,
         authorizeDispatch: RemoteDispatchAuthorization
     ) async throws -> WindowContext {
-        if let requestedWorkspaceID, let workspaceID = UUID(uuidString: requestedWorkspaceID) {
+        guard let manager = windowStatesManager else {
+            throw RemoteAgentControlServiceError.sessionNotFound
+        }
+        let workspaceID = requestedWorkspaceID.flatMap { UUID(uuidString: $0) }
+        // A window can read a saved chat even when another window owns its live session.
+        // Prefer the exact writer's presentation before consulting the workspace catalog.
+        if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: sessionID, expectedWorkspaceID: workspaceID
+        ), writer.isCurrent, let window = manager.allWindows.first(where: {
+            !$0.isClosing && $0.workspaceManager.activeWorkspaceID == writer.identity.workspaceID
+                && $0.agentModeViewModel.runtimeSessionStore === writer.scope
+                && !$0.agentModeViewModel.isAwaitingWorkspaceAdoption
+        }) {
+            return WindowContext(window: window)
+        }
+        if let workspaceID {
             let context = try await activateWorkspace(workspaceID, authorizeDispatch: authorizeDispatch)
             if await canResolveSession(sessionID, in: context) {
                 return context
             }
-        }
-        guard let manager = windowStatesManager else {
-            throw RemoteAgentControlServiceError.sessionNotFound
         }
         for window in manager.allWindows where !window.isClosing {
             let context = WindowContext(window: window)
