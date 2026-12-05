@@ -145,6 +145,7 @@ public struct CodeMapEngine: Sendable {
         try walkDirectory(
             at: canonicalRoot,
             relativePrefix: "",
+            rootPathComponents: canonicalRoot.pathComponents,
             options: options,
             fileLimit: fileLimit,
             visitedDirectories: &visitedDirectories,
@@ -162,9 +163,72 @@ public struct CodeMapEngine: Sendable {
         )
     }
 
+    private struct DirectoryEntry {
+        enum Kind {
+            case directory
+            case source(CodeMapLanguage)
+        }
+
+        let name: String
+        let url: URL
+        let kind: Kind
+
+        /// The first character after a directory's name in every descendant path is "/".
+        /// Include it when ordering siblings so the walk and maxFiles use full path order.
+        var sortKey: String {
+            switch kind {
+            case .directory: name + "/"
+            case .source: name
+            }
+        }
+    }
+
+    private static func directoryEntry(
+        _ url: URL,
+        rootPathComponents: [String],
+        options: CodeMapOptions
+    ) -> DirectoryEntry? {
+        let name = url.lastPathComponent
+        guard options.includeHidden || !name.hasPrefix("."),
+              let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+        else {
+            return nil
+        }
+
+        let targetURL: URL
+        let targetValues: URLResourceValues
+        if values.isSymbolicLink == true {
+            guard options.followSymlinks else { return nil }
+            targetURL = url.standardizedFileURL.resolvingSymlinksInPath()
+            guard targetURL.pathComponents.starts(with: rootPathComponents),
+                  let resolvedValues = try? targetURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+            else {
+                return nil
+            }
+            targetValues = resolvedValues
+        } else {
+            targetURL = url
+            targetValues = values
+        }
+
+        if targetValues.isDirectory == true {
+            guard !options.excludedDirectoryNames.contains(name) else { return nil }
+            return DirectoryEntry(name: name, url: targetURL, kind: .directory)
+        }
+
+        guard targetValues.isRegularFile == true,
+              let language = CodeMapLanguage(url: url),
+              options.languages?.contains(language) ?? true
+        else {
+            return nil
+        }
+        return DirectoryEntry(name: name, url: targetURL, kind: .source(language))
+    }
+
     private func walkDirectory(
         at directoryURL: URL,
         relativePrefix: String,
+        rootPathComponents: [String],
         options: CodeMapOptions,
         fileLimit: Int?,
         visitedDirectories: inout Set<String>,
@@ -187,41 +251,27 @@ public struct CodeMapEngine: Sendable {
             return
         }
 
-        let sortedEntries = entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let sortedEntries = entries
+            .compactMap { Self.directoryEntry($0, rootPathComponents: rootPathComponents, options: options) }
+            .sorted { $0.sortKey < $1.sortKey }
 
         for entry in sortedEntries {
             if truncated {
                 return
             }
 
-            let name = entry.lastPathComponent
-            if !options.includeHidden, name.hasPrefix(".") {
-                continue
-            }
-
-            let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
-            let isSymlink = values?.isSymbolicLink == true
-            if isSymlink, !options.followSymlinks {
-                continue
-            }
-
-            let targetURL = isSymlink ? entry.standardizedFileURL.resolvingSymlinksInPath() : entry
-            let targetValues = isSymlink
-                ? (try? targetURL.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey]))
-                : values
-            let relativePath = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
-
-            if targetValues?.isDirectory == true {
-                if options.excludedDirectoryNames.contains(name) {
-                    continue
-                }
-                let canonicalSubdirPath = targetURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let relativePath = relativePrefix.isEmpty ? entry.name : "\(relativePrefix)/\(entry.name)"
+            let language: CodeMapLanguage
+            switch entry.kind {
+            case .directory:
+                let canonicalSubdirPath = entry.url.standardizedFileURL.resolvingSymlinksInPath().path
                 guard visitedDirectories.insert(canonicalSubdirPath).inserted else {
                     continue
                 }
                 try walkDirectory(
-                    at: targetURL,
+                    at: entry.url,
                     relativePrefix: relativePath,
+                    rootPathComponents: rootPathComponents,
                     options: options,
                     fileLimit: fileLimit,
                     visitedDirectories: &visitedDirectories,
@@ -231,17 +281,10 @@ public struct CodeMapEngine: Sendable {
                     skippedFiles: &skippedFiles
                 )
                 continue
+            case let .source(sourceLanguage):
+                language = sourceLanguage
             }
 
-            guard targetValues?.isRegularFile == true else {
-                continue
-            }
-            guard let language = CodeMapLanguage(url: entry) else {
-                continue
-            }
-            if let allowedLanguages = options.languages, !allowedLanguages.contains(language) {
-                continue
-            }
             if let fileLimit, processedCount >= fileLimit {
                 truncated = true
                 return
@@ -250,7 +293,7 @@ public struct CodeMapEngine: Sendable {
             processedCount += 1
             do {
                 let summary = try extractFile(
-                    at: targetURL,
+                    at: entry.url,
                     language: language,
                     relativePath: relativePath
                 )

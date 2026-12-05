@@ -30,7 +30,7 @@ public struct CodeMapOptions: Equatable, Hashable, Sendable {
     public var includeEmptyFiles: Bool
     /// Optional cap on the number of supported files processed before stopping traversal.
     public var maxFiles: Int?
-    /// Whether symbolic links are followed during directory traversal.
+    /// Whether to follow symbolic links that resolve within the scan root.
     public var followSymlinks: Bool
 
     public init(

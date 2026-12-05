@@ -269,6 +269,62 @@ final class CodeMapPublicAPITests: XCTestCase {
         }
     }
 
+    func testDirectoryOrdersPrefixSiblingsBeforeApplyingFileLimit() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for name in ["lib", "unmapped"] {
+            try FileManager.default.createDirectory(
+                at: root.appendingPathComponent(name),
+                withIntermediateDirectories: true
+            )
+        }
+        for path in ["lib.swift", "lib/index.swift"] {
+            try "struct Example {}\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+        }
+        for path in ["unmapped.swift", "unmapped/index.swift"] {
+            try "// empty\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+        }
+
+        let engine = CodeMapEngine()
+        let summary = try engine.extractDirectory(at: root)
+        XCTAssertEqual(summary.files.map(\.path), ["lib.swift", "lib/index.swift"])
+        XCTAssertEqual(summary.skippedFiles.map(\.relativePath), ["unmapped.swift", "unmapped/index.swift"])
+
+        let limited = try engine.extractDirectory(at: root, options: CodeMapOptions(maxFiles: 1))
+        XCTAssertTrue(limited.truncated)
+        XCTAssertEqual(limited.files.map(\.path), ["lib.swift"])
+        XCTAssertTrue(limited.skippedFiles.isEmpty)
+    }
+
+    func testDirectoryFollowsOnlyLinksWithinCanonicalRoot() throws {
+        let tempRoot = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let root = tempRoot.appendingPathComponent("root", isDirectory: true)
+        let internalDirectory = root.appendingPathComponent("internal", isDirectory: true)
+        let sibling = tempRoot.appendingPathComponent("root-sibling", isDirectory: true)
+        let internalFile = internalDirectory.appendingPathComponent("valid.swift")
+        let siblingFile = sibling.appendingPathComponent("unrelated.swift")
+        let fileManager = FileManager.default
+
+        for directory in [internalDirectory, sibling] {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        for file in [internalFile, siblingFile] {
+            try "struct Example {}\n".write(to: file, atomically: true, encoding: .utf8)
+        }
+
+        try fileManager.createSymbolicLink(at: root.appendingPathComponent("alias.swift"), withDestinationURL: internalFile)
+        try fileManager.createSymbolicLink(at: root.appendingPathComponent("cycle"), withDestinationURL: root)
+        try fileManager.createSymbolicLink(at: root.appendingPathComponent("outside"), withDestinationURL: sibling)
+        try fileManager.createSymbolicLink(at: root.appendingPathComponent("outside.swift"), withDestinationURL: siblingFile)
+
+        let summary = try CodeMapEngine.shared.extractDirectory(at: root, options: CodeMapOptions(followSymlinks: true))
+        XCTAssertEqual(summary.files.map(\.path), ["alias.swift", "internal/valid.swift"])
+        XCTAssertTrue(summary.skippedFiles.isEmpty)
+    }
+
     private func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CodeMapPublicAPITests-\(UUID().uuidString)", isDirectory: true)
