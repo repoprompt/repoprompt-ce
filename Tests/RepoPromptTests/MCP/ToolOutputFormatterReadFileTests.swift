@@ -219,6 +219,23 @@ final class ToolOutputFormatterReadFileTests: XCTestCase {
         XCTAssertTrue(text.contains("two\nthree\nfour"), text)
     }
 
+    func testApplyEditsNoChangeReceiptUsesExplicitStatusInDecodedAndFallbackResults() throws {
+        for extra in [[:], ["results": Value.string("legacy")]] {
+            var object: [String: Value] = [
+                "status": .string("no_change"),
+                "edits_requested": .int(2),
+                "edits_applied": .int(0)
+            ]
+            object.merge(extra) { _, new in new }
+            let blocks = ToolOutputFormatter.formatApplyEdits(value: .object(object), emitResources: false)
+            let text = try Self.onlyText(blocks)
+            XCTAssertTrue(text.contains("## Apply Edits ℹ️"), text)
+            XCTAssertTrue(text.contains("No net change"), text)
+            XCTAssertFalse(text.contains("✅"), text)
+            XCTAssertFalse(text.contains("❌"), text)
+        }
+    }
+
     private static func onlyText(_ blocks: [MCP.Tool.Content]) throws -> String {
         let first = try XCTUnwrap(blocks.first)
         guard case let .text(text, _, _) = first else {

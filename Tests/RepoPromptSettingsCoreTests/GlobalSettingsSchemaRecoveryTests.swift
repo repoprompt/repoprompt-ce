@@ -1,16 +1,14 @@
 import Foundation
-@testable import RepoPromptApp
-import RepoPromptSettingsCore
-import RepoPromptShared
+@testable import RepoPromptSettingsCore
 import XCTest
 
 final class GlobalSettingsSchemaRecoveryTests: XCTestCase {
     @MainActor
     func testDefaultSettingsStoreInUnitTestsUsesAnIsolatedDirectory() {
-        XCTAssertTrue(AppLaunchConfiguration.isUnitTestProcess)
+        XCTAssertTrue(SettingsProcessEnvironment.isUnitTestProcess)
         let url = GlobalSettingsFileStore.defaultFileURL()
         let liveURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("\(MCPFilesystemIdentity.current.applicationStateDirectoryName)/Settings/globalSettings.json")
+            .appendingPathComponent("\(GlobalSettingsFileStore.appSupportDirectoryName)/Settings/globalSettings.json")
         XCTAssertNotEqual(url.standardizedFileURL, liveURL.standardizedFileURL)
         XCTAssertTrue(url.path.contains("RepoPromptCE-unit-settings-"))
         let store = GlobalSettingsStore()
