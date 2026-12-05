@@ -26,20 +26,23 @@ final class ChangelogResourceTests: XCTestCase {
         }
     }
 
-    func testBundledChangelogResourceLoadsWithExpectedCountOrderAndExactContent() throws {
+    func testBundledChangelogPreservesMigratedHistoryAndBuildOrder() throws {
         let url = try Self.bundledChangelogURL()
         let catalog = try ChangelogResourceLoader.load(from: url)
+        // New releases may prepend entries without changing the migrated history.
+        let migratedEntries = catalog.entries.drop { $0.buildNumber > 326 }
+        let migrated = try ChangelogCatalog(entries: Array(migratedEntries))
 
         // Exact pre-migration count: 66 recent + 75 archive + 73 early = 214 entries.
-        XCTAssertEqual(catalog.entries.count, 214)
+        XCTAssertEqual(migrated.entries.count, 214)
 
-        // First (current) entry matches pre-change Changelog.current.
+        // The newest migrated entry matches pre-change Changelog.current.
         let formatter = ISO8601DateFormatter()
-        XCTAssertEqual(catalog.current.id, "2.1.24")
-        XCTAssertEqual(catalog.current.buildNumber, 326)
-        XCTAssertEqual(catalog.current.date, formatter.date(from: "2026-05-09T00:00:00Z"))
-        XCTAssertEqual(catalog.currentVersionString, "2.1.24 (326)")
-        XCTAssertEqual(catalog.currentVersionStringLabel, "2.1.24")
+        XCTAssertEqual(migrated.current.id, "2.1.24")
+        XCTAssertEqual(migrated.current.buildNumber, 326)
+        XCTAssertEqual(migrated.current.date, formatter.date(from: "2026-05-09T00:00:00Z"))
+        XCTAssertEqual(migrated.currentVersionString, "2.1.24 (326)")
+        XCTAssertEqual(migrated.currentVersionStringLabel, "2.1.24")
 
         // Last entry matches pre-change Changelog.earlyHistory.last.
         let last = try XCTUnwrap(catalog.entries.last)
@@ -80,7 +83,7 @@ final class ChangelogResourceTests: XCTestCase {
         ### Notes
         - The agent_run MCP/CLI surface no longer accepts the native_workflow parameter — Codex /goal and /computer-use remain available as in-app slash commands
         """
-        XCTAssertEqual(catalog.current.changes, expectedCurrentChanges)
+        XCTAssertEqual(migrated.current.changes, expectedCurrentChanges)
 
         let entry210 = try XCTUnwrap(catalog.entries.first { $0.id == "2.1.0" })
         XCTAssertEqual(entry210.buildNumber, 302)
@@ -123,10 +126,10 @@ final class ChangelogResourceTests: XCTestCase {
         XCTAssertEqual(last.changes, expectedEarliestChanges)
 
         // Formatting parity and byte-for-byte fullChangelog equivalence against pre-migration d9e972ff compiled Swift data.
-        XCTAssertEqual(catalog.formattedChangelog(for: catalog.current), "\n\(expectedCurrentChanges)")
-        XCTAssertTrue(catalog.formattedChangelog(for: entry210).hasPrefix("---\n## Version 2.1.0\n"))
-        XCTAssertEqual(catalog.fullChangelog.utf8.count, 112_421)
-        let fullDigest = SHA256.hash(data: Data(catalog.fullChangelog.utf8))
+        XCTAssertEqual(migrated.formattedChangelog(for: migrated.current), "\n\(expectedCurrentChanges)")
+        XCTAssertTrue(migrated.formattedChangelog(for: entry210).hasPrefix("---\n## Version 2.1.0\n"))
+        XCTAssertEqual(migrated.fullChangelog.utf8.count, 112_421)
+        let fullDigest = SHA256.hash(data: Data(migrated.fullChangelog.utf8))
             .map { String(format: "%02x", $0) }
             .joined()
         XCTAssertEqual(fullDigest, "34ede84761831f76cc02368301cd51f3a657eb643a403aa11ba7b7a4263abfee")
@@ -173,11 +176,13 @@ final class ChangelogResourceTests: XCTestCase {
             XCTAssertEqual(error as? ChangelogResourceError, .nonPositiveBuildNumber(index: 0, buildNumber: 0))
         }
 
-        let badDate = Data(
-            #"{"schemaVersion":1,"entries":[{"id":"1.0","buildNumber":1,"date":"2026-99-99","changes":"hi"}]}"#.utf8
-        )
-        XCTAssertThrowsError(try ChangelogResourceLoader.decode(from: badDate)) { error in
-            XCTAssertEqual(error as? ChangelogResourceError, .invalidISO8601Date(index: 0, value: "2026-99-99"))
+        for invalidDate in ["2026-99-99", "2026-02-30T00:00:00Z", "2026-01-01T00:00:00Zjunk", "2026-01-01T00:00:00+00:00"] {
+            let badDate = Data(
+                #"{"schemaVersion":1,"entries":[{"id":"1.0","buildNumber":1,"date":"\#(invalidDate)","changes":"hi"}]}"#.utf8
+            )
+            XCTAssertThrowsError(try ChangelogResourceLoader.decode(from: badDate)) { error in
+                XCTAssertEqual(error as? ChangelogResourceError, .invalidISO8601Date(index: 0, value: invalidDate))
+            }
         }
     }
 

@@ -154,7 +154,10 @@ package enum ChangelogResourceLoader {
             guard raw.buildNumber > 0 else {
                 throw ChangelogResourceError.nonPositiveBuildNumber(index: index, buildNumber: raw.buildNumber)
             }
-            guard let date = formatter.date(from: raw.date) else {
+            // Round-trip the UTC timestamp to reject normalized dates and ignored suffixes.
+            guard let date = formatter.date(from: raw.date),
+                  formatter.string(from: date) == raw.date
+            else {
                 throw ChangelogResourceError.invalidISO8601Date(index: index, value: raw.date)
             }
             versions.append(
