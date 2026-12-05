@@ -130,25 +130,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         return task
     }
 
-    #if DEBUG
-        func setGlobalMCPRegistrationOperationForTesting(
-            _ operation: @escaping GlobalMCPRegistrationOperation
-        ) {
-            precondition(domainRuntimeStartupTask == nil, "Registration operation must be injected before startup")
-            globalMCPRegistrationOperation = operation
-        }
-
-        func setDomainRuntimeShutdownOperationForTesting(
-            _ operation: @escaping DomainRuntimeShutdownOperation
-        ) {
-            domainRuntimeShutdownOperation = operation
-        }
-
-        func shutdownDomainRuntimeForTerminationForTesting() async {
-            await shutdownDomainRuntimeForTermination()
-        }
-    #endif
-
     // MARK: - NSApplicationDelegate
 
     func application(_ application: NSApplication, open urls: [URL]) {

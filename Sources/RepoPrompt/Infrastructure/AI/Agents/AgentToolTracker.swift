@@ -170,12 +170,6 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
         func idleWaiterCountForTesting() -> Int {
             lock.withLock { idleContinuations.count }
         }
-
-        func queuedOperationCountForTesting() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return queuedOperations.count - queuedOperationHead
-        }
     #endif
 
     private func scheduleDrainIfNeeded() {
@@ -511,10 +505,6 @@ final class AgentToolTrackingController {
     }
 
     #if DEBUG
-        func waitForPendingEventDeliveriesForTesting() async {
-            await waitForPendingEventDeliveries()
-        }
-
         var pendingEventDeliveryWaiterCountForTesting: Int {
             eventDeliveryMailbox.idleWaiterCountForTesting()
         }
