@@ -10,6 +10,16 @@
       "source_root": "Sources/CSwiftPCRE2",
       "allowed_dependencies": []
     },
+    "Cuchardet": {
+      "source_root": "Vendor/UniversalCharsetDetection/Sources/Cuchardet",
+      "allowed_dependencies": []
+    },
+    "UniversalCharsetDetection": {
+      "source_root": "Vendor/UniversalCharsetDetection/Sources/UniversalCharsetDetection",
+      "allowed_dependencies": [
+        "Cuchardet"
+      ]
+    },
     "RepoPrompt": {
       "source_root": "Sources/RepoPromptExecutable",
       "allowed_dependencies": [
@@ -20,6 +30,7 @@
       "source_root": "Sources/RepoPrompt",
       "allowed_dependencies": [
         "RepoPromptClaudeProvider",
+        "RepoPromptClaudeCompatibleProvider",
         "RepoPromptAgentProviderContracts",
         "RepoPromptHTTPProviders",
         "RepoPromptACPProviders",
@@ -27,6 +38,8 @@
         "RepoPromptAIContracts",
         "CCodexZstdDecoder",
         "CSwiftPCRE2",
+        "Cuchardet",
+        "UniversalCharsetDetection",
         "RepoPromptC",
         "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
@@ -68,9 +81,19 @@
         "RepoPromptCodeMapCore"
       ]
     },
+    "RepoPromptCodeMapPublicAPITests": {
+      "source_root": "Tests/RepoPromptCodeMapPublicAPITests",
+      "allowed_dependencies": [
+        "RepoPromptCodeMapCore"
+      ]
+    },
+    "RepoPromptClaudeCompatibleProvider": {
+      "source_root": "Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider",
+      "allowed_dependencies": []
+    },
     "RepoPromptClaudeProvider": {
       "source_root": "Sources/RepoPromptClaudeProvider",
-      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota"],
+      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptClaudeCompatibleProvider"],
       "test_target": "RepoPromptClaudeProviderTests",
       "app_free_tests": true
     },
@@ -282,7 +305,9 @@
         "RepoPromptFoundation",
         "RepoPromptDomainRuntime",
         "RepoPromptWorkspaceCore",
-        "RepoPromptC"
+        "RepoPromptC",
+        "UniversalCharsetDetection",
+        "Cuchardet"
       ],
       "test_target": "RepoPromptFileSystemTests",
       "app_free_tests": true
