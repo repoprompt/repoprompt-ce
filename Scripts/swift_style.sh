@@ -29,6 +29,8 @@ STYLE_PATHS=(
     "Sources/RepoPrompt"
     "Sources/RepoPromptDesignSystem"
     "Tests/RepoPromptDesignSystemTests"
+    "Sources/RepoPromptSettingsUI"
+    "Tests/RepoPromptSettingsUITests"
     "Sources/RepoPromptExecutable"
     "Sources/RepoPromptMCP"
     "Sources/RepoPromptMCPCore"

@@ -2,17 +2,8 @@ import AppKit
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
-
-enum AppearanceMode: String, CaseIterable, Identifiable {
-    case system = "System"
-    case light = "Light"
-    case dark = "Dark"
-
-    var id: String {
-        rawValue
-    }
-}
 
 struct GeneralSettingsView: View {
     // MARK: - Appearance Options
@@ -266,46 +257,4 @@ private func copyToClipboard(_ text: String) {
     let pasteboard = NSPasteboard.general
     pasteboard.clearContents()
     pasteboard.setString(text, forType: .string)
-}
-
-// MARK: - Reusable Settings Components
-
-struct SettingSection<Content: View>: View {
-    let title: String
-    let description: String
-    @ViewBuilder let content: Content
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: fontPreset.scaledClamped(10, max: 15)) {
-            VStack(alignment: .leading, spacing: fontPreset.scaledClamped(2, max: 5)) {
-                Text(title)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 16, weight: .semibold))
-                Text(description)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                    .foregroundColor(.secondary)
-            }
-            content
-        }
-    }
-}
-
-struct SettingToggle: View {
-    let title: String
-    let description: String
-    @Binding var isOn: Bool
-    var onChange: ((Bool, Bool) -> Void)?
-    @Environment(\.repoPromptFontScalePreset) private var fontPreset
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: fontPreset.scaledClamped(2, max: 5)) {
-            Toggle(title, isOn: $isOn)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 13))
-                .onChange(of: isOn, onChange ?? { _, _ in })
-            Text(description)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                .foregroundColor(.secondary)
-                .padding(.leading, fontPreset.scaledClamped(20, max: 28))
-        }
-    }
 }

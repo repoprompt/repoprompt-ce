@@ -7,6 +7,8 @@ included:
   - Sources/RepoPrompt
   - Sources/RepoPromptDesignSystem
   - Tests/RepoPromptDesignSystemTests
+  - Sources/RepoPromptSettingsUI
+  - Tests/RepoPromptSettingsUITests
   - Sources/RepoPromptExecutable
   - Sources/RepoPromptMCP
   - Sources/RepoPromptMCPCore
@@ -114,6 +116,7 @@ custom_rules:
     included:
       - 'Sources/RepoPrompt/.*\.swift$'
       - 'Sources/RepoPromptDesignSystem/.*\.swift$'
+      - 'Sources/RepoPromptSettingsUI/.*\.swift$'
     regex: '\.help\s*\('
     match_kinds:
       - identifier

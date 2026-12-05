@@ -10,8 +10,8 @@ import SwiftUI
 ///
 /// RepoPrompt never auto-recovers from foreign, future, or unverifiable content; this banner
 /// exposes the explicit backup/recovery action that clears the block.
-struct GlobalSettingsPersistenceBlockBanner: View {
-    let allowsSessionDismissal: Bool
+package struct GlobalSettingsPersistenceBlockBanner: View {
+    package let allowsSessionDismissal: Bool
 
     @ObservedObject private var store = GlobalSettingsStore.shared
     @State private var isPresentingImportConfirmation = false
@@ -20,11 +20,11 @@ struct GlobalSettingsPersistenceBlockBanner: View {
     @State private var isPresentingRecreateConfirmation = false
     @State private var recoveryActionError: String?
 
-    init(allowsSessionDismissal: Bool) {
+    package init(allowsSessionDismissal: Bool) {
         self.allowsSessionDismissal = allowsSessionDismissal
     }
 
-    var body: some View {
+    package var body: some View {
         if let reason = store.persistenceBlockReason,
            !isDismissed
         {

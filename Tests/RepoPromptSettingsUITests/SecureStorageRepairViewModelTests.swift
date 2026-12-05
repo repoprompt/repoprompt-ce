@@ -1,6 +1,6 @@
 import Foundation
-@testable import RepoPromptApp
 @testable import RepoPromptSecureStorage
+@testable import RepoPromptSettingsUI
 import XCTest
 
 @MainActor

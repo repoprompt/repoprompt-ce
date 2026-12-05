@@ -1,11 +1,11 @@
 import SwiftUI
 
 /// Presents Router Settings disclosure content with native SwiftUI transitions.
-struct RouterSettingsAccordionContent<Content: View>: View {
-    let isExpanded: Bool
+package struct RouterSettingsAccordionContent<Content: View>: View {
+    package let isExpanded: Bool
     private let content: () -> Content
 
-    init(
+    package init(
         isExpanded: Bool,
         @ViewBuilder content: @escaping () -> Content
     ) {
@@ -13,7 +13,7 @@ struct RouterSettingsAccordionContent<Content: View>: View {
         self.content = content
     }
 
-    var body: some View {
+    package var body: some View {
         Group {
             if isExpanded {
                 content()

@@ -1,10 +1,22 @@
 import SwiftUI
 
-struct ReadOnlyInputBox: View {
-    let text: String
-    let placeholder: String
-    var minHeight: CGFloat = 30
-    var multiline: Bool = false
+package struct ReadOnlyInputBox: View {
+    package let text: String
+    package let placeholder: String
+    package var minHeight: CGFloat = 30
+    package var multiline: Bool = false
+
+    package init(
+        text: String,
+        placeholder: String,
+        minHeight: CGFloat = 30,
+        multiline: Bool = false
+    ) {
+        self.text = text
+        self.placeholder = placeholder
+        self.minHeight = minHeight
+        self.multiline = multiline
+    }
 
     private var displayText: String {
         text.isEmpty ? placeholder : text
@@ -14,7 +26,7 @@ struct ReadOnlyInputBox: View {
         text.isEmpty ? .secondary : .primary
     }
 
-    var body: some View {
+    package var body: some View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 6)
                 .fill(Color(NSColor.controlBackgroundColor))

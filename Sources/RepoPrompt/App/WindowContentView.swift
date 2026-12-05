@@ -6,6 +6,7 @@
 //
 
 import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// This view holds exactly one @StateObject WindowState, meaning
