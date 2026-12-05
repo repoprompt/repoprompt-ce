@@ -483,7 +483,7 @@ package struct WorkspaceCodemapPresentationCoordinator {
             case let .ready(bundle):
                 await ownership.record(bundle)
                 await structurePhaseDidChange(.render)
-                switch await store.renderCodemapPresentation(bundle) {
+                switch try await store.renderCodemapPresentation(bundle) {
                 case let .unavailable(reason):
                     issues.append(.renderUnavailable(rootEpoch: rootEpoch, reason: reason))
                 case let .ready(rendered):

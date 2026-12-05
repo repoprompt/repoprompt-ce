@@ -576,7 +576,7 @@ final class CodeMapWorkerIsolationTests: XCTestCase {
         guard case let .ready(bundle) = freezeDisposition else {
             return XCTFail("Expected presentation bundle freeze to succeed, got \(freezeDisposition)")
         }
-        let renderDisposition = await store.renderCodemapPresentation(bundle)
+        let renderDisposition = try await store.renderCodemapPresentation(bundle)
         guard case let .ready(renderedEntries) = renderDisposition else {
             return XCTFail("Expected off-actor presentation render to succeed, got \(renderDisposition)")
         }
@@ -930,7 +930,7 @@ final class CodeMapWorkerIsolationTests: XCTestCase {
         }
 
         let staleRenderTask = Task {
-            await store.renderCodemapPresentation(bundleV1)
+            try await store.renderCodemapPresentation(bundleV1)
         }
         try await renderGate.waitUntilEntered("off-actor render reached post-render hook")
 
@@ -944,7 +944,7 @@ final class CodeMapWorkerIsolationTests: XCTestCase {
 
         // Release the render gate and assert that store-side revalidation discards the stale v1 render.
         renderGate.open()
-        let staleDisposition = await staleRenderTask.value
+        let staleDisposition = try await staleRenderTask.value
         guard case .unavailable = staleDisposition else {
             return XCTFail("Stale off-actor render must be discarded after invalidation, got \(staleDisposition)")
         }
@@ -978,7 +978,7 @@ final class CodeMapWorkerIsolationTests: XCTestCase {
         guard case let .ready(bundleV2) = freezeV2 else {
             return XCTFail("Expected v2 presentation bundle freeze to succeed, got \(freezeV2)")
         }
-        let freshDisposition = await store.renderCodemapPresentation(bundleV2)
+        let freshDisposition = try await store.renderCodemapPresentation(bundleV2)
         guard case let .ready(renderedV2) = freshDisposition else {
             return XCTFail("Expected fresh v2 render to succeed, got \(freshDisposition)")
         }

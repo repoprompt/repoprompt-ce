@@ -18,7 +18,8 @@ import RepoPromptWorkspaceCore
 extension WorkspaceFileContextStore {
     func renderCodemapPresentation(
         _ bundle: WorkspaceCodemapFrozenPresentationBundle
-    ) async -> WorkspaceCodemapPresentationRenderDisposition {
+    ) async throws -> WorkspaceCodemapPresentationRenderDisposition {
+        try Task.checkCancellation()
         guard let session = codemapSessionsByRootEpoch[bundle.rootEpoch],
               let record = session.presentationRecordsByID[bundle.id]
         else {
@@ -64,14 +65,12 @@ extension WorkspaceFileContextStore {
             let renderHook = codemapPresentationRenderHookForTesting
         #endif
         // Preserve caller priority for caller-awaited renders while executing off the store actor.
-        let renderTask = Task.detached(priority: Task.currentPriority) { () -> WorkspaceCodemapPresentationRenderDisposition in
+        let renderTask = Task.detached(priority: Task.currentPriority) { () throws -> WorkspaceCodemapPresentationRenderDisposition in
             var renderedEntries: [WorkspaceCodemapRenderedPresentationEntry] = []
             renderedEntries.reserveCapacity(entries.count)
 
             for (entry, handle) in zip(entries, handles) {
-                if Task.isCancelled {
-                    return .unavailable(.staleCurrentness(entry.ticket))
-                }
+                try Task.checkCancellation()
                 do {
                     guard try handle.artifactKey() == entry.artifactKey,
                           try handle.outcome() == entry.outcome
@@ -103,11 +102,12 @@ extension WorkspaceFileContextStore {
             return .ready(renderedEntries)
         }
 
-        let renderedDisposition = await withTaskCancellationHandler {
-            await renderTask.value
+        let renderedDisposition = try await withTaskCancellationHandler {
+            try await renderTask.value
         } onCancel: {
             renderTask.cancel()
         }
+        try Task.checkCancellation()
 
         guard case let .ready(renderedEntries) = renderedDisposition else {
             return renderedDisposition
