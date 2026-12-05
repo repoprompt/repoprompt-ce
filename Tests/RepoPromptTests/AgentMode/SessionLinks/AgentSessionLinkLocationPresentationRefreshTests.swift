@@ -13,145 +13,6 @@ import XCTest
 /// absence of authority, prompt, snapshot, and advertisement side effects.
 @MainActor
 final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
-    // MARK: - Fake host
-
-    /// Endpoint host reduced to what a projection repaint needs. Every other conformance requirement
-    /// fails closed, so a test that accidentally reached a send, read, or observation path would not
-    /// silently pass.
-    private final class FakeEndpointHost: AgentSessionLinkEndpointHost {
-        var candidates: [AgentSessionLinkEndpointCandidate] = []
-        var publishedPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
-        var publishedInventoriesByEndpoint:
-            [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkPromptInventory] = [:]
-        private(set) var inventoryPublicationCount = 0
-        private(set) var passiveNoticePublicationCount = 0
-        private(set) var observationSnapshotCount = 0
-
-        func agentSessionLinkCandidate(
-            for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation _: Bool
-        ) -> AgentSessionLinkEndpointCandidate? {
-            candidates.first { $0.domainEndpoint == endpoint }
-        }
-
-        func agentSessionLinkCandidates(
-            forSessionIDs sessionIDs: Set<UUID>, includeLocation _: Bool
-        ) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
-            Dictionary(uniqueKeysWithValues: sessionIDs.map { id in (id, candidates.filter { $0.sessionID == id }) })
-        }
-
-        func agentSessionLinkCandidates(includeLocation _: Bool) -> [AgentSessionLinkEndpointCandidate] {
-            candidates
-        }
-
-        func agentSessionLinkObservationSnapshot(
-            for candidate: AgentSessionLinkEndpointCandidate
-        ) -> DomainAgentSessionObservationSnapshot {
-            observationSnapshotCount += 1
-            return DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: .empty,
-                idleForSend: true,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: "seeded",
-                visibleRowCount: 1,
-                lastActivityAt: Date(timeIntervalSince1970: 100)
-            )
-        }
-
-        func agentSessionLinkStatusProjection(
-            for _: AgentSessionLinkEndpointCandidate
-        ) -> AgentSessionLinkStatusProjection? {
-            AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
-        }
-
-        func agentSessionLinkInstallObservation(
-            for _: AgentSessionLinkEndpointCandidate,
-            onChange _: @escaping @MainActor () -> Void
-        ) -> AgentSessionLinkObservationToken? {
-            AgentSessionLinkObservationToken {}
-        }
-
-        func agentSessionLinkPublishProjection(
-            _ props: AgentMonitorPillProps,
-            to endpoint: DomainAgentSessionLinkEndpointIdentity
-        ) {
-            publishedPropsByEndpoint[endpoint] = props
-        }
-
-        func agentSessionLinkPublishPromptInventory(
-            _ inventory: AgentSessionLinkPromptInventory,
-            to endpoint: DomainAgentSessionLinkEndpointIdentity
-        ) {
-            inventoryPublicationCount += 1
-            publishedInventoriesByEndpoint[endpoint] = inventory
-        }
-
-        /// Counted for the same reason the inventory is: the presentation-only repaint must publish
-        /// rows and nothing an agent could be told.
-        func agentSessionLinkPublishPassiveStatusNotices(
-            _: AgentSessionLinkPassiveStatusNotices.Snapshot,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {
-            passiveNoticePublicationCount += 1
-        }
-
-        func agentSessionLinkWithholdPromptInventory(
-            for _: DomainAgentSessionLinkEndpointIdentity
-        ) -> UInt64? {
-            nil
-        }
-
-        func agentSessionLinkReleasePromptInventoryHold(
-            _: UInt64?,
-            for _: DomainAgentSessionLinkEndpointIdentity,
-            publishing _: AgentSessionLinkPromptInventory?
-        ) {}
-
-        func agentSessionLinkTranscriptPage(
-            for _: AgentSessionLinkEndpointCandidate,
-            anchor _: AgentSessionLinkTranscriptAnchor?,
-            direction _: AgentSessionLinkReadDirectionInput,
-            maxItems _: Int,
-            maxOutputBytes _: Int,
-            readerSessionID _: UUID?
-        ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-            .failure(.targetLoading)
-        }
-
-        func agentSessionLinkSendLiveness(
-            observer: DomainAgentSessionLinkEndpointIdentity,
-            target: DomainAgentSessionLinkEndpointIdentity
-        ) -> AgentSessionLinkSendLiveness {
-            let live = candidates.map(\.domainEndpoint)
-            return AgentSessionLinkSendLiveness(
-                observerEndpointIsLive: live.contains(observer),
-                targetEndpointIsLive: live.contains(target),
-                targetWindowIsClosing: false
-            )
-        }
-
-        func agentSessionLinkPerformSend(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkSendRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            .blocked(.targetNotIdle)
-        }
-
-        func agentSessionLinkPerformCompact(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkCompactRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            .blocked(.endpointInvalidated)
-        }
-    }
-
     /// Records the sessions the bridge asks to re-advertise `agent_session_link` for.
     private actor ToolAdvertisementRecorder {
         private(set) var invalidatedSessionIDs: [UUID] = []
@@ -191,7 +52,7 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
 
     private struct BridgeFixture {
         let authority: DomainAgentSessionLinkAuthority
-        let host: FakeEndpointHost
+        let host: TestAgentSessionLinkEndpointHost
         let bridge: AgentSessionLinkRuntimeBridge
         let observer: AgentSessionLinkEndpointCandidate
         let target: AgentSessionLinkEndpointCandidate
@@ -265,7 +126,13 @@ final class AgentSessionLinkLocationPresentationRefreshTests: XCTestCase {
             ),
             now: { Date(timeIntervalSince1970: 1000) }
         )
-        let host = FakeEndpointHost()
+        let host = TestAgentSessionLinkEndpointHost(
+            defaultAssistantPreview: "seeded",
+            defaultVisibleRowCount: 1,
+            transcriptPageFailure: .targetLoading,
+            usesLiveCandidateLiveness: true,
+            sendBlockedOutcome: .blocked(.targetNotIdle)
+        )
         let observer = makeCandidate(windowID: 1, displayName: "Planning", locationLabel: "planning")
         let target = makeCandidate(windowID: 2, displayName: "Build API", locationLabel: "feature-219")
         host.candidates = [observer, target]

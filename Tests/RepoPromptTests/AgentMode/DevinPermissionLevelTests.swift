@@ -146,7 +146,7 @@ final class DevinPermissionLevelTests: XCTestCase {
 
     @MainActor
     func testPermissionLevelPersistsSecurelyAndIgnoresDefaultsEscalation() throws {
-        let secureStrings = DevinPermissionFakeSecureStringStore()
+        let secureStrings = FakeSecurePlainStringStore()
         let secureStore = AgentPermissionSecureStore(
             secureStrings: secureStrings,
             notificationCenter: NotificationCenter()
@@ -166,7 +166,7 @@ final class DevinPermissionLevelTests: XCTestCase {
     @MainActor
     func testSecurePermissionReadFailureFailsClosedToNormal() throws {
         let secureStore = AgentPermissionSecureStore(
-            secureStrings: DevinPermissionFailingSecureStringStore(),
+            secureStrings: FakeSecurePlainStringStore.failing(),
             notificationCenter: NotificationCenter()
         )
         let (_, defaults) = try makeStore(securePermissions: secureStore)
@@ -1432,43 +1432,6 @@ final class DevinIntegrationConfigurationTests: XCTestCase {
 private extension String {
     var asFileURL: URL {
         URL(fileURLWithPath: self, isDirectory: true)
-    }
-}
-
-private final class DevinPermissionFakeSecureStringStore: SecurePlainStringStoring {
-    let persistsValuesAcrossLaunches = true
-    var plainValues: [String: String] = [:]
-
-    func getPlainValue(for account: SecureStorageAccount, accessMode _: KeychainAccessMode) throws -> String? {
-        plainValues[account.identifier]
-    }
-
-    func savePlainValue(
-        _ value: String,
-        for account: SecureStorageAccount,
-        accessMode _: KeychainAccessMode
-    ) throws {
-        plainValues[account.identifier] = value
-    }
-
-    func deletePlainValue(for account: SecureStorageAccount, accessMode _: KeychainAccessMode) throws {
-        plainValues.removeValue(forKey: account.identifier)
-    }
-}
-
-private final class DevinPermissionFailingSecureStringStore: SecurePlainStringStoring {
-    let persistsValuesAcrossLaunches = true
-
-    func getPlainValue(for _: SecureStorageAccount, accessMode _: KeychainAccessMode) throws -> String? {
-        throw KeychainService.KeychainError.interactionNotAllowed
-    }
-
-    func savePlainValue(_: String, for _: SecureStorageAccount, accessMode _: KeychainAccessMode) throws {
-        throw KeychainService.KeychainError.interactionNotAllowed
-    }
-
-    func deletePlainValue(for _: SecureStorageAccount, accessMode _: KeychainAccessMode) throws {
-        throw KeychainService.KeychainError.interactionNotAllowed
     }
 }
 
