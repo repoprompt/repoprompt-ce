@@ -2,35 +2,33 @@ import SwiftUI
 
 struct ContextBuilderView: View {
     var availableWidth: CGFloat
-    @ObservedObject var windowState: WindowState
+    let windowID: Int
+    @ObservedObject var workspaceManager: WorkspaceManagerViewModel
+    @ObservedObject var promptManager: PromptViewModel
+    @ObservedObject var oracleViewModel: OracleViewModel
     @ObservedObject var contextBuilderAgentViewModel: ContextBuilderAgentViewModel
+    var onAppearContextBuilder: () -> Void = {}
+    var onDisappearContextBuilder: () -> Void = {}
 
     var body: some View {
         ContextBuilderAgentView(
             viewModel: contextBuilderAgentViewModel,
-            oracleViewModel: windowState.oracleViewModel,
-            windowID: windowState.windowID,
+            oracleViewModel: oracleViewModel,
+            windowID: windowID,
             availableWidth: availableWidth,
             openGeneratedAnswerChat: openGeneratedAnswerChat(route:)
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
-            if windowState.kind != .contextBuilder {
-                windowState.kind = .contextBuilder
-            }
+            onAppearContextBuilder()
         }
         .onDisappear {
-            guard !windowState.isClosing,
-                  !WindowStatesManager.shared.isTerminating else { return }
-            if windowState.kind == .contextBuilder {
-                windowState.kind = .standard
-            }
+            onDisappearContextBuilder()
         }
     }
 
     private func openGeneratedAnswerChat(route: ContextBuilderGeneratedAnswerRoute) {
         Task { @MainActor in
-            let workspaceManager = windowState.workspaceManager
             guard let workspace = workspaceManager.workspace(withID: route.workspaceID) else { return }
 
             if workspaceManager.activeWorkspaceID != route.workspaceID {
@@ -41,14 +39,14 @@ struct ContextBuilderView: View {
             guard workspaceManager.activeWorkspace?.composeTabs.contains(where: { $0.id == route.tabID }) == true else {
                 return
             }
-            if windowState.promptManager.activeComposeTabID != route.tabID {
-                await windowState.promptManager.switchComposeTab(route.tabID)
+            if promptManager.activeComposeTabID != route.tabID {
+                await promptManager.switchComposeTab(route.tabID)
             }
             guard workspaceManager.activeWorkspaceID == route.workspaceID,
-                  windowState.promptManager.activeComposeTabID == route.tabID
+                  promptManager.activeComposeTabID == route.tabID
             else { return }
 
-            windowState.oracleViewModel.selectSession(byShortID: route.chatID)
+            oracleViewModel.selectSession(byShortID: route.chatID)
         }
     }
 }

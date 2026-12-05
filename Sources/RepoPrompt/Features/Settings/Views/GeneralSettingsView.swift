@@ -28,7 +28,6 @@ struct GeneralSettingsView: View {
     // MARK: - View Models
 
     @ObservedObject var fileManager: WorkspaceFilesViewModel
-    @ObservedObject var windowState: WindowState
 
     /// Computed properties to access managers safely
     private var sparkleManager: SparkleUpdaterManager {
@@ -69,12 +68,10 @@ struct GeneralSettingsView: View {
     init(
         fileManager: WorkspaceFilesViewModel,
         promptViewModel: PromptViewModel,
-        windowState: WindowState,
         closeAction: (() -> Void)? = nil
     ) {
         self.fileManager = fileManager
         self.promptViewModel = promptViewModel
-        self.windowState = windowState
         self.closeAction = closeAction
     }
 
