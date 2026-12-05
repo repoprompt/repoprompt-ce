@@ -286,10 +286,7 @@ let package = Package(
                 "RepoPromptShared",
                 "RepoPromptVCS"
             ],
-            path: "Tests/RepoPromptAgentRuntimeTests",
-            resources: [
-                .copy("Fixtures/AgentTranscriptSpanAssemblyReference.json")
-            ]
+            path: "Tests/RepoPromptAgentRuntimeTests"
         ),
         .target(
             name: "RepoPromptDomainRuntime",

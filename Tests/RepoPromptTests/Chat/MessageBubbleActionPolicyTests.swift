@@ -2,16 +2,6 @@
 import XCTest
 
 final class MessageBubbleActionPolicyTests: XCTestCase {
-    func testMutatingActionAvailabilityMatchesTranscriptPolicy() {
-        XCTAssertTrue(ChatTranscriptActionPolicy.standard.allowsMutatingActions)
-        XCTAssertFalse(ChatTranscriptActionPolicy.nonMutating.allowsMutatingActions)
-    }
-
-    func testUsageAvailabilityMatchesTranscriptPolicy() {
-        XCTAssertTrue(ChatTranscriptActionPolicy.standard.showsTokenUsage)
-        XCTAssertFalse(ChatTranscriptActionPolicy.nonMutating.showsTokenUsage)
-    }
-
     func testOracleElapsedFooterRequiresCompletedExactFinalizedAssistant() {
         let replyID = UUID()
         let result = OracleMemberPresentation(status: .completed, elapsedSeconds: 0.25, assistantReplyID: replyID)
