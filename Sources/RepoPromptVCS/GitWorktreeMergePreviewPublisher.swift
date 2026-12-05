@@ -1,21 +1,18 @@
 import Foundation
-import RepoPromptVCS
 
-actor GitWorktreeMergePreviewPublisher {
-    static let shared = GitWorktreeMergePreviewPublisher()
-
+package actor GitWorktreeMergePreviewPublisher {
     private let snapshotPublisher: GitDiffSnapshotPublisher
     private let store: GitDiffSnapshotStore
 
-    init(
-        snapshotPublisher: GitDiffSnapshotPublisher = .shared,
+    package init(
+        snapshotPublisher: GitDiffSnapshotPublisher,
         store: GitDiffSnapshotStore = GitDiffSnapshotStore()
     ) {
         self.snapshotPublisher = snapshotPublisher
         self.store = store
     }
 
-    func publish(
+    package func publish(
         request: GitWorktreeMergePreviewRequest,
         inspection: GitWorktreeMergeInspection,
         operationID: String,

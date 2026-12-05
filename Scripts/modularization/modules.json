@@ -885,7 +885,13 @@
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeTrackedCheckoutClone.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/JJCommandRunner.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/VCSBackend.swift",
-        "Sources/RepoPrompt/Infrastructure/VCS/VCSModels.swift"
+        "Sources/RepoPrompt/Infrastructure/VCS/VCSModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitBranchSwitchModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitReadSafety.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeDefaultPathPlanner.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeIncludeCopier.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeMergePreviewPublisher.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/JujutsuBackend.swift"
       ]
     },
     "Persistence": {

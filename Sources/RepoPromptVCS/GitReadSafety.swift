@@ -2,8 +2,8 @@ import Foundation
 
 /// Passive inspection must not opt into programs supplied by a checkout.
 /// Deliberate network operations and mutations do not use this policy.
-enum GitReadSafety {
-    static let configurationArguments = [
+package enum GitReadSafety {
+    package static let configurationArguments = [
         "-c", "core.fsmonitor=false",
         "-c", "core.hooksPath=/dev/null",
         "-c", "core.untrackedCache=false",
@@ -14,14 +14,14 @@ enum GitReadSafety {
         "-c", "maintenance.auto=false"
     ]
 
-    static let driverQuery = [
+    package static let driverQuery = [
         "config", "--null", "--show-scope", "--get-regexp",
         "^(filter\\..*\\.(clean|smudge|process)|merge\\..*\\.driver)$"
     ]
 
     /// Only skip global options used by our command builders. This is not a
     /// parser for arbitrary user commands or an authorization check.
-    static func commandIndex(in arguments: [String]) -> Int? {
+    package static func commandIndex(in arguments: [String]) -> Int? {
         var index = 0
         while index < arguments.count {
             let argument = arguments[index]
@@ -37,7 +37,7 @@ enum GitReadSafety {
         return nil
     }
 
-    static func isRead(_ arguments: [String]) -> Bool {
+    package static func isRead(_ arguments: [String]) -> Bool {
         guard let index = commandIndex(in: arguments) else { return false }
         let args = Array(arguments[index...])
         switch args[0] {
@@ -82,27 +82,27 @@ enum GitReadSafety {
         }
     }
 
-    static func needsDriverCheck(_ arguments: [String]) -> Bool {
+    package static func needsDriverCheck(_ arguments: [String]) -> Bool {
         let capabilities = driverCapabilities(arguments)
         return capabilities.filters || capabilities.merge
     }
 
-    static func validateSupportedRead(_ arguments: [String]) throws {
+    package static func validateSupportedRead(_ arguments: [String]) throws {
         guard let index = commandIndex(in: arguments), arguments[index] == "cat-file" else { return }
         let options = arguments.dropFirst(index + 1).prefix { $0 != "--" && $0 != "--end-of-options" }
         if options.contains("--textconv") {
-            throw GitService.GitError(message: "Passive Git inspection does not run cat-file text conversion. Read the raw object instead.")
+            throw GitError(message: "Passive Git inspection does not run cat-file text conversion. Read the raw object instead.")
         }
     }
 
     /// Git config errors may echo arbitrary config values and paths. Preserve
     /// known failure categories/line numbers, never those untrusted payloads.
-    static func driverQueryFailure(exitCode: Int32, stderr: Data) -> String {
+    package static func driverQueryFailure(exitCode: Int32, stderr: Data) -> String {
         let detail = redactedFailureDetail(stderr)
         return "Git inspection could not validate driver configuration (git config exit \(exitCode)): \(detail). Check the repository's Git configuration with Git outside RepoPrompt."
     }
 
-    static func ownershipProbeFailure(exitCode: Int32, stderr: Data) -> String {
+    package static func ownershipProbeFailure(exitCode: Int32, stderr: Data) -> String {
         let detail = redactedFailureDetail(stderr)
         return "Git inspection could not validate repository ownership (Git ownership probe exit \(exitCode)): \(detail). Check the repository with Git outside RepoPrompt."
     }
@@ -122,7 +122,7 @@ enum GitReadSafety {
         return diagnostics.isEmpty ? "no diagnostic output" : diagnostics.joined(separator: "; ")
     }
 
-    static func environment(_ environment: [String: String]) -> [String: String] {
+    package static func environment(_ environment: [String: String]) -> [String: String] {
         var result = environment
         result["GIT_OPTIONAL_LOCKS"] = "0"
         result["GIT_NO_LAZY_FETCH"] = "1"
@@ -133,7 +133,7 @@ enum GitReadSafety {
         return result
     }
 
-    static func arguments(_ arguments: [String]) -> [String] {
+    package static func arguments(_ arguments: [String]) -> [String] {
         guard isRead(arguments), let index = commandIndex(in: arguments) else { return arguments }
         let command = arguments[index]
         // Config and path reads must report the real configuration, not our
@@ -167,33 +167,33 @@ enum GitReadSafety {
     /// producing incorrect status/diffs (notably for locally installed LFS).
     /// Includes inherit their including file's scope. System/global-only
     /// drivers remain user-managed. Malformed output fails closed.
-    static func validateDriverConfiguration(_ data: Data, for arguments: [String]? = nil) throws {
+    package static func validateDriverConfiguration(_ data: Data, for arguments: [String]? = nil) throws {
         let capabilities = arguments.map(driverCapabilities) ?? (filters: true, merge: true)
         let checksFilters = capabilities.filters
         let checksMergeDrivers = capabilities.merge
         guard data.isEmpty || data.last == 0,
               let text = String(data: data, encoding: .utf8)
-        else { throw GitService.GitError(message: "Git inspection could not validate driver configuration") }
+        else { throw GitError(message: "Git inspection could not validate driver configuration") }
         if text.isEmpty { return }
         let fields = text.split(separator: "\0", omittingEmptySubsequences: false)
         guard fields.count % 2 == 1, fields.last?.isEmpty == true else {
-            throw GitService.GitError(message: "Git inspection could not validate driver configuration")
+            throw GitError(message: "Git inspection could not validate driver configuration")
         }
         for index in stride(from: 0, to: fields.count - 1, by: 2) {
             let scope = fields[index]
             guard ["system", "global", "local", "worktree", "command"].contains(String(scope)) else {
-                throw GitService.GitError(message: "Git inspection could not validate driver configuration")
+                throw GitError(message: "Git inspection could not validate driver configuration")
             }
             let entry = fields[index + 1].split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             guard !entry[0].isEmpty else {
-                throw GitService.GitError(message: "Git inspection could not validate driver configuration")
+                throw GitError(message: "Git inspection could not validate driver configuration")
             }
             let key = String(entry[0]).lowercased()
             let relevant = (checksFilters && key.hasPrefix("filter."))
                 || (checksMergeDrivers && key.hasPrefix("merge."))
             if relevant, scope == "local" || scope == "worktree" {
                 guard entry.count == 2, entry[1].isEmpty else {
-                    throw GitService.GitError(message: "Passive Git inspection is unavailable for repository-configured executable filters or merge drivers. RepoPrompt has no trust override for these programs. Inspect and run the required Git operation outside RepoPrompt only after reviewing the repository configuration.")
+                    throw GitError(message: "Passive Git inspection is unavailable for repository-configured executable filters or merge drivers. RepoPrompt has no trust override for these programs. Inspect and run the required Git operation outside RepoPrompt only after reviewing the repository configuration.")
                 }
             }
         }

@@ -1,6 +1,7 @@
 import Combine
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptVCS
 import SwiftUI
 
 // MARK: - Sessions Sidebar
