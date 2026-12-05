@@ -18,7 +18,7 @@ import RepoPromptWorkspaceCore
 extension WorkspaceFileContextStore {
     func renderCodemapPresentation(
         _ bundle: WorkspaceCodemapFrozenPresentationBundle
-    ) -> WorkspaceCodemapPresentationRenderDisposition {
+    ) async -> WorkspaceCodemapPresentationRenderDisposition {
         guard let session = codemapSessionsByRootEpoch[bundle.rootEpoch],
               let record = session.presentationRecordsByID[bundle.id]
         else {
@@ -31,9 +31,6 @@ extension WorkspaceFileContextStore {
         else {
             return .unavailable(.bundleMetadataMismatch)
         }
-
-        var renderedEntries: [WorkspaceCodemapRenderedPresentationEntry] = []
-        renderedEntries.reserveCapacity(record.entries.count)
 
         for (entry, handle) in zip(record.entries, record.handles) {
             guard codemapDemandIsCurrent(entry.ticket),
@@ -55,26 +52,88 @@ extension WorkspaceFileContextStore {
                 else {
                     return .unavailable(.staleCurrentness(entry.ticket))
                 }
-                guard let rendered = try handle.renderedCodemap(
-                    displayPath: entry.logicalPath.displayPath
-                ) else {
-                    return .unavailable(.noRenderableCodemap(entry.ticket.fileID))
-                }
-                renderedEntries.append(WorkspaceCodemapRenderedPresentationEntry(
-                    ticket: entry.ticket,
-                    logicalPath: entry.logicalPath,
-                    artifactKey: entry.artifactKey,
-                    outcome: entry.outcome,
-                    text: rendered.text,
-                    tokenCount: rendered.tokenCount
-                ))
             } catch {
                 return .unavailable(.handleRevoked(entry.ticket.fileID))
             }
         }
 
-        for (entry, handle) in zip(record.entries, record.handles) {
-            guard codemapDemandIsCurrent(entry.ticket) else {
+        let entries = record.entries
+        let handles = record.handles
+        let bundleID = bundle.id
+        #if DEBUG
+            let renderHook = codemapPresentationRenderHookForTesting
+        #endif
+        // Preserve caller priority for caller-awaited renders while executing off the store actor.
+        let renderTask = Task.detached(priority: Task.currentPriority) { () -> WorkspaceCodemapPresentationRenderDisposition in
+            var renderedEntries: [WorkspaceCodemapRenderedPresentationEntry] = []
+            renderedEntries.reserveCapacity(entries.count)
+
+            for (entry, handle) in zip(entries, handles) {
+                if Task.isCancelled {
+                    return .unavailable(.staleCurrentness(entry.ticket))
+                }
+                do {
+                    guard try handle.artifactKey() == entry.artifactKey,
+                          try handle.outcome() == entry.outcome
+                    else {
+                        return .unavailable(.staleCurrentness(entry.ticket))
+                    }
+                    guard let rendered = try handle.renderedCodemap(
+                        displayPath: entry.logicalPath.displayPath
+                    ) else {
+                        return .unavailable(.noRenderableCodemap(entry.ticket.fileID))
+                    }
+                    renderedEntries.append(WorkspaceCodemapRenderedPresentationEntry(
+                        ticket: entry.ticket,
+                        logicalPath: entry.logicalPath,
+                        artifactKey: entry.artifactKey,
+                        outcome: entry.outcome,
+                        text: rendered.text,
+                        tokenCount: rendered.tokenCount
+                    ))
+                } catch {
+                    return .unavailable(.handleRevoked(entry.ticket.fileID))
+                }
+            }
+            #if DEBUG
+                if let renderHook {
+                    await renderHook(bundleID)
+                }
+            #endif
+            return .ready(renderedEntries)
+        }
+
+        let renderedDisposition = await withTaskCancellationHandler {
+            await renderTask.value
+        } onCancel: {
+            renderTask.cancel()
+        }
+
+        guard case let .ready(renderedEntries) = renderedDisposition else {
+            return renderedDisposition
+        }
+
+        guard let currentSession = codemapSessionsByRootEpoch[bundle.rootEpoch],
+              let currentRecord = currentSession.presentationRecordsByID[bundle.id],
+              currentRecord.id == bundle.id,
+              currentRecord.rootEpoch == bundle.rootEpoch,
+              currentRecord.entries == bundle.entries,
+              currentRecord.entries.count == currentRecord.handles.count
+        else {
+            return .unavailable(.bundleNotRetained)
+        }
+
+        for (entry, handle) in zip(currentRecord.entries, currentRecord.handles) {
+            guard codemapDemandIsCurrent(entry.ticket),
+                  let demandRecord = codemapSessionsByRootEpoch[currentRecord.rootEpoch]?
+                  .demandsByFileID[entry.ticket.fileID],
+                  case let .ready(ready) = demandRecord.result,
+                  codemapPresentationReadyMatches(
+                      ready,
+                      demandRecord: demandRecord,
+                      entry: entry
+                  )
+            else {
                 return .unavailable(.staleCurrentness(entry.ticket))
             }
             do {
@@ -316,7 +375,7 @@ extension WorkspaceFileContextStore {
         session.demandsByFileID[ticket.fileID] = record
         codemapSessionsByRootEpoch[ticket.rootEpoch] = session
         retainedBundle?.close()
-        let cleanupTask = Task { [weak self] in
+        let cleanupTask = Task(priority: .utility) { [weak self] in
             await self?.finishCancelledCodemapArtifactDemand(
                 ticket,
                 record: record,
@@ -373,6 +432,12 @@ extension WorkspaceFileContextStore {
             _ handler: (@Sendable (WorkspaceCodemapRootEpoch, UUID, CodemapPathInvalidationStage) async -> Void)?
         ) {
             codemapPathInvalidationStageHandlerForTesting = handler
+        }
+
+        func setCodemapPresentationRenderHookForTesting(
+            _ handler: (@Sendable (WorkspaceCodemapFrozenPresentationBundleID) async -> Void)?
+        ) {
+            codemapPresentationRenderHookForTesting = handler
         }
 
         func codemapPathQuiescenceWaiterCountForTesting(
@@ -703,7 +768,7 @@ extension WorkspaceFileContextStore {
         else { return }
         session.graphStatusTask?.cancel()
         session.graphExecutionStatusTask?.cancel()
-        let task = Task { [weak self] in
+        let task = Task(priority: .utility) { [weak self] in
             guard let graph = await engine.selectionGraph(rootEpoch: authority.rootEpoch) else { return }
             let stream = await graph.statusUpdates()
             for await accounting in stream {
@@ -717,7 +782,7 @@ extension WorkspaceFileContextStore {
             }
         }
         session.graphStatusTask = task
-        session.graphExecutionStatusTask = Task { [weak self] in
+        session.graphExecutionStatusTask = Task(priority: .utility) { [weak self] in
             let stream = await engine.graphIndexExecutionUpdates(rootEpoch: authority.rootEpoch)
             for await state in stream {
                 guard !Task.isCancelled else { return }
@@ -1008,12 +1073,20 @@ extension WorkspaceFileContextStore {
             #if DEBUG
                 let buildHandler = codemapGraphIndexCatalogBuildHandler
             #endif
-            let buildTask = Task.detached(priority: .userInitiated) { [snapshot] in
+            let buildTask = Task.detached(priority: .utility) { [snapshot] in
                 #if DEBUG
                     if let buildHandler {
                         await buildHandler(snapshot.authority.rootEpoch)
                     }
                 #endif
+                guard !Task.isCancelled else { return nil as RootCatalogShard? }
+                guard let hostLease = try? await HostResourceBudget.shared.acquire(
+                    .cpu,
+                    background: true
+                ) else {
+                    return nil
+                }
+                defer { hostLease.release() }
                 guard !Task.isCancelled else { return nil as RootCatalogShard? }
                 return Self.buildCodemapGraphIndexCatalogShard(snapshot: snapshot)
             }
