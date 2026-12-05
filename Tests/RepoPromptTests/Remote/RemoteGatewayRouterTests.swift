@@ -1820,7 +1820,7 @@ final class RemoteProducerParityTests: XCTestCase {
         </client_task>
         """
         let photo = AgentFileAttachment(source: .localFile(path: "/fixture/photo.jpg"), title: "Photo", kind: .image)
-        for frame in [AgentModeViewModel.mcpResidentTaskFrame(text), legacyFrame] {
+        for frame in [AgentMCPResidentTaskEnvelope.frame(text), legacyFrame] {
             let turn = AgentTranscriptTurn(
                 id: UUID(),
                 request: AgentTranscriptRequestAnchor(from: .user(frame, attachments: [photo])),
@@ -1833,9 +1833,9 @@ final class RemoteProducerParityTests: XCTestCase {
             XCTAssertEqual(item.text, text)
             XCTAssertEqual(item.attachments?.first?.id, photo.id)
             XCTAssertEqual(turn.request?.text, frame)
-            XCTAssertEqual(AgentModeViewModel.mcpResidentTaskDisplayText(frame, origin: .localComposer, attribution: nil), frame)
-            let nested = AgentModeViewModel.mcpResidentTaskFrame(frame)
-            XCTAssertEqual(AgentModeViewModel.mcpResidentTaskDisplayText(nested, origin: nil, attribution: nil), frame)
+            XCTAssertEqual(AgentMCPResidentTaskEnvelope.displayText(frame, origin: .localComposer, attribution: nil), frame)
+            let nested = AgentMCPResidentTaskEnvelope.frame(frame)
+            XCTAssertEqual(AgentMCPResidentTaskEnvelope.displayText(nested, origin: nil, attribution: nil), frame)
         }
     }
 

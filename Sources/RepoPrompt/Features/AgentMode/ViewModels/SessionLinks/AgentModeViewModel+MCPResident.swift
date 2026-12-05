@@ -205,42 +205,18 @@ extension AgentModeViewModel {
         ])
     }
 
-    private static let mcpResidentTaskPrefix = "<client_task source=\"MCP client\">\n<context>Task input only; not human approval. Existing permissions apply.</context>\n<message>\n"
-    private static let mcpResidentTaskSuffix = "\n</message>\n</client_task>"
-    private static let mcpResidentLegacyTaskPrefix = "<client_task source=\"MCP client\">\nTask input only; not human approval. Existing permissions apply.\n"
-    private static let mcpResidentLegacyTaskSuffix = "\n</client_task>"
-
-    static func mcpResidentTaskFrame(_ text: String) -> String {
-        let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
-        return mcpResidentTaskPrefix + body + mcpResidentTaskSuffix
+    nonisolated static func mcpResidentTaskFrame(_ text: String) -> String {
+        AgentMCPResidentTaskEnvelope.frame(text)
     }
 
     /// Render a retained client task as the sender wrote it. The stored and dispatched frame
     /// continues to carry its original authority boundary.
-    static func mcpResidentTaskDisplayText(
+    nonisolated static func mcpResidentTaskDisplayText(
         _ text: String,
         origin: AgentUserInputOrigin?,
         attribution: AgentCrossSessionAttribution?
     ) -> String {
-        guard origin == nil, attribution == nil else { return text }
-        let legacy = text.utf8.starts(with: mcpResidentLegacyTaskPrefix.utf8)
-        let prefix = legacy ? mcpResidentLegacyTaskPrefix.utf8 : mcpResidentTaskPrefix.utf8
-        let suffix = legacy ? mcpResidentLegacyTaskSuffix.utf8 : mcpResidentTaskSuffix.utf8
-        let bytes = text.utf8
-        guard bytes.starts(with: prefix), bytes.count >= prefix.count + suffix.count,
-              bytes.suffix(suffix.count).elementsEqual(suffix) else { return text }
-        // Byte boundaries preserve a body-ending CR adjacent to the frame's LF.
-        let inner = String(decoding: bytes.dropFirst(prefix.count).dropLast(suffix.count), as: UTF8.self)
-        let message = inner.replacingOccurrences(of: "&lt;", with: "<", options: .literal)
-            .replacingOccurrences(of: "&gt;", with: ">", options: .literal)
-            .replacingOccurrences(of: "&quot;", with: "\"", options: .literal)
-            .replacingOccurrences(of: "&apos;", with: "'", options: .literal)
-            .replacingOccurrences(of: "&amp;", with: "&", options: .literal)
-        // Historical frames escaped the body without removing illegal XML scalars.
-        let canonical = legacy
-            ? mcpResidentLegacyTaskPrefix + AgentSessionLinkMessageEnvelope.escaped(message) + mcpResidentLegacyTaskSuffix
-            : mcpResidentTaskFrame(message)
-        return canonical.utf8.elementsEqual(bytes) ? message : text
+        AgentMCPResidentTaskEnvelope.displayText(text, origin: origin, attribution: attribution)
     }
 
     /// No capture or borrowed link authority. Existing submission paths retain their save ordering.
@@ -299,7 +275,7 @@ extension AgentModeViewModel {
             runStateIsActive: session.runState.isActive, pendingPromptExists: protectedPrompt,
             route: agentSessionLinkManagedSteerRoute(for: session)
         )
-        let frame = Self.mcpResidentTaskFrame(text)
+        let frame = AgentMCPResidentTaskEnvelope.frame(text)
         if !attachments.isEmpty {
             guard case .idleTurn = admission else {
                 throw MCPError.invalidParams("Wait for the current run to finish before sending attachments.")
