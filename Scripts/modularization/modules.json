@@ -1167,7 +1167,6 @@
         "Sources/RepoPrompt/Features/Settings/Views/Components/ReadOnlyInputBox.swift",
         "Sources/RepoPrompt/Features/Settings/Views/Components/SubscriptionAccountsReadOnlySection.swift",
         "Sources/RepoPrompt/Features/Settings/Views/GlobalSettingsPersistenceBlockBanner.swift",
-        "Sources/RepoPrompt/Features/Settings/Views/ModelOverrideSettings.swift",
         "Sources/RepoPrompt/Features/Settings/Views/PresetPersistenceErrorAlertHost.swift",
         "Sources/RepoPrompt/Features/Settings/Views/Router/RouterSettingsAccordionContent.swift",
         "Sources/RepoPrompt/Features/Settings/Views/SecureStorageRepairView.swift"

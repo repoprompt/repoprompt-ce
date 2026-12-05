@@ -12,27 +12,27 @@ import Foundation
 
 /// This singleton stores per-model override values (diff editing and streaming)
 /// in the JSON-backed global settings store.
-package class ModelOverridesSettings: ObservableObject {
-    package static let shared = ModelOverridesSettings()
+class ModelOverridesSettings: ObservableObject {
+    static let shared = ModelOverridesSettings()
 
-    @Published package var diffOverrides: [String: Bool] {
+    @Published var diffOverrides: [String: Bool] {
         didSet {
             saveOverrides()
         }
     }
 
-    @Published package var streamOverrides: [String: Bool] {
+    @Published var streamOverrides: [String: Bool] {
         didSet {
             saveOverrides()
         }
     }
 
-    @Published package var temperatureOverrides: [String: Double] {
+    @Published var temperatureOverrides: [String: Double] {
         didSet { saveOverrides() }
     }
 
     // NEW: Per-model Responses-API route override
-    @Published package var responsesOverrides: [String: Bool] {
+    @Published var responsesOverrides: [String: Bool] {
         didSet { saveOverrides() }
     }
 
@@ -44,28 +44,28 @@ package class ModelOverridesSettings: ObservableObject {
         responsesOverrides = snapshot.responses
     }
 
-    package func diffOverride(for modelRaw: String) -> Bool? {
+    func diffOverride(for modelRaw: String) -> Bool? {
         diffOverrides[modelRaw]
     }
 
-    package func setDiffOverride(for modelRaw: String, value: Bool) {
+    func setDiffOverride(for modelRaw: String, value: Bool) {
         diffOverrides[modelRaw] = value
     }
 
-    package func streamOverride(for modelRaw: String) -> Bool? {
+    func streamOverride(for modelRaw: String) -> Bool? {
         streamOverrides[modelRaw]
     }
 
-    package func setStreamOverride(for modelRaw: String, value: Bool) {
+    func setStreamOverride(for modelRaw: String, value: Bool) {
         streamOverrides[modelRaw] = value
     }
 
-    package func temperatureOverride(for modelRaw: String) -> Double? {
+    func temperatureOverride(for modelRaw: String) -> Double? {
         temperatureOverrides[modelRaw]
     }
 
     /// Pass nil to remove the override
-    package func setTemperatureOverride(for modelRaw: String, value: Double?) {
+    func setTemperatureOverride(for modelRaw: String, value: Double?) {
         if let v = value {
             temperatureOverrides[modelRaw] = v
         } else {
@@ -75,11 +75,11 @@ package class ModelOverridesSettings: ObservableObject {
 
     // MARK: - Responses-API helpers
 
-    package func responsesOverride(for modelRaw: String) -> Bool? {
+    func responsesOverride(for modelRaw: String) -> Bool? {
         responsesOverrides[modelRaw]
     }
 
-    package func setResponsesOverride(for modelRaw: String, value: Bool) {
+    func setResponsesOverride(for modelRaw: String, value: Bool) {
         responsesOverrides[modelRaw] = value
     }
 
