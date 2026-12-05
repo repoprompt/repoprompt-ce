@@ -46,6 +46,7 @@ uint32_t rp_pcre2_option_notbol_8(void);
 uint32_t rp_pcre2_option_noteol_8(void);
 uint32_t rp_pcre2_jit_complete_8(void);
 int rp_pcre2_error_nomatch_8(void);
+int rp_pcre2_error_badoffset_8(void);
 int rp_pcre2_error_jit_unsupported_8(void);
 int rp_pcre2_error_jit_badoption_8(void);
 int rp_pcre2_error_matchlimit_8(void);

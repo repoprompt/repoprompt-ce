@@ -163,7 +163,8 @@ let package = Package(
         .executable(name: "RepoPrompt", targets: ["RepoPrompt"]),
         .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"]),
         .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"]),
-        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"])
+        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"]),
+        .library(name: "RepoPromptRegex", targets: ["RepoPromptRegexCore"])
     ],
     dependencies: packageDependencies,
     targets: [
@@ -622,6 +623,12 @@ let package = Package(
             name: "RepoPromptRegexCoreTests",
             dependencies: ["RepoPromptRegexCore"],
             path: "Tests/RepoPromptRegexCoreTests",
+            swiftSettings: swift6LanguageMode
+        ),
+        .testTarget(
+            name: "RepoPromptRegexPublicAPITests",
+            dependencies: ["RepoPromptRegexCore"],
+            path: "Tests/RepoPromptRegexPublicAPITests",
             swiftSettings: swift6LanguageMode
         ),
         .testTarget(
