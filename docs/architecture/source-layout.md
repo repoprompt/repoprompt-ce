@@ -117,6 +117,47 @@ The legacy top-level layer buckets under `Sources/RepoPrompt` have been pruned a
 - `Features/SynthaxParsing`
 - `Features/Benchmark`
 
+## Using CodeMap from a Swift package
+
+Use Swift tools 6.2 and a macOS deployment target of 14 or later. Add RepoPrompt CE
+by Git revision, then select the `RepoPromptCodeMap` library in your target's
+dependencies. The root manifest uses revision-pinned dependencies, which
+SwiftPM rejects when it resolves RepoPrompt CE by semantic version.
+
+```swift
+// swift-tools-version: 6.2
+import PackageDescription
+
+let package = Package(
+    name: "CodeMapClient",
+    platforms: [.macOS(.v14)],
+    dependencies: [
+        .package(
+            url: "https://github.com/repoprompt/repoprompt-ce.git",
+            revision: "<commit containing the CodeMap product>"
+        )
+    ],
+    targets: [
+        .executableTarget(
+            name: "CodeMapClient",
+            dependencies: [.product(name: "RepoPromptCodeMap", package: "repoprompt-ce")]
+        )
+    ]
+)
+```
+
+Import `RepoPromptCodeMapCore` in your source and call the public engine.
+
+```swift
+import RepoPromptCodeMapCore
+
+let summary = try CodeMapEngine.shared.extract(
+    source: "struct Item { let id: Int }",
+    language: .swift
+)
+print(summary.apiDescription)
+```
+
 ## Post-native-tree terminology
 
 The old native file-tree visualization is no longer a live product surface. Do not add back `AgentFileTreeBottomPanelView`, `FileTreeViewWrapper`, `FileTreeViewController`, `NativeFileTree`, or `SearchFileTreeViewModel` source paths/symbols.
