@@ -2638,6 +2638,27 @@ final class RemoteProducerParityTests: XCTestCase {
 
 @MainActor
 final class RemoteSnapshotProjectionTests: XCTestCase {
+    func testWorkspaceCatalogUsesTheDesktopPickersSavedWorkspaces() async {
+        let window = WindowState(automaticProviderModelDiscoveryEnabled: false)
+        defer { window.beginClose(preservingOversightIntent: false) }
+        let manager = window.workspaceManager
+        await manager.awaitInitialized()
+
+        let system = WorkspaceModel(name: "Default", repoPaths: [], isSystemWorkspace: true)
+        let userDefault = WorkspaceModel(name: "Default", repoPaths: [])
+        let saved = WorkspaceModel(name: "Saved project", repoPaths: [], isSavedWorkspace: true)
+        let hidden = WorkspaceModel(name: "Hidden", repoPaths: [], isHiddenInMenus: true)
+        let temporary = WorkspaceModel(name: "Temporary", repoPaths: [], isSavedWorkspace: false)
+        let ephemeral = WorkspaceModel(name: "Ephemeral", repoPaths: [], ephemeralFlag: true)
+        manager.workspaces = [system, userDefault, saved, hidden, temporary, ephemeral]
+        manager.activeWorkspace = system
+
+        let catalog = WorkspaceManagerRemoteCatalogService(windows: [window])
+        let workspaces = await catalog.allSavedWorkspaces()
+
+        XCTAssertEqual(Set(workspaces.map(\.workspaceID)), Set([userDefault.id, saved.id]))
+    }
+
     func testCanonicalApprovalProjectionIncludesReviewDetailsAndStableIdentity() throws {
         let id = UUID()
         let createdAt = Date(timeIntervalSince1970: 100)
