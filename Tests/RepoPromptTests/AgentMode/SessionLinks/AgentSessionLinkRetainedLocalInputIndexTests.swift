@@ -27,7 +27,7 @@ final class AgentSessionLinkRetainedLocalInputIndexTests: XCTestCase {
         // A non-structural seed whose bounded suffix repeats an item ID must not trap.
         index.install(Index.Seed(totalCount: 2, rows: [
             .init(itemID: itemID, timestamp: timestamp, content: content("older")),
-            .init(itemID: itemID, timestamp: timestamp, content: content("latest")),
+            .init(itemID: itemID, timestamp: timestamp, content: content("latest"))
         ]))
 
         XCTAssertEqual(index.records.count, 1)
