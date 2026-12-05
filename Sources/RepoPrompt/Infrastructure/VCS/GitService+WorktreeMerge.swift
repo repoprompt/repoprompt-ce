@@ -524,11 +524,11 @@ private enum GitWorktreeMergeAdvisoryLock {
         let lockPath = mutexDir.appendingPathComponent("worktree.lock").path
         let fd = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
-            throw GitService.GitError(message: "Unable to open Git worktree merge lock at \(lockPath): errno \(errno)")
+            throw GitError(message: "Unable to open Git worktree merge lock at \(lockPath): errno \(errno)")
         }
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else {
-            throw GitService.GitError(message: "Unable to acquire Git worktree merge lock at \(lockPath): errno \(errno)")
+            throw GitError(message: "Unable to acquire Git worktree merge lock at \(lockPath): errno \(errno)")
         }
         defer { _ = flock(fd, LOCK_UN) }
         return try await operation()

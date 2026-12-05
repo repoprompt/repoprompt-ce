@@ -1,9 +1,8 @@
 import CryptoKit
 import Foundation
-import RepoPromptVCS
 
-enum GitWorktreeDefaultPathPlanner {
-    static func planAgentStart(repoRoot: String, worktrees: [GitWorktreeDescriptor], sessionID: UUID) throws -> Plan {
+package enum GitWorktreeDefaultPathPlanner {
+    package static func planAgentStart(repoRoot: String, worktrees: [GitWorktreeDescriptor], sessionID: UUID) throws -> Plan {
         try plan(.init(
             mainWorktreeRoot: URL(fileURLWithPath: worktrees.first(where: \.isMain)?.path ?? repoRoot),
             existingWorktreeRoots: worktrees.map { URL(fileURLWithPath: $0.path) },
@@ -11,26 +10,26 @@ enum GitWorktreeDefaultPathPlanner {
         ))
     }
 
-    enum Purpose: Equatable {
+    package enum Purpose: Equatable {
         case standaloneCreate(now: Date)
         case agentStart(sessionID: String)
     }
 
-    struct Request: Equatable {
-        var mainWorktreeRoot: URL
-        var existingWorktreeRoots: [URL]
-        var explicitPath: URL?
-        var branch: String?
-        var baseRef: String?
-        var detach: Bool
-        var force: Bool
-        var lockReason: String?
-        var allowExternalPath: Bool
-        var cloneTrackedCheckout: Bool
-        var copyWorktreeIncludeUntrackedFiles: Bool
-        var purpose: Purpose
+    package struct Request: Equatable {
+        package var mainWorktreeRoot: URL
+        package var existingWorktreeRoots: [URL]
+        package var explicitPath: URL?
+        package var branch: String?
+        package var baseRef: String?
+        package var detach: Bool
+        package var force: Bool
+        package var lockReason: String?
+        package var allowExternalPath: Bool
+        package var cloneTrackedCheckout: Bool
+        package var copyWorktreeIncludeUntrackedFiles: Bool
+        package var purpose: Purpose
 
-        init(
+        package init(
             mainWorktreeRoot: URL,
             existingWorktreeRoots: [URL] = [],
             explicitPath: URL? = nil,
@@ -59,14 +58,26 @@ enum GitWorktreeDefaultPathPlanner {
         }
     }
 
-    struct Plan: Equatable {
-        var path: URL
-        var branch: String?
-        var appManagedContainer: URL
-        var createRequest: GitWorktreeCreateRequest
+    package struct Plan: Equatable {
+        package var path: URL
+        package var branch: String?
+        package var appManagedContainer: URL
+        package var createRequest: GitWorktreeCreateRequest
+
+        package init(
+            path: URL,
+            branch: String?,
+            appManagedContainer: URL,
+            createRequest: GitWorktreeCreateRequest
+        ) {
+            self.path = path
+            self.branch = branch
+            self.appManagedContainer = appManagedContainer
+            self.createRequest = createRequest
+        }
     }
 
-    static func plan(_ request: Request) throws -> Plan {
+    package static func plan(_ request: Request) throws -> Plan {
         let mainRoot = request.mainWorktreeRoot.standardizedFileURL
         let container = defaultContainer(forMainWorktreeRoot: mainRoot)
         let existingRoots = standardizedExistingRoots(request.existingWorktreeRoots, mainRoot: mainRoot)
@@ -109,7 +120,7 @@ enum GitWorktreeDefaultPathPlanner {
         return Plan(path: path, branch: branch, appManagedContainer: container, createRequest: createRequest)
     }
 
-    static func defaultContainer(forMainWorktreeRoot mainRoot: URL) -> URL {
+    package static func defaultContainer(forMainWorktreeRoot mainRoot: URL) -> URL {
         mainRoot
             .deletingLastPathComponent()
             .appendingPathComponent(".repoprompt-worktrees", isDirectory: true)
@@ -117,7 +128,7 @@ enum GitWorktreeDefaultPathPlanner {
             .standardizedFileURL
     }
 
-    static func validate(
+    package static func validate(
         path rawPath: URL,
         mainWorktreeRoot: URL,
         knownWorktreeRoots: [URL],
@@ -126,7 +137,7 @@ enum GitWorktreeDefaultPathPlanner {
     ) throws {
         let path = expandTilde(in: rawPath).standardizedFileURL
         guard path.path.hasPrefix("/") else {
-            throw GitService.GitError(message: "worktree path must be absolute: \(rawPath.path)")
+            throw GitError(message: "worktree path must be absolute: \(rawPath.path)")
         }
 
         let mainRoot = mainWorktreeRoot.standardizedFileURL
@@ -134,10 +145,10 @@ enum GitWorktreeDefaultPathPlanner {
         for root in knownRoots {
             let dotGit = root.appendingPathComponent(".git", isDirectory: true)
             if isPath(path, equalToOrInside: dotGit) {
-                throw GitService.GitError(message: "worktree path must not be inside a .git directory: \(path.path)")
+                throw GitError(message: "worktree path must not be inside a .git directory: \(path.path)")
             }
             if isPath(path, equalToOrInside: root) {
-                throw GitService.GitError(message: "worktree path must not be inside an existing worktree: \(path.path)")
+                throw GitError(message: "worktree path must not be inside an existing worktree: \(path.path)")
             }
         }
 
@@ -145,7 +156,7 @@ enum GitWorktreeDefaultPathPlanner {
            !isPath(path, equalToOrInside: appManagedContainer.standardizedFileURL),
            !allowExternalPath
         {
-            throw GitService.GitError(message: "external worktree path requires allow_external_path=true: \(path.path)")
+            throw GitError(message: "external worktree path requires allow_external_path=true: \(path.path)")
         }
     }
 
