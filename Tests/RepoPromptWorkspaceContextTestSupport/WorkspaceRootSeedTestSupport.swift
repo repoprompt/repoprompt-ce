@@ -1,5 +1,4 @@
 import Foundation
-@testable import RepoPromptApp
 import RepoPromptFileSystem
 import RepoPromptPersistence
 import RepoPromptVCS

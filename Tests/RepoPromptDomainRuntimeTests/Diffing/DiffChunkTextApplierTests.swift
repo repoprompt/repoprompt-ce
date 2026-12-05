@@ -1,6 +1,7 @@
-@testable import RepoPromptApp
+@testable import RepoPromptDomainRuntime
 import XCTest
 
+@MainActor
 final class DiffChunkTextApplierTests: XCTestCase {
     func testAdjustsLaterStartLineForCumulativeOffsets() throws {
         let scenarios: [(name: String, chunks: [DiffChunk], expected: String)] = [
