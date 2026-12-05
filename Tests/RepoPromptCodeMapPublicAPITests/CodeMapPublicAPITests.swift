@@ -280,7 +280,7 @@ final class CodeMapPublicAPITests: XCTestCase {
             )
         }
         for path in ["lib.swift", "lib/index.swift"] {
-            try "struct Example {}\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+            try "struct Example { let id: Int }\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
         }
         for path in ["unmapped.swift", "unmapped/index.swift"] {
             try "// empty\n".write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
@@ -312,7 +312,7 @@ final class CodeMapPublicAPITests: XCTestCase {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         for file in [internalFile, siblingFile] {
-            try "struct Example {}\n".write(to: file, atomically: true, encoding: .utf8)
+            try "struct Example { let id: Int }\n".write(to: file, atomically: true, encoding: .utf8)
         }
 
         try fileManager.createSymbolicLink(at: root.appendingPathComponent("alias.swift"), withDestinationURL: internalFile)
