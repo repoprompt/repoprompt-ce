@@ -645,12 +645,11 @@ class WindowState: ObservableObject {
             else { return false }
             return await revealPendingInteraction(tabID: tabID, surface: .contextualQuestion)
         }
-        promptManager.onPurgeClosedTabMCPContext = { [weak self] tabID in
-            guard let self,
-                  WindowStatesManager.shared.allWindows.contains(where: { $0.windowID == self.windowID })
-            else { return false }
-            mcpServer.purgeClosedTabContext(route: mcpServer.routeResources, tabID: tabID)
-            return true
+        promptManager.resolveClosedTabMCPContextPurge = { [weak self] in
+            guard let self, WindowStatesManager.shared.hasWindow(id: windowID) else { return nil }
+            return { [self] tabID in
+                mcpServer.purgeClosedTabContext(route: mcpServer.routeResources, tabID: tabID)
+            }
         }
 
         // Set up additional actions

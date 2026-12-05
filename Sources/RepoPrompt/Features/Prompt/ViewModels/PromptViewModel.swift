@@ -108,8 +108,8 @@ class PromptViewModel: ObservableObject {
     var composeTabCascadeResolver: ComposeTabCascadeResolver?
     var stashedTabCascadeResolver: StashedTabCascadeResolver?
     var agentSessionCascadeSnapshotResolver: AgentSessionCascadeSnapshotResolver?
-    /// Wired by the app window host to purge closed-tab MCP route state when the window is live.
-    var onPurgeClosedTabMCPContext: (@MainActor (_ tabID: UUID) -> Bool)?
+    /// Resolves a purge for the entire batch while the app window is registered.
+    var resolveClosedTabMCPContextPurge: (@MainActor () -> (@MainActor (_ tabID: UUID) -> Void)?)?
 
     // MARK: - UI State Properties
 

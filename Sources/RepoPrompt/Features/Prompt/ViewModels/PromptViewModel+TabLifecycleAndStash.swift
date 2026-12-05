@@ -372,10 +372,10 @@ extension PromptViewModel {
     func cleanupMCPStateForClosingTabs(
         _ tabIDs: Set<UUID>, includeTabWideRunCleanup: Bool, isCurrent: (UUID) -> Bool
     ) async {
-        guard !tabIDs.isEmpty, let onPurgeClosedTabMCPContext else { return }
+        guard !tabIDs.isEmpty, let purgeMCPContext = resolveClosedTabMCPContextPurge?() else { return }
 
         for tabID in tabIDs where isCurrent(tabID) {
-            guard onPurgeClosedTabMCPContext(tabID) else { return }
+            purgeMCPContext(tabID)
             // Identity-checked stash cleanup leaves run routing to the Agent removal listener, which
             // has the original run ID. A later network-actor tab sweep could catch a restored route.
             if includeTabWideRunCleanup {
