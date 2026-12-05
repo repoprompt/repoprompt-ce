@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptRemoteProtocol
 
@@ -522,7 +523,7 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                     sequenceIndex: request.sequenceIndex, timestamp: request.timestamp, itemID: request.id
                 )
                 rows.append(TranscriptRow(cursor: cursor) {
-                    let displayText = AgentModeViewModel.mcpResidentTaskDisplayText(
+                    let displayText = AgentMCPResidentTaskEnvelope.displayText(
                         request.text, origin: request.userInputOrigin, attribution: request.crossSessionAttribution
                     )
                     return RemoteTranscriptItem(
