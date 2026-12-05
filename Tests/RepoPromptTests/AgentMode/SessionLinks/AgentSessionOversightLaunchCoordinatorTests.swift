@@ -128,7 +128,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             ),
             now: { Date(timeIntervalSince1970: 1000) }
         )
-        let host = TestAgentSessionLinkEndpointHost()
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
         host.discovery = [
             AgentSessionLinkDiscoveryState(
                 epoch: AgentSessionLinkDiscoveryEpoch(windowID: 1, workspaceID: UUID(), generation: 1),
@@ -304,7 +304,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             }
         }
         for interrupted in [false, true] {
-            let host = TestAgentSessionLinkEndpointHost()
+            let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
             let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
             let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
             host.candidates = [observer, target]

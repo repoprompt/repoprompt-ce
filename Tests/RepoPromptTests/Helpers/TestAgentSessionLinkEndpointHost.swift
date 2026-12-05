@@ -22,7 +22,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
 
     var descriptors: [AgentSessionLinkComposeTabDescriptor] = []
     var discovery: [AgentSessionLinkDiscoveryState] = []
-    var topology: AgentSessionOversightRestoreTopologyState = .completeAllEntriesConsumed
+    var topology: AgentSessionOversightRestoreTopologyState
     var laneCreatorByEndpoint: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
 
     var beforeUUIDCensus: ((Set<UUID>) -> Void)?
@@ -52,6 +52,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
     private let compactBlockedOutcome: AgentSessionLinkSendTransactionOutcome
 
     init(
+        topology: AgentSessionOversightRestoreTopologyState = .pending,
         defaultAssistantPreview: String? = nil,
         defaultVisibleRowCount: Int = 0,
         transcriptPageFailure: AgentSessionLinkReadUnavailableReason = .endpointInvalidated,
@@ -59,6 +60,7 @@ final class TestAgentSessionLinkEndpointHost: AgentSessionLinkEndpointHost {
         sendBlockedOutcome: AgentSessionLinkSendTransactionOutcome = .blocked(.shuttingDown),
         compactBlockedOutcome: AgentSessionLinkSendTransactionOutcome = .blocked(.endpointInvalidated)
     ) {
+        self.topology = topology
         self.defaultAssistantPreview = defaultAssistantPreview
         self.defaultVisibleRowCount = defaultVisibleRowCount
         self.transcriptPageFailure = transcriptPageFailure
