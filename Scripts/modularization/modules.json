@@ -68,6 +68,12 @@
         "RepoPromptCodeMapCore"
       ]
     },
+    "RepoPromptCodeMapPublicAPITests": {
+      "source_root": "Tests/RepoPromptCodeMapPublicAPITests",
+      "allowed_dependencies": [
+        "RepoPromptCodeMapCore"
+      ]
+    },
     "RepoPromptClaudeProvider": {
       "source_root": "Sources/RepoPromptClaudeProvider",
       "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota"],

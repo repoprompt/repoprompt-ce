@@ -162,7 +162,8 @@ let package = Package(
     products: [
         .executable(name: "RepoPrompt", targets: ["RepoPrompt"]),
         .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"]),
-        .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"])
+        .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"]),
+        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"])
     ],
     dependencies: packageDependencies,
     targets: [
@@ -595,6 +596,12 @@ let package = Package(
                 .copy("Goldens")
             ],
             swiftSettings: swift6LanguageMode + repoPromptCodeMapTestSwiftSettings
+        ),
+        .testTarget(
+            name: "RepoPromptCodeMapPublicAPITests",
+            dependencies: ["RepoPromptCodeMapCore"],
+            path: "Tests/RepoPromptCodeMapPublicAPITests",
+            swiftSettings: swift6LanguageMode
         ),
         .testTarget(
             name: "RepoPromptTests",
