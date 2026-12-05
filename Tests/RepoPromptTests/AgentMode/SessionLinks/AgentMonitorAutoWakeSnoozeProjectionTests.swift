@@ -287,8 +287,8 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
     /// from the bridge mutation instead covers set/extend and silently misses clear, expiry and
     /// pruning.
     func testEverySnoozeWriteRepaintsThroughTheSingleMapCommit() throws {
-        let coordinator = try source(
-            "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime+Wake.swift"
+        let coordinator = try sourceFamily(
+            "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkExecutionRuntime.swift"
         )
         XCTAssertEqual(
             coordinator.components(separatedBy: "session.oversight.autoWakeSnoozes = ").count - 1,
@@ -320,14 +320,16 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
             )
         }
 
-        let bridge = try source(
+        let bridge = try sourceFamily(
             "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRuntimeBridge.swift"
         )
-        XCTAssertFalse(
-            try XCTUnwrap(Self.body(of: "func mutateAutoWakeSnooze(", in: bridge))
-                .contains("requestMonitorProjectionRefresh"),
-            "the bridge mutation must not own a second repaint: it covers only set and extend"
-        )
+        let mutation = try XCTUnwrap(Self.body(of: "func mutateAutoWakeSnooze(", in: bridge))
+        for repaint in ["requestMonitorProjectionRefresh", "requestObserverLocalPolicyRepaint("] {
+            XCTAssertFalse(
+                mutation.contains(repaint),
+                "the bridge mutation must not own a second repaint: it covers only set and extend"
+            )
+        }
     }
 
     /// One declaration's text, bounded by the next declaration rather than by a byte count, so the
@@ -346,13 +348,32 @@ final class AgentMonitorAutoWakeSnoozeProjectionTests: XCTestCase {
         return String(rest[..<terminator])
     }
 
+    private func sourceFamily(_ relativePath: String, file: StaticString = #filePath) throws -> String {
+        let primary = try sourceURL(relativePath, file: file)
+        let extensionPrefix = primary.deletingPathExtension().lastPathComponent + "+"
+        let siblings = try FileManager.default.contentsOfDirectory(
+            at: primary.deletingLastPathComponent(), includingPropertiesForKeys: nil
+        )
+        let files = siblings.filter {
+            $0.pathExtension == "swift"
+                && ($0.lastPathComponent == primary.lastPathComponent || $0.lastPathComponent.hasPrefix(extensionPrefix))
+        }
+        return try files.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+    }
+
     private func source(_ relativePath: String, file: StaticString = #filePath) throws -> String {
+        try String(contentsOf: sourceURL(relativePath, file: file), encoding: .utf8)
+    }
+
+    private func sourceURL(_ relativePath: String, file: StaticString) throws -> URL {
         var directory = URL(fileURLWithPath: "\(file)")
         while directory.pathComponents.count > 1 {
             directory.deleteLastPathComponent()
             let candidate = directory.appendingPathComponent(relativePath)
             if FileManager.default.fileExists(atPath: candidate.path) {
-                return try String(contentsOf: candidate, encoding: .utf8)
+                return candidate
             }
         }
         throw XCTSkip("source file not found: \(relativePath)")

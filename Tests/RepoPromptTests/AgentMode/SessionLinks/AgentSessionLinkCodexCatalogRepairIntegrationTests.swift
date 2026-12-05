@@ -1019,6 +1019,13 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(satisfied["changed_count"] as? Int, 0)
             let cleared = try await call(MCPWindowToolName.sessionAdmin, ["op": "set_group", "targets": laneIDs, "group": ""])
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
+            // Idle is a presentation state. Retirement also requires the originating lane owner to settle.
+            let laneEndpoints = try laneTabs.map { tabID in
+                try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
+            }
+            try await AsyncTestWait.waitUntil("both lane owners are ready for retirement", timeout: 15) {
+                laneEndpoints.allSatisfy { WindowStatesManager.shared.agentSessionLinkRetirementReadiness(endpoint: $0) }
+            }
             let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
             let presentation = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
             let beforeRetirement = presentation.projectionObservationStateForTesting.generation

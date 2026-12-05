@@ -1942,7 +1942,12 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testAcceptedReviewFailureBeforeIntentRestoresActionablePreview() async throws {
-        let fixture = try await durableFixture()
+        let gitParent: URL? = if ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"] != nil {
+            try WorkspaceTestProcessSandbox.validate().appendingPathComponent("tmp", isDirectory: true)
+        } else {
+            nil
+        }
+        let fixture = try await durableFixture(gitParentDirectory: gitParent)
         defer { fixture.git.cleanup() }
         let dataService = AgentSessionDataService()
         await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
@@ -1965,14 +1970,19 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
                 }
             })
         }
-        try await AsyncTestWait.waitUntil("merge review shown") { fixture.session.pendingWorktreeMergeReview != nil }
-        let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
-        XCTAssertTrue(try XCTUnwrap(command.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(command: command, reviewID: review.id, decision: .accept))
-        do { _ = try await applying.value
+        do {
+            try await AsyncTestWait.waitUntil("merge review shown") { fixture.session.pendingWorktreeMergeReview != nil }
+            let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
+            XCTAssertTrue(try XCTUnwrap(command.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(command: command, reviewID: review.id, decision: .accept))
+            _ = try await applying.value
             XCTFail("Revoked final intent fence must refuse Git")
         } catch let partial as AgentSessionWorktreeRuntime.PartialMerge {
             XCTAssertFalse(partial.physicalAttemptAdmitted)
             XCTAssertTrue(partial.requiredSaveAcknowledged)
+        } catch {
+            applying.cancel()
+            _ = await applying.result
+            throw error
         }
         XCTAssertEqual(afterAcceptanceChecks, 2)
         XCTAssertEqual(fixture.session.worktreeMergeOperations.first?.status, .previewed)
@@ -2035,8 +2045,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         }
     }
 
-    private func durableFixture(windowID: Int = -991) async throws -> DurableFixture {
-        let git = try ReviewGitRepositoryFixture(name: "DurableWorktreeSwitch")
+    private func durableFixture(windowID: Int = -991, gitParentDirectory: URL? = nil) async throws -> DurableFixture {
+        let git = try ReviewGitRepositoryFixture(name: "DurableWorktreeSwitch", parentDirectory: gitParentDirectory)
         let logical = try git.makeRepository(named: "logical", files: ["README.md": "fixture\n"])
         let physical = git.sandbox.appendingPathComponent("physical")
         try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
