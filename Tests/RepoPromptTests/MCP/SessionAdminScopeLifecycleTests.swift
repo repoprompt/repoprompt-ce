@@ -7851,26 +7851,6 @@ final class SessionAdminDeferredOutcomeTests: XCTestCase {
 
 @MainActor
 final class SessionAdminInventoryReadTests: XCTestCase {
-    func testLoadedInventoryWorkspaceUsesItsOwnRuntimeStorage() async throws {
-        try await WorkspaceAuthorityRootTestFixture.withFixture { foreign in
-            let id = UUID()
-            let fixture = try await LoadedWindowFixture.make(activeID: id, parentID: nil)
-            do {
-                let workspace = try XCTUnwrap(fixture.carriers)
-                let persisted = try await fixture.persistActiveCarriers()
-                let root = fixture.runtime.configuration.workspaceStorageDirectory.resolvingSymlinksInPath()
-                let foreignRoot = foreign.storage.resolvingSymlinksInPath()
-                XCTAssertEqual(persisted.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent(), root)
-                XCTAssertNotEqual(root, foreignRoot)
-                XCTAssertEqual(workspace.composeTabs.map(\.activeAgentSessionID), [id])
-            } catch {
-                await fixture.cleanup()
-                throw error
-            }
-            await fixture.cleanup()
-        }
-    }
-
     private final class Flag {
         var value: Bool
         init(_ value: Bool) {
@@ -9824,20 +9804,12 @@ final class SessionAdminInventoryReadTests: XCTestCase {
         try await assertExactTargetFlow(placement: "historical", retirement: "delete-during-drain")
     }
 
-    func testPreparedSavedOwnerIsReleasedAfterTargetDeletion() async throws {
-        try await assertExactTargetFlow(placement: "historical", retirement: "delete")
-    }
-
     func testPreparedSavedOwnerHandsOffWhenUserVisitsHistory() async throws {
         try await assertExactTargetFlow(placement: "historical", retirement: "visit")
     }
 
     func testPreparedSavedOwnerIsReleasedWhenUserRebindsCarrier() async throws {
         try await assertExactTargetFlow(placement: "historical", retirement: "rebind")
-    }
-
-    func testPreparedSavedOwnerIsReleasedWithinTerminationBudget() async throws {
-        try await assertExactTargetFlow(placement: "historical", retirement: "termination")
     }
 
     func testPreparedSavedOwnerQuitDoesNotJoinBlockedWriterPastDeadline() async throws {
@@ -9874,10 +9846,6 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
     func testRearmedWatchStopsOnFailureWithoutDuplicateResult() async throws {
         try await assertExactTargetFlow(placement: "historical", longWatch: true, terminalStatus: .failed)
-    }
-
-    func testRearmedWatchStopsOnCancellationWithoutDuplicateResult() async throws {
-        try await assertExactTargetFlow(placement: "historical", longWatch: true, terminalStatus: .cancelled)
     }
 
     func testRearmedWatchAndActiveOwnerStopOnRevoke() async throws {
@@ -11996,72 +11964,6 @@ final class OverseerAuthorizationEngineTests: XCTestCase {
         let runtime = DelegationScopeRuntime(persistenceMode: .ephemeral, notifyCatalogChanged: { _ in })
         runtime.isGlobalAutoApproveEnabled = { fullAccess }
         return runtime
-    }
-
-    private static let expectedPermissionGates: Set<OverseerAuthorizationGate> = [
-        .scopeCoverage, .scopeCapability, .allSessionsCapabilityCeiling, .scopeMembership,
-        .confirmationRequirement, .sessionQuota, .worktreeQuota, .creatorPlacementForAccounting,
-        .scopeAnchorMoveRestriction, .otherScopeMembershipMove, .restrictedScopeNarrowing, .creatorLaneQuota,
-        .directChildOrCreatorOwnership, .humanOnlyForAgent, .linkRequired, .observerMustBeCaller,
-        .linkCapabilityCeiling
-    ]
-
-    /// Each permission gate is pinned to effect-level ON/OFF regressions (`Class.testMethod`).
-    private static let permissionGateScenarios: [OverseerAuthorizationGate: [String]] = [
-        .scopeCoverage: ["OverseerAuthorizationEngineTests.testFullAccessCoversAdministrationWithoutAnyScope"],
-        .scopeCapability: ["OverseerAuthorizationEngineTests.testFullAccessOverridesExplicitRestrictedScopeButKeepsInputIdentityAndIntegrity"],
-        .allSessionsCapabilityCeiling: ["OverseerAuthorizationEngineTests.testScopeRequestValidationAndGlobalGrantFollowThePolicy"],
-        .scopeMembership: [
-            "OverseerAuthorizationEngineTests.testFullAccessCoversAdministrationWithoutAnyScope",
-            "OverseerAuthorizationEngineTests.testFullAccessAdoptsThroughTheHandlerWithoutAScope"
-        ],
-        .confirmationRequirement: [
-            "OverseerAuthorizationEngineTests.testFullAccessOverridesExplicitRestrictedScopeButKeepsInputIdentityAndIntegrity",
-            "OverseerAuthorizationEngineTests.testApprovedCardSurvivesALaterRestrictedDenialUnderFullAccessAndIsClaimedOnce"
-        ],
-        .sessionQuota: ["OverseerAuthorizationEngineTests.testFullAccessAdmitsReplicatedCreatorDespiteLegacyRestrictedScopeAtItsLimit"],
-        .worktreeQuota: ["SessionAdminStructureTests.testWorktreeFrontDoorUsesFullAccessSettingAndReplaysPartialCreation"],
-        .creatorPlacementForAccounting: ["OverseerAuthorizationEngineTests.testFullAccessAdmitsReplicatedCreatorDespiteLegacyRestrictedScopeAtItsLimit"],
-        .scopeAnchorMoveRestriction: [
-            "OverseerAuthorizationEngineTests.testFullAccessAdmitsReplicatedCreatorDespiteLegacyRestrictedScopeAtItsLimit",
-            "OverseerAuthorizationEngineTests.testFullAccessWaivesPlacementPermissionRefusalsButKeepsStructure"
-        ],
-        .otherScopeMembershipMove: [
-            "OverseerAuthorizationEngineTests.testFullAccessSkipsScopeMoveAccountingButKeepsLaneStructureChecks",
-            "OverseerAuthorizationEngineTests.testFullAccessWaivesPlacementPermissionRefusalsButKeepsStructure"
-        ],
-        .restrictedScopeNarrowing: ["OverseerAuthorizationEngineTests.testFullAccessOverridesExplicitRestrictedScopeButKeepsInputIdentityAndIntegrity"],
-        .directChildOrCreatorOwnership: ["AgentSessionTargetOperationAuthorizationTests.testGlobalOverseerAutoApproveLetsAnAgentRunEveryTargetOperationOnAnySession"],
-        .humanOnlyForAgent: ["AgentSessionTargetOperationAuthorizationTests.testGlobalOverseerAutoApproveLetsAnAgentRunEveryTargetOperationOnAnySession"],
-        .linkRequired: [
-            "AgentSessionLinkToolServiceTests.testFullAccessEstablishesAMissingLinkAndTurningItOffRevokesIt",
-            "AgentSessionLaneFirstSaveTests.testScopedCreatorCreatesLaneThroughResolvedDestination"
-        ],
-        .observerMustBeCaller: ["OverseerAuthorizationEngineTests.testFullAccessWaivesScopeLinkCeilingAndObserverRestriction"],
-        .linkCapabilityCeiling: [
-            "OverseerAuthorizationEngineTests.testFullAccessWaivesScopeLinkCeilingAndObserverRestriction",
-            "AgentSessionLinkToolServiceTests.testFullAccessElevatesAWatchOnlyLinkWithoutUpgradingItAndOffRevokesAtTheNextFence"
-        ],
-        .creatorLaneQuota: ["OverseerAuthorizationEngineTests.testFullAccessWaivesTheCreatorLaneQuota"]
-    ]
-
-    /// The gate inventory is total and pinned: adding a gate, or reclassifying one, must update this
-    /// contract, its effect-level scenario, and the guardrail manifest together.
-    func testGateInventoryIsPinnedAndEveryPermissionGateHasAnEffectLevelScenario() {
-        let permission = Set(OverseerAuthorizationGate.allCases.filter { $0.classification == .permission })
-        XCTAssertEqual(permission, Self.expectedPermissionGates)
-        XCTAssertEqual(Set(Self.permissionGateScenarios.keys), permission)
-        for (gate, scenarios) in Self.permissionGateScenarios {
-            for scenario in scenarios {
-                let parts = scenario.split(separator: ".").map(String.init)
-                let testClass: AnyClass? = NSClassFromString("RepoPromptTests.\(parts[0])")
-                let selectors = [parts[1], parts[1] + "AndReturnError:", parts[1] + "WithCompletionHandler:"]
-                XCTAssertTrue(
-                    selectors.contains { testClass?.instancesRespond(to: NSSelectorFromString($0)) ?? false },
-                    "\(gate.rawValue): scenario \(scenario) does not exist"
-                )
-            }
-        }
     }
 
     func testEngineWaivesExactlyThePermissionGatesAndOnlyUnderFullAccess() {

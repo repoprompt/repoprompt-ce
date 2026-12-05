@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -398,7 +399,7 @@ extension AgentRunHostAdmission {
         if resident {
             let shouldWait = AgentMCPToolHelpers.parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
-            let frame = AgentModeViewModel.mcpResidentTaskFrame(text)
+            let frame = AgentMCPResidentTaskEnvelope.frame(text)
             let delivery = try await dispatchControlSteer(initial, text: frame, workflow: workflow, resident: true)
             try await requireReadTargets([initial], operation: .runSteer)
             let snap = residentStatusSnapshot(initial)

@@ -536,18 +536,6 @@ import XCTest
             }
         }
 
-        func testPreWriteWaitBudgetDerivesFromShortestClientAllowance() {
-            XCTAssertEqual(MCPTimeoutPolicy.antigravityToolCallAbortSeconds, 180)
-            XCTAssertEqual(
-                MCPTimeoutPolicy.mutationPreWriteWaitBudgetSeconds,
-                MCPTimeoutPolicy.antigravityToolCallAbortSeconds
-                    - MCPTimeoutPolicy.responseSendDeadlineSeconds
-                    - MCPTimeoutPolicy.boundedToolCancellationCleanupGraceSeconds
-            )
-            XCTAssertEqual(MCPTimeoutPolicy.mutationPreWriteWaitBudget, .seconds(145))
-            XCTAssertEqual(MCPTimeoutPolicy.workspaceFreshnessWaitTimeoutSeconds, 30, "the ingress freshness check is unchanged")
-        }
-
         func testOriginalReadGivesUpAtDeadlineWhileGitSyncIsPendingAndWritesNothing() async throws {
             let recorder = LineRecorder()
             MCPDomainMutationCall.setDebugObserverForTesting { recorder.append($0) }

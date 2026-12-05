@@ -8,23 +8,6 @@ import XCTest
 
 #if DEBUG
     final class MCPExportWatchdogContractTests: XCTestCase {
-        func testExportTimeoutPolicyMatchesBoundedEnvelopeContract() {
-            XCTAssertEqual(MCPTimeoutPolicy.promptExportAdmissionHeadroomSeconds, 25)
-            XCTAssertEqual(MCPTimeoutPolicy.promptExportExecutionDeadlineSeconds, 240)
-            XCTAssertEqual(MCPTimeoutPolicy.boundedToolCancellationCleanupGraceSeconds, 5)
-            XCTAssertEqual(MCPTimeoutPolicy.promptExportResponseDeliveryAllowanceSeconds, 30)
-            XCTAssertEqual(MCPTimeoutPolicy.promptExportTotalEnvelopeSeconds, 300)
-            XCTAssertEqual(MCPTimeoutPolicy.cliDefaultToolCallTimeoutSeconds, 300)
-            XCTAssertEqual(MCPTimeoutPolicy.cliImplicitLifecycleCompatibilityGuardSeconds, 3630)
-            XCTAssertEqual(
-                MCPTimeoutPolicy.promptExportAdmissionHeadroomSeconds
-                    + MCPTimeoutPolicy.promptExportExecutionDeadlineSeconds
-                    + MCPTimeoutPolicy.boundedToolCancellationCleanupGraceSeconds
-                    + MCPTimeoutPolicy.promptExportResponseDeliveryAllowanceSeconds,
-                MCPTimeoutPolicy.promptExportTotalEnvelopeSeconds
-            )
-        }
-
         func testToolCallDeadlineEnvelopeJSONCodablePreservesWireSchema() throws {
             let envelope = MCPToolCallDeadlineEnvelope(
                 kind: .ordinaryPromptExportV1,

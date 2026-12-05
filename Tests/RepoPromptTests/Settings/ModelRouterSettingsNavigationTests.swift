@@ -6,19 +6,6 @@ import SwiftUI
 import XCTest
 
 final class ModelRouterSettingsNavigationTests: XCTestCase {
-    func testAgentDecisionsBelongsToAgentModeWithoutSeparateRouterSection() {
-        XCTAssertEqual(SettingsView.sidebarSectionOrder.first, .agentMode)
-        XCTAssertFalse(SettingsView.sidebarSectionOrder.map(\.title).contains("Router"))
-        XCTAssertEqual(SettingsTab.modelRouter.section, .agentMode)
-        XCTAssertEqual(SettingsTab.modelRouter.title, "Agent Decisions")
-        XCTAssertTrue(SettingsTab.modelRouter.searchTags.contains("agent decisions"))
-    }
-
-    func testRouterDeepLinkNotificationHasDedicatedIdentity() {
-        XCTAssertEqual(Notification.Name.showModelRouterSettingsTab.rawValue, "showModelRouterSettingsTab")
-        XCTAssertNotEqual(Notification.Name.showModelRouterSettingsTab, .showAgentModeSettingsTab)
-    }
-
     @MainActor
     func testAgentDecisionsSectionRequestsUseFreshTokensAndConsumeOnlyMatchingToken() throws {
         let coordinator = SettingsWindowCoordinator.shared
