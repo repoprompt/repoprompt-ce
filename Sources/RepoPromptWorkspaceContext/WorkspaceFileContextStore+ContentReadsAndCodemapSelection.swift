@@ -304,7 +304,152 @@ package extension WorkspaceFileContextStore {
     internal func clearSearchDecodedContentCache() async {
         await searchDecodedContentCache.clear()
         await interactiveReadCache.clear()
+        await tokenAccountingActor.clear()
         clearSliceRebaseSources()
+    }
+
+    private struct TokenAccountingStoreSnapshot {
+        let fileIdentity: TokenAccountingFileIdentity
+        let invalidationEpoch: UInt64
+        let rootLifetimeID: UUID
+    }
+
+    private func tokenAccountingSnapshot(forFileID fileID: UUID) -> TokenAccountingStoreSnapshot? {
+        guard let file = filesByID[fileID],
+              let state = rootStatesByID[file.rootID],
+              state.fileIDsByRelativePath[file.standardizedRelativePath] == file.id
+        else { return nil }
+        return TokenAccountingStoreSnapshot(
+            fileIdentity: TokenAccountingFileIdentity(
+                rootID: file.rootID,
+                fileID: file.id,
+                standardizedRelativePath: file.standardizedRelativePath
+            ),
+            invalidationEpoch: searchContentInvalidationEpochsByFileID[file.id] ?? 0,
+            rootLifetimeID: state.lifetimeID
+        )
+    }
+
+    private func tokenAccountingSnapshotIsCurrent(_ snapshot: TokenAccountingStoreSnapshot) -> Bool {
+        guard let file = filesByID[snapshot.fileIdentity.fileID],
+              let state = rootStatesByID[snapshot.fileIdentity.rootID],
+              state.lifetimeID == snapshot.rootLifetimeID,
+              file.standardizedRelativePath == snapshot.fileIdentity.standardizedRelativePath,
+              state.fileIDsByRelativePath[file.standardizedRelativePath] == file.id
+        else { return false }
+        return (searchContentInvalidationEpochsByFileID[file.id] ?? 0) == snapshot.invalidationEpoch
+    }
+
+    /// Computes or retrieves an incremental token count for `fileID` off the store actor mailbox,
+    /// revalidating file/root currentness before returning so stale counts are discarded.
+    func tokenCount(
+        forFileID fileID: UUID,
+        content: String,
+        priority: TokenAccountingPriority = .demand
+    ) async throws -> TokenAccountingDisposition {
+        guard let snapshot = tokenAccountingSnapshot(forFileID: fileID) else {
+            return .stale
+        }
+        let disposition = try await tokenAccountingActor.countTokens(
+            for: snapshot.fileIdentity,
+            content: content,
+            invalidationEpoch: snapshot.invalidationEpoch,
+            priority: priority
+        )
+        guard case .ready = disposition else {
+            return .stale
+        }
+        guard tokenAccountingSnapshotIsCurrent(snapshot) else {
+            let currentEpoch = searchContentInvalidationEpochsByFileID[snapshot.fileIdentity.fileID]
+                ?? snapshot.invalidationEpoch &+ 1
+            await tokenAccountingActor.invalidate(
+                snapshot.fileIdentity,
+                through: max(currentEpoch, snapshot.invalidationEpoch &+ 1)
+            )
+            return .stale
+        }
+        return disposition
+    }
+
+    /// Computes or retrieves incremental token counts for a batch of loaded file contents off the
+    /// store actor mailbox, revalidating each entry against current catalog and invalidation epochs.
+    func tokenCounts(
+        for entries: [(fileID: UUID, content: String)],
+        priority: TokenAccountingPriority = .demand
+    ) async throws -> [UUID: TokenAccountingDisposition] {
+        guard !entries.isEmpty else { return [:] }
+        var snapshotsByFileID: [UUID: TokenAccountingStoreSnapshot] = [:]
+        var items: [TokenAccountingBatchItem] = []
+        items.reserveCapacity(entries.count)
+        var results: [UUID: TokenAccountingDisposition] = [:]
+        results.reserveCapacity(entries.count)
+
+        for (fileID, content) in entries {
+            guard let snapshot = tokenAccountingSnapshot(forFileID: fileID) else {
+                results[fileID] = .stale
+                continue
+            }
+            snapshotsByFileID[fileID] = snapshot
+            items.append(TokenAccountingBatchItem(
+                fileIdentity: snapshot.fileIdentity,
+                content: content,
+                invalidationEpoch: snapshot.invalidationEpoch
+            ))
+        }
+
+        guard !items.isEmpty else { return results }
+        let batchResults = try await tokenAccountingActor.countBatch(items, priority: priority)
+        for (fileID, disposition) in batchResults {
+            guard let snapshot = snapshotsByFileID[fileID],
+                  case .ready = disposition
+            else {
+                results[fileID] = .stale
+                continue
+            }
+            if tokenAccountingSnapshotIsCurrent(snapshot) {
+                results[fileID] = disposition
+            } else {
+                let currentEpoch = searchContentInvalidationEpochsByFileID[snapshot.fileIdentity.fileID]
+                    ?? snapshot.invalidationEpoch &+ 1
+                await tokenAccountingActor.invalidate(
+                    snapshot.fileIdentity,
+                    through: max(currentEpoch, snapshot.invalidationEpoch &+ 1)
+                )
+                results[fileID] = .stale
+            }
+        }
+        return results
+    }
+
+    /// Returns the currently cached incremental token count for `fileID` if still current.
+    func cachedTokenCount(forFileID fileID: UUID) async -> TokenAccountingCountResult? {
+        guard let snapshot = tokenAccountingSnapshot(forFileID: fileID) else {
+            return nil
+        }
+        let cached = await tokenAccountingActor.cachedTokenCount(
+            for: snapshot.fileIdentity,
+            minimumInvalidationEpoch: snapshot.invalidationEpoch
+        )
+        guard let cached, tokenAccountingSnapshotIsCurrent(snapshot) else {
+            return nil
+        }
+        return cached
+    }
+
+    /// Schedules background `.utility` token counting for `fileID` without blocking the store mailbox.
+    @discardableResult
+    func scheduleBackgroundTokenCount(
+        forFileID fileID: UUID,
+        content: String
+    ) async -> Task<TokenAccountingDisposition, Never>? {
+        guard let snapshot = tokenAccountingSnapshot(forFileID: fileID) else {
+            return nil
+        }
+        return await tokenAccountingActor.scheduleBackgroundCount(
+            for: snapshot.fileIdentity,
+            content: content,
+            invalidationEpoch: snapshot.invalidationEpoch
+        )
     }
 
     func readContentPrefix(

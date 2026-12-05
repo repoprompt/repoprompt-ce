@@ -217,6 +217,7 @@ package actor WorkspaceFileContextStore {
     let fileSystemFactory: WorkspaceFileSystemServiceFactory
     let searchDecodedContentCache = WorkspaceSearchDecodedContentCache()
     let interactiveReadCache = WorkspaceInteractiveReadCache()
+    package let tokenAccountingActor: TokenAccountingActor
     let searchContentSchedulerOwnerID = UUID()
     let interactiveReadSchedulerOwnerID = UUID()
     #if os(macOS)
@@ -513,7 +514,8 @@ package actor WorkspaceFileContextStore {
                 WorkspaceCodemapRootEpoch
             ) async -> Void = { _ in },
             restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
-            perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+            perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+            tokenAccountingActor: TokenAccountingActor = TokenAccountingActor()
         ) {
             rootReusableSnapshotCoordinator = host.rootReusableSnapshotCoordinator
             rootMaterializationHintEvaluator = host.rootMaterializationHintEvaluator
@@ -522,6 +524,7 @@ package actor WorkspaceFileContextStore {
             worktreeSeedGitService = host.worktreeSeedGitService
             fileSystemFactory = host.fileSystemFactory
             storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
+            self.tokenAccountingActor = tokenAccountingActor
             self.debugNowNanoseconds = debugNowNanoseconds
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags
@@ -598,7 +601,8 @@ package actor WorkspaceFileContextStore {
                 WorkspaceCodemapRootEpoch
             ) async -> Void = { _ in },
             restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
-            perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+            perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+            tokenAccountingActor: TokenAccountingActor = TokenAccountingActor()
         ) {
             rootReusableSnapshotCoordinator = host.rootReusableSnapshotCoordinator
             rootMaterializationHintEvaluator = host.rootMaterializationHintEvaluator
@@ -607,6 +611,7 @@ package actor WorkspaceFileContextStore {
             worktreeSeedGitService = host.worktreeSeedGitService
             fileSystemFactory = host.fileSystemFactory
             storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
+            self.tokenAccountingActor = tokenAccountingActor
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags
             self.codemapRuntimeProvider = codemapRuntimeProvider

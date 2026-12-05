@@ -1263,6 +1263,7 @@ extension WorkspaceFileContextStore {
             removeSliceRebaseSources(rootID: entry.rootID, rootLifetimeID: entry.state.lifetimeID)
             await searchDecodedContentCache.invalidate(rootID: entry.rootID)
             await interactiveReadCache.invalidate(rootID: entry.rootID)
+            await tokenAccountingActor.invalidate(rootID: entry.rootID)
         }
         #if DEBUG
             let rootUnloadStartMS = restorePerfRecorder.timestampMSIfEnabled()

@@ -171,11 +171,12 @@ struct IsolatedCodemapTestEnvironment {
 
     static func make(
         runtimeRootURL: URL,
-        builder: CodeMapArtifactBuilderClient,
+        builder: CodeMapArtifactBuilderClient = CodeMapArtifactBuilderClient(),
         coordinatorPolicy: CodeMapArtifactBuildCoordinatorPolicy = .default,
         coordinatorHooks: CodeMapArtifactBuildCoordinatorHooks = .none,
         bindingEnginePolicy: WorkspaceCodemapBindingEnginePolicy = .default,
-        graphIndexBuildLaunchPolicy: WorkspaceFileContextStore.CodemapGraphIndexBuildLaunchPolicyForTesting = .disabled
+        graphIndexBuildLaunchPolicy: WorkspaceFileContextStore.CodemapGraphIndexBuildLaunchPolicyForTesting = .disabled,
+        tokenAccountingActor: TokenAccountingActor = TokenAccountingActor()
     ) throws -> Self {
         let gitClient = NonGitTestWorkspaceGitClient()
         let ignoreRulesManager = IgnoreRulesManager(
@@ -244,7 +245,8 @@ struct IsolatedCodemapTestEnvironment {
             codemapRuntimeProvider: { runtime },
             codemapGitEligibilityProbe: .production(gitService: gitClient),
             nonGitCodeMapsEnabled: true,
-            codemapGraphIndexBuildLaunchPolicyForTesting: graphIndexBuildLaunchPolicy
+            codemapGraphIndexBuildLaunchPolicyForTesting: graphIndexBuildLaunchPolicy,
+            tokenAccountingActor: tokenAccountingActor
         )
         return Self(store: store, runtime: runtime, runtimeRootURL: runtimeRootURL)
     }

@@ -547,9 +547,15 @@ extension WorkspaceFileContextStore {
             activePublicationInvalidationBatch.searchContentInvalidations.record(key, through: invalidationEpoch)
             return
         }
-        Task {
+        let tokenIdentity = TokenAccountingFileIdentity(
+            rootID: file.rootID,
+            fileID: file.id,
+            standardizedRelativePath: file.standardizedRelativePath
+        )
+        Task(priority: .utility) {
             await searchDecodedContentCache.invalidate(key, through: invalidationEpoch)
             await interactiveReadCache.invalidate(key, through: invalidationEpoch)
+            await tokenAccountingActor.invalidate(tokenIdentity, through: invalidationEpoch)
         }
     }
 
@@ -571,6 +577,7 @@ extension WorkspaceFileContextStore {
         guard !invalidations.isEmpty else { return }
         await searchDecodedContentCache.invalidate(invalidations)
         await interactiveReadCache.invalidate(invalidations)
+        await tokenAccountingActor.invalidate(invalidations)
     }
 
     func finalizePublicationInvalidations(_ batch: PublicationInvalidationBatch) {
@@ -586,9 +593,10 @@ extension WorkspaceFileContextStore {
             Self.activePublicationInvalidationRecorder?.decodedCacheInvalidationRequestCount += 1
         #endif
         let searchContentInvalidations = batch.searchContentInvalidations
-        Task {
+        Task(priority: .utility) {
             await searchDecodedContentCache.invalidate(searchContentInvalidations)
             await interactiveReadCache.invalidate(searchContentInvalidations)
+            await tokenAccountingActor.invalidate(searchContentInvalidations)
         }
     }
 

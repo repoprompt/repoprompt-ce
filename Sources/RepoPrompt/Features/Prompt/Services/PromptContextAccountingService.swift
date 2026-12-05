@@ -224,11 +224,16 @@ actor PromptContextAccountingService {
         guard !uniqueEntries.isEmpty else { return .empty }
 
         let loadedEntries = await entriesLoadingContentIfNeeded(uniqueEntries, store: store)
+        let incrementalFullTokenCounts = await incrementalFullTokenCountsByFileID(
+            for: loadedEntries,
+            store: store
+        )
         let snapshots = makePromptFileEntrySnapshots(
             from: loadedEntries,
             codemapPresentation: codemapPresentation,
             filePathDisplay: filePathDisplay,
-            displayPathResolver: displayPathResolver
+            displayPathResolver: displayPathResolver,
+            cachedFullTokenCountsByFileID: incrementalFullTokenCounts
         )
         let calculationSnapshot = TokenCalculationSnapshot(
             promptText: "",
@@ -329,11 +334,16 @@ actor PromptContextAccountingService {
         } else {
             effectiveFileTree = request.fileTree
         }
+        let incrementalFullTokenCounts = await incrementalFullTokenCountsByFileID(
+            for: resolution.entries,
+            store: store
+        )
         let snapshots = makePromptFileEntrySnapshots(
             from: resolution.entries,
             codemapPresentation: resolution.codemapPresentation,
             filePathDisplay: request.filePathDisplay,
-            displayPathResolver: codemapDisplayPathResolver
+            displayPathResolver: codemapDisplayPathResolver,
+            cachedFullTokenCountsByFileID: incrementalFullTokenCounts
         )
         let calculationSnapshot = TokenCalculationSnapshot(
             promptText: request.promptText,
@@ -1165,11 +1175,34 @@ actor PromptContextAccountingService {
         return PromptContextEntryMetricsSnapshot(totalSelectedDisplayTokens: denominator, metrics: metrics)
     }
 
+    private func incrementalFullTokenCountsByFileID(
+        for entries: [ResolvedPromptFileEntry],
+        store: WorkspaceFileContextStore
+    ) async -> [UUID: Int] {
+        let countInputs: [(fileID: UUID, content: String)] = entries.compactMap { entry in
+            guard let content = entry.loadedContent else { return nil }
+            return (entry.file.id, content)
+        }
+        guard !countInputs.isEmpty else { return [:] }
+        guard let dispositions = try? await store.tokenCounts(for: countInputs, priority: .demand) else {
+            return [:]
+        }
+        var counts: [UUID: Int] = [:]
+        counts.reserveCapacity(dispositions.count)
+        for (fileID, disposition) in dispositions {
+            if case let .ready(result) = disposition {
+                counts[fileID] = result.tokenCount
+            }
+        }
+        return counts
+    }
+
     func makePromptFileEntrySnapshots(
         from entries: [ResolvedPromptFileEntry],
         codemapPresentation: WorkspaceCodemapOperationPresentation,
         filePathDisplay: FilePathDisplay = .relative,
-        displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
+        displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil,
+        cachedFullTokenCountsByFileID: [UUID: Int] = [:]
     ) -> [PromptFileEntrySnapshot] {
         let hasMultipleRoots = Set(entries.map(\.file.rootID)).count > 1
         return entries.map { entry in
@@ -1184,7 +1217,8 @@ actor PromptContextAccountingService {
                 availableCodeMapTokenCount = 0
                 codeMapContent = nil
             }
-            let cachedFullTokenCount = entry.loadedContent.map(TokenCalculationService.estimateTokens(for:))
+            let cachedFullTokenCount = cachedFullTokenCountsByFileID[entry.file.id]
+                ?? entry.loadedContent.map(TokenCalculationService.estimateTokens(for:))
             return PromptFileEntrySnapshot(
                 fileID: entry.file.id,
                 relativePath: entry.file.relativePath,
