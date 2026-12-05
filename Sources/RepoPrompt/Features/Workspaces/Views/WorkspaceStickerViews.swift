@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// The workspace sticker's face: a rounded square filled with the workspace colour, or a dashed

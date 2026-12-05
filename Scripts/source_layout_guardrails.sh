@@ -44,6 +44,8 @@ required_dirs=(
   "Sources/RepoPromptWorkspaceCore"
   "Sources/RepoPromptDomainRuntime"
   "Sources/RepoPromptWorkspaceContext"
+  "Sources/RepoPromptDesignSystem"
+  "Tests/RepoPromptDesignSystemTests"
   "Tests/RepoPromptWorkspaceContextTests"
   "Tests/RepoPromptWorkspaceContextTestSupport"
   "Tests/RepoPromptTests"
@@ -975,6 +977,13 @@ if [[ -n "$runtime_type_name_hits" ]]; then
   fail "module-dependent runtime type-name API in first-party Sources"
   printf '%s\n' "$runtime_type_name_hits" >&2
 fi
+
+# RepoPromptDesignSystem owns reusable SwiftUI/AppKit primitives, typography, markdown,
+# tooltips, and composer components with zero dependency on RepoPromptApp.
+print_matches \
+  "RepoPromptDesignSystem imports RepoPromptApp" \
+  grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+RepoPromptApp([[:space:]]|$)' \
+    Sources/RepoPromptDesignSystem Tests/RepoPromptDesignSystemTests --include='*.swift'
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'Source layout guardrails failed (%s issue%s).\n' "$failures" "$([[ "$failures" == 1 ]] && printf '' || printf 's')" >&2

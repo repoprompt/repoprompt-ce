@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import Combine
 import Foundation
 import KeyboardShortcuts
+import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 

@@ -27,6 +27,8 @@ fi
 STYLE_PATHS=(
     "Package.swift"
     "Sources/RepoPrompt"
+    "Sources/RepoPromptDesignSystem"
+    "Tests/RepoPromptDesignSystemTests"
     "Sources/RepoPromptExecutable"
     "Sources/RepoPromptMCP"
     "Sources/RepoPromptMCPCore"

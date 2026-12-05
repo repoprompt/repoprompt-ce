@@ -41,11 +41,12 @@ Sources/
       Regex/                     # reusable regex adapters/toolkit
       Security/                  # keychain, signing, and secure storage
       SyntaxParsing/             # syntax parsing and tree-sitter query infrastructure
-      UI/                        # reusable UI components, text/markdown/tooltip/mention substrate, UI services
+      UI/                        # app-coupled UI adapters/overlays still awaiting extraction; reusable primitives live in RepoPromptDesignSystem
       Utilities/                 # narrow generic utilities/extensions
       VCS/                       # git/VCS substrate
       WorkspaceContext/          # context store, indexing, path lookup, slices, search, token accounting
     ThirdParty/                  # vendored SwiftPCRE2 wrapper
+  RepoPromptDesignSystem/        # reusable SwiftUI/AppKit primitives, typography, tooltips, markdown, text fields, composer chrome, and reusable agent cards (no RepoPromptApp dependency)
   RepoPromptFileSystem/       # filesystem/FSEvents/ignore matching and injected serialized disk writer
   RepoPromptVCS/              # repository/worktree query contracts and reusable VCS substrate
   RepoPromptPersistence/      # CodeMap and durable artifact storage; presets remain app-owned
@@ -65,6 +66,7 @@ Sources/
   CSwiftPCRE2/                   # C PCRE2 target
   TreeSitterScannerSupport/      # narrow exact-snapshot JavaScript/Python scanner ABI fallback
 Tests/
+  RepoPromptDesignSystemTests/   # app-free design-system, markdown, tooltip, text-direction, and mention-overlay owner tests
   RepoPromptCodeMapCoreTests/    # sole owner of pure CodeMap fixtures, goldens, and deterministic core tests
   RepoPromptRegexCoreTests/      # direct reusable regex runtime tests
   RepoPromptWorkspaceCoreTests/  # direct deterministic tests owned by RepoPromptWorkspaceCore
@@ -137,7 +139,7 @@ The old IDE-era Prompt selected-files panel is also removed. Do not add back `Pr
 - Do not add an Objective-C bridging header to any target. Declare C APIs in a C target's public headers (for example `Sources/RepoPromptC/include`) and `import` that module from the Swift files that use it; `Sources/RepoPrompt/Support` is retired.
 - New cross-cutting service/platform code goes under `Sources/RepoPrompt/Infrastructure/<Area>`.
 - Provider-neutral workflow IDs, catalog metadata, and prompt renderers go under `Sources/RepoPromptShared/Workflows/`; do not add new workflow prompts under provider-specific command names or bundled `AppResources/Services/AI/Prompts` mirrors.
-- New reusable SwiftUI components, text/markdown helpers, and UI services should prefer a narrow feature owner first; otherwise use `Sources/RepoPrompt/Infrastructure/UI/<Area>`.
+- New reusable SwiftUI components, typography, tooltips, text/markdown helpers, and UI services belong in `Sources/RepoPromptDesignSystem/` with owner tests in `Tests/RepoPromptDesignSystemTests/` (zero dependency on `RepoPromptApp`, `Features/`, or `App/`). Keep genuinely app-coupled overlays/pickers in their owning feature or `Sources/RepoPrompt/Infrastructure/UI/<Area>` until decoupled.
 - New generic extensions/helpers should prefer a narrow feature or infrastructure owner first; otherwise use `Sources/RepoPrompt/Infrastructure/Utilities`.
 - New app-visible diagnostic surfaces go under `Sources/RepoPrompt/Features/Diagnostics` and must have a documented purpose and entry point.
 - New app/CLI protocol definitions shared by both executables go under `Sources/RepoPromptShared`.

@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct AgentReasoningEffortBadgePresentation: Equatable {

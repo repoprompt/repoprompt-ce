@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 // Filter tabs and search field above the session list.

@@ -2,6 +2,7 @@ import AppKit
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptDesignSystem
 import RepoPromptProcess
 import SwiftUI
 

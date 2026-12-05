@@ -55,6 +55,7 @@ var packageDependencies: [Package.Dependency] = [
 ]
 
 var repoPromptAppDependencies: [Target.Dependency] = [
+    "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
@@ -106,6 +107,7 @@ var repoPromptSettingsCoreSwiftSettings: [SwiftSetting] = [
 ]
 
 var repoPromptTestDependencies: [Target.Dependency] = [
+    "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
@@ -471,6 +473,26 @@ let package = Package(
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(name: "CCodexZstdDecoder", path: "Vendor/Zstandard"),
+        .target(
+            name: "RepoPromptDesignSystem",
+            dependencies: [
+                "RepoPromptC",
+                "RepoPromptInstrumentation",
+                "RepoPromptSettingsCore",
+                .product(name: "Markdown", package: "swift-markdown")
+            ],
+            path: "Sources/RepoPromptDesignSystem",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptDesignSystemTests",
+            dependencies: [
+                "RepoPromptDesignSystem",
+                .product(name: "Markdown", package: "swift-markdown")
+            ],
+            path: "Tests/RepoPromptDesignSystemTests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
         .target(
             name: "RepoPromptApp",
             dependencies: repoPromptAppDependencies,
