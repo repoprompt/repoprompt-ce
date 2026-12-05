@@ -56,3 +56,11 @@ make xcode-validate
 
 Do not change release metadata, signing identities, bundle IDs, Sparkle keys, or
 release channels unless a maintainer has explicitly requested it.
+
+### Modularization PR Review Checklist
+
+Before requesting review on any PR that adds or modifies Swift code, verify:
+
+- [ ] **App-free module placement:** Does new non-UI logic live in an app-free SPM module (`RepoPromptAgentRuntime`, `RepoPromptWorkspaceContext`, `RepoPromptDomainRuntime`, `RepoPromptCodeMapCore`, `RepoPromptMCPServer`, etc.) instead of `Sources/RepoPrompt/`?
+- [ ] **Owning module tests:** Do its unit tests live in the owning module's `*Tests` target instead of `Tests/RepoPromptTests` with `@testable import RepoPromptApp`?
+- [ ] **Clean boundaries:** Does it add zero new wrong-way edges and zero new compatibility bridges?
