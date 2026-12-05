@@ -46,15 +46,14 @@ var packageDependencies: [Package.Dependency] = [
     .package(url: "https://github.com/tree-sitter/tree-sitter-php.git", exact: "0.24.2"),
     .package(url: "https://github.com/jamesrochabrun/SwiftAnthropic", revision: "b7d030cd7453f314c780f5492385f73d704cbd5d"),
     .package(url: "https://github.com/repoprompt/SwiftOpenAI", revision: "1211782eb337e7968124448a20d9260df1952012"),
-    .package(path: "Vendor/UniversalCharsetDetection"),
     .package(url: "https://github.com/loopwork-ai/JSONSchema.git", exact: "1.3.0"),
     .package(url: "https://github.com/loopwork-ai/ontology.git", exact: "0.6.0"),
     .package(url: "https://github.com/getsentry/sentry-cocoa", exact: "9.17.1"),
-    .package(path: "Packages/RepoPromptAgentProviders"),
     remoteNetworking
 ]
 
 var repoPromptAppDependencies: [Target.Dependency] = [
+    "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
@@ -88,11 +87,11 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     .product(name: "MCP", package: "swift-sdk"),
     .product(name: "SwiftAnthropic", package: "SwiftAnthropic"),
     .product(name: "SwiftOpenAI", package: "SwiftOpenAI"),
-    .product(name: "UniversalCharsetDetection", package: "UniversalCharsetDetection"),
-    .product(name: "Cuchardet", package: "UniversalCharsetDetection"),
+    "UniversalCharsetDetection",
+    "Cuchardet",
     .product(name: "JSONSchema", package: "JSONSchema"),
     .product(name: "Ontology", package: "ontology"),
-    .product(name: "RepoPromptClaudeCompatibleProvider", package: "RepoPromptAgentProviders"),
+    "RepoPromptClaudeCompatibleProvider",
     .product(name: "RepoPromptRemoteNetworking", package: remoteNetworkingPackage)
 ]
 
@@ -106,6 +105,7 @@ var repoPromptSettingsCoreSwiftSettings: [SwiftSetting] = [
 ]
 
 var repoPromptTestDependencies: [Target.Dependency] = [
+    "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
@@ -162,7 +162,8 @@ let package = Package(
     products: [
         .executable(name: "RepoPrompt", targets: ["RepoPrompt"]),
         .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"]),
-        .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"])
+        .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"]),
+        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"])
     ],
     dependencies: packageDependencies,
     targets: [
@@ -170,6 +171,12 @@ let package = Package(
             name: "RepoPrompt",
             dependencies: ["RepoPromptApp"],
             path: "Sources/RepoPromptExecutable"
+        ),
+        // The app and nested provider package compile the same provider source.
+        .target(
+            name: "RepoPromptClaudeCompatibleProvider",
+            path: "Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug)), .swiftLanguageMode(.v5)]
         ),
         .target(
             name: "RepoPromptClaudeProvider",
@@ -180,7 +187,7 @@ let package = Package(
                 "RepoPromptFoundation",
                 "RepoPromptProcess",
                 "RepoPromptProviderQuota",
-                .product(name: "RepoPromptClaudeCompatibleProvider", package: "RepoPromptAgentProviders")
+                "RepoPromptClaudeCompatibleProvider"
             ],
             path: "Sources/RepoPromptClaudeProvider"
         ),
@@ -330,8 +337,19 @@ let package = Package(
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
+            name: "Cuchardet",
+            path: "Vendor/UniversalCharsetDetection/Sources/Cuchardet",
+            publicHeadersPath: "include"
+        ),
+        .target(
+            name: "UniversalCharsetDetection",
+            dependencies: ["Cuchardet"],
+            path: "Vendor/UniversalCharsetDetection/Sources/UniversalCharsetDetection",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .target(
             name: "RepoPromptFileSystem",
-            dependencies: ["RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptWorkspaceCore", "RepoPromptC", .product(name: "UniversalCharsetDetection", package: "UniversalCharsetDetection"), .product(name: "Cuchardet", package: "UniversalCharsetDetection")],
+            dependencies: ["RepoPromptFoundation", "RepoPromptDomainRuntime", "RepoPromptWorkspaceCore", "RepoPromptC", "UniversalCharsetDetection", "Cuchardet"],
             path: "Sources/RepoPromptFileSystem",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -472,6 +490,26 @@ let package = Package(
         ),
         .target(name: "CCodexZstdDecoder", path: "Vendor/Zstandard"),
         .target(
+            name: "RepoPromptDesignSystem",
+            dependencies: [
+                "RepoPromptC",
+                "RepoPromptInstrumentation",
+                "RepoPromptSettingsCore",
+                .product(name: "Markdown", package: "swift-markdown")
+            ],
+            path: "Sources/RepoPromptDesignSystem",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptDesignSystemTests",
+            dependencies: [
+                "RepoPromptDesignSystem",
+                .product(name: "Markdown", package: "swift-markdown")
+            ],
+            path: "Tests/RepoPromptDesignSystemTests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(
             name: "RepoPromptApp",
             dependencies: repoPromptAppDependencies,
             path: "Sources/RepoPrompt",
@@ -595,6 +633,12 @@ let package = Package(
                 .copy("Goldens")
             ],
             swiftSettings: swift6LanguageMode + repoPromptCodeMapTestSwiftSettings
+        ),
+        .testTarget(
+            name: "RepoPromptCodeMapPublicAPITests",
+            dependencies: ["RepoPromptCodeMapCore"],
+            path: "Tests/RepoPromptCodeMapPublicAPITests",
+            swiftSettings: swift6LanguageMode
         ),
         .testTarget(
             name: "RepoPromptTests",

@@ -61,6 +61,6 @@ release channels unless a maintainer has explicitly requested it.
 
 Before requesting review on any PR that adds or modifies Swift code, verify:
 
-- [ ] **App-free module placement:** Does new non-UI logic live in an app-free SPM module (`RepoPromptAgentRuntime`, `RepoPromptWorkspaceContext`, `RepoPromptDomainRuntime`, `RepoPromptCodeMapCore`, `RepoPromptMCPServer`, etc.) instead of `Sources/RepoPrompt/`?
-- [ ] **Owning module tests:** Do its unit tests live in the owning module's `*Tests` target instead of `Tests/RepoPromptTests` with `@testable import RepoPromptApp`?
-- [ ] **Clean boundaries:** Does it add zero new wrong-way edges and zero new compatibility bridges?
+- [ ] Place reusable non-UI logic in its owning app-free SPM module. Use the App target for app-specific product flow, platform integration, and composition.
+- [ ] Put app-free unit tests in the owning module's `*Tests` target. Use `Tests/RepoPromptTests` for coverage that exercises App behavior.
+- [ ] Check that the change adds zero new wrong-way edges and zero new compatibility bridges.

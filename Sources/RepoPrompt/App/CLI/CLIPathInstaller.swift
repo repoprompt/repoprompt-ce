@@ -104,42 +104,6 @@ enum CLIPathInstaller {
         """
     }
 
-    #if DEBUG
-        static func test_claudeRPScriptContent() -> String {
-            claudeRPScriptContent()
-        }
-
-        static func test_isManagedClaudeRPScript(_ content: String) -> Bool {
-            isManagedClaudeRPScript(content)
-        }
-
-        static func test_atomicManagedSymlinkInstallCommand(
-            installPath: String,
-            desiredDestination: String,
-            managedDestinations: [String]
-        ) -> String {
-            atomicManagedSymlinkInstallCommand(
-                installPath: installPath,
-                desiredDestination: desiredDestination,
-                managedDestinations: managedDestinations
-            )
-        }
-
-        static func test_managedSymlinkRemovalCommand(
-            installPath: String,
-            managedDestinations: [String]
-        ) -> String {
-            managedSymlinkRemovalCommand(
-                installPath: installPath,
-                managedDestinations: managedDestinations
-            )
-        }
-
-        static func test_atomicManagedWrapperInstallCommand(sourcePath: String, installPath: String) -> String {
-            atomicManagedWrapperInstallCommand(sourcePath: sourcePath, installPath: installPath)
-        }
-    #endif
-
     // MARK: - Installation Status
 
     enum InstallationStatus: Equatable {

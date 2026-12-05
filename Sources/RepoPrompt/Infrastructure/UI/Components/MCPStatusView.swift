@@ -5,6 +5,7 @@
 //  Created by RepoPrompt MCP integration
 //
 
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
