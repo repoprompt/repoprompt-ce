@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
+import RepoPromptSettingsUI
 
 typealias ConversationEntry = RepoPromptDomainRuntime.ConversationEntry
 typealias AIMessage = RepoPromptDomainRuntime.AIMessage

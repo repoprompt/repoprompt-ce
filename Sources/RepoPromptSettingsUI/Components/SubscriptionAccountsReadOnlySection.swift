@@ -2,10 +2,12 @@ import RepoPromptSettingsCore
 import SwiftUI
 
 /// Displays preferences only. There is intentionally no selection binding or write action yet.
-struct SubscriptionAccountsReadOnlySection: View {
+package struct SubscriptionAccountsReadOnlySection: View {
     @ObservedObject private var store = GlobalSettingsStore.shared
 
-    var body: some View {
+    package init() {}
+
+    package var body: some View {
         let catalog = try? store.subscriptionProfileCatalog()
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {

@@ -46,6 +46,8 @@ required_dirs=(
   "Sources/RepoPromptWorkspaceContext"
   "Sources/RepoPromptDesignSystem"
   "Tests/RepoPromptDesignSystemTests"
+  "Sources/RepoPromptSettingsUI"
+  "Tests/RepoPromptSettingsUITests"
   "Tests/RepoPromptWorkspaceContextTests"
   "Tests/RepoPromptWorkspaceContextTestSupport"
   "Tests/RepoPromptTests"
@@ -984,6 +986,13 @@ print_matches \
   "RepoPromptDesignSystem imports RepoPromptApp" \
   grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+RepoPromptApp([[:space:]]|$)' \
     Sources/RepoPromptDesignSystem Tests/RepoPromptDesignSystemTests --include='*.swift'
+
+# RepoPromptSettingsUI owns standalone Settings SwiftUI panes/components/view-state
+# with zero dependency on RepoPromptApp.
+print_matches \
+  "RepoPromptSettingsUI imports RepoPromptApp" \
+  grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+RepoPromptApp([[:space:]]|$)' \
+    Sources/RepoPromptSettingsUI Tests/RepoPromptSettingsUITests --include='*.swift'
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'Source layout guardrails failed (%s issue%s).\n' "$failures" "$([[ "$failures" == 1 ]] && printf '' || printf 's')" >&2

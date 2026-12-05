@@ -4,6 +4,7 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptHTTPProviders
+import RepoPromptSettingsUI
 import SwiftAnthropic
 import SwiftOpenAI
 #if DEBUG

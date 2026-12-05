@@ -3,23 +3,23 @@ import Foundation
 import RepoPromptSecureStorage
 
 @MainActor
-final class SecureStorageRepairViewModel: ObservableObject {
-    @Published private(set) var records: [SecureStorageRepairRecord] = []
-    @Published private(set) var hasScanned = false
-    @Published private(set) var isScanning = false
-    @Published private(set) var activeAccount: SecureStorageAccount?
+package final class SecureStorageRepairViewModel: ObservableObject {
+    @Published package private(set) var records: [SecureStorageRepairRecord] = []
+    @Published package private(set) var hasScanned = false
+    @Published package private(set) var isScanning = false
+    @Published package private(set) var activeAccount: SecureStorageAccount?
 
     private let service: SecureStorageRepairService?
 
-    init(service: SecureStorageRepairService? = SecureStorageRepairService.makeForCurrentRuntime()) {
+    package init(service: SecureStorageRepairService? = SecureStorageRepairService.makeForCurrentRuntime()) {
         self.service = service
     }
 
-    var isAvailable: Bool {
+    package var isAvailable: Bool {
         service != nil
     }
 
-    func scan() async {
+    package func scan() async {
         guard let service else { return }
         isScanning = true
         records = await service.scan()
@@ -27,7 +27,7 @@ final class SecureStorageRepairViewModel: ObservableObject {
         isScanning = false
     }
 
-    func importAccount(
+    package func importAccount(
         _ account: SecureStorageAccount,
         replaceExistingTarget: Bool = false
     ) async -> SecureStorageRepairRecord? {
@@ -40,7 +40,7 @@ final class SecureStorageRepairViewModel: ObservableObject {
         return record
     }
 
-    func deleteLegacy(_ account: SecureStorageAccount) async {
+    package func deleteLegacy(_ account: SecureStorageAccount) async {
         guard let service else { return }
         activeAccount = account
         let record = await service.deleteLegacy(account, confirmed: true)

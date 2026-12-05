@@ -1,6 +1,7 @@
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptWorkspaceContext
 
 //

@@ -1,3 +1,4 @@
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct LicenseUpdatesSettingsView: View {

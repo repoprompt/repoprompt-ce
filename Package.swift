@@ -55,6 +55,7 @@ var packageDependencies: [Package.Dependency] = [
 ]
 
 var repoPromptAppDependencies: [Target.Dependency] = [
+    "RepoPromptSettingsUI",
     "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
@@ -107,6 +108,7 @@ var repoPromptSettingsCoreSwiftSettings: [SwiftSetting] = [
 ]
 
 var repoPromptTestDependencies: [Target.Dependency] = [
+    "RepoPromptSettingsUI",
     "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
@@ -491,6 +493,25 @@ let package = Package(
                 .product(name: "Markdown", package: "swift-markdown")
             ],
             path: "Tests/RepoPromptDesignSystemTests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(
+            name: "RepoPromptSettingsUI",
+            dependencies: [
+                "RepoPromptDesignSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptSecureStorage"
+            ],
+            path: "Sources/RepoPromptSettingsUI",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptSettingsUITests",
+            dependencies: [
+                "RepoPromptSettingsUI",
+                "RepoPromptSecureStorage"
+            ],
+            path: "Tests/RepoPromptSettingsUITests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(

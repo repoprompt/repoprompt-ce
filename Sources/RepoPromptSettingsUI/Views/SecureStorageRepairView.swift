@@ -1,10 +1,14 @@
 import RepoPromptSecureStorage
 import SwiftUI
 
-struct SecureStorageRepairBanner: View {
-    let openRepair: () -> Void
+package struct SecureStorageRepairBanner: View {
+    package let openRepair: () -> Void
 
-    var body: some View {
+    package init(openRepair: @escaping () -> Void) {
+        self.openRepair = openRepair
+    }
+
+    package var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: "key.horizontal")
                 .foregroundStyle(.orange)
@@ -27,15 +31,23 @@ struct SecureStorageRepairBanner: View {
     }
 }
 
-struct SecureStorageRepairView: View {
-    @ObservedObject var viewModel: SecureStorageRepairViewModel
-    let onImported: () -> Void
+package struct SecureStorageRepairView: View {
+    @ObservedObject package var viewModel: SecureStorageRepairViewModel
+    package let onImported: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var replacementAccount: SecureStorageAccount?
     @State private var deletionAccount: SecureStorageAccount?
 
-    var body: some View {
+    package init(
+        viewModel: SecureStorageRepairViewModel,
+        onImported: @escaping () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.onImported = onImported
+    }
+
+    package var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
