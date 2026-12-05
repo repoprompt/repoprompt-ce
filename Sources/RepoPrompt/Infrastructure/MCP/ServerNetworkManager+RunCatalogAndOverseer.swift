@@ -930,7 +930,7 @@ extension ServerNetworkManager {
     #if DEBUG
         private func debugPolicyDiagnosticFields(
             connectionID: UUID,
-            policy: (restricted: Set<String>, additional: Set<String>, preassigned: Bool, purpose: MCPRunPurpose, taskLabelKind: AgentModelCatalog.TaskLabelKind?, allowsAgentExternalControlTools: Bool)? = nil,
+            policy: EffectiveConnectionPolicy? = nil,
             extra: [String: String] = [:]
         ) -> [String: String] {
             let effective = policy ?? effectivePolicyState(for: connectionID)
@@ -956,7 +956,7 @@ extension ServerNetworkManager {
             return "[" + tools.sorted().joined(separator: ",") + "]"
         }
 
-        func debugPolicyDiagnostic(_ name: String, connectionID: UUID, policy: (restricted: Set<String>, additional: Set<String>, preassigned: Bool, purpose: MCPRunPurpose, taskLabelKind: AgentModelCatalog.TaskLabelKind?, allowsAgentExternalControlTools: Bool)? = nil, extra: [String: String] = [:]) {
+        func debugPolicyDiagnostic(_ name: String, connectionID: UUID, policy: EffectiveConnectionPolicy? = nil, extra: [String: String] = [:]) {
             perfRecorder.event(
                 "mcp.policy.\(name)",
                 fields: debugPolicyDiagnosticFields(connectionID: connectionID, policy: policy, extra: extra)
