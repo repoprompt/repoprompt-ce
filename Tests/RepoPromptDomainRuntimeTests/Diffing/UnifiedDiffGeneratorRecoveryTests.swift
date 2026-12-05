@@ -1,12 +1,11 @@
-@testable import RepoPromptApp
-import RepoPromptFileSystem
+@testable import RepoPromptDomainRuntime
 import XCTest
 
 final class UnifiedDiffGeneratorRecoveryTests: XCTestCase {
     func testGeneratedDiffHeadersNormalizeAbsolutePathsWithSpacesAndSummarizeCreatesDeletes() async throws {
         let createDiff = try await UnifiedDiffGenerator.build(
             oldLines: nil,
-            newLines: [SwiftFixtureSource.emptyStruct("Created", trailingNewline: false)],
+            newLines: ["struct Created {}"],
             filePath: "Repo Root/Sources/New File.swift"
         )
         XCTAssertEqual(createDiff, "--- /dev/null\n+++ b/Repo Root/Sources/New File.swift\n")

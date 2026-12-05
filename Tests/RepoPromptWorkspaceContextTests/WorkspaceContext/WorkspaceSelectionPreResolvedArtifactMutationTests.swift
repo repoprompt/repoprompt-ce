@@ -1,4 +1,3 @@
-@testable import RepoPromptApp
 import RepoPromptFoundation
 @testable import RepoPromptWorkspaceContext
 import XCTest

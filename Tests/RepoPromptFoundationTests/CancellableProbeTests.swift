@@ -1,6 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
-import RepoPromptFoundation
+@testable import RepoPromptFoundation
 import XCTest
 
 final class CancellableProbeTests: XCTestCase {
