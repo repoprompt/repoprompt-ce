@@ -1251,7 +1251,7 @@ struct AgentMonitorPopoverView: View {
         }
         let rowKey = beginRowAction(rowKey)
         Task {
-            let result = await AppDeepLinkRouter.shared.route(agentSession: route)
+            let result = await AppDeepLinkRouter.shared.route(agentSession: route, canReadRunningTranscript: true)
             busyRowKeys.remove(rowKey)
             switch result {
             case .routed:

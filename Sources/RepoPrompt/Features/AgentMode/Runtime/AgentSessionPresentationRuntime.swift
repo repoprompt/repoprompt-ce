@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import RepoPromptDomainRuntime
 
@@ -57,6 +58,13 @@ final class AgentSessionPresentationRuntime {
     }
 
     var detachedSink: DetachedSink?
+    private let transcriptChanges = PassthroughSubject<ObjectIdentifier?, Never>()
+
+    /// A transcript reader observes values without becoming an interactive presenter.
+    func transcriptChanges(for session: AgentTabSession) -> AnyPublisher<Void, Never> {
+        let identity = ObjectIdentifier(session)
+        return transcriptChanges.filter { $0 == nil || $0 == identity }.map { _ in () }.eraseToAnyPublisher()
+    }
 
     func hasPresenter(for session: AgentTabSession) -> Bool {
         sink(for: session) != nil
@@ -64,6 +72,7 @@ final class AgentSessionPresentationRuntime {
 
     func refreshDetachedState() {
         detachedSink?.stateChanged()
+        transcriptChanges.send(nil)
     }
 
     struct Attachment: Equatable {
@@ -203,6 +212,7 @@ final class AgentSessionPresentationRuntime {
 
     func assistantDeltaApplied(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
         sink(for: session)?.assistantDelta?(session, sourceItemsRevision, flushGeneration)
+        transcriptChanges.send(ObjectIdentifier(session))
     }
 
     func mcpControlChanged(_ session: AgentTabSession, controlled: Bool) {
@@ -247,8 +257,12 @@ final class AgentSessionPresentationRuntime {
     }
 
     func runStateChanged(_ session: AgentTabSession) {
-        if let sink = sink(for: session) { sink.runState?(session) }
-        else { refreshDetachedState() }
+        if let sink = sink(for: session) {
+            sink.runState?(session)
+            transcriptChanges.send(ObjectIdentifier(session))
+        } else {
+            refreshDetachedState()
+        }
     }
 
     func elapsedTimeChanged(_ session: AgentTabSession) {
@@ -260,8 +274,12 @@ final class AgentSessionPresentationRuntime {
     }
 
     func bindingChanged(_ session: AgentTabSession) {
-        if let sink = sink(for: session) { sink.binding?(session) }
-        else { refreshDetachedState() }
+        if let sink = sink(for: session) {
+            sink.binding?(session)
+            transcriptChanges.send(ObjectIdentifier(session))
+        } else {
+            refreshDetachedState()
+        }
     }
 
     func interactionChanged(_ session: AgentTabSession) {
@@ -271,6 +289,7 @@ final class AgentSessionPresentationRuntime {
 
     func derivedTranscriptChanged(_ session: AgentTabSession) {
         sink(for: session)?.derivedTranscript?(session)
+        transcriptChanges.send(ObjectIdentifier(session))
     }
 
     static func applyRunActivity(to session: AgentTabSession, isActive: Bool) {
@@ -289,6 +308,7 @@ final class AgentSessionPresentationRuntime {
 
     func requestUIRefresh(for session: AgentTabSession, urgent: Bool = false, scope: AgentSessionPresentationRefreshScope = .full) {
         sink(for: session)?.refresh(session, urgent, scope)
+        transcriptChanges.send(ObjectIdentifier(session))
     }
 
     func makeRunHooks() -> AgentModeRunService.RunPresentationHooks {

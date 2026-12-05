@@ -53,8 +53,11 @@ runtime. Switching another chat, unstashing or closing the source window does no
 run or discard a live-consent link. A closing window transfers the exact witness to the already-bound
 private owner. Its live API-settings subscriptions are process-leased until the final managed owner
 settles; window close cannot tear down that shared source prematurely. An idle user visit settles
-its payload before handing off to the visible binding. A visit during a run queues that handoff and
-hydrates automatically when the run settles, without a second click or a duplicate writer.
+its payload before handing off to the visible binding. When the sidebar or Overseer opens a lane
+whose run belongs to another runtime, the window displays a read-only transcript from that exact
+writer. It observes transcript values without attaching a command presenter, switching carriers,
+or requesting retirement. Routes that require the interactive binding can still defer a handoff
+until the current runtime settles.
 Scoped exact-target saved intents restore through targeted preparation before missing-target
 classification; ordinary unscoped links do not eagerly construct background window compositions.
 The reconciliation pass holds temporary ownership through establishment's actor hops and releases

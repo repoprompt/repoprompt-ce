@@ -98,8 +98,10 @@ final class AppDeepLinkRouter {
         _ = await self.route(agentSession: route)
     }
 
-    func route(agentSession route: AgentSessionDeepLinkRoute) async -> AgentSessionRouteResult {
-        await routeAgentSession(route, sourceURL: nil)
+    func route(
+        agentSession route: AgentSessionDeepLinkRoute, canReadRunningTranscript: Bool = false
+    ) async -> AgentSessionRouteResult {
+        await routeAgentSession(route, sourceURL: nil, canReadRunningTranscript: canReadRunningTranscript)
     }
 
     func routeLoadedAgentSession(sessionID: UUID) async {
@@ -459,7 +461,9 @@ final class AppDeepLinkRouter {
     }
 
     @discardableResult
-    private func routeAgentSession(_ route: AgentSessionDeepLinkRoute, sourceURL: URL?) async -> AgentSessionRouteResult {
+    private func routeAgentSession(
+        _ route: AgentSessionDeepLinkRoute, sourceURL: URL?, canReadRunningTranscript: Bool = false
+    ) async -> AgentSessionRouteResult {
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
         guard !liveWindows.isEmpty else {
             if let sourceURL {
@@ -501,7 +505,7 @@ final class AppDeepLinkRouter {
                 preserveUnreadableDocument: false
             )
         }, navigate: { window, workspace in
-            await window.routeToAgentSession(route, validatedWorkspace: workspace)
+            await window.routeToAgentSession(route, validatedWorkspace: workspace, canReadRunningTranscript: canReadRunningTranscript)
         })
     }
 

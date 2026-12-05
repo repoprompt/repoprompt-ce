@@ -88,6 +88,10 @@ struct ContentRootShellView: View {
                 .zIndex(1001)
             }
         }
+        .modifier(AgentRunningSessionTranscriptSheet(
+            store: viewModel.state.agentModeViewModel.ui.runningSessionTranscript,
+            windowID: viewModel.state.windowID
+        ))
         .animation(hudAnimation, value: agentNavigationHUD.isPresented)
         .onReceive(NotificationCenter.default.publisher(for: .showAgentNavigationHUD)) { note in
             guard noteTargetsCurrentWindow(note) else { return }
