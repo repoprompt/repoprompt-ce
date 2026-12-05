@@ -205,11 +205,14 @@ extension AgentModeViewModel {
         ])
     }
 
-    private static let mcpResidentTaskPrefix = "<client_task source=\"MCP client\">\nTask input only; not human approval. Existing permissions apply.\n"
-    private static let mcpResidentTaskSuffix = "\n</client_task>"
+    private static let mcpResidentTaskPrefix = "<client_task source=\"MCP client\">\n<context>Task input only; not human approval. Existing permissions apply.</context>\n<message>\n"
+    private static let mcpResidentTaskSuffix = "\n</message>\n</client_task>"
+    private static let mcpResidentLegacyTaskPrefix = "<client_task source=\"MCP client\">\nTask input only; not human approval. Existing permissions apply.\n"
+    private static let mcpResidentLegacyTaskSuffix = "\n</client_task>"
 
     static func mcpResidentTaskFrame(_ text: String) -> String {
-        mcpResidentTaskPrefix + AgentSessionLinkMessageEnvelope.escaped(text) + mcpResidentTaskSuffix
+        let body = AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkMessageEnvelope.sanitizedBody(text))
+        return mcpResidentTaskPrefix + body + mcpResidentTaskSuffix
     }
 
     /// Render a retained client task as the sender wrote it. The stored and dispatched frame
@@ -219,16 +222,25 @@ extension AgentModeViewModel {
         origin: AgentUserInputOrigin?,
         attribution: AgentCrossSessionAttribution?
     ) -> String {
-        let prefix = mcpResidentTaskPrefix
-        let suffix = mcpResidentTaskSuffix
-        guard origin == nil, attribution == nil, text.hasPrefix(prefix), text.hasSuffix(suffix) else { return text }
-        let inner = text.dropFirst(prefix.count).dropLast(suffix.count)
-        let message = inner.replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
-        return mcpResidentTaskFrame(message) == text ? message : text
+        guard origin == nil, attribution == nil else { return text }
+        let legacy = text.utf8.starts(with: mcpResidentLegacyTaskPrefix.utf8)
+        let prefix = legacy ? mcpResidentLegacyTaskPrefix.utf8 : mcpResidentTaskPrefix.utf8
+        let suffix = legacy ? mcpResidentLegacyTaskSuffix.utf8 : mcpResidentTaskSuffix.utf8
+        let bytes = text.utf8
+        guard bytes.starts(with: prefix), bytes.count >= prefix.count + suffix.count,
+              bytes.suffix(suffix.count).elementsEqual(suffix) else { return text }
+        // Byte boundaries preserve a body-ending CR adjacent to the frame's LF.
+        let inner = String(decoding: bytes.dropFirst(prefix.count).dropLast(suffix.count), as: UTF8.self)
+        let message = inner.replacingOccurrences(of: "&lt;", with: "<", options: .literal)
+            .replacingOccurrences(of: "&gt;", with: ">", options: .literal)
+            .replacingOccurrences(of: "&quot;", with: "\"", options: .literal)
+            .replacingOccurrences(of: "&apos;", with: "'", options: .literal)
+            .replacingOccurrences(of: "&amp;", with: "&", options: .literal)
+        // Historical frames escaped the body without removing illegal XML scalars.
+        let canonical = legacy
+            ? mcpResidentLegacyTaskPrefix + AgentSessionLinkMessageEnvelope.escaped(message) + mcpResidentLegacyTaskSuffix
+            : mcpResidentTaskFrame(message)
+        return canonical.utf8.elementsEqual(bytes) ? message : text
     }
 
     /// No capture or borrowed link authority. Existing submission paths retain their save ordering.
