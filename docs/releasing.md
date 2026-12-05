@@ -261,7 +261,7 @@ The intended process is:
 
 1. A contributor updates `version.env`, runs `make release-sync-cli-version`,
    and opens a release PR with the synchronized MCP CLI version, release notes,
-   and any relevant changelog entry.
+   and any relevant changelog entry in `AppResources/changelog.json`.
 2. CI runs ordinary validation plus the secret-free release-candidate lane.
 3. Contributors and maintainers inspect the ad-hoc release-candidate artifact
    for packaging correctness. Runnable release-mode local testing uses the
