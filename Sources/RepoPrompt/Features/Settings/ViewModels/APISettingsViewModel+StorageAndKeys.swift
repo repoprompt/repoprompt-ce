@@ -182,7 +182,7 @@ extension APISettingsViewModel {
             captureStdoutTailBytes: 8 * 1024,
             captureStderrTailBytes: 8 * 1024
         )
-        config.ensureAdditionalPaths(CLIPathHints.claudeCode)
+        config.ensureAdditionalPaths(CLILaunchProfiles.claudeCodeProviderSpecificPaths)
         let runner = CLIProcessRunner(config: config)
         do {
             let result = try await runner.run(

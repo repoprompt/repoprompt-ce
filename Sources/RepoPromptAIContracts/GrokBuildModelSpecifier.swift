@@ -1,5 +1,4 @@
 import Foundation
-import RepoPromptAIContracts
 
 /// A structured Grok Build model selection: base model id plus optional reasoning effort.
 ///
@@ -14,18 +13,23 @@ import RepoPromptAIContracts
 /// ([{id, value, label, description, default}]). Effort rides `session/set_model` via
 /// `_meta.reasoningEffort`; unknown efforts are silently ignored by the server, so callers
 /// must validate against the advertised per-model list before sending.
-struct GrokBuildModelSpecifier: Equatable {
-    let baseModel: String
-    let reasoningEffort: CodexReasoningEffort?
+package struct GrokBuildModelSpecifier: Equatable {
+    package let baseModel: String
+    package let reasoningEffort: CodexReasoningEffort?
 
-    var compoundRaw: String {
+    package init(baseModel: String, reasoningEffort: CodexReasoningEffort?) {
+        self.baseModel = baseModel
+        self.reasoningEffort = reasoningEffort
+    }
+
+    package var compoundRaw: String {
         guard let reasoningEffort else { return baseModel }
         return "\(baseModel)-\(reasoningEffort.rawValue)"
     }
 
     /// Resolves the effort to send on the wire: the explicit selection, or the model's
     /// advertised default when the selection is bare.
-    func resolvedEffort(defaultEffort: CodexReasoningEffort?) -> CodexReasoningEffort? {
+    package func resolvedEffort(defaultEffort: CodexReasoningEffort?) -> CodexReasoningEffort? {
         reasoningEffort ?? defaultEffort
     }
 
@@ -34,7 +38,7 @@ struct GrokBuildModelSpecifier: Equatable {
     /// raw strings are never re-parsed by suffix guessing, so an advertised base whose id
     /// ends in an effort token stays selectable as that base. Returns nil when `raw`
     /// matches no option, or when a variant's recorded base is absent from the snapshot.
-    static func decompose(
+    package static func decompose(
         raw: String,
         options: [AgentModelOption]
     ) -> (base: AgentModelOption, explicitEffort: CodexReasoningEffort?)? {

@@ -82,7 +82,7 @@ extension APISettingsViewModel {
             captureStderrTailBytes: 16 * 1024
         )
         config.logCollector = collector
-        config.ensureAdditionalPaths(CLIPathHints.claudeCode)
+        config.ensureAdditionalPaths(CLILaunchProfiles.claudeCodeProviderSpecificPaths)
         let runner = CLIProcessRunner(config: config)
 
         do {
