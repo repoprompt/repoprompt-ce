@@ -28,7 +28,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "closure",
         "Sources/RepoPrompt/Features/Diagnostics/App/WorktreeStartupInstrumentation.swift#currentRecorder": "final class",
         "Sources/RepoPrompt/Features/Diagnostics/App/WorkspaceProjectionDecodeDiagnostics.swift#attempt": "final class",
-        "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore.swift#activePublicationInvalidationRecorder":
+        "Sources/RepoPromptWorkspaceContext/WorkspaceFileContextStore+InternalTypes.swift#activePublicationInvalidationRecorder":
             "final class",
         "Sources/RepoPrompt/Features/Prompt/ViewModels/PromptViewModel.swift#exactRemovalPreflightProof":
             "closure (optional @MainActor @Sendable preflight proof)",
