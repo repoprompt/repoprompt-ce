@@ -294,7 +294,6 @@ struct SettingsView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .licenseUpdates:
             LicenseUpdatesSettingsView(
-                windowState: windowState,
                 closeAction: closeAction
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -320,7 +319,7 @@ struct SettingsView: View {
             AdvancedSettingsView(
                 fileManager: fileManager,
                 promptViewModel: promptViewModel,
-                windowState: windowState
+                windowID: windowState.windowID
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .telemetry:
