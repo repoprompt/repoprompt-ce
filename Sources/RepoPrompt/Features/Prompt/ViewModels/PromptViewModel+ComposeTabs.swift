@@ -118,10 +118,6 @@ extension PromptViewModel {
         }
     }
 
-    @TaskLocal static var exactRemovalPreflightProof: (@MainActor @Sendable () -> Bool)?
-
-    @TaskLocal static var stashedTabCleanupProof: (@MainActor @Sendable (UUID) -> Bool)?
-
     @MainActor
     static func permitsPostStashCleanup(tabID: UUID) -> Bool {
         stashedTabCleanupProof?(tabID) ?? true

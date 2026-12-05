@@ -1529,6 +1529,10 @@ class PromptViewModel: ObservableObject {
         hasManualChatPromptSelection = value
     }
 
+    @TaskLocal static var exactRemovalPreflightProof: (@MainActor @Sendable () -> Bool)?
+
+    @TaskLocal static var stashedTabCleanupProof: (@MainActor @Sendable (UUID) -> Bool)?
+
     deinit {
         initialModelRefreshTask?.cancel()
         activeTabApplyTask?.cancel()
