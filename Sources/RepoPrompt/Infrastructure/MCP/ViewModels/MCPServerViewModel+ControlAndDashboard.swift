@@ -723,7 +723,7 @@ extension MCPServerViewModel {
             await MainActor.run {
                 guard !Task.isCancelled, self.dashboardTaskID == taskID,
                       self.shouldObserveDashboardUpdates else { return }
-                setDashboard(initialSnap)
+                self.setDashboard(initialSnap)
             }
 
             for await _ in stream {
@@ -734,7 +734,7 @@ extension MCPServerViewModel {
                 await MainActor.run {
                     guard !Task.isCancelled, self.dashboardTaskID == taskID,
                           self.shouldObserveDashboardUpdates else { return }
-                    setDashboard(snap)
+                    self.setDashboard(snap)
                 }
             }
         }
