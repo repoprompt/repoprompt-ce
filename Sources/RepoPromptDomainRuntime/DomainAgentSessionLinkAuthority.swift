@@ -861,8 +861,8 @@ package actor DomainAgentSessionLinkAuthority {
         }
     }
 
-    /// Captured at actual catalog ingress only. Consent expiry can change advertisement without
-    /// changing membership revisions; visit only this exact endpoint's existing link indexes.
+    /// Captured at actual catalog ingress and rechecked for a retained offer. Consent expiry can
+    /// change advertisement without membership revisions; visit only this endpoint's link indexes.
     package func catalogConsentExpiresAt(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Date? {
         let outbound = outboundLinksByEndpoint[endpoint] ?? []
         let inbound = targets[endpoint.sessionID].flatMap { $0.endpoint == endpoint ? $0.inboundLinkIDs : nil } ?? []

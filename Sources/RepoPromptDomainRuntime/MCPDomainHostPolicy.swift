@@ -138,60 +138,79 @@ package extension MCPDomainHost {
 
         for definition in catalog.definitions {
             let toolName = definition.name
-            if toolName == MCPWindowToolName.becomeOverseer, !request.policy.canBecomeOverseer {
-                hidden[toolName] = .missingAdditionalToolGrant
+            let routeSupport = Self.catalogRouteSupport(toolName: toolName, request: request)
+            if let reason = Self.catalogHiddenReason(toolName, request: request, routeSupport: routeSupport) {
+                hidden[toolName] = reason
                 continue
             }
-            if request.disabledToolNames.contains(toolName)
-                || (toolName == MCPWindowToolName.becomeOverseer && request.disabledToolNames.contains(MCPWindowToolName.agentSessionLink))
-            {
-                hidden[toolName] = .disabled
-                continue
-            }
-            let reachabilityOverride = Self.oversightReachabilityOverridesProfilePolicy(
-                toolName: toolName,
-                policy: request.policy
-            )
-            if request.policy.restrictedToolNames.contains(toolName), !reachabilityOverride {
-                hidden[toolName] = .restricted
-                continue
-            }
-            let routeSupport: MCPRouteToolSupport = MCPDomainToolCatalog.entry(named: toolName)?.scope == .window
-                ? request.routeToolSupport : .unrestricted
-            guard routeSupport.supports(toolName: toolName) else {
-                hidden[toolName] = .unsupportedByRoute
-                continue
-            }
-            if MCPClientToolPolicyCatalog.policyGatedToolNames.contains(toolName),
-               !request.policy.additionalToolNames.contains(toolName),
-               !reachabilityOverride
-            {
-                hidden[toolName] = .missingAdditionalToolGrant
-                continue
-            }
-            if !reachabilityOverride,
-               !MCPClientToolPolicyCatalog.shouldAdvertise(
-                   toolName: toolName,
-                   role: request.policy.role,
-                   allowsAgentExternalControlTools: request.policy.allowsAgentExternalControlTools
-               )
-            {
-                hidden[toolName] = .roleAdvertisementPolicy
-                continue
-            }
-            let surface: AgentSessionLinkToolSurface = request.policy.hasActivatedOverseer ? .full : request.agentSessionLinkSurface
-            let hidesOwnedCleanup = toolName == MCPWindowToolName.agentManage && !request.hasActiveAgentRoute
-            let routeDefinition = hidesOwnedCleanup
-                && definition.inputSchema.objectValue?["properties"]?.objectValue?["action"] != nil
-                ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup ?? definition
-                : definition
-            visible.append(routeSupport.project(surface.project(routeDefinition)))
+            visible.append(Self.projectedCatalogDefinition(definition, request: request, routeSupport: routeSupport))
         }
 
         return MCPDomainCatalogAdvertisementResult(
             definitions: visible,
             hiddenReasonsByToolName: hidden
         )
+    }
+
+    /// Reprove an already returned definition at an exact registration without rebuilding the catalog.
+    package func advertisedTool(
+        named toolName: String, scope: MCPDomainToolRegistrationScope, request: MCPDomainCatalogAdvertisementRequest
+    ) async -> MCPDomainToolDefinition? {
+        let routeSupport = Self.catalogRouteSupport(toolName: toolName, request: request)
+        guard request.isGloballyEnabled,
+              Self.catalogHiddenReason(toolName, request: request, routeSupport: routeSupport) == nil,
+              let resolved = await registry.resolve(toolName: toolName, scope: scope)
+        else { return nil }
+        return Self.projectedCatalogDefinition(resolved.binding.definition, request: request, routeSupport: routeSupport)
+    }
+
+    private static func catalogRouteSupport(toolName: String, request: MCPDomainCatalogAdvertisementRequest) -> MCPRouteToolSupport {
+        MCPDomainToolCatalog.entry(named: toolName)?.scope == .window ? request.routeToolSupport : .unrestricted
+    }
+
+    private static func catalogHiddenReason(
+        _ toolName: String, request: MCPDomainCatalogAdvertisementRequest, routeSupport: MCPRouteToolSupport
+    ) -> MCPDomainCatalogHiddenReason? {
+        if toolName == MCPWindowToolName.becomeOverseer, !request.policy.canBecomeOverseer {
+            return .missingAdditionalToolGrant
+        }
+        if request.disabledToolNames.contains(toolName)
+            || (toolName == MCPWindowToolName.becomeOverseer && request.disabledToolNames.contains(MCPWindowToolName.agentSessionLink))
+        {
+            return .disabled
+        }
+        let reachabilityOverride = oversightReachabilityOverridesProfilePolicy(toolName: toolName, policy: request.policy)
+        if request.policy.restrictedToolNames.contains(toolName), !reachabilityOverride {
+            return .restricted
+        }
+        guard routeSupport.supports(toolName: toolName) else { return .unsupportedByRoute }
+        if MCPClientToolPolicyCatalog.policyGatedToolNames.contains(toolName),
+           !request.policy.additionalToolNames.contains(toolName),
+           !reachabilityOverride
+        {
+            return .missingAdditionalToolGrant
+        }
+        if !reachabilityOverride,
+           !MCPClientToolPolicyCatalog.shouldAdvertise(
+               toolName: toolName, role: request.policy.role,
+               allowsAgentExternalControlTools: request.policy.allowsAgentExternalControlTools
+           )
+        {
+            return .roleAdvertisementPolicy
+        }
+        return nil
+    }
+
+    private static func projectedCatalogDefinition(
+        _ definition: MCPDomainToolDefinition, request: MCPDomainCatalogAdvertisementRequest, routeSupport: MCPRouteToolSupport
+    ) -> MCPDomainToolDefinition {
+        let surface: AgentSessionLinkToolSurface = request.policy.hasActivatedOverseer ? .full : request.agentSessionLinkSurface
+        let hidesOwnedCleanup = definition.name == MCPWindowToolName.agentManage && !request.hasActiveAgentRoute
+        let routeDefinition = hidesOwnedCleanup
+            && definition.inputSchema.objectValue?["properties"]?.objectValue?["action"] != nil
+            ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup ?? definition
+            : definition
+        return routeSupport.project(surface.project(routeDefinition))
     }
 
     private static func requireBootstrapAdmission(toolName: String, policy: MCPDomainClientPolicySnapshot) throws {

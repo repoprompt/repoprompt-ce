@@ -217,17 +217,7 @@ extension ServerNetworkManager {
             return cached
         }
 
-        var schemaValue = schema
-
-        if case var .object(dict) = schemaValue,
-           dict["type"]?.stringValue == "object",
-           dict["properties"] == nil
-        {
-            dict["properties"] = Value.object([:])
-            schemaValue = .object(dict)
-        }
-
-        schemaValue = Self.augmentSchemaWithCanonicalBindingParams(schemaValue, toolName: name, purpose: purpose)
+        let schemaValue = Self.projectedToolSchema(schema, toolName: name, purpose: purpose)
 
         // Prevent unbounded cache growth (safety net for buggy/malicious clients)
         if toolSchemaCache.count >= maxToolSchemaCacheEntries {
@@ -237,6 +227,15 @@ extension ServerNetworkManager {
 
         toolSchemaCache[cacheKey] = schemaValue
         return schemaValue
+    }
+
+    nonisolated static func projectedToolSchema(_ schema: Value, toolName: String, purpose: MCPRunPurpose) -> Value {
+        var schemaValue = schema
+        if case var .object(dict) = schemaValue, dict["type"]?.stringValue == "object", dict["properties"] == nil {
+            dict["properties"] = .object([:])
+            schemaValue = .object(dict)
+        }
+        return augmentSchemaWithCanonicalBindingParams(schemaValue, toolName: toolName, purpose: purpose)
     }
 
     func invalidateToolSchemaCache() {

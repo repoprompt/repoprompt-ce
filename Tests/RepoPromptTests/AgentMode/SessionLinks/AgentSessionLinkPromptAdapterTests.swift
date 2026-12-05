@@ -5191,7 +5191,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         XCTAssertNil(fixture.session.activeRunOwnership)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
         XCTAssertFalse(claim.routineQuietCheckIn, "The existing fake publisher does not establish returned self_noop evidence")
-        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop."))
+        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop"))
         // Isolate routine origin at the typed owner. Acquire before begin so the missing-proof
         // transport claim cannot be mistaken for a newly qualified production quiet dispatch.
         XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))
