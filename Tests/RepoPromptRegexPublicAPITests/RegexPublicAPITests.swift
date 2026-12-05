@@ -72,6 +72,40 @@ final class RegexPublicAPITests: XCTestCase {
         }
     }
 
+    func testMatchSessionValidatesUTF8Offsets() throws {
+        for jit in [RegexJITMode.disabled, .auto] {
+            let regex = try CompiledRegex("b", jit: jit)
+            let subject = "éb"
+            try regex.withMatchSession { session in
+                for offset in [-1, 1, subject.utf8.count + 1] {
+                    XCTAssertThrowsError(try session.containsMatch(in: subject, startOffset: offset)) { error in
+                        guard case RegexError.match = error else {
+                            return XCTFail("Expected RegexError.match, got \(error)")
+                        }
+                    }
+                    XCTAssertThrowsError(try session.firstMatch(in: subject, startOffset: offset)) { error in
+                        guard case RegexError.match = error else {
+                            return XCTFail("Expected RegexError.match, got \(error)")
+                        }
+                    }
+                }
+                XCTAssertEqual(try session.firstMatch(in: subject, startOffset: 2)?.byteRange, 2 ..< 3)
+                XCTAssertFalse(try session.containsMatch(in: subject, startOffset: subject.utf8.count))
+            }
+        }
+
+        let byteMode = try CompiledRegex(".", options: [], jit: .auto)
+        try byteMode.withMatchSession { session in
+            XCTAssertEqual(try session.firstMatch(in: "é", startOffset: 1)?.byteRange, 1 ..< 2)
+        }
+    }
+
+    func testEnumerationEmitsEachZeroWidthMatchOnce() throws {
+        let regex = try CompiledRegex("(?=b)|$", jit: .disabled)
+        let matches = try regex.allMatches(in: "éab")
+        XCTAssertEqual(matches.map(\.byteRange), [3 ..< 3, 4 ..< 4])
+    }
+
     func testCompileErrorMatchLimitsAndJITModes() throws {
         XCTAssertThrowsError(try CompiledRegex("(unclosed", jit: .disabled)) { error in
             guard case let RegexError.compile(pattern, _, _, message) = error else {

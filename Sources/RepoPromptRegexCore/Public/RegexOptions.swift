@@ -43,7 +43,8 @@ public struct RegexCompileOptions: OptionSet, Hashable, Sendable {
     }
 }
 
-/// Resource bounds enforced during regex matching to guard against catastrophic backtracking.
+/// Resource bounds for PCRE2 matching. Depth and heap limits apply to interpreted matching.
+/// Select ``RegexJITMode/disabled`` when those limits must apply to every match.
 public struct RegexMatchLimits: Equatable, Hashable, Sendable {
     public let matchLimit: UInt32?
     public let depthLimit: UInt32?

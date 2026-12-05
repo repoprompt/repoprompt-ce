@@ -5,6 +5,8 @@ import Foundation
 /// Reusing a session across multiple subjects avoids per-match PCRE2 match-data allocation churn.
 /// A session owns mutable match buffers and is intentionally not `Sendable`; confine each session
 /// to one sequential execution context.
+/// Offsets range from zero through the subject's UTF-8 byte count. In UTF mode,
+/// they must also lie on a Unicode scalar boundary.
 public final class RegexMatchSession {
     private let inner: PCRE2Regex.MatchSession
 
