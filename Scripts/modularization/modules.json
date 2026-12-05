@@ -282,6 +282,12 @@
         "RepoPromptRegexCore"
       ]
     },
+    "RepoPromptRegexPublicAPITests": {
+      "source_root": "Tests/RepoPromptRegexPublicAPITests",
+      "allowed_dependencies": [
+        "RepoPromptRegexCore"
+      ]
+    },
     "RepoPromptFileSystem": {
       "source_root": "Sources/RepoPromptFileSystem",
       "allowed_dependencies": [
