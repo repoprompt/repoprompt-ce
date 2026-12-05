@@ -1,6 +1,5 @@
-@testable import RepoPromptApp
+import Foundation
 import RepoPromptVCS
-import RepoPromptWorkspaceCore
 import XCTest
 
 final class GitWorktreeDefaultPathPlannerTests: XCTestCase {

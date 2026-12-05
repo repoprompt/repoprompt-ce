@@ -1,5 +1,4 @@
 import Foundation
-import RepoPromptVCS
 
 /// Jujutsu (jj) backend implementation.
 /// Uses `JJCommandRunner` for all commands and translates RepoPrompt's VCS API into jj operations.
@@ -1047,7 +1046,7 @@ public actor JujutsuBackend: VCSBackendWithWarnings {
 
     private func computeAddDelByFileFromUnifiedDiff(_ diff: String) -> [String: (additions: Int, deletions: Int)] {
         var map: [String: (additions: Int, deletions: Int)] = [:]
-        for (path, patchText) in GitService.splitUnifiedDiffByFile(diff) {
+        for (path, patchText) in GitDiffPatchParsing.splitUnifiedDiffByFile(diff) {
             var additions = 0
             var deletions = 0
             for line in patchText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {

@@ -31,25 +31,6 @@ extension GitService {
         return environment
     }
 
-    nonisolated static func friendlyErrorDescription(for rawMessage: String) -> String {
-        let lowercased = rawMessage.lowercased()
-        guard lowercased.contains("git-lfs"), lowercased.contains("command not found") else {
-            return rawMessage
-        }
-
-        let action = if lowercased.hasPrefix("git diff") {
-            "Git diff"
-        } else if lowercased.hasPrefix("git fetch") {
-            "Git fetch"
-        } else if lowercased.hasPrefix("git status") {
-            "Git status"
-        } else {
-            "Git"
-        }
-
-        return "\(action) couldn’t launch git-lfs from RepoPrompt’s subprocess environment. If git-lfs is installed, restart RepoPrompt and make sure it’s available from your login shell PATH.\n\nRaw error: \(rawMessage)"
-    }
-
     /// The exact environment this instance's Git subprocesses inherit (memoized on first use).
     func preparedProcessEnvironment() async -> [String: String] {
         await processEnvironment()

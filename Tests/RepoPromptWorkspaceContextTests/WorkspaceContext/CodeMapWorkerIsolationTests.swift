@@ -42,17 +42,15 @@ final class CodeMapWorkerIsolationTests: XCTestCase {
             let waiterID = UUID()
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    var enteredToResume: [CheckedContinuation<Void, Error>] = []
-                    var resumeImmediately = false
-                    state.withLock { current in
+                    let (enteredToResume, resumeImmediately) = state.withLock { current in
                         current.entered = true
-                        enteredToResume = Array(current.enteredWaiters.values)
+                        let enteredToResume = Array(current.enteredWaiters.values)
                         current.enteredWaiters.removeAll()
-                        if current.isOpen || Task.isCancelled {
-                            resumeImmediately = true
-                        } else {
+                        let resumeImmediately = current.isOpen || Task.isCancelled
+                        if !resumeImmediately {
                             current.gateWaiters[waiterID] = continuation
                         }
+                        return (enteredToResume, resumeImmediately)
                     }
                     for waiter in enteredToResume {
                         waiter.resume()

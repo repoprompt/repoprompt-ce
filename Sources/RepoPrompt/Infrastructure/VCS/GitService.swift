@@ -101,31 +101,6 @@ actor GitService: WorkspaceGitClient {
 
     // MARK: - Types
 
-    struct GitError: LocalizedError {
-        let message: String
-        /// Set only by worktree creation, where the evidence is: its preflight or Git's own `worktree add` stderr.
-        /// Callers classify from this, never by searching a message that also carries refs and paths.
-        var worktreeCreateFailure: WorktreeCreateFailure?
-        var errorDescription: String? {
-            GitService.friendlyErrorDescription(for: message)
-        }
-
-        /// The same failure, also naming the workspace root that `checkout` serves.
-        func naming(workspaceRoot: String, servedBy checkout: String) -> GitError {
-            GitError(
-                message: "\(message) Workspace root \(workspaceRoot) is served by checkout \(checkout).",
-                worktreeCreateFailure: worktreeCreateFailure
-            )
-        }
-    }
-
-    struct WorktreeCreateFailure: Equatable {
-        /// Refused under the mutation lock before any creation side effect or commit fence: nothing was created.
-        let refusedBeforeCreation: Bool
-        /// The requested branch already exists, by the preflight check or by Git's own report.
-        let branchExists: Bool
-    }
-
     struct ResolvedWorktreeRecord: Equatable {
         let record: GitWorktreePorcelainRecord
         let pathURL: URL

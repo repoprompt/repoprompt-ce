@@ -47,7 +47,7 @@ extension CodeMapArtifactRuntime {
 /// App defaults preserve the existing actors, filesystem hooks, and shared helper identities.
 extension GitService {
     nonisolated func isGitProcessError(_ error: Error) -> Bool {
-        error is GitService.GitError
+        error is GitError
     }
 }
 

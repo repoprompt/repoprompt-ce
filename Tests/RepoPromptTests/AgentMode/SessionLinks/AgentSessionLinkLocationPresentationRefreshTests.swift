@@ -2,6 +2,7 @@ import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptVCS
 import XCTest
 
 /// Presentation-only projection refresh exercised through execution-location invalidation.

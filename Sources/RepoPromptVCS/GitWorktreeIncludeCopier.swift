@@ -2,17 +2,16 @@ import Darwin
 import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
-import RepoPromptVCS
 import RepoPromptWorkspaceCore
 
-enum GitWorktreeIncludeCopier {
+package enum GitWorktreeIncludeCopier {
     private static let includeFileName = ".worktreeinclude"
 
     /// Copies Git-ignored files (and, only when `untrackedFilesNULOutput` is supplied by an
     /// explicit opt-in, untracked non-ignored files) whose final `.worktreeinclude` match is
     /// positive. Regular files are APFS-cloned through parent directory descriptors opened
     /// with `O_NOFOLLOW`; volumes that cannot clone fall back to an exclusive byte copy.
-    static func copyIncludedFiles(
+    package static func copyIncludedFiles(
         from sourceRoot: URL,
         to destinationRoot: URL,
         ignoredFilesNULOutput: String,
