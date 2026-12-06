@@ -168,6 +168,7 @@
     "RepoPromptAgentRuntime": {
       "source_root": "Sources/RepoPromptAgentRuntime",
       "allowed_dependencies": [
+        "RepoPromptAgentProviderContracts",
         "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
         "RepoPromptInstrumentation",
@@ -182,6 +183,7 @@
     "RepoPromptAgentRuntimeTests": {
       "source_root": "Tests/RepoPromptAgentRuntimeTests",
       "allowed_dependencies": [
+        "RepoPromptAgentProviderContracts",
         "RepoPromptAgentRuntime",
         "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
@@ -400,6 +402,7 @@
         "RepoPromptApp",
         "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
+        "RepoPromptAgentRuntime",
         "RepoPromptFoundation",
         "RepoPromptInstrumentation",
         "RepoPromptMCPCore",
@@ -1094,7 +1097,11 @@
         "Sources/RepoPrompt/Features/AgentMode/Routing/DecisionRoutingCapabilities.swift",
         "Sources/RepoPrompt/Features/AgentMode/Routing/DecisionRoutingTiming.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAbortArtifactFilter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerEventListener.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerLaunchPolicy.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeInvalidToolErrorFilter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeOverflowRecoveryPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeTurnSizeFailure+Presentation.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexRuntimeWorkspacePaths.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexSteerAckTracker.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeContinuityRecovery.swift",

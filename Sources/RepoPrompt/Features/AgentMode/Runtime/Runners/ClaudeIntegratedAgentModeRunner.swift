@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptProcess
 import RepoPromptProviderQuota
@@ -72,7 +73,7 @@ final class ClaudeIntegratedAgentModeRunner {
         guard let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session),
               session.claudeController != nil, listener.pendingProviderTurnID == turnID,
               listener.subscription == nil, listener.isCurrent(),
-              let cleanup = listener.routingCleanup,
+              let cleanup = listener.routingCleanup as? AgentSessionRuntimeHost.RunRoutingCleanup,
               let subscription = listener.reserve()
         else { return false }
         let attemptID = UUID()
@@ -215,7 +216,7 @@ final class ClaudeIntegratedAgentModeRunner {
         }
         if reservedEvents == nil { reservedEvents = claudeCoordinator.reserveEvents(for: session) }
         guard let (listener, subscription) = reservedEvents else {
-            let message = ClaudeAgentModeCoordinator.inputNotSentMessage
+            let message = ClaudeCoordinatorPolicy.inputNotSentMessage
             startOutcome?.recordStartFailure(message: message)
             if localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
@@ -438,7 +439,7 @@ final class ClaudeIntegratedAgentModeRunner {
                         if !isPeriodic, providerControlCommand == nil, selfCompactDispatchID == nil { self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true) }
                     case let .failed(message):
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
-                        if ClaudeAgentModeCoordinator.isRouteVerificationFailure(message) {
+                        if ClaudeCoordinatorPolicy.isRouteVerificationFailure(message) {
                             routeRefusalMessage = message
                         }
                         throw NativeTerminalFailure()
@@ -784,7 +785,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 if status.isRepoPromptServerFailed {
                     return .failed(
-                        errorText: ClaudeAgentModeCoordinator.mcpInitializationFailureMessage(sessionID: status.sessionID),
+                        errorText: ClaudeCoordinatorPolicy.mcpInitializationFailureMessage(sessionID: status.sessionID),
                         shouldShutdownSession: true
                     )
                 }
@@ -905,7 +906,7 @@ final class ClaudeIntegratedAgentModeRunner {
         // attempt was still active.  This means the stream was finished or the Claude
         // process exited unexpectedly.
         return .failed(
-            errorText: ClaudeAgentModeCoordinator.unexpectedStreamEndMessage,
+            errorText: ClaudeCoordinatorPolicy.unexpectedStreamEndMessage,
             shouldShutdownSession: false
         )
     }
@@ -1080,7 +1081,13 @@ final class ClaudeIntegratedAgentModeRunner {
             expectedRunID: runID,
             terminalState: terminalState,
             source: "claudeNative.finalize",
-            errorText: sizeFailure.map { $0.terminalMessage(session: session, pausesAutoWake: hold != nil) } ?? errorText,
+            errorText: sizeFailure.map {
+                $0.terminalMessage(
+                    vouchedContextCount: session.vouchedContextCount?.tokens,
+                    vouchedContextWindow: session.vouchedContextWindow?.tokens,
+                    pausesAutoWake: hold != nil
+                )
+            } ?? errorText,
             failureReason: sizeFailure?.failureReason,
             attachmentReservationID: attachmentReservationID,
             attachmentDisposition: .deleteFiles,

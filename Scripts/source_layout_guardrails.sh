@@ -1034,7 +1034,7 @@ print_matches "ambient UserDefaults.standard in an M8 provider or contract targe
 print_matches "concrete provider import in a neutral native runtime consumer" \
   grep -n -E 'import[[:space:]]+((typealias|struct|class|enum|protocol|let|var|func)[[:space:]]+)?RepoPrompt(ClaudeProvider|ClaudeCompatibleProvider|CodexProvider|ACPProviders|HTTPProviders)([[:space:].;]|$)' \
     Sources/RepoPrompt/Features/AgentMode/Runtime/Runners/ClaudeIntegratedAgentModeRunner.swift \
-    Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerEventListener.swift
+    Sources/RepoPromptAgentRuntime/Claude/ClaudeControllerEventListener.swift
 
 # Swift class runtime names embed the module (`_TtC13RepoPromptApp...`), so these
 # APIs silently change identity when a type moves. Use explicit string identities.

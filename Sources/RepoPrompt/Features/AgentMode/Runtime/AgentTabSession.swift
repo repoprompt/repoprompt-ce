@@ -28,7 +28,7 @@ extension AgentQuietMarkerProducerLifetime {
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
-final class AgentTabSession: ObservableObject {
+final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     let tabID: UUID
     var quietLedger = AgentRunQuietLedger() {
         didSet {
