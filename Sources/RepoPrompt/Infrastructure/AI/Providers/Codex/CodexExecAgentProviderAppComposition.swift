@@ -7,7 +7,7 @@ import RepoPromptProcess
 extension CodexExecAgentConfig {
     init(
         commandName: String? = nil,
-        additionalPathHints: [String] = CLIPathHints.codex,
+        additionalPathHints: [String] = CLILaunchProfiles.codex.supplementalSearchPaths,
         modelString: String? = nil,
         enableDebugLogging: Bool = false,
         fullAccess: Bool = false

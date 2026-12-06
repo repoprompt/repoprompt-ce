@@ -864,7 +864,7 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
                     request: plan.createRequest, at: repoURL, beforeCommit: { try await authorize() }
                 )
             }
-        } catch let error as GitService.GitError where error.worktreeCreateFailure != nil {
+        } catch let error as GitError where error.worktreeCreateFailure != nil {
             // The Git service classifies its creation failures where the evidence is. Only its preflight refusal
             // proves nothing was created; Git's own failure past the commit fence does not.
             if let branch, let failure = error.worktreeCreateFailure, failure.branchExists {

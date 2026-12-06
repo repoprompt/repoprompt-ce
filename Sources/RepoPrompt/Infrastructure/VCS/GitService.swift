@@ -99,63 +99,6 @@ actor GitService: WorkspaceGitClient {
         SHA256.hash(data: Data((UUID().uuidString + UUID().uuidString).utf8))
     )
 
-    // MARK: - Types
-
-    struct GitError: LocalizedError {
-        let message: String
-        /// Set only by worktree creation, where the evidence is: its preflight or Git's own `worktree add` stderr.
-        /// Callers classify from this, never by searching a message that also carries refs and paths.
-        var worktreeCreateFailure: WorktreeCreateFailure?
-        var errorDescription: String? {
-            GitService.friendlyErrorDescription(for: message)
-        }
-
-        /// The same failure, also naming the workspace root that `checkout` serves.
-        func naming(workspaceRoot: String, servedBy checkout: String) -> GitError {
-            GitError(
-                message: "\(message) Workspace root \(workspaceRoot) is served by checkout \(checkout).",
-                worktreeCreateFailure: worktreeCreateFailure
-            )
-        }
-    }
-
-    struct WorktreeCreateFailure: Equatable {
-        /// Refused under the mutation lock before any creation side effect or commit fence: nothing was created.
-        let refusedBeforeCreation: Bool
-        /// The requested branch already exists, by the preflight check or by Git's own report.
-        let branchExists: Bool
-    }
-
-    struct ResolvedWorktreeRecord: Equatable {
-        let record: GitWorktreePorcelainRecord
-        let pathURL: URL
-        let layout: GitRepositoryLayout?
-    }
-
-    struct WorktreeAliasResolution: Equatable {
-        let records: [ResolvedWorktreeRecord]
-        let collapsedAliasCount: Int
-    }
-
-    enum WorktreeAliasConflict: String, Error, Equatable {
-        case recordMetadata = "record_metadata"
-        case repositoryLayout = "repository_layout"
-    }
-
-    enum GitProcessCaptureError: Error, Equatable {
-        case stdoutByteLimitExceeded
-        case stderrByteLimitExceeded
-        case timedOut
-    }
-
-    enum GitProcessRepositoryBinding {
-        /// Deliberate app discovery only; MCP root grants use scoped layout resolution.
-        case discovery
-        case inferred
-        case exactObjectRead(GitRepositoryLayout)
-        case exactWorktree(GitRepositoryLayout)
-    }
-
     // MARK: - Worktree Layout Cache
 
     struct CachedWorktreeLayout {
@@ -576,36 +519,6 @@ actor GitService: WorkspaceGitClient {
         }
     #endif
 
-    struct UncommittedFile: Equatable {
-        let path: String
-        let status: String // M, A, D, R, C, U, ?, !
-        let additions: Int?
-        let deletions: Int?
-
-        init(
-            path: String,
-            status: String,
-            additions: Int? = nil,
-            deletions: Int? = nil
-        ) {
-            self.path = path
-            self.status = status
-            self.additions = additions
-            self.deletions = deletions
-        }
-    }
-
-    struct Branch {
-        let name: String
-        let isCurrent: Bool
-        let lastCommitDate: Date?
-    }
-
-    struct Tag {
-        let name: String
-        let commitDate: Date?
-    }
-
     /// Determines which reference the working tree is compared against
     enum CompareBase {
         /// Compare working tree against HEAD (includes staged & unstaged changes)
@@ -697,7 +610,7 @@ actor GitService: WorkspaceGitClient {
             return try await makeWorktreeDescriptors(from: records, currentRepoURL: repoURL)
         }
 
-        guard Self.shouldFallbackFromWorktreeListZError(stderr) else {
+        guard GitWorktreePorcelainParser.shouldFallbackFromWorktreeListZError(stderr) else {
             throw GitError(message: "git worktree list --porcelain -z failed: \(stderr)")
         }
 

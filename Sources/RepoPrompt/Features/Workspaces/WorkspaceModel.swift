@@ -4,52 +4,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
-
-struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable {
-    struct DuplicateWorkspaceRow: Identifiable, Equatable {
-        let id: Int
-        let workspaceID: UUID
-        let name: String
-        let windowIDs: [Int]
-    }
-
-    let id: String
-    let normalizedRepoPaths: [String]
-    let canonicalWorkspaceID: UUID
-    let canonicalWorkspaceName: String
-    let duplicateWorkspaceIDs: [UUID]
-    let duplicateWorkspaceNames: [String]
-    let windowIDsByWorkspaceID: [UUID: [Int]]
-
-    /// A value snapshot for display. Ordinal IDs keep repeated recovered workspace IDs distinct.
-    var duplicateWorkspaceRows: [DuplicateWorkspaceRow] {
-        zip(duplicateWorkspaceIDs, duplicateWorkspaceNames).enumerated().map { entry in
-            let (workspaceID, name) = entry.element
-            return DuplicateWorkspaceRow(
-                id: entry.offset,
-                workspaceID: workspaceID,
-                name: name,
-                windowIDs: windowIDsByWorkspaceID[workspaceID] ?? []
-            )
-        }
-    }
-}
-
-struct WorkspaceDuplicateCleanupSkippedItem: Equatable {
-    let workspaceID: UUID
-    let workspaceName: String
-    let windowID: Int?
-    let reason: String
-}
-
-struct WorkspaceDuplicateCleanupResult: Equatable {
-    let groupsDetected: Int
-    let groupsConsolidated: Int
-    let reassignedWindowIDs: [Int]
-    let retiredWorkspaceIDs: [UUID]
-    let skipped: [WorkspaceDuplicateCleanupSkippedItem]
-    let backupURL: URL?
-}
+import RepoPromptWorkspaceCore
 
 struct WorkspaceDuplicateCleanupBackup: Codable {
     struct BackupGroup: Codable {
@@ -150,42 +105,6 @@ enum WorkspaceDecodeSynthesis {
     static func mark<T>(_ value: @autoclosure () -> T) -> T {
         recorder?.occurred = true
         return value()
-    }
-}
-
-/// Per-tab overrides for Context Builder (prompt overrides only for now)
-struct ContextBuilderOverrides: Codable, Equatable {
-    var useOverridePrompt: Bool
-    var overridePromptText: String
-
-    init(useOverridePrompt: Bool = false, overridePromptText: String = "") {
-        self.useOverridePrompt = useOverridePrompt
-        self.overridePromptText = overridePromptText
-    }
-}
-
-struct ContextBuilderTabConfig: Codable, Equatable {
-    var instructions: String = ""
-
-    /// Selected follow-up type for analysis (plan/review/question)
-    var followUpTypeRaw: String? = nil
-    /// Selected Context Builder prompt IDs for this tab
-    var selectedContextBuilderPromptIDs: [UUID] = []
-
-    private enum CodingKeys: String, CodingKey {
-        case instructions
-        case followUpTypeRaw
-        case selectedContextBuilderPromptIDs
-    }
-
-    init(
-        instructions: String = "",
-        followUpTypeRaw: String? = nil,
-        selectedContextBuilderPromptIDs: [UUID] = []
-    ) {
-        self.instructions = instructions
-        self.followUpTypeRaw = followUpTypeRaw
-        self.selectedContextBuilderPromptIDs = selectedContextBuilderPromptIDs
     }
 }
 

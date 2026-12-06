@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -167,7 +168,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 allowsAgentExternalControlTools: surfaceTransition == .orchestrator
             )
             await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID)
-            let testConnection = CatalogRepairPolicyAuthorityTestConnection()
+            let testConnection = TestMCPServerConnection()
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
                 connection: testConnection,
@@ -399,7 +400,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 session.codexController = LifecycleNoopCodexController(recorder: LifecycleRecorder())
                 await installAuthoritativePolicy(manager: manager, runID: nextRunID, tabID: tabID, windowID: window.windowID)
                 await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: nextRunID)
-                await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: nextConnectionID, connection: CatalogRepairPolicyAuthorityTestConnection(), pendingClientID: clientName)
+                await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: nextConnectionID, connection: TestMCPServerConnection(), pendingClientID: clientName)
                 let nextApplied = await manager.debugApplyPendingPolicy(clientName: clientName, connectionID: nextConnectionID, clientPid: Int(getpid()), bootstrapClientName: "repoprompt_ce_cli_debug", sessionKey: "next-\(nextRunID)", pidGateTimeout: 0.25, requireRunRouting: true)
                 XCTAssertEqual(nextApplied.outcome, "applied")
                 let nextNames = try await manager.debugListToolNames(for: nextConnectionID)
@@ -498,63 +499,6 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
 
     #endif
 }
-
-#if DEBUG
-    private actor CatalogRepairPolicyAuthorityTestConnection: MCPServerConnection {
-        private var toolListChangedCount = 0
-
-        func notificationCount() -> Int {
-            toolListChangedCount
-        }
-
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        nonisolated var capabilityToken: String? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-        func stop() async {}
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {
-            toolListChangedCount += 1
-        }
-
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {}
-        func sendProgress(
-            tool _: String,
-            kind _: RepoPromptProgressKind,
-            stage _: String,
-            message _: String
-        ) async {}
-    }
-#endif
 
 #if DEBUG
     /// Pins RP's live absent-to-present discovery, not any vendor's model-side tool cache.
@@ -3152,7 +3096,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         ), for: session)
                         session.runState = .running
                         XCTAssertTrue(vm.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: session, dispatchID: claim.dispatchID))
-                        let intent = try ClaudeAgentModeCoordinator.NativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(session.runID))
+                        let intent = try ClaudeNativeSessionIntent.runAttempt(ownership: owner, runID: XCTUnwrap(session.runID))
                         let outcome = await vm.test_claudeCoordinator.test_sendClaudeNativeMessage(session: session, text: "", attachments: [], intent: intent, allowsCatalogRouteControllerRecovery: false)
                         guard outcome == .sent else {
                             XCTFail("W3 fixture Claude physical call refused: \(outcome)")

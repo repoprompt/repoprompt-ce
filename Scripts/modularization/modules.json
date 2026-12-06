@@ -59,7 +59,8 @@
         "Sparkle",
         "RepoPromptWorkspaceContext",
         "RepoPromptMCPServer",
-        "RepoPromptDesignSystem"
+        "RepoPromptDesignSystem",
+        "RepoPromptSettingsUI"
       ],
       "test_target": "RepoPromptTests"
     },
@@ -167,6 +168,7 @@
     "RepoPromptAgentRuntime": {
       "source_root": "Sources/RepoPromptAgentRuntime",
       "allowed_dependencies": [
+        "RepoPromptAgentProviderContracts",
         "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
         "RepoPromptInstrumentation",
@@ -181,6 +183,7 @@
     "RepoPromptAgentRuntimeTests": {
       "source_root": "Tests/RepoPromptAgentRuntimeTests",
       "allowed_dependencies": [
+        "RepoPromptAgentProviderContracts",
         "RepoPromptAgentRuntime",
         "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
@@ -300,6 +303,12 @@
         "RepoPromptRegexCore"
       ]
     },
+    "RepoPromptRegexPublicAPITests": {
+      "source_root": "Tests/RepoPromptRegexPublicAPITests",
+      "allowed_dependencies": [
+        "RepoPromptRegexCore"
+      ]
+    },
     "RepoPromptFileSystem": {
       "source_root": "Sources/RepoPromptFileSystem",
       "allowed_dependencies": [
@@ -399,6 +408,7 @@
         "RepoPromptApp",
         "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
+        "RepoPromptAgentRuntime",
         "RepoPromptFoundation",
         "RepoPromptInstrumentation",
         "RepoPromptMCPCore",
@@ -415,7 +425,8 @@
         "RepoPromptWorkspaceContext",
         "RepoPromptWorkspaceContextTestSupport",
         "RepoPromptMCPServer",
-        "RepoPromptDesignSystem"
+        "RepoPromptDesignSystem",
+        "RepoPromptSettingsUI"
       ]
     },
     "RepoPromptWorkspaceCore": {
@@ -535,6 +546,20 @@
     "RepoPromptDesignSystemTests": {
       "source_root": "Tests/RepoPromptDesignSystemTests",
       "allowed_dependencies": ["RepoPromptDesignSystem"]
+    },
+    "RepoPromptSettingsUI": {
+      "source_root": "Sources/RepoPromptSettingsUI",
+      "allowed_dependencies": [
+        "RepoPromptDesignSystem",
+        "RepoPromptSettingsCore",
+        "RepoPromptSecureStorage"
+      ],
+      "test_target": "RepoPromptSettingsUITests",
+      "app_free_tests": true
+    },
+    "RepoPromptSettingsUITests": {
+      "source_root": "Tests/RepoPromptSettingsUITests",
+      "allowed_dependencies": ["RepoPromptSettingsUI", "RepoPromptSecureStorage"]
     }
   },
   "moved_families": {
@@ -928,7 +953,13 @@
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeTrackedCheckoutClone.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/JJCommandRunner.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/VCSBackend.swift",
-        "Sources/RepoPrompt/Infrastructure/VCS/VCSModels.swift"
+        "Sources/RepoPrompt/Infrastructure/VCS/VCSModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitBranchSwitchModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitReadSafety.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeDefaultPathPlanner.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeIncludeCopier.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeMergePreviewPublisher.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/JujutsuBackend.swift"
       ]
     },
     "Persistence": {
@@ -1072,7 +1103,11 @@
         "Sources/RepoPrompt/Features/AgentMode/Routing/DecisionRoutingCapabilities.swift",
         "Sources/RepoPrompt/Features/AgentMode/Routing/DecisionRoutingTiming.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAbortArtifactFilter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerEventListener.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerLaunchPolicy.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeInvalidToolErrorFilter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeOverflowRecoveryPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeTurnSizeFailure+Presentation.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexRuntimeWorkspacePaths.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexSteerAckTracker.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeContinuityRecovery.swift",
@@ -1173,6 +1208,25 @@
         "Sources/RepoPrompt/Infrastructure/UI/Typography/FontPreset.swift",
         "Sources/RepoPrompt/Infrastructure/UI/Typography/FontScaleManager.swift",
         "Sources/RepoPrompt/Infrastructure/UI/WindowPresentationEnvironment.swift"
+      ]
+    },
+    "SettingsUI": {
+      "owner": "RepoPromptSettingsUI",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/Settings/ViewModels/SecureStorageRepairViewModel.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/Components/ReadOnlyInputBox.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/Components/SubscriptionAccountsReadOnlySection.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/GlobalSettingsPersistenceBlockBanner.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/PresetPersistenceErrorAlertHost.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/Router/RouterSettingsAccordionContent.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/SecureStorageRepairView.swift"
+      ]
+    },
+    "WorkspaceCoreValueTypes": {
+      "owner": "RepoPromptWorkspaceCore",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceColor.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceStoragePreference.swift"
       ]
     }
   }

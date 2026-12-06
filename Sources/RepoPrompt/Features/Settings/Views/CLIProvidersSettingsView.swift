@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDesignSystem
 import RepoPromptProcess
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct CLIProvidersSettingsView: View {

@@ -53,6 +53,7 @@ var packageDependencies: [Package.Dependency] = [
 ]
 
 var repoPromptAppDependencies: [Target.Dependency] = [
+    "RepoPromptSettingsUI",
     "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
@@ -105,6 +106,7 @@ var repoPromptSettingsCoreSwiftSettings: [SwiftSetting] = [
 ]
 
 var repoPromptTestDependencies: [Target.Dependency] = [
+    "RepoPromptSettingsUI",
     "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
     "RepoPromptClaudeProvider",
@@ -127,6 +129,7 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptSettingsCore",
     "RepoPromptProviderQuota",
     "RepoPromptDomainRuntime",
+    "RepoPromptAgentRuntime",
     "RepoPromptCodeMapCore",
     "RepoPromptMCPCore",
     "RepoPromptShared",
@@ -171,7 +174,8 @@ let package = Package(
         .executable(name: "RepoPrompt", targets: ["RepoPrompt"]),
         .executable(name: "repoprompt-mcp", targets: ["RepoPromptMCP"]),
         .executable(name: "repoprompt-iroh-spike", targets: ["RepoPromptIrohSpikeMac"]),
-        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"])
+        .library(name: "RepoPromptCodeMap", targets: ["RepoPromptCodeMapCore"]),
+        .library(name: "RepoPromptRegex", targets: ["RepoPromptRegexCore"])
     ],
     dependencies: packageDependencies,
     targets: [
@@ -279,6 +283,7 @@ let package = Package(
         .target(
             name: "RepoPromptAgentRuntime",
             dependencies: [
+                "RepoPromptAgentProviderContracts",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptInstrumentation",
@@ -293,6 +298,7 @@ let package = Package(
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
             dependencies: [
+                "RepoPromptAgentProviderContracts",
                 "RepoPromptAgentRuntime",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
@@ -518,6 +524,25 @@ let package = Package(
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
+            name: "RepoPromptSettingsUI",
+            dependencies: [
+                "RepoPromptDesignSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptSecureStorage"
+            ],
+            path: "Sources/RepoPromptSettingsUI",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .testTarget(
+            name: "RepoPromptSettingsUITests",
+            dependencies: [
+                "RepoPromptSettingsUI",
+                "RepoPromptSecureStorage"
+            ],
+            path: "Tests/RepoPromptSettingsUITests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(
             name: "RepoPromptApp",
             dependencies: repoPromptAppDependencies,
             path: "Sources/RepoPrompt",
@@ -630,6 +655,12 @@ let package = Package(
             name: "RepoPromptRegexCoreTests",
             dependencies: ["RepoPromptRegexCore"],
             path: "Tests/RepoPromptRegexCoreTests",
+            swiftSettings: swift6LanguageMode
+        ),
+        .testTarget(
+            name: "RepoPromptRegexPublicAPITests",
+            dependencies: ["RepoPromptRegexCore"],
+            path: "Tests/RepoPromptRegexPublicAPITests",
             swiftSettings: swift6LanguageMode
         ),
         .testTarget(

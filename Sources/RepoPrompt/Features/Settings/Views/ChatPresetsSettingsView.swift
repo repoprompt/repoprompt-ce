@@ -1,6 +1,7 @@
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct ChatPresetsSettingsView: View {

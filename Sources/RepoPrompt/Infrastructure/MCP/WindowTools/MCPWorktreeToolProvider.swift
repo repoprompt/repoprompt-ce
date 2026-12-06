@@ -402,7 +402,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                     }
                 }
             )
-        } catch let error as GitService.GitError where error.worktreeCreateFailure != nil {
+        } catch let error as GitError where error.worktreeCreateFailure != nil {
             // Keep the logical root legible beside the checkout Git ran in; every other failure passes through.
             let checkout = context.repo.rootURL.standardizedFileURL.path
             guard GitRepoRootAuthorization.canonicalPath(logicalRootPath) != GitRepoRootAuthorization.canonicalPath(checkout) else {

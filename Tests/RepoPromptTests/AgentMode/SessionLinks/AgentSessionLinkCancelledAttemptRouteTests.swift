@@ -40,7 +40,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         let successorConnectionID = UUID()
         await manager.debugInstallDirectAdmissionConnectionForTesting(
             connectionID: oldConnectionID,
-            connection: CancelledAttemptRouteTestConnection(),
+            connection: TestMCPServerConnection(),
             pendingClientID: clientName
         )
         let capturedGeneration = await MCPRoutingWaiter.generation(runID: observer.runID)
@@ -85,7 +85,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
 
         await manager.debugInstallDirectAdmissionConnectionForTesting(
             connectionID: successorConnectionID,
-            connection: CancelledAttemptRouteTestConnection(),
+            connection: TestMCPServerConnection(),
             pendingClientID: clientName
         )
         let applied = await manager.debugApplyPendingPolicy(
@@ -364,7 +364,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             }
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: consumedConnectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             // Consume the lease's first one-shot policy on the old process's child, then retire it.
@@ -391,7 +391,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertEqual(replacementPolicies.count(where: { $0.runID == runID }), 1)
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: successorConnectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             let waiter = Task {
@@ -1117,7 +1117,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID)
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             if assertModelRoutePending { await manager.debugSuspendNextPendingPolicyCommit() }
@@ -1376,54 +1376,6 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         }
     #endif
 }
-
-#if DEBUG
-    private actor CancelledAttemptRouteTestConnection: MCPServerConnection {
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        nonisolated var capabilityToken: String? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-        func stop() async {}
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {}
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {}
-        func sendProgress(
-            tool _: String,
-            kind _: RepoPromptProgressKind,
-            stage _: String,
-            message _: String
-        ) async {}
-    }
-#endif
 
 private actor ReplacementPolicyHookCounter {
     private var installs = 0

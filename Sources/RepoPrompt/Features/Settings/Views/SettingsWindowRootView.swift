@@ -1,4 +1,5 @@
 import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct SettingsWindowRootView: View {
@@ -23,7 +24,6 @@ struct SettingsWindowRootView: View {
         .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: false) }
         .environmentObject(windowState)
         .environmentObject(windowState.workspaceManager)
-        .environmentObject(WindowStatesManager.shared)
         .environmentObject(SparkleUpdaterManager.shared)
         .environmentObject(FontScaleManager.shared)
         .environment(\.font, fontScale.preset.font)

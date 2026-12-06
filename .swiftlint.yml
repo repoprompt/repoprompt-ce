@@ -7,6 +7,8 @@ included:
   - Sources/RepoPrompt
   - Sources/RepoPromptDesignSystem
   - Tests/RepoPromptDesignSystemTests
+  - Sources/RepoPromptSettingsUI
+  - Tests/RepoPromptSettingsUITests
   - Sources/RepoPromptExecutable
   - Sources/RepoPromptMCP
   - Sources/RepoPromptMCPCore
@@ -14,6 +16,7 @@ included:
   - Tests/RepoPromptMCPServerTests
   - Sources/RepoPromptShared
   - Sources/RepoPromptCodeMapCore/Public
+  - Sources/RepoPromptRegexCore/Public
   - Sources/RepoPromptFileSystem
   - Sources/RepoPromptVCS
   - Sources/RepoPromptPersistence
@@ -39,6 +42,7 @@ included:
   - Tests/RepoPromptCodexProviderTests
   - Tests/RepoPromptTests
   - Tests/RepoPromptCodeMapPublicAPITests
+  - Tests/RepoPromptRegexPublicAPITests
   - Tests/RepoPromptMCPCoreTests
   - Tests/RepoPromptTestSupport
   - Packages/RepoPromptAgentProviders/Package.swift
@@ -113,6 +117,7 @@ custom_rules:
     included:
       - 'Sources/RepoPrompt/.*\.swift$'
       - 'Sources/RepoPromptDesignSystem/.*\.swift$'
+      - 'Sources/RepoPromptSettingsUI/.*\.swift$'
     regex: '\.help\s*\('
     match_kinds:
       - identifier
