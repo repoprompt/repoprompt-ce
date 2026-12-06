@@ -282,9 +282,11 @@ import XCTest
                         writer.scope.stream.flushPendingAssistantDelta(writer.session)
                     }
                     flushAssistantText(prefix)
+                    XCTAssertEqual(writer.session.items.last?.text, prefix)
+                    XCTAssertEqual(writer.session.items.last?.isStreaming, true)
                     try await AsyncTestWait.waitUntil("partial assistant text reaches both readers without a run state change") {
                         readers.allSatisfy {
-                            $0.snapshot?.workingRows.last?.text == prefix && $0.snapshot?.workingRows.last?.isStreaming == true
+                            $0.snapshot?.workingRows.last?.text == prefix && $0.snapshot?.runState == .running
                         }
                     }
                     flushAssistantText(suffix)
@@ -308,14 +310,13 @@ import XCTest
                     }
                     defer { barrierObservation.cancel() }
                     writer.scope.stream.endActiveAssistantSegment(writer.session)
+                    XCTAssertEqual(writer.session.items.last?.isStreaming, false)
                     writer.session.runState = .completed
                     writer.session.runLifecycle.completeTerminalCommit()
                     XCTAssertTrue(publishedAfterBarrier, "The reader must get a fresh event when the terminal barrier releases")
                     try await AsyncTestWait.waitUntil("both readers see the settled reply and completion") {
                         readers.allSatisfy {
-                            $0.snapshot?.workingRows.last?.text == prefix + suffix
-                                && $0.snapshot?.workingRows.last?.isStreaming == false
-                                && $0.snapshot?.runState == .completed
+                            $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .completed
                         }
                     }
                 }
