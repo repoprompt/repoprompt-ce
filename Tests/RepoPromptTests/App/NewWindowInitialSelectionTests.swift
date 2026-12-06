@@ -277,7 +277,7 @@ import XCTest
                     let readers = [overseerTranscript, sidebarTranscript]
                     let prefix = "Reply while"
                     let suffix = " the reader is open"
-                    func flushAssistantText(_ text: String) {
+                    @MainActor func flushAssistantText(_ text: String) {
                         writer.scope.stream.enqueueAssistantDelta(text, session: writer.session)
                         writer.scope.stream.flushPendingAssistantDelta(writer.session)
                     }
