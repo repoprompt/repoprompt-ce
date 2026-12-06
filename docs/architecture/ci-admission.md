@@ -20,7 +20,7 @@ all obligations:
 - existing static/style/secret/import/index gates and provider package tests;
 - one clean root test build with the existing enforcing type-check budgets (covering all root and app-free test targets);
 - all four root shards with exact listing/target/assignment/union verification;
-- a Sentry-enabled app build and isolated `RepoPromptSentryTests` privacy tests.
+- a Sentry-enabled app build and the filtered `SentryTelemetryPrivacyTests` suite.
 
 Sentry/privacy remains a blocking secret-free job in `ci-integration-products.yml`,
 with read-only contents permission and no inherited secrets. It starts once
