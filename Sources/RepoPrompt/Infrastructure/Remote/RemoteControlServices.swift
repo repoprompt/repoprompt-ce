@@ -295,7 +295,7 @@ final class WorkspaceManagerRemoteCatalogService: WorkspaceCatalogService {
         let openWorkspaceIDs = Set(windows.filter { !$0.isClosing }.compactMap(\.workspaceManager.activeWorkspaceID))
         var records: [UUID: RemoteWorkspaceRecord] = [:]
         for manager in windows.map(\.workspaceManager) {
-            for workspace in manager.workspaces where !workspace.isEphemeral {
+            for workspace in manager.workspacesForMenu(.init(sortMostRecentFirst: false)) {
                 let current = RemoteWorkspaceRecord(
                     workspaceID: workspace.id,
                     name: workspace.name,
