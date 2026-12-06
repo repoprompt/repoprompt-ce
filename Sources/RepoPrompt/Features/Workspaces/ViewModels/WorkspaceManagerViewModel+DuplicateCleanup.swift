@@ -41,8 +41,8 @@ extension WorkspaceManagerViewModel {
     }
 
     @MainActor
-    func duplicateWorkspaceGroups(windowStates: WindowStatesManager? = nil) -> [WorkspaceDuplicateGroupSummary] {
-        let windowStates = windowStates ?? WindowStatesManager.shared
+    func duplicateWorkspaceGroups(windowStates: (any WorkspaceWindowRegistry)? = nil) -> [WorkspaceDuplicateGroupSummary] {
+        let windowStates = windowStates ?? resolvedWindowRegistry
         let windowSnapshots = Self.duplicateWindowSnapshots(from: windowStates)
         return Self.duplicateWorkspaceGroupPlans(
             workspaces: workspaces,
@@ -52,8 +52,8 @@ extension WorkspaceManagerViewModel {
     }
 
     @MainActor
-    func consolidateDuplicateWorkspaces(windowStates: WindowStatesManager? = nil) async -> WorkspaceDuplicateCleanupResult {
-        let windowStates = windowStates ?? WindowStatesManager.shared
+    func consolidateDuplicateWorkspaces(windowStates: (any WorkspaceWindowRegistry)? = nil) async -> WorkspaceDuplicateCleanupResult {
+        let windowStates = windowStates ?? resolvedWindowRegistry
         let initialWindowSnapshots = Self.duplicateWindowSnapshots(from: windowStates)
         var initialPlans = Self.duplicateWorkspaceGroupPlans(
             workspaces: workspaces,
@@ -158,7 +158,7 @@ extension WorkspaceManagerViewModel {
         for plan in initialPlans {
             let canonical = plan.canonical
             let duplicateIDs = Set(plan.duplicates.map(\.id))
-            let duplicateWindows = windowStates.allWindows.filter { window in
+            let duplicateWindows = (windowStates?.workspaceWindowHosts ?? []).filter { window in
                 guard let activeID = window.workspaceManager.activeWorkspace?.id else { return false }
                 return duplicateIDs.contains(activeID)
             }
@@ -166,8 +166,7 @@ extension WorkspaceManagerViewModel {
             for window in duplicateWindows {
                 guard let activeWorkspace = window.workspaceManager.activeWorkspace,
                       duplicateIDs.contains(activeWorkspace.id) else { continue }
-                let impact = window.makeCloseImpactSnapshot()
-                if Self.closeImpactHasActiveWork(impact) {
+                if window.hasActiveWorkPreventingDuplicateCleanup() {
                     protectedWorkspaceIDs.insert(activeWorkspace.id)
                     skipped.append(
                         WorkspaceDuplicateCleanupSkippedItem(
@@ -244,7 +243,7 @@ extension WorkspaceManagerViewModel {
             }
         }
 
-        let activeWorkspaceIDs = Set(windowStates.allWindows.compactMap { $0.workspaceManager.activeWorkspace?.id })
+        let activeWorkspaceIDs = Set((windowStates?.workspaceWindowHosts ?? []).compactMap { $0.workspaceManager.activeWorkspace?.id })
         let postSwitchWindowSnapshots = Self.duplicateWindowSnapshots(from: windowStates)
         let postSwitchPlans = Self.duplicateWorkspaceGroupPlans(
             workspaces: workspaces,
@@ -282,8 +281,8 @@ extension WorkspaceManagerViewModel {
         protectedWorkspaceIDs.formUnion(retirementClaim.blockedReasonsByWorkspaceID.keys)
         defer { workspaceActivityCoordinator.releaseDeletion(retirementClaim.lease) }
         for workspaceID in retirementClaim.lease.workspaceIDs {
-            for window in windowStates.allWindows {
-                await window.oracleViewModel.drainTrackedAutosaves(for: workspaceID)
+            for window in windowStates?.workspaceWindowHosts ?? [] {
+                await window.drainTrackedAutosaves(for: workspaceID)
             }
         }
 
@@ -323,7 +322,9 @@ extension WorkspaceManagerViewModel {
                 continue
             }
 
-            let activeWorkspaceIDsBeforeCommit = Set(windowStates.allWindows.compactMap { $0.workspaceManager.activeWorkspace?.id })
+            let activeWorkspaceIDsBeforeCommit = Set(
+                (windowStates?.workspaceWindowHosts ?? []).compactMap { $0.workspaceManager.activeWorkspace?.id }
+            )
             let commitDuplicates = duplicatesToMerge.filter { duplicate in
                 let stillActive = activeWorkspaceIDsBeforeCommit.contains(duplicate.id)
                 if stillActive {
@@ -537,7 +538,7 @@ extension WorkspaceManagerViewModel {
         if !retiredWorkspaceIDs.isEmpty {
             await rebuildAndSaveIndexAsync()
             await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
-            for window in windowStates.allWindows {
+            for window in windowStates?.workspaceWindowHosts ?? [] {
                 window.workspaceManager.reloadWorkspacesFromDisk()
             }
             NotificationCenter.default.post(
@@ -689,13 +690,13 @@ extension WorkspaceManagerViewModel {
         return false
     }
 
-    private static func duplicateWindowSnapshots(from windowStates: WindowStatesManager) -> [WorkspaceDuplicateWindowSnapshot] {
-        windowStates.allWindows.compactMap { window in
+    private static func duplicateWindowSnapshots(from windowStates: (any WorkspaceWindowRegistry)?) -> [WorkspaceDuplicateWindowSnapshot] {
+        (windowStates?.workspaceWindowHosts ?? []).compactMap { window in
             guard let workspaceID = window.workspaceManager.activeWorkspace?.id else { return nil }
             return WorkspaceDuplicateWindowSnapshot(
                 windowID: window.windowID,
                 workspaceID: workspaceID,
-                hasActiveWork: closeImpactHasActiveWork(window.makeCloseImpactSnapshot()),
+                hasActiveWork: window.hasActiveWorkPreventingDuplicateCleanup(),
                 isFocused: window.isCurrentlyFocused
             )
         }
@@ -825,10 +826,6 @@ extension WorkspaceManagerViewModel {
             return nameComparison == .orderedAscending
         }
         return lhs.id.uuidString < rhs.id.uuidString
-    }
-
-    private nonisolated static func closeImpactHasActiveWork(_ impact: WindowCloseImpactSnapshot) -> Bool {
-        impact.activeItems.contains { $0.count > 0 } || impact.mcp.activeExecutionCount > 0
     }
 
     private nonisolated static func duplicateDeletionDecision(

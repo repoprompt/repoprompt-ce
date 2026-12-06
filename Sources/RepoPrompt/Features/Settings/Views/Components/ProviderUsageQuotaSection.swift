@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 import SwiftUI
@@ -34,15 +35,6 @@ enum ProviderQuotaSettingsTarget: Hashable {
         case .antigravity: self = .antigravity
         default: return nil
         }
-    }
-}
-
-/// Settings writes to the master switch must reach the one runtime shared by every window.
-/// Swappable so MCP/settings tests can assert transitions without a runtime.
-@MainActor
-enum UsageLimitsDisplayRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        WindowStatesManager.shared.providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
     }
 }
 
@@ -154,13 +146,20 @@ struct ProviderUsageQuotaSection: View {
         self.provider = provider
         self.style = style
         self.openSettings = openSettings
-        let runtime = WindowStatesManager.shared.providerQuotaRuntime
-        let providerStore = switch provider {
-        case .codex: runtime.codexUI
-        case .claude: runtime.claudeUI
-        case .antigravity: runtime.antigravityUI
+        let resolvedStore: ProviderQuotaUIStore
+        if let store {
+            resolvedStore = store
+        } else {
+            guard let runtime = SettingsProviderRuntimeAccess.current else {
+                preconditionFailure("SettingsProviderRuntimeAccess must be wired before presenting ProviderUsageQuotaSection without an explicit store")
+            }
+            resolvedStore = switch provider {
+            case .codex: runtime.codexQuotaUI
+            case .claude: runtime.claudeQuotaUI
+            case .antigravity: runtime.antigravityQuotaUI
+            }
         }
-        _store = ObservedObject(wrappedValue: store ?? providerStore)
+        _store = ObservedObject(wrappedValue: resolvedStore)
     }
 
     var body: some View {
@@ -230,7 +229,7 @@ struct ProviderUsageQuotaSection: View {
         .onAppear {
             if provider == .claude {
                 // Resolved once per appearance, never from the body.
-                claudeProfileID = WindowStatesManager.shared.providerQuotaRuntime.currentClaudeUsageProfileID
+                claudeProfileID = SettingsProviderRuntimeAccess.current?.currentClaudeUsageProfileID
             }
             store.activate(surfaceID: surfaceID)
         }
@@ -326,8 +325,8 @@ struct ProviderUsageQuotaSection: View {
                     message: "Refresh briefly starts your installed agy in a temporary folder. The CLI can load its normal global configuration and contact Google. RepoPrompt does not read login credentials, send prompts, or change your CLI settings. Nothing runs automatically.",
                     confirmTitle: "Connect Antigravity usage"
                 ),
-                activateSource: { WindowStatesManager.shared.providerQuotaRuntime.applyAntigravityUsageEnabled(true) },
-                deactivateSource: { WindowStatesManager.shared.providerQuotaRuntime.applyAntigravityUsageEnabled(false) },
+                activateSource: { SettingsProviderRuntimeAccess.current?.applyAntigravityUsageEnabled(true) },
+                deactivateSource: { SettingsProviderRuntimeAccess.current?.applyAntigravityUsageEnabled(false) },
                 diagnosticsToggle: nil
             )
         case .claude:
@@ -348,11 +347,11 @@ struct ProviderUsageQuotaSection: View {
                     currentProfileID: claudeProfileID
                 ),
                 consent: ProviderUsageSectionConfiguration.claudeConsent,
-                activateSource: { WindowStatesManager.shared.providerQuotaRuntime.connectClaudeUsage(startReading: false) },
+                activateSource: { SettingsProviderRuntimeAccess.current?.connectClaudeUsage(startReading: false) },
                 deactivateSource: {
                     setup.script = nil
                     setup.error = nil
-                    WindowStatesManager.shared.providerQuotaRuntime.disconnectClaudeUsage()
+                    SettingsProviderRuntimeAccess.current?.disconnectClaudeUsage()
                 },
                 diagnosticsToggle: ProviderUsageDiagnosticsToggle(
                     title: "Record rate-limit events from Claude runs (diagnostics)",
@@ -364,9 +363,19 @@ struct ProviderUsageQuotaSection: View {
                         }
                     )
                 ),
-                prepareSetup: { try await WindowStatesManager.shared.providerQuotaRuntime.prepareClaudeUsageSetup() },
+                prepareSetup: {
+                    guard let runtime = SettingsProviderRuntimeAccess.current else {
+                        throw ProviderQuotaReadError.needsConsent
+                    }
+                    return try await runtime.prepareClaudeUsageSetup()
+                },
                 setupRequired: settingsStore.claudeCLIUsageGrant()?.isReady == false,
-                completeSetup: { try await WindowStatesManager.shared.providerQuotaRuntime.completeClaudeUsageSetup() }
+                completeSetup: {
+                    guard let runtime = SettingsProviderRuntimeAccess.current else {
+                        throw ProviderQuotaReadError.needsConsent
+                    }
+                    try await runtime.completeClaudeUsageSetup()
+                }
             )
         }
     }

@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptCodeMapCore
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -108,6 +109,8 @@ class PromptViewModel: ObservableObject {
     var composeTabCascadeResolver: ComposeTabCascadeResolver?
     var stashedTabCascadeResolver: StashedTabCascadeResolver?
     var agentSessionCascadeSnapshotResolver: AgentSessionCascadeSnapshotResolver?
+    /// Resolves a purge for the entire batch while the app window is registered.
+    var resolveClosedTabMCPContextPurge: (@MainActor () -> (@MainActor (_ tabID: UUID) -> Void)?)?
 
     // MARK: - UI State Properties
 

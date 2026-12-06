@@ -10,8 +10,8 @@ Universal release packaging and older-runtime artifact smoke instead qualify the
 exact artifacts in Tip, stable, and explicit manual Release Candidate workflows.
 The exact required check **Style** runs last
 on Linux. It depends on the candidate declaration, shared job, all shards,
-Secret Scan, and Sentry/privacy; every prerequisite must succeed
-(failed, skipped, or cancelled is not success).
+Secret Scan, and Sentry/privacy. Code changes require every prerequisite to
+succeed. The verified docs-only path can skip the macOS jobs.
 The final gate prints those prerequisite results in its job summary so an
 upstream test or infrastructure failure is not mistaken for a formatting error.
 All former style/static/provider/import/index gates remain blocking. Compiler
@@ -21,23 +21,30 @@ See [integration admission](ci-admission.md) for profile/provenance, rerun polic
 and the explicit gated queue/ruleset rollout; workflow deployment alone does not
 activate repository settings.
 
-The shared job also runs every app-free owning module test from
-`Scripts/modularization/modules.json` sequentially on its warm VM. These are no
-longer post-merge-only jobs. A module test failure or exhausted dependency fetch
-therefore blocks the existing required Style check before merge. Sentry-enabled
-build/privacy checks now also gate Style through the secret-free product workflow.
-CI (main) and Release Candidate remain supplemental workflows with independent
-scheduling. Only obsolete first-attempt PR previews supersede one another in CI;
-queue/main profile runs retain their evidence. There are no test/build retries
-or continue-on-error.
+The shared job builds all root and app-free test targets once via `ci-build-tests`,
+and the four root shards execute every test target with exact union coverage
+verification (avoiding a redundant second SwiftBuild compile/run loop of all
+app-free modules on every PR; `./conductor test --module <Target>` remains
+available for fast local development). Sentry-enabled build/privacy checks gate
+Style through the secret-free product workflow (`ci-integration-products.yml`,
+which also supports manual `workflow_dispatch`). `Release Candidate` remains a
+supplemental manual workflow with independent scheduling. Only obsolete
+first-attempt PR previews supersede one another in CI; queue/main profile runs
+retain their evidence. There are no test/build retries or continue-on-error.
 
-Sentry/privacy waits for the root build, all root shards, and secret scan to
-succeed, so rejected candidates do not consume additional macOS capacity. Skipped
-Sentry/privacy remains a failing prerequisite for Style. The manual Release Candidate
+Sentry/privacy waits for the root build/static gates and secret scan to succeed
+so rejected candidates do not consume additional macOS capacity, then runs in
+parallel with the four root shards using an isolated `RepoPromptSentryTests`
+target so it does not recompile the entire test suite. On `pull_request` runs
+whose verified diff touches exclusively non-executable documentation files,
+macOS jobs are skipped while candidate admission, portable checks, secret scan,
+and final Style remain blocking. Skipped Sentry/privacy remains a failing
+prerequisite for Style on all other runs. The manual Release Candidate
 job can reuse a main-diagnostic-seeded cache of compatible SwiftPM intermediates, but still rebuilds and
 packages the current candidate and executes every smoke check. Root type-check
-measurements remain clean, and the Sentry job's dependency-only cache policy is
-unchanged. See [capacity and scheduling](ci-admission.md#runner-capacity-and-scheduling)
+measurements remain clean, and the Sentry job restores only dependency git
+mirrors/checkouts and checksum-verified dependency binaries (never compiled
+products). See [capacity and scheduling](ci-admission.md#runner-capacity-and-scheduling)
 for the measured backlog and the isolated-run latency tradeoff.
 
 ## Evidence and coverage authority
@@ -90,10 +97,14 @@ recorded separately as skipped, not passed. CI filtered Sentry runs and module
 XCTest executions apply the same count/identity checks; developer no-match
 semantics remain unchanged.
 
-Each assigned suite runs once in its own process and sandbox. After a suite
-fails, the shard attempts the remaining suites and reports all failures. Any
-failure keeps the shard red and prevents a success receipt; this is diagnostic
-coverage, not a test retry or permission to ignore an assertion.
+Each assigned suite runs once in its own process and isolated sandbox (including
+per-suite `UserDefaults.standard` domain isolation on macOS so parallel workers
+cannot collide in `cfprefsd`), with up to two concurrent suite workers per shard
+(`--jobs 2`, largest-suite-first) merging per-suite logs cleanly without
+interleaving and printing failing suite output inline. After a suite fails, the
+shard attempts the remaining suites and reports all failures. Any failure keeps
+the shard red and prevents a success receipt; this is diagnostic coverage, not a
+test retry or permission to ignore an assertion.
 
 `shard-execution-*` artifacts retain full raw suite logs and schema-v1 JSON
 receipts for seven days. `expected-coverage-*` retains the built listing and

@@ -414,7 +414,7 @@ package actor GitDiffEngine {
 
             if !combined.isEmpty {
                 diffText = combined
-                perFile = gitCommands.splitUnifiedDiffByFile(combined)
+                perFile = GitDiffPatchParsing.splitUnifiedDiffByFile(combined)
             }
         }
 
@@ -540,7 +540,7 @@ package actor GitDiffEngine {
 
                 if !combined.isEmpty {
                     diffText = combined
-                    perFile = gitCommands.splitUnifiedDiffByFile(combined)
+                    perFile = GitDiffPatchParsing.splitUnifiedDiffByFile(combined)
                 }
             }
         }
@@ -644,7 +644,7 @@ package actor GitDiffEngine {
             let combined = [trackedDiff, untrackedDiff]
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
-            let perFile = combined.isEmpty ? nil : gitCommands.splitUnifiedDiffByFile(combined)
+            let perFile = combined.isEmpty ? nil : GitDiffPatchParsing.splitUnifiedDiffByFile(combined)
             let result = DiffTextResult(fingerprint: fingerprint, text: combined, perFile: perFile)
             cache.admit(result, for: cacheKey)
             return result
@@ -716,7 +716,7 @@ package actor GitDiffEngine {
             let combined = [trackedDiff, untrackedDiff]
                 .filter { !$0.isEmpty }
                 .joined(separator: "\n")
-            let perFile = combined.isEmpty ? nil : gitCommands.splitUnifiedDiffByFile(combined)
+            let perFile = combined.isEmpty ? nil : GitDiffPatchParsing.splitUnifiedDiffByFile(combined)
             let result = DiffTextResult(fingerprint: fingerprint, text: combined, perFile: perFile)
             cache.admit(result, for: cacheKey)
             return result
@@ -808,7 +808,7 @@ package actor GitDiffEngine {
             )
         }
 
-        let perFile = diffText.isEmpty ? nil : gitCommands.splitUnifiedDiffByFile(diffText)
+        let perFile = diffText.isEmpty ? nil : GitDiffPatchParsing.splitUnifiedDiffByFile(diffText)
         let result = DiffTextResult(fingerprint: fingerprint, text: diffText, perFile: perFile)
         cache.admit(result, for: cacheKey)
         return result

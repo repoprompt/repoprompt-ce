@@ -4,6 +4,7 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptShared
+import RepoPromptVCS
 import XCTest
 
 final class AgentModeMCPToolAdvertisementPolicyTests: XCTestCase {

@@ -198,7 +198,6 @@ package final class PCRE2Regex: @unchecked Sendable {
 		matchLimits: PCRE2MatchLimits? = nil,
 		_ body: (PCRE2Match) throws -> Bool
 	) throws {
-		let byteCount = subject.utf8.count
 		var startOffset = 0
 		var emitted = 0
 
@@ -213,7 +212,7 @@ package final class PCRE2Regex: @unchecked Sendable {
 		}
 
 		try withSubjectBuffer(for: subject) { buffer in
-			while startOffset <= byteCount {
+			while startOffset <= buffer.count {
 				if let limit, emitted >= limit { return }
 				guard let match = try match(in: buffer, startOffset: startOffset, options: options, matchData: matchData, matchContext: matchContext) else {
 					return
@@ -223,12 +222,13 @@ package final class PCRE2Regex: @unchecked Sendable {
 				let shouldContinue = try body(match)
 				if !shouldContinue { return }
 
+				startOffset = match.byteRange.upperBound
 				if match.byteRange.isEmpty {
-					let next = Self.nextUTF8ScalarBoundary(in: subject, after: startOffset)
-					if next <= startOffset { return }
-					startOffset = next
-				} else {
-					startOffset = match.byteRange.upperBound
+					guard startOffset < buffer.count else { return }
+					startOffset += 1
+					while startOffset < buffer.count, Self.isUTF8ContinuationByte(buffer[startOffset]) {
+						startOffset += 1
+					}
 				}
 			}
 		}
@@ -367,14 +367,22 @@ package final class PCRE2Regex: @unchecked Sendable {
 		matchData: OpaquePointer,
 		matchContext: OpaquePointer?
 	) -> Int32 {
-		withPCRE2BytePointer(for: buffer) { base in
-			if jitStatus.isCompiled {
-				let jitRC = rp_pcre2_jit_match_with_context_8(code, base, buffer.count, startOffset, options.rawValue, matchData, matchContext)
+		guard (0...buffer.count).contains(startOffset) else {
+			return rp_pcre2_error_badoffset_8()
+		}
+
+		// A valid Swift string can still have a caller-selected offset inside a scalar.
+		// Let the checked entry point interpret that offset in the compiled pattern's mode.
+		let atScalarBoundary = startOffset == buffer.count || !Self.isUTF8ContinuationByte(buffer[startOffset])
+		let matchOptions = atScalarBoundary ? options : options.subtracting(.noUTFCheck)
+		return withPCRE2BytePointer(for: buffer) { base in
+			if jitStatus.isCompiled, matchOptions.contains(.noUTFCheck) {
+				let jitRC = rp_pcre2_jit_match_with_context_8(code, base, buffer.count, startOffset, matchOptions.rawValue, matchData, matchContext)
 				if jitRC != rp_pcre2_error_jit_badoption_8() {
 					return jitRC
 				}
 			}
-			return rp_pcre2_match_with_context_8(code, base, buffer.count, startOffset, options.rawValue, matchData, matchContext)
+			return rp_pcre2_match_with_context_8(code, base, buffer.count, startOffset, matchOptions.rawValue, matchData, matchContext)
 		}
 	}
 
@@ -424,19 +432,8 @@ package final class PCRE2Regex: @unchecked Sendable {
 		return .unavailable(reason: "PCRE2 accepted JIT compilation but reported no JIT code size")
 	}
 
-	private static func nextUTF8ScalarBoundary(in subject: String, after byteOffset: Int) -> Int {
-		let byteCount = subject.utf8.count
-		if byteOffset >= byteCount { return byteCount }
-
-		var lower = 0
-		for scalar in subject.unicodeScalars {
-			let upper = lower + scalar.utf8.count
-			if byteOffset < upper {
-				return upper
-			}
-			lower = upper
-		}
-		return byteCount
+	private static func isUTF8ContinuationByte(_ byte: UInt8) -> Bool {
+		byte & 0xC0 == 0x80
 	}
 }
 

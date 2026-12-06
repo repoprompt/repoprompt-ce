@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI
