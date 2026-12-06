@@ -1,5 +1,4 @@
 import Foundation
-import JSONSchema
 import MCP
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
@@ -47,49 +46,7 @@ final class AppSettingsMCPService: Service {
     private func makeTools() -> [Tool] {
         [
             Tool(
-                name: Self.toolName,
-                description: """
-                Read/update allowlisted RepoPrompt app-wide preferences. Settings outside the allowlist are not exposed.
-
-                **Operations**: `list` (catalog), `get` (read), `set` (write one key), `options` (candidate values for keys with `options_available: true`).
-
-                **Selectors**: `get` accepts exactly one of `key`, `keys`, or `group`. `set` and `options` take one `key`.
-
-                **Groups**: `ui` · `prompt_packaging` · `models` · `context_builder` · `mcp` · `code_maps` · `file_system` · `agent_mode` · `notifications`
-
-                **Examples**:
-                - `{"op":"list","group":"ui"}`
-                - `{"op":"get","keys":["ui.appearance_mode","ui.show_tooltips"]}`
-                - `{"op":"get","group":"file_system"}`
-                - `{"op":"set","key":"models.planning_model","value":null}`
-                - `{"op":"set","key":"models.additional_oracle_models","value":["openai/gpt-5.2","anthropic/claude-opus-4-6"]}`
-                - `{"op":"set","key":"file_system.global_ignore_defaults","value":"**/node_modules/\\n"}`
-                - `{"op":"options","key":"models.planning_model","agent":"codexExec"}`
-
-                Invalid or out-of-range values are rejected with no partial apply. Model-raw settings accept custom identifiers beyond what `options` returns.
-                """,
-                inputSchema: .object(
-                    properties: [
-                        "op": .string(description: "Operation.", enum: ["list", "get", "set", "options"]),
-                        "group": .string(description: "Settings group.", enum: ["ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "notifications"]),
-                        "key": .string(description: "Allowlisted setting key (required for set/options)."),
-                        "keys": .array(description: "Multiple keys (get only).", items: .string()),
-                        "value": .anyOf([
-                            .boolean(), .integer(), .number(), .string(),
-                            .array(
-                                description: "Ordered Oracle roster additions (maximum four model identifiers).",
-                                items: .string(maxLength: OracleRosterContract.maximumModelIdentifierLength),
-                                maxItems: OracleRosterContract.maximumAdditionalCount
-                            ),
-                            .null
-                        ]),
-                        "agent": .string(description: "Filter options by CLI backend."),
-                        "limit": .integer(description: "Maximum options returned (1–200)."),
-                        "detailed": .boolean(description: "Include descriptions and model metadata.")
-                    ],
-                    required: ["op"]
-                ),
-                annotations: .repoPromptLocalPersistentSettings,
+                canonicalName: Self.toolName,
                 returnsValue: { [weak self] args in
                     guard let self else {
                         throw MCPError.internalError("App settings service unavailable")

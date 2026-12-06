@@ -1,7 +1,5 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptShared
@@ -20,151 +18,23 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
 
     func buildTools() -> [Tool] {
         [
-            agentSelfTool(),
-            selfNoopTool(),
-            shareThoughtsTool(),
-            setStatusTool(),
-            waitForNextInstructionTool()
+            runtime.canonicalTool(name: MCPWindowToolName.agentSelf, freshnessPolicy: .none) { [dependencies] _, args in
+                try await dependencies.executeAgentSelf(args)
+            },
+            runtime.canonicalTool(name: MCPWindowToolName.selfNoop, freshnessPolicy: .none) { [dependencies] invocation, args in
+                _ = try await dependencies.requireAgentModeConnection(invocation.context, MCPWindowToolName.selfNoop)
+                return try await dependencies.executeAgentSelf(args)
+            },
+            runtime.canonicalTool(name: MCPWindowToolName.shareThoughts, freshnessPolicy: .none) { [dependencies] invocation, args in
+                try await Self.executeShareThoughts(args: args, invocationContext: invocation.context, dependencies: dependencies)
+            },
+            runtime.canonicalTool(name: MCPWindowToolName.setStatus, freshnessPolicy: .none) { [dependencies] invocation, args in
+                try await Self.executeSetStatus(args: args, invocationContext: invocation.context, dependencies: dependencies)
+            },
+            runtime.canonicalTool(name: MCPWindowToolName.waitForNextInstruction, freshnessPolicy: .none) { [dependencies] invocation, args in
+                try await Self.executeWaitForNextInstruction(args: args, invocationContext: invocation.context, dependencies: dependencies)
+            }
         ]
-    }
-
-    private func selfNoopTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.selfNoop,
-            freshnessPolicy: .none,
-            description: AgentSelfNoopTool.definition.description,
-            inputSchema: .object(properties: [:])
-        ) { [dependencies] invocation, args in
-            _ = try await dependencies.requireAgentModeConnection(invocation.context, MCPWindowToolName.selfNoop)
-            return try await dependencies.executeAgentSelf(args)
-        }
-    }
-
-    private func agentSelfTool() -> Tool {
-        guard let definition = MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentSelf) else {
-            preconditionFailure("Missing canonical self_compact definition")
-        }
-        return runtime.tool(
-            name: MCPWindowToolName.agentSelf,
-            freshnessPolicy: .none,
-            description: definition.description,
-            annotations: .init(
-                readOnlyHint: false, destructiveHint: true,
-                idempotentHint: false, openWorldHint: true
-            ),
-            inputSchema: .object(
-                properties: [
-                    "op": .string(description: "Required operation: context or compact.", enum: ["context", "compact"]),
-                    "note": .string(description: "[compact] Required verbatim note: 10% of window tokens × 4 UTF-8 bytes; 65,536 if unknown."),
-                    "idempotency_key": .string(description: "[compact] Required identical-retry key, at most 200 UTF-8 bytes.")
-                ],
-                required: ["op"]
-            )
-        ) { [dependencies] _, args in
-            try await dependencies.executeAgentSelf(args)
-        }
-    }
-
-    private func shareThoughtsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.shareThoughts,
-            freshnessPolicy: .none,
-            description: """
-            Share real-time progress updates with the user.
-
-            **Critical**: This is the PRIMARY way to provide live feedback during operations.
-            Without this tool, users see nothing until you call `wait_for_next_user_instruction` -
-            they're left staring at a loading state wondering what's happening.
-
-            Use this tool PROACTIVELY to narrate your progress as you work:
-            - "Looking for authentication-related files..."
-            - "Found UserService.swift, reading to understand the pattern..."
-            - "Making changes to the login flow..."
-
-            **When to use (frequently!):**
-            - Exploring a codebase (searching, reading multiple files)
-            - Working through multi-step implementations
-            - Any task taking more than a few seconds
-            - Before and after significant operations
-
-            **Notes:**
-            - Messages appear with a "thinking" indicator
-            - Use the optional `title` parameter for categorization (e.g., "Searching", "Analyzing", "Planning")
-            """,
-            annotations: .repoPromptLocalEphemeralState,
-            inputSchema: .object(
-                properties: [
-                    "thoughts": .string(description: "Your thoughts or reasoning to share with the user."),
-                    "title": .string(description: "Optional short title for the thought (e.g., 'Analyzing', 'Planning').")
-                ],
-                required: ["thoughts"]
-            )
-        ) { [dependencies] invocation, args in
-            try await Self.executeShareThoughts(args: args, invocationContext: invocation.context, dependencies: dependencies)
-        }
-    }
-
-    private func setStatusTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.setStatus,
-            freshnessPolicy: .none,
-            description: """
-            Rename the current agent session/tab.
-
-            Use this tool near session start to set a helpful session title.
-            """,
-            annotations: .repoPromptLocalEphemeralState,
-            inputSchema: .object(
-                properties: [
-                    "session_name": .string(description: "Optional session/tab title to set for the active session tab.")
-                ],
-                required: []
-            )
-        ) { [dependencies] invocation, args in
-            try await Self.executeSetStatus(args: args, invocationContext: invocation.context, dependencies: dependencies)
-        }
-    }
-
-    private func waitForNextInstructionTool() -> Tool {
-        let defaultWaitSeconds = Int(MCPTimeoutPolicy.nextUserInstructionDefaultWaitSeconds)
-        return runtime.tool(
-            name: MCPWindowToolName.waitForNextInstruction,
-            freshnessPolicy: .none,
-            description: """
-            Complete your turn and receive the user's next message.
-
-            **CRITICAL - YOU MUST ALWAYS CALL THIS TOOL**
-            This is how you deliver your response to the user. Without calling this tool, the user sees NOTHING and the session hangs. You must call this after EVERY turn - whether you completed a task, answered a question, or just want to share information.
-
-            **How it works:**
-            - The `prompt` you provide IS your message to the user - make it your complete response
-            - After you call this, you receive the user's reply as your next turn (like a normal conversation)
-            - The wait defaults to \(defaultWaitSeconds) seconds and honors a caller-supplied `timeout_seconds`; a timeout returns `timed_out: true`
-            - Do NOT send a separate text response before calling this tool - the prompt IS your response
-
-            **Writing your response (the `prompt` parameter):**
-            - Be verbose and thorough - explain what you did, what you found, or what you're thinking
-            - Write naturally as if speaking to a colleague - no need to end with a question
-            - Include relevant details: files changed, code snippets, reasoning, observations
-            - Example: "I've refactored the authentication module to use JWT tokens. The changes include:\n\n1. **TokenManager.swift** - New class handling token generation and validation\n2. **AuthMiddleware.swift** - Updated to use TokenManager instead of session-based auth\n3. **UserController.swift** - Login endpoint now returns JWT in response body\n\nAll existing tests pass, and I added new tests for token expiration handling."
-            - DO NOT write terse responses like "Done." - be informative and helpful
-
-            **The user's response comes as your next turn:**
-            - After calling this tool, you'll receive the user's message as input to your next turn
-            - This is just like a normal conversation - no special handling needed
-            - You don't need to ask "what's next?" - just present your response naturally
-            """,
-            annotations: .repoPromptLocalEphemeralState,
-            inputSchema: .object(
-                properties: [
-                    "prompt": .string(description: "Your response to the user - what you want to say before waiting for their next instruction."),
-                    "timeout_seconds": .integer(description: "Optional wait timeout in seconds. Default \(defaultWaitSeconds).")
-                ],
-                required: []
-            )
-        ) { [dependencies] invocation, args in
-            try await Self.executeWaitForNextInstruction(args: args, invocationContext: invocation.context, dependencies: dependencies)
-        }
     }
 
     private static func executeShareThoughts(
