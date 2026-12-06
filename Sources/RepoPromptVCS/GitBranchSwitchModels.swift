@@ -151,3 +151,47 @@ package enum GitBranchSwitchError: LocalizedError, Equatable {
         }
     }
 }
+
+package enum GitBranchSwitchValidation {
+    package static func validateLocalBranchName(_ branchName: String) throws {
+        let trimmed = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == branchName,
+              !branchName.isEmpty,
+              !branchName.hasPrefix("-"),
+              !branchName.unicodeScalars.contains(where: { CharacterSet.newlines.contains($0) || CharacterSet.controlCharacters.contains($0) })
+        else {
+            throw GitBranchSwitchError.invalidBranchName(branchName)
+        }
+    }
+
+    package static func validateExpectedCheckout(
+        expectedBranch: String?,
+        expectedHead: String?,
+        actualBranch: String?,
+        actualHead: String
+    ) throws {
+        if let expectedBranch, expectedBranch != actualBranch {
+            throw GitBranchSwitchError.staleCheckout(
+                expectedBranch: expectedBranch,
+                actualBranch: actualBranch,
+                expectedHead: expectedHead,
+                actualHead: actualHead
+            )
+        }
+        if let expectedHead, expectedHead != actualHead {
+            throw GitBranchSwitchError.staleCheckout(
+                expectedBranch: expectedBranch,
+                actualBranch: actualBranch,
+                expectedHead: expectedHead,
+                actualHead: actualHead
+            )
+        }
+    }
+
+    package static func shouldFallbackFromGitSwitchError(_ stderr: String) -> Bool {
+        let lowercased = stderr.lowercased()
+        return lowercased.contains("'switch' is not a git command")
+            || lowercased.contains("unknown command 'switch'")
+            || lowercased.contains("unknown subcommand: switch")
+    }
+}
