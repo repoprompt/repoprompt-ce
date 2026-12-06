@@ -1,60 +1,20 @@
 # RepoPrompt CE concurrency patterns
 
-Use these as review prompts, not copy-paste prescriptions. Read current implementations and tests before reusing or changing them.
+Read the live implementation and tests before reusing or modifying any primitive.
 
-## Existing primitives
+## Existing primitives (`Sources/RepoPromptFoundation/Concurrency/`)
 
-`Sources/RepoPrompt/Infrastructure/Concurrency` contains:
+- `AsyncMutex` — cancellation-aware async mutual exclusion (`Tests/RepoPromptFoundationTests/`)
+- `AsyncScope` — awaited setup/cleanup lifetime management
+- `BoundedOrderedConcurrentMap` — bounded parallel mapping preserving result order
+- `TaskSemaphore` — actor-backed concurrency limiting
 
-- `AsyncMutex` for cancellation-aware async mutual exclusion;
-- `AsyncScope` for awaited setup/cleanup lifetime management;
-- `BoundedOrderedConcurrentMap` for bounded structured parallel mapping with ordered results;
-- `TaskSemaphore` for actor-backed concurrency limiting.
+Reuse a proven primitive when its contract matches; never introduce a duplicate synchronization authority.
 
-Prefer a proven existing primitive when its contract exactly matches the needed invariant. Do not introduce a second synchronization authority.
+## Repo-specific invariants
 
-## Task ownership
-
-For every escaping or unstructured task, identify:
-
-- creator and owner;
-- cancellation trigger;
-- completion observation;
-- priority and isolation inheritance;
-- captured object lifetime;
-- whether the task survives workspace/window/provider teardown.
-
-Use structured concurrency when the child lifetime belongs to the current operation. Keep detached tasks only when the isolation and lifetime break is intentional and documented.
-
-## Continuations and streams
-
-Audit:
-
-- synchronous callback completion during setup;
-- cancellation before and after registration;
-- duplicate callbacks;
-- teardown without callback;
-- buffering and backpressure;
-- checked continuation exactly-once completion;
-- stream termination and retained producer state.
-
-Do not block an executor waiting for async completion.
-
-## UI publication
-
-Compute off-main with immutable or `Sendable` snapshots, or with compiler-proven `sending`/region-isolated transfers that leave no concurrent aliases. Publish app-visible state at an explicit main-actor synchronization point, preferably coalesced when updates are frequent.
-
-Do not move a whole service onto `MainActor` merely because one callback updates UI.
-
-## Locks and queues
-
-Locks and serial queues can be valid for short synchronous state protection or imported APIs. Require:
-
-- one lock/queue authority for all mutable access;
-- no `await`, blocking async wait, or unknown/user callback in the critical section;
-- documented lock ordering if more than one lock is involved;
-- no accidental main-thread or cooperative-pool blocking.
-
-## Validation
-
-Use conductor-coordinated commands from the migration skill's `references/validation-matrix.md`. Favor gates, explicit continuations, controllable clocks, and observable state over sleeps or probabilistic stress alone.
+- **Task ownership:** For every escaping/unstructured task, identify creator, owner, cancellation trigger, completion observation, and teardown behavior (workspace/window/provider close). Prefer structured concurrency; document any intentional `Task.detached`.
+- **Continuations & streams:** Handle synchronous callback completion, pre/post-registration cancellation, duplicate callbacks, teardown without callback, backpressure, and exactly-once resumption. Never block cooperative executors.
+- **UI publication:** Compute off-main with immutable/`Sendable` snapshots or `sending` transfers; publish app-visible state at explicit `MainActor` sync points (coalesced when frequent). Do not move an entire headless/provider service onto `MainActor` just because one callback updates UI.
+- **Locks & serial queues:** Valid for short synchronous state or imported C/ObjC APIs when there is one authority, no `await`/unknown callback inside the critical section, documented lock order if multiple locks exist, and no main-thread or cooperative-pool blocking.
+- **Testing:** Verify with conductor-coordinated commands (`make dev-test MODULE=<Target>Tests`, `make dev-test FILTER=<Suite>`, `make dev-provider-test`). Use gates, continuations, or controllable clocks instead of arbitrary sleeps.
