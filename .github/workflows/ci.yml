@@ -199,6 +199,26 @@ jobs:
           fi
           python3 Scripts/ci_resolve_packages.py --root Packages/RepoPromptAgentProviders
 
+      # Restore main-seeded compiled intermediates for incremental PR builds only.
+      # Main pushes and merge groups always build clean and enforce full ratchets.
+      - name: Restore main-seeded root debug build cache (PR only)
+        id: root-build-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .build/arm64-apple-macosx/debug
+            .build/build.db
+            .build/debug.yaml
+          key: root-debug-build-v1-${{ steps.support-toolchain.outputs.key }}-${{ github.sha }}
+          restore-keys: |
+            root-debug-build-v1-${{ steps.support-toolchain.outputs.key }}-
+
+      - name: Restore SHA-256-verified source timestamps for incremental PR build
+        id: restore-incremental-mtimes
+        if: github.event_name == 'pull_request' && steps.root-build-cache.outputs.cache-matched-key != ''
+        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json
+
       - name: Verify macOS process supervision and platform tooling
         id: run-hosted-runner-and-admission-selftests
         run: make ci-macos-selftest
@@ -209,7 +229,14 @@ jobs:
 
       - name: Run Swift style lint
         id: run-swift-style-lint
-        run: make lint
+        env:
+          ADMISSION_RANGE: ${{ needs.candidate.outputs.range }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            ./Scripts/swift_style.sh lint --changed-range "$ADMISSION_RANGE"
+          else
+            make lint
+          fi
 
       - name: Run provider package tests
         id: run-provider-package-tests
@@ -219,8 +246,9 @@ jobs:
         id: build-root-test-bundles-with-import-and-type-check-gates
         shell: bash
         env:
-          # One measurement protocol and unchanged budget on PR, queue and main.
-          TYPECHECK_RATCHET_ENFORCE: "1"
+          # PRs use incremental builds when main's toolchain-pinned seed hits;
+          # main pushes, merge groups, and cold-cache PRs run clean-enforcing.
+          TYPECHECK_RATCHET_ENFORCE: ${{ (github.event_name == 'pull_request' && steps.root-build-cache.outputs.cache-matched-key != '') && '0' || '1' }}
         run: |
           set -uo pipefail
           set +e
@@ -351,6 +379,22 @@ jobs:
             Packages/RepoPromptAgentProviders/.build/repositories
           key: ${{ steps.rootbundles-cache.outputs.cache-primary-key }}
 
+      - name: Record source timestamps for root build cache seed (main only)
+        id: record-root-build-cache-mtimes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json
+
+      - name: Save root debug build cache (main only)
+        id: save-root-debug-build-cache-main-only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .build/arm64-apple-macosx/debug
+            .build/build.db
+            .build/debug.yaml
+          key: root-debug-build-v1-${{ steps.support-toolchain.outputs.key }}-${{ github.sha }}
+
       - name: Broadcast failed steps and recovery
         id: diagnostics
         if: always()
@@ -429,7 +473,7 @@ jobs:
       - name: Run root test shard without compiling
         id: run-root-test-shard-without-compiling
         timeout-minutes: 32
-        run: ./conductor ci-shard --shard-count 4 --shard-index ${{ matrix.shard }} --timeout 1800
+        run: ./conductor ci-shard --shard-count 4 --shard-index ${{ matrix.shard }} --jobs 3 --timeout 1800
 
       - name: Retain execution receipts and full shard logs
         id: retain-execution-receipts-and-full-shard-logs

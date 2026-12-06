@@ -1248,5 +1248,66 @@ class TestExecutionTests(unittest.TestCase):
         self.assertIn('2 of 3 suites failed', output.getvalue())
         self.assertEqual(output.getvalue().count('::endgroup::'), 3)
 
+    def test_parallel_shard_jobs_emit_verified_receipt_and_isolated_sandboxes(self) -> None:
+        import json
+        import threading
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_xctest = root / "fake-xctest"
+            fake_xctest.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "suite = sys.argv[2]\n"
+                "target, cls = suite.split('.', 1)\n"
+                "time.sleep(0.05)\n"
+                "print(f\"Test Suite 'Selected tests' started at 2026-12-06 00:00:00.000.\")\n"
+                "print(f\"Test Suite '{cls}' started at 2026-12-06 00:00:00.000.\")\n"
+                "print(f\"Test Case '-[{target}.{cls} testOne]' started.\")\n"
+                "print(f\"Test Case '-[{target}.{cls} testOne]' passed (0.010 seconds).\")\n"
+                "print(f\"Test Suite '{cls}' passed at 2026-12-06 00:00:00.010.\")\n"
+                "print(f\"\t Executed 1 test, with 0 failures (0 unexpected) in 0.010 (0.010) seconds\")\n"
+                "print(f\"Test Suite 'Selected tests' passed at 2026-12-06 00:00:00.010.\")\n"
+                "print(f\"\t Executed 1 test, with 0 failures (0 unexpected) in 0.010 (0.010) seconds\")\n",
+                encoding="utf-8",
+            )
+            fake_xctest.chmod(0o755)
+            bundle = root / "RepoPromptCEPackageTests.xctest"
+            bundle.mkdir()
+            selection = runner.BundleSelection(package_bundle=bundle, target_bundles={}, xctest_binary=(str(fake_xctest),))
+            suite_methods = {
+                "CoreTests.AlphaTests": ("CoreTests.AlphaTests/testOne",),
+                "CoreTests.BetaTests": ("CoreTests.BetaTests/testOne",),
+                "CoreTests.GammaTests": ("CoreTests.GammaTests/testOne",),
+            }
+            receipt = root / "results" / "shard-1.json"
+            output = io.StringIO()
+            status = runner.run_selected_suites(
+                tuple(suite_methods),
+                swift_binary="swift",
+                cwd=root,
+                bundle_selection=selection,
+                sandbox_root=root / "sandboxes",
+                output=output,
+                suite_methods=suite_methods,
+                receipt_path=receipt,
+                shard_count=1,
+                shard_index=1,
+                jobs=3,
+            )
+            self.assertEqual(status, 0, output.getvalue())
+            data = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(data["assigned"], sorted(m for ms in suite_methods.values() for m in ms))
+            self.assertEqual(data["executed"], data["assigned"])
+            self.assertEqual(data["skipped"], [])
+            combined_log = receipt.with_suffix(".log").read_text(encoding="utf-8")
+            for suite in suite_methods:
+                self.assertIn(suite, combined_log)
+            self.assertEqual(runner.parse_args(["--skip-build", "--jobs", "3"]).jobs, 3)
+            with self.assertRaises(SystemExit):
+                runner.parse_args(["--skip-build", "--jobs", "0"])
+            with self.assertRaises(SystemExit):
+                runner.parse_args(["--local", "--jobs", "2"])
+
 if __name__ == "__main__":
     unittest.main()

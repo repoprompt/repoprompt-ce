@@ -4,19 +4,21 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import codecs
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
-import math
 import selectors
 import signal
-import time
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TextIO
@@ -899,7 +901,18 @@ def suite_timeout_seconds(environment: Mapping[str, str]) -> float:
     return seconds
 
 
-def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]:
+def execute_logged(
+    command,
+    cwd,
+    environment,
+    log_path: Path,
+    *,
+    stream_output: bool = True,
+    install_sigterm: bool = True,
+    cancel_event: threading.Event | None = None,
+    active_processes: set[subprocess.Popen] | None = None,
+    active_lock: threading.Lock | None = None,
+) -> tuple[int, str]:
     """Capture output under a wall deadline, including silent/partial-line hangs.
 
     Each suite owns a process session. Timeout is a failing attempt (124), never a retry
@@ -916,7 +929,8 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
             chunks.append(text)
             log.write(text)
             log.flush()
-            print(text, end='', flush=True)
+            if stream_output:
+                print(text, end='', flush=True)
             pending_line += text
             while '\n' in pending_line:
                 line, pending_line = pending_line.split('\n', 1)
@@ -925,6 +939,8 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
 
         log.write('$ ' + ' '.join(command) + '\n')
         log.flush()
+        if cancel_event is not None and cancel_event.is_set():
+            return 143, ''
         try:
             process = subprocess.Popen(list(command), cwd=cwd, env=dict(environment),
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -932,6 +948,9 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
         except OSError as error:
             emit(str(error) + '\n')
             return 127, ''.join(chunks)
+        if active_processes is not None and active_lock is not None:
+            with active_lock:
+                active_processes.add(process)
         assert process.stdout is not None
         deadline = time.monotonic() + seconds
         timed_out = False
@@ -949,13 +968,17 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
             # SIGTERM's default action bypasses finally; unwind to kill the detached suite.
             raise SystemExit(128 + signum)
 
-        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        previous_sigterm = signal.getsignal(signal.SIGTERM) if install_sigterm else None
         try:
-            signal.signal(signal.SIGTERM, terminate_runner)
+            if install_sigterm:
+                signal.signal(signal.SIGTERM, terminate_runner)
             with process.stdout, selectors.DefaultSelector() as selector:
                 os.set_blocking(process.stdout.fileno(), False)
                 selector.register(process.stdout, selectors.EVENT_READ)
                 while selector.get_map() or process.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        stop_session()
+                        break
                     now = time.monotonic()
                     if now >= deadline:
                         if not timed_out:
@@ -990,11 +1013,20 @@ def execute_logged(command, cwd, environment, log_path: Path) -> tuple[int, str]
             return (124 if timed_out else status), ''.join(chunks)
         finally:
             try:
-                with process_session.defer_cancellation_during_cleanup():
+                cleanup_guard = (
+                    process_session.defer_cancellation_during_cleanup()
+                    if install_sigterm
+                    else contextlib.nullcontext()
+                )
+                with cleanup_guard:
                     stop_session()
                     process.wait(timeout=5)
             finally:
-                signal.signal(signal.SIGTERM, previous_sigterm)
+                if active_processes is not None and active_lock is not None:
+                    with active_lock:
+                        active_processes.discard(process)
+                if install_sigterm and previous_sigterm is not None:
+                    signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 def run_selected_suites(
@@ -1010,7 +1042,11 @@ def run_selected_suites(
     receipt_path: Path | None = None,
     shard_count: int = 1,
     shard_index: int = 1,
+    jobs: int = 1,
 ) -> int:
+    if jobs < 1:
+        print('::error::--jobs must be >= 1', file=output)
+        return 2
     executed = []
     skipped = []
     failures = []
@@ -1019,20 +1055,12 @@ def run_selected_suites(
         return 2
     if receipt_path is not None:
         receipt_path.unlink(missing_ok=True)  # Never reuse a receipt from an interrupted attempt.
-    for suite in suites:
-        command = command_for_suite(
-            suite,
-            swift_binary=swift_binary,
-            bundle_selection=bundle_selection,
-        )
-        environment = isolated_suite_environment(sandbox_root, suite)
+        receipt_path.with_suffix('.log').unlink(missing_ok=True)
+
+    def record_suite_result(suite: str, sandbox_dir: str, return_code: int, transcript: str | None) -> None:
         print(f"::group::{suite}", file=output, flush=True)
-        print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
-        if suite_methods is None:
-            return_code = executor(command, cwd, environment)
-        else:
-            environment['SWIFT_TESTING_ENABLED'] = '0'
-            return_code, transcript = execute_logged(command, cwd, environment, receipt_path.with_suffix('.log'))
+        print(f"sandbox={sandbox_dir}", file=output)
+        if suite_methods is not None and transcript is not None:
             try:
                 result = verify_execution(list(suite_methods[suite]), transcript, return_code)
             except ValueError as error:
@@ -1042,15 +1070,111 @@ def run_selected_suites(
                 executed.extend(result['executed'])
                 skipped.extend(result['skipped'])
         print("::endgroup::", file=output, flush=True)
+        if return_code != 0:
+            print(
+                f"::error::{suite} failed with exit status {return_code}",
+                file=output,
+                flush=True,
+            )
+            failures.append((suite, return_code))
 
-        if return_code == 0:
-            continue
-        print(
-            f"::error::{suite} failed with exit status {return_code}",
-            file=output,
-            flush=True,
+    if jobs == 1 or len(suites) <= 1:
+        for suite in suites:
+            command = command_for_suite(
+                suite,
+                swift_binary=swift_binary,
+                bundle_selection=bundle_selection,
+            )
+            environment = isolated_suite_environment(sandbox_root, suite)
+            if suite_methods is None:
+                print(f"::group::{suite}", file=output, flush=True)
+                print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
+                return_code = executor(command, cwd, environment)
+                print("::endgroup::", file=output, flush=True)
+                if return_code != 0:
+                    print(f"::error::{suite} failed with exit status {return_code}", file=output, flush=True)
+                    failures.append((suite, return_code))
+            else:
+                environment['SWIFT_TESTING_ENABLED'] = '0'
+                print(f"::group::{suite}", file=output, flush=True)
+                print(f"sandbox={environment['REPOPROMPT_TEST_SANDBOX_ROOT']}", file=output)
+                return_code, transcript = execute_logged(command, cwd, environment, receipt_path.with_suffix('.log'))
+                try:
+                    result = verify_execution(list(suite_methods[suite]), transcript, return_code)
+                except ValueError as error:
+                    print(f'::error::{suite}: {error}', file=output, flush=True)
+                    return_code = return_code or 1
+                else:
+                    executed.extend(result['executed'])
+                    skipped.extend(result['skipped'])
+                print("::endgroup::", file=output, flush=True)
+                if return_code != 0:
+                    print(f"::error::{suite} failed with exit status {return_code}", file=output, flush=True)
+                    failures.append((suite, return_code))
+    else:
+        # Schedule largest suites first (LPT) so slow integration suites start at t=0.
+        ordered = (
+            sorted(suites, key=lambda s: (-len(suite_methods[s]), s))
+            if suite_methods is not None
+            else list(suites)
         )
-        failures.append((suite, return_code))
+        cancel_event = threading.Event()
+        active_processes: set[subprocess.Popen] = set()
+        active_lock = threading.Lock()
+        in_main_thread = threading.current_thread() is threading.main_thread()
+        previous_sigterm = signal.getsignal(signal.SIGTERM) if in_main_thread else None
+
+        def handle_sigterm(signum, _frame):
+            cancel_event.set()
+            with active_lock:
+                procs = list(active_processes)
+            for proc in procs:
+                process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
+            raise SystemExit(128 + signum)
+
+        def run_one(suite: str) -> tuple[str, str, int, str | None, Path | None]:
+            command = command_for_suite(
+                suite,
+                swift_binary=swift_binary,
+                bundle_selection=bundle_selection,
+            )
+            environment = isolated_suite_environment(sandbox_root, suite)
+            sandbox_dir = environment['REPOPROMPT_TEST_SANDBOX_ROOT']
+            if suite_methods is None:
+                return suite, sandbox_dir, executor(command, cwd, environment), None, None
+            environment['SWIFT_TESTING_ENABLED'] = '0'
+            per_suite_log = Path(sandbox_dir) / 'suite.log'
+            return_code, transcript = execute_logged(
+                command, cwd, environment, per_suite_log,
+                stream_output=False, install_sigterm=False,
+                cancel_event=cancel_event,
+                active_processes=active_processes, active_lock=active_lock,
+            )
+            return suite, sandbox_dir, return_code, transcript, per_suite_log
+
+        if in_main_thread:
+            signal.signal(signal.SIGTERM, handle_sigterm)
+        try:
+            combined_log = receipt_path.with_suffix('.log') if receipt_path is not None else None
+            if combined_log is not None:
+                combined_log.parent.mkdir(parents=True, exist_ok=True)
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                futures = [pool.submit(run_one, suite) for suite in ordered]
+                for future in as_completed(futures):
+                    suite, sandbox_dir, return_code, transcript, per_suite_log = future.result()
+                    if combined_log is not None and per_suite_log is not None and per_suite_log.is_file():
+                        with combined_log.open('a', encoding='utf-8') as out_log:
+                            out_log.write(per_suite_log.read_text(encoding='utf-8', errors='replace'))
+                    record_suite_result(suite, sandbox_dir, return_code, transcript)
+        finally:
+            cancel_event.set()
+            with active_lock:
+                procs = list(active_processes)
+            for proc in procs:
+                with process_session.defer_cancellation_during_cleanup():
+                    process_session.terminate_session(proc, escalation=((signal.SIGKILL, 1),))
+            if in_main_thread and previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
     if failures:
         print(f'::error::Shard {shard_index}/{shard_count}: {len(failures)} of {len(suites)} suites failed; '
               'all assigned suites were attempted once, no success receipt was published',
@@ -1113,16 +1237,19 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--cwd", type=Path, default=None)
     parser.add_argument("--shard-count", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=1)
+    parser.add_argument("--jobs", type=int, default=1, help="Concurrent isolated suite workers per shard")
     parser.add_argument("--scratch-path", type=Path, help="Measurement builds: SwiftPM scratch path for --local")
     parser.add_argument(
         "--build-arg", dest="build_args", action="append", default=[],
         help="Measurement builds: extra SwiftPM build argument (use --build-arg=VALUE); requires --scratch-path",
     )
     args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be >= 1")
     if args.local and args.skip_build:
         parser.error("--local cannot be combined with --skip-build")
-    if args.local and (args.shard_count != 1 or args.shard_index != 1):
-        parser.error("--local cannot be combined with sharding")
+    if args.local and (args.shard_count != 1 or args.shard_index != 1 or args.jobs != 1):
+        parser.error("--local cannot be combined with sharding or --jobs")
     if not args.local and (args.test_filter or args.test_product or args.module):
         parser.error("--filter, --test-product, and --module require --local")
     if args.module and args.test_product:
@@ -1220,6 +1347,7 @@ def main(argv: Sequence[str]) -> int:
             suite_methods=suite_methods,
             receipt_path=(args.cwd or Path.cwd()) / f'.build/ci-test-results/shard-{args.shard_index}.json',
             shard_count=args.shard_count, shard_index=args.shard_index,
+            jobs=args.jobs,
         )
 
 
