@@ -6,6 +6,7 @@
 //
 
 import AppKit
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct WindowAccessor: NSViewRepresentable {

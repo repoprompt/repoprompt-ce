@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -116,28 +117,6 @@ extension GlobalSettingsStore {
         let clamped = min(max(0, minutes), 1440)
         defaults.set(clamped, forKey: HistoryMCPToolService.idleThresholdSettingsKey)
         objectWillChange.send()
-    }
-
-    func fontScaleBodySize() -> Double {
-        guard let rawValue = scalarPreferences.ui?.fontScaleBodySize,
-              let preset = FontScalePreset(rawValue: rawValue)
-        else {
-            return FontScalePreset.normal.rawValue
-        }
-        return preset.rawValue
-    }
-
-    func setFontScaleBodySize(_ rawValue: Double, commit: Bool = true) {
-        let normalized = FontScalePreset(rawValue: rawValue)?.rawValue ?? FontScalePreset.normal.rawValue
-        updateUIScalar(commit: commit) { settings in
-            settings.fontScaleBodySize = normalized
-        }
-    }
-
-    func reloadFontScaleBodySizeFromDisk() -> Double? {
-        reloadFontScaleBodySizeFromDisk { rawValue in
-            FontScalePreset(rawValue: rawValue)?.rawValue ?? FontScalePreset.normal.rawValue
-        }
     }
 
     func postFileSystemPreferencesDidChange(
