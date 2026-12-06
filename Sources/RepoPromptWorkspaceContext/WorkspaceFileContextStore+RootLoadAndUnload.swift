@@ -832,6 +832,9 @@ extension WorkspaceFileContextStore {
             await unloadRoot(id: root.id)
             throw error
         }
+        if let currentState = rootStatesByID[root.id], currentState.lifetimeID == state.lifetimeID {
+            _ = await ensureCatalogActorRegistration(for: currentState)
+        }
         unfinalizedLoadedRootIDs.remove(root.id)
         await settleRootLoadPresentation(completion: completion, waiterTracker: waiterTracker)
         if root.kind == .sessionWorktree,
@@ -1264,6 +1267,8 @@ extension WorkspaceFileContextStore {
             await searchDecodedContentCache.invalidate(rootID: entry.rootID)
             await interactiveReadCache.invalidate(rootID: entry.rootID)
             await tokenAccountingActor.invalidate(rootID: entry.rootID)
+            appliedCatalogSnapshotGenerationsByRootID.removeValue(forKey: entry.rootID)
+            await catalogActor.unregisterRoot(id: entry.rootID, expectedLifetimeID: entry.state.lifetimeID)
         }
         #if DEBUG
             let rootUnloadStartMS = restorePerfRecorder.timestampMSIfEnabled()

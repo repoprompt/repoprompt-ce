@@ -217,7 +217,12 @@ package actor WorkspaceFileContextStore {
     let fileSystemFactory: WorkspaceFileSystemServiceFactory
     let searchDecodedContentCache = WorkspaceSearchDecodedContentCache()
     let interactiveReadCache = WorkspaceInteractiveReadCache()
+    package let catalogActor: WorkspaceCatalogActor
     package let tokenAccountingActor: TokenAccountingActor
+    var appliedCatalogSnapshotGenerationsByRootID: [UUID: (lifetimeID: UUID, generation: UInt64)] = [:]
+    #if DEBUG
+        var rejectedStaleCatalogSnapshotCountForTesting = 0
+    #endif
     let searchContentSchedulerOwnerID = UUID()
     let interactiveReadSchedulerOwnerID = UUID()
     #if os(macOS)
@@ -515,6 +520,7 @@ package actor WorkspaceFileContextStore {
             ) async -> Void = { _ in },
             restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+            catalogActor: WorkspaceCatalogActor = WorkspaceCatalogActor(),
             tokenAccountingActor: TokenAccountingActor = TokenAccountingActor()
         ) {
             rootReusableSnapshotCoordinator = host.rootReusableSnapshotCoordinator
@@ -524,6 +530,7 @@ package actor WorkspaceFileContextStore {
             worktreeSeedGitService = host.worktreeSeedGitService
             fileSystemFactory = host.fileSystemFactory
             storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
+            self.catalogActor = catalogActor
             self.tokenAccountingActor = tokenAccountingActor
             self.debugNowNanoseconds = debugNowNanoseconds
             self.unloadTerminationPolicy = unloadTerminationPolicy
@@ -602,6 +609,7 @@ package actor WorkspaceFileContextStore {
             ) async -> Void = { _ in },
             restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
             perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+            catalogActor: WorkspaceCatalogActor = WorkspaceCatalogActor(),
             tokenAccountingActor: TokenAccountingActor = TokenAccountingActor()
         ) {
             rootReusableSnapshotCoordinator = host.rootReusableSnapshotCoordinator
@@ -611,6 +619,7 @@ package actor WorkspaceFileContextStore {
             worktreeSeedGitService = host.worktreeSeedGitService
             fileSystemFactory = host.fileSystemFactory
             storeBackedSearchLane = StoreBackedWorkspaceSearchLane(configuration: searchLaneConfiguration)
+            self.catalogActor = catalogActor
             self.tokenAccountingActor = tokenAccountingActor
             self.unloadTerminationPolicy = unloadTerminationPolicy
             self.startupFeatureFlags = startupFeatureFlags

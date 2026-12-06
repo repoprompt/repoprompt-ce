@@ -176,6 +176,7 @@ struct IsolatedCodemapTestEnvironment {
         coordinatorHooks: CodeMapArtifactBuildCoordinatorHooks = .none,
         bindingEnginePolicy: WorkspaceCodemapBindingEnginePolicy = .default,
         graphIndexBuildLaunchPolicy: WorkspaceFileContextStore.CodemapGraphIndexBuildLaunchPolicyForTesting = .disabled,
+        catalogActor: WorkspaceCatalogActor = WorkspaceCatalogActor(),
         tokenAccountingActor: TokenAccountingActor = TokenAccountingActor()
     ) throws -> Self {
         let gitClient = NonGitTestWorkspaceGitClient()
@@ -246,6 +247,7 @@ struct IsolatedCodemapTestEnvironment {
             codemapGitEligibilityProbe: .production(gitService: gitClient),
             nonGitCodeMapsEnabled: true,
             codemapGraphIndexBuildLaunchPolicyForTesting: graphIndexBuildLaunchPolicy,
+            catalogActor: catalogActor,
             tokenAccountingActor: tokenAccountingActor
         )
         return Self(store: store, runtime: runtime, runtimeRootURL: runtimeRootURL)

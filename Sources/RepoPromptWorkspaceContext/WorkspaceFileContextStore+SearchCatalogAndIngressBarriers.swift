@@ -1196,6 +1196,139 @@ extension WorkspaceFileContextStore {
         }
     #endif
 
+    @discardableResult
+    func ensureCatalogActorRegistration(for state: RootState) async -> CatalogSnapshot {
+        if let existing = await catalogActor.latestSnapshot(forRootID: state.root.id),
+           existing.rootLifetimeID == state.lifetimeID
+        {
+            if let current = rootStatesByID[state.root.id],
+               current.lifetimeID == state.lifetimeID,
+               appliedCatalogSnapshotGenerationsByRootID[state.root.id]?.lifetimeID != state.lifetimeID
+            {
+                appliedCatalogSnapshotGenerationsByRootID[state.root.id] = (
+                    lifetimeID: state.lifetimeID,
+                    generation: existing.generation
+                )
+            }
+            return existing
+        }
+        let configuration = await state.service.watcherConfigurationForRootRecovery()
+        let ignoreSettings = CatalogIgnoreSettings(
+            respectRepoIgnore: configuration.respectRepoIgnore,
+            respectCursorignore: configuration.respectCursorignore,
+            skipSymlinks: configuration.skipSymlinks,
+            enableHierarchicalIgnores: configuration.enableHierarchicalIgnores
+        )
+        let currentState = rootStatesByID[state.root.id].flatMap {
+            $0.lifetimeID == state.lifetimeID ? $0 : nil
+        } ?? state
+        let folderPaths = Set(
+            currentState.folderIDsByRelativePath.compactMap { relativePath, folderID -> String? in
+                isDiscoverableFolderID(folderID) ? relativePath : nil
+            }
+        )
+        let filePaths = Set(
+            currentState.fileIDsByRelativePath.compactMap { relativePath, fileID -> String? in
+                isDiscoverableFileID(fileID) ? relativePath : nil
+            }
+        )
+        let snapshot = await catalogActor.registerRoot(
+            root: currentState.root,
+            lifetimeID: currentState.lifetimeID,
+            service: currentState.service,
+            ignoreSettings: ignoreSettings,
+            folderPaths: folderPaths,
+            filePaths: filePaths
+        )
+        if let liveState = rootStatesByID[currentState.root.id],
+           liveState.lifetimeID == currentState.lifetimeID
+        {
+            let existingApplied = appliedCatalogSnapshotGenerationsByRootID[currentState.root.id]
+            if existingApplied?.lifetimeID != currentState.lifetimeID ||
+                (existingApplied?.generation ?? 0) < snapshot.generation
+            {
+                appliedCatalogSnapshotGenerationsByRootID[currentState.root.id] = (
+                    lifetimeID: currentState.lifetimeID,
+                    generation: snapshot.generation
+                )
+            }
+        }
+        return snapshot
+    }
+
+    /// Consumes an immutable `CatalogSnapshot` produced by `WorkspaceCatalogActor`.
+    /// Rejects snapshots whose root lifetime no longer matches or whose generation has been
+    /// superseded by a newer applied snapshot.
+    @discardableResult
+    package func consumeCatalogSnapshot(_ snapshot: CatalogSnapshot) async -> Bool {
+        guard let state = rootStatesByID[snapshot.rootID],
+              state.lifetimeID == snapshot.rootLifetimeID
+        else {
+            #if DEBUG
+                rejectedStaleCatalogSnapshotCountForTesting += 1
+            #endif
+            return false
+        }
+        if let applied = appliedCatalogSnapshotGenerationsByRootID[snapshot.rootID],
+           applied.lifetimeID == snapshot.rootLifetimeID,
+           snapshot.generation <= applied.generation
+        {
+            #if DEBUG
+                rejectedStaleCatalogSnapshotCountForTesting += 1
+            #endif
+            return false
+        }
+        appliedCatalogSnapshotGenerationsByRootID[snapshot.rootID] = (
+            lifetimeID: snapshot.rootLifetimeID,
+            generation: snapshot.generation
+        )
+        if snapshot.source != .ignoreSettingsRefresh,
+           !snapshot.deltas.isEmpty || snapshot.requiresFullResync
+        {
+            await handleObservedFileSystemDeltas(
+                snapshot.deltas,
+                root: state.root,
+                expectedLifetimeID: snapshot.rootLifetimeID,
+                requiresFullResync: snapshot.requiresFullResync
+            )
+        }
+        return true
+    }
+
+    /// Enqueues raw file-system deltas into `WorkspaceCatalogActor`'s trailing-edge debouncer.
+    @discardableResult
+    package func enqueueCatalogFileSystemEvents(
+        _ deltas: [FileSystemDelta],
+        forRootID rootID: UUID,
+        requiresFullResync: Bool = false
+    ) async -> UInt64? {
+        guard let state = rootStatesByID[rootID] else { return nil }
+        _ = await ensureCatalogActorRegistration(for: state)
+        guard let currentState = rootStatesByID[rootID],
+              currentState.lifetimeID == state.lifetimeID
+        else { return nil }
+        return await catalogActor.enqueueFileSystemEvents(
+            deltas,
+            forRootID: rootID,
+            expectedLifetimeID: currentState.lifetimeID,
+            requiresFullResync: requiresFullResync
+        )
+    }
+
+    /// Flushes any debounced FSEvents for a root and consumes the resulting `CatalogSnapshot`.
+    @discardableResult
+    package func flushDebouncedCatalogEvents(forRootID rootID: UUID) async -> CatalogSnapshot? {
+        guard let state = rootStatesByID[rootID] else { return nil }
+        let snapshot = await catalogActor.flushDebouncedEvents(
+            forRootID: rootID,
+            expectedLifetimeID: state.lifetimeID
+        )
+        if let snapshot {
+            _ = await consumeCatalogSnapshot(snapshot)
+        }
+        return snapshot
+    }
+
     package func refreshFileSystemSettings(
         rootID: UUID,
         respectRepoIgnore: Bool,
@@ -1204,12 +1337,23 @@ extension WorkspaceFileContextStore {
         enableHierarchicalIgnores: Bool
     ) async throws -> Bool {
         let state = try state(for: rootID)
-        try await state.service.updateRespectRepoIgnore(respectRepoIgnore)
-        try await state.service.updateRespectCursorignore(respectCursorignore)
-        await state.service.updateSkipSymlinks(skipSymlinks)
-        await state.service.updateEnableHierarchicalIgnores(enableHierarchicalIgnores)
-        try await state.service.refreshIgnoreRules()
-        return await state.service.takePendingIgnoreRulesChange() != nil
+        _ = await ensureCatalogActorRegistration(for: state)
+        let settings = CatalogIgnoreSettings(
+            respectRepoIgnore: respectRepoIgnore,
+            respectCursorignore: respectCursorignore,
+            skipSymlinks: skipSymlinks,
+            enableHierarchicalIgnores: enableHierarchicalIgnores
+        )
+        let result = try await catalogActor.refreshIgnoreSettings(
+            rootID: rootID,
+            expectedLifetimeID: state.lifetimeID,
+            settings: settings,
+            priority: .demand
+        )
+        if let snapshot = result.snapshot {
+            _ = await consumeCatalogSnapshot(snapshot)
+        }
+        return result.ignoreRulesChanged
     }
 
     @discardableResult
@@ -1233,7 +1377,6 @@ extension WorkspaceFileContextStore {
         guard let state = rootStatesByID[rootID] else {
             return LoadedRootCatalogReconciliation(succeeded: false, deltas: [])
         }
-        let root = state.root
         let folderPaths = Set(
             state.folderIDsByRelativePath.compactMap { relativePath, folderID -> String? in
                 isDiscoverableFolderID(folderID) ? relativePath : nil
@@ -1244,43 +1387,25 @@ extension WorkspaceFileContextStore {
             return LoadedRootCatalogReconciliation(succeeded: true, deltas: [])
         }
 
-        var remaining = folderPaths.sorted()
-        var deltas: [FileSystemDelta] = []
-        do {
-            while !remaining.isEmpty {
-                try Task.checkCancellation()
-                let result = try await state.service.scanFoldersInParallel(remaining)
-                guard !result.scannedFolders.isEmpty else {
-                    return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
-                }
-                guard let currentState = rootStatesByID[rootID],
-                      currentState.lifetimeID == state.lifetimeID,
-                      currentState.root.standardizedFullPath == root.standardizedFullPath
-                else {
-                    return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
-                }
-                // The service commits each batch to its visited inventory. Apply that batch to
-                // the store before scanning the next one so a later failure/retry cannot lose it.
-                if !result.deltas.isEmpty {
-                    await handleObservedFileSystemDeltas(result.deltas, root: root)
-                }
-                deltas.append(contentsOf: result.deltas)
-                remaining.removeAll { result.scannedFolders.contains($0) }
-                guard rootStatesByID[rootID]?.lifetimeID == state.lifetimeID else {
-                    return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
-                }
-            }
-        } catch {
-            return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
-        }
-        guard !Task.isCancelled,
-              let currentState = rootStatesByID[rootID],
-              currentState.lifetimeID == state.lifetimeID,
-              currentState.root.standardizedFullPath == root.standardizedFullPath
+        _ = await ensureCatalogActorRegistration(for: state)
+        guard let currentState = rootStatesByID[rootID],
+              currentState.lifetimeID == state.lifetimeID
         else {
-            return LoadedRootCatalogReconciliation(succeeded: false, deltas: deltas)
+            return LoadedRootCatalogReconciliation(succeeded: false, deltas: [])
         }
-        return LoadedRootCatalogReconciliation(succeeded: true, deltas: deltas)
+
+        let outcome = await catalogActor.reconcileRootWithDisk(
+            rootID: rootID,
+            expectedLifetimeID: currentState.lifetimeID,
+            folderPathsOverride: folderPaths,
+            priority: .demand
+        ) { [weak self] batchSnapshot in
+            _ = await self?.consumeCatalogSnapshot(batchSnapshot)
+        }
+        return LoadedRootCatalogReconciliation(
+            succeeded: outcome.succeeded,
+            deltas: outcome.deltas
+        )
     }
 
     func ensureIndexedFiles(paths: [String]) async -> [String] {
