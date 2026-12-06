@@ -1,9 +1,11 @@
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptVCS
@@ -254,9 +256,10 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             runtime.captureResources = { command in
                 guard let resources = originalCapture(command) else { return nil }
                 return .init(
-                    store: resources.store,
+                    store: resources.test_store,
                     fallbackWorkspacePath: resources.fallbackWorkspacePath,
                     declaredRepoPaths: resources.declaredRepoPaths,
+                    awaitRootReadiness: resources.awaitRootReadiness,
                     isCurrent: { resourcesCurrent && resources.isCurrent() }
                 )
             }
@@ -618,10 +621,11 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             _ = await MainActor.run { scopes.revoke(scopeID: scope.id) }
         }
         fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.git.sandbox.appendingPathComponent("session.json") }
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let admission = try command.writer.scope.worktrees.admit(command)
         do {
             try await SessionAdminWindowsWorktreeHost().transition(
-                [], command: XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID)),
-                isStillAuthorized: { scopes.hasLiveScope(grantedTo: grantee) }
+                [], admission: admission, isStillAuthorized: { scopes.hasLiveScope(grantedTo: grantee) }
             )
             XCTFail("Revoked scope must refuse publication")
         } catch let receipt as AgentSessionWorktreeRuntime.PartialTransition {
@@ -660,7 +664,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
                     // provider-facing prepend and accepted-send consumption used by the runner.
                     try await Task { @MainActor in
                         XCTAssertFalse(fixture.session.isChangingExecutionLocation)
-                        let text = fixture.viewModel.prependPendingHandoffIfNeeded("message", session: fixture.session)
+                        let text = fixture.viewModel.handoffRuntime.prependPendingHandoffIfNeeded("message", session: fixture.session)
                         _ = try await native.sendUserMessage(text)
                         fixture.session.pendingHandoff.clearAfterSend()
                     }.value
@@ -674,7 +678,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertEqual(fixture.session.worktreeBindings, original)
         XCTAssertNil(fixture.session.pendingHandoff.payload, "A delivered handoff must not be resurrected by an unrelated rollback")
         XCTAssertNil(saved?.pendingHandoffPayload, "Rollback must not force-save the already-delivered payload")
-        XCTAssertEqual(fixture.viewModel.prependPendingHandoffIfNeeded("next", session: fixture.session), "next")
+        XCTAssertEqual(fixture.viewModel.handoffRuntime.prependPendingHandoffIfNeeded("next", session: fixture.session), "next")
     }
 
     func testSameRootRefusalDoesNotRestageHandoffAfterConcurrentCancelRun() async throws {
@@ -712,7 +716,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertEqual(fixture.session.worktreeBindings, original)
         XCTAssertEqual(fixture.session.pendingHandoff.payload, "handoff P")
         XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend, "Rollback must not undo cancelRun's unstage")
-        XCTAssertEqual(fixture.viewModel.prependPendingHandoffIfNeeded("next", session: fixture.session), "handoff P\n\nnext")
+        XCTAssertEqual(fixture.viewModel.handoffRuntime.prependPendingHandoffIfNeeded("next", session: fixture.session), "handoff P\n\nnext")
     }
 
     func testRefusalDoesNotOverwriteNewerHandoffAfterTransitionStaging() async throws {
@@ -927,8 +931,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         let original = fixture.session.worktreeBindings
         let next = try makeNextBinding(fixture)
         var recorded = false
-        let scheduled = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-            [next], forSessionID: fixture.sessionID,
+        let scheduled = try await fixture.scheduleSelfWorktreeRelocation(
+            [next],
             originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID,
             beforeRecord: { recorded = true }
         )
@@ -956,23 +960,23 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             }
             if duringRecord {
                 do {
-                    _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-                        [next], forSessionID: fixture.sessionID,
+                    _ = try await fixture.scheduleSelfWorktreeRelocation(
+                        [next],
                         originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID,
                         beforeRecord: { replaceWriter() }
                     )
                     XCTFail("The old request cannot schedule on the reacquired writer")
                 } catch {}
             } else {
-                _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-                    [next], forSessionID: fixture.sessionID,
+                _ = try await fixture.scheduleSelfWorktreeRelocation(
+                    [next],
                     originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
                 )
                 await endTurn(fixture, turn, state: .completed)
                 replaceWriter()
                 let items = fixture.session.items.count
                 fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { _, _ in XCTFail("No successor continuation") }
-                fixture.viewModel.selfWorktreeRelocationTerminalSettled(
+                fixture.viewModel.runtimeSessionStore.worktrees.selfWorktreeRelocationTerminalSettled(
                     session: fixture.session, revision: revision(turn, state: .completed),
                     publication: .accepted(successorEpoch: nil), teardownSettled: { true }
                 )
@@ -990,8 +994,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             defer { fixture.git.cleanup() }
             let turn = try await liveSelfTurn(fixture)
             let next = try makeNextBinding(fixture)
-            _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-                [next], forSessionID: fixture.sessionID,
+            _ = try await fixture.scheduleSelfWorktreeRelocation(
+                [next],
                 originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
             )
             await endTurn(fixture, turn, state: .completed)
@@ -1008,7 +1012,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
                 throw SaveFailure.expected
             }
             fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { _, _ in XCTFail("No successor continuation") }
-            fixture.viewModel.selfWorktreeRelocationTerminalSettled(
+            fixture.viewModel.runtimeSessionStore.worktrees.selfWorktreeRelocationTerminalSettled(
                 session: fixture.session, revision: revision(turn, state: .completed),
                 publication: .accepted(successorEpoch: nil), teardownSettled: { true }
             )
@@ -1028,15 +1032,15 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         defer { fixture.git.cleanup() }
         let turn = try await liveSelfTurn(fixture)
         let original = fixture.session.worktreeBindings
-        _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-            [makeNextBinding(fixture)], forSessionID: fixture.sessionID,
+        _ = try await fixture.scheduleSelfWorktreeRelocation(
+            [makeNextBinding(fixture)],
             originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
         )
         await endTurn(fixture, turn, state: .completed)
         let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
         command.writer.scope.worktrees.captureResources = { _ in nil }
         fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { _, _ in XCTFail("No unavailable-workspace continuation") }
-        fixture.viewModel.selfWorktreeRelocationTerminalSettled(
+        fixture.viewModel.runtimeSessionStore.worktrees.selfWorktreeRelocationTerminalSettled(
             session: fixture.session, revision: revision(turn, state: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
@@ -1046,6 +1050,83 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertNil(fixture.session.pendingSelfWorktreeRelocation)
         XCTAssertEqual(fixture.session.worktreeBindings, original)
         XCTAssertTrue(fixture.session.items.contains { $0.kind == .system && $0.text.contains("workspace was unavailable") })
+    }
+
+    func testSelfRelocationAdmissionRefusalSettlesStopOrSupersessionBeforeUnavailable() async throws {
+        for stop in [true, false] {
+            let fixture = try await durableFixture()
+            defer { fixture.git.cleanup() }
+            let turn = try await liveSelfTurn(fixture)
+            let original = fixture.session.worktreeBindings
+            _ = try await fixture.scheduleSelfWorktreeRelocation(
+                [makeNextBinding(fixture)],
+                originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
+            )
+            await endTurn(fixture, turn, state: .completed)
+            let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+            let worktrees = command.writer.scope.worktrees
+            // Stop or writer supersession lands while admission is in flight and admission fails.
+            worktrees.captureResources = { _ in
+                if stop {
+                    fixture.session.stopState.invalidateQueuedDeliveries()
+                } else {
+                    fixture.viewModel.test_removeSession(tabID: fixture.session.tabID)
+                    fixture.viewModel.test_installLiveSession(fixture.session)
+                }
+                return nil
+            }
+            fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { _, _ in XCTFail("No continuation after a refused admission") }
+            let items = fixture.session.items.count
+            worktrees.selfWorktreeRelocationTerminalSettled(
+                session: fixture.session, revision: revision(turn, state: .completed),
+                publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+            )
+            await worktrees.waitForTransitions()
+            XCTAssertNil(fixture.session.pendingSelfWorktreeRelocation)
+            XCTAssertEqual(fixture.session.worktreeBindings, original)
+            XCTAssertFalse(fixture.session.items.contains { $0.text.contains("workspace was unavailable") })
+            if stop {
+                XCTAssertTrue(fixture.session.items.contains { $0.kind == .system && $0.text.contains("cancelled by Stop") })
+            } else {
+                XCTAssertEqual(fixture.session.items.count, items, "A superseded request settles silently")
+            }
+        }
+    }
+
+    func testExecutionLocationChangePropagatesAdmissionRefusalAndRechecksPresentation() async throws {
+        let fixture = try await durableFixture()
+        defer { fixture.git.cleanup() }
+        fixture.viewModel.test_setCurrentTabIDOverride(fixture.session.tabID)
+        let original = fixture.session.worktreeBindings
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        XCTAssertNil(command.writer.scope.executableHost?.workspaceActivation, "Durable fixture exercises the legacy fallback path")
+        let worktrees = command.writer.scope.worktrees
+        let capture = worktrees.captureResources
+        defer { worktrees.captureResources = capture }
+
+        worktrees.captureResources = { _ in nil }
+        do {
+            _ = try await fixture.viewModel.admitWorktreeTransition(forSessionID: fixture.sessionID)
+            XCTFail("An unavailable execution workspace must refuse admission")
+        } catch let AgentSessionWorktreeRuntime.TransitionError.unavailable(message) {
+            XCTAssertEqual(message, "The session's execution workspace is unavailable.")
+        }
+        var result = await fixture.viewModel.selectExecutionLocation(
+            .local, for: fixture.session.tabID, confirmedChange: .startedThreadRestart
+        )
+        XCTAssertEqual(result, .blocked("The session's execution workspace is unavailable."), "The admission refusal is not masked")
+
+        // The presented tab changes while admission is in flight: nothing is applied.
+        worktrees.captureResources = { command in
+            fixture.viewModel.test_setCurrentTabIDOverride(UUID())
+            return capture?(command)
+        }
+        result = await fixture.viewModel.selectExecutionLocation(
+            .local, for: fixture.session.tabID, confirmedChange: .startedThreadRestart
+        )
+        XCTAssertEqual(result, .blocked("This thread cannot change execution location right now."))
+        XCTAssertEqual(fixture.session.worktreeBindings, original)
+        XCTAssertFalse(fixture.session.isChangingExecutionLocation)
     }
 
     func testUITransitionCannotReleaseSuccessorLocationGateAfterRequiredSave() async throws {
@@ -1074,31 +1155,84 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertEqual(fixture.session.executionLocationChangeOwner, successorGate)
     }
 
+    func testSelfRelocationMissingRuntimeCapabilitiesRefusesBeforeEffects() async throws {
+        for missingLauncher in [true, false] {
+            let fixture = try await durableFixture()
+            defer { fixture.git.cleanup() }
+            let turn = try await liveSelfTurn(fixture)
+            let next = try makeNextBinding(fixture)
+            let previous = fixture.session.worktreeBindings
+            _ = try await fixture.scheduleSelfWorktreeRelocation(
+                [next],
+                originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
+            )
+            let links = fixture.viewModel.linkExecutionRuntime
+            let worktrees = try XCTUnwrap(links.scope).worktrees
+            if missingLauncher { worktrees.terminalContinuationLauncher = nil }
+            else { links.activeMCPToolProbe = nil }
+            await endTurn(fixture, turn, state: .completed)
+            worktrees.selfWorktreeRelocationTerminalSettled(
+                session: fixture.session, revision: revision(turn, state: .completed),
+                publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+            )
+            await worktrees.waitForTransitions()
+            XCTAssertNil(fixture.session.pendingSelfWorktreeRelocation)
+            XCTAssertEqual(fixture.session.worktreeBindings, previous)
+            XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
+            XCTAssertTrue(fixture.session.items.contains { $0.text.contains("was not applied because the runtime continuation or tool-drain capability was unavailable") })
+            let shutdowns = await turn.native.shutdownCount
+            XCTAssertEqual(shutdowns, 0, "Missing composition must refuse before provider retirement")
+        }
+    }
+
     func testSelfRelocationAppliesAtCompletedTerminalAndContinuesInNewLocation() async throws {
         let fixture = try await durableFixture()
         defer { fixture.git.cleanup() }
         let turn = try await liveSelfTurn(fixture)
         let next = try makeNextBinding(fixture)
-        _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-            [next], forSessionID: fixture.sessionID,
+        _ = try await fixture.scheduleSelfWorktreeRelocation(
+            [next],
             originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
         )
         fixture.viewModel.test_setAgentSessionSaver { _, _, _ in fixture.git.sandbox.appendingPathComponent("session.json") }
         let continued = expectation(description: "automatic continuation")
+        var releaseLauncher: CheckedContinuation<Void, Never>?
         var continuation: (bindings: [AgentSessionWorktreeBinding], handoffStaged: Bool, reserved: Bool, message: String)?
-        fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { session, message in
+        let worktrees = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.scope).worktrees
+        let continuationWriter = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID)).identity
+        worktrees.terminalContinuationLauncher = { command, message, options, outcome in
+            XCTAssertTrue(command.isCurrent)
+            XCTAssertEqual(command.identity, continuationWriter)
+            let session = command.writer.session
+            XCTAssertTrue(options.stopFence?.permitsStart(of: session) == true)
+            outcome.recordAccepted()
             continuation = (
                 session.worktreeBindings, session.pendingHandoff.payload != nil,
                 session.mcpFollowUpRunPending, message
             )
             continued.fulfill()
+            await withCheckedContinuation { releaseLauncher = $0 }
         }
         await endTurn(fixture, turn, state: .completed)
-        fixture.viewModel.selfWorktreeRelocationTerminalSettled(
+        worktrees.selfWorktreeRelocationTerminalSettled(
             session: fixture.session, revision: revision(turn, state: .completed),
             publication: .accepted(successorEpoch: nil), teardownSettled: { true }
         )
         await fulfillment(of: [continued], timeout: 10)
+        XCTAssertEqual(worktrees.pendingTransitions, 1, "The required worker remains owned through its suspended launcher")
+        let drainEntered = expectation(description: "relocation drain entered")
+        let drained = expectation(description: "relocation drained")
+        let waiter = Task { @MainActor in
+            drainEntered.fulfill()
+            await worktrees.waitForTransitions()
+            drained.fulfill()
+        }
+        await fulfillment(of: [drainEntered], timeout: 10)
+        XCTAssertEqual(worktrees.pendingTransitions, 1)
+        releaseLauncher?.resume()
+        await fulfillment(of: [drained], timeout: 10)
+        await waiter.value
+        XCTAssertEqual(worktrees.pendingTransitions, 0)
         let started = try XCTUnwrap(continuation)
         XCTAssertEqual(started.bindings, [next], "The continuation starts only after the binding is published")
         XCTAssertTrue(started.handoffStaged, "The fresh provider in the new cwd receives the conversation handoff")
@@ -1130,15 +1264,15 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             defer { fixture.git.cleanup() }
             let turn = try await liveSelfTurn(fixture)
             let original = fixture.session.worktreeBindings
-            _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-                [makeNextBinding(fixture)], forSessionID: fixture.sessionID,
+            _ = try await fixture.scheduleSelfWorktreeRelocation(
+                [makeNextBinding(fixture)],
                 originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
             )
             fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { _, _ in
                 XCTFail("A dropped switch must not start a continuation (\(state))")
             }
             await endTurn(fixture, turn, state: state)
-            fixture.viewModel.selfWorktreeRelocationTerminalSettled(
+            fixture.viewModel.runtimeSessionStore.worktrees.selfWorktreeRelocationTerminalSettled(
                 session: fixture.session, revision: revision(turn, state: state, successor: successor),
                 publication: .accepted(successorEpoch: nil), teardownSettled: { true }
             )
@@ -1157,8 +1291,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             defer { fixture.git.cleanup() }
             let turn = try await liveSelfTurn(fixture)
             let original = fixture.session.worktreeBindings
-            _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-                [makeNextBinding(fixture)], forSessionID: fixture.sessionID,
+            _ = try await fixture.scheduleSelfWorktreeRelocation(
+                [makeNextBinding(fixture)],
                 originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
             )
             fixture.viewModel.test_selfWorktreeRelocationContinuationStarter = { _, _ in
@@ -1168,7 +1302,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             // Before: Stop lands while the barrier awaits publication. After: the apply task has
             // not run yet. Either way the fence captured at scheduling withdraws the switch.
             if stopBeforeHook { fixture.session.stopState.invalidateQueuedDeliveries() }
-            fixture.viewModel.selfWorktreeRelocationTerminalSettled(
+            fixture.viewModel.runtimeSessionStore.worktrees.selfWorktreeRelocationTerminalSettled(
                 session: fixture.session, revision: revision(turn, state: .completed),
                 publication: .accepted(successorEpoch: nil), teardownSettled: { true }
             )
@@ -1188,14 +1322,14 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         let fixture = try await durableFixture()
         defer { fixture.git.cleanup() }
         let turn = try await liveSelfTurn(fixture)
-        let staleAttempt = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-            [makeNextBinding(fixture)], forSessionID: fixture.sessionID,
+        let staleAttempt = try await fixture.scheduleSelfWorktreeRelocation(
+            [makeNextBinding(fixture)],
             originRunID: turn.runID, originRunAttemptID: UUID()
         )
         XCTAssertNil(staleAttempt, "Only the exact live origin attempt may defer; others keep the active-run rejection")
         let visualOnly = Self.copyBinding(fixture.session.worktreeBindings[0], visualLabel: "Presentation only")
-        let presentation = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-            [visualOnly], forSessionID: fixture.sessionID,
+        let presentation = try await fixture.scheduleSelfWorktreeRelocation(
+            [visualOnly],
             originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
         )
         XCTAssertNil(presentation, "Presentation-only changes apply immediately through the ordinary transition")
@@ -1212,8 +1346,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         let turn = try await liveSelfTurn(fixture)
         let next = try makeNextBinding(fixture)
         let movedA = [next, rootB]
-        let first = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-            movedA, forSessionID: fixture.sessionID,
+        let first = try await fixture.scheduleSelfWorktreeRelocation(
+            movedA,
             originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID
         )
         let pending = try XCTUnwrap(first)
@@ -1227,8 +1361,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         for (label, desired) in followUps {
             var committed = false
             do {
-                _ = try await fixture.viewModel.scheduleSelfWorktreeRelocation(
-                    desired, forSessionID: fixture.sessionID,
+                _ = try await fixture.scheduleSelfWorktreeRelocation(
+                    desired,
                     originRunID: turn.runID, originRunAttemptID: turn.ownership.attemptID,
                     beforeRecord: { committed = true }
                 )
@@ -1242,11 +1376,11 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         }
 
         // The provider's no-op and presentation-only paths use the same owner guard before committing.
-        XCTAssertThrowsError(try fixture.viewModel.requireNoPendingSelfWorktreeRelocation(
-            forSessionID: fixture.sessionID, originRunAttemptID: turn.ownership.attemptID
+        XCTAssertThrowsError(try AgentSessionWorktreeRuntime.requireNoPendingSelfWorktreeRelocation(
+            in: fixture.session, originRunAttemptID: turn.ownership.attemptID
         ))
-        XCTAssertNoThrow(try fixture.viewModel.requireNoPendingSelfWorktreeRelocation(
-            forSessionID: fixture.sessionID, originRunAttemptID: UUID()
+        XCTAssertNoThrow(try AgentSessionWorktreeRuntime.requireNoPendingSelfWorktreeRelocation(
+            in: fixture.session, originRunAttemptID: UUID()
         ), "Only the turn that scheduled the switch is limited")
         XCTAssertEqual(fixture.session.pendingSelfWorktreeRelocation?.desiredBindings, movedA)
         XCTAssertEqual(fixture.session.worktreeBindings, [rootA, rootB], "Nothing applies before the turn ends")
@@ -1519,6 +1653,64 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         XCTAssertFalse(fresh.worktreeBindingTransitionInProgress)
     }
 
+    func testInitialWorktreePreparationUsesOriginalCreationCommandAcrossResourceValidation() async throws {
+        let fixture = try await durableFixture()
+        defer { fixture.git.cleanup() }
+        let source = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+        let scope = source.writer.scope
+        let binding = try XCTUnwrap(fixture.session.worktreeBindings.first)
+        let listed = try await VCSService.shared.listGitWorktrees(at: URL(fileURLWithPath: binding.logicalRootPath))
+        let selected = try XCTUnwrap(listed.first { $0.worktreeID == binding.worktreeID })
+        let choice = AgentModeViewModel.InitialStartLocation.existingWorktree(.init(
+            repositoryID: selected.repository.repositoryID, repoKey: selected.repository.repoKey,
+            worktreeID: selected.worktreeID, path: selected.path, name: selected.name,
+            branch: selected.branch, head: selected.head, isDetached: selected.isDetached,
+            label: "Existing checkout", colorHex: nil, isLocked: selected.isLocked,
+            lockReason: selected.lockReason, isPrunable: selected.isPrunable, prunableReason: selected.prunableReason
+        ))
+        for replaceWriter in [false, true] {
+            let fresh = scope.makeSession(tabID: UUID())
+            let allocation = AgentSessionCreationClaim(workspaceID: source.identity.workspaceID)
+            fresh.installPersistentSessionBinding(.init(tabID: fresh.tabID, sessionID: allocation.sessionID, workspaceID: allocation.workspaceID))
+            let creation = try XCTUnwrap(fresh.acceptFreshCreation(allocation, workspaceID: allocation.workspaceID))
+            fresh.isPreparingInitialWorktree = true
+            var sessions = scope.sessions
+            sessions[fresh.tabID] = fresh
+            scope.replaceSessions(sessions)
+            let command = try scope.admit(session: fresh, requirement: .creation(creation))
+            let admission = try scope.worktrees.admit(command)
+            var validations = 0
+            do {
+                try await scope.worktrees.prepareInitialExecutionLocation(
+                    choice, admission: admission, sessionName: "Fresh runtime thread", operationIsCurrent: { true },
+                    revalidateResources: {
+                        validations += 1
+                        if replaceWriter, validations == 1 {
+                            var sessions = scope.sessions
+                            sessions.removeValue(forKey: fresh.tabID)
+                            scope.replaceSessions(sessions)
+                            sessions[fresh.tabID] = fresh
+                            scope.replaceSessions(sessions)
+                        }
+                    }
+                )
+                XCTAssertFalse(replaceWriter)
+                XCTAssertEqual(fresh.worktreeBindings.first?.worktreeID, selected.worktreeID)
+                XCTAssertFalse(fresh.pendingHandoff.hasPayload, "An empty initial thread has no provider history to recover")
+                XCTAssertTrue(command.isCurrent)
+            } catch {
+                XCTAssertTrue(replaceWriter, "Current creation must reach the actual transition: \(error)")
+                XCTAssertTrue(fresh.worktreeBindings.isEmpty)
+                XCTAssertFalse(command.isCurrent)
+            }
+            XCTAssertGreaterThan(validations, 0)
+            XCTAssertTrue(fresh.creationHandleIsCurrent(creation), "Binding effects do not acknowledge the configured first save")
+            XCTAssertFalse(fresh.permitsBoundOperationAndSave)
+            XCTAssertFalse(fresh.worktreeBindingTransitionInProgress)
+            fresh.isPreparingInitialWorktree = false
+        }
+    }
+
     func testMergePreviewAndApplyAcknowledgeActualOriginSaves() async throws {
         let fixture = try await durableFixture()
         defer { fixture.git.cleanup() }
@@ -1750,7 +1942,12 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
     }
 
     func testAcceptedReviewFailureBeforeIntentRestoresActionablePreview() async throws {
-        let fixture = try await durableFixture()
+        let gitParent: URL? = if ProcessInfo.processInfo.environment["REPOPROMPT_TEST_SANDBOX_ROOT"] != nil {
+            try WorkspaceTestProcessSandbox.validate().appendingPathComponent("tmp", isDirectory: true)
+        } else {
+            nil
+        }
+        let fixture = try await durableFixture(gitParentDirectory: gitParent)
         defer { fixture.git.cleanup() }
         let dataService = AgentSessionDataService()
         await dataService.test_setWorkspaceRootOverride(fixture.git.sandbox.appendingPathComponent("sessions"))
@@ -1773,14 +1970,19 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
                 }
             })
         }
-        try await AsyncTestWait.waitUntil("merge review shown") { fixture.session.pendingWorktreeMergeReview != nil }
-        let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
-        XCTAssertTrue(try XCTUnwrap(command.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(command: command, reviewID: review.id, decision: .accept))
-        do { _ = try await applying.value
+        do {
+            try await AsyncTestWait.waitUntil("merge review shown") { fixture.session.pendingWorktreeMergeReview != nil }
+            let review = try XCTUnwrap(fixture.session.pendingWorktreeMergeReview)
+            XCTAssertTrue(try XCTUnwrap(command.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(command: command, reviewID: review.id, decision: .accept))
+            _ = try await applying.value
             XCTFail("Revoked final intent fence must refuse Git")
         } catch let partial as AgentSessionWorktreeRuntime.PartialMerge {
             XCTAssertFalse(partial.physicalAttemptAdmitted)
             XCTAssertTrue(partial.requiredSaveAcknowledged)
+        } catch {
+            applying.cancel()
+            _ = await applying.result
+            throw error
         }
         XCTAssertEqual(afterAcceptanceChecks, 2)
         XCTAssertEqual(fixture.session.worktreeMergeOperations.first?.status, .previewed)
@@ -1829,10 +2031,22 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         let viewModel: AgentModeViewModel
         let session: AgentModeViewModel.TabSession
         let sessionID: UUID
+
+        @MainActor
+        func scheduleSelfWorktreeRelocation(
+            _ bindings: [AgentSessionWorktreeBinding], originRunID: UUID,
+            originRunAttemptID: UUID, beforeRecord: @MainActor () async throws -> Void = {}
+        ) async throws -> AgentSelfWorktreeRelocation? {
+            let admission = try await viewModel.admitWorktreeTransition(forSessionID: sessionID)
+            return try await admission.command.writer.scope.worktrees.scheduleSelfWorktreeRelocation(
+                bindings, admission: admission, originRunID: originRunID,
+                originRunAttemptID: originRunAttemptID, beforeRecord: beforeRecord
+            )
+        }
     }
 
-    private func durableFixture(windowID: Int = -991) async throws -> DurableFixture {
-        let git = try ReviewGitRepositoryFixture(name: "DurableWorktreeSwitch")
+    private func durableFixture(windowID: Int = -991, gitParentDirectory: URL? = nil) async throws -> DurableFixture {
+        let git = try ReviewGitRepositoryFixture(name: "DurableWorktreeSwitch", parentDirectory: gitParentDirectory)
         let logical = try git.makeRepository(named: "logical", files: ["README.md": "fixture\n"])
         let physical = git.sandbox.appendingPathComponent("physical")
         try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
@@ -1850,15 +2064,18 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         let manager = WorkspaceManagerViewModel(
             fileManager: files, promptViewModel: prompt, performInitialWorkspaceActivation: false
         )
-        let (viewModel, session, sessionID) = fixture(workspacePath: logical.path, windowID: windowID, scoped: false)
+        let (viewModel, session, sessionID) = fixture(
+            workspacePath: logical.path, windowID: windowID, scoped: false, prompt: prompt, manager: manager
+        )
         let workspace = WorkspaceModel(
             name: "Worktree switch", repoPaths: [logical.path], ephemeralFlag: true,
             composeTabs: [ComposeTabState(id: session.tabID, activeAgentSessionID: sessionID)], activeComposeTabID: session.tabID
         )
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace
-        viewModel.workspaceManager = manager
-        viewModel.promptManager = prompt
+        XCTAssertTrue(viewModel.workspaceManager === manager)
+        XCTAssertTrue(viewModel.promptManager === prompt)
+        XCTAssertEqual(viewModel.managedInputEnvironment().workspaceID, workspace.id)
         // The durable fixture owns an exact workspace carrier, not an unscoped test-only binding.
         // Exercise the production qualification CAS before granting restored-payload readiness.
         XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(
@@ -1883,6 +2100,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         let materializer = WorkspaceRootBindingProjectionMaterializer(store: prompt.workspaceFileContextStore)
         let preparation = try await materializer.prepare(sessionID: sessionID, bindings: session.worktreeBindings)
         _ = try await materializer.commit(preparation)
+        // This fixture explicitly owns an empty MCP execution set.
+        viewModel.linkExecutionRuntime.activeMCPToolProbe = { _ in false }
         return DurableFixture(git: git, prompt: prompt, manager: manager, viewModel: viewModel, session: session, sessionID: sessionID)
     }
 
@@ -1918,7 +2137,10 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
         }
     }
 
-    private func fixture(workspacePath: String = "/tmp/logical-worktree-admission", windowID: Int = -991, scoped: Bool = true) -> (AgentModeViewModel, AgentModeViewModel.TabSession, UUID) {
+    private func fixture(
+        workspacePath: String = "/tmp/logical-worktree-admission", windowID: Int = -991, scoped: Bool = true,
+        prompt: PromptViewModel? = nil, manager: WorkspaceManagerViewModel? = nil
+    ) -> (AgentModeViewModel, AgentModeViewModel.TabSession, UUID) {
         let viewModel = AgentModeViewModel(
             testWindowID: windowID,
             testWorkspacePath: workspacePath,
@@ -1926,7 +2148,8 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
                 preconditionFailure("Admission tests must not start a provider")
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
+            mcpServerEnabler: { true },
+            testPromptManager: prompt, testWorkspaceManager: manager
         )
         let session = AgentModeViewModel.TabSession(tabID: UUID())
         let sessionID = UUID()
@@ -1941,7 +2164,7 @@ final class AgentWorktreeBindingAdmissionTests: XCTestCase {
             // These unit cases stop before materialization. Only resources are substituted;
             // canonical claim/restoration admission and production provider probes remain real.
             writer.scope.worktrees.captureResources = { _ in
-                .init(store: nil, fallbackWorkspacePath: workspacePath, declaredRepoPaths: [], isCurrent: { true })
+                .init(store: nil, fallbackWorkspacePath: workspacePath, declaredRepoPaths: [], awaitRootReadiness: {}, isCurrent: { true })
             }
         }
         session.worktreeBindings = [.init(
@@ -2049,3 +2272,949 @@ private actor WorktreeTeardownNativeController: NativeAgentRuntimeControlling {
 
     func respondToPermissionRequest(id _: String, decision _: AgentApprovalDecision) async {}
 }
+
+#if DEBUG
+    /// Canonical visible hosts own a workspace activation; worktree transitions, merges, initial
+    /// location preparation, and self-relocation must borrow it instead of the legacy presenter adapter.
+    @MainActor
+    final class AgentWorktreeCanonicalAdmissionTests: XCTestCase {
+        func testCanonicalHostAdmitsTransitionsAndExecutionLocationWithoutLegacyPresenterAdapter() async throws {
+            try await withCanonicalSession(legacyAdapter: .sabotaged) { fixture in
+                let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                XCTAssertThrowsError(try fixture.worktrees.admit(command), "The sabotaged legacy adapter must refuse")
+                fixture.legacyCaptures = 0
+
+                let admission = try await fixture.viewModel.admitWorktreeTransition(forSessionID: fixture.sessionID)
+                XCTAssertTrue(admission.isCurrent)
+                XCTAssertTrue(admission.session === fixture.session)
+                XCTAssertEqual(admission.command.identity, command.identity)
+                XCTAssertNotNil(admission.resources.validatePlacement, "Canonical admission revalidates its own placement")
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+
+                // Exercise initial execution location preparation through submitUserTurnCreatingSessionIfNeeded:
+                // the fixture root is non-git, so canonical admission succeeds and reaches Git repo resolution.
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.session.tabID)
+                fixture.driver.window.apiSettingsViewModel.isClaudeCodeConnected = true
+                fixture.session.selectedAgent = .claudeCode
+                fixture.viewModel.selectInitialStartLocation(.newWorktree, for: fixture.session.tabID)
+                let initialResult = await fixture.viewModel.submitUserTurnCreatingSessionIfNeeded(text: "Start in worktree")
+                guard case let .blocked(initialMessage) = initialResult else {
+                    return XCTFail("Expected non-git workspace refusal after canonical admission, got \(initialResult)")
+                }
+                XCTAssertTrue(
+                    initialMessage.contains("Git-backed"),
+                    "Expected Git-backed workspace check after canonical admission, got: \(initialMessage)"
+                )
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+
+                // Started-thread selectExecutionLocation must also admit through canonical activation.
+                fixture.session.appendItem(.user("started", sequenceIndex: fixture.session.nextSequenceIndex))
+                let selectResult = await fixture.viewModel.selectExecutionLocation(.local, for: fixture.session.tabID)
+                XCTAssertEqual(selectResult, .unchanged)
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testCanonicalHostMergeOperationsAdmitWithoutLegacyPresenterAdapter() async throws {
+            try await withCanonicalSession(legacyAdapter: .sabotaged) { fixture in
+                do {
+                    _ = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+                    XCTFail("An unbound session has no merge source")
+                } catch WorktreeMergeSourceBindingResolver.ResolverError.noBindings {
+                    // Admission succeeded through the canonical activation; refusal is missing source binding.
+                }
+                let missingOp = "op-missing"
+                for op in [
+                    { _ = try await fixture.viewModel.applyConfirmedWorktreeMerge(sessionID: fixture.sessionID, operationID: missingOp) },
+                    { _ = try await fixture.viewModel.requestWorktreeMergeReviewAndApply(sessionID: fixture.sessionID, operationID: missingOp) },
+                    { _ = try await fixture.viewModel.continueWorktreeMerge(sessionID: fixture.sessionID, operationID: missingOp) },
+                    { _ = try await fixture.viewModel.abortWorktreeMerge(sessionID: fixture.sessionID, operationID: missingOp) }
+                ] as [@MainActor () async throws -> Void] {
+                    do {
+                        try await op()
+                        XCTFail("Unknown operation_id must fail after canonical merge admission")
+                    } catch let error as MCPError {
+                        XCTAssertTrue(error.localizedDescription.contains("Unknown worktree merge operation_id"), "Unexpected error: \(error)")
+                    }
+                }
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testCanonicalSelfRelocationAdmitsThroughActivationAndContinues() async throws {
+            try await withCanonicalSession(legacyAdapter: .sabotaged) { fixture in
+                let session = fixture.session
+                let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                let links = try XCTUnwrap(command.writer.scope.linkExecution)
+                let previousProbe = links.activeMCPToolProbe
+                let previousLauncher = fixture.worktrees.terminalContinuationLauncher
+                defer {
+                    links.activeMCPToolProbe = previousProbe
+                    fixture.worktrees.terminalContinuationLauncher = previousLauncher
+                }
+                if links.activeMCPToolProbe == nil { links.activeMCPToolProbe = { _ in false } }
+                var launched: AgentSessionRuntimeStore.WriterIdentity?
+                fixture.worktrees.terminalContinuationLauncher = { command, _, _, outcome in
+                    launched = command.identity
+                    outcome.recordAccepted()
+                }
+                let pending = Self.beginCompletedSelfRelocation(session: session, writer: command.identity)
+                fixture.worktrees.selfWorktreeRelocationTerminalSettled(
+                    session: session, revision: pending.revision,
+                    publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+                )
+                await fixture.worktrees.waitForTransitions()
+                XCTAssertNil(session.pendingSelfWorktreeRelocation)
+                XCTAssertEqual(launched, command.identity, "The continuation runs on the original writer")
+                XCTAssertFalse(session.items.contains { $0.text.contains("workspace was unavailable") })
+                XCTAssertTrue(session.items.contains { $0.kind == .system && $0.text.contains("Continuing automatically") })
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testInvalidCanonicalActivationFailsClosedWithoutLegacyFallback() async throws {
+            try await withCanonicalSession(legacyAdapter: .permissive) { fixture in
+                let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                // Retarget the canonical carrier away from this session without refreshing the
+                // presenter: the permissive legacy adapter would still admit, canonical must not.
+                try await fixture.retargetCanonicalCarrier(to: UUID())
+                XCTAssertTrue(command.isCurrent)
+                _ = try fixture.worktrees.admit(command)
+                XCTAssertEqual(fixture.legacyCaptures, 1, "Confirm the permissive legacy adapter would admit")
+                fixture.legacyCaptures = 0
+
+                do {
+                    _ = try await fixture.viewModel.admitWorktreeTransition(forSessionID: fixture.sessionID)
+                    XCTFail("A canonical activation that no longer carries the session must refuse")
+                } catch let failure as AgentHostWorkspaceResources.Failure {
+                    XCTAssertEqual(failure, .contextUnavailable, "The canonical refusal is propagated, not masked")
+                }
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+
+                do {
+                    _ = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+                    XCTFail("Merge admission must fail closed on the canonical activation")
+                } catch let failure as AgentHostWorkspaceResources.Failure {
+                    XCTAssertEqual(failure, .contextUnavailable)
+                }
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+
+                // Initial execution location preparation must propagate the canonical refusal rather
+                // than collapsing it into staleComposerSubmitTargetMessage or using legacy fallback.
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.session.tabID)
+                fixture.driver.window.apiSettingsViewModel.isClaudeCodeConnected = true
+                fixture.session.selectedAgent = .claudeCode
+                fixture.viewModel.selectInitialStartLocation(.newWorktree, for: fixture.session.tabID)
+                let initialResult = await fixture.viewModel.submitUserTurnCreatingSessionIfNeeded(text: "Start in worktree")
+                guard case let .blocked(initialMessage) = initialResult else {
+                    return XCTFail("Expected canonical refusal, got \(initialResult)")
+                }
+                XCTAssertNotEqual(initialMessage, AgentModeViewModel.staleComposerSubmitTargetMessage)
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+
+                // Started-thread selectExecutionLocation must also propagate canonical refusal without fallback.
+                fixture.session.appendItem(.user("started", sequenceIndex: fixture.session.nextSequenceIndex))
+                let selectResult = await fixture.viewModel.selectExecutionLocation(.newWorktree, for: fixture.session.tabID)
+                guard case let .blocked(selectMessage) = selectResult else {
+                    return XCTFail("Expected canonical refusal, got \(selectResult)")
+                }
+                XCTAssertNotEqual(selectMessage, "This thread has no available execution-location writer.")
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+
+                // Self-relocation must fail closed on invalid canonical activation without legacy fallback.
+                let links = try XCTUnwrap(command.writer.scope.linkExecution)
+                let previousProbe = links.activeMCPToolProbe
+                let previousLauncher = fixture.worktrees.terminalContinuationLauncher
+                defer {
+                    links.activeMCPToolProbe = previousProbe
+                    fixture.worktrees.terminalContinuationLauncher = previousLauncher
+                }
+                if links.activeMCPToolProbe == nil { links.activeMCPToolProbe = { _ in false } }
+                fixture.worktrees.terminalContinuationLauncher = { _, _, _, _ in
+                    XCTFail("Invalid canonical activation must not launch a continuation")
+                }
+                let pending = Self.beginCompletedSelfRelocation(session: fixture.session, writer: command.identity)
+                fixture.worktrees.selfWorktreeRelocationTerminalSettled(
+                    session: fixture.session, revision: pending.revision,
+                    publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+                )
+                await fixture.worktrees.waitForTransitions()
+                XCTAssertNil(fixture.session.pendingSelfWorktreeRelocation)
+                XCTAssertTrue(fixture.session.items.contains { $0.kind == .system && $0.text.contains("workspace was unavailable") })
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testCanonicalStartedThreadNewWorktreeValidatesPlacementBeforeCreation() async throws {
+            // 1. Negative regression: revoking canonical placement after discovery / before
+            // `git worktree add`'s `beforeCommit` must refuse WITHOUT creating a worktree or retiring provider.
+            try await withGitCanonicalSession { fixture in
+                let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                fixture.session.appendItem(.user("started", sequenceIndex: fixture.session.nextSequenceIndex))
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.session.tabID)
+                let native = MonitorFakeNativeController()
+                fixture.session.claudeController = native
+                fixture.session.providerSessionID = "origin-provider"
+                defer { fixture.session.claudeController = nil }
+
+                let initialWorktreeList = try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.logical)
+                let gitBackend = await VCSService.shared.gitBackend()
+                var hookFired = false
+                await gitBackend.setWorktreeMutationLockAcquiredHandlerForTesting { _ in
+                    await MainActor.run { hookFired = true }
+                    try? await fixture.retargetCanonicalCarrier(to: UUID())
+                }
+                defer {
+                    Task { await gitBackend.setWorktreeMutationLockAcquiredHandlerForTesting(nil) }
+                }
+
+                let result = await fixture.viewModel.selectExecutionLocation(
+                    .newWorktree, for: fixture.session.tabID, confirmedChange: .startedThreadRestart
+                )
+                await gitBackend.setWorktreeMutationLockAcquiredHandlerForTesting(nil)
+                XCTAssertTrue(hookFired, "The mutation-lock hook must fire before `git worktree add`")
+                XCTAssertTrue(command.isCurrent, "Local command stays current; only canonical placement changed")
+                guard case let .blocked(detail) = result else {
+                    return XCTFail("Expected placement refusal before worktree creation, got \(result)")
+                }
+                XCTAssertFalse(detail.contains("was created at"), "Worktree must not be created: \(detail)")
+                XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
+                XCTAssertTrue(fixture.session.claudeController === native)
+                let shutdowns = await native.shutdownCount
+                XCTAssertEqual(shutdowns, 0, "Placement refusal before creation must not retire the provider")
+                let finalWorktreeList = try fixture.git.runGit(["worktree", "list", "--porcelain"], at: fixture.logical)
+                XCTAssertEqual(finalWorktreeList, initialWorktreeList, "No Git worktree may be created after placement revocation")
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+
+            // 2. Positive control: canonical started-thread `.newWorktree` succeeds end-to-end without legacy fallback.
+            try await withGitCanonicalSession { fixture in
+                fixture.session.appendItem(.user("started", sequenceIndex: fixture.session.nextSequenceIndex))
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.session.tabID)
+                let native = MonitorFakeNativeController()
+                fixture.session.claudeController = native
+                fixture.session.providerSessionID = "origin-provider"
+                var savedBindings: [[AgentSessionWorktreeBinding]] = []
+                fixture.viewModel.test_setAgentSessionSaver { payload, _, _ in
+                    savedBindings.append(payload.worktreeBindings)
+                    return fixture.driver.fixture.base.appendingPathComponent("session.json")
+                }
+
+                let result = await fixture.viewModel.selectExecutionLocation(
+                    .newWorktree, for: fixture.session.tabID, confirmedChange: .startedThreadRestart
+                )
+                let createdPath = fixture.session.worktreeBindings.first?.worktreeRootPath
+                defer {
+                    if let createdPath {
+                        _ = try? fixture.git.runGit(["worktree", "remove", "--force", createdPath], at: fixture.logical)
+                        try? FileManager.default.removeItem(atPath: createdPath)
+                    }
+                }
+                XCTAssertEqual(result, .applied)
+                XCTAssertEqual(fixture.session.worktreeBindings.count, 1)
+                let path = try XCTUnwrap(createdPath)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+                XCTAssertNil(fixture.session.claudeController)
+                let shutdowns = await native.shutdownCount
+                XCTAssertEqual(shutdowns, 1)
+                XCTAssertTrue(savedBindings.contains(fixture.session.worktreeBindings))
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testInitialExecutionLocationStopDuringFinalPlacementValidationDoesNotPublishOrPolluteItems() async throws {
+            try await withGitCanonicalSession { fixture in
+                let physical = try fixture.addLinkedWorktree(named: "initial-stop-wt")
+                let listed = try await VCSService.shared.listGitWorktrees(at: fixture.logical)
+                let canonicalPhysical = physical.resolvingSymlinksInPath().path
+                let selected = try XCTUnwrap(listed.first {
+                    URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().path == canonicalPhysical
+                })
+                let choice = AgentModeViewModel.InitialStartLocation.existingWorktree(.init(
+                    repositoryID: selected.repository.repositoryID, repoKey: selected.repository.repoKey,
+                    worktreeID: selected.worktreeID, path: selected.path, name: selected.name,
+                    branch: selected.branch, head: selected.head, isDetached: selected.isDetached,
+                    label: "Existing checkout", colorHex: nil, isLocked: selected.isLocked,
+                    lockReason: selected.lockReason, isPrunable: selected.isPrunable, prunableReason: selected.prunableReason
+                ))
+
+                fixture.session.isPreparingInitialWorktree = true
+                defer { fixture.session.isPreparingInitialWorktree = false }
+                let canonicalAdmission = try await fixture.viewModel.admitWorktreeTransition(forSessionID: fixture.sessionID)
+                let originalValidatePlacement = try XCTUnwrap(canonicalAdmission.resources.validatePlacement)
+                let store = try XCTUnwrap(canonicalAdmission.resources.test_store)
+                var stopWithdrawn = false
+                let instrumentedResources = AgentSessionWorktreeRuntime.Resources(
+                    store: store,
+                    fallbackWorkspacePath: canonicalAdmission.resources.fallbackWorkspacePath,
+                    declaredRepoPaths: canonicalAdmission.resources.declaredRepoPaths,
+                    storageDirectory: canonicalAdmission.resources.storageDirectory,
+                    awaitRootReadiness: canonicalAdmission.resources.awaitRootReadiness,
+                    validatePlacement: {
+                        try await originalValidatePlacement()
+                        // Simulate Stop withdrawing the composer claim during the final pre-publish
+                        // placement await right after `materializer.commit(preparation)` installed ownership.
+                        if !stopWithdrawn,
+                           await store.sessionWorktreeOwnershipDebugSnapshotForTesting().installedOwnerCount > 0
+                        {
+                            stopWithdrawn = true
+                        }
+                    },
+                    isCurrent: canonicalAdmission.resources.isCurrent
+                )
+                let instrumentedAdmission = AgentSessionWorktreeRuntime.Admission(
+                    command: canonicalAdmission.command,
+                    resources: instrumentedResources,
+                    bindings: canonicalAdmission.bindings
+                )
+
+                do {
+                    try await fixture.worktrees.prepareInitialExecutionLocation(
+                        choice,
+                        admission: instrumentedAdmission,
+                        sessionName: "Initial Stop thread",
+                        operationIsCurrent: { !stopWithdrawn },
+                        revalidateResources: { try await instrumentedAdmission.resources.validatePlacement?() }
+                    )
+                    XCTFail("Stop withdrawal during final placement validation must refuse binding publication")
+                } catch {
+                    XCTAssertTrue(
+                        error.localizedDescription.contains(AgentModeViewModel.staleComposerSubmitTargetMessage),
+                        "Expected stale submit refusal, got: \(error.localizedDescription)"
+                    )
+                }
+
+                XCTAssertTrue(stopWithdrawn, "Stop must have fired during the final pre-publish placement await")
+                XCTAssertTrue(fixture.session.worktreeBindings.isEmpty, "Binding must not publish after Stop")
+                XCTAssertTrue(fixture.session.items.isEmpty, "Empty initial thread must not receive a provider-retired recovery row")
+                XCTAssertTrue(fixture.session.hasEmptyIdleExecutionLocation, "Initial-start eligibility must remain intact")
+                let ownership = await store.sessionWorktreeOwnershipDebugSnapshotForTesting()
+                XCTAssertEqual(ownership.installedOwnerCount, 0, "Committed materializer ownership must be released")
+                XCTAssertEqual(ownership.provisionalOwnerCount, 0)
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testCanonicalVisibleSelfRelocationSwitchesBindingsRetiresProviderAndContinues() async throws {
+            try await withGitCanonicalSession { fixture in
+                let physical = try fixture.addLinkedWorktree(named: "visible-relocate-wt")
+                let targetBinding = try fixture.makeBinding(at: physical)
+                let session = fixture.session
+                session.appendItem(.user("move me", sequenceIndex: session.nextSequenceIndex))
+                let native = MonitorFakeNativeController()
+                await native.setTurnInFlight(true)
+                session.claudeController = native
+                session.providerSessionID = "origin-claude-session"
+
+                let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: fixture.sessionID))
+                let links = try XCTUnwrap(command.writer.scope.linkExecution)
+                let previousProbe = links.activeMCPToolProbe
+                let previousLauncher = fixture.worktrees.terminalContinuationLauncher
+                defer {
+                    links.activeMCPToolProbe = previousProbe
+                    fixture.worktrees.terminalContinuationLauncher = previousLauncher
+                }
+                if links.activeMCPToolProbe == nil { links.activeMCPToolProbe = { _ in false } }
+
+                var savedBindings: [[AgentSessionWorktreeBinding]] = []
+                fixture.viewModel.test_setAgentSessionSaver { payload, _, _ in
+                    savedBindings.append(payload.worktreeBindings)
+                    return fixture.driver.fixture.base.appendingPathComponent("session.json")
+                }
+
+                let runID = UUID()
+                session.installRunID(runID)
+                let ownership = session.beginRunAttempt(source: "canonical-visible-relocation-test")
+                session.runState = .running
+                let admission = try await fixture.viewModel.admitWorktreeTransition(forSessionID: fixture.sessionID)
+                let scheduled = try await fixture.worktrees.scheduleSelfWorktreeRelocation(
+                    [targetBinding], admission: admission, originRunID: runID,
+                    originRunAttemptID: ownership.attemptID, beforeRecord: {}
+                )
+                XCTAssertNotNil(scheduled)
+
+                await native.setTurnInFlight(false)
+                session.runState = .completed
+                _ = session.endRunAttempt(ifCurrent: ownership, source: "canonical-visible-relocation-test")
+
+                var continuationBindings: [AgentSessionWorktreeBinding]?
+                var persistedBeforeContinuation = false
+                fixture.worktrees.terminalContinuationLauncher = { launchCommand, _, _, outcome in
+                    XCTAssertEqual(launchCommand.identity, command.identity)
+                    continuationBindings = launchCommand.writer.session.worktreeBindings
+                    persistedBeforeContinuation = savedBindings.contains([targetBinding])
+                    outcome.recordAccepted()
+                }
+                let revision = AgentRunTerminalCommitRevision(
+                    commitID: UUID(), ownership: ownership, terminalState: .completed,
+                    failureReason: nil, expectedRunID: runID, sourceItemsRevision: 0,
+                    assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                    mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+                )
+                fixture.worktrees.selfWorktreeRelocationTerminalSettled(
+                    session: session, revision: revision,
+                    publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+                )
+                await fixture.worktrees.waitForTransitions()
+
+                XCTAssertNil(session.pendingSelfWorktreeRelocation)
+                XCTAssertEqual(session.worktreeBindings, [targetBinding])
+                XCTAssertEqual(continuationBindings, [targetBinding])
+                XCTAssertTrue(persistedBeforeContinuation, "Required persistence must complete before continuation launches")
+                XCTAssertNil(session.claudeController)
+                let shutdowns = await native.shutdownCount
+                XCTAssertEqual(shutdowns, 1)
+                let storeOwnership = await fixture.driver.files.workspaceFileContextStore.sessionWorktreeOwnershipDebugSnapshotForTesting()
+                XCTAssertEqual(storeOwnership.installedOwnerCount, 1)
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testCanonicalHostMergePreviewAndApplySucceedWithoutLegacyPresenterAdapter() async throws {
+            try await withGitCanonicalSession { fixture in
+                let physical = try fixture.addLinkedWorktree(named: "canonical-merge-wt")
+                let binding = try fixture.makeBinding(at: physical)
+                fixture.session.worktreeBindings = [binding]
+                let materializer = WorkspaceRootBindingProjectionMaterializer(store: fixture.driver.files.workspaceFileContextStore)
+                let preparation = try await materializer.prepare(sessionID: fixture.sessionID, bindings: [binding])
+                _ = try await materializer.commit(preparation)
+
+                try fixture.git.write("canonical merge payload\n", to: "canonical-merge.txt", at: physical)
+                try fixture.git.stage("canonical-merge.txt", at: physical)
+                try fixture.git.commit("Canonical merge commit", at: physical)
+
+                let preview = try await fixture.viewModel.previewWorktreeMerge(sessionID: fixture.sessionID, publishArtifacts: false)
+                let applied = try await fixture.viewModel.applyConfirmedWorktreeMerge(
+                    sessionID: fixture.sessionID, operationID: preview.operationID
+                )
+                XCTAssertEqual(applied.status, .completed)
+                XCTAssertNotNil(applied.mergeCommit)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.logical.appendingPathComponent("canonical-merge.txt").path))
+                XCTAssertEqual(
+                    fixture.session.worktreeMergeOperations.first(where: { $0.id == preview.operationID })?.status,
+                    .completed
+                )
+                XCTAssertEqual(fixture.legacyCaptures, 0)
+            }
+        }
+
+        func testDetachedCanonicalHostSelfRelocationAppliesAndHandlesSuspendedStopOrSupersession() async throws {
+            enum CaseMode {
+                case apply
+                case stopDuringAdmission
+                case supersedeDuringAdmission
+            }
+            for mode in [CaseMode.apply, .stopDuringAdmission, .supersedeDuringAdmission] {
+                let git = try ReviewGitRepositoryFixture(name: "DetachedCanonicalHost")
+                defer { git.cleanup() }
+                let logical = try git.makeRepository(named: "logical", files: ["README.md": "detached\n"])
+                let physical = git.sandbox.appendingPathComponent("detached-relocate-wt")
+                _ = try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
+                let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
+                let targetBinding = AgentSessionWorktreeBinding(
+                    id: "primary", repositoryID: identity.repository.repositoryID,
+                    repoKey: identity.repository.repoKey, logicalRootPath: logical.path,
+                    logicalRootName: logical.lastPathComponent, worktreeID: identity.worktreeID,
+                    worktreeRootPath: physical.path, commonGitDir: identity.repository.commonGitDir,
+                    isMainWorktree: false, source: "test"
+                )
+
+                let directory = git.sandbox.appendingPathComponent("runtime-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let domain = MCPDomainRuntime(configuration: .init(
+                    mode: .app,
+                    profileIdentifier: "detached-worktree-admit-\(UUID().uuidString)",
+                    storageDirectory: directory,
+                    workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                    eventDirectory: directory.appendingPathComponent("events"),
+                    temporaryDirectory: directory.appendingPathComponent("tmp"),
+                    externalReloadInterval: nil
+                ))
+                try await domain.start()
+
+                let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+                let policy: AgentRunExecutionContracts.ConnectionPolicyInstaller = { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                    if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+                }
+                let codex = CodexAgentModeCoordinator(
+                    windowID: route.identity.routeID,
+                    runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                    codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Detached test must not construct Codex") },
+                    connectionPolicyInstaller: policy,
+                    shouldManageCodexTooling: false,
+                    codexHookApprovalSettings: GlobalSettingsStore.shared
+                )
+                let host = AgentSessionRuntimeHost(
+                    route: route,
+                    codexCoordinator: codex,
+                    claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in logical.path }),
+                    providerResources: .init(
+                        headless: { _, _ in preconditionFailure("Detached test must not construct headless provider") },
+                        acp: { _, _ in preconditionFailure("Detached test must not construct ACP provider") },
+                        controller: { _, _ in preconditionFailure("Detached test must not construct ACP controller") }
+                    ),
+                    runRoutingCleaner: { _, _, _ in },
+                    runToolCanceller: { _, _ in 0 }
+                )
+
+                let sessionID = UUID()
+                var tab = ComposeTabState()
+                tab.activeAgentSessionID = sessionID
+                let workspace = WorkspaceModel(
+                    name: "Detached canonical",
+                    repoPaths: [logical.path],
+                    customStoragePath: directory.appendingPathComponent("saved"),
+                    composeTabs: [tab],
+                    activeComposeTabID: tab.id
+                )
+                let fileURL = directory.appendingPathComponent("workspace.json")
+                let authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
+                let created = try await authority.create(workspace, fileURL: fileURL)
+                XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
+
+                let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+                let loadedRoot = try await files.loadRoot(path: logical.path)
+                let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+                let settings = APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+                )
+                let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
+                let activations = AgentWorkspaceSessionIndexStore()
+                activations.receiveWorkspaceSwitchNotification(workspace)
+                let activation = try AgentSessionHostWorkspaceActivation(
+                    windowID: host.routeID,
+                    authority: authority,
+                    activations: activations,
+                    resources: .init(files: files, contexts: domain.contextStore),
+                    settings: settingsLease
+                )
+                try await host.installWorkspaceActivation(
+                    activation, attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false
+                )
+                _ = try await activation.retainHostFileResources(rootIDs: [loadedRoot.id])
+                let links = try host.installCanonicalLinkExecution(
+                    skillCatalog: AgentSkillCatalog(),
+                    perfRecorder: NoopAgentModePerfRecorder(),
+                    diagnostics: NoopAgentSessionLinkCatalogEventSink()
+                )
+                links.activeMCPToolProbe = { _ in false }
+
+                let session = AgentTabSession(tabID: tab.id)
+                session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.hasLoadedPersistedState = true
+                session.appendItem(.user("detached work", sequenceIndex: session.nextSequenceIndex))
+                host.scope.replaceSessions([session.tabID: session])
+                host.scope.persistence.composition = AgentSessionStorageInputs(
+                    workspaceID: workspace.id,
+                    workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                    displayName: { _ in "Detached canonical" },
+                    isSuppressed: { false },
+                    attachmentWorkspaceDirectory: { directory }
+                ).persistenceComposition(
+                    scope: host.scope,
+                    canonicalStorage: .init(workspaceID: workspace.id, contexts: domain.contextStore)
+                )
+                var savedBindings: [[AgentSessionWorktreeBinding]] = []
+                host.scope.persistence.saver = { payload, _, _ in
+                    savedBindings.append(payload.worktreeBindings)
+                    return directory.appendingPathComponent("session.json")
+                }
+                let interactions = host.scope.interactions(routeID: host.routeID, approvalStore: ApplyEditsApprovalStore())
+                let execution = host.makeExecution(
+                    dependencies: .init(
+                        windowID: host.routeID,
+                        connectionPolicyInstaller: policy,
+                        expectedPIDPolicyArmer: { _ in true },
+                        mcpServerEnabler: { true },
+                        codexCoordinator: codex,
+                        claudeCoordinator: host.claudeCoordinator,
+                        shouldManageCodexTooling: false,
+                        providerRuntimePermissionResolver: { [binding = host.providerBindingService] in
+                            binding.runtimePermission(for: $0, profile: $1)
+                        },
+                        bindPendingOracleReviewContext: { _, _ in },
+                        cancelMCPToolsForRun: { _, _ in },
+                        awaitNoActiveMCPTools: { _ in },
+                        activeAgentRunWaitQuery: { _ in false },
+                        childAgentRunWaitDrainTimeoutSeconds: 0.01
+                    ),
+                    inputEnvironmentForSession: { _ in host.canonicalInputEnvironment(for: session) },
+                    sessionTitle: { _ in "Detached canonical" },
+                    prepareLaunch: { nil },
+                    perfRecorder: NoopAgentModePerfRecorder()
+                )
+                host.scope.installExecution(execution)
+                host.installWorktreeEffects(
+                    execution: execution, links: links, interactions: interactions,
+                    environment: { _ in host.canonicalInputEnvironment(for: session) },
+                    sessionTitle: { _ in "Detached canonical" }
+                )
+
+                // Pure detached canonical host: NO AgentModeViewModel, captureResources is nil.
+                XCTAssertNil(host.scope.worktrees.captureResources)
+                XCTAssertNotNil(host.workspaceActivation)
+
+                let native = MonitorFakeNativeController()
+                await native.setTurnInFlight(true)
+                session.claudeController = native
+                session.providerSessionID = "detached-origin-provider"
+                let runID = UUID()
+                session.installRunID(runID)
+                let ownership = session.beginRunAttempt(source: "detached-self-relocation-test")
+                session.runState = .running
+
+                let command = try host.scope.admit(session: session)
+                let admission = try await host.scope.worktrees.admitForExecution(command)
+                let scheduled = try await host.scope.worktrees.scheduleSelfWorktreeRelocation(
+                    [targetBinding], admission: admission, originRunID: runID,
+                    originRunAttemptID: ownership.attemptID, beforeRecord: {}
+                )
+                XCTAssertNotNil(scheduled)
+
+                await native.setTurnInFlight(false)
+                session.runState = .completed
+                _ = session.endRunAttempt(ifCurrent: ownership, source: "detached-self-relocation-test")
+
+                var launchedWriter: AgentSessionRuntimeStore.WriterIdentity?
+                var persistedBeforeLaunch = false
+                host.scope.worktrees.terminalContinuationLauncher = { launchCommand, _, _, outcome in
+                    launchedWriter = launchCommand.identity
+                    persistedBeforeLaunch = savedBindings.contains([targetBinding])
+                    outcome.recordAccepted()
+                }
+                switch mode {
+                case .apply:
+                    break
+                case .stopDuringAdmission:
+                    host.scope.worktrees.test_beforeCanonicalAdmissionCapture = {
+                        session.stopState.invalidateQueuedDeliveries()
+                        let canonical = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                        if let snapshot = canonical,
+                           var updated = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+                           let idx = updated.composeTabs.firstIndex(where: { $0.id == tab.id })
+                        {
+                            updated.composeTabs[idx].activeAgentSessionID = UUID()
+                            _ = try? await authority.replaceWorkingFailClosed(
+                                updated, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                            )
+                        }
+                    }
+                case .supersedeDuringAdmission:
+                    host.scope.worktrees.test_afterCanonicalAdmissionCapture = {
+                        host.scope.replaceSessions([:])
+                        host.scope.replaceSessions([session.tabID: session])
+                    }
+                }
+
+                let itemsBefore = session.items.count
+                let revision = AgentRunTerminalCommitRevision(
+                    commitID: UUID(), ownership: ownership, terminalState: .completed,
+                    failureReason: nil, expectedRunID: runID, sourceItemsRevision: 0,
+                    assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                    mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+                )
+                host.scope.worktrees.selfWorktreeRelocationTerminalSettled(
+                    session: session, revision: revision,
+                    publication: .accepted(successorEpoch: nil), teardownSettled: { true }
+                )
+                await host.scope.worktrees.waitForTransitions()
+
+                let shutdowns = await native.shutdownCount
+                XCTAssertNil(session.pendingSelfWorktreeRelocation)
+                switch mode {
+                case .apply:
+                    XCTAssertEqual(session.worktreeBindings, [targetBinding])
+                    XCTAssertEqual(launchedWriter, command.identity)
+                    XCTAssertTrue(persistedBeforeLaunch)
+                    XCTAssertEqual(shutdowns, 1)
+                    XCTAssertTrue(session.items.contains { $0.kind == .system && $0.text.contains("Execution worktree switched") })
+                case .stopDuringAdmission:
+                    XCTAssertTrue(session.worktreeBindings.isEmpty)
+                    XCTAssertNil(launchedWriter)
+                    XCTAssertEqual(shutdowns, 0)
+                    XCTAssertTrue(session.items.contains { $0.kind == .system && $0.text.contains("cancelled by Stop") })
+                    XCTAssertFalse(session.items.contains { $0.text.contains("workspace was unavailable") })
+                case .supersedeDuringAdmission:
+                    XCTAssertTrue(session.worktreeBindings.isEmpty)
+                    XCTAssertNil(launchedWriter)
+                    XCTAssertEqual(shutdowns, 0)
+                    XCTAssertEqual(session.items.count, itemsBefore, "Superseded detached relocation must settle silently")
+                }
+
+                await WorkspaceRootBindingProjectionMaterializer(store: files).release(sessionID: sessionID)
+                await host.scope.persistence.flushSave(for: session.tabID)
+                await host.workspaceActivation?.release()
+                await route.close()
+                settingsLease.release()
+                _ = await domain.shutdown()
+            }
+        }
+
+        // MARK: - Fixture
+
+        private enum LegacyAdapterMode {
+            case sabotaged
+            case permissive
+        }
+
+        private struct PendingRelocation {
+            let relocation: AgentSelfWorktreeRelocation
+            let revision: AgentRunTerminalCommitRevision
+        }
+
+        /// Records a completed origin turn and its scheduled no-op relocation so the terminal
+        /// boundary exercises admission and continuation without a real execution-root change.
+        private static func beginCompletedSelfRelocation(
+            session: AgentModeViewModel.TabSession, writer: AgentSessionRuntimeStore.WriterIdentity
+        ) -> PendingRelocation {
+            let runID = UUID()
+            session.installRunID(runID)
+            let ownership = session.beginRunAttempt(source: "canonical-self-relocation-test")
+            let relocation = AgentSelfWorktreeRelocation(
+                id: UUID(), writer: writer, originRunID: runID, originRunAttemptID: ownership.attemptID,
+                previousBindings: session.worktreeBindings, desiredBindings: session.worktreeBindings,
+                stopFence: AgentRunStartStopFence(session: session)
+            )
+            session.pendingSelfWorktreeRelocation = relocation
+            session.runState = .completed
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "canonical-self-relocation-test")
+            let revision = AgentRunTerminalCommitRevision(
+                commitID: UUID(), ownership: ownership, terminalState: .completed,
+                failureReason: nil, expectedRunID: runID, sourceItemsRevision: 0,
+                assistantDeltaFlushGeneration: 0, providerDrainGeneration: 0,
+                mcpPublicationEnvelope: nil, successorKind: nil, providerSuccessorID: nil
+            )
+            return PendingRelocation(relocation: relocation, revision: revision)
+        }
+
+        @MainActor
+        private final class Fixture {
+            let driver: ContextBuilderMultiRootDiscoveryDriver
+            let authority: DomainWorkspaceAuthorityClient
+            let session: AgentModeViewModel.TabSession
+            let sessionID: UUID
+            let worktrees: AgentSessionWorktreeRuntime
+            var legacyCaptures = 0
+
+            var viewModel: AgentModeViewModel {
+                driver.window.agentModeViewModel
+            }
+
+            init(
+                driver: ContextBuilderMultiRootDiscoveryDriver, authority: DomainWorkspaceAuthorityClient,
+                session: AgentModeViewModel.TabSession, sessionID: UUID, worktrees: AgentSessionWorktreeRuntime
+            ) {
+                self.driver = driver
+                self.authority = authority
+                self.session = session
+                self.sessionID = sessionID
+                self.worktrees = worktrees
+            }
+
+            func retargetCanonicalCarrier(to otherSessionID: UUID) async throws {
+                let workspaceID = driver.fixture.workspace.id
+                let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let snapshot = try XCTUnwrap(canonical)
+                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
+                workspace.composeTabs[index].activeAgentSessionID = otherSessionID
+                let commit = try await authority.replaceWorkingFailClosed(
+                    workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                )
+                XCTAssertEqual(commit.disposition, .applied)
+            }
+        }
+
+        private func withCanonicalSession(
+            legacyAdapter: LegacyAdapterMode,
+            _ body: @escaping @MainActor (Fixture) async throws -> Void
+        ) async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let vm = driver.window.agentModeViewModel
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: driver.fixture.workspace.id)
+                _ = try XCTUnwrap(adopted ? vm.runtimeHost.workspaceActivation : nil, "Wait for the canonical Agent host.")
+                let runtime = try XCTUnwrap(driver.fixture.runtime)
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: driver.window.windowID)
+                let workspaceID = driver.fixture.workspace.id
+                let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let snapshot = try XCTUnwrap(canonical)
+                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
+                let sessionID = UUID()
+                workspace.composeTabs[index].activeAgentSessionID = sessionID
+                let persisted = AgentSession(
+                    id: sessionID, workspaceID: workspaceID, composeTabID: driver.tabID,
+                    name: workspace.composeTabs[index].name, agentKind: AgentProviderKind.claudeCode.rawValue,
+                    autoWakeOnOversightUpdates: false
+                )
+                _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+                let commit = try await authority.replaceWorkingFailClosed(
+                    workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                )
+                XCTAssertEqual(commit.disposition, .applied)
+                let projection = try XCTUnwrap(driver.window.domainWorkspacePresentationBridgeForTesting)
+                let refreshed = await projection.refreshForAgentAdmission()
+                XCTAssertTrue(refreshed)
+                let session = await vm.ensureSessionReady(tabID: driver.tabID, reconnectActiveProviders: false, expectedWorkspaceID: workspaceID)
+                XCTAssertEqual(session.activeAgentSessionID, sessionID)
+                _ = try XCTUnwrap(
+                    session.permitsBoundOperationAndSave ? session.currentRestorationBindingToken : nil,
+                    "Worktree operations require an already-restored session."
+                )
+                vm.test_setAgentSessionSaver { _, _, _ in driver.fixture.base.appendingPathComponent("session.json") }
+                let command = try XCTUnwrap(vm.runtimeCommand(sessionID: sessionID))
+                let worktrees = command.writer.scope.worktrees
+                XCTAssertTrue(command.writer.scope.executableHost?.workspaceActivation != nil)
+                let fixture = Fixture(driver: driver, authority: authority, session: session, sessionID: sessionID, worktrees: worktrees)
+                let previousCapture = worktrees.captureResources
+                defer { worktrees.captureResources = previousCapture }
+                let fallbackRoot = driver.fixture.rootPaths.first
+                let declaredRoots = driver.fixture.rootPaths
+                switch legacyAdapter {
+                case .sabotaged:
+                    worktrees.captureResources = { [weak fixture] _ in
+                        fixture?.legacyCaptures += 1
+                        return nil
+                    }
+                case .permissive:
+                    worktrees.captureResources = { [weak fixture] _ in
+                        fixture?.legacyCaptures += 1
+                        return .init(
+                            store: nil, fallbackWorkspacePath: fallbackRoot, declaredRepoPaths: declaredRoots,
+                            awaitRootReadiness: {}, isCurrent: { true }
+                        )
+                    }
+                }
+                try await body(fixture)
+            }
+        }
+
+        @MainActor
+        private final class GitFixture {
+            let driver: ContextBuilderMultiRootDiscoveryDriver
+            let git: ReviewGitRepositoryFixture
+            let logical: URL
+            let authority: DomainWorkspaceAuthorityClient
+            let session: AgentModeViewModel.TabSession
+            let sessionID: UUID
+            let worktrees: AgentSessionWorktreeRuntime
+            var legacyCaptures = 0
+
+            var viewModel: AgentModeViewModel {
+                driver.window.agentModeViewModel
+            }
+
+            init(
+                driver: ContextBuilderMultiRootDiscoveryDriver, git: ReviewGitRepositoryFixture, logical: URL,
+                authority: DomainWorkspaceAuthorityClient, session: AgentModeViewModel.TabSession,
+                sessionID: UUID, worktrees: AgentSessionWorktreeRuntime
+            ) {
+                self.driver = driver
+                self.git = git
+                self.logical = logical
+                self.authority = authority
+                self.session = session
+                self.sessionID = sessionID
+                self.worktrees = worktrees
+            }
+
+            func addLinkedWorktree(named name: String) throws -> URL {
+                let target = git.sandbox.appendingPathComponent(name)
+                _ = try git.runGit(["worktree", "add", "--detach", target.path, "HEAD"], at: logical)
+                return target
+            }
+
+            func makeBinding(at physical: URL, id: String = "primary") throws -> AgentSessionWorktreeBinding {
+                let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
+                return AgentSessionWorktreeBinding(
+                    id: id, repositoryID: identity.repository.repositoryID,
+                    repoKey: identity.repository.repoKey, logicalRootPath: logical.path,
+                    logicalRootName: logical.lastPathComponent, worktreeID: identity.worktreeID,
+                    worktreeRootPath: physical.path, commonGitDir: identity.repository.commonGitDir,
+                    isMainWorktree: false, source: "test"
+                )
+            }
+
+            func retargetCanonicalCarrier(to otherSessionID: UUID) async throws {
+                let workspaceID = driver.fixture.workspace.id
+                let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let snapshot = try XCTUnwrap(canonical)
+                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
+                workspace.composeTabs[index].activeAgentSessionID = otherSessionID
+                let commit = try await authority.replaceWorkingFailClosed(
+                    workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                )
+                XCTAssertEqual(commit.disposition, .applied)
+            }
+        }
+
+        private func withGitCanonicalSession(
+            _ body: @escaping @MainActor (GitFixture) async throws -> Void
+        ) async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                defer { git.cleanup() }
+                let logical = URL(fileURLWithPath: driver.fixture.rootPaths[0])
+                try git.initializeRepository(at: logical)
+                _ = try git.runGit(["add", "README.md"], at: logical)
+                try git.commit("Fixture", at: logical)
+
+                let vm = driver.window.agentModeViewModel
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: driver.fixture.workspace.id)
+                _ = try XCTUnwrap(adopted ? vm.runtimeHost.workspaceActivation : nil, "Wait for the canonical Agent host.")
+                let runtime = try XCTUnwrap(driver.fixture.runtime)
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: driver.window.windowID)
+                let workspaceID = driver.fixture.workspace.id
+                let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let snapshot = try XCTUnwrap(canonical)
+                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
+                let sessionID = UUID()
+                workspace.composeTabs[index].activeAgentSessionID = sessionID
+                let persisted = AgentSession(
+                    id: sessionID, workspaceID: workspaceID, composeTabID: driver.tabID,
+                    name: workspace.composeTabs[index].name, agentKind: AgentProviderKind.claudeCode.rawValue,
+                    autoWakeOnOversightUpdates: false
+                )
+                _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+                let commit = try await authority.replaceWorkingFailClosed(
+                    workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                )
+                XCTAssertEqual(commit.disposition, .applied)
+                let projection = try XCTUnwrap(driver.window.domainWorkspacePresentationBridgeForTesting)
+                let refreshed = await projection.refreshForAgentAdmission()
+                XCTAssertTrue(refreshed)
+                let session = await vm.ensureSessionReady(tabID: driver.tabID, reconnectActiveProviders: false, expectedWorkspaceID: workspaceID)
+                XCTAssertEqual(session.activeAgentSessionID, sessionID)
+                _ = try XCTUnwrap(
+                    session.permitsBoundOperationAndSave ? session.currentRestorationBindingToken : nil,
+                    "Worktree operations require an already-restored session."
+                )
+                vm.test_setAgentSessionSaver { _, _, _ in driver.fixture.base.appendingPathComponent("session.json") }
+                let command = try XCTUnwrap(vm.runtimeCommand(sessionID: sessionID))
+                let worktrees = command.writer.scope.worktrees
+                XCTAssertTrue(command.writer.scope.executableHost?.workspaceActivation != nil)
+                let fixture = GitFixture(
+                    driver: driver, git: git, logical: logical, authority: authority,
+                    session: session, sessionID: sessionID, worktrees: worktrees
+                )
+                let previousCapture = worktrees.captureResources
+                defer { worktrees.captureResources = previousCapture }
+                worktrees.captureResources = { [weak fixture] _ in
+                    fixture?.legacyCaptures += 1
+                    return nil
+                }
+                let materializer = WorkspaceRootBindingProjectionMaterializer(store: driver.files.workspaceFileContextStore)
+                do {
+                    try await body(fixture)
+                } catch {
+                    await materializer.release(sessionID: sessionID)
+                    throw error
+                }
+                await materializer.release(sessionID: sessionID)
+            }
+        }
+    }
+#endif

@@ -48,10 +48,10 @@ enum DevinRuntimeLocator {
     }
 
     /// Cached process-environment probe used by availability and connection surfaces.
-    static func isInstalledSync(now: Date = Date()) -> Bool {
+    static func isInstalledSync(now: Date = Date(), forceRefresh: Bool = false) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedAt, now.timeIntervalSince(cachedAt) < cacheLifetime {
+        if !forceRefresh, let cachedAt, now.timeIntervalSince(cachedAt) < cacheLifetime {
             return cachedCommand != nil
         }
         let resolved = installedCommand(environment: ProcessInfo.processInfo.environment)

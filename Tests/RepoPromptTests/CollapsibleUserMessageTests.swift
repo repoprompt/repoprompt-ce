@@ -1,4 +1,5 @@
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import XCTest
 
 final class CollapsibleUserMessageTests: XCTestCase {

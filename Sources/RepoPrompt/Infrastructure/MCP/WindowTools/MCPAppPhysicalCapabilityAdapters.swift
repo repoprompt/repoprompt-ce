@@ -206,7 +206,7 @@ enum MCPAppPhysicalCapabilityAdapters {
     typealias FreezePromptGitReviewContext = @MainActor @Sendable (
         _ context: MCPTabContextSnapshot
     ) async -> FrozenPromptGitReviewContext
-    typealias ParseManageSelectionInputs = @Sendable (_ rawPaths: [String], _ slicesValue: Value?) -> MCPServerViewModel.ManageSelectionInputs
+    typealias ParseManageSelectionInputs = @Sendable (_ rawPaths: [String], _ slicesValue: Value?) -> MCPSelectionArguments.Inputs
     typealias ResolveFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPRequestMetadata) async -> WorkspaceLookupContext
     typealias RequiredFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPRequestMetadata) async throws -> MCPFrozenFileToolAuthority
     typealias ResolveMutationFileToolContext = @MainActor @Sendable (
@@ -247,24 +247,12 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ reviewGitContext: FrozenPromptGitReviewContext?
     ) async throws -> ToolResultDTOs.SelectionReply
-    typealias BuildManageSelectionSetSelection = @MainActor @Sendable (
-        _ inputs: MCPServerViewModel.ManageSelectionInputs,
-        _ mode: String,
-        _ existing: StoredSelection,
-        _ hasFullFileArtifactInputs: Bool,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> MCPServerViewModel.BuildStoredSelectionResult
     typealias ResolveManageSelectionArtifactInputs = @MainActor @Sendable (
         _ request: MCPManageSelectionArtifactResolutionRequest
     ) async -> MCPManageSelectionArtifactResolution
     typealias ValidateManageSelectionArtifactFence = @MainActor @Sendable (
         _ fence: MCPManageSelectionArtifactAuthorizationFence
     ) async -> Bool
-    typealias MutatePreResolvedFullFilePaths = @MainActor @Sendable (
-        _ base: StoredSelection,
-        _ absolutePaths: [String],
-        _ mode: WorkspacePreResolvedFullFileMutationMode
-    ) -> StoredSelection
     typealias CommitManageSelectionArtifactMutation = @MainActor @Sendable (
         _ resolvedContext: MCPResolvedTabContextSnapshot,
         _ metadata: MCPRequestMetadata,
@@ -273,40 +261,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ fence: MCPManageSelectionArtifactAuthorizationFence
     ) async -> MCPServerViewModel.MCPManageSelectionArtifactCommitResult
-    typealias AddStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ mode: String,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> MCPServerViewModel.AddStoredSelectionResult
-    typealias RemoveStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ mode: String,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> (StoredSelection, [String], [String: String], Bool)
-    typealias PromoteStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ strict: Bool,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> (selection: StoredSelection, invalidPaths: [String], mutated: Bool, validCandidateCount: Int)
-    typealias DemoteStoredSelectionPaths = @MainActor @Sendable (
-        _ existing: StoredSelection,
-        _ paths: [String],
-        _ rawPaths: [String],
-        _ strict: Bool,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> MCPServerViewModel.DemoteStoredSelectionResult
-    typealias ComputeSelectionSlicesVirtual = @MainActor @Sendable (
-        _ base: StoredSelection,
-        _ entries: [WorkspaceSelectionSliceInput],
-        _ mode: SliceMutationMode,
-        _ lookupRootScope: WorkspaceLookupRootScope
-    ) async -> (selection: StoredSelection, result: MCPServerViewModel.MCPSelectionSlicesMutationResult, mutated: Bool)
     typealias PersistResolvedTabContextSnapshot = @MainActor @Sendable (
         _ resolvedContext: MCPResolvedTabContextSnapshot,
         _ metadata: MCPRequestMetadata,
@@ -366,14 +320,20 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ resolvedContext: MCPResolvedTabContextSnapshot?,
         _ cfg: PromptContextResolved,
         _ selectionOverride: StoredSelection?,
-        _ display: FilePathDisplay
+        _ display: FilePathDisplay,
+        _ lookupContextOverride: WorkspaceLookupContext?
     ) async throws -> [ToolResultDTOs.SelectedFileInfo]
-    typealias BuildTabClipboardContent = @MainActor @Sendable (_ cfg: PromptContextResolved, _ context: MCPTabContextSnapshot) async -> String
+    typealias BuildTabClipboardContent = @MainActor @Sendable (
+        _ cfg: PromptContextResolved,
+        _ context: MCPTabContextSnapshot,
+        _ lookupContextOverride: WorkspaceLookupContext?
+    ) async throws -> String
     typealias WritePromptExportFile = @MainActor @Sendable (
         _ path: String,
         _ content: String,
+        _ lookupRootScope: WorkspaceLookupRootScope,
         _ mutationRootMappings: [DomainMutationPhysicalRootMapping]
-    ) async throws -> String
+    ) async throws -> WorkspaceFileWriteDestination
     typealias LatestTokenBreakdown = @MainActor @Sendable () -> TokenCountingViewModel.TokenBreakdown
 
     struct Execution {
@@ -416,9 +376,11 @@ enum MCPAppPhysicalCapabilityAdapters {
 
     struct Context {
         let windowID: Int
-        let promptVM: PromptViewModel
-        let workspaceManager: WorkspaceManagerViewModel?
-        let selectionCoordinator: WorkspaceSelectionCoordinator?
+        // A complete catalog may outlive its presentation. Physical dispatch still requires its
+        // original server; capability storage must not secretly extend the presentation lifetime.
+        weak var promptVM: PromptViewModel?
+        weak var workspaceManager: WorkspaceManagerViewModel?
+        weak var selectionCoordinator: WorkspaceSelectionCoordinator?
         let applyEditsApprovalStore: ApplyEditsApprovalStore
         let captureRequestMetadata: CaptureRequestMetadata
         let resolveImplicitContextBuilderGitTarget: ResolveImplicitContextBuilderGitTarget
@@ -435,6 +397,14 @@ enum MCPAppPhysicalCapabilityAdapters {
         let commitPrimaryGitDiffArtifactsToCurrentTab: CommitPrimaryGitDiffArtifactsToCurrentTab
         let replaceAdvertisedGitArtifactsForCurrentTab: ReplaceAdvertisedGitArtifactsForCurrentTab
         let invalidateAdvertisedGitArtifactsForCurrentTab: InvalidateAdvertisedGitArtifactsForCurrentTab
+
+        @MainActor
+        func requirePromptVM() throws -> PromptViewModel {
+            guard let promptVM else {
+                throw MCPError.internalError("Physical prompt capability is unavailable")
+            }
+            return promptVM
+        }
     }
 
     struct Selection {
@@ -448,16 +418,9 @@ enum MCPAppPhysicalCapabilityAdapters {
         let buildCurrentSelectionReply: BuildCurrentSelectionReply
         let buildSelectionPreviewReply: BuildSelectionPreviewReply
         let buildSelectionMutationReply: BuildSelectionMutationReply
-        let buildManageSelectionSetSelection: BuildManageSelectionSetSelection
         let resolveManageSelectionArtifactInputs: ResolveManageSelectionArtifactInputs
         let validateManageSelectionArtifactFence: ValidateManageSelectionArtifactFence
-        let mutatePreResolvedFullFilePaths: MutatePreResolvedFullFilePaths
         let commitManageSelectionArtifactMutation: CommitManageSelectionArtifactMutation
-        let addStoredSelectionPaths: AddStoredSelectionPaths
-        let removeStoredSelectionPaths: RemoveStoredSelectionPaths
-        let promoteStoredSelectionPaths: PromoteStoredSelectionPaths
-        let demoteStoredSelectionPaths: DemoteStoredSelectionPaths
-        let computeSelectionSlicesVirtual: ComputeSelectionSlicesVirtual
         let persistResolvedTabContextSnapshot: PersistResolvedTabContextSnapshot
         let selectCreatedFile: SelectCreatedFile
         let makeSelectionHintError: MakeSelectionHintError

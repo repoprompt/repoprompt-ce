@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import os
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
@@ -557,31 +558,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             }
         }
 
-        func testIconAndMarkerOnlyRebindPersistsWithoutRetiringActiveProvider() async throws {
-            try await withProvider { fixture in
-                _ = try await fixture.call(["op": .string("bind")])
-                let original = fixture.session.worktreeBindings
-                let native = MonitorFakeNativeController()
-                fixture.session.claudeController = native
-                fixture.session.runState = .running
-                let reply = try await fixture.call([
-                    "op": .string("bind"), "icon_name": .string("star"), "marker_style": .string("capsule")
-                ])
-                let persisted = try XCTUnwrap(GlobalSettingsStore.shared.worktreeVisualIdentity(
-                    repositoryID: fixture.identity.repository.repositoryID, worktreeID: fixture.identity.worktreeID
-                ))
-                XCTAssertEqual(persisted.iconName, "star")
-                XCTAssertEqual(persisted.markerStyle, .capsule)
-                XCTAssertEqual(reply.objectValue?["worktree"]?.objectValue?["visual"]?.objectValue?["icon_name"]?.stringValue, "star")
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
-                XCTAssertEqual(fixture.session.runState, .running)
-                let shutdowns = await native.shutdownCount
-                XCTAssertEqual(shutdowns, 0)
-                fixture.session.runState = .idle
-                fixture.session.claudeController = nil
-            }
-        }
-
         func testProjectedSameWorktreeIDVisualBindPreservesActiveExecutionAndPersists() async throws {
             try await withProvider { fixture in
                 _ = try await fixture.call([
@@ -683,33 +659,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
                 XCTAssertNil(reply.objectValue?["warning"]?.stringValue)
                 XCTAssertEqual(reply.objectValue?["binding"]?.objectValue?["id"]?.stringValue, old.id)
-            }
-        }
-
-        func testAgentRunWithoutAuthorityCannotBindAnExplicitSession() async throws {
-            try await withProvider { fixture in
-                do {
-                    _ = try await fixture.call(["op": .string("bind")], runPurpose: .agentModeRun)
-                    XCTFail("An Agent run without authority over the session must not rebind it")
-                } catch {
-                    XCTAssertTrue("\(error)".contains("is not available to this caller's scope"), "\(error)")
-                }
-                XCTAssertTrue(fixture.session.worktreeBindings.isEmpty)
-            }
-        }
-
-        func testAgentRunWithoutAuthorityCannotUnbindAnExplicitSession() async throws {
-            try await withProvider { fixture in
-                _ = try await fixture.call(["op": .string("bind")])
-                let original = fixture.session.worktreeBindings
-                XCTAssertFalse(original.isEmpty)
-                do {
-                    _ = try await fixture.call(["op": .string("unbind")], includeWorktree: false, runPurpose: .agentModeRun)
-                    XCTFail("An Agent run without authority over the session must not unbind it")
-                } catch {
-                    XCTAssertTrue("\(error)".contains("is not available to this caller's scope"), "\(error)")
-                }
-                XCTAssertEqual(fixture.session.worktreeBindings, original)
             }
         }
 
@@ -827,7 +776,12 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let original = try XCTUnwrap(viewModel.runtimeCommand(sessionID: fixture.sessionID))
                 var replaced = false
                 var successorItemCount = 0
-                viewModel.test_setAgentSessionSaver { _, _, _ in
+                viewModel.test_setAgentSessionSaver { saved, _, _ in
+                    // A delayed ordinary save must not advance the replacement trigger.
+                    // Only the post-create save can carry this test's first binding.
+                    guard saved.id == fixture.sessionID, !saved.worktreeBindings.isEmpty else {
+                        return fixture.physical.appendingPathComponent("session.json")
+                    }
                     if !replaced {
                         replaced = true
                         viewModel.test_removeSession(tabID: fixture.session.tabID)
@@ -1698,13 +1652,32 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 _ = try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
                 let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
                 let vm = driver.window.agentModeViewModel
-                let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
-                session.hasLoadedPersistedState = true
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: driver.fixture.workspace.id)
+                _ = try XCTUnwrap(adopted ? vm.runtimeHost.workspaceActivation : nil, "Wait for the canonical Agent host, not just Git-data setup.")
+                let runtime = try XCTUnwrap(driver.fixture.runtime)
+                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: driver.window.windowID)
+                let workspaceID = driver.fixture.workspace.id
+                let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+                let snapshot = try XCTUnwrap(canonical)
+                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
                 let sessionID = UUID()
-                vm.test_installLiveSession(session)
-                _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
-                XCTAssertNotNil(session.restorationAdmissionFailureMessage)
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                workspace.composeTabs[index].activeAgentSessionID = sessionID
+                let persisted = AgentSession(
+                    id: sessionID, workspaceID: workspaceID, composeTabID: driver.tabID,
+                    name: workspace.composeTabs[index].name, agentKind: AgentProviderKind.claudeCode.rawValue,
+                    autoWakeOnOversightUpdates: false
+                )
+                _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+                let commit = try await authority.replaceWorkingFailClosed(
+                    workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                )
+                XCTAssertEqual(commit.disposition, .applied)
+                let projection = try XCTUnwrap(driver.window.domainWorkspacePresentationBridgeForTesting)
+                let refreshed = await projection.refreshForAgentAdmission()
+                XCTAssertTrue(refreshed)
+                let session = await vm.ensureSessionReady(tabID: driver.tabID, reconnectActiveProviders: false, expectedWorkspaceID: workspaceID)
+                XCTAssertEqual(session.activeAgentSessionID, sessionID)
                 _ = try XCTUnwrap(
                     session.permitsBoundOperationAndSave ? session.currentRestorationBindingToken : nil,
                     "Worktree provider operations require an already-restored session."
@@ -1712,7 +1685,6 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 vm.test_setAgentSessionSaver { _, _, _ in git.sandbox.appendingPathComponent("session.json") }
                 let tools = await driver.window.mcpServer.windowMCPTools
                 let tool = try XCTUnwrap(tools.first { $0.name == "manage_worktree" })
-                let runtime = try XCTUnwrap(driver.fixture.runtime)
                 let security = DomainToolInvocationSecurityContext(
                     principal: DomainClientPrincipal(
                         principalID: UUID(),

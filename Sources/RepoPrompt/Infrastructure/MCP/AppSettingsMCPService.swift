@@ -2,6 +2,7 @@ import Foundation
 import JSONSchema
 import MCP
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
@@ -15,7 +16,8 @@ final class AppSettingsMCPService: Service {
     static let toolName = MCPGlobalToolName.appSettings
     private static let humanOnlySettingKeys: Set<String> = [
         "agent_mode.codex_hook_approval_strict_mode_enabled",
-        "agent_mode.codex_hook_approval_strict_mode_workspace_overrides"
+        "agent_mode.codex_hook_approval_strict_mode_workspace_overrides",
+        "file_system.respect_gitignore"
     ]
 
     let domainRegistrationID = MCPDomainToolRegistrationID()
@@ -130,7 +132,7 @@ final class AppSettingsMCPService: Service {
 
         let settings: [Value] = await MainActor.run {
             definitions.map { definition in
-                definition.catalogValue(readingFrom: store, detailed: detailed)
+                definition.catalogValue(value: definition.read(store), detailed: detailed, writable: !Self.humanOnlySettingKeys.contains(definition.key))
             }
         }
 
@@ -570,7 +572,7 @@ private struct AppSettingDefinition: @unchecked Sendable {
         self.defaultOptionsAgent = defaultOptionsAgent
     }
 
-    func catalogValue(value: Value? = nil, detailed: Bool = true) -> Value {
+    func catalogValue(value: Value? = nil, detailed: Bool = true, writable: Bool = true) -> Value {
         var object: [String: Value] = [
             "key": .string(key),
             "group": .string(group),
@@ -578,7 +580,7 @@ private struct AppSettingDefinition: @unchecked Sendable {
         ]
         if detailed {
             object["description"] = .string(description)
-            object["writable"] = .bool(true)
+            object["writable"] = .bool(writable)
             if let label, !label.isEmpty {
                 object["label"] = .string(label)
             }
@@ -599,11 +601,6 @@ private struct AppSettingDefinition: @unchecked Sendable {
             object["value"] = value
         }
         return .object(object)
-    }
-
-    @MainActor
-    func catalogValue(readingFrom store: GlobalSettingsStore, detailed: Bool = true) -> Value {
-        catalogValue(value: read(store), detailed: detailed)
     }
 }
 
@@ -795,7 +792,7 @@ private enum AppSettingsMCPRegistry {
             group: "context_builder",
             description: "CLI agent used by the Context Builder MCP tool. Reads may return a saved ID outside allowed_values, which lists accepted writes.",
             allowedValues: AgentProviderKind.allCases
-                .filter { AgentModelCatalog.AgentSelectionSurface.headless.allows($0) }
+                .filter { AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows($0) }
                 .map(\.rawValue),
             read: { store in
                 let profile = store.globalAgentModelsProfile()
@@ -811,7 +808,7 @@ private enum AppSettingsMCPRegistry {
                 profile.contextBuilderAgentRaw = kind.rawValue
                 if profile.contextBuilderModelsByAgent?[kind.rawValue] == nil {
                     profile = profile.replacingContextBuilderModel(
-                        AgentModelCatalog.defaultModelRaw(for: kind),
+                        AgentModelCatalog.defaultModelRaw(for: kind, surface: .contextBuilder),
                         for: kind.rawValue
                     )
                 }
@@ -832,7 +829,9 @@ private enum AppSettingsMCPRegistry {
             write: { store, value in
                 var profile = store.globalAgentModelsProfile()
                 let agent = contextBuilderAgent(in: profile)
-                let modelRaw = try optionalString(from: value)
+                let modelRaw = try optionalString(from: value).map {
+                    AgentModelCatalog.AgentSelectionSurface.contextBuilder.canonicalStandaloneModelRaw($0, for: agent)
+                }
                 if modelRaw != nil, profile.contextBuilderAgentRaw != agent.rawValue {
                     // Runtime resolution needs a usable agent as well as the model.
                     profile.contextBuilderAgentRaw = agent.rawValue
@@ -976,6 +975,14 @@ private enum AppSettingsMCPRegistry {
 
         // File-system / ignore preferences. Local .repo_ignore file content remains
         // repository content; this group exposes app-wide scalar behavior only.
+        boolSetting(
+            key: "file_system.respect_gitignore",
+            group: "file_system",
+            description: "Whether to honor .gitignore rules. Only a human can change this in RepoPrompt Settings.",
+            read: { .bool($0.respectGitignore()) },
+            write: { try $0.setRespectGitignore(requiredBool(from: $1)) },
+            afterWrite: fileSystemPreferencesDidChangeHook(key: "file_system.respect_gitignore")
+        ),
         boolSetting(
             key: "file_system.respect_repo_ignore",
             group: "file_system",
@@ -1564,7 +1571,7 @@ private enum AppSettingsMCPRegistry {
         case .openCode:
             .openCode
         case .antigravity:
-            nil
+            .antigravity
         case .devin:
             .devin
         case .cursor:
@@ -1593,6 +1600,7 @@ private enum AppSettingsMCPRegistry {
         case .openCode: "openCode"
         case .cursor: "cursor"
         case .grokBuild: "grokBuild"
+        case .antigravity: "antigravity"
         case .devin: "devin"
         }
     }
@@ -1707,7 +1715,7 @@ private enum AppSettingsMCPRegistry {
     private static func contextBuilderAgent(in profile: AgentModelsSettingsProfile) -> AgentProviderKind {
         guard let raw = profile.contextBuilderAgentRaw,
               let agent = AgentProviderKind(rawValue: raw),
-              AgentModelCatalog.AgentSelectionSurface.headless.allows(agent)
+              AgentModelCatalog.AgentSelectionSurface.contextBuilder.allows(agent)
         else { return .claudeCode }
         return agent
     }
@@ -1728,7 +1736,7 @@ private enum AppSettingsMCPRegistry {
         } else {
             request.availability
         }
-        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .headless)
+        let discoveryAgents = AgentModelCatalog.discoveryAgents(availability: catalogAvailability, surface: .contextBuilder)
         let filteredAgents: [AgentModelCatalog.DiscoveryAgent] = if let agentFilter = request.agentFilter {
             discoveryAgents.filter { $0.agent == agentFilter && $0.available }
         } else {

@@ -21,6 +21,7 @@ struct AgentQuietTranscriptDisplayCache {
 
     let key: Key
     let result: AgentTranscriptProjectionBuilder.DisplayMaskResult
+    let renderEntries: AgentTranscriptRenderEntries
 }
 
 @MainActor
@@ -67,7 +68,9 @@ extension AgentModeViewModel {
                 anchorVisits: result.anchorVisits, archiveBlockVisits: archive.blockVisits, archiveRowVisits: archive.rowVisits
             )
         }
-        session.quietTranscriptDisplayCache = .init(key: key, result: result)
+        session.quietTranscriptDisplayCache = .init(
+            key: key, result: result, renderEntries: .init(blocks: result.presentation.visibleBlocks)
+        )
         #if DEBUG
             perfRecorder.increment("quiet.display.cache.build", tabID: session.tabID)
             perfRecorder.event("quiet.display.work", tabID: session.tabID, fields: [
@@ -78,15 +81,84 @@ extension AgentModeViewModel {
         return true
     }
 
+    func selectedRestorationSettlement() -> AgentSelectedRestorationSettlement {
+        AgentTranscriptPanePresentation.restorationSettlement(transcriptPaneInput(tabID: currentTabID, session: activeSession))
+    }
+
+    func transcriptPaneInput(tabID: UUID?, session: TabSession?) -> AgentTranscriptPanePresentation.Input {
+        let paneOwner = transcriptPaneTargetOwner()
+        // Only the resolved installed owner authorizes session evidence (scope, content, run, record);
+        // awaiting-owner, settled-unowned and no-workspace targets carry none (§4.5).
+        let authorizedOwner: SessionIndexOwner? = if case let .owner(owner) = paneOwner {
+            owner
+        } else {
+            nil
+        }
+        let scope = authorizedOwner.flatMap { owner in
+            session.flatMap(transcriptPresentationScope(for:)).flatMap { $0.owner == owner ? $0 : nil }
+        }
+        let targetWorkspaceID: UUID? = switch paneOwner {
+        case let .owner(owner): owner.workspaceID
+        case let .activationFailed(owner): owner.workspaceID
+        case let .awaitingOwner(workspaceID): workspaceID
+        case .noWorkspace: nil
+        case let .settledUnowned(workspaceID, _): workspaceID
+        }
+        let discovery = agentSessionLinkDiscoveryState
+        let isDiscoveryPending = targetWorkspaceID != nil
+            && !discovery.isComplete
+            && discovery.epoch.workspaceID == targetWorkspaceID
+        let presentation = scopedActiveTranscriptPresentation(for: tabID)
+        let content = scope.flatMap { _ -> AgentTranscriptPaneContentFacts? in
+            guard presentation.tabID == tabID, let contentScope = activeTranscriptPresentationScope else { return nil }
+            return AgentTranscriptPaneContentFacts(
+                scope: contentScope,
+                hasUsableContent: !presentation.visibleRows.isEmpty || !presentation.workingRows.isEmpty,
+                hasArchivedHistory: !(session?.archivedTranscriptSnapshot.blocks.isEmpty ?? true)
+            )
+        }
+        let runtimeUnavailable: AgentTranscriptPanePresentation.UnavailableReason? = if scope?.binding != nil, let session {
+            switch session.qualifiedRestorationReadiness {
+            case .interrupted: .interrupted
+            case .terminal(_, .missingPayload): .missing
+            case .terminal: .loadFailed
+            default: nil
+            }
+        } else {
+            nil
+        }
+        return AgentTranscriptPanePresentation.Input(
+            target: AgentTranscriptPaneTarget(
+                owner: paneOwner,
+                tabID: tabID,
+                sessionActivationGeneration: sessionActivationGeneration,
+                scope: scope
+            ),
+            content: content,
+            localConversation: scope.flatMap { scope in
+                guard let session, let origin = session.localConversationOrigin else { return nil }
+                return .init(
+                    scope: scope,
+                    origin: origin,
+                    isSendingFirstMessage: !session.hasSentFirstMessage && session.isComposerStartPending
+                )
+            },
+            liveRunScope: session.flatMap { $0.runState.isActive || $0.hasBindingBlockingInteraction ? scope : nil },
+            isDiscoveryPending: isDiscoveryPending,
+            record: scope.flatMap { transcriptRestoration.record(for: $0.tabID) },
+            runtimeUnavailable: runtimeUnavailable
+        )
+    }
+
     func makeTranscriptUISnapshot() -> AgentTranscriptUISnapshot {
         let tabID = currentTabID
         let session = activeSession
         let paneInput = transcriptPaneInput(tabID: tabID, session: session)
         let scopedBase = scopedActiveTranscriptPresentation(for: tabID)
         let cached = session.flatMap { session in
-            session.quietTranscriptDisplayCache.flatMap { $0.key == quietDisplayKey(session, base: scopedBase) ? $0.result : nil }
+            session.quietTranscriptDisplayCache.flatMap { $0.key == quietDisplayKey(session, base: scopedBase) ? $0 : nil }
         }
-        let scopedPresentation = cached?.presentation ?? scopedBase
+        let scopedPresentation = cached?.result.presentation ?? scopedBase
         // Existing rows/history survive a rejected operation, not a content-identity replacement.
         let canPresentExistingTranscript = paneInput.content?.canPresentExistingTranscript(for: paneInput.target) == true
         let contentScopeMismatches = activeTranscriptContentScopeMismatches(paneInput.target)
@@ -96,6 +168,7 @@ extension AgentModeViewModel {
         return AgentTranscriptUISnapshot(
             currentTabID: tabID,
             presentation: presentation,
+            renderEntries: contentScopeMismatches && !canPresentExistingTranscript ? nil : cached?.renderEntries,
             isHydrated: isActiveTranscriptPresentationHydrated(for: tabID),
             presentationRevision: activeTranscriptPresentationRevision(for: tabID),
             displayMaskRevision: session?.quietLedger.displayMaskRevision ?? 0,
@@ -104,10 +177,8 @@ extension AgentModeViewModel {
             activeBashLiveExecutionByItemID: activeBashLiveExecutionByItemID,
             runtimeFooterByItemID: agentMessageRuntimeFooters(for: tabID),
             fallbackFollowArmingState: session?.transcriptAutoFollowArmingState ?? .armed,
-            archivedBlocks: canPresentExistingTranscript ? cached?.archivedBlocks ?? session?.archivedTranscriptSnapshot.blocks ?? [] : [],
-            panePresentation: AgentTranscriptPanePresentation.resolve(paneInput)
-                // Nil rejects stale candidate evidence; it never authorizes welcome (§4.5).
-                ?? .restoring,
+            archivedBlocks: canPresentExistingTranscript ? cached?.result.archivedBlocks ?? session?.archivedTranscriptSnapshot.blocks ?? [] : [],
+            panePresentation: AgentTranscriptPanePresentation.resolve(paneInput),
             paneTarget: paneInput.target
         )
     }

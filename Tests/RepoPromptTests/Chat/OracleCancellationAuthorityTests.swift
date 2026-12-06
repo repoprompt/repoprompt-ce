@@ -714,6 +714,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             let deletionPaused = expectation(description: "Exact old-owner deletion ready")
             let fence = TestReleaseFence(name: "Old root deletion cleanup")
             var observedDeletionID: UUID?
+            let reservedTurn = try oracle.beginPhysicalOracleTurn(sessionID: victim.id, workspaceID: workspace.id)
             oracle.workspaceChatSessionDeletionBeforeCommitForTesting = { sessionID in
                 guard sessionID == victim.id else { return }
                 observedDeletionID = sessionID
@@ -725,9 +726,20 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 oracle.workspaceChatSessionDeletionBeforeCommitForTesting = nil
                 fence.release()
                 await deletionTask.value
+                await oracle.finishPhysicalOracleTurn(reservedTurn)
             }) {
                 await fulfillment(of: [deletionPaused], timeout: 5)
                 XCTAssertEqual(try XCTUnwrap(observedDeletionID), victim.id)
+                XCTAssertThrowsError(try OracleHistoryAdmission.shared.requirePublication(reservedTurn)) {
+                    XCTAssertTrue($0 is CancellationError)
+                }
+                await oracle.finishPhysicalOracleTurn(reservedTurn)
+                do {
+                    let turn = try oracle.beginPhysicalOracleTurn(sessionID: victim.id, workspaceID: workspace.id)
+                    await oracle.finishPhysicalOracleTurn(turn)
+                    XCTFail("A chat closed for deletion must not admit a window turn")
+                } catch is CancellationError {}
+                XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: victim.id))
                 let index = try XCTUnwrap(composition.workspaceManager.workspaces.firstIndex { $0.id == workspace.id })
                 composition.workspaceManager.workspaces[index] = successor
                 composition.workspaceManager.activeWorkspace = successor
@@ -879,6 +891,9 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                     XCTAssertEqual(outcome, "old completed")
                 }
                 await oracle.drainTrackedAutosaves(for: workspace.id)
+                for projection in projections {
+                    XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: projection.id))
+                }
                 var successor = workspace
                 successor.customStoragePath = try XCTUnwrap(workspace.customStoragePath).appendingPathComponent("Held successor")
                 for projection in projections {
@@ -1039,12 +1054,12 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         )
     }
 
-    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func makeTabContext(workspaceID: UUID, tabID: UUID) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: tabID,
             workspaceID: workspaceID,
             activationPolicy: .foregroundWhenActive,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: tabID,
                 sourceWorkspaceID: workspaceID,
                 sourceSelectionRevision: 0,

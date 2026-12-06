@@ -1,7 +1,7 @@
 import Foundation
 
-/// A transient claim retains its originating scope, not a presentation. Existing-session claims
-/// also pin command admission; unbound local creation keeps the same object through its first bind.
+/// A transient claim retains the source of the draft. Execution uses the existing source writer
+/// or the one exact destination writer installed by the first-send handoff.
 @MainActor
 struct AgentSessionComposerSubmitClaim {
     let attempt: AgentComposerSubmitAttempt
@@ -10,6 +10,16 @@ struct AgentSessionComposerSubmitClaim {
     let scope: AgentSessionRuntimeStore.Scope
     let command: AgentSessionRuntimeStore.Command?
     let cancellation: AgentComposerStartCancellation
+    let foregroundDraftCarrier: ComposeTabState?
+
+    var canonicalHost: AgentSessionRuntimeHost? {
+        guard let host = scope.executableHost, host.workspaceActivation != nil else { return nil }
+        return host
+    }
+
+    func ownsInput(to session: AgentTabSession) -> Bool {
+        scope.submissions.isCurrent(self) && cancellation.runTarget === session && scope.sessions[session.tabID] === session
+    }
 }
 
 enum AgentSessionComposerSubmitClaimRejection: Equatable {
@@ -72,6 +82,7 @@ final class AgentSessionComposerSubmitRuntime {
         _ attempt: AgentComposerSubmitAttempt,
         command suppliedCommand: AgentSessionRuntimeStore.Command? = nil,
         presentationRejection: String? = nil,
+        foregroundDraftCarrier: ComposeTabState? = nil,
         publishesPresentation: Bool = true,
         awaitsExecutor: Bool = false,
         allowsPendingStartWithdrawal: Bool = true
@@ -85,7 +96,9 @@ final class AgentSessionComposerSubmitRuntime {
         if let pending = session.composerStartCancellation { return .rejected(.activeAttemptExists(activeAttemptID: pending.attemptID)) }
         if let active = session.activeComposerSubmitAttempt { return .rejected(.activeAttemptExists(activeAttemptID: active.id)) }
         guard !scope.isRetiring, !scope.hasReleasedWriterClaims else { return .rejected(.targetRejected(reason: "writer_retiring")) }
-        if session.restorationAdmissionFailureMessage != nil { return .rejected(.targetRejected(reason: "restoration_unavailable")) }
+        if scope.isAwaitingWorkspaceAdoption || session.isAwaitingWorkspaceAdoption || session.restorationAdmissionFailureMessage != nil {
+            return .rejected(.targetRejected(reason: "restoration_unavailable"))
+        }
         guard session.composerSubmissionToken == target.expectedSubmissionToken else { return .rejected(.targetRejected(reason: "submission_token_mismatch")) }
         if let presentationRejection { return .rejected(.targetRejected(reason: presentationRejection)) }
 
@@ -104,7 +117,8 @@ final class AgentSessionComposerSubmitRuntime {
             else { return .rejected(.targetRejected(reason: "writer_unavailable")) }
             command = admitted
         case .createAgentSessionFromSourceTab:
-            guard suppliedCommand == nil, session.activeAgentSessionID == nil,
+            guard suppliedCommand == nil, !scope.isAwaitingWorkspaceAdoption, !session.isAwaitingWorkspaceAdoption,
+                  session.activeAgentSessionID == nil,
                   target.expectedSourceAgentSessionID == nil, session.persistentSessionBindingIdentity == nil,
                   !session.bindingTransitionInProgress,
                   session.bindingTransitionGeneration == target.expectedBindingTransitionGeneration,
@@ -123,7 +137,7 @@ final class AgentSessionComposerSubmitRuntime {
         session.composerSubmissionToken = UUID()
         let claim = AgentSessionComposerSubmitClaim(
             attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration,
-            scope: scope, command: command, cancellation: cancellation
+            scope: scope, command: command, cancellation: cancellation, foregroundDraftCarrier: foregroundDraftCarrier
         )
         if publishesPresentation { scope.presentation.composerClaimChanged(session) }
         return .claimed(claim)
@@ -137,14 +151,34 @@ final class AgentSessionComposerSubmitRuntime {
               claim.sourceSession.composerStartCancellation === claim.cancellation,
               !claim.cancellation.isWithdrawn else { return false }
         if let command = claim.command { return command.isCurrent }
-        // Local creation deliberately acquires its first persistent binding after claiming input.
-        // Its creation owner and run-start admission remain responsible for that binding's effects.
         guard claim.attempt.target.route == .createAgentSessionFromSourceTab,
               !claim.sourceSession.bindingTransitionInProgress else { return false }
-        guard let sessionID = claim.sourceSession.activeAgentSessionID else { return true }
-        guard case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
-              writer.scope === scope, writer.session === claim.sourceSession else { return false }
-        return writer.isCurrent
+        if claim.sourceSession.activeAgentSessionID != nil {
+            return firstSendWriter(for: claim)?.session === claim.sourceSession
+        }
+        return claim.cancellation.destinationWriterIdentity == nil || firstSendWriter(for: claim) != nil
+    }
+
+    /// Capture the editor's submitted input even if the draft store has yet to receive that text.
+    /// A matching stored draft can then be cleared without consuming newer typing.
+    func captureSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) {
+        guard isCurrent(claim) else { return }
+        claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
+        clearSubmittedDraft(claim)
+    }
+
+    /// Record this claim's own draft consumption before publishing the empty composer. Later
+    /// rejection can distinguish that mutation from unrelated user typing without a new ledger.
+    @discardableResult
+    func clearSubmittedDraft(_ claim: AgentSessionComposerSubmitClaim) -> Bool {
+        guard let scope, isCurrent(claim), claim.scope === scope,
+              claim.sourceSession.draftMutationGeneration == claim.draftMutationGeneration,
+              claim.sourceSession.draftText == claim.attempt.rawDraftSnapshot else { return false }
+        claim.cancellation.oweDraftRestoration(claim.attempt.rawDraftSnapshot)
+        claim.cancellation.ownedDraftClearGeneration = claim.sourceSession.draftMutationGeneration
+            &+ (claim.sourceSession.draftText.isEmpty ? 0 : 1)
+        scope.drafts.write(tabID: claim.sourceSession.tabID, text: "")
+        return true
     }
 
     /// Cleanup never requires new-command admission. It may release a retired or replaced
@@ -158,18 +192,63 @@ final class AgentSessionComposerSubmitRuntime {
         return true
     }
 
-    func alias(_ claim: AgentSessionComposerSubmitClaim, to destination: AgentTabSession) -> Bool {
+    func alias(
+        _ claim: AgentSessionComposerSubmitClaim,
+        to destination: AgentTabSession,
+        requirement: AgentSessionRuntimeStore.CommandRequirement = .restored
+    ) -> Bool {
         guard isCurrent(claim), let scope, scope.sessions[destination.tabID] === destination,
+              claim.attempt.target.route == .createAgentSessionFromSourceTab, claim.sourceSession !== destination,
+              claim.sourceSession.activeAgentSessionID == nil, claim.cancellation.destinationWriterIdentity == nil,
               destination.composerStartCancellation == nil,
               let id = destination.activeAgentSessionID,
               case let .unique(writer) = scope.resolveWriter(sessionID: id),
-              writer.session === destination, writer.isCurrent,
+              writer.scope === scope, writer.session === destination,
+              case .success = writer.admitCommand(requirement),
               !destination.runState.isActive, destination.activeRunOwnership == nil else { return false }
         claim.cancellation.alias(to: destination, identity: writer.identity)
         destination.composerStartCancellation = claim.cancellation
         destination.noteMonitorObservationInputsChanged()
         scope.presentation.composerClaimChanged(destination)
         return true
+    }
+
+    /// First-save admission consumes this writer; the queued input keeps its exact
+    /// incarnation when the same writer becomes eligible for restored execution.
+    func bindFirstSendInPlace(_ claim: AgentSessionComposerSubmitClaim, writer: AgentSessionRuntimeStore.Writer) {
+        precondition(claim.command == nil && claim.scope === scope && writer.scope === scope)
+        precondition(writer.session === claim.sourceSession && claim.cancellation.destinationWriterIdentity == nil)
+        claim.cancellation.captureSourceWriter(writer.identity)
+    }
+
+    private func firstSendWriter(for claim: AgentSessionComposerSubmitClaim) -> AgentSessionRuntimeStore.Writer? {
+        guard let scope, claim.scope === scope,
+              let session = claim.cancellation.runTarget, session.composerStartCancellation === claim.cancellation,
+              let identity = claim.cancellation.destinationWriterIdentity ?? claim.cancellation.sourceWriterIdentity,
+              let writer = scope.originatingWriter(identity: identity, session: session),
+              writer.isCurrent else { return nil }
+        return writer
+    }
+
+    func commitFirstSendCreation(
+        _ handle: AgentSessionCreationHandle, claim: AgentSessionComposerSubmitClaim
+    ) async -> AgentSessionSaveCoreResult {
+        guard isCurrent(claim),
+              let writer = firstSendWriter(for: claim), writer.session === handle.session
+        else {
+            return .deferred("The session creation owner changed.")
+        }
+        return await writer.scope.persistence.commitConfiguredCreation(handle, writer: writer)
+    }
+
+    func dispatchCommand(
+        for claim: AgentSessionComposerSubmitClaim, on session: AgentTabSession
+    ) -> AgentSessionRuntimeStore.Command? {
+        guard isCurrent(claim) else { return nil }
+        let command = claim.command ?? firstSendWriter(for: claim).flatMap { try? $0.admitCommand().get() }
+        guard let command, command.writer.session === session,
+              session.composerStartCancellation === claim.cancellation, command.isCurrent else { return nil }
+        return command
     }
 
     fileprivate func isCurrent(_ cancellation: AgentComposerStartCancellation, on session: AgentTabSession) -> Bool {
@@ -249,7 +328,7 @@ final class AgentSessionComposerSubmitRuntime {
               ObjectIdentifier(session) == attempt.sourceTabSessionIdentity,
               session.activeComposerSubmitAttempt?.id == attempt.id,
               let cancellation = session.composerStartCancellation, cancellation.attemptID == attempt.id else { return nil }
-        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation)
+        return .init(attempt: attempt, sourceSession: session, draftMutationGeneration: session.draftMutationGeneration, scope: scope, command: nil, cancellation: cancellation, foregroundDraftCarrier: nil)
     }
 }
 
@@ -261,12 +340,13 @@ final class AgentComposerStartCancellation {
     let attemptID: UUID
     let sourceTabID: UUID
     let sourceObjectIdentity: ObjectIdentifier
-    let sourceWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
+    private(set) var sourceWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     private(set) weak var source: AgentTabSession?
     private(set) weak var destination: AgentTabSession?
     private(set) var destinationWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
     private weak var runtime: AgentSessionComposerSubmitRuntime?
     private let allowsPendingStartWithdrawal: Bool
+    private let originatingSteerAttempt: (runID: UUID, attemptID: UUID)?
     private var preparationOwners: Set<ObjectIdentifier> = []
     private var owedDraft: String?
     private var stopFence: AgentRunStartStopFence
@@ -277,7 +357,9 @@ final class AgentComposerStartCancellation {
     private var producerCount = 0
     private(set) var isWithdrawn = false
     private(set) var didLaunch: Bool
+    private(set) var hasAdmittedProducer = false
     private(set) var didRestoreDraft = false
+    fileprivate(set) var ownedDraftClearGeneration: UInt64?
     private(set) var isFinalized = false
     let finalized = AgentSessionLinkStopSignal<Void>()
 
@@ -289,6 +371,13 @@ final class AgentComposerStartCancellation {
         self.source = source
         self.runtime = runtime
         self.allowsPendingStartWithdrawal = allowsPendingStartWithdrawal
+        if attempt.target.expectedRunState.isActive, let runID = attempt.target.expectedRunID,
+           let attemptID = attempt.target.expectedRunAttemptID
+        {
+            originatingSteerAttempt = (runID, attemptID)
+        } else {
+            originatingSteerAttempt = nil
+        }
         executorEntered = !awaitsExecutor
         stopFence = AgentRunStartStopFence(session: source)
         didLaunch = source.runState.isActive || source.activeRunOwnership != nil
@@ -330,6 +419,17 @@ final class AgentComposerStartCancellation {
         return true
     }
 
+    /// Departure may withdraw a local steer before its optimistic input is published, but not
+    /// a fresh submission that has since handed ownership to its own admitted attempt.
+    func withdrawForPresentationDeparture(on session: AgentTabSession) -> Bool {
+        guard !hasAdmittedProducer else { return false }
+        if withdraw(on: session) { return true }
+        guard allowsPendingStartWithdrawal, let originatingSteerAttempt,
+              session.runState.isActive, session.runID == originatingSteerAttempt.runID,
+              session.activeRunAttemptID == originatingSteerAttempt.attemptID else { return false }
+        return cancelPresentedInput(on: session)
+    }
+
     func beginExecution() -> Bool {
         guard !executionClaimed, !isWithdrawn, !isFinalized else { return false }
         executionClaimed = true
@@ -346,11 +446,20 @@ final class AgentComposerStartCancellation {
         runtime?.restoreDraft(self, message: message)
     }
 
+    func takeOwedDraftForRecovery() -> String? {
+        takeOwedDraft()
+    }
+
     fileprivate func takeOwedDraft() -> String? {
         guard let text = owedDraft else { return nil }
         owedDraft = nil
         didRestoreDraft = true
         return text
+    }
+
+    fileprivate func captureSourceWriter(_ identity: AgentSessionRuntimeStore.WriterIdentity) {
+        precondition(sourceWriterIdentity == nil)
+        sourceWriterIdentity = identity
     }
 
     fileprivate func alias(to session: AgentTabSession, identity: AgentSessionRuntimeStore.WriterIdentity) {
@@ -414,6 +523,11 @@ final class AgentComposerStartCancellation {
     /// Register before creating a child task, not on its first scheduled actor turn.
     func retainProducer() {
         producerCount += 1
+    }
+
+    func admitProducer() {
+        hasAdmittedProducer = true
+        retainProducer()
     }
 
     func releaseProducer() {

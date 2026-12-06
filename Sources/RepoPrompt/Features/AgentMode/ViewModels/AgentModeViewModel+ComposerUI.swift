@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAIContracts
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
@@ -34,7 +35,8 @@ extension AgentModeViewModel {
     func cancelOracleBackground(target: OracleBackgroundCancelTarget) async -> Bool {
         let tabID = target.owner.binding.tabID
         guard composerOracleBackgroundCancelTarget(tabID: tabID) == target,
-              let session = sessions[tabID], let drain = closeOracleBackground(for: session)
+              let session = sessions[tabID],
+              let drain = interactionRuntime.closeOracleBackground(for: session)
         else { return false }
         _ = await OracleBackgroundInvocationRegistry.awaitDrain(drain, timeout: 30)
         return true
@@ -53,70 +55,8 @@ extension AgentModeViewModel {
         return makeRunCancelTarget(tabID: tabID, session: session)
     }
 
-    func makeComposerProps(tabID explicitTabID: UUID? = nil) -> AgentComposerProps {
-        let tabID = explicitTabID ?? currentTabID
-        let session = tabID.flatMap { sessions[$0] }
-        let isMCPControlled = isMCPControlled(tabID: tabID)
-        let isCodexRunActive: Bool = {
-            guard selectedAgent == .codexExec, let tabID else { return false }
-            return isTabRunning(tabID)
-        }()
-        let cancelTarget = composerRunCancelTarget(tabID: tabID)
-        let submitTarget = makeComposerSubmitTarget(tabID: tabID, session: session)
-        let acpControls = acpModelParameterControls(session: session)
-        // Cursor's catalog can refresh while a run is active. Metadata disappearing must
-        // not unlock a model/configuration already captured by that run.
-        let acpRunLocksModelControls = session?.runState.isActive == true
-            && (selectedAgent == .cursor || !acpControls.isEmpty)
-        let routerControlsFreshTask = session.map(isGlobalModelRouterControllingFreshTask) ?? false
-        let selectedRouterServiceID = routerControlsFreshTask
-            ? modelRouterSettingsStore.modelRouterConfiguration().selectedBackendID : nil
-        let automaticRouterServiceName = selectedRouterServiceID.flatMap { modelRouterRuntime?.serviceDisplayNamesByID[$0] }
-        let autoEffortConfiguration = modelRouterSettingsStore.autoEffortConfiguration()
-        let autoEffortServiceName = autoEffortConfiguration.enabled
-            ? autoEffortConfiguration.selectedBackendID.flatMap { modelRouterRuntime?.serviceDisplayNamesByID[$0] } ?? "Unavailable service"
-            : nil
-        return AgentComposerProps(
-            computerUse: computerUseComposerProps(session: session),
-            imageAttachmentNotice: imageAttachmentNotice,
-            currentTabID: tabID,
-            submitTarget: submitTarget,
-            attachments: AgentAttachmentStripSnapshot(
-                scopeTabID: tabID,
-                attachments: pendingFileAttachments,
-                taggedFileAttachments: pendingTaggedFileAttachments
-            ),
-            runState: runState,
-            cancelTarget: cancelTarget,
-            backgroundCancelTarget: composerOracleBackgroundCancelTarget(tabID: tabID),
-            isAgentBusy: isAgentBusy,
-            isWaitingForInstruction: isWaitingForInstruction,
-            canUseLinkedAgentSession: hasLinkedAgentSession(for: tabID),
-            isCurrentTabMCPControlled: isMCPControlled,
-            areModelControlsDisabled: isMCPControlled || acpRunLocksModelControls || routerControlsFreshTask,
-            providerControls: activeProviderControlsBinding,
-            isCodexRunActive: isCodexRunActive,
-            hasAvailableAgentProviders: hasAvailableAgentProviders,
-            canSendWithCurrentProvider: canSendWithCurrentProvider,
-            isRoutingFreshTask: tabID.map { freshTaskRoutingByTabID[$0] != nil } ?? false,
-            isGlobalModelRouterControllingFreshTask: routerControlsFreshTask,
-            automaticRouterServiceName: automaticRouterServiceName,
-            autoEffortServiceName: autoEffortServiceName,
-            unavailableSelectedAgentMessage: unavailableSelectedAgentMessage,
-            selectedAgent: selectedAgent,
-            selectedModelRaw: selectedModelRaw,
-            selectedModelDisplayName: selectedModelDisplayName,
-            selectedReasoningEffortRaw: selectedReasoningEffortRaw,
-            selectedReasoningEffortDisplayName: selectedReasoningEffortDisplayName,
-            acpModelParameterControls: acpControls,
-            availableAgents: availableAgents,
-            isProviderPickerLockedForCurrentTab: isProviderPickerLocked(tabID: tabID),
-            lockedAgentSelectionMessage: lockedAgentSelectionMessage(tabID: tabID),
-            autoEditEnabled: autoEditEnabled,
-            stagedSlashCommand: stagedSlashCommandProps(tabID: tabID),
-            draftRestorationEvent: draftRestorationEvent.map(AgentDraftRestorationProps.init),
-            fileTagLookupContextIdentity: agentWorkspaceLookupContextIdentity(tabID: tabID, session: session)
-        )
+    func makeComposerProps(tabID: UUID? = nil) -> AgentComposerProps {
+        AgentComposerProjection.props(vm: self, subject: .currentTab, tabID: tabID)
     }
 
     /// Pure presentation: no companion lookup, configuration IO, or permission probing.
@@ -131,7 +71,9 @@ extension AgentModeViewModel {
         )
     }
 
-    private func acpModelParameterControls(session: TabSession?) -> [AgentComposerModelParameterControlProps] {
+    func acpModelParameterControls(session: TabSession?, agent: AgentProviderKind? = nil, model: String? = nil, parameterSelections: [ACPModelParameterSelection]? = nil) -> [AgentComposerModelParameterControlProps] {
+        let selectedAgent = agent ?? selectedAgent
+        let selectedModelRaw = model ?? selectedModelRaw
         guard let providerID = selectedAgent.acpProviderID else { return [] }
         // Pure projection over the held demand-scoped observation (OpenCode) or the
         // runtime Cursor snapshot. Never invent choices or launch discovery here. While the OpenCode observation
@@ -157,7 +99,7 @@ extension AgentModeViewModel {
         let resolved = ACPModelParameterResolver.resolve(
             providerID: providerID,
             selectedModelRaw: selectedModelRaw,
-            persistedSelections: session?.acpModelParameterSelections ?? [],
+            persistedSelections: session?.acpModelParameterSelections ?? parameterSelections ?? [],
             workspacePath: workspacePath,
             openCodeParameters: providerID == .openCode ? openCodeModelParameterObservation : nil
         )
@@ -169,7 +111,7 @@ extension AgentModeViewModel {
                 configID: parameter.definition.configID,
                 displayName: parameter.definition.displayName,
                 selectedValueRaw: parameter.selectedChoice.rawValue,
-                savedValueRaw: ACPModelParameterResolver.effectiveSelections(providerID: providerID, selectedModelRaw: selectedModelRaw, persistedSelections: session?.acpModelParameterSelections ?? []).last {
+                savedValueRaw: ACPModelParameterResolver.effectiveSelections(providerID: providerID, selectedModelRaw: selectedModelRaw, persistedSelections: session?.acpModelParameterSelections ?? parameterSelections ?? []).last {
                     $0.identity == ACPModelParameterIdentity(providerID: providerID, baseModelRaw: parameter.baseModelRaw, kind: parameter.definition.kind)
                 }?.valueRaw,
                 selectedDisplayName: parameter.selectedChoice.displayName,
@@ -180,7 +122,14 @@ extension AgentModeViewModel {
     }
 
     func makeComposerSubmitTarget(tabID: UUID?, session: TabSession?) -> AgentComposerSubmitTarget? {
-        guard let tabID else { return nil }
+        guard let tabID,
+              refusedWorkspaceActivationOwner == nil,
+              canonicalWorkspaceHostPreparation == nil || !isAwaitingWorkspaceAdoption
+        else { return nil }
+        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
+        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
+            return nil
+        }
         let resolvedSession: TabSession
         if let heldSession = session ?? sessions[tabID] {
             resolvedSession = heldSession
@@ -190,11 +139,7 @@ extension AgentModeViewModel {
             guard explicitActiveSessionID(for: tabID) == nil else { return nil }
             resolvedSession = self.session(for: tabID)
         }
-        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
-        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
-            return nil
-        }
-        guard resolvedSession.restorationAdmissionFailureMessage == nil,
+        guard resolvedSession.operationAdmissionFailureMessage == nil,
               !resolvedSession.isComposerSubmissionInFlight,
               !resolvedSession.isPreparingInitialWorktree,
               !resolvedSession.isChangingExecutionLocation
@@ -239,6 +184,39 @@ extension AgentModeViewModel {
         )
     }
 
+    /// Single-authority explanation for why Send is currently unavailable for this tab.
+    /// Read-only: never allocates or mutates a `TabSession`.
+    func composerSubmitDisabledReason(tabID: UUID?, session: TabSession?) -> String? {
+        if refusedWorkspaceActivationOwner != nil {
+            return Self.workspaceActivationFailureMessage
+        }
+        if canonicalWorkspaceHostPreparation != nil, isAwaitingWorkspaceAdoption {
+            return "Wait for this workspace to finish loading."
+        }
+        guard let tabID else { return nil }
+        let expectedInitialStartLocation = initialStartLocationProps(tabID: tabID)?.selection
+        if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
+            return "Wait for this workspace to finish loading."
+        }
+        let resolvedSession = session ?? sessions[tabID]
+        if resolvedSession?.composerStartCancellation != nil {
+            return nil
+        }
+        if let message = resolvedSession?.operationAdmissionFailureMessage {
+            return message
+        }
+        if resolvedSession == nil, explicitActiveSessionID(for: tabID) != nil {
+            return TabSession.loadingAdmissionFailureMessage
+        }
+        if resolvedSession?.isPreparingInitialWorktree == true {
+            return "Wait for worktree preparation to finish."
+        }
+        if resolvedSession?.isChangingExecutionLocation == true {
+            return "Wait for execution location changes to finish."
+        }
+        return nil
+    }
+
     func syncComposerUIState(tabID: UUID? = nil) {
         invalidateRepromptIfNeeded()
         #if DEBUG
@@ -254,7 +232,7 @@ extension AgentModeViewModel {
             perfRecorder.event("ui.syncAllActiveUIState", tabID: tabID)
         #endif
         syncComposerUIState(tabID: tabID)
-        syncStatusPillsUIState()
+        ui.statusPills.update(makeStatusPillsSnapshot())
         syncRuntimeMetricsUIState()
         // Sidebar revision should publish only on sidebar-relevant changes (session
         // list, sort, search, visible count). `syncSidebarUIState()` still republishes
@@ -286,7 +264,7 @@ extension AgentModeViewModel {
             syncComposerUIState(tabID: tabID)
         }
         if invalidation.contains(.statusPills) {
-            syncStatusPillsUIState()
+            ui.statusPills.update(makeStatusPillsSnapshot())
         }
         if invalidation.contains(.runtimeMetrics) {
             syncRuntimeMetricsUIState()

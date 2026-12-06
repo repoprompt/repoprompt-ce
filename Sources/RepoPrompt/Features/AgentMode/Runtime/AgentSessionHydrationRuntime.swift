@@ -1,15 +1,10 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
-struct AgentPersistentBindingTransitionToken: Equatable {
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier
-    let binding: AgentPersistentSessionBindingIdentity?
-    let transitionGeneration: UInt64
-    let sourceItemsRevision: Int
-
+extension AgentPersistentBindingTransitionToken {
     @MainActor
     func matches(_ session: AgentTabSession) -> Bool {
         session.tabID == tabID && ObjectIdentifier(session) == sessionIdentity
@@ -17,6 +12,11 @@ struct AgentPersistentBindingTransitionToken: Equatable {
             && session.bindingTransitionGeneration == transitionGeneration
             && session.sourceItemsRevision == sourceItemsRevision
     }
+}
+
+struct AgentPersistedHydrationCommitToken: Equatable {
+    let transition: AgentPersistentBindingTransitionToken
+    let requestedSessionID: UUID
 }
 
 /// Reads and commits persisted payloads for an exact runtime incarnation. Optional display
@@ -65,7 +65,7 @@ enum AgentSessionHydrationRuntime {
         case missing
         case failed(Error)
         case cancelled(Error?)
-        // Candidates only: the presenter must still own its exact presentation attempt.
+        // Candidates only: the caller checks its exact load operation before settling.
         case sourceSuperseded
         case localProjection(Error?)
         case obsolete
@@ -102,8 +102,8 @@ enum AgentSessionHydrationRuntime {
     }
 
     /// Commits only the original writer's terminal proof, before its compatibility latch.
-    /// Source supersession additionally requires the caller's current presentation-attempt
-    /// check; it alone may settle despite revision drift. This is not a retry or payload apply.
+    /// Source supersession also requires the caller's exact load operation. When presented,
+    /// the corresponding presentation attempt must still be current.
     @discardableResult
     static func settleTerminal(_ attempt: Attempt, reason: AgentSessionRestorationReadiness.Failure) -> Bool {
         let canSettle = reason == .sourceRevisionSuperseded
@@ -218,6 +218,8 @@ enum AgentSessionHydrationRuntime {
         }
         session.codexConversationID = persisted.codexConversationID
         session.codexRolloutPath = persisted.codexRolloutPath
+        session.codexInstructionMode = persisted.codexInstructionMode
+        session.subscriptionAccountBinding = persisted.subscriptionAccountBinding
         session.providerCleanupHandle = persisted.resolvedProviderCleanupHandle
         session.codexModel = persisted.codexModel
         session.codexReasoningEffort = persisted.codexReasoningEffort
@@ -256,10 +258,14 @@ enum AgentSessionHydrationRuntime {
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID
+        session.ownedSubagentOf = persisted.ownedSubagentOf
         // The index wins when placement changed while the payload was being read.
         session.organizationalParentID = indexedPlacement?.organizationalParentID ?? persisted.organizationalParentID
         session.delegationScopeID = indexedPlacement?.delegationScopeID ?? persisted.delegationScopeID
         session.isMCPOriginated = persisted.isMCPOriginated
+        session.originWorkflowID = persisted.originWorkflowID
+        session.originWorkflowDisplayName = persisted.originWorkflowDisplayName
+        session.lastRunStartedAt = persisted.lastRunStartedAt
         session.worktreeBindings = persisted.worktreeBindings
         session.worktreeMergeOperations = persisted.worktreeMergeOperations
         session.nextSequenceIndex = payload.transcript.nextSequenceIndex
@@ -306,14 +312,16 @@ enum AgentSessionHydrationRuntime {
             sourceItemID: persisted.pendingHandoffSourceItemID,
             defersProviderLockUntilSend: persisted.pendingHandoffDefersProviderLockUntilSend,
             isStagedForSend: false,
+            awaitsLocalClaudeOverflowInput: persisted.pendingHandoffAwaitsLocalClaudeOverflowInput == true && persisted.pendingHandoffPayload?.isEmpty == false,
             executionLocationFailure: persisted.pendingHandoffExecutionLocationFailure,
             providerSwitchDelivery: persisted.pendingHandoffProviderSwitchDelivery
         )
+        restoreCodexMetadata(from: persisted, to: session)
         session.selfCompactState = persisted.selfCompactState ?? .init()
         session.selfCompactPersistenceWarning = persisted.selfCompactPersistenceWarning
         session.contextWindowCapacity = persisted.contextWindowCapacity
+        session.claudeWakeCompactionSpentConversation = persisted.claudeWakeCompactionSpentConversation
         session.claudeAutoCompactWindowTokens = nil
-        restoreCodexMetadata(from: persisted, to: session)
         switch session.selectedAgent {
         case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
             session.contextCompactedAt = session.providerTokenUsageByTurn.last(where: { $0.contextCompacted })?.timestamp

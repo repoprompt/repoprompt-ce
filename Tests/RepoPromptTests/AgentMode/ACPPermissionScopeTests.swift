@@ -4,12 +4,13 @@ import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
+@testable import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import XCTest
 
 final class ACPPermissionScopeTests: XCTestCase {
     func testOrdinaryApproveNeverSelectsAnAlwaysGrantForGenericProviders() async throws {
-        for providerID: ACPProviderID in [.openCode, .cursor, .antigravity] {
+        for providerID: ACPProviderID in [.openCode, .cursor] {
             for optionID in ["allow_always", "always", "opaque-always", "once", "allow_once"] {
                 for decision: AgentApprovalDecision in [.accept, .acceptForSession, .acceptWithExecpolicyAmendment("remember")] {
                     let outcome = try await permissionOutcome(
@@ -19,6 +20,27 @@ final class ACPPermissionScopeTests: XCTestCase {
                     XCTAssertEqual(outcome["outcome"], oneTime ? "cancelled" : "selected", "\(providerID): \(decision)")
                     XCTAssertEqual(outcome["optionId"], oneTime ? nil : optionID, "\(providerID): \(decision)")
                 }
+            }
+        }
+    }
+
+    func testAntigravityPermissionSelectionStaysPerCall() async throws {
+        let persistentOptions = [
+            ["optionId": "always", "kind": "allow_always"],
+            ["optionId": "allow_session", "kind": "allow_once"],
+            ["optionId": "reject_always", "kind": "reject_always"]
+        ]
+        for withOneTime in [false, true] {
+            let options = persistentOptions + (withOneTime ? [
+                ["optionId": "allow_once", "kind": "allow_once"], ["optionId": "reject_once", "kind": "reject_once"]
+            ] : [])
+            for decision: AgentApprovalDecision in [.accept, .acceptForSession, .acceptWithExecpolicyAmendment("remember"), .decline] {
+                let outcome = try await permissionOutcome(
+                    providerID: .antigravity, decision: decision, options: options,
+                    expectedPlainApprove: withOneTime, expectedSessionScope: .oneTime
+                )
+                XCTAssertEqual(outcome["outcome"], withOneTime ? "selected" : "cancelled", "\(decision)")
+                XCTAssertEqual(outcome["optionId"], withOneTime ? (decision == .decline ? "reject_once" : "allow_once") : nil, "\(decision)")
             }
         }
     }
@@ -153,7 +175,7 @@ final class ACPPermissionScopeTests: XCTestCase {
             ["optionId": "allow_persistent", "kind": "allow_once"],
             ["optionId": "enable-always-approve", "kind": "allow_once"]
         ]
-        // Cursor's explicit user full-access setting is the remaining automatic path.
+        // Exercise automatic option selection with explicit Full Access.
         for option in invalidOptions {
             // Mixed fixtures use distinct wire IDs; the exact allow_once mislabel is
             // covered alone rather than treating duplicate option IDs as valid consent.
@@ -172,7 +194,7 @@ final class ACPPermissionScopeTests: XCTestCase {
         }
     }
 
-    func testPendingCursorFullAccessUsesOnlyGenuineOneTimeOptions() async throws {
+    func testPendingFullAccessUsesOnlyGenuineOneTimeOptions() async throws {
         let invalidOptions = [
             ["optionId": "allow_always", "kind": "allow_always"],
             ["optionId": "allow_once", "kind": "allow_always"],
@@ -186,13 +208,15 @@ final class ACPPermissionScopeTests: XCTestCase {
                 var options = [option]
                 if genuineOptionAvailable { options.append(["optionId": "opaque-once", "kind": "allow_once"]) }
                 options.append(["optionId": "reject_once", "kind": "reject_once"])
-                let result = try await autoApprovalOutcome(
-                    toolCallJSON: #"{"toolCallId":"tool-1","title":"Test tool","kind":"execute"}"#,
-                    providerID: .cursor, options: options, pendingFullAccess: true,
-                    expectedPendingAutoApproval: genuineOptionAvailable
-                )
-                XCTAssertTrue(result.approvalRequested, "The prompt must first surface with full access disabled")
-                XCTAssertEqual(result.outcome["optionId"], genuineOptionAvailable ? "opaque-once" : "reject_once", "\(option)")
+                for providerID: ACPProviderID in [.cursor, .antigravity] {
+                    let result = try await autoApprovalOutcome(
+                        toolCallJSON: #"{"toolCallId":"tool-1","title":"Test tool","kind":"execute"}"#,
+                        providerID: providerID, options: options, pendingFullAccess: true,
+                        expectedPendingAutoApproval: genuineOptionAvailable
+                    )
+                    XCTAssertTrue(result.approvalRequested, "The prompt must first surface with full access disabled")
+                    XCTAssertEqual(result.outcome["optionId"], genuineOptionAvailable ? "opaque-once" : "reject_once", "\(providerID): \(option)")
+                }
             }
         }
     }
@@ -213,9 +237,10 @@ final class ACPPermissionScopeTests: XCTestCase {
     }
 
     func testPendingFullAccessRequiresCurrentFlagAndSupportedProvider() async throws {
+        let supportedProviders: Set<ACPProviderID> = [.cursor, .antigravity]
         for providerID: ACPProviderID in [.openCode, .cursor, .antigravity, .grokBuild, .devin] {
             for enabled in [false, true] {
-                let expectedSelection = providerID == .cursor && enabled
+                let expectedSelection = supportedProviders.contains(providerID) && enabled
                 let result = try await autoApprovalOutcome(
                     toolCallJSON: #"{"toolCallId":"tool-1","title":"Test tool","kind":"execute"}"#,
                     providerID: providerID, pendingFullAccess: enabled, expectedPendingAutoApproval: expectedSelection
@@ -238,6 +263,76 @@ final class ACPPermissionScopeTests: XCTestCase {
         }
     }
 
+    func testAntigravityYoloResolvesPendingAndNewRequestsWhenSessionModeIsUnavailable() async throws {
+        let result = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-1","title":"First command","kind":"execute"}"#,
+            providerID: .antigravity, followUpKinds: ["execute"], activateYolo: true
+        )
+        XCTAssertTrue(result.approvalRequested)
+        XCTAssertEqual(result.outcome["optionId"], "allow_once")
+        XCTAssertEqual(result.followUpOptions, ["allow_once"])
+    }
+
+    func testAntigravitySecureRevocationFencesPendingAndNewApprovalsBeforeModeUpdate() async throws {
+        let secureStore = AgentPermissionSecureStore(secureStrings: SecureKeysService(secureStorage: EphemeralSecureKeyValueStore()))
+        XCTAssertTrue(secureStore.setAntigravityPermissionLevel(.yolo))
+        XCTAssertTrue(secureStore.cachedAntigravityAllowsFullAccess())
+        let result = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-1","title":"First command","kind":"execute"}"#,
+            providerID: .antigravity, followUpKinds: ["execute"], revokeSecureFullAccess: secureStore
+        )
+        XCTAssertEqual(result.outcome["optionId"], "reject_once")
+        XCTAssertEqual(result.followUpOptions, ["reject_once"])
+    }
+
+    func testAntigravityApprovalLeavesEachLaterToolCallPending() async throws {
+        let result = try await autoApprovalOutcome(
+            toolCallJSON: #"{"toolCallId":"tool-1","title":"Follow-up","kind":"execute"}"#,
+            providerID: .antigravity, manualDecision: .acceptForSession,
+            followUpKinds: [" EXECUTE ", "edit", ""]
+        )
+        XCTAssertEqual(result.outcome["optionId"], "allow_once")
+        XCTAssertEqual(result.followUpOptions, ["reject_once", "reject_once", "reject_once"])
+    }
+
+    @MainActor
+    func testAntigravityStartupUsesLatestModeWhenYoloDoesNotChange() async throws {
+        let directory = try makeTestDirectory(name: "AntigravityStartupPermission")
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let gate = try AgentSessionLinkACPResponseGate(directory: directory)
+        defer { gate.release() }
+        let provider = AgentSessionLinkCapturingACPProvider(providerID: .antigravity, commandPath: script.path, environment: [
+            "ACP_HOLD_METHOD": "initialize", "ACP_RESPONSE_GATE": gate.path, "ACP_ADVERTISE_DEFAULT_MODE": "1"
+        ])
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            acpProviderFactory: { _, _ in provider }, workspacePath: directory.path
+        )
+        let session = try harness.makeBoundSession(agent: .antigravity)
+        session.permissionProfile = .providerOverride(.antigravity(.autoEdit))
+        let command = try harness.startCommand(for: session)
+        let start = Task {
+            await harness.composition.startRun(
+                tabID: session.tabID, session: session, origin: command,
+                initialUserMessage: "Say hello", initialMessageForRun: "Say hello", attachments: []
+            )
+        }
+        try await gate.waitUntilEntered()
+        let controller = try XCTUnwrap(session.acpController)
+        addTeardownBlock { await controller.shutdown() }
+        session.permissionProfile = .providerOverride(.antigravity(.default))
+        gate.release()
+        _ = await start.value
+        await session.agentTask?.value
+
+        let defaultIsConfigured = await controller.hasConfiguredAntigravityPermissionMode("default", yolo: false)
+        XCTAssertTrue(defaultIsConfigured)
+        XCTAssertEqual(session.runState, .completed)
+        XCTAssertEqual(provider.promptedMessages.map(\.userMessage), ["Say hello"])
+        await controller.shutdown()
+        session.saveDebounceTask?.cancel()
+    }
+
     /// Responds through the real controller/transport, distinguishing automatic selection
     /// from surfaced prompts. A manual response after refused automation proves it stayed pending.
     private func autoApprovalOutcome(
@@ -251,8 +346,12 @@ final class ACPPermissionScopeTests: XCTestCase {
         pendingFullAccess: Bool? = nil,
         expectedPendingAutoApproval: Bool = false,
         manualDecision: AgentApprovalDecision = .decline,
-        wireIDJSON: String = #""permission-1""#
-    ) async throws -> (approvalRequested: Bool, outcome: [String: String]) {
+        wireIDJSON: String = #""permission-1""#,
+        followUpKinds: [String] = [],
+        activateYolo: Bool = false,
+        revokeSecureFullAccess: AgentPermissionSecureStore? = nil
+    ) async throws -> (approvalRequested: Bool, outcome: [String: String], followUpOptions: [String]) {
+        let followUpJSON = try String(decoding: JSONSerialization.data(withJSONObject: followUpKinds), as: UTF8.self)
         let optionsJSON = try String(decoding: JSONSerialization.data(withJSONObject: options), as: UTF8.self)
         let directory = try makeTestDirectory(name: "ACPAutoApprovalProvenance")
         let executable = directory.appendingPathComponent("scripted-acp")
@@ -265,6 +364,7 @@ final class ACPPermissionScopeTests: XCTestCase {
             print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
         prompt_id = None
         permission_id = json.loads(r'\#(wireIDJSON)')
+        follow_up = iter(json.loads(r'\#(followUpJSON)'))
         for line in sys.stdin:
             request = json.loads(line)
             method = request.get("method")
@@ -281,7 +381,16 @@ final class ACPPermissionScopeTests: XCTestCase {
             elif type(request.get("id")) is type(permission_id) and request.get("id") == permission_id:
                 with open(r"\#(record.path)", "a", encoding="utf-8") as output:
                     output.write(json.dumps(request["result"]["outcome"]) + "\n")
-                send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+                kind = next(follow_up, None)
+                if kind is None:
+                    send({"id": prompt_id, "result": {"stopReason": "end_turn"}})
+                else:
+                    tool_call = {"toolCallId": kind, "title": "Follow-up"}
+                    if kind: tool_call["kind"] = kind
+                    send({"id": permission_id, "method": "session/request_permission", "params": {
+                        "sessionId": "test-session", "toolCall": tool_call,
+                        "options": json.loads(r'\#(optionsJSON)')
+                    }})
         """#
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
@@ -302,13 +411,45 @@ final class ACPPermissionScopeTests: XCTestCase {
             ), runRequest: request,
             allowsProviderProcessLaunchForTesting: true
         )
+        if let secureStore = revokeSecureFullAccess {
+            controller.updateAntigravityFullAccessAuthority { secureStore.cachedAntigravityAllowsFullAccess() }
+        }
+        if providerID == .antigravity {
+            let yoloRequest = ACPRunRequest(
+                agentKind: agentKind, modelString: nil, workspacePath: directory.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil, autoApproveAllToolPermissions: true
+            )
+            let canReuseForSafe = await controller.isCompatibleWith(request: request)
+            let canReuseForYolo = await controller.isCompatibleWith(request: yoloRequest)
+            XCTAssertTrue(canReuseForSafe)
+            XCTAssertFalse(canReuseForYolo)
+        }
         do {
             _ = try await controller.bootstrap()
             await controller.setAutoApproveAllToolPermissions(fullAccess)
             let events = await controller.events
             let consumer = Task { () -> Bool in
+                var sawApproval = false
                 for await event in events {
                     if case let .approvalRequested(approval) = event {
+                        if let secureStore = revokeSecureFullAccess, !sawApproval {
+                            await controller.setAutoApproveAllToolPermissions(true)
+                            XCTAssertTrue(secureStore.setAntigravityPermissionLevel(.default))
+                            let submitted = await controller.respondToPendingPermissionRequestForFullAccess(id: approval.requestID.displayValue)
+                            XCTAssertFalse(submitted, "Committed revocation applies while the actor's Full Access flag is still on")
+                        }
+                        if activateYolo, !sawApproval {
+                            do {
+                                try await controller.applyAntigravityPermissionMode("yolo", yolo: true)
+                            } catch {
+                                XCTFail("Yolo can use one-time ACP options when a native mode selector is unavailable: \(error)")
+                            }
+                            sawApproval = true
+                            // Fall back to denial if activation didn't consume the
+                            // receipt so the failing test cannot strand the fixture.
+                            await controller.respondToPermissionRequest(id: approval.requestID.displayValue, decision: .decline)
+                            continue
+                        }
                         if let pendingFullAccess {
                             XCTAssertNotNil(UUID(uuidString: approval.requestID.displayValue), "Approval identity is not the provider's wire ID")
                             // Revoke a previously enabled flag too: the response must use
@@ -329,20 +470,23 @@ final class ACPPermissionScopeTests: XCTestCase {
                                 return true
                             }
                         }
-                        await controller.respondToPermissionRequest(id: approval.requestID.displayValue, decision: manualDecision)
-                        return true
+                        await controller.respondToPermissionRequest(
+                            id: approval.requestID.displayValue,
+                            decision: sawApproval ? .decline : manualDecision
+                        )
+                        sawApproval = true
+                        if followUpKinds.isEmpty { return true }
                     }
                 }
-                return false
+                return sawApproval
             }
             try await controller.prompt(AgentMessage(userMessage: "Run"), request: request)
             await controller.shutdown()
             let approvalRequested = await consumer.value
             let responses = try String(contentsOf: record, encoding: .utf8).split(separator: "\n")
-            XCTAssertEqual(responses.count, 1, "Exactly one wire response: refused automation must not send or consume the prompt")
-            let response = try XCTUnwrap(responses.first)
-            let outcome = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.utf8)) as? [String: String])
-            return (approvalRequested, outcome)
+            XCTAssertEqual(responses.count, 1 + followUpKinds.count, "Exactly one wire response per request")
+            let outcomes = try responses.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: String]) }
+            return try (approvalRequested, XCTUnwrap(outcomes.first), outcomes.dropFirst().compactMap { $0["optionId"] })
         } catch {
             await controller.shutdown()
             throw error
@@ -430,9 +574,12 @@ private extension XCTestCase {
                     XCTAssertEqual(approval.supportsPlainApprove, expectedPlainApprove, "\(providerID): \(decision)")
                     if let expectedSessionScope {
                         XCTAssertEqual(approval.sessionApprovalScope, expectedSessionScope)
+                    } else if providerID == .antigravity {
+                        XCTAssertEqual(approval.sessionApprovalScope, .oneTime)
                     } else if providerID != .grokBuild {
                         XCTAssertNil(approval.sessionApprovalScope, "Other providers retain legacy scope")
                     }
+                    if providerID == .antigravity { XCTAssertFalse(approval.supportsAlwaysAllow) }
                     if let expectedOptionsDetail {
                         XCTAssertEqual(
                             approval.details.map(\.label),
@@ -779,45 +926,64 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         addTeardownBlock { @MainActor in await context.cleanup() }
         let viewModel = context.window.agentModeViewModel
         let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: XCTUnwrap(context.session.activeAgentSessionID)))
-        for available in [false, true] {
-            let request = approval(available: available)
-            context.session.pendingApproval = request
-            context.session.runState = .waitingForApproval
-            XCTAssertEqual(request.supportsPlainApprove, available)
-            let interaction = try XCTUnwrap(viewModel.mcpPendingInteraction(for: context.session))
-            XCTAssertEqual(interaction.options.map(\.label).contains("accept"), available)
-            XCTAssertTrue(interaction.options.map(\.label).contains("accept_for_session"))
-            let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: context.session))
-            let actions = AgentNotificationActionEligibility.actions(
-                for: descriptor, isMCPControlled: false, preferences: .defaults
-            )
-            XCTAssertEqual(actions.contains(.approve), available)
-            for response in ["accept", "approve"] {
-                let payload = AgentModeViewModel.MCPInteractionResponsePayload(
-                    text: nil, skip: false, responseArgument: .scalar(response), amendment: nil, answersByQuestionID: [:]
-                )
-                if available {
-                    _ = try viewModel.mcpPendingInteractionResolution(
-                        for: context.session, kind: .approval, interactionID: request.id, payload: payload
-                    )
-                } else {
-                    XCTAssertThrowsError(try viewModel.mcpPendingInteractionResolution(
-                        for: context.session, kind: .approval, interactionID: request.id, payload: payload
-                    ))
-                    XCTAssertEqual(context.session.pendingApproval, request)
-                }
-            }
-            let submitted = viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: .accept)
-            XCTAssertEqual(submitted, available)
-            if !available {
-                XCTAssertEqual(context.session.pendingApproval, request)
-                XCTAssertEqual(context.session.runState, .waitingForApproval)
-                XCTAssertFalse(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: .accept))
-                XCTAssertEqual(context.session.pendingApproval, request, "Repeated rejected responses must not consume the prompt")
-            }
-            for decision: AgentApprovalDecision in [.acceptForSession, .acceptWithExecpolicyAmendment("remember"), .decline] {
+        for profile: AgentProviderPermissionProfile in [.mcpSafeDefaults, .userConfigured] {
+            context.session.permissionProfile = profile
+            let supportsScopedApproval = profile == .userConfigured
+            for available in [false, true] {
+                let request = approval(available: available)
                 context.session.pendingApproval = request
-                XCTAssertTrue(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision))
+                context.session.runState = .waitingForApproval
+                XCTAssertEqual(request.supportsPlainApprove, available)
+                let interaction = try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
+                let labels = interaction.options.map(\.label)
+                XCTAssertEqual(labels.contains("accept"), available)
+                XCTAssertEqual(labels.contains("accept_for_session"), supportsScopedApproval)
+                XCTAssertEqual(labels.contains("accept_with_amendment"), supportsScopedApproval)
+                let descriptor = try XCTUnwrap(AgentPendingInteractionDescriptor.make(from: context.session))
+                let actions = AgentNotificationActionEligibility.actions(
+                    for: descriptor, isMCPControlled: false, preferences: .defaults
+                )
+                XCTAssertEqual(actions.contains(.approve), available)
+                for (response, amendment, supported): (String, String?, Bool) in [
+                    ("accept", nil, available),
+                    ("approve", nil, available),
+                    ("accept_for_session", nil, supportsScopedApproval),
+                    ("accept_with_amendment", "remember", supportsScopedApproval)
+                ] {
+                    let payload = AgentModeViewModel.MCPInteractionResponsePayload(
+                        text: nil, skip: false, responseArgument: .scalar(response), amendment: amendment, answersByQuestionID: [:]
+                    )
+                    if supported {
+                        _ = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
+                            for: context.session, kind: .approval, interactionID: request.id, payload: payload
+                        )
+                    } else {
+                        XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
+                            for: context.session, kind: .approval, interactionID: request.id, payload: payload
+                        ))
+                        XCTAssertEqual(context.session.pendingApproval, request)
+                        XCTAssertEqual(context.session.runState, .waitingForApproval)
+                    }
+                }
+                for (decision, supported): (AgentApprovalDecision, Bool) in [
+                    (.accept, available),
+                    (.acceptForSession, supportsScopedApproval),
+                    (.acceptWithExecpolicyAmendment("remember"), supportsScopedApproval),
+                    (.decline, true)
+                ] {
+                    context.session.pendingApproval = request
+                    context.session.runState = .waitingForApproval
+                    let submitted = viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision)
+                    XCTAssertEqual(submitted, supported)
+                    if supported {
+                        XCTAssertNil(context.session.pendingApproval)
+                    } else {
+                        XCTAssertEqual(context.session.pendingApproval, request)
+                        XCTAssertEqual(context.session.runState, .waitingForApproval)
+                        XCTAssertFalse(viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: request.id, decision: decision))
+                        XCTAssertEqual(context.session.pendingApproval, request, "Repeated rejected responses must not consume the prompt")
+                    }
+                }
             }
         }
     }
@@ -829,6 +995,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
         )
         addTeardownBlock { @MainActor in await context.cleanup() }
         let viewModel = context.window.agentModeViewModel
+        context.session.permissionProfile = .userConfigured
         for available in [false, true] {
             let request = approval(available: available, sessionApprovalScope: .oneTime)
             context.session.pendingApproval = request
@@ -840,7 +1007,7 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
                 let payload = AgentModeViewModel.MCPInteractionResponsePayload(
                     text: nil, skip: false, responseArgument: .scalar(response), amendment: amendment, answersByQuestionID: [:]
                 )
-                XCTAssertThrowsError(try viewModel.mcpPendingInteractionResolution(
+                XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                     for: context.session, kind: .approval, interactionID: request.id, payload: payload
                 ), "\(response), plain approval: \(available)") { error in
                     guard let mcpError = error as? MCPError, case .invalidParams = mcpError else {
@@ -909,20 +1076,26 @@ final class ACPApprovalAvailabilityTests: XCTestCase {
             if let label = testCase.label {
                 XCTAssertEqual(request.sessionApprovalLabel, label)
             }
-            context.session.pendingApproval = request
-            context.session.runState = .waitingForApproval
-            let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpPendingInteraction(for: context.session))
-            XCTAssertEqual(
-                interaction.options.map(\.label), testCase.options,
-                "\(String(describing: testCase.scope)): \(testCase.kind), plain approval: \(testCase.available)"
-            )
-            if let sessionDescription = testCase.sessionDescription {
-                let sessionOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_for_session" })
-                XCTAssertEqual(sessionOption.description, sessionDescription)
-            }
-            if testCase.scope == nil, request.kind == .commandExecution {
-                let amendmentOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_with_amendment" })
-                XCTAssertEqual(amendmentOption.description, "Allow with exec policy amendment (provide amendment field)")
+            for profile: AgentProviderPermissionProfile in [.mcpSafeDefaults, .userConfigured] {
+                context.session.permissionProfile = profile
+                context.session.pendingApproval = request
+                context.session.runState = .waitingForApproval
+                let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
+                let expectedOptions = profile == .mcpSafeDefaults
+                    ? testCase.options.filter { $0 != "accept_for_session" && $0 != "accept_with_amendment" }
+                    : testCase.options
+                XCTAssertEqual(
+                    interaction.options.map(\.label), expectedOptions,
+                    "\(profile), \(String(describing: testCase.scope)): \(testCase.kind), plain approval: \(testCase.available)"
+                )
+                if profile == .userConfigured, let sessionDescription = testCase.sessionDescription {
+                    let sessionOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_for_session" })
+                    XCTAssertEqual(sessionOption.description, sessionDescription)
+                }
+                if profile == .userConfigured, testCase.scope == nil, request.kind == .commandExecution {
+                    let amendmentOption = try XCTUnwrap(interaction.options.first { $0.label == "accept_with_amendment" })
+                    XCTAssertEqual(amendmentOption.description, "Allow with exec policy amendment (provide amendment field)")
+                }
             }
         }
     }
@@ -957,7 +1130,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
             (Self.amendmentCommand, ["accept", "accept_with_amendment", "cancel"])
         ] {
             try install(parsedRequest(json), in: context)
-            let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpPendingInteraction(for: context.session))
+            let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
             XCTAssertEqual(interaction.options.map(\.label), expected, "MCP options must equal availableDecisions: \(json)")
         }
     }
@@ -972,12 +1145,12 @@ final class CodexApprovalChoiceTests: XCTestCase {
             let request = try parsedRequest(json)
             install(request, in: context)
             for (response, amendment) in accepted {
-                XCTAssertNoThrow(try viewModel.mcpPendingInteractionResolution(
+                XCTAssertNoThrow(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                     for: context.session, kind: .approval, interactionID: request.id, payload: payload(response, amendment)
                 ), "Advertised \(response) \(amendment ?? "") must still resolve: \(json)")
             }
             for (response, amendment) in rejected {
-                XCTAssertThrowsError(try viewModel.mcpPendingInteractionResolution(
+                XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                     for: context.session, kind: .approval, interactionID: request.id, payload: payload(response, amendment)
                 ), "Unadvertised \(response) \(amendment ?? "") must be rejected: \(json)") { error in
                     guard let mcpError = error as? MCPError, case .invalidParams = mcpError else {
@@ -1047,7 +1220,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
             install(request, in: context)
             let denied = AgentApprovalDecision.acceptWithExecpolicyAmendment(example.denied)
             XCTAssertFalse(request.allows(denied))
-            XCTAssertThrowsError(try viewModel.mcpPendingInteractionResolution(
+            XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                 for: session, kind: .approval, interactionID: request.id, payload: payload("accept_with_amendment", example.denied)
             ))
             XCTAssertThrowsError(try viewModel.interactionRuntime.applyPendingInteractionResolution(.approval(request: request, decision: denied), command: runtimeCommand(in: context)))
@@ -1065,7 +1238,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
             install(request, in: context)
             let decision = AgentApprovalDecision.acceptWithExecpolicyAmendment(example.equivalent)
             XCTAssertTrue(request.allows(decision), "JSON escapes and whitespace must not change token identity")
-            let resolution = try viewModel.mcpPendingInteractionResolution(
+            let resolution = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                 for: session, kind: .approval, interactionID: request.id, payload: payload("accept_with_amendment", example.equivalent)
             )
             try viewModel.interactionRuntime.applyPendingInteractionResolution(resolution, command: runtimeCommand(in: context))
@@ -1120,7 +1293,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
         for (label, target, expected) in presentations {
             install(target, in: context)
             let cardDetails = target.details.filter { $0.label == "Execpolicy Amendment" }
-            let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpPendingInteraction(for: context.session))
+            let interaction = try XCTUnwrap(context.window.agentModeViewModel.mcpRuntime.mcpPendingInteraction(for: context.session))
             let mcpDetails = interaction.details.filter { ["Suggested Amendment", "Execpolicy Amendment"].contains($0.label) }
             XCTAssertEqual(cardDetails.count, expected == nil ? 0 : 1, label)
             XCTAssertEqual(mcpDetails.count, expected == nil ? 0 : 2, label)
@@ -1169,7 +1342,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
             ("accept_for_session", nil), ("always_allow", nil), ("approve_for_session", nil),
             ("decline", nil), ("reject", nil), ("amend", #"["git"]"#), ("accept_with_amendment", "not-json")
         ] as [(String, String?)] {
-            XCTAssertThrowsError(try viewModel.mcpPendingInteractionResolution(
+            XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                 for: session, kind: .approval, interactionID: plain.id, payload: payload(response, value)
             )) { error in
                 guard case let MCPError.invalidParams(message) = error, let message else { return XCTFail("\(error)") }
@@ -1185,7 +1358,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
             XCTAssertEqual(session.pendingApproval, plain)
             XCTAssertEqual(session.runState, .waitingForApproval)
         }
-        let stale = try viewModel.mcpPendingInteractionResolution(
+        let stale = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
             for: session, kind: .approval, interactionID: plain.id, payload: payload("accept", nil)
         )
         install(amendment, in: context)
@@ -1196,12 +1369,12 @@ final class CodexApprovalChoiceTests: XCTestCase {
 
         let legacy = try parsedRequest(#"{"threadId":"thread","command":"git status"}"#)
         install(legacy, in: context)
-        let beforeCU = try viewModel.mcpPendingInteractionResolution(
+        let beforeCU = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
             for: session, kind: .approval, interactionID: legacy.id, payload: payload("accept_for_session", nil)
         )
         session.codexControllerFeatureState = .init(computerUseEnabled: true, goalSupportEnabled: false, reasoningSummariesEnabled: false, memoriesEnabled: false)
-        XCTAssertEqual(try XCTUnwrap(viewModel.mcpPendingInteraction(for: session)).options.map(\.label), ["accept", "decline", "cancel"])
-        XCTAssertThrowsError(try viewModel.mcpPendingInteractionResolution(
+        XCTAssertEqual(try XCTUnwrap(viewModel.mcpRuntime.mcpPendingInteraction(for: session)).options.map(\.label), ["accept", "decline", "cancel"])
+        XCTAssertThrowsError(try viewModel.interactionRuntime.mcpPendingInteractionResolution(
             for: session, kind: .approval, interactionID: legacy.id, payload: payload("accept_for_session", nil)
         ))
         XCTAssertThrowsError(try viewModel.interactionRuntime.applyPendingInteractionResolution(beforeCU, command: runtimeCommand(in: context)))
@@ -1232,7 +1405,7 @@ final class CodexApprovalChoiceTests: XCTestCase {
             XCTAssertEqual(actions, expectedActions)
             let category = try XCTUnwrap(AgentNotificationAction.category(for: actions, interactionID: nil))
             XCTAssertTrue(AgentNotificationAction.staticCategories.contains(category), "Non-choice approval actions must remain registered")
-            let resolution = try viewModel.mcpPendingInteractionResolution(
+            let resolution = try viewModel.interactionRuntime.mcpPendingInteractionResolution(
                 for: session, kind: .approval, interactionID: request.id, payload: payload(response, value)
             )
             try viewModel.interactionRuntime.applyPendingInteractionResolution(resolution, command: runtimeCommand(in: context))

@@ -19,17 +19,40 @@ The generated bundle is the upstream authority. It is never checked in or hand-e
 contract at `Scripts/Fixtures/codex-app-server-contract.json` records only the fields RPCE sends or
 consumes at its current integration boundary.
 
+## Local rollout storage
+
+The bundled app-server starts with `-c features.local_thread_store_compression=true`,
+without rewriting `config.toml`. The [Codex 0.137.0 release](https://github.com/openai/codex/releases/tag/rust-v0.137.0)
+added `.jsonl.zst` reads, materialization before append, and cold-rollout compression.
+The 0.170.0 pin has this feature off by default.
+
+Codex’s [native worker](https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/rollout/src/compression.rs)
+processes existing and future cold rollouts in `sessions` and `archived_sessions` (at
+least seven days old). It coordinates same-home workers, skips active Codex writers,
+checks the source for changes, and verifies and syncs a same-directory temp file
+before atomic, no-clobber publication. It removes the original only after
+publication. An open read-only descriptor can still read its original inode.
+Debug and Release use separate managed homes. Do not use a pre-lock or other
+noncooperating writer in a home where compression is enabled.
+
+Codex owns listing, resume, and append. RepoPrompt's read-only command-status
+reconciliation handles either representation, preferring plain JSONL if both
+exist. This does not touch `~/.codex`, the native `session_index.jsonl` append
+log, Agent Mode session persistence, or debugging exports. Custom runtime
+compression settings are not changed.
+
 ## Version contract
 
-- The contract floor is **Codex CLI 0.164.0**.
-- Local validation accepts 0.164.0 or newer so a developer can detect drift before CI moves.
-- CI installs exactly `@openai/codex@0.164.0`, making the required check deterministic.
+- The contract floor is **Codex CLI 0.170.0**.
+- Local validation accepts 0.170.0 or newer so a developer can detect drift before CI moves.
+- CI installs exactly `@openai/codex@0.170.0`, making the required check deterministic.
 - The gate fails before generation when the installed CLI is older than the floor.
 
 This schema baseline and exact CI pin are distinct from
 `CodexRuntimeAuthority.minimumExternalVersion`, the compatibility floor for an explicitly selected
-custom executable. That external floor remains 0.149.0 unless an observed consumed request or
-response incompatibility requires it to move.
+custom executable. The external floor is 0.155.0 because custom executables share the managed
+rollout store and need to participate in the same writer lock as native compression. This is a
+storage compatibility requirement, not a change to the app-server schema baseline.
 
 When advancing Codex, install the intended version, run the gate, reconcile RPCE with the generated
 schema, then update the CI pin and contract floor together. Do not copy the complete generated
@@ -41,8 +64,8 @@ requirement.
 The initial projection covers:
 
 - the client requests RPCE sends for initialization, model discovery, hook discovery, hook-trust
-  config writes, thread lifecycle, goals, turns, interruption, steering, compaction, and the optional
-  memory-mode setting;
+  config writes, the effective-config read that preserves configured developer instructions, thread
+  lifecycle, goals, turns, interruption, steering, compaction, and the optional memory-mode setting;
 - request fields RPCE always or conditionally emits, including nested initialize metadata, turn-input
   variants, sandbox-policy variants, and detection of newly required upstream fields;
 - incoming parameter and response paths RPCE reads, with explicit required, optional, conditional,
@@ -65,7 +88,7 @@ hook-key → `{trusted_hash}` object shape cannot be expressed by the current ch
 After a trust write, the post-write `hooks/list` result is the semantic success authority;
 `config/batchWrite.status` alone is not.
 
-The current 0.164.0 baseline checks 47 methods, 217 parameter paths, and 125 response paths. A failure names
+The current 0.170.0 baseline checks 48 methods, 230 parameter paths, and 143 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
@@ -232,6 +255,21 @@ correcting retained reasoning being counted again in Responses Lite usage and
 triggering premature compaction. This does not establish the social-media post's
 numeric example or a universal context-window size. Artifact and schema checks alone
 do not demonstrate long-context behavioral improvement.
+
+## 0.170.0 rotation findings (2026-11-18)
+
+The official arm64 CLI passes the experimental projection at 48 methods,
+230 parameter paths, and 143 response paths. The bounded MCP import schema
+matches the new upstream config schema after removing descriptions and defaults.
+The bundled pin, schema floor, and exact CI installer advance together.
+The external runtime floor stays at 0.149.0.
+
+Both official macOS packages add a signed `bin/codex-exec-server`. Its
+release-signing entitlement profile is empty. The voice source inventory
+now identifies PCRE2 10.48.
+
+GPT-6.2 Sol and Astra are discovered through `model/list`, including
+the reasoning efforts and account-specific speed tiers the server advertises.
 
 ## Files and tests
 

@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import SwiftUI
@@ -91,7 +92,7 @@ struct AgentMonitorPill: View {
         .accessibilityValue(props.accessibilityValue)
         .accessibilityHint("Opens cross-window session oversight")
         .popover(isPresented: $showPopover, arrowEdge: .bottom) {
-            AgentMonitorPopoverView(props: props)
+            AgentMonitorPopoverView(statusPillsUI: statusPillsUI)
         }
     }
 }
@@ -99,7 +100,10 @@ struct AgentMonitorPill: View {
 // MARK: - Popover
 
 struct AgentMonitorPopoverView: View {
-    let props: AgentMonitorPillProps
+    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    private var props: AgentMonitorPillProps {
+        statusPillsUI.snapshot.monitor
+    }
 
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -259,7 +263,10 @@ struct AgentMonitorPopoverView: View {
             refreshPreview()
         }
         .onChange(of: props.sessionID) { _, _ in refreshPreview() }
-        .onChange(of: props.endpoint) { _, endpoint in overseerEnableState.rebind(to: endpoint) }
+        .onChange(of: props.endpoint) { _, endpoint in
+            overseerEnableState.rebind(to: endpoint)
+            autoWakeFailureMessage = nil
+        }
         .onChange(of: existingOutboundTargetIDs) { _, _ in refreshPreview() }
         .onDisappear {
             // Presentation only. The revocation itself already committed and stays committed.
@@ -371,10 +378,7 @@ struct AgentMonitorPopoverView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .agentOversightPreviewSurface()
         .hoverTooltip(preview.fullID, .top)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(preview.accessibilityLabel)
@@ -762,6 +766,11 @@ struct AgentMonitorPopoverView: View {
             .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
             .foregroundStyle(.secondary)
             .lineLimit(2)
+            if pending.wakeNowRefusal == .claudeSizeFailure {
+                Text(AgentMonitorWakeNowRefusal.claudeSizeFailure.message)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                    .foregroundStyle(.secondary)
+            }
             if !pending.groups.isEmpty {
                 DisclosureGroup(
                     AgentMonitorPendingUpdatesCopy.detailsLabel,
@@ -980,6 +989,19 @@ struct AgentMonitorPopoverView: View {
             }
             ForEach(props.persistence.warnings) { warning in
                 messageText(warning.message)
+                if warning.canRetrySessionSettlement {
+                    Button("Retry session settlement") {
+                        guard !isRetryingSave else { return }
+                        isRetryingSave = true
+                        Task {
+                            await AgentSessionLinkRuntimeBridge.shared.retrySessionSettlement(warningID: warning.id)
+                            isRetryingSave = false
+                        }
+                    }
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
+                    .disabled(isRetryingSave)
+                    .accessibilityHint("Retries saving and releasing the original Agent session resources")
+                }
             }
             if props.persistence.hasPendingCleanupRetry {
                 Button("Retry saving") {
@@ -1265,6 +1287,7 @@ struct AgentMonitorPopoverView: View {
     ) {
         guard !busyRowKeys.contains(row.rowKey) else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .snoozeMutate, reason: .uiMissingEndpoint)
             setRowFeedback(
                 row.rowKey,
                 .failure(AgentMonitorAutoWakeSnoozeCopy.unavailableMessage)
@@ -1339,6 +1362,7 @@ struct AgentMonitorPopoverView: View {
     private func setAutoWakeOnUpdates(_ enabled: Bool) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .automaticUpdates, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1360,6 +1384,7 @@ struct AgentMonitorPopoverView: View {
     private func setRoutineWakeInterval(enabled: Bool, seconds: Int) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .routineInterval, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1374,6 +1399,7 @@ struct AgentMonitorPopoverView: View {
     private func setPeriodicIdleWake(enabled: Bool, seconds: Int) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1391,6 +1417,7 @@ struct AgentMonitorPopoverView: View {
     /// because the pending section is about to show it.
     private func wakeNowForPendingUpdates() {
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .wakeNow, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }
@@ -1423,6 +1450,7 @@ struct AgentMonitorPopoverView: View {
     private func setAutoWakeTargets(_ targetSessionIDs: Set<UUID>) {
         guard !isChangingAutoWake else { return }
         guard let observerEndpoint = props.endpoint else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .selectedTargets, reason: .uiMissingEndpoint)
             autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
             return
         }

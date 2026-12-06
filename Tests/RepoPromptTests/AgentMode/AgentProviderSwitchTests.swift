@@ -1,5 +1,7 @@
 #if DEBUG
+    import Darwin
     import Foundation
+    import RepoPromptACPProviders
     @testable import RepoPromptApp
     import RepoPromptDomainRuntime
     import XCTest
@@ -8,6 +10,50 @@
         private typealias Handover = AgentProviderHandover
         private let date = Date(timeIntervalSince1970: 1_700_000_000)
         private let sessionID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+
+        @MainActor
+        func testProviderSwitchGeometryClearsPillsAndComposerWithoutMovingPills() {
+            let single = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 45, composerOnlyInset: 45, composerOnlyClearance: 65, statusPillHeight: 28
+            )
+            let multi = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 69, composerOnlyInset: 61, composerOnlyClearance: 81, statusPillHeight: 42
+            )
+            let expanded = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 48, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 28
+            )
+            XCTAssertEqual(single.bannerGap, 65)
+            XCTAssertEqual(single.effectiveComposerInset, 113)
+            XCTAssertEqual(single.effectiveTranscriptClearance, 133)
+            XCTAssertEqual(multi.bannerGap, 95)
+            XCTAssertEqual(multi.effectiveComposerInset, 143)
+            XCTAssertEqual(multi.effectiveTranscriptClearance, 163)
+            XCTAssertEqual(expanded.bannerGap, 141)
+            XCTAssertEqual(single.statusPillBottomPadding, 125)
+            XCTAssertEqual(multi.statusPillBottomPadding, 141)
+            for geometry in [single, multi, expanded] {
+                let barAndFooterHeight: CGFloat = 88
+                XCTAssertGreaterThanOrEqual(barAndFooterHeight + geometry.bannerGap, geometry.statusPillBottomPadding + geometry.statusPillHeight)
+                XCTAssertGreaterThanOrEqual(geometry.bannerGap, geometry.rawOverflow)
+            }
+        }
+
+        @MainActor
+        func testProviderSwitchGeometryHiddenBannerResetsToComposerOnlyValues() {
+            let hidden = AgentProviderSwitchComposerGeometry(
+                bannerHeight: 0, rawOverflow: 141, composerOnlyInset: 109, composerOnlyClearance: 129, statusPillHeight: 42
+            )
+            XCTAssertFalse(hidden.hasBanner)
+            XCTAssertEqual(hidden.bannerGap, 0)
+            XCTAssertEqual(hidden.effectiveComposerInset, 109)
+            XCTAssertEqual(hidden.effectiveTranscriptClearance, 129)
+            let invalid = AgentProviderSwitchComposerGeometry(
+                bannerHeight: .infinity, rawOverflow: -.infinity, composerOnlyInset: .nan, composerOnlyClearance: 10, statusPillHeight: .nan
+            )
+            XCTAssertFalse(invalid.hasBanner)
+            XCTAssertEqual(invalid.effectiveComposerInset, 0)
+            XCTAssertEqual(invalid.effectiveTranscriptClearance, 10)
+        }
 
         @MainActor
         func testTokenEstimateOmitsWindowForCatalogAndAssumedBudgets() {
@@ -221,18 +267,18 @@
             session.appendItem(cutoff)
             session.pendingHandoff = .init(payload: "carrier", sourceItemID: cutoff.id, providerSwitchDelivery: .ready)
             session.appendItem(.system("Provider changed from source to destination; handover: Full history.", sequenceIndex: 1, recoveryDiagnostic: .init(reason: "providerSwitch", outcome: "applied", text: "boundary")))
-            XCTAssertFalse(AgentModeViewModel.providerSwitchNeedsReview(session))
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
             let accepted = AgentChatItem.user("same words", sequenceIndex: 2)
             session.appendItem(accepted)
-            XCTAssertTrue(AgentModeViewModel.providerSwitchNeedsReview(session))
-            XCTAssertFalse(AgentModeViewModel.providerSwitchNeedsReview(session, excluding: accepted.id))
+            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session))
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session, excluding: accepted.id))
             session.appendItem(.user("same words", sequenceIndex: 3))
-            XCTAssertTrue(AgentModeViewModel.providerSwitchNeedsReview(session, excluding: accepted.id), "Equal text cannot impersonate the exact current input")
+            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session, excluding: accepted.id), "Equal text cannot impersonate the exact current input")
             session.pendingHandoff.providerSwitchDelivery = .sending
-            XCTAssertTrue(AgentModeViewModel.providerSwitchUnconfirmed(session))
-            XCTAssertTrue(AgentModeViewModel.providerSwitchNeedsReview(session), "Orphan sending Review must refresh genuinely later accepted input too")
+            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(session), "Orphan sending Review must refresh genuinely later accepted input too")
             session.pendingHandoff.clearAfterSend()
-            XCTAssertFalse(AgentModeViewModel.providerSwitchUnconfirmed(session))
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
             XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
         }
 
@@ -628,6 +674,105 @@
             }
         }
 
+        func testCodexCompleteInputBudgetFallsBackToNewestTurnsAtScale() throws {
+            let transcript = AgentTranscript(turns: [
+                fixture(request: String(repeating: "a", count: 880_000)),
+                fixture(request: String(repeating: "b", count: 150_000))
+            ])
+            let projection = try Handover.project(transcript)
+            let input = "continue"
+            let allowance = Handover.codexCarrierAllowance(composedInput: input, parkedNote: nil)
+            let budget = Handover.Budget(catalogWindow: 10_000_000, instructions: [], composedInput: input, isPreview: true, codexCarrierScalars: allowance)
+            let full = Handover.history(projection, source: source(), historyReference: nil)
+            let unrestricted = Handover.Budget(catalogWindow: 10_000_000, instructions: [], composedInput: input, isPreview: true)
+            XCTAssertTrue(unrestricted.fits(full), "The carrier and token limits must not cause the fallback")
+            XCTAssertFalse(budget.fits(full))
+            let recent = try XCTUnwrap(Handover.newestCompleteTurns(projection, source: source(), historyReference: nil, budget: budget))
+            XCTAssertEqual(recent.turnIndices, [1])
+            XCTAssertTrue(budget.fits(recent))
+            XCTAssertLessThanOrEqual((Handover.render(recent) + "\n\n" + input).unicodeScalars.count, Handover.codexMaximumInputScalars)
+        }
+
+        func testAntigravityHandoverKeepsCompleteUserInputBelowProviderByteLimit() throws {
+            let request = "Continue with the complete input: " + String(repeating: "🧪", count: 12000)
+            let system = "Provider instructions"
+            let instructions = [system, ""]
+            let transcript = AgentTranscript(turns: [
+                fixture(request: String(repeating: "a", count: 120_000)),
+                fixture(request: String(repeating: "b", count: 40000))
+            ])
+            let projection = try Handover.project(transcript)
+            let full = Handover.history(projection, source: source(), historyReference: nil)
+            let fullInput = system + "\n\n" + Handover.render(full) + "\n\n" + request
+            XCTAssertFalse(String(decoding: fullInput.utf8.prefix(192_000), as: UTF8.self).hasSuffix(request))
+            let uncapped = Handover.Budget(catalogWindow: 1_000_000, instructions: instructions, composedInput: request, isPreview: false)
+            XCTAssertTrue(uncapped.fits(full))
+            for isPreview in [true, false] {
+                let budget = Handover.Budget(
+                    catalogWindow: 1_000_000, instructions: instructions, composedInput: "\n\n" + request, isPreview: isPreview,
+                    antigravityCarrierBytes: Handover.antigravityCarrierAllowance(composedInput: request, instructions: instructions)
+                )
+                XCTAssertFalse(budget.fits(full))
+                let recent = try XCTUnwrap(Handover.newestCompleteTurns(projection, source: source(), historyReference: nil, budget: budget))
+                XCTAssertEqual(recent.turnIndices, [1])
+                let input = system + "\n\n" + Handover.render(recent) + "\n\n" + request
+                XCTAssertLessThanOrEqual(input.utf8.count, 192_000)
+                XCTAssertTrue(String(decoding: input.utf8.prefix(192_000), as: UTF8.self).hasSuffix(request))
+            }
+        }
+
+        func testAntigravityFinalPromptBudgetCountsUTF8AndExtraTextBlocks() {
+            let body = String(repeating: "🧪", count: 47999)
+            let blocks = [["type": "text", "text": body], ["type": "text", "text": "ok"]]
+            XCTAssertFalse(ACPAgentSessionController.promptTextExceedsBudget(blocks, maximumBytes: 192_000))
+            let oversized = [["type": "text", "text": body], ["type": "text", "text": "yes"]]
+            XCTAssertTrue(ACPAgentSessionController.promptTextExceedsBudget(oversized, maximumBytes: 192_000))
+        }
+
+        func testCodexScalarBoundaryCountsUnicodeScalarsNotBytesOrGraphemes() {
+            for character in ["x", "é", "e\u{301}"] {
+                let payload = "carrier"
+                let unit = character.unicodeScalars.count
+                let emptyAllowance = Handover.codexCarrierAllowance(composedInput: "", parkedNote: nil)
+                let available = emptyAllowance - payload.unicodeScalars.count
+                let count = available / unit
+                let input = String(repeating: character, count: count) + String(repeating: "x", count: available % unit)
+                for (suffix, expected) in [("", true), ("x", false)] {
+                    let allowance = Handover.codexCarrierAllowance(composedInput: input + suffix, parkedNote: nil)
+                    let budget = Handover.Budget(catalogWindow: 10_000_000, instructions: [], composedInput: "", isPreview: false, codexCarrierScalars: allowance)
+                    XCTAssertEqual(budget.fits(payload: payload, mode: .history), expected, "\(character) + \(suffix)")
+                }
+            }
+        }
+
+        func testCodexAllowanceIncludesActualParkedNoteAndLateDecorationBounds() {
+            let note = "parked é"
+            let available = Handover.codexCarrierAllowance(composedInput: "input", parkedNote: note)
+            let maxLink = AgentSessionLinkPrompts.maximumRenderedBytes + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes
+                + AgentSessionLinkMessageEnvelope.escaped(AgentSessionLinkPrompts.localInputGuidance).utf8.count + 1
+            let expected = Handover.codexMaximumInputScalars - "input".unicodeScalars.count - "\n\n".count
+                - note.unicodeScalars.count - "\n\n".count - maxLink - "\n\n".count
+                - OracleBackgroundAwareness.maximumTextScalars - "\n\n".count
+            XCTAssertEqual(available, expected)
+        }
+
+        func testCodexMultiMegabyteProjectionKeepsContiguousSuffix() throws {
+            let transcript = AgentTranscript(turns: (0 ..< 512).map { _ in
+                fixture(request: String(repeating: "x", count: 8192))
+            })
+            let started = Date()
+            let projection = try Handover.project(transcript)
+            let budget = Handover.Budget(
+                catalogWindow: 10_000_000, instructions: [], composedInput: "go", isPreview: true,
+                codexCarrierScalars: Handover.codexCarrierAllowance(composedInput: "go", parkedNote: nil)
+            )
+            let suffix = try XCTUnwrap(Handover.newestCompleteTurns(projection, source: source(), historyReference: nil, budget: budget))
+            XCTAssertEqual(suffix.turnIndices.last, 511)
+            XCTAssertTrue(budget.fits(suffix))
+            XCTAssertEqual(Handover.render(suffix).unicodeScalars.count, suffix.unicodeScalarCount)
+            print("PROVIDER_SWITCH_MULTI_MEGABYTE seconds=\(Date().timeIntervalSince(started))")
+        }
+
         func testSummaryWordTargetSubtractsEscapedFramingAndEnforcesMinimum25WithoutTruncation() throws {
             let projection = try Handover.project(AgentTranscript(turns: [fixture(request: "task")]))
             let framing = try Handover.summary("", of: projection, source: source(), historyReference: nil)
@@ -764,6 +909,185 @@
                 }
                 cursor = range.upperBound
             }
+        }
+    }
+
+    @MainActor
+    final class AgentSkillCatalogStartupBenchmarkTests: XCTestCase {
+        func testDirectScanContentAndProviderPrecedence() async throws {
+            let fixture = try SkillScanFixture()
+            defer { fixture.remove() }
+            let catalog = fixture.catalog()
+            XCTAssertEqual(fixture.expected(globalOnly: true).count, 32)
+            XCTAssertEqual(fixture.expected().count, 70)
+            XCTAssertEqual(fixture.expected(genericOnly: true).count, 36)
+            await catalog.refresh(workspacePaths: [], agentKind: .claudeCode)
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected(globalOnly: true))
+            await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected())
+            let fresh = fixture.catalog()
+            await fresh.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fresh.suggestions(prefix: "", limit: 100))
+            await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .codexExec)
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected(genericOnly: true))
+            XCTAssertEqual(catalog.resolve(name: "SHARED-STARTUP")?.source, .workspaceAgentsSkills)
+        }
+
+        func testSupersededDiscoveryCannotPublishOldFirstRootContent() async throws {
+            let fixture = try SkillScanFixture()
+            defer { fixture.remove() }
+            let catalog = fixture.catalog()
+            let winner = try XCTUnwrap(fixture.expected().first { $0.name == "shared-startup" })
+            let updatedTemplate = winner.template + "\nReplacement generation"
+            catalog.test_beforeSecondRoot = { @MainActor in
+                catalog.test_beforeSecondRoot = nil
+                do {
+                    try updatedTemplate.write(to: winner.fileURL, atomically: true, encoding: .utf8)
+                } catch {
+                    XCTFail("Fixture update failed: \(error)")
+                }
+                catalog.scheduleRefresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
+                let replacement = catalog.test_scheduledRefreshTask
+                await replacement?.value
+            }
+            catalog.scheduleRefresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode)
+            let original = catalog.test_scheduledRefreshTask
+            await original?.value
+            catalog.test_beforeSecondRoot = nil
+            let expected = fixture.expected().map { definition in
+                guard definition.id == winner.id else { return definition }
+                return AgentSkillDefinition(
+                    id: definition.id, name: definition.name, description: definition.description,
+                    variant: definition.variant, fileURL: definition.fileURL,
+                    template: updatedTemplate, source: definition.source
+                )
+            }
+            XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), expected)
+            XCTAssertEqual(fixture.manager.counts.roots, 9)
+            print("SKILL_CATALOG_SUPERSESSION roots=\(fixture.manager.counts.roots) directories=\(fixture.manager.counts.directories) exists=\(fixture.manager.counts.exists)")
+        }
+
+        func testDirectCallerCancellationKeepsCompleteDiscovery() async throws {
+            for generation: UInt64? in [nil, 0] {
+                let fixture = try SkillScanFixture()
+                defer { fixture.remove() }
+                let catalog = fixture.catalog()
+                var caller: Task<Void, Never>?
+                catalog.test_beforeSecondRoot = { @MainActor in
+                    caller?.cancel()
+                }
+                caller = Task {
+                    await catalog.refresh(workspacePaths: [fixture.workspace.path], agentKind: .claudeCode, generation: generation)
+                }
+                let task = try XCTUnwrap(caller)
+                await task.value
+                catalog.test_beforeSecondRoot = nil
+                XCTAssertTrue(task.isCancelled)
+                XCTAssertEqual(catalog.suggestions(prefix: "", limit: 100), fixture.expected())
+                XCTAssertEqual(fixture.manager.counts.roots, 8)
+            }
+        }
+    }
+
+    private struct SkillScanCounts {
+        var roots = 0
+        var directories = 0
+        var exists = 0
+
+        static func + (lhs: Self, rhs: Self) -> Self {
+            Self(roots: lhs.roots + rhs.roots, directories: lhs.directories + rhs.directories, exists: lhs.exists + rhs.exists)
+        }
+
+        static func - (lhs: Self, rhs: Self) -> Self {
+            Self(roots: lhs.roots - rhs.roots, directories: lhs.directories - rhs.directories, exists: lhs.exists - rhs.exists)
+        }
+    }
+
+    private final class SkillScanFileManager: FileManager, @unchecked Sendable {
+        private let lock = NSLock()
+        private var recorded = SkillScanCounts()
+        let rootPaths: Set<String>
+
+        init(roots: [URL]) {
+            rootPaths = Set(roots.map(\.path))
+            super.init()
+        }
+
+        var counts: SkillScanCounts {
+            lock.withLock { recorded }
+        }
+
+        override func contentsOfDirectory(at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?, options mask: FileManager.DirectoryEnumerationOptions = []) throws -> [URL] {
+            lock.withLock {
+                recorded.directories += 1
+                if rootPaths.contains(url.path) { recorded.roots += 1 }
+            }
+            return try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+        }
+
+        override func fileExists(atPath path: String, isDirectory: UnsafeMutablePointer<ObjCBool>?) -> Bool {
+            lock.withLock { recorded.exists += 1 }
+            return super.fileExists(atPath: path, isDirectory: isDirectory)
+        }
+    }
+
+    @MainActor
+    private final class SkillScanFixture {
+        let root: URL
+        let workspace: URL
+        let home: URL
+        let manager: SkillScanFileManager
+        private var buckets: [[AgentSkillDefinition]] = []
+
+        init() throws {
+            root = FileManager.default.temporaryDirectory.appendingPathComponent("skill-scan-\(UUID().uuidString)")
+            workspace = root.appendingPathComponent("workspace")
+            home = root.appendingPathComponent("home")
+            let relativeRoots = [".claude/skills", ".claude/commands", ".agents/skills", ".agents/slash"]
+            let roots = [workspace, home].flatMap { base in relativeRoots.map { base.appendingPathComponent($0) } }
+            manager = SkillScanFileManager(roots: roots)
+            let sources: [AgentSkillDefinition.Source] = [
+                .workspaceClaudeSkills, .workspaceClaudeCommands, .workspaceAgentsSkills, .workspaceAgentsSlash,
+                .globalClaudeSkills, .globalClaudeCommands, .globalAgentsSkills, .globalAgentsSlash
+            ]
+            do {
+                for (bucket, directory) in roots.enumerated() {
+                    var definitions: [AgentSkillDefinition] = []
+                    for index in 0 ..< (bucket < 4 ? 10 : 8) {
+                        let name = [0, 2, 4].contains(bucket) && index == 0 ? "shared-startup" : String(format: "bucket-%d-item-%02d", bucket, index)
+                        let file = bucket.isMultiple(of: 2)
+                            ? directory.appendingPathComponent(name).appendingPathComponent("SKILL.md")
+                            : directory.appendingPathComponent(name + ".md")
+                        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        let description = "Fixture \(bucket)-\(index)"
+                        let template = "---\nname: \(name)\ndescription: \(description)\nrepoprompt_variant: diagnostic\n---\nBody \(bucket)-\(index)"
+                        try template.write(to: file, atomically: true, encoding: .utf8)
+                        definitions.append(AgentSkillDefinition(
+                            id: "\(sources[bucket].rawValue):\(name):\(file.path)", name: name,
+                            description: description, variant: "diagnostic", fileURL: file,
+                            template: template, source: sources[bucket]
+                        ))
+                    }
+                    buckets.append(definitions.sorted { $0.name < $1.name })
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: root)
+                throw error
+            }
+        }
+
+        func catalog() -> AgentSkillCatalog {
+            AgentSkillCatalog(fileManager: manager, homeDirectoryURL: home)
+        }
+
+        func expected(globalOnly: Bool = false, genericOnly: Bool = false) -> [AgentSkillDefinition] {
+            let indices = globalOnly ? [4, 5, 6, 7] : genericOnly ? [2, 3, 6, 7] : Array(0 ..< 8)
+            var names = Set<String>()
+            return indices.flatMap { buckets[$0] }.filter { names.insert($0.name).inserted }
+        }
+
+        func remove() {
+            try? FileManager.default.removeItem(at: root)
         }
     }
 #endif

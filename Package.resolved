@@ -1,5 +1,5 @@
 {
-  "originHash" : "fd6d03b35845f23bcc7a241e790ce22e61f89129f73fa0c127816caa1c7921bf",
+  "originHash" : "cadbb38a359afdb4c2036c4a2b8e3b5be231b103126cbad2a93ce782fca96b3c",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -53,6 +53,14 @@
       "state" : {
         "revision" : "2cbb952ac1a0b1dc465b05c1a480a922ab767849",
         "version" : "0.6.0"
+      }
+    },
+    {
+      "identity" : "repoprompt-remote",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/repoprompt/repoprompt-remote.git",
+      "state" : {
+        "revision" : "d34e2f500890ede9e5447675aac176f402f50f8d"
       }
     },
     {
@@ -249,7 +257,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/repoprompt/swift-sdk.git",
       "state" : {
-        "revision" : "5716de85a976a8f70dedc9cb000e50aaa0d8cc5b"
+        "revision" : "1b8ca21c560e7678023e524d9a666220e7d7194c"
       }
     },
     {

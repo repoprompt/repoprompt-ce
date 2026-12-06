@@ -45,6 +45,19 @@ package enum DomainMutationPhysicalCapabilityError: Error, Equatable, LocalizedE
     }
 }
 
+package struct DomainMutationTrashTarget: Sendable {
+    package let url: URL
+    package let expectedDevice: dev_t
+    package let expectedInode: ino_t
+
+    package func verifies(_ destination: URL?) -> Bool {
+        guard let destination, destination.isFileURL else { return false }
+        var result = stat()
+        return lstat(destination.path, &result) == 0
+            && result.st_dev == expectedDevice && result.st_ino == expectedInode
+    }
+}
+
 /// An admitted physical namespace capability. It retains directory descriptors and never
 /// re-resolves the protected target through an absolute pathname during mutation.
 package final class DomainMutationPhysicalCapability: @unchecked Sendable {
@@ -58,6 +71,40 @@ package final class DomainMutationPhysicalCapability: @unchecked Sendable {
 
     private init(lease: DomainMutationPhysicalLease) {
         self.lease = lease
+    }
+
+    /// Finder Trash takes a URL. Address the leaf through the volume's directory-ID namespace
+    /// while this capability pins the parent, so replacing an ancestor cannot redirect Trash.
+    package func trashTarget(for path: String) throws -> DomainMutationTrashTarget {
+        do {
+            return try checkedTrashTarget(for: path)
+        } catch {
+            throw DomainMutationRefusedBeforeEffects(error)
+        }
+    }
+
+    private func checkedTrashTarget(for path: String) throws -> DomainMutationTrashTarget {
+        let plan = try lease.plan(for: path)
+        guard let parent = try plan.existingParent(),
+              let leaf = try lookup(parent: parent, name: plan.leaf, path: path) else {
+            throw DomainMutationPhysicalCapabilityError.sourceMissing(path)
+        }
+        guard leaf.isRegular || leaf.mode == mode_t(S_IFDIR) else {
+            throw DomainMutationPhysicalCapabilityError.invalidComponent(path)
+        }
+        guard let admitted = plan.admittedItem,
+              leaf.device == dev_t(admitted.device), leaf.inode == ino_t(admitted.inode) else {
+            throw DomainMutationPathFenceError.pathResolutionChanged(path)
+        }
+        var pinned = stat()
+        guard fstat(parent.fd, &pinned) == 0 else { throw DomainMutationPhysicalCapabilityError.scopeUnavailable }
+        let directory = URL(fileURLWithPath: "/.vol/\(pinned.st_dev)/\(pinned.st_ino)", isDirectory: true)
+        var addressed = stat()
+        guard stat(directory.path, &addressed) == 0, addressed.st_dev == pinned.st_dev, addressed.st_ino == pinned.st_ino else {
+            throw DomainMutationPhysicalCapabilityError.scopeUnavailable
+        }
+        // Foundation has no atomic inode precondition. Verify its returned URL after Trash.
+        return .init(url: directory.appendingPathComponent(plan.leaf), expectedDevice: leaf.device, expectedInode: leaf.inode)
     }
 
     package func validateNoReplaceMove(
@@ -612,6 +659,7 @@ private final class DomainMutationPhysicalLease: @unchecked Sendable {
             absolutePath: absolutePath,
             leaf: leaf,
             base: current,
+            admittedItem: entry.existingAnchor.originalPath == entry.requestedPath ? entry.existingAnchor : nil,
             missingComponents: missingComponents
         )
     }
@@ -621,16 +669,19 @@ private final class DomainMutationPhysicalTargetPlan: @unchecked Sendable {
     let absolutePath: String
     let leaf: String
     let base: DomainMutationPhysicalDescriptor
+    let admittedItem: DomainMutationPathIdentity?
     let missingComponents: [String]
 
     init(
         absolutePath: String,
         leaf: String,
         base: DomainMutationPhysicalDescriptor,
+        admittedItem: DomainMutationPathIdentity?,
         missingComponents: [String]
     ) {
         self.absolutePath = absolutePath
         self.leaf = leaf
+        self.admittedItem = admittedItem
         self.base = base
         self.missingComponents = missingComponents
     }
@@ -686,8 +737,12 @@ private final class DomainMutationPhysicalDescriptor: @unchecked Sendable {
 
 private struct DomainMutationPhysicalFileIdentity {
     let mode: mode_t
+    let device: dev_t
+    let inode: ino_t
 
     init(_ status: stat) {
+        device = status.st_dev
+        inode = status.st_ino
         mode = status.st_mode & mode_t(S_IFMT)
     }
 

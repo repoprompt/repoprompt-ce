@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Compression
 import CryptoKit
@@ -8,7 +9,249 @@ import os
 import RepoPromptSecureStorage
 import XCTest
 
+final class AppDeepLinkOversightTests: XCTestCase {
+    private let a = "80000000-0000-4000-8000-00000000000A"
+    private let b = "80000000-0000-4000-8000-00000000000B"
+
+    func testAcceptsBothSchemesAndPreservesFirstSeenOrder() throws {
+        let link = "op=link:\(a):\(b)"
+        let unlink = "op=unlink:\(b):\(a)"
+        let observer = try XCTUnwrap(UUID(uuidString: a))
+        let target = try XCTUnwrap(UUID(uuidString: b))
+        let forward = AgentOversightDeepLinkOperation(action: .link, pair: .init(observer: observer, target: target))
+        let reverse = AgentOversightDeepLinkOperation(action: .unlink, pair: forward.pair.reverse)
+        XCTAssertEqual(try parse("?\(link)"), .route(.agentOversight([forward])))
+        let batch = try parse("?\(unlink)&\(link)")
+        XCTAssertEqual(batch, .route(.agentOversight([reverse, forward])))
+        XCTAssertEqual(try parse("?\(unlink)&\(link)&\(link.lowercased())", scheme: "repoprompt"), batch)
+        XCTAssertNotEqual(try parse("?\(link)&\(unlink)"), batch)
+    }
+
+    func testRejectsEntireInvalidBatchIncludingRawCountBeforeDeduplication() throws {
+        let link = "op=link:\(a):\(b)"
+        for query in [
+            "",
+            "?",
+            "?op",
+            "?op=",
+            "?\(link)&extra=1",
+            "?\(link)&op=",
+            "?op=link:bad:\(b)",
+            "?op=link:\(a)%00junk:\(b)",
+            "?op=link:\(a):\(b)%00junk",
+            "?op=unlink:\(a):\(a.lowercased())",
+            "?op=other:\(a):\(b)",
+            "?\(link)&op=unlink:\(a):\(b)",
+            "?" + Array(repeating: link, count: 26).joined(separator: "&")
+        ] {
+            XCTAssertEqual(try parse(query), .invalidOversightRoute, query)
+        }
+        XCTAssertEqual(try parse("?" + Array(repeating: link, count: 25).joined(separator: "&")), try parse("?\(link)"))
+    }
+
+    private func parse(_ query: String, scheme: String = "repoprompt-ce") throws -> AppDeepLinkURLParseResult {
+        try AppDeepLinkRoute.parse(url: XCTUnwrap(URL(string: "\(scheme)://agent/oversight\(query)")))
+    }
+}
+
 final class AppPlatformUtilityRecoveryTests: XCTestCase {
+    @MainActor
+    func testMissingAgentLinkTabDoesNotTouchAnyWindow() async {
+        let workspace = WorkspaceModel(name: "Destination", repoPaths: [])
+        let route = AgentSessionDeepLinkRoute(windowID: nil, workspaceID: workspace.id, tabID: UUID(), sessionID: UUID())
+        var focused: [Int] = []
+        var switches = 0
+        var cancellations = 0
+        var placementWrites = 0
+        let result = await AppDeepLinkRouter.routeAgentSessionTarget(route, candidates: { () -> [AppDeepLinkRouter.AgentSessionCandidate<Int>] in
+            [.canSwitch(1), .canSwitch(2)]
+        }, resolveWorkspace: {
+            workspace
+        }, navigate: { window, _ in
+            focused.append(window)
+            switches += 1
+            cancellations += 1
+            placementWrites += 1
+            return .tabUnavailable
+        })
+        XCTAssertEqual(result, .tabUnavailable)
+        XCTAssertTrue(focused.isEmpty)
+        XCTAssertEqual(switches, 0)
+        XCTAssertEqual(cancellations, 0)
+        XCTAssertEqual(placementWrites, 0)
+    }
+
+    @MainActor
+    func testAgentLinkPrefersShowingWindowForActiveAndStashedTabs() async {
+        let tab = ComposeTabState(name: "Destination tab")
+        var workspace = WorkspaceModel(name: "Destination", repoPaths: [])
+        let route = AgentSessionDeepLinkRoute(windowID: 1, workspaceID: workspace.id, tabID: tab.id, sessionID: UUID())
+        for stashed in [false, true] {
+            workspace.composeTabs = stashed ? [] : [tab]
+            workspace.stashedTabs = stashed ? [StashedTab(tab: tab)] : []
+            var visited: [Int] = []
+            let result = await AppDeepLinkRouter.routeAgentSessionTarget(route, candidates: { () -> [AppDeepLinkRouter.AgentSessionCandidate<Int>] in
+                [.canSwitch(1), .showing(2, workspace)]
+            }, resolveWorkspace: {
+                XCTFail("A matching live window does not need a workspace read")
+                return nil
+            }, navigate: { window, destination in
+                visited.append(window)
+                XCTAssertEqual(destination.stashedTabs.first?.tab.id, stashed ? tab.id : nil)
+                return .routed
+            })
+            XCTAssertEqual(result, .routed)
+            XCTAssertEqual(visited, [2])
+        }
+    }
+
+    @MainActor
+    func testAgentLinkDoesNotTryAnotherWindowAfterSwitchAttempt() async {
+        let tab = ComposeTabState(name: "Destination tab")
+        var workspace = WorkspaceModel(name: "Destination", repoPaths: [])
+        workspace.composeTabs = [tab]
+        let route = AgentSessionDeepLinkRoute(windowID: nil, workspaceID: workspace.id, tabID: tab.id, sessionID: UUID())
+        let outcomes: [AgentSessionRouteResult] = [.workspaceSwitchBlocked("Declined"), .tabUnavailable, .routed]
+        for outcome in outcomes {
+            var switchRequests: [Int] = []
+            let result = await AppDeepLinkRouter.routeAgentSessionTarget(route, candidates: { () -> [AppDeepLinkRouter.AgentSessionCandidate<Int>] in
+                [.canSwitch(1), .canSwitch(2)]
+            }, resolveWorkspace: {
+                workspace
+            }, navigate: { window, _ in
+                // The fake switch either declines or commits before the tab disappears.
+                switchRequests.append(window)
+                return outcome
+            })
+            XCTAssertEqual(result, outcome)
+            XCTAssertEqual(switchRequests, [1])
+        }
+    }
+
+    @MainActor
+    func testAgentLinkSwitchesToAnInactiveEphemeralWorkspaceUsingItsOwningWindow() async {
+        let tab = ComposeTabState(name: "Temporary tab")
+        var workspace = WorkspaceModel(name: "Temporary workspace", repoPaths: [])
+        workspace.isEphemeral = true
+        workspace.stashedTabs = [StashedTab(tab: tab)]
+        var visited: [Int] = []
+        let cases: [(UUID, AgentSessionRouteResult)] = [(tab.id, .routed), (UUID(), .tabUnavailable)]
+        for (tabID, expectedResult) in cases {
+            let route = AgentSessionDeepLinkRoute(windowID: 1, workspaceID: workspace.id, tabID: tabID, sessionID: UUID())
+            let result = await AppDeepLinkRouter.routeAgentSessionTarget(route, candidates: {
+                [.canSwitch(2, localEphemeralWorkspace: workspace)]
+            }, resolveWorkspace: {
+                XCTFail("The temporary workspace belongs to its window's local catalog")
+                return nil
+            }, navigate: { (window: Int, destination) in
+                visited.append(window)
+                XCTAssertEqual(destination.stashedTabs.first?.tab.id, tab.id)
+                return .routed
+            })
+            XCTAssertEqual(result, expectedResult)
+        }
+        XCTAssertEqual(visited, [2])
+    }
+
+    @MainActor
+    func testAgentLinkTreatsUnreadableWorkspaceAsUnavailable() async {
+        let route = AgentSessionDeepLinkRoute(windowID: nil, workspaceID: UUID(), tabID: UUID())
+        let result = await AppDeepLinkRouter.routeAgentSessionTarget(route, candidates: { () -> [AppDeepLinkRouter.AgentSessionCandidate<Int>] in
+            [.canSwitch(1), .canSwitch(2)]
+        }, resolveWorkspace: { nil }, navigate: { _, _ in
+            XCTFail("An unreadable destination cannot authorize navigation")
+            return .routed
+        })
+        XCTAssertEqual(result, .workspaceUnavailable)
+    }
+
+    @MainActor
+    func testDelegateExposesOpenURLsSelector() {
+        XCTAssertTrue(AppDelegate.instancesRespond(to: #selector(NSApplicationDelegate.application(_:open:))))
+    }
+
+    @MainActor
+    func testQueuedURLWindowWaitsForOpenerAndCoalescesUntilRegistration() {
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        defer { opener.resetForTesting() }
+        var opened = 0
+        opener.requestWindowForQueuedURLs(hasLiveWindows: true, hasPendingURLs: true)
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: false)
+        XCTAssertEqual(opener.pendingDockWindowRequestCount, 0)
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        XCTAssertTrue(opener.pendingURLWindowRequest)
+        opener.install { opened += 1 }
+        opener.install { opened += 1 }
+        XCTAssertEqual(opened, 1)
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        XCTAssertEqual(opened, 1)
+        opener.mainWindowRegistered()
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        XCTAssertEqual(opened, 2)
+    }
+
+    @MainActor
+    func testRegistrationRetiresURLBootstrapButPreservesExplicitWindowRequest() {
+        let opener = AppWindowOpener.shared
+        opener.resetForTesting()
+        defer { opener.resetForTesting() }
+        var opened = 0
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        opener.mainWindowRegistered()
+        opener.install { opened += 1 }
+        XCTAssertEqual(opened, 0)
+        opener.resetForTesting()
+        opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+        opener.requestMainWindowFromDock()
+        opener.mainWindowRegistered()
+        opener.install { opened += 1 }
+        XCTAssertEqual(opened, 1)
+    }
+
+    @MainActor
+    func testEitherWindowInstallerDrainsPendingRequestsOnlyOnce() {
+        let opener = AppWindowOpener.shared
+        defer { opener.resetForTesting() }
+        for commandsFirst in [true, false] {
+            for urlRequest in [true, false] {
+                opener.resetForTesting()
+                var commandsOpened = 0
+                var windowOpened = 0
+                let commandsInstall = { opener.install { commandsOpened += 1 } }
+                let windowInstall = { opener.install { windowOpened += 1 } }
+                if urlRequest {
+                    opener.requestWindowForQueuedURLs(hasLiveWindows: false, hasPendingURLs: true)
+                } else {
+                    opener.requestMainWindowFromDock()
+                }
+                if commandsFirst {
+                    commandsInstall()
+                    windowInstall()
+                } else {
+                    windowInstall()
+                    commandsInstall()
+                }
+                XCTAssertEqual(commandsOpened, commandsFirst ? 1 : 0)
+                XCTAssertEqual(windowOpened, commandsFirst ? 0 : 1)
+            }
+        }
+    }
+
+    @MainActor
+    func testForwardOpenURLsPreservesOrderAndDuplicates() async throws {
+        let first = try XCTUnwrap(URL(string: "repoprompt-ce://prompt?content=first"))
+        let second = try XCTUnwrap(URL(string: "repoprompt://open/example"))
+        var received: [URL] = []
+
+        await AppDelegate.forwardOpenURLs([first, second, first]) { url in
+            received.append(url)
+        }
+
+        XCTAssertEqual(received, [first, second, first])
+    }
+
     func testSparkleUpdaterManagerRunsOnMainActorFromDetachedCaller() async {
         let (detachedCallerWasOnMainThread, managerRanOnMainThread) = await Task.detached {
             let detachedCallerWasOnMainThread = Thread.isMainThread
@@ -124,6 +367,75 @@ final class AppPlatformUtilityRecoveryTests: XCTestCase {
         XCTAssertEqual(AppDeepLinkRoute.parse(url: missingWorkspace), .invalidScopedRoute)
         XCTAssertEqual(AppDeepLinkRoute.parse(url: malformedSession), .invalidScopedRoute)
         XCTAssertEqual(AppDeepLinkRoute.parse(url: unsupportedAgentPath), .invalidScopedRoute)
+    }
+
+    @MainActor
+    func testWorkspaceURLParsingAndSilentQueue() async throws {
+        let workspace = UUID()
+        let tab = UUID()
+        let session = UUID()
+        let base = "repoprompt-ce://workspace/open?workspace_id=\(workspace)"
+        let manager = WindowStatesManager.makeForTesting(windowSessionFileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let router = AppDeepLinkRouter(windowStatesManager: manager)
+        for (suffix, expectedTab, expectedSession) in [("", nil, nil), ("&tab_id=\(tab)", tab, nil), ("&tab_id=\(tab)&session_id=\(session)", tab, session)] {
+            let url = try XCTUnwrap(URL(string: base + suffix))
+            guard case let .route(.workspace(route)) = AppDeepLinkRoute.parse(url: url) else { return XCTFail("Expected workspace route") }
+            XCTAssertEqual(route.workspaceID, workspace)
+            XCTAssertEqual(route.tabID, expectedTab)
+            XCTAssertEqual(route.sessionID, expectedSession)
+        }
+        for suffix in ["&workspace_id=\(workspace)", "&tab_id", "&tab_id=bad", "&session_id=\(session)"] {
+            let url = try XCTUnwrap(URL(string: base + suffix))
+            XCTAssertEqual(AppDeepLinkRoute.parse(url: url), .invalidWorkspaceRoute)
+            await router.route(url: url)
+        }
+        XCTAssertTrue(manager.pendingURLs.isEmpty)
+        let url = try XCTUnwrap(URL(string: base))
+        await router.route(url: url)
+        XCTAssertEqual(manager.pendingURLs, [url])
+    }
+
+    @MainActor
+    func testWorkspaceLinkRoutingAtWindowAndChatScale() async {
+        struct Window {
+            let id: Int
+            let activeWorkspace: Int
+            let chats: [Int]
+        }
+        for existing in [false, true] {
+            let workspace = 100
+            let chats = Array(0 ..< 300)
+            var windows = (0 ..< 35).map { Window(id: $0, activeWorkspace: existing && $0 == 34 ? workspace : $0, chats: chats) }
+            var reads = 0
+            var inspections = 0
+            var opened = 0
+            var focused: [Int] = []
+            let clock = ContinuousClock()
+            let start = clock.now
+            await AppDeepLinkRouter.routeWorkspaceTarget(resolve: {
+                reads += 1
+                return workspace
+            }, matchingWindow: {
+                AppDeepLinkRouter.preferredWorkspaceWindow(windows) { window in
+                    inspections += 1
+                    return window.activeWorkspace == workspace ? (0, window.id, window.id) : nil
+                }
+            }, open: { id in
+                opened += 1
+                let window = Window(id: 35, activeWorkspace: id, chats: chats)
+                windows.append(window)
+                return window
+            }, show: { window in
+                XCTAssertEqual(window.activeWorkspace, workspace)
+                focused.append(window.id)
+            })
+            XCTAssertLessThanOrEqual(start.duration(to: clock.now), .seconds(1))
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(inspections, 35)
+            XCTAssertEqual(opened, existing ? 0 : 1)
+            XCTAssertEqual(windows.count, existing ? 35 : 36)
+            XCTAssertEqual(focused, [existing ? 34 : 35])
+        }
     }
 
     func testCanonicalAndLegacySchemesRouteOpeners() throws {
@@ -769,7 +1081,11 @@ private enum TipHistoryZIPFixture {
             central += integer(UInt32(item.link ? 0xA1FF_0000 : 0x81A4_0000)) + integer(offset)
             central += name + item.extra
         }
-        let end = integer(UInt32(0x0605_4B50)) + integer(UInt16(0)) + integer(UInt16(0)) + integer(UInt16(items.count)) + integer(UInt16(items.count)) + integer(UInt32(central.count)) + integer(UInt32(local.count)) + integer(UInt16(0))
+        var end = integer(UInt32(0x0605_4B50))
+        end += integer(UInt16(0)) + integer(UInt16(0))
+        end += integer(UInt16(items.count)) + integer(UInt16(items.count))
+        end += integer(UInt32(central.count)) + integer(UInt32(local.count))
+        end += integer(UInt16(0))
         return local + central + end
     }
 }

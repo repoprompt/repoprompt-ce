@@ -311,7 +311,7 @@ struct SelectedGitDiffArtifactAuthorizationService {
                 manifest: manifest,
                 capability: capability,
                 store: request.store
-            ) else {
+            ), capability.permittedCheckouts?.contains(checkoutAuthorization.provenance) != false else {
                 let reason: SelectedGitArtifactRejectionReason =
                     manifest.repoRoot == nil ? .repositoryProvenanceMissing : .checkoutProvenanceMismatch
                 dispositions.append(.rejected(path: path, reason: reason))

@@ -183,7 +183,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         let fixture = try makeFixture()
         for agent: AgentProviderKind in [.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
             fixture.session.selectedAgent = agent
-            let candidate = try XCTUnwrap(fixture.viewModel.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint))
+            let candidate = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkModelCandidate(for: fixture.candidate.domainEndpoint))
             XCTAssertEqual(candidate.providerDisplayName, agent.rawValue, "Model admission must not load a compatible backend's configured display name")
             XCTAssertNil(candidate.locationLabel)
             XCTAssertEqual(candidate.domainEndpoint, fixture.candidate.domainEndpoint)
@@ -636,7 +636,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
         liveness: @escaping AgentSessionLinkSendLivenessProbe = { liveLiveness },
         commit: @escaping @MainActor () async -> AgentSessionLinkSendCommitOutcome = { .committed }
     ) async -> AgentSessionLinkSendTransactionOutcome {
-        await fixture.viewModel.agentSessionLinkPerformSend(
+        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSend(
             to: fixture.candidate,
             request: request ?? makeRequest(),
             liveness: liveness,
@@ -661,7 +661,7 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 return XCTFail("Expected direct-host claim")
             }
             // Same persistence/start seam used by managed-host submissions, without fabricated link authority.
-            let outcome = await f.viewModel.persistAndStartNoncomposerTurn(
+            let outcome = await f.viewModel.linkExecutionRuntime.persistAndStartNoncomposerTurn(
                 session: f.session, tabID: f.tabID, workspaceID: f.workspaceID, claim: claim,
                 displayText: "programmatic task", providerMessage: "programmatic task", workflow: nil,
                 attribution: nil, stopFence: AgentRunStartStopFence(session: f.session), dispatchIsCurrent: { true }
@@ -677,6 +677,25 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
                 f.session.sealQuietCheckIn(owner: owner, terminalState: .completed, normal: true, hasSuccessor: false)
                 XCTAssertEqual(f.session.quietLedger.facts?.ordinaryThrough, 1)
             }
+        }
+    }
+
+    func testReadOnlySubscriptionRefusesLinkedSendBeforeTranscriptMutation() async throws {
+        for changesDuringAuthorization in [false, true] {
+            let fixture = try makeFixture()
+            if !changesDuringAuthorization { fixture.session.subscriptionAccountBinding = .detached }
+            var authorizationCount = 0
+            let outcome = await send(fixture, commit: {
+                authorizationCount += 1
+                if changesDuringAuthorization { fixture.session.subscriptionAccountBinding = .detached }
+                return .committed
+            })
+            XCTAssertEqual(outcome, .blocked(.targetSubscriptionReadOnly))
+            XCTAssertEqual(authorizationCount, changesDuringAuthorization ? 1 : 0)
+            XCTAssertTrue(fixture.session.items.isEmpty)
+            XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
+            XCTAssertFalse(fixture.events.contains(.save))
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
         }
     }
 
@@ -891,6 +910,41 @@ final class AgentSessionLinkSendTransactionLiveTests: XCTestCase {
     }
 
     // MARK: - Races and refusals
+
+    func testWorkflowWithdrawalBeforeRowAndDuringSave() async throws {
+        let tools = ToolAvailabilityStore.shared
+        let wasEnabled = tools.isEnabled("git")
+        await tools.toggle("git", enabled: true)
+        addTeardownBlock { await tools.toggle("git", enabled: wasEnabled) }
+        for duringSave in [false, true] {
+            let fixture = try makeFixture()
+            await tools.toggle("git", enabled: true)
+            let request = makeRequest(workflow: AgentWorkflow.review.definition)
+            if duringSave {
+                let persistence = fixture.viewModel.runtimeHost.scope.persistence
+                let saver = persistence.saver
+                persistence.saver = { payload, workspace, count in
+                    let url = try await saver(payload, workspace, count)
+                    await tools.toggle("git", enabled: false)
+                    return url
+                }
+            }
+            let result = await send(fixture, request: request, commit: {
+                if !duringSave { await tools.toggle("git", enabled: false) }
+                return .committed
+            })
+            if duringSave {
+                guard case let .delivered(delivery) = result else { return XCTFail("Expected a durable receipt, got \(result)") }
+                XCTAssertEqual(delivery.deliveryState, .persisted)
+                XCTAssertTrue(fixture.events.savedItemsContainAttributedRow(id: delivery.targetItemID))
+            } else {
+                XCTAssertEqual(result, .blocked(.workflowUnavailable))
+                XCTAssertTrue(fixture.session.items.isEmpty)
+            }
+            XCTAssertFalse(fixture.events.contains(.providerControllerCreated))
+            XCTAssertNil(fixture.session.activeComposerSubmitAttempt)
+        }
+    }
 
     func testLosingTheLocalComposerClaimRefusesWithoutMutating() async throws {
         let fixture = try makeFixture()

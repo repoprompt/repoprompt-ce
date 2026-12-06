@@ -8,52 +8,6 @@ import XCTest
 final class AgentNavigationHUDTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
-    private func rows(count: Int) -> [AgentModeViewModel.SidebarSession] {
-        (0 ..< count).map { index in
-            let tabID = UUID()
-            let sessionID = UUID()
-            let title = "Session \(index) café implementation"
-            return AgentModeViewModel.SidebarSession(
-                id: tabID, tabID: tabID, title: title, lastUserMessageAt: now,
-                activityDate: now, isPinned: false, sessionID: sessionID,
-                parentSessionID: nil, depth: 0, isMCPControlled: true,
-                searchFieldSource: AgentSessionSearchFieldSource(
-                    title: title, runState: .completed, isMCPControlled: true,
-                    sessionID: sessionID, tabID: tabID, entryID: sessionID,
-                    lastRunStateRaw: "completed", agentKindRaw: "claudeCode",
-                    agentModelRaw: "model", agentReasoningEffortRaw: "high", autoEditEnabled: true
-                )
-            )
-        }
-    }
-
-    func testSnapshotBuild519Rows() throws {
-        guard ProcessInfo.processInfo.environment["RPCE_RUN_PERF_BENCHMARKS"] == "1" else {
-            throw XCTSkip("Set RPCE_RUN_PERF_BENCHMARKS=1 to run the opt-in snapshot benchmark")
-        }
-        let rows = rows(count: 519)
-        let workspaceID = UUID()
-        var samples: [Double] = []
-        var searchSamples: [Double] = []
-        for _ in 0 ..< 7 {
-            let start = ContinuousClock.now
-            let items = AgentNavigationHUDSnapshotBuilder.currentWindowItems(
-                rows: rows, currentTabID: rows.first?.tabID, windowID: 1,
-                workspaceID: workspaceID, workspaceTitle: "Workspace", windowTitle: "Window"
-            )
-            let elapsed = start.duration(to: .now)
-            samples.append(Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
-            let searchStart = ContinuousClock.now
-            let fields = items.map(\.searchFields)
-            let searchElapsed = searchStart.duration(to: .now)
-            searchSamples.append(Double(searchElapsed.components.seconds) * 1000 + Double(searchElapsed.components.attoseconds) / 1e15)
-            XCTAssertEqual(items.count, rows.count)
-            XCTAssertEqual(fields.count, rows.count)
-            XCTAssertTrue(AgentSessionSearchMatcher.matches(query: .parse("cafe"), fields: items[0].searchFields))
-        }
-        print("HUD_BENCHMARK_519 raw_snapshot_ms=\(samples) query_only_fields_ms=\(searchSamples)")
-    }
-
     private func item(
         title: String, depth: Int = 0, overseeing: Int = 0, overseen: Bool = false,
         archived: Bool = false, tabID: UUID = UUID(), windowID: Int = 1,

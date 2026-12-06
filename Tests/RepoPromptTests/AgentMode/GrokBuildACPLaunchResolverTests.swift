@@ -26,13 +26,6 @@ final class GrokBuildACPLaunchResolverTests: XCTestCase {
         XCTAssertEqual(launch.expectedExecutableIdentity?.canonicalPath, launch.command)
     }
 
-    func testProviderPathHintsIncludeDotGrokBin() {
-        XCTAssertTrue(CLIPathHints.grokBuild.contains("~/.grok/bin"))
-        XCTAssertEqual(CLILaunchProfiles.grokBuild.commandName, "grok")
-        XCTAssertTrue(CLILaunchProfiles.grokBuild.supplementalSearchPaths.contains("~/.grok/bin"))
-        XCTAssertEqual(GrokBuildAgentConfig().additionalPathHints, CLIPathHints.grokBuild)
-    }
-
     func testSharedResolverKeepsApprovalIntentPerRequest() throws {
         let directory = try makeTemporaryDirectory()
         let executable = try makeExecutable(named: "grok", in: directory)

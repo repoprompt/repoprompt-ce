@@ -263,8 +263,10 @@ enum MCPAgentRoleDefaultsService {
         // providers must still expose the stored model or the stale pin is non-executable.
         let modelIsExecutable = agent == .codexExec
             || AgentModelCatalog.isValid(rawModel: parsed.modelRaw, for: agent, availability: availability)
-        guard AgentModelCatalog.AgentSelectionSurface.general.allows(agent),
-              AgentModelCatalog.isAgentAvailable(agent, availability: availability), modelIsExecutable else { return nil }
+        guard AgentOperationEligibility.AgentOperation.subAgent.eligibility(
+            for: agent,
+            available: AgentModelCatalog.isAgentAvailable(agent, availability: availability) && modelIsExecutable
+        ).isEligible else { return nil }
 
         let selection = AgentModelCatalog.NormalizedAgentSelection(agent: agent, modelRaw: parsed.modelRaw)
         // A stored bucket is authoritative only for a valid explicit choice matching its
@@ -430,7 +432,13 @@ enum MCPAgentRoleDefaultsService {
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
         // Recommendation filters pick the preferred default when possible, but they should not hide
         // role rows when the app still has selectable agents outside the filtered recommendation set.
-        AgentModelCatalog.resolveTaskLabelKind(role, availability: recommendedAvailability)
+        if let recommendation = AgentModelCatalog.resolveTaskLabelKind(role, availability: recommendedAvailability)
             ?? AgentModelCatalog.resolveTaskLabelKind(role, availability: fallbackAvailability)
+        {
+            return recommendation
+        }
+        let model = AgentModelCatalog.defaultModelRaw(for: .antigravity, availability: fallbackAvailability)
+        guard fallbackAvailability.antigravityAvailable, !model.isEmpty else { return nil }
+        return .init(agent: .antigravity, modelRaw: model)
     }
 }

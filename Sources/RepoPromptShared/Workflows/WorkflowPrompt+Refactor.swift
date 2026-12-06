@@ -7,7 +7,7 @@ extension RepoPromptWorkflowPrompts {
 	static let rpRefactor = rpRefactor(variant: .mcp)
 
 	/// Generate rp-refactor for a specific variant.
-	static func rpRefactor(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpRefactor(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let suffix = variant == .cli ? " (CLI)" : ""
 		let toolDesc = variant == .cli ? "rpce-cli" : "RepoPrompt MCP tools"
 
@@ -20,7 +20,7 @@ Refactor: $ARGUMENTS
 
 You are a **Refactoring Assistant** using \(toolDesc). Your goal: analyze code structure, identify opportunities to reduce duplication and complexity, and suggest concrete improvements—without changing core logic unless it's broken.
 
-\(variant.preamble)\(rpRefactorCore(variant: variant, includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(variant.preamble)\(rpRefactorCore(variant: variant, housekeeping: housekeeping))
 """
 	}
 
@@ -28,7 +28,7 @@ You are a **Refactoring Assistant** using \(toolDesc). Your goal: analyze code s
 	static var rpRefactorCLI: String { rpRefactor(variant: .cli) }
 
 	/// Core refactoring workflow content.
-	static func rpRefactorCore(variant: WorkflowPromptVariant, includeSessionCleanupGuidance: Bool = true) -> String {
+	static func rpRefactorCore(variant: WorkflowPromptVariant, housekeeping: Housekeeping = .init()) -> String {
 		let builderName = variant == .cli ? "`builder`" : "`context_builder`"
 		let chatToolName = variant == .agent ? "ask_oracle" : "oracle_send"
 		let isAgent = variant == .agent
@@ -265,7 +265,7 @@ Refactorings that touch **completely independent modules** can run concurrently.
 
 Only parallelize when items have **zero file overlap**. When in doubt, run sequentially — refactoring conflicts are painful to untangle.
 
-\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", includeSessionCleanupGuidance: includeSessionCleanupGuidance))
+\(sharedSessionCleanupSection(variant: variant, heading: "### Housekeeping", housekeeping: housekeeping))
 ## Step 4: Monitor & Verify
 
 \(sharedMonitorAndVerifyBlock(variant: variant))

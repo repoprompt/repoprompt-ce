@@ -146,7 +146,7 @@
         ) {
             let session = session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
-            guard applyAssistantDelta(delta, session: session) else { return }
+            guard streamRuntime.applyAssistantDelta(delta, session: session) else { return }
             session.assistantDeltaFlushGeneration &+= 1
             requestAssistantPresentationRefresh(
                 session: session,
@@ -165,7 +165,7 @@
         ) {
             let session = session(for: tabID)
             let fullBindingSyncCount = test_updateBindingsCallCount
-            endActiveAssistantSegment(session)
+            streamRuntime.endActiveAssistantSegment(session)
             session.assistantDeltaFlushGeneration &+= 1
             requestAssistantPresentationRefresh(
                 session: session,
@@ -405,6 +405,9 @@
                         agentModel: session.agentModel,
                         agentReasoningEffort: session.agentReasoningEffort,
                         lastRunState: session.lastRunState,
+                        originWorkflowID: session.originWorkflowID,
+                        originWorkflowDisplayName: session.originWorkflowDisplayName,
+                        lastRunStartedAt: session.lastRunStartedAt,
                         providerSessionID: session.providerSessionID,
                         autoEditEnabled: session.autoEditEnabled,
                         providerTokenUsageByTurn: session.providerTokenUsageByTurn,

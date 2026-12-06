@@ -18,6 +18,20 @@ extension MCPInvocationContextBridge {
 }
 
 struct MCPTabContextSnapshot {
+    /// Independent route incarnation; not a transport route ID or fresh admission proof.
+    var routeOwnerIdentity: ObjectIdentifier?
+    /// Only the independently composed saved host sets this when issuing its run receipt.
+    var savedCarrierSessionID: UUID?
+    /// A canonical policy issued during an active attempt never follows another attempt.
+    var runAttemptIDAtBinding: UUID?
+    enum ModelWriterAtBinding: Equatable {
+        case unrecorded
+        case unavailable
+        case captured(AgentSessionRuntimeStore.WriterIdentity)
+    }
+
+    /// Writer incarnation witnessed when an independently owned policy first binds this context.
+    var modelWriterAtBinding: ModelWriterAtBinding = .unrecorded
     let tabID: UUID
     let windowID: Int
     let workspaceID: UUID?

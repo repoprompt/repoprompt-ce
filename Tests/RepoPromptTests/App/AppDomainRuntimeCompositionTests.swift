@@ -1,16 +1,2127 @@
 import AppKit
 import Foundation
+import MCP
+import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptFileSystem
 import RepoPromptFoundation
+import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import SQLite3
 import XCTest
 
 final class AppDomainRuntimeCompositionTests: XCTestCase {
+    @MainActor
+    func testVisibleClaudeCompletesInvestigationThroughItsRegisteredRoute() async throws {
+        try await verifyVisibleInvestigation(.claudeCode)
+    }
+
+    @MainActor
+    func testVisibleCodexCompletesInvestigationThroughItsRegisteredRoute() async throws {
+        try await verifyVisibleInvestigation(.codexExec)
+    }
+
+    @MainActor
+    private func verifyVisibleInvestigation(_ agent: AgentProviderKind) async throws {
+        let network = ServerNetworkManager.shared
+        let wasRunning = await network.isRunning()
+        addTeardownBlock { if !wasRunning { await network.stop() } }
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID, oracle: ControlledHostOracleTransport())
+        let git = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
+        try git.initializeRepository(at: fixture.root)
+        try git.write("func savedHostNeedle() {}\n", to: "Witness.swift", at: fixture.root)
+        try git.stage("Witness.swift", at: fixture.root)
+        try git.commit("Add witness", at: fixture.root)
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+                resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: fixture.settingsStore, runtime: fixture.runtime
+            ) { host, roots in
+                try await self.installTestVisibleExecution(host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService)
+            }
+            do {
+                try await self.runVisibleInvestigation(agent: agent, sessionID: sessionID, host: host, fixture: fixture)
+            } catch {
+                await self.retireVisibleHost(host)
+                throw error
+            }
+            await self.retireVisibleHost(host)
+        }
+    }
+
+    @MainActor
+    private func runVisibleInvestigation(agent: AgentProviderKind, sessionID: UUID, host: AgentSessionRuntimeHost, fixture: VisibleHostPreparationFixture) async throws {
+        let network = ServerNetworkManager.shared
+        let settings = fixture.apiSettings
+        settings.isOpenAIKeyValid = true
+        settings.isClaudeCodeConnected = true
+        settings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+        var profile = fixture.settingsStore.globalAgentModelsProfile()
+        profile.contextBuilderAgentRaw = AgentProviderKind.claudeCode.rawValue
+        profile.planningModelRaw = AIModel.gpt54Mini.rawValue
+        fixture.settingsStore.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .userInitiated)
+
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let session = host.scope.makeSession(tabID: tab.id)
+        session.selectedAgent = agent
+        session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: fixture.workspace.id))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        let run = UUID()
+        session.installRunID(run)
+        let attempt = session.beginRunAttempt(source: "visible-investigation")
+        defer { _ = session.endRunAttempt(ifCurrent: attempt, source: "visible-investigation") }
+        host.scope.replaceSessions([tab.id: session])
+
+        let name = try XCTUnwrap(agent.mcpClientNameHint)
+        let policy = await network.installClientConnectionPolicy(
+            for: name, windowID: host.routeID, restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
+            tabID: tab.id, runID: run, additionalTools: AgentModeMCPPolicyInstaller.additionalTools(for: agent),
+            purpose: .agentModeRun, taskLabelKind: .engineer, requiresExpectedAgentPID: true,
+            routingOwner: host.route, originatingContextSource: host.originatingContextSource
+        )
+        let receipt = try XCTUnwrap(policy)
+        await network.registerExpectedAgentPID(getpid(), for: name, runID: run, registration: receipt)
+        let client: ContextBuilderMultiRootDiscoveryDriver.RoutedConnection
+        do {
+            client = try await ContextBuilderMultiRootDiscoveryDriver.openConnection(name: name, purpose: .agentModeRun)
+        } catch {
+            await network.cleanupRunRoutingState(ownedBy: receipt)
+            throw error
+        }
+        // The in-process discovery provider shares this PID and authenticates its own run below.
+        await network.clearExpectedAgentPID(getpid(), for: name, runID: run, registration: receipt)
+        let sample = fixture.root.appendingPathComponent("Witness.swift")
+        host.discoveryProviderForTesting = { authority, registration, _ in
+            RoutedDiscoveryProvider(registration: registration, name: authority.agentKind.mcpClientNameHint!) { child in
+                let prompt = try await child.client.callTool(name: "prompt", arguments: ["op": .string("set"), "text": .string("Inspect the witness")])
+                XCTAssertNotEqual(prompt.isError, true)
+                let select = try await child.client.callTool(name: "manage_selection", arguments: ["op": .string("set"), "paths": .array([.string(sample.path)])])
+                XCTAssertNotEqual(select.isError, true)
+                let context = try await child.client.callTool(name: "workspace_context", arguments: ["include": .array([.string("prompt"), .string("selection")])])
+                XCTAssertTrue(ContextBuilderMultiRootDiscoveryDriver.text(context).contains("Witness.swift"))
+            }
+        }
+        defer { host.discoveryProviderForTesting = nil }
+        do {
+            @MainActor func call(_ tool: String, _ args: [String: Value]) async throws -> Value {
+                let result = try await client.client.callTool(name: tool, arguments: args.merging(["_rawJSON": .bool(true)]) { _, new in new })
+                let body = ContextBuilderMultiRootDiscoveryDriver.text(result)
+                guard result.isError != true else { throw MCPError.invalidRequest("\(tool): \(body)") }
+                return try JSONDecoder().decode(Value.self, from: Data(body.utf8))
+            }
+            let advertised = try await Set(client.client.listTools().tools.map(\.name))
+            XCTAssertTrue(advertised.isSuperset(of: ["file_actions", "context_builder", "ask_oracle", "oracle_chat_log", "manage_selection"]))
+            for mode: String? in [nil, "clarify", "review", "plan", "question"] {
+                var args: [String: Value] = ["instructions": .string("Inspect the witness")]
+                args["response_type"] = mode.map(Value.string)
+                if mode == "plan" { args["export_response"] = .bool(true) }
+                let reply = try await call("context_builder", args)
+                XCTAssertEqual(reply.objectValue?["status"], .string("completed"))
+                if mode == "plan" {
+                    let exported = try await call("read_file", ["path": XCTUnwrap(reply.objectValue?["oracle_export_path"])])
+                    XCTAssertTrue(exported.objectValue?["content"]?.stringValue?.contains("Controlled Oracle reply") == true)
+                }
+            }
+            _ = try await call("manage_selection", ["op": .string("set"), "paths": .array([.string(sample.path)])])
+            let synthesis = try await call("ask_oracle", ["message": .string("Independently investigate the finding"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])])
+            let history = try await call("oracle_chat_log", ["chat_id": XCTUnwrap(synthesis.objectValue?["chat_id"])])
+            XCTAssertFalse(history.objectValue?["messages"]?.arrayValue?.isEmpty ?? true)
+            let conclusion = try XCTUnwrap(synthesis.objectValue?["response"]?.stringValue)
+            XCTAssertEqual(conclusion, "Witness.swift defines savedHostNeedle.")
+            let report = fixture.root.appendingPathComponent("investigation.md")
+            let write = try await call("file_actions", ["action": .string("create"), "path": .string(report.path), "content": .string(conclusion)])
+            XCTAssertEqual(write.objectValue?["mutation_state"], .string("applied"))
+            XCTAssertEqual(try String(contentsOf: report, encoding: .utf8), conclusion)
+
+            // The active run can still read its roots after an external document error, but a
+            // fresh mutation cannot derive writable authority from the already read-only snapshot.
+            let workspaceBytes = try Data(contentsOf: fixture.workspaceURL)
+            defer { try? workspaceBytes.write(to: fixture.workspaceURL, options: .atomic) }
+            try Data("malformed workspace".utf8).write(to: fixture.workspaceURL, options: .atomic)
+            _ = await fixture.runtime.workspaceStore.reloadExternalChanges()
+            let degraded = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+            XCTAssertEqual(degraded?.health, .degradedReadOnly(reason: "external_workspace_decode_failed"))
+
+            let witness = try await call("read_file", ["path": .string(sample.path)])
+            XCTAssertTrue(witness.objectValue?["content"]?.stringValue?.contains("savedHostNeedle") == true)
+            let refusedPath = fixture.root.appendingPathComponent("read-only.md")
+            let refused = try await call("file_actions", ["action": .string("create"), "path": .string(refusedPath.path), "content": .string("should not be written")])
+            XCTAssertEqual(refused.objectValue?["mutation_state"], .string("not_applied"))
+            XCTAssertEqual(refused.objectValue?["error_code"], .string("workspace_authority_superseded"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: refusedPath.path))
+        } catch {
+            await client.cleanup()
+            await network.cleanupRunRoutingState(ownedBy: receipt)
+            throw error
+        }
+        await client.cleanup()
+        await network.cleanupRunRoutingState(ownedBy: receipt)
+    }
+
+    @MainActor
+    func testProtectedTrashSettlesOnlyAnAttributedResult() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let root = fixture.root
+        let service = try await FileSystemService(path: root.path)
+        let runtime = fixture.runtime
+        for scenario in ["replacement", "unrelated-removal", "missing-result", "wrong-result", "confirmed"] {
+            let source = root.appendingPathComponent(scenario)
+            let elsewhere = root.appendingPathComponent(scenario + "-elsewhere")
+            try Data("admitted".utf8).write(to: source)
+            await service.setMutationIOWillExecuteHandlerForTesting { _ in
+                if scenario == "replacement" {
+                    do {
+                        try FileManager.default.moveItem(at: source, to: elsewhere)
+                        try Data("replacement".utf8).write(to: source)
+                    } catch { XCTFail("Preparing replacement: \(error)") }
+                }
+            }
+            await service.setMoveItemToTrashIOForTesting { url in
+                switch scenario {
+                case "replacement":
+                    XCTFail("A changed leaf reached Finder Trash")
+                    return nil
+                case "unrelated-removal":
+                    try FileManager.default.moveItem(at: url, to: elsewhere)
+                    throw CocoaError(.fileNoSuchFile)
+                case "missing-result": return nil
+                case "wrong-result": return root
+                default:
+                    try FileManager.default.moveItem(at: url, to: elsewhere)
+                    return elsewhere
+                }
+            }
+            do {
+                let reply = try await protectedTrash(source, service: service, runtime: runtime)
+                XCTAssertEqual(scenario, "confirmed")
+                XCTAssertEqual(reply.objectValue?["mutation_state"], .string("applied"))
+            } catch {
+                if scenario == "replacement" {
+                    XCTAssertEqual(error as? DomainMutationPathFenceError, .pathResolutionChanged(source.path))
+                    XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "replacement")
+                } else {
+                    guard case .partialSuccessAfterCommit = error as? DomainProtectedMutationError else {
+                        return XCTFail("Unexpected Trash error for \(scenario): \(error)")
+                    }
+                }
+            }
+            let journal = try await runtime.mutationJournal.snapshot()
+            let status: DomainMutationJournalStatus = switch scenario {
+            case "replacement": .failedBeforeCommit
+            case "confirmed": .applied
+            default: .indeterminateAfterCommit
+            }
+            XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == scenario }?.status, status)
+        }
+    }
+
+    @MainActor
+    private func protectedTrash(_ source: URL, service: FileSystemService, runtime: MCPDomainRuntime) async throws -> Value {
+        let root = source.deletingLastPathComponent().path
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+        let binding = MCPDomainToolBinding(definition: definition) { args in
+            try await MCPFileActionExecution.reply(args: args) { _, path, _, _, _, id in
+                try await MCPDomainMutationCommitContext.admitPhysicalTargets([path], rootMappings: [.init(canonicalRoot: root, physicalRoot: root)])
+                try await service.moveItemToTrash(atRelativePath: source.lastPathComponent)
+                return .init(warning: nil, operationID: id, mutationState: "applied", freshness: "fresh")
+            }
+        }
+        let security = DomainToolInvocationSecurityContext(
+            principal: .init(principalID: UUID(), stableKey: "trash", displayName: "Trash fixture", kind: .runScoped, assurance: .hostLaunchToken, processID: nil, runID: UUID(), provider: "fixture", verifiedIdentityFingerprint: nil),
+            connectionID: UUID(), connectionGeneration: 1, invocationID: UUID(),
+            runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
+            authorizedCanonicalRoots: [root], ephemeralGrantedToolNames: ["file_actions"]
+        )
+        return try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+            try await runtime.protectedMutationProvider.protectedBinding(binding)([
+                "action": .string("delete"), "path": .string(source.path), "operation_id": .string(source.lastPathComponent)
+            ])
+        }
+    }
+
+    @MainActor
+    func testCancelledProtectedTrashReconcilesOnceAndPreservesCompletedPlan() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let export = fixture.root.appendingPathComponent("superseded.md")
+        let plan = fixture.root.appendingPathComponent("plan.md")
+        let destination = fixture.directory.appendingPathComponent("trashed.md")
+        try Data("draft".utf8).write(to: export)
+        try Data("completed".utf8).write(to: plan)
+        let service = try await FileSystemService(path: fixture.root.path)
+        let gate = TestReleaseFence()
+        defer { gate.release() }
+        await service.setMutationIOWillBeginHandlerForTesting { _ in await gate.enterAndWait() }
+        await service.setMoveItemToTrashIOForTesting { url in
+            try FileManager.default.moveItem(at: url, to: destination)
+            return destination
+        }
+        let waiter = Task { try await protectedTrash(export, service: service, runtime: fixture.runtime) }
+        await gate.waitUntilEntered()
+        try await AsyncTestWait.waitUntil("protected Trash waiter registered") { await service.pendingMutationWaiterCountForTesting() == 1 }
+        waiter.cancel()
+        do {
+            _ = try await waiter.value
+            XCTFail("Cancellation while Finder is pending must report an indeterminate outcome")
+        } catch let error as DomainProtectedMutationError {
+            guard case .partialSuccessAfterCommit = error else { throw error }
+        }
+        let journal = try await fixture.runtime.mutationJournal.snapshot()
+        XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == export.lastPathComponent }?.status, .indeterminateAfterCommit)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: export.path))
+        gate.release()
+        await service.awaitMutationDrain(conflictingWith: [export.lastPathComponent])
+        let reconciled = await service.mutationMonitorCompletionCountForTesting()
+        XCTAssertEqual(reconciled, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: export.path))
+        XCTAssertEqual(try Data(contentsOf: destination), Data("draft".utf8))
+        XCTAssertEqual(try Data(contentsOf: plan), Data("completed".utf8))
+    }
+
+    @MainActor
+    func testWindowCompositionInstallsLinkExecutionInItsHostScope() throws {
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+        let composition = WindowStateCompositionFactory.make(
+            windowID: -2890,
+            deferredInitialAgentSystemWorkspaceRefresh: true,
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false,
+            automaticProviderModelDiscoveryEnabled: false
+        )
+        let presenter = composition.agentModeViewModel
+        XCTAssertTrue(presenter.workspaceSwitchProvider === presenter.runtimeHost.workspaceSwitchCleanup)
+        let scope = presenter.runtimeHost.scope
+        // Inspect the scope before asking presentation for its projection.
+        let installed = try XCTUnwrap(scope.linkExecution)
+        XCTAssertNotNil(scope.worktrees.terminalContinuationLauncher)
+        XCTAssertTrue(presenter.linkExecutionRuntime === installed)
+        XCTAssertTrue(scope.linkExecution === installed)
+    }
+
+    @MainActor
+    func testIncompleteVisibleHostPreparationReleasesItsIndependentRoute() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VisibleHost-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "visible-host-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("temporary"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let root = directory.appendingPathComponent("root")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let workspace = WorkspaceModel(name: "Original", repoPaths: [root.path], customStoragePath: directory.appendingPathComponent("saved"))
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let created = try await authority.create(
+            workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        )
+        XCTAssertEqual(created.disposition, .applied)
+        let activations = AgentWorkspaceSessionIndexStore()
+        let owner = activations.receiveWorkspaceSwitchNotification(workspace)
+        let keys = KeyManager()
+        let settings = APISettingsViewModel(aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false)
+        let resources = AgentHostWorkspaceResources(
+            files: WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled), contexts: runtime.contextStore
+        )
+        var candidate: AgentSessionRuntimeHost?
+        var candidateRootLease: AgentHostWorkspaceResources.Lease?
+        do {
+            _ = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                workspace: workspace, owner: owner, activations: activations, resources: resources,
+                apiSettings: settings, settingsStore: .shared, runtime: runtime
+            ) { host, rootLease in
+                candidate = host
+                candidateRootLease = rootLease
+                XCTAssertEqual(rootLease.snapshot.document.workspaceID, workspace.id)
+                XCTAssertEqual(rootLease.snapshot.document.metadata.repoPaths, [root.path])
+                XCTAssertTrue(rootLease.rootsAreCurrent)
+                XCTAssertEqual(host.route.identity.kind, .independent)
+                XCTAssertTrue(host.route.isLeaseManaged)
+                XCTAssertTrue(host.workspaceActivation?.isPresenterCurrent == true)
+                // No execution or catalog is installed by this fixture.
+            }
+            XCTFail("A candidate without the required capabilities must not publish")
+        } catch AgentHostWorkspaceResources.Failure.authorityUnavailable {
+            let host = try XCTUnwrap(candidate)
+            try await AsyncTestWait.waitUntil("the unpublished host releases its original route") {
+                host.scope.hasReleasedWriterClaims && host.route.isClosing && host.scope.retainedDrain == nil
+            }
+            XCTAssertFalse(AgentSessionRuntimeStore.shared.retainedExecutionHosts.contains { $0 === host })
+            XCTAssertTrue(try XCTUnwrap(candidateRootLease).isReleased)
+            XCTAssertEqual(activations.latestSessionIndexOwner, owner)
+        }
+    }
+
+    @MainActor
+    func testPrepareVisibleAgentHostSucceedsWithNonDefaultFileSystemSettings() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        fixture.settingsStore.setRespectRepoIgnore(false, commit: false)
+        fixture.settingsStore.setRespectCursorignore(false, commit: false)
+        fixture.settingsStore.setSkipSymlinks(false, commit: false)
+        let loaded = try await fixture.files.loadRoot(
+            path: fixture.root.path,
+            fileSystemSettings: fixture.settingsStore.fileSystemSettingsSnapshot()
+        )
+        addTeardownBlock { await fixture.files.unloadRoot(id: loaded.id) }
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        XCTAssertTrue(host.workspaceActivation?.catalogFileLease?.rootsAreCurrent == true)
+        XCTAssertEqual(host.workspaceActivation?.catalogFileLease?.roots.map(\.id), [loaded.id])
+        XCTAssertTrue(host.route.hasCurrentModelCatalogRoute)
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testManagedLaneUsesCanonicalCarrierTransactionWithoutPresenter() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        fixture.apiSettings.isOpenCodeConnected = true
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: false
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let original = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let baseline = try XCTUnwrap(original)
+        let savedBytes = try Data(contentsOf: baseline.document.fileURL)
+        var working = fixture.workspace
+        working.composeTabs[0].selection = .init(selectedPaths: [fixture.root.appendingPathComponent("note.txt").path])
+        let peer = try await fixture.authority.replaceWorkingFailClosed(
+            working, fileURL: baseline.document.fileURL, expectedWorkspaceRevision: baseline.revisions.workingRevision
+        )
+        XCTAssertEqual(peer.disposition, .applied)
+        let creatorID = UUID()
+        let models = try XCTUnwrap(host.workspaceActivation?.modelAvailability)
+        let selection = AgentSessionLanePolicy.RoleSelection(
+            role: .pair, agentRaw: "openCode", modelRaw: AgentModelCatalog.defaultModelRaw(for: .openCode, availability: models),
+            reasoningEffortRaw: nil, modelParameterSelections: []
+        )
+        do {
+            _ = try await host.createManagedLane(
+                workspaceID: working.id, creatorSessionID: creatorID, sessionName: "Revoked lane",
+                selection: selection, authorizesPublication: { false }
+            )
+            XCTFail("Revoked origin must not allocate a lane")
+        } catch AgentSessionLaneDestinationFailure.destinationChanged {
+            XCTAssertTrue(host.scope.sessions.isEmpty)
+        }
+        do {
+            _ = try await WindowStatesManager.shared.agentSessionLinkCreateLane(
+                destinationWindowID: host.routeID, workspaceID: working.id, creatorSessionID: creatorID,
+                sessionName: "Unavailable export", selection: selection, workflow: AgentWorkflow.oracleExport.definition,
+                authorizesPublication: { true }
+            )
+            XCTFail("The managed host must refuse Oracle Export before publishing its carrier")
+        } catch let reason as AgentWorkflowAvailability.Reason {
+            XCTAssertEqual(reason, .missingRouteCapabilities(["prompt"]))
+        }
+        let afterRefusal = await fixture.authority.canonicalWorkspaceSnapshot(working.id)
+        let unchanged = try XCTUnwrap(afterRefusal)
+        XCTAssertEqual(try JSONDecoder().decode(WorkspaceModel.self, from: unchanged.document.documentBytes).composeTabs, working.composeTabs)
+        XCTAssertTrue(host.scope.sessions.isEmpty)
+        let saved = try await AgentSessionDataService.shared.listAgentSessions(for: working)
+        XCTAssertTrue(saved.isEmpty)
+        let result = try await host.createManagedLane(
+            workspaceID: working.id, creatorSessionID: creatorID, sessionName: "Managed lane",
+            selection: selection, authorizesPublication: { true }
+        )
+        guard case let .created(sessionID, tabID, token) = result else {
+            return XCTFail("The lane did not reach its configured first save")
+        }
+        let session = try XCTUnwrap(host.scope.sessions[tabID])
+        XCTAssertEqual(session.createdByOverseerSessionID, creatorID)
+        XCTAssertEqual(session.qualifiedRestorationReadiness, .authoritative(token, .freshBindingDurablyCreated))
+        XCTAssertNil(session.parentSessionID)
+        XCTAssertNil(session.mcpControlContext)
+        XCTAssertNil(session.runID)
+        let published = await fixture.authority.canonicalWorkspaceSnapshot(working.id)
+        let snapshot = try XCTUnwrap(published)
+        let model = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+        XCTAssertEqual(model.composeTabs.first?.selection, working.composeTabs[0].selection)
+        XCTAssertEqual(model.composeTabs.last?.activeAgentSessionID, sessionID)
+        XCTAssertEqual(snapshot.revisions.savedRevision, baseline.revisions.savedRevision)
+        XCTAssertEqual(try Data(contentsOf: baseline.document.fileURL), savedBytes)
+        let record = try await AgentSessionDataService.shared.metadataRecordForSessionID(sessionID, for: model)
+        XCTAssertEqual(record?.id, sessionID)
+        XCTAssertEqual(record?.createdByOverseerSessionID, creatorID)
+        let observer = try XCTUnwrap(host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID))
+        let selectors: [String?] = [nil, working.id.uuidString, working.name.uppercased()]
+        for selector in selectors {
+            let destination = AgentSessionLaneMCPToolService.resolveDestination(
+                workspaceSelector: selector, callerWindowID: host.routeID, callerWorkspaceID: working.id, observer: observer
+            )
+            XCTAssertEqual(destination.destination?.windowID, host.routeID)
+            XCTAssertEqual(destination.destination?.workspaceID, working.id)
+        }
+    }
+
+    @MainActor
+    func testCanonicalLaneRetainsProvisionalBindingAcrossPeerSave() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        fixture.apiSettings.isOpenCodeConnected = true
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: false
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let authority = fixture.authority
+        let snapshot = await authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let before = try XCTUnwrap(snapshot)
+        let models = try XCTUnwrap(host.workspaceActivation?.modelAvailability)
+        let selection = AgentSessionLanePolicy.RoleSelection(
+            role: .pair, agentRaw: "openCode", modelRaw: AgentModelCatalog.defaultModelRaw(for: .openCode, availability: models),
+            reasoningEffortRaw: nil, modelParameterSelections: []
+        )
+        let peerTab = ComposeTabState(name: "Peer ordinary edit", promptText: "Keep the peer's saved draft")
+        var peer = try JSONDecoder().decode(WorkspaceModel.self, from: before.document.documentBytes)
+        peer.name = "Peer saved workspace name"
+        peer.composeTabs.append(peerTab)
+        let document = try DomainWorkspaceAuthorityClient.document(for: peer, fileURL: before.document.fileURL)
+        let creatorID = UUID()
+        var provisional: AgentTabSession?
+        let result = try await host.createManagedLane(
+            workspaceID: fixture.workspace.id, creatorSessionID: creatorID, sessionName: "Contended first lane",
+            selection: selection, authorizesPublication: {
+                // The first validation after writer preparation runs before the canonical
+                // CAS. Commit the peer's complete document at that exact boundary.
+                if provisional == nil, let writer = host.scope.sessions.values.first(where: { $0.createdByOverseerSessionID == creatorID }) {
+                    provisional = writer
+                    let current = await authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+                    XCTAssertEqual(current?.document.contentDigest, before.document.contentDigest)
+                    do {
+                        let outcome = try await authority.saveFailClosed(
+                            document, expectedWorkspaceRevision: before.revisions.workingRevision,
+                            expectedContentDigest: before.document.contentDigest
+                        )
+                        guard outcome.saved?.disposition == .applied else {
+                            XCTFail("Expected peer commit before the lane's first CAS: \(outcome)")
+                            return false
+                        }
+                    } catch {
+                        XCTFail("Peer save failed: \(error)")
+                        return false
+                    }
+                }
+                return true
+            }
+        )
+        guard case let .created(sessionID, tabID, token) = result else {
+            return XCTFail("Expected the original lane to reach its configured first save: \(result)")
+        }
+        let original = try XCTUnwrap(provisional)
+        XCTAssertTrue(host.scope.sessions[tabID] === original)
+        XCTAssertEqual(original.activeAgentSessionID, sessionID)
+        XCTAssertEqual(original.qualifiedRestorationReadiness, .authoritative(token, .freshBindingDurablyCreated))
+        XCTAssertNil(original.runID)
+        XCTAssertTrue(original.items.isEmpty)
+
+        let published = await authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let saved = try XCTUnwrap(published)
+        XCTAssertNil(saved.revisions.dirtyRevision)
+        let canonical = try JSONDecoder().decode(WorkspaceModel.self, from: saved.document.documentBytes)
+        let disk = try JSONDecoder().decode(WorkspaceModel.self, from: Data(contentsOf: saved.document.fileURL))
+        for workspace in [canonical, disk] {
+            XCTAssertEqual(workspace.name, peer.name)
+            XCTAssertEqual(workspace.composeTabs.first { $0.id == peerTab.id }?.promptText, peerTab.promptText)
+            XCTAssertEqual(workspace.composeTabs.filter { $0.activeAgentSessionID == sessionID }.map(\.id), [tabID])
+            XCTAssertEqual(workspace.composeTabs.count(where: { $0.name == "Contended first lane" }), 1)
+        }
+    }
+
+    @MainActor
+    func testHostToolsAndCanonicalInputUseInjectedSettings() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let settings = fixture.settingsStore
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: settings,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(host, roots: roots, settings: settings, service: fixture.mcpService)
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let (session, _, metadata) = try await bindAgentRun(
+            host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+        )
+        let lease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+        XCTAssertTrue(host.makeHostFileReadResources(lease).settings === settings)
+        XCTAssertTrue(host.makeCanonicalInputEnvironment()(session).settings === settings)
+
+        settings.setCodeMapsGloballyDisabled(true, commit: false)
+        let selection = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.manageSelection, metadata: metadata)
+        do {
+            _ = try await host.executeHostSelection(args: ["mode": .string("codemap_only")], invocation: selection)
+            XCTFail("Expected the injected codemap restriction")
+        } catch let MCPError.invalidParams(message) {
+            XCTAssertEqual(message, MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
+        }
+
+        var profile = settings.globalAgentModelsProfile()
+        profile.restrictMCPAgentDiscoveryToRoleLabels = true
+        settings.setWorkspaceAgentModelsProfile(workspaceID: fixture.workspace.id, profile: profile)
+        let discovery = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.agentManage, metadata: metadata)
+        let result = try await host.executeHostAgentManage(["op": .string("list_agents")], invocation: discovery)
+        XCTAssertNotNil(result.objectValue?["task_labels"])
+        XCTAssertNil(result.objectValue?["agents"])
+        do {
+            _ = try await host.executeHostAgentManage(["op": .string("cleanup_subagents"), "action": .string("delete")], invocation: discovery)
+            XCTFail("An independent route must not dispatch owned subagent cleanup")
+        } catch let MCPError.invalidRequest(message) {
+            XCTAssertEqual(message, "This independent Agent route requires agent_manage op list_agents or list_workflows")
+        }
+    }
+
+    #if DEBUG
+        @MainActor
+        func testHostGitArtifactRemainsReadableAfterTheWindowDetachesItsRoot() async throws {
+            try await exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: false)
+        }
+
+        @MainActor
+        func testCancelledHostGitInvocationReleasesItsPinBeforeDelayedAdvertisement() async throws {
+            try await exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: true)
+        }
+
+        @MainActor
+        private func exerciseHostGitArtifactPublication(cancelBeforeAdvertisement: Bool) async throws {
+            let sessionID = UUID()
+            let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+            let repository = try ReviewGitRepositoryFixture(parentDirectory: fixture.directory)
+            try repository.initializeRepository(at: fixture.root)
+            try repository.stage("note.txt", at: fixture.root)
+            try repository.commit("Initial commit", at: fixture.root)
+            try repository.write("retained Git artifact witness", to: "note.txt", at: fixture.root)
+
+            let gitDataPath = try XCTUnwrap(fixture.workspace.customStoragePath)
+                .appendingPathComponent("_git_data", isDirectory: true)
+            try FileManager.default.createDirectory(at: gitDataPath, withIntermediateDirectories: true)
+
+            try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+                let settings = fixture.settingsStore
+                let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                    workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+                    resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: settings,
+                    runtime: fixture.runtime
+                ) { host, roots in
+                    try await self.installTestVisibleExecution(host, roots: roots, settings: settings, service: fixture.mcpService)
+                }
+                let network = ServerNetworkManager.shared
+                var routingReceipt: MCPRunRoutingCleanupReceipt?
+                var unclaimedRetention: WorkspaceFileContextStore.RootRetention?
+
+                @MainActor
+                func exerciseRegisteredTools() async throws {
+                    let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+                    let session = host.scope.makeSession(tabID: tab.id)
+                    session.installPersistentSessionBinding(.init(
+                        tabID: tab.id, sessionID: sessionID, workspaceID: fixture.workspace.id
+                    ))
+                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    session.hasLoadedPersistedState = true
+                    let runID = UUID()
+                    session.installRunID(runID)
+                    let attempt = session.beginRunAttempt(source: "host.git-artifact.fixture")
+                    defer { XCTAssertTrue(session.endRunAttempt(ifCurrent: attempt, source: "host.git-artifact.fixture")) }
+                    host.scope.replaceSessions([tab.id: session])
+
+                    let client = "host-git-artifact-\(UUID())"
+                    let policy = await network.installClientConnectionPolicy(
+                        for: client, windowID: host.routeID, restrictedTools: [], runID: runID,
+                        purpose: .agentModeRun, routingOwner: host.route, originatingContextSource: host.originatingContextSource
+                    )
+                    let receipt = try XCTUnwrap(policy)
+                    routingReceipt = receipt
+                    let connectionID = UUID()
+                    let installed = await host.route.installPendingPolicy(
+                        receipt, connectionID: connectionID, clientName: client, tabID: tab.id
+                    )
+                    let connectionToken = try XCTUnwrap(installed?.token)
+                    let admitted = await host.route.canCommitPendingPolicy(receipt, token: connectionToken)
+                    XCTAssertTrue(admitted)
+                    await network.debugSeedConnectionRunRouting(
+                        connectionID: connectionID, runID: runID, purpose: .agentModeRun,
+                        windowID: host.routeID, registration: receipt
+                    )
+                    let metadata = MCPRequestMetadata(connectionID: connectionID, clientName: client, windowID: host.routeID)
+                    let binding = try host.route.fileReadConnection(metadata: metadata)
+                    XCTAssertEqual(binding.runAttemptIDAtBinding, attempt.attemptID)
+                    let execution = try XCTUnwrap(host.scope.linkExecution)
+                    let endpoint = try XCTUnwrap(execution.agentSessionLinkObserverEndpoint(tabID: tab.id))
+                    XCTAssertEqual(endpoint.sessionID, sessionID)
+                    _ = try XCTUnwrap(host.route.canonicalHostInvocation(metadata))
+
+                    func invoke(_ name: String, _ arguments: [String: Value]) async throws -> Value {
+                        let invocation = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+                        let security = await network.debugDomainInvocationSecurityContextForTesting(
+                            connectionID: connectionID, toolName: name
+                        )
+                        let registered = await fixture.runtime.toolRegistry.resolve(toolName: name, scope: .window(id: host.routeID))
+                        let tool = try XCTUnwrap(registered)
+                        return try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                            try await MCPInvocationContextBridge.withInvocation(invocation) { try await tool.binding(arguments) }
+                        }
+                    }
+
+                    let incumbent = try await fixture.files.loadOrJoinGitDataRoot(
+                        path: gitDataPath.path, fileSystemSettings: settings.fileSystemSettingsSnapshot()
+                    )
+                    unclaimedRetention = incumbent.retention
+                    await fixture.files.detachRootPresentations(ids: [incumbent.root.id])
+
+                    let gitArguments: [String: Value] = ["op": .string("diff"), "artifacts": .bool(true)]
+                    if cancelBeforeAdvertisement {
+                        let activation = try XCTUnwrap(host.workspaceActivation)
+                        let beforeAdvertisement = expectation(description: "Git selection committed and advertisement admitted")
+                        let gate = AsyncStream<Void>.makeStream()
+                        activation.test_beforeGitArtifactAdvertisement = {
+                            beforeAdvertisement.fulfill()
+                            for await _ in gate.stream {}
+                        }
+                        defer {
+                            activation.test_beforeGitArtifactAdvertisement = nil
+                            gate.continuation.finish()
+                        }
+                        let callerFinished = expectation(description: "Cancelled Git caller finished before advertisement")
+                        let publication = Task {
+                            defer { callerFinished.fulfill() }
+                            return try await invoke(MCPWindowToolName.git, gitArguments)
+                        }
+                        await fulfillment(of: [beforeAdvertisement], timeout: 10)
+                        publication.cancel()
+                        await fulfillment(of: [callerFinished], timeout: 5)
+                        gate.continuation.finish()
+                        do {
+                            _ = try await publication.value
+                            XCTFail("The cancelled Git caller must report cancellation")
+                        } catch is MCPToolExecutionCancelledError {}
+
+                        let connection = try host.route.fileReadConnection(metadata: metadata)
+                        let handle = try await host.route.fileReadHandle(for: connection)
+                        let coordinator = host.route.readSideEffectCoordinator
+                        let revision = try await coordinator.highWaterRevision(for: handle, effectClass: .gitArtifacts)
+                        try await coordinator.drain(handle: handle, effectClass: .gitArtifacts, through: revision)
+
+                        // The independent incumbent keeps the old lifetime queryable. A stale
+                        // receipt cannot authorize an advertisement just because that root exists.
+                        let context = await FrozenPromptGitReviewContext.make(
+                            workspaceID: fixture.workspace.id, workspaceDirectoryPath: gitDataPath.deletingLastPathComponent().path,
+                            workspaceRootPaths: fixture.workspace.repoPaths, tabID: tab.id, sessionID: sessionID,
+                            bindings: [], base: "HEAD", store: fixture.files
+                        )
+                        let capability = try XCTUnwrap(context.artifactCapability)
+                        XCTAssertEqual(capability.gitDataRoot, incumbent.root)
+                        let canonical = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+                        let bytes = try XCTUnwrap(canonical?.document.documentBytes)
+                        let saved = try JSONDecoder().decode(WorkspaceModel.self, from: bytes)
+                        let selectedPath = try XCTUnwrap(saved.composeTabs.first?.selection.selectedPaths.first)
+                        let prefix = incumbent.root.standardizedFullPath + "/"
+                        XCTAssertTrue(selectedPath.hasPrefix(prefix), selectedPath)
+                        let alias = "_git_data/" + selectedPath.dropFirst(prefix.count)
+                        let identity = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: tab.id)
+                        XCTAssertEqual(
+                            activation.gitArtifactAdvertisements.lookup(exactAlias: alias, identity: identity, capability: capability),
+                            .rejected(.neverAdvertised)
+                        )
+                        await fixture.files.releaseRootRetention(incumbent.retention)
+                        unclaimedRetention = nil
+                        let afterRelease = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
+                        XCTAssertNil(afterRelease)
+                        return
+                    }
+
+                    let diff = try await invoke(MCPWindowToolName.git, gitArguments)
+                    let aliases = diff.objectValue?["primary_artifacts"]?.objectValue?["auto_selected"]?.arrayValue
+                    let alias = try XCTUnwrap(aliases?.first?.stringValue, "\(diff)")
+                    await fixture.files.releaseRootRetention(incumbent.retention)
+                    unclaimedRetention = nil
+
+                    let exactRoot = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
+                    XCTAssertEqual(exactRoot, incumbent.root)
+                    let visibleRoots = await fixture.files.rootRefs(scope: .visibleWorkspacePlusGitData)
+                    XCTAssertFalse(visibleRoots.contains(incumbent.root))
+                    let read = try await invoke(MCPWindowToolName.readFile, ["path": .string(alias)])
+                    XCTAssertFalse(read.objectValue?["content"]?.stringValue?.isEmpty ?? true, "\(read)")
+                }
+
+                let result: Result<Void, Error>
+                do {
+                    try await exerciseRegisteredTools()
+                    result = .success(())
+                } catch {
+                    result = .failure(error)
+                }
+                if let unclaimedRetention {
+                    await fixture.files.releaseRootRetention(unclaimedRetention)
+                }
+                if let routingReceipt {
+                    await network.cleanupRunRoutingState(ownedBy: routingReceipt)
+                }
+                await retireVisibleHost(host)
+                try result.get()
+                let afterDrain = await fixture.files.exactRootRef(path: gitDataPath.path, kind: .workspaceGitData)
+                XCTAssertNil(afterDrain)
+            }
+        }
+    #endif
+
+    @MainActor
+    func testRegisteredAskUserResolvesTimeoutForTheRequestingHost() async throws {
+        var requests: [(timeout: TimeInterval, invoke: @MainActor () async throws -> Value)] = []
+        for timeout in [127.0, 193.0] {
+            let sessionID = UUID()
+            let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+            let settings = fixture.settingsStore
+            var behavior = settings.contextBuilderBehaviorSettings()
+            behavior.questionTimeoutSeconds = timeout
+            settings.setContextBuilderBehaviorSettings(behavior, commit: false)
+            let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+                workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+                resources: fixture.resources, apiSettings: fixture.apiSettings, settingsStore: settings,
+                runtime: fixture.runtime
+            ) { host, roots in
+                try await self.installTestVisibleExecution(host, roots: roots, settings: settings, service: fixture.mcpService)
+            }
+            addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+            let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+            let (_, _, metadata) = try await bindAgentRun(
+                host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+            )
+            let name = MCPWindowToolName.askUser
+            let connectionID = try XCTUnwrap(metadata.connectionID)
+            let invocation = ToolInvocationContext.trustedLocal(toolName: name, metadata: metadata)
+            let security = await ServerNetworkManager.shared.debugDomainInvocationSecurityContextForTesting(
+                connectionID: connectionID, toolName: name
+            )
+            let registered = await fixture.runtime.toolRegistry.resolve(toolName: name, scope: .window(id: host.routeID))
+            let tool = try XCTUnwrap(registered)
+            await fixture.runtime.interactionBroker.installNegotiatedElicitationProvider(.init(
+                kind: .elicitation, present: { request in
+                    try .double(XCTUnwrap(request.renewalTimeoutSeconds))
+                }, cancel: { _ in }
+            ), clientID: connectionID)
+            requests.append((timeout, {
+                try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                    try await MCPInvocationContextBridge.withInvocation(invocation) { try await tool.binding([:]) }
+                }
+            }))
+        }
+        for request in requests {
+            let reply = try await request.invoke()
+            XCTAssertEqual(reply, .double(request.timeout))
+        }
+    }
+
+    @MainActor
+    func testMissingProjectRootDoesNotPreventAgentWorkspaceActivation() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture { root in
+            [root.path, root.appendingPathComponent("removed-directory").path]
+        }
+        let loaded = try await fixture.files.loadRoot(
+            path: fixture.root.path, fileSystemSettings: fixture.settingsStore.fileSystemSettingsSnapshot()
+        )
+        addTeardownBlock { await fixture.files.unloadRoot(id: loaded.id) }
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, lease in
+            try await self.installTestVisibleExecution(
+                host, roots: lease, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let activation = try XCTUnwrap(host.workspaceActivation)
+        let lease = try XCTUnwrap(activation.workspaceLease)
+        XCTAssertNil(activation.catalogFileLease)
+        XCTAssertTrue(lease.projectPaths.isEmpty)
+        XCTAssertTrue(lease.roots.isEmpty)
+        XCTAssertTrue(host.route.hasCurrentModelCatalogRoute)
+        let directory = try XCTUnwrap(lease.executionDirectory(for: []))
+        XCTAssertNotEqual(directory, fixture.root.path)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory), [])
+        let current = await lease.isCurrent()
+        XCTAssertTrue(current)
+
+        await retireVisibleHost(host)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory))
+    }
+
+    @MainActor
+    func testPrepareVisibleAgentHostSucceedsWhenReadOverlayExistsAndKeepsCanonicalRunRouting() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let canonicalBeforeValue = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let canonicalBefore = try XCTUnwrap(canonicalBeforeValue)
+
+        var overlayWorkspace = fixture.workspace
+        overlayWorkspace.name = "Transient Read Overlay"
+        let overlayDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(overlayWorkspace),
+            fileURL: fixture.workspaceURL
+        )
+        let overlay = await fixture.runtime.workspaceStore.registerReadDocument(overlayDocument)
+        let overlayObserved = await fixture.runtime.workspaceStore.workspaceSnapshot(fixture.workspace.id)
+        XCTAssertEqual(overlayObserved, overlay)
+        XCTAssertNotEqual(overlay, canonicalBefore)
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let catalogLease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+        XCTAssertEqual(catalogLease.snapshotAuthority, .canonical)
+        XCTAssertEqual(catalogLease.snapshot, canonicalBefore)
+        XCTAssertTrue(host.route.hasCurrentModelCatalogRoute)
+
+        let runID = UUID()
+        let connectionID = UUID()
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        var tabContext = MCPTabContextSnapshot(
+            tabID: tab.id,
+            windowID: host.routeID,
+            workspaceID: fixture.workspace.id,
+            promptText: "",
+            selection: .init(),
+            selectedMetaPromptIDs: [],
+            tabName: tab.name,
+            runID: runID,
+            activeAgentSessionID: nil,
+            explicitlyBound: false
+        )
+        tabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+        host.route.publishBinding(connectionID: connectionID, context: tabContext)
+        await host.route.settleRoutingPublications()
+
+        let registration = try await fixture.runtime.routingCoordinator.currentRegistration(connectionID: connectionID)
+        let handle = try await fixture.runtime.routingCoordinator.resolveReadContext(connection: registration)
+        XCTAssertEqual(handle.bindingKind, .canonicalRunScoped(runID: runID))
+        XCTAssertEqual(handle.workspaceRevision, canonicalBefore.revisions.workingRevision)
+        XCTAssertNotEqual(handle.workspaceRevision, overlay.revisions.workingRevision)
+
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testDomainInvocationSecurityContextUsesCanonicalRootsForCanonicalAndSavedRunsAcrossDivergentOverlay() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let overlayRoot = fixture.directory.appendingPathComponent("overlay-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: overlayRoot, withIntermediateDirectories: true)
+
+        let savedSessionID = UUID()
+        var canonicalWorkspace = fixture.workspace
+        canonicalWorkspace.repoPaths = ["   ", "file:///ignored/repo", "  \(fixture.root.path)  ", fixture.root.path]
+        var canonicalTab = try XCTUnwrap(canonicalWorkspace.composeTabs.first)
+        canonicalTab.activeAgentSessionID = savedSessionID
+        canonicalWorkspace.composeTabs = [canonicalTab]
+        canonicalWorkspace.activeComposeTabID = canonicalTab.id
+
+        let beforeSaveValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let beforeSave = try XCTUnwrap(beforeSaveValue)
+        let saved = try await fixture.authority.save(
+            canonicalWorkspace,
+            fileURL: fixture.workspaceURL,
+            expectedWorkspaceRevision: beforeSave.revisions.workingRevision,
+            expectedContentDigest: beforeSave.document.contentDigest
+        )
+        XCTAssertEqual(saved.disposition, .applied)
+        let canonicalSnapshotValue = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let canonicalSnapshot = try XCTUnwrap(canonicalSnapshotValue)
+
+        var overlayWorkspace = canonicalWorkspace
+        overlayWorkspace.name = "Transient Read Overlay With Divergent Root"
+        overlayWorkspace.repoPaths = ["   ", "file:///ignored/overlay", "  \(overlayRoot.path)  ", overlayRoot.path]
+        let overlayDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(overlayWorkspace),
+            fileURL: fixture.workspaceURL
+        )
+        let overlaySnapshot = await fixture.runtime.workspaceStore.registerReadDocument(overlayDocument)
+        XCTAssertNotEqual(overlaySnapshot.revisions.workingRevision, canonicalSnapshot.revisions.workingRevision)
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: canonicalWorkspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let presentationRoute = MCPHostRouteResources(
+            identity: MCPRouteIdentityAllocator.allocateHost(),
+            coordinator: fixture.runtime.routingCoordinator,
+            runtime: fixture.runtime
+        )
+        XCTAssertFalse(presentationRoute.isLeaseManaged)
+        addTeardownBlock { @MainActor in await presentationRoute.close() }
+
+        let canonicalRootPath = try XCTUnwrap(DomainMutationPathFence.canonicalPath(fixture.root.path))
+        let overlayRootPath = try XCTUnwrap(DomainMutationPathFence.canonicalPath(overlayRoot.path))
+        XCTAssertNotEqual(canonicalRootPath, overlayRootPath)
+
+        try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+            let network = ServerNetworkManager.shared
+            let pid = Int(ProcessInfo.processInfo.processIdentifier)
+
+            // 1. .canonicalRunScoped resolves canonical snapshot and canonical authorized roots.
+            let canonicalRunID = UUID()
+            let canonicalConnID = UUID()
+            var canonicalTabContext = MCPTabContextSnapshot(
+                tabID: canonicalTab.id,
+                windowID: host.routeID,
+                workspaceID: canonicalWorkspace.id,
+                promptText: "",
+                selection: .init(),
+                selectedMetaPromptIDs: [],
+                tabName: canonicalTab.name,
+                runID: canonicalRunID,
+                activeAgentSessionID: savedSessionID,
+                explicitlyBound: false
+            )
+            canonicalTabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+            host.route.publishBinding(connectionID: canonicalConnID, context: canonicalTabContext)
+            await host.route.settleRoutingPublications()
+            await network.debugSeedConnectionRunRouting(
+                connectionID: canonicalConnID, runID: canonicalRunID, purpose: .agentModeRun, windowID: host.routeID
+            )
+            await network.debugSetDomainPeerIdentityForTesting(
+                connectionID: canonicalConnID, identity: .verified(processID: pid, fingerprint: "canonical-security-test")
+            )
+            addTeardownBlock {
+                await network.debugSetDomainPeerIdentityForTesting(connectionID: canonicalConnID, identity: nil)
+                await network.cleanupRunRoutingState(for: canonicalRunID, windowID: host.routeID)
+            }
+
+            let canonicalReg = try await fixture.runtime.routingCoordinator.currentRegistration(connectionID: canonicalConnID)
+            let canonicalResolved = try await fixture.runtime.routingCoordinator.resolveReadContextWithWorkspace(
+                connection: canonicalReg
+            )
+            XCTAssertEqual(canonicalResolved.handle.bindingKind, .canonicalRunScoped(runID: canonicalRunID))
+            XCTAssertEqual(canonicalResolved.workspace.revisions.workingRevision, canonicalSnapshot.revisions.workingRevision)
+
+            let canonicalSecurity = await network.debugDomainInvocationSecurityContextForTesting(
+                connectionID: canonicalConnID, toolName: "apply_edits"
+            )
+            XCTAssertTrue(canonicalSecurity.hasAuthoritativeRoutingContext)
+            XCTAssertEqual(canonicalSecurity.workspaceRevision, canonicalSnapshot.revisions.workingRevision)
+            XCTAssertEqual(canonicalSecurity.authorizedCanonicalRoots, [canonicalRootPath])
+            _ = try await fixture.runtime.mutationPolicyStore.authorize(
+                context: canonicalSecurity, toolName: "apply_edits", action: "replace",
+                workspaceID: canonicalWorkspace.id, canonicalRoots: [canonicalRootPath]
+            )
+            do {
+                _ = try await fixture.runtime.mutationPolicyStore.authorize(
+                    context: canonicalSecurity, toolName: "apply_edits", action: "replace",
+                    workspaceID: canonicalWorkspace.id, canonicalRoots: [overlayRootPath]
+                )
+                XCTFail("Canonical run security context must not authorize divergent overlay root")
+            } catch DomainMutationPolicyError.grantMissing {}
+
+            // 1b. Lease-managed canonical provider admission commits via providerBindingIsPublished(.canonicalRunScoped).
+            let canonicalSession = host.scope.makeSession(tabID: canonicalTab.id)
+            canonicalSession.installPersistentSessionBinding(.init(
+                tabID: canonicalTab.id, sessionID: savedSessionID, workspaceID: canonicalWorkspace.id
+            ))
+            canonicalSession.hasLoadedPersistedState = true
+            canonicalSession.recordRestorationAuthoritative(.persistedPayloadApplied)
+            let providerPolicyRunID = UUID()
+            canonicalSession.installRunID(providerPolicyRunID)
+            let providerAttempt = canonicalSession.beginRunAttempt(source: "canonical.provider.policy")
+            host.scope.replaceSessions([canonicalTab.id: canonicalSession])
+            let providerClient = "canonical-provider-commit-\(UUID())"
+            let providerPolicy = await network.installClientConnectionPolicy(
+                for: providerClient, windowID: host.routeID, restrictedTools: [],
+                runID: providerPolicyRunID, purpose: .agentModeRun,
+                routingOwner: host.route, originatingContextSource: host.originatingContextSource
+            )
+            let providerReceipt = try XCTUnwrap(providerPolicy)
+            addTeardownBlock { await network.cleanupRunRoutingState(ownedBy: providerReceipt) }
+            let providerConnID = UUID()
+            let providerInstallation = await host.route.installPendingPolicy(
+                providerReceipt, connectionID: providerConnID, clientName: providerClient, tabID: nil
+            )
+            let providerInstalled = try XCTUnwrap(providerInstallation)
+            let providerCanCommit = await host.route.canCommitPendingPolicy(
+                providerReceipt, token: providerInstalled.token
+            )
+            XCTAssertTrue(providerCanCommit)
+            let providerReg = try await fixture.runtime.routingCoordinator.currentRegistration(connectionID: providerConnID)
+            let providerResolved = try await fixture.runtime.routingCoordinator.resolveReadContextWithWorkspace(
+                connection: providerReg
+            )
+            XCTAssertEqual(providerResolved.handle.bindingKind, .canonicalRunScoped(runID: providerPolicyRunID))
+            _ = canonicalSession.endRunAttempt(ifCurrent: providerAttempt, source: "canonical.provider.policy")
+            host.scope.replaceSessions([:])
+            await network.cleanupRunRoutingState(ownedBy: providerReceipt)
+
+            // 2. .savedRunScoped resolves canonical snapshot and canonical authorized roots across overlay.
+            let savedRunID = UUID()
+            let savedConnID = UUID()
+            var savedTabContext = MCPTabContextSnapshot(
+                tabID: canonicalTab.id,
+                windowID: host.routeID,
+                workspaceID: canonicalWorkspace.id,
+                promptText: "",
+                selection: .init(),
+                selectedMetaPromptIDs: [],
+                tabName: canonicalTab.name,
+                runID: savedRunID,
+                activeAgentSessionID: savedSessionID,
+                explicitlyBound: false
+            )
+            savedTabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+            savedTabContext.savedCarrierSessionID = savedSessionID
+            host.route.publishBinding(connectionID: savedConnID, context: savedTabContext)
+            await host.route.settleRoutingPublications()
+            await network.debugSeedConnectionRunRouting(
+                connectionID: savedConnID, runID: savedRunID, purpose: .agentModeRun, windowID: host.routeID
+            )
+            await network.debugSetDomainPeerIdentityForTesting(
+                connectionID: savedConnID, identity: .verified(processID: pid, fingerprint: "saved-security-test")
+            )
+            addTeardownBlock {
+                await network.debugSetDomainPeerIdentityForTesting(connectionID: savedConnID, identity: nil)
+                await network.cleanupRunRoutingState(for: savedRunID, windowID: host.routeID)
+            }
+
+            let savedReg = try await fixture.runtime.routingCoordinator.currentRegistration(connectionID: savedConnID)
+            let savedResolved = try await fixture.runtime.routingCoordinator.resolveReadContextWithWorkspace(
+                connection: savedReg
+            )
+            XCTAssertEqual(
+                savedResolved.handle.bindingKind,
+                .savedRunScoped(runID: savedRunID, sessionID: savedSessionID)
+            )
+            XCTAssertEqual(savedResolved.workspace.revisions.workingRevision, canonicalSnapshot.revisions.workingRevision)
+
+            let savedSecurity = await network.debugDomainInvocationSecurityContextForTesting(
+                connectionID: savedConnID, toolName: "apply_edits"
+            )
+            XCTAssertTrue(savedSecurity.hasAuthoritativeRoutingContext)
+            XCTAssertEqual(savedSecurity.workspaceRevision, canonicalSnapshot.revisions.workingRevision)
+            XCTAssertEqual(savedSecurity.authorizedCanonicalRoots, [canonicalRootPath])
+            _ = try await fixture.runtime.mutationPolicyStore.authorize(
+                context: savedSecurity, toolName: "apply_edits", action: "replace",
+                workspaceID: canonicalWorkspace.id, canonicalRoots: [canonicalRootPath]
+            )
+            do {
+                _ = try await fixture.runtime.mutationPolicyStore.authorize(
+                    context: savedSecurity, toolName: "apply_edits", action: "replace",
+                    workspaceID: canonicalWorkspace.id, canonicalRoots: [overlayRootPath]
+                )
+                XCTFail("Saved run security context must not authorize divergent overlay root")
+            } catch DomainMutationPolicyError.grantMissing {}
+
+            // 3. Non-lease-managed .runScoped continues reading the transient overlay snapshot.
+            let overlayRunID = UUID()
+            let overlayConnID = UUID()
+            var overlayTabContext = MCPTabContextSnapshot(
+                tabID: canonicalTab.id,
+                windowID: presentationRoute.identity.routeID,
+                workspaceID: canonicalWorkspace.id,
+                promptText: "",
+                selection: .init(),
+                selectedMetaPromptIDs: [],
+                tabName: canonicalTab.name,
+                runID: overlayRunID,
+                activeAgentSessionID: savedSessionID,
+                explicitlyBound: false
+            )
+            overlayTabContext.routeOwnerIdentity = ObjectIdentifier(presentationRoute)
+            presentationRoute.publishBinding(connectionID: overlayConnID, context: overlayTabContext)
+            await presentationRoute.settleRoutingPublications()
+            await network.debugSeedConnectionRunRouting(
+                connectionID: overlayConnID, runID: overlayRunID, purpose: .agentModeRun,
+                windowID: presentationRoute.identity.routeID
+            )
+            await network.debugSetDomainPeerIdentityForTesting(
+                connectionID: overlayConnID, identity: .verified(processID: pid, fingerprint: "overlay-security-test")
+            )
+            addTeardownBlock {
+                await network.debugSetDomainPeerIdentityForTesting(connectionID: overlayConnID, identity: nil)
+                await network.cleanupRunRoutingState(for: overlayRunID, windowID: presentationRoute.identity.routeID)
+            }
+
+            let overlayReg = try await fixture.runtime.routingCoordinator.currentRegistration(connectionID: overlayConnID)
+            let overlayResolved = try await fixture.runtime.routingCoordinator.resolveReadContextWithWorkspace(
+                connection: overlayReg
+            )
+            XCTAssertEqual(overlayResolved.handle.bindingKind, .runScoped(runID: overlayRunID))
+            XCTAssertEqual(overlayResolved.workspace.revisions.workingRevision, overlaySnapshot.revisions.workingRevision)
+
+            let overlaySecurity = await network.debugDomainInvocationSecurityContextForTesting(
+                connectionID: overlayConnID, toolName: "apply_edits"
+            )
+            XCTAssertTrue(overlaySecurity.hasAuthoritativeRoutingContext)
+            XCTAssertEqual(overlaySecurity.workspaceRevision, overlaySnapshot.revisions.workingRevision)
+            XCTAssertEqual(overlaySecurity.authorizedCanonicalRoots, [overlayRootPath])
+
+            // 4. domainReadBindingSatisfiesRequestedRun matches exact .canonicalRunScoped run ID only.
+            XCTAssertTrue(MCPServerViewModel.domainReadBindingSatisfiesRequestedRun(
+                requestedRunID: canonicalRunID,
+                resolvedBindingKind: .canonicalRunScoped(runID: canonicalRunID)
+            ))
+            XCTAssertFalse(MCPServerViewModel.domainReadBindingSatisfiesRequestedRun(
+                requestedRunID: UUID(),
+                resolvedBindingKind: .canonicalRunScoped(runID: canonicalRunID)
+            ))
+            XCTAssertFalse(MCPServerViewModel.domainReadBindingSatisfiesRequestedRun(
+                requestedRunID: nil,
+                resolvedBindingKind: .canonicalRunScoped(runID: canonicalRunID)
+            ))
+        }
+
+        await presentationRoute.close()
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testCanonicalHostAndOverlayPresentationFileReadsCoexistAcrossReadOverlay() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let canonicalOnlyFile = fixture.root.appendingPathComponent("canonical-only.txt")
+        let overlayOnlyFile = fixture.root.appendingPathComponent("overlay-only.txt")
+        let noteFile = fixture.root.appendingPathComponent("note.txt")
+        try Data("from canonical".utf8).write(to: canonicalOnlyFile)
+        try Data("from overlay".utf8).write(to: overlayOnlyFile)
+
+        let sessionID = UUID()
+        var canonicalWorkspace = fixture.workspace
+        let initialTab = try XCTUnwrap(canonicalWorkspace.composeTabs.first)
+        var canonicalTab = initialTab
+        canonicalTab.activeAgentSessionID = sessionID
+        canonicalTab.selection = StoredSelection(selectedPaths: [canonicalOnlyFile.path])
+        canonicalWorkspace.composeTabs = [canonicalTab]
+        canonicalWorkspace.activeComposeTabID = canonicalTab.id
+
+        let beforeSaveValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let beforeSave = try XCTUnwrap(beforeSaveValue)
+        let saved = try await fixture.authority.save(
+            canonicalWorkspace,
+            fileURL: fixture.workspaceURL,
+            expectedWorkspaceRevision: beforeSave.revisions.workingRevision,
+            expectedContentDigest: beforeSave.document.contentDigest
+        )
+        XCTAssertEqual(saved.disposition, .applied)
+        let canonicalSnapshotValue = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let canonicalSnapshot = try XCTUnwrap(canonicalSnapshotValue)
+
+        var overlayWorkspace = canonicalWorkspace
+        overlayWorkspace.name = "Transient Read Overlay"
+        var overlayTab = canonicalTab
+        overlayTab.selection = StoredSelection(selectedPaths: [overlayOnlyFile.path])
+        overlayWorkspace.composeTabs = [overlayTab]
+        let overlayDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(overlayWorkspace),
+            fileURL: fixture.workspaceURL
+        )
+        let overlaySnapshot = await fixture.runtime.workspaceStore.registerReadDocument(overlayDocument)
+        XCTAssertNotEqual(overlaySnapshot.revisions.workingRevision, canonicalSnapshot.revisions.workingRevision)
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: canonicalWorkspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let catalogLease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+        let session = host.scope.makeSession(tabID: canonicalTab.id)
+        session.installPersistentSessionBinding(.init(
+            tabID: canonicalTab.id, sessionID: sessionID, workspaceID: canonicalWorkspace.id
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        let hostRunID = UUID()
+        session.installRunID(hostRunID)
+        host.scope.replaceSessions([canonicalTab.id: session])
+        let command = try host.scope.admit(session: session, expectedWorkspaceID: canonicalWorkspace.id)
+
+        let hostConnectionID = UUID()
+        var hostTabContext = MCPTabContextSnapshot(
+            tabID: canonicalTab.id,
+            windowID: host.routeID,
+            workspaceID: canonicalWorkspace.id,
+            promptText: "",
+            selection: canonicalTab.selection,
+            selectedMetaPromptIDs: [],
+            tabName: canonicalTab.name,
+            runID: hostRunID,
+            activeAgentSessionID: sessionID,
+            explicitlyBound: false
+        )
+        hostTabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+        hostTabContext.modelWriterAtBinding = .captured(command.identity)
+        host.route.runRouteBindings.tabContextByConnectionID[hostConnectionID] = hostTabContext
+        host.route.publishBinding(connectionID: hostConnectionID, context: hostTabContext)
+        await host.route.settleRoutingPublications()
+
+        let hostFileReads = host.makeHostFileReadResources(catalogLease)
+        let hostTreeBinding = try XCTUnwrap(hostFileReads.binding(named: MCPWindowToolName.getFileTree, route: host.route))
+        let hostReadBinding = try XCTUnwrap(hostFileReads.binding(named: MCPWindowToolName.readFile, route: host.route))
+
+        let hostTreeInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.getFileTree,
+            metadata: .init(connectionID: hostConnectionID, clientName: nil, windowID: host.routeID)
+        )
+        let hostTreeValue = try await MCPInvocationContextBridge.withInvocation(hostTreeInvocation) {
+            try await hostTreeBinding(["mode": .string("selected")])
+        }
+        XCTAssertNil(hostTreeValue.objectValue?["error_code"], String(describing: hostTreeValue))
+        let hostTree = try XCTUnwrap(hostTreeValue.objectValue?["tree"]?.stringValue)
+        XCTAssertTrue(hostTree.contains("canonical-only.txt"), hostTree)
+        XCTAssertFalse(hostTree.contains("overlay-only.txt"), hostTree)
+
+        let hostReadInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.readFile,
+            metadata: .init(connectionID: hostConnectionID, clientName: nil, windowID: host.routeID)
+        )
+        let hostReadValue = try await MCPInvocationContextBridge.withInvocation(hostReadInvocation) {
+            try await hostReadBinding(["path": .string(noteFile.path)])
+        }
+        XCTAssertNil(hostReadValue.objectValue?["error_code"], String(describing: hostReadValue))
+        let hostContent = try XCTUnwrap(hostReadValue.objectValue?["content"]?.stringValue)
+        XCTAssertTrue(hostContent.contains("synthetic"), hostContent)
+
+        let presentationRoute = MCPHostRouteResources(
+            identity: MCPRouteIdentityAllocator.allocateHost(),
+            coordinator: fixture.runtime.routingCoordinator,
+            runtime: fixture.runtime
+        )
+        XCTAssertFalse(presentationRoute.isLeaseManaged)
+        let overlayLease = try await fixture.resources.acquire(
+            context: .init(workspaceID: canonicalWorkspace.id, contextID: canonicalTab.id),
+            rootIDs: catalogLease.roots.map(\.id)
+        )
+        addTeardownBlock { @MainActor in
+            await presentationRoute.close()
+            await overlayLease.release()
+        }
+        XCTAssertEqual(overlayLease.snapshotAuthority, .readOverlay)
+        XCTAssertEqual(overlayLease.snapshot, overlaySnapshot)
+
+        let overlayRunID = UUID()
+        let overlayConnectionID = UUID()
+        var overlayTabContext = MCPTabContextSnapshot(
+            tabID: canonicalTab.id,
+            windowID: presentationRoute.identity.routeID,
+            workspaceID: canonicalWorkspace.id,
+            promptText: "",
+            selection: overlayTab.selection,
+            selectedMetaPromptIDs: [],
+            tabName: overlayTab.name,
+            runID: overlayRunID,
+            activeAgentSessionID: sessionID,
+            explicitlyBound: false
+        )
+        overlayTabContext.routeOwnerIdentity = ObjectIdentifier(presentationRoute)
+        presentationRoute.runRouteBindings.tabContextByConnectionID[overlayConnectionID] = overlayTabContext
+        presentationRoute.publishBinding(connectionID: overlayConnectionID, context: overlayTabContext)
+        await presentationRoute.settleRoutingPublications()
+
+        let overlayFileReads = MCPFileReadResources(workspace: overlayLease, settings: fixture.settingsStore)
+        let overlayTreeBinding = try XCTUnwrap(
+            overlayFileReads.binding(named: MCPWindowToolName.getFileTree, route: presentationRoute)
+        )
+        let overlayTreeInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.getFileTree,
+            metadata: .init(connectionID: overlayConnectionID, clientName: nil, windowID: presentationRoute.identity.routeID)
+        )
+        let overlayTreeValue = try await MCPInvocationContextBridge.withInvocation(overlayTreeInvocation) {
+            try await overlayTreeBinding(["mode": .string("selected")])
+        }
+        XCTAssertNil(overlayTreeValue.objectValue?["error_code"], String(describing: overlayTreeValue))
+        let overlayTree = try XCTUnwrap(overlayTreeValue.objectValue?["tree"]?.stringValue)
+        XCTAssertTrue(overlayTree.contains("overlay-only.txt"), overlayTree)
+        XCTAssertFalse(overlayTree.contains("canonical-only.txt"), overlayTree)
+
+        await presentationRoute.close()
+        await overlayLease.release()
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testDetachedHostReadAndTreeOutOfScopeErrorsReportBoundRootsNotVisibleWindowRoots() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let rootB = fixture.directory.appendingPathComponent("visible-workspace-B", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootB, withIntermediateDirectories: true)
+
+        let sessionID = UUID()
+        var canonicalWorkspace = fixture.workspace
+        var canonicalTab = try XCTUnwrap(canonicalWorkspace.composeTabs.first)
+        canonicalTab.activeAgentSessionID = sessionID
+        canonicalWorkspace.composeTabs = [canonicalTab]
+        canonicalWorkspace.activeComposeTabID = canonicalTab.id
+
+        let beforeSaveValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let beforeSave = try XCTUnwrap(beforeSaveValue)
+        let saved = try await fixture.authority.save(
+            canonicalWorkspace,
+            fileURL: fixture.workspaceURL,
+            expectedWorkspaceRevision: beforeSave.revisions.workingRevision,
+            expectedContentDigest: beforeSave.document.contentDigest
+        )
+        XCTAssertEqual(saved.disposition, .applied)
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: canonicalWorkspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let catalogLease = try XCTUnwrap(host.workspaceActivation?.catalogFileLease)
+        let session = host.scope.makeSession(tabID: canonicalTab.id)
+        session.installPersistentSessionBinding(.init(
+            tabID: canonicalTab.id, sessionID: sessionID, workspaceID: canonicalWorkspace.id
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        let hostRunID = UUID()
+        session.installRunID(hostRunID)
+        host.scope.replaceSessions([canonicalTab.id: session])
+        let command = try host.scope.admit(session: session, expectedWorkspaceID: canonicalWorkspace.id)
+
+        let hostConnectionID = UUID()
+        var hostTabContext = MCPTabContextSnapshot(
+            tabID: canonicalTab.id,
+            windowID: host.routeID,
+            workspaceID: canonicalWorkspace.id,
+            promptText: "",
+            selection: canonicalTab.selection,
+            selectedMetaPromptIDs: [],
+            tabName: canonicalTab.name,
+            runID: hostRunID,
+            activeAgentSessionID: sessionID,
+            explicitlyBound: false
+        )
+        hostTabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+        hostTabContext.modelWriterAtBinding = .captured(command.identity)
+        host.route.runRouteBindings.tabContextByConnectionID[hostConnectionID] = hostTabContext
+        host.route.publishBinding(connectionID: hostConnectionID, context: hostTabContext)
+        await host.route.settleRoutingPublications()
+
+        // Detach Workspace A's primary root so the visible window initially has no loaded roots.
+        await fixture.files.detachRootPresentations(ids: catalogLease.roots.map(\.id))
+
+        let hostFileReads = host.makeHostFileReadResources(catalogLease)
+        let hostTreeBinding = try XCTUnwrap(hostFileReads.binding(named: MCPWindowToolName.getFileTree, route: host.route))
+        let hostReadBinding = try XCTUnwrap(hostFileReads.binding(named: MCPWindowToolName.readFile, route: host.route))
+
+        let canonicalRootPath = fixture.root.standardizedFileURL.path
+        let rootBPath = rootB.standardizedFileURL.path
+        let outsidePath = "/nonexistent-outside-\(UUID().uuidString)"
+
+        let treeNoVisibleInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.getFileTree,
+            metadata: .init(connectionID: hostConnectionID, clientName: nil, windowID: host.routeID)
+        )
+        let treeNoVisibleValue = try await MCPInvocationContextBridge.withInvocation(treeNoVisibleInvocation) {
+            try await hostTreeBinding(["mode": .string("full"), "path": .string(outsidePath)])
+        }
+        let treeNoVisibleText = try XCTUnwrap(treeNoVisibleValue.objectValue?["tree"]?.stringValue)
+        XCTAssertTrue(treeNoVisibleText.contains(canonicalRootPath), treeNoVisibleText)
+        XCTAssertFalse(treeNoVisibleText.contains("No workspace is currently loaded in this window"), treeNoVisibleText)
+        XCTAssertFalse(treeNoVisibleText.contains("in this window"), treeNoVisibleText)
+        XCTAssertFalse(treeNoVisibleText.contains("manage_workspaces"), treeNoVisibleText)
+        XCTAssertTrue(treeNoVisibleText.contains("for this bound workspace"), treeNoVisibleText)
+
+        let readNoVisibleInvocation = ToolInvocationContext.trustedLocal(
+            toolName: MCPWindowToolName.readFile,
+            metadata: .init(connectionID: hostConnectionID, clientName: nil, windowID: host.routeID)
+        )
+        do {
+            _ = try await MCPInvocationContextBridge.withInvocation(readNoVisibleInvocation) {
+                try await hostReadBinding(["path": .string("\(outsidePath)/file.txt")])
+            }
+            XCTFail("Expected out-of-scope read_file to fail with bound roots message")
+        } catch let MCPError.invalidParams(message) {
+            let text = try XCTUnwrap(message)
+            XCTAssertTrue(text.contains(canonicalRootPath), text)
+            XCTAssertFalse(text.contains("No workspace is currently loaded in this window"), text)
+            XCTAssertFalse(text.contains("in this window"), text)
+            XCTAssertFalse(text.contains("manage_workspaces"), text)
+            XCTAssertTrue(text.contains("for this bound workspace"), text)
+        }
+
+        // Load an unrelated visible Workspace B root into the same store and verify neither
+        // get_file_tree nor read_file on the detached host reports Workspace B's visible root.
+        let visibleB = try await fixture.files.loadRoot(
+            path: rootB.path,
+            fileSystemSettings: fixture.settingsStore.fileSystemSettingsSnapshot()
+        )
+        addTeardownBlock { await fixture.files.unloadRoot(id: visibleB.id) }
+
+        let treeWithVisibleBValue = try await MCPInvocationContextBridge.withInvocation(treeNoVisibleInvocation) {
+            try await hostTreeBinding(["mode": .string("full"), "path": .string(outsidePath)])
+        }
+        let treeWithVisibleBText = try XCTUnwrap(treeWithVisibleBValue.objectValue?["tree"]?.stringValue)
+        XCTAssertTrue(treeWithVisibleBText.contains(canonicalRootPath), treeWithVisibleBText)
+        XCTAssertFalse(treeWithVisibleBText.contains(rootBPath), treeWithVisibleBText)
+        XCTAssertFalse(treeWithVisibleBText.contains("in this window"), treeWithVisibleBText)
+        XCTAssertFalse(treeWithVisibleBText.contains("manage_workspaces"), treeWithVisibleBText)
+        XCTAssertTrue(treeWithVisibleBText.contains("for this bound workspace"), treeWithVisibleBText)
+
+        do {
+            _ = try await MCPInvocationContextBridge.withInvocation(readNoVisibleInvocation) {
+                try await hostReadBinding(["path": .string("\(outsidePath)/file.txt")])
+            }
+            XCTFail("Expected out-of-scope read_file to report bound root instead of visible Workspace B root")
+        } catch let MCPError.invalidParams(message) {
+            let text = try XCTUnwrap(message)
+            XCTAssertTrue(text.contains(canonicalRootPath), text)
+            XCTAssertFalse(text.contains(rootBPath), text)
+            XCTAssertFalse(text.contains("in this window"), text)
+            XCTAssertFalse(text.contains("manage_workspaces"), text)
+            XCTAssertTrue(text.contains("for this bound workspace"), text)
+        }
+
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testPrepareVisibleAgentHostSucceedsAcrossConcurrentLastUsedAndSaveDuringRootRetention() async throws {
+        let fixture = try await makeVisibleHostPreparationFixture()
+        let beforeValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let before = try XCTUnwrap(beforeValue)
+
+        var resources = fixture.resources
+        var didCommitConcurrentSave = false
+        resources.test_afterRetainRootsBeforeRecheck = {
+            guard !didCommitConcurrentSave else { return }
+            didCommitConcurrentSave = true
+            var updated = fixture.workspace
+            updated.lastUsed = Date().addingTimeInterval(60)
+            let outcome = try? await fixture.authority.save(
+                updated,
+                fileURL: fixture.workspaceURL,
+                expectedWorkspaceRevision: before.revisions.workingRevision,
+                expectedContentDigest: before.document.contentDigest
+            )
+            XCTAssertEqual(outcome?.disposition, .applied)
+        }
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        XCTAssertTrue(didCommitConcurrentSave)
+        let afterValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let after = try XCTUnwrap(afterValue)
+        XCTAssertGreaterThan(after.revisions.workingRevision, before.revisions.workingRevision)
+        XCTAssertNil(after.revisions.dirtyRevision)
+        XCTAssertEqual(host.workspaceActivation?.catalogFileLease?.snapshot.revisions, after.revisions)
+        XCTAssertTrue(host.workspaceActivation?.catalogFileLease?.rootsAreCurrent == true)
+
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testCanonicalCarrierAdmissionAndWorktreePreparationNormalizeWhitespaceAndDuplicateRepoPaths() async throws {
+        let oracle = ControlledHostOracleTransport()
+        let fixture = try await makeVisibleHostPreparationFixture(oracle: oracle) { root in
+            ["   ", "file:///ignored/repo", "  \(root.path)  ", root.path]
+        }
+        let sessionID = UUID()
+        var canonicalWorkspace = fixture.workspace
+        var canonicalTab = try XCTUnwrap(canonicalWorkspace.composeTabs.first)
+        canonicalTab.activeAgentSessionID = sessionID
+        canonicalWorkspace.composeTabs = [canonicalTab]
+        canonicalWorkspace.activeComposeTabID = canonicalTab.id
+
+        let beforeSaveValue = await fixture.authority.canonicalWorkspaceSnapshot(fixture.workspace.id)
+        let beforeSave = try XCTUnwrap(beforeSaveValue)
+        let saved = try await fixture.authority.save(
+            canonicalWorkspace,
+            fileURL: fixture.workspaceURL,
+            expectedWorkspaceRevision: beforeSave.revisions.workingRevision,
+            expectedContentDigest: beforeSave.document.contentDigest
+        )
+        XCTAssertEqual(saved.disposition, .applied)
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: canonicalWorkspace,
+            owner: fixture.owner,
+            activations: fixture.activations,
+            resources: fixture.resources,
+            apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore,
+            runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let (session, command, metadata) = try await bindAgentRun(
+            host: host, tab: canonicalTab, sessionID: sessionID, workspaceID: canonicalWorkspace.id
+        )
+        let invocation = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.agentRun, metadata: metadata)
+        let admission = try await AgentRunHostAdmission(host: host, invocation: invocation)
+        let snapshot = try await admission.canonicalSnapshot()
+        let canonicalRoot = try XCTUnwrap(StandardizedPath.canonicalWorkspaceRootPath(fixture.root.path))
+        XCTAssertEqual(
+            Set(snapshot.document.metadata.canonicalLoadableRepoPaths.compactMap {
+                DomainMutationPathFence.canonicalPath($0)
+            }),
+            [canonicalRoot]
+        )
+
+        let coordinator = AgentMCPStartWorktreeCoordinator(
+            operationName: "agent_run.start",
+            vcsService: .shared,
+            gitTargetResolver: .init(),
+            startupPhaseEventSink: AppWorktreeStartupPhaseEventSink()
+        )
+        let preparedRoot = try await AgentRunHostStartTransaction.prepareWorktree(
+            coordinator.parseRequest(args: [:]),
+            for: .newSession,
+            from: admission,
+            host: host,
+            command: command,
+            stopFence: AgentRunStartStopFence(session: session),
+            proposedParentID: sessionID,
+            requireTarget: {}
+        )
+        XCTAssertEqual(preparedRoot, canonicalRoot)
+
+        let activation = try XCTUnwrap(host.workspaceActivation)
+        let startupResources = try await host.captureStartupResources(for: command)
+        XCTAssertEqual(startupResources.workspacePaths, [canonicalRoot])
+        let launchInput = try await startupResources.captureProviderLaunchInput(for: command)
+        XCTAssertEqual(try launchInput.claudeWorkspacePath(for: session), canonicalRoot)
+        XCTAssertEqual(try launchInput.codexWorkspacePaths(for: session), .uniform(canonicalRoot))
+
+        let initialInput = try await activation.captureInput(command: command, route: host.route)
+        XCTAssertEqual(initialInput.workspace.workspacePaths, [canonicalRoot])
+
+        let worktreeAdmission = try await activation.captureWorktreeAdmission(command: command, route: host.route)
+        XCTAssertEqual(worktreeAdmission.resources.fallbackWorkspacePath, canonicalRoot)
+        XCTAssertEqual(worktreeAdmission.resources.declaredRepoPaths, [canonicalRoot])
+
+        var systemWorkspace = canonicalWorkspace
+        systemWorkspace.isSystemWorkspace = true
+        let systemDocument = try DomainWorkspaceDocument.decode(
+            documentBytes: JSONEncoder().encode(systemWorkspace),
+            fileURL: fixture.workspaceURL
+        )
+        XCTAssertEqual(systemDocument.metadata.canonicalLoadableRepoPaths, [])
+        XCTAssertNil(
+            StandardizedPath.canonicalWorkspaceRootPaths(
+                systemWorkspace.isSystemWorkspace ? [] : systemWorkspace.repoPaths
+            ).first
+        )
+
+        let support = try await host.route.activeRouteToolSupport(connectionID: XCTUnwrap(metadata.connectionID), discovery: false, receipt: nil)
+        for profile: MCPClientToolPolicyProfile in [.agentModeClaudeEngineer, .agentModeCodexEngineer] {
+            let policy = MCPClientToolPolicyCatalog.classification(for: profile)
+            let catalog = await fixture.runtime.domainHost.advertisedCatalog(.init(
+                isGloballyEnabled: true, disabledToolNames: [], policy: .init(
+                    restrictedToolNames: MCPDomainToolCatalog.toolNames(for: policy.restrictedCapabilities),
+                    additionalToolNames: MCPDomainToolCatalog.toolNames(for: policy.grantedCapabilities),
+                    role: policy.role, allowsAgentExternalControlTools: policy.allowsAgentExternalControlTools
+                ), routeToolSupport: support
+            ))
+            let names = Set(catalog.definitions.map(\.name))
+            XCTAssertTrue(names.isSuperset(of: ["file_actions", "context_builder", "ask_oracle", "oracle_chat_log"]), "\(profile)")
+            XCTAssertTrue(names.isDisjoint(with: ["prompt", "workspace_context", "oracle_send"]), "\(profile)")
+        }
+
+        // The same retained visible host can admit an Oracle on its exact roots. Closing the
+        // presenter settings owner leaves the host lease in force until execution retires.
+        let connectionID = try XCTUnwrap(metadata.connectionID)
+        let runID = try XCTUnwrap(session.runID)
+        var tabContext = try XCTUnwrap(host.route.runRouteBindings.tabContextByConnectionID[connectionID])
+        fixture.apiSettings.isOpenAIKeyValid = true
+        let ask = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.askOracle, metadata: .init(connectionID: connectionID, clientName: nil, windowID: host.routeID, invocationID: UUID()))
+        let request: [String: Value] = ["message": .string("Hold Oracle across workspace switch"), "model": .string(AIModel.gpt54Mini.rawValue), "additional_oracles": .array([])]
+        let accepted = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
+        defer { accepted.cancel() }
+        try await AsyncTestWait.waitUntil("visible host stream is open") { await oracle.isWaitingForSwitch }
+        fixture.apiSettings.prepareForWindowClose()
+        await oracle.finishSwitch()
+        let answer = try await accepted.value
+        XCTAssertEqual(answer.objectValue?["response"], .string("Workspace A"))
+        func assertRevoked(_ reason: String, beforeLateResponse: @escaping @MainActor @Sendable () async throws -> Void) async throws {
+            let rejected = Task { @MainActor in try await host.executeHostOracle(name: MCPWindowToolName.askOracle, args: request, invocation: ask) }
+            defer { rejected.cancel() }
+            try await AsyncTestWait.waitUntil("Oracle has started before " + reason) { await oracle.isWaitingForSwitch }
+            let discovery = ParkedHostDiscovery()
+            host.discoveryProviderForTesting = { _, _, _ in discovery }
+            defer { host.discoveryProviderForTesting = nil }
+            fixture.apiSettings.isClaudeCodeConnected = true
+            fixture.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
+            var builderProfile = fixture.settingsStore.globalAgentModelsProfile()
+            builderProfile.contextBuilderAgentRaw = AgentProviderKind.claudeCode.rawValue
+            fixture.settingsStore.setGlobalAgentModelsProfile(builderProfile, contextBuilderWriteIntent: .userInitiated)
+            let builderInvocation = ToolInvocationContext.trustedLocal(toolName: MCPWindowToolName.contextBuilder, metadata: ask.metadata)
+            let building = Task { @MainActor in try await host.executeHostContextBuilder([:], invocation: builderInvocation) }
+            defer { building.cancel() }
+            try await AsyncTestWait.waitUntil("discovery has started before " + reason) { discovery.started }
+            let file = fixture.root.appendingPathComponent("revoked.md")
+            let afterFence = reason != "canonical roots removed"
+            let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+            let binding = MCPDomainToolBinding(definition: definition) { args in
+                let outer = try XCTUnwrap(MCPDomainMutationCommitContext.controller)
+                let controller = DomainMutationCommitController(admitPhysicalTargets: { paths, mappings in
+                    try await outer.admitPhysicalTargets(paths, rootMappings: mappings)
+                    if !afterFence { try await beforeLateResponse() }
+                }, physicalMutationGuard: {
+                    let receipt = try await outer.physicalMutationGuard()
+                    if afterFence { try await beforeLateResponse() }
+                    return receipt
+                }, physicalMutationCapability: { try await outer.physicalMutationCapability() }, willCommit: { try await outer.willCommit() })
+                return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+                    try await host.executeHostFileActions(args, invocation: .trustedLocal(toolName: "file_actions", metadata: ask.metadata))
+                }
+            }
+            let security = DomainToolInvocationSecurityContext(
+                principal: .init(principalID: UUID(), stableKey: "visible-action", displayName: "visible fixture", kind: .runScoped, assurance: .hostLaunchToken, processID: nil, runID: runID, provider: "fixture", verifiedIdentityFingerprint: nil),
+                connectionID: connectionID, connectionGeneration: 1, invocationID: UUID(),
+                runtimeID: fixture.runtime.identity.runtimeID, runtimeGeneration: fixture.runtime.identity.lifecycleGeneration,
+                workspaceID: canonicalWorkspace.id, authorizedCanonicalRoots: [canonicalRoot], ephemeralGrantedToolNames: ["file_actions"]
+            )
+            let refused = try await MCPDomainInvocationSecurityContext.currentTaskLocal.withValue(security) {
+                try await fixture.runtime.protectedMutationProvider.protectedBinding(binding)([
+                    "action": .string("create"), "path": .string(file.path), "content": .string(reason)
+                ])
+            }
+            XCTAssertEqual(refused.objectValue?["error_code"], .string("workspace_authority_superseded"))
+            XCTAssertEqual(refused.objectValue?["retryable"], .bool(true))
+            XCTAssertEqual(refused.objectValue?["operation_id"], .string(security.invocationID.uuidString))
+            XCTAssertNotNil(refused.objectValue?["suggestion"]?.stringValue)
+            let journal = try await fixture.runtime.mutationJournal.snapshot()
+            XCTAssertEqual(journal.recordSnapshots.first { $0.operationID == security.invocationID.uuidString }?.status, .failedBeforeCommit)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            await oracle.finishSwitch()
+            do {
+                _ = try await rejected.value
+                XCTFail("Revocation must fence an in-flight Oracle: " + reason)
+            } catch let error as MCPFileToolAuthorityFailure { XCTAssertEqual(error, .superseded) }
+            do {
+                _ = try await building.value
+                XCTFail("Discovery accepted a revoked origin: " + reason)
+            } catch {}
+            XCTAssertTrue(discovery.disposed)
+            XCTAssertTrue(host.route.contextBuilderRuns.isEmpty)
+        }
+        func setCanonicalPaths(_ paths: [String]) async throws {
+            let current = await fixture.authority.canonicalWorkspaceSnapshot(canonicalWorkspace.id)
+            let snapshot = try XCTUnwrap(current)
+            var document = canonicalWorkspace
+            document.repoPaths = paths
+            let receipt = try await fixture.authority.save(
+                document,
+                fileURL: fixture.workspaceURL,
+                expectedWorkspaceRevision: snapshot.revisions.workingRevision,
+                expectedContentDigest: snapshot.document.contentDigest
+            )
+            XCTAssertEqual(receipt.disposition, .applied)
+        }
+        try await assertRevoked("canonical roots removed") { try await setCanonicalPaths([]) }
+        try await setCanonicalPaths(canonicalWorkspace.repoPaths)
+        try await assertRevoked("same-ID writer replaced") {
+            let successor = host.scope.makeSession(tabID: canonicalTab.id)
+            successor.installPersistentSessionBinding(.init(tabID: canonicalTab.id, sessionID: sessionID, workspaceID: canonicalWorkspace.id))
+            successor.installRunID(runID)
+            host.scope.replaceSessions([canonicalTab.id: successor])
+        }
+        host.scope.replaceSessions([canonicalTab.id: session])
+        let restored = try host.scope.admit(session: session, expectedWorkspaceID: canonicalWorkspace.id)
+        tabContext.modelWriterAtBinding = .captured(restored.identity)
+        host.route.runRouteBindings.tabContextByConnectionID[connectionID] = tabContext
+        host.route.publishBinding(connectionID: connectionID, context: tabContext)
+        await host.route.settleRoutingPublications()
+        try await assertRevoked("catalog retired") {
+            let handle = try XCTUnwrap(host.route.catalogHandle)
+            await host.route.unregisterCatalog(handle)
+            // A silent stream has to observe revocation without a final provider chunk.
+            try await AsyncTestWait.waitUntil("revoked provider stream was cancelled", timeout: 6) { await oracle.abortedStreams["Hold Oracle across workspace switch", default: 0] > 0 }
+        }
+        let data = ChatDataService(workspaceStorageDirectory: fixture.runtime.configuration.workspaceStorageDirectory)
+        let files = try await data.chatSessionFiles(for: canonicalWorkspace)
+        XCTAssertEqual(files.count, 1, "Only the originally admitted successful chat may be published")
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    func testOracleHistoryPublicationRequiresCurrentWriterAndUnchangedTranscript() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let workspace = WorkspaceModel(name: "Oracle commit", repoPaths: [], customStoragePath: directory)
+        let data = ChatDataService(workspaceStorageDirectory: directory)
+        let session = ChatSession(workspaceID: workspace.id, composeTabID: UUID())
+        do {
+            _ = try await data.saveOracleSession(session, for: workspace) { throw MCPFileToolAuthorityFailure.superseded }
+            XCTFail("Revocation after encoding must discard the staged transcript")
+        } catch MCPFileToolAuthorityFailure.superseded {}
+        let empty = try await data.chatSessionFiles(for: workspace)
+        XCTAssertTrue(empty.isEmpty)
+        let original = try await data.saveOracleSession(session, for: workspace) {}
+        var successor = original
+        successor.name = "Current transcript"
+        _ = try await data.saveOracleSession(successor, for: workspace) {}
+        do {
+            _ = try await data.saveOracleSession(original, for: workspace) {}
+            XCTFail("An older transcript cannot overwrite a concurrent save")
+        } catch let error as ChatToolError {
+            XCTAssertTrue(error.localizedDescription.contains("changed"))
+        }
+        let final = try await data.oracleSession(id: session.id, workspace: workspace)
+        XCTAssertEqual(final?.name, "Current transcript")
+    }
+
+    @MainActor
+    func testPrepareVisibleAgentHostBootstrapsBeforeReadingCanonicalWorkspace() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VisibleHostBootstrap-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+
+        let root = directory.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let workspacesDir = directory.appendingPathComponent("workspaces", isDirectory: true)
+        let eventsDir = directory.appendingPathComponent("events", isDirectory: true)
+        let tempDir = directory.appendingPathComponent("temporary", isDirectory: true)
+        let profileID = "visible-host-bootstrap-\(UUID())"
+
+        var workspace = WorkspaceModel(
+            name: "PreBootstrap",
+            repoPaths: [root.path],
+            customStoragePath: directory.appendingPathComponent("saved", isDirectory: true)
+        )
+        workspace.composeTabs = [ComposeTabState()]
+        let workspaceURL = workspacesDir.appendingPathComponent("\(workspace.id.uuidString).json")
+
+        let seedRuntime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: profileID, storageDirectory: directory,
+            workspaceStorageDirectory: workspacesDir, eventDirectory: eventsDir,
+            temporaryDirectory: tempDir, externalReloadInterval: nil
+        ))
+        try await seedRuntime.start()
+        let seedAuthority = DomainWorkspaceAuthorityClient(store: seedRuntime.workspaceStore, windowID: 0)
+        let created = try await seedAuthority.create(workspace, fileURL: workspaceURL)
+        XCTAssertEqual(created.disposition, .applied)
+        _ = await seedRuntime.shutdown()
+
+        let coldRuntime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: profileID, storageDirectory: directory,
+            workspaceStorageDirectory: workspacesDir, eventDirectory: eventsDir,
+            temporaryDirectory: tempDir, externalReloadInterval: nil
+        ))
+        addTeardownBlock { _ = await coldRuntime.shutdown() }
+
+        let beforeBootstrap = await coldRuntime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+        XCTAssertNil(beforeBootstrap, "Cold runtime must not have bootstrapped before host preparation")
+
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let settingsStore = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        )
+        let activations = AgentWorkspaceSessionIndexStore()
+        let owner = activations.receiveWorkspaceSwitchNotification(workspace)
+        let keys = KeyManager()
+        let apiSettings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+        )
+        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let resources = AgentHostWorkspaceResources(files: files, contexts: coldRuntime.contextStore)
+        let mcpService = MCPService(
+            hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: workspace,
+            owner: owner,
+            activations: activations,
+            resources: resources,
+            apiSettings: apiSettings,
+            settingsStore: settingsStore,
+            runtime: coldRuntime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: settingsStore, service: mcpService
+            )
+        }
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let afterBootstrap = await coldRuntime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+        XCTAssertNotNil(afterBootstrap)
+        XCTAssertTrue(host.workspaceActivation?.catalogFileLease?.rootsAreCurrent == true)
+        XCTAssertTrue(host.route.hasCurrentModelCatalogRoute)
+
+        await retireVisibleHost(host)
+    }
+
+    @MainActor
+    private struct VisibleHostPreparationFixture {
+        let directory: URL
+        let root: URL
+        let workspace: WorkspaceModel
+        let workspaceURL: URL
+        let runtime: MCPDomainRuntime
+        let authority: DomainWorkspaceAuthorityClient
+        let activations: AgentWorkspaceSessionIndexStore
+        let owner: AgentWorkspaceSessionIndexStore.SessionIndexOwner
+        let apiSettings: APISettingsViewModel
+        let settingsStore: GlobalSettingsStore
+        let files: WorkspaceFileContextStore
+        let resources: AgentHostWorkspaceResources
+        let mcpService: MCPService
+    }
+
+    @MainActor
+    private func makeVisibleHostPreparationFixture(
+        activeSessionID: UUID? = nil,
+        oracle: ControlledHostOracleTransport? = nil,
+        repoPaths: ((URL) -> [String])? = nil
+    ) async throws -> VisibleHostPreparationFixture {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("VisibleHost-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "visible-host-\(UUID())", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("temporary"), externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let root = directory.appendingPathComponent("root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data("synthetic".utf8).write(to: root.appendingPathComponent("note.txt"))
+        var workspace = WorkspaceModel(
+            name: "Original",
+            repoPaths: repoPaths?(root) ?? [root.path],
+            customStoragePath: directory.appendingPathComponent("saved", isDirectory: true)
+        )
+        workspace.composeTabs = [ComposeTabState()]
+        workspace.composeTabs[0].activeAgentSessionID = activeSessionID
+        let workspaceURL = runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let created = try await authority.create(workspace, fileURL: workspaceURL)
+        XCTAssertEqual(created.disposition, .applied)
+
+        let (defaults, suiteName) = try makeIsolatedDefaults()
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let settingsStore = GlobalSettingsStore(
+            defaults: defaults,
+            fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        )
+        let activations = AgentWorkspaceSessionIndexStore()
+        let owner = activations.receiveWorkspaceSwitchNotification(workspace)
+        let keys = KeyManager()
+        let apiSettings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keys, sendPromptOverride: oracle.map { probe in { @Sendable in await probe.send($0, model: $1) } }), keyManager: keys, loadStoredDataOnInit: false
+        )
+        let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+        let resources = AgentHostWorkspaceResources(files: files, contexts: runtime.contextStore)
+        let mcpService = MCPService(
+            hostBootstrapOperation: {}, controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        return VisibleHostPreparationFixture(
+            directory: directory,
+            root: root,
+            workspace: workspace,
+            workspaceURL: workspaceURL,
+            runtime: runtime,
+            authority: authority,
+            activations: activations,
+            owner: owner,
+            apiSettings: apiSettings,
+            settingsStore: settingsStore,
+            files: files,
+            resources: resources,
+            mcpService: mcpService
+        )
+    }
+
+    @MainActor
+    private func bindAgentRun(
+        host: AgentSessionRuntimeHost, tab: ComposeTabState, sessionID: UUID, workspaceID: UUID
+    ) async throws -> (AgentTabSession, AgentSessionRuntimeStore.Command, MCPRequestMetadata) {
+        let session = host.scope.makeSession(tabID: tab.id)
+        session.installPersistentSessionBinding(.init(
+            tabID: tab.id, sessionID: sessionID, workspaceID: workspaceID
+        ))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        session.hasLoadedPersistedState = true
+        let runID = UUID()
+        session.installRunID(runID)
+        host.scope.replaceSessions([tab.id: session])
+        let command = try host.scope.admit(session: session, expectedWorkspaceID: workspaceID)
+
+        let connectionID = UUID()
+        var tabContext = MCPTabContextSnapshot(
+            tabID: tab.id,
+            windowID: host.routeID,
+            workspaceID: workspaceID,
+            promptText: "",
+            selection: tab.selection,
+            selectedMetaPromptIDs: [],
+            tabName: tab.name,
+            runID: runID,
+            activeAgentSessionID: sessionID,
+            explicitlyBound: false
+        )
+        tabContext.routeOwnerIdentity = ObjectIdentifier(host.route)
+        tabContext.modelWriterAtBinding = .captured(command.identity)
+        host.route.runRouteBindings.tabContextByConnectionID[connectionID] = tabContext
+        host.route.publishBinding(connectionID: connectionID, context: tabContext)
+        await host.route.settleRoutingPublications()
+        await ServerNetworkManager.shared.debugSeedConnectionRunRouting(
+            connectionID: connectionID,
+            runID: runID,
+            purpose: .agentModeRun,
+            windowID: host.routeID
+        )
+
+        addTeardownBlock { @MainActor in
+            await ServerNetworkManager.shared.cleanupRunRoutingState(for: runID, windowID: host.routeID)
+        }
+        return (session, command, .init(connectionID: connectionID, clientName: nil, windowID: host.routeID))
+    }
+
+    @MainActor
+    private func installTestVisibleExecution(
+        _ host: AgentSessionRuntimeHost,
+        roots: AgentHostWorkspaceResources.Lease,
+        settings: GlobalSettingsStore,
+        service: MCPService,
+        suppressesSessionPersistence: Bool = true
+    ) async throws {
+        guard let activation = host.workspaceActivation, activation.workspaceLease === roots,
+              let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: roots.snapshot.document.documentBytes)
+        else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        let storage = AgentSessionStorageInputs(
+            workspaceID: workspace.id,
+            workspaceWithID: { $0 == workspace.id ? workspace : nil },
+            displayName: { _ in AgentSessionRestoreSupport.normalizedSessionTitle(nil) },
+            isSuppressed: { suppressesSessionPersistence },
+            attachmentWorkspaceDirectory: { FileManager.default.temporaryDirectory }
+        )
+        host.scope.persistence.composition = storage.persistenceComposition(
+            scope: host.scope,
+            canonicalStorage: .init(workspaceID: workspace.id) { id in
+                guard let snapshot = await activation.authority.canonicalWorkspaceSnapshot(id),
+                      snapshot.health != .removed else { return nil }
+                return try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+            }
+        )
+        let perf = AppAgentModePerfRecorder()
+        host.scope.persistence.perfRecorder = perf
+        try host.installHostRunExecution(
+            sessionTitle: { _ in AgentSessionRestoreSupport.normalizedSessionTitle(nil) },
+            settings: settings,
+            perf: perf,
+            diagnostics: AppAgentSessionLinkCatalogEventSink()
+        )
+        host.scope.mcp.codexCoordinator = host.codexCoordinator
+        host.scope.mcp.claudeCoordinator = host.claudeCoordinator
+        _ = host.scope.interactions(routeID: host.routeID, approvalStore: .shared)
+        try await host.registerHostCatalog(service: service)
+    }
+
+    @MainActor
+    private func retireVisibleHost(_ host: AgentSessionRuntimeHost) async {
+        guard !host.scope.hasReleasedWriterClaims else { return }
+        let drain = host.beginRetirement()
+        drain.attemptRecovery()
+        let settled = await drain.wait(until: .now.advanced(by: .seconds(5)))
+        XCTAssertEqual(settled, .released)
+    }
+
     func testCollectLegacyRuntimeDefaultsSerializesBooleanScalarFragments() throws {
         for value in [true, false] {
             let (defaults, suiteName) = try makeIsolatedDefaults()

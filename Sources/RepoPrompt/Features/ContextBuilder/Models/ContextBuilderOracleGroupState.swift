@@ -335,3 +335,21 @@ enum ContextBuilderOracleGroupProgressProjection {
         }
     }
 }
+
+extension ContextBuilderOracleGroupReply {
+    func chatReply(primarySessionID: UUID, mode: String) -> ChatSendReply {
+        let errors = orderedResults.compactMap { result in
+            result.error.map {
+                "\(OracleRosterContract.displayLabel(laneIndex: result.laneIndex)) \(result.status.rawValue): \($0.message)"
+            }
+        }
+        return ChatSendReply(
+            chatId: primarySessionID,
+            shortId: result.primary.chatID,
+            mode: mode,
+            response: result.primary.status == .completed ? result.primary.response : nil,
+            errors: errors.isEmpty ? nil : errors,
+            oracleGroup: self
+        )
+    }
+}

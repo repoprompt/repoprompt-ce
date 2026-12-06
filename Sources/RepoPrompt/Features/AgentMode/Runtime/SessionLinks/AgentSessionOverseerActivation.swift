@@ -74,7 +74,7 @@ struct AgentSessionOverseerBootstrapRefusal: Equatable {
     }
 }
 
-extension AgentModeViewModel {
+extension AgentSessionLinkExecutionRuntime {
     /// nil when `agentSessionLinkBootstrapState(for:)` would admit this endpoint now.
     func agentSessionLinkBootstrapRefusal(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
@@ -82,15 +82,6 @@ extension AgentModeViewModel {
         guard agentSessionLinkBootstrapState(for: endpoint) == nil else { return nil }
         let isLane = sessions[endpoint.tabID]?.createdByOverseerSessionID != nil
         return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint), isOverseerLane: isLane)
-    }
-}
-
-extension AgentModeViewModel {
-    /// Never overlays a captured endpoint onto a replacement: recomputes only the live current
-    /// owner, with its current generation, eligibility and activation.
-    func agentSessionLinkRepaintCurrentPillIfOwned(_ session: AgentTabSession) {
-        guard sessions[session.tabID] === session, currentTabID == session.tabID else { return }
-        syncStatusPillsUIStateIfMonitorStale()
     }
 
     func agentSessionLinkBootstrapState(
@@ -124,7 +115,6 @@ extension AgentModeViewModel {
               let session = sessions[endpoint.tabID]
         else { return false }
         session.oversight.overseerActivation = AgentSessionOverseerActivation(endpoint: endpoint, token: UUID())
-        syncStatusPillsUIStateIfMonitorStale()
         return true
     }
 }

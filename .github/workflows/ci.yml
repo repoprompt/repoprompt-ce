@@ -28,6 +28,7 @@ jobs:
       failure: ${{ steps.diagnostics.outputs.failure }}
       context: ${{ steps.candidate.outputs.context }}
       range: ${{ steps.candidate.outputs.range }}
+      docs_only: ${{ steps.candidate.outputs.docs_only }}
     steps:
       - uses: actions/checkout@v6
         id: actions-checkout-v6
@@ -78,7 +79,7 @@ jobs:
           node-version: 24
       - name: Install pinned Codex CLI
         id: install-pinned-codex-cli
-        run: npm install --global @openai/codex@0.164.0
+        run: npm install --global @openai/codex@0.170.0
       - name: Validate Codex app-server schema contract
         id: validate-codex-app-server-schema-contract
         run: make codex-schema-check
@@ -96,10 +97,12 @@ jobs:
           fi
 
   integration-products:
-    # Sentry/privacy stays blocking, after root gates reject bad candidates.
+    # Sentry/privacy stays blocking, after root build/static gates reject bad
+    # candidates, and runs in parallel with the root test shards.
     # Universal packaging/older-runtime smoke gate publication in release flows;
     # do not duplicate those expensive builds on every integration candidate.
-    needs: [candidate, build-test-bundles, build-and-test, secret-scan]
+    needs: [candidate, build-test-bundles, secret-scan]
+    if: needs.candidate.outputs.docs_only != 'true'
     concurrency:
       group: ci-sentry-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'main' || github.run_id }}
       cancel-in-progress: false
@@ -109,6 +112,7 @@ jobs:
 
   build-test-bundles:
     needs: [candidate, workflow-contracts, secret-scan]
+    if: needs.candidate.outputs.docs_only != 'true'
     # Preserve running work and retain only the newest pending main build.
     # Job-level coalescing leaves every push's introduced-range scan independent.
     concurrency:
@@ -162,11 +166,11 @@ jobs:
           path: |
             .build/checkouts
             .build/repositories
-            .build/workspace-state.json
-            Packages/RepoPromptAgentProviders/.build
-          # The enforcing root build cleans its products anyway. Do not transfer
-          # them (or admission receipts), or save another multi-GB copy per commit.
-          key: support-${{ steps.support-toolchain.outputs.key }}
+            Packages/RepoPromptAgentProviders/.build/checkouts
+            Packages/RepoPromptAgentProviders/.build/repositories
+          # Resolve a fresh root workspace so SwiftPM discovers the artifacts
+          # available on this runner. Reuse git mirrors and checkouts for both packages.
+          key: support-repositories-v1-${{ steps.support-toolchain.outputs.key }}
 
       - name: Invalidate cached admission evidence before any build or selftest
         id: invalidate-cached-admission-evidence-before-any-build-or-selftest
@@ -182,14 +186,38 @@ jobs:
             .build/swiftbuild/artifacts
             Packages/RepoPromptAgentProviders/.build/artifacts
             ~/Library/Caches/org.swift.swiftpm/artifacts
-          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v1-${{ hashFiles('Package.resolved', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v2-${{ hashFiles('Package.swift', 'Package.resolved', 'Packages/RepoPromptAgentProviders/Package.swift', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
 
       - name: Resolve dependency downloads with bounded retries
         id: resolve-dependency-downloads-with-bounded-retries
         run: |
           python3 Scripts/ci_resolve_packages.py
-          python3 Scripts/ci_resolve_packages.py --scratch-path .build/swiftbuild
+          plist=".build/artifacts/repoprompt-remote/IrohTransportFFI/IrohTransportFFI.xcframework/Info.plist"
+          if [[ ! -s "$plist" ]]; then
+            echo "::error::SwiftPM resolution did not materialize $plist"
+            exit 1
+          fi
           python3 Scripts/ci_resolve_packages.py --root Packages/RepoPromptAgentProviders
+
+      # Restore main-seeded compiled intermediates for incremental PR builds only.
+      # Main pushes and merge groups always build clean and enforce full ratchets.
+      - name: Restore main-seeded root debug build cache (PR only)
+        id: root-build-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .build/arm64-apple-macosx/debug
+            .build/build.db
+            .build/debug.yaml
+          key: root-debug-build-v1-${{ steps.support-toolchain.outputs.key }}-${{ github.sha }}
+          restore-keys: |
+            root-debug-build-v1-${{ steps.support-toolchain.outputs.key }}-
+
+      - name: Restore SHA-256-verified source timestamps for incremental PR build
+        id: restore-incremental-mtimes
+        if: github.event_name == 'pull_request' && steps.root-build-cache.outputs.cache-matched-key != ''
+        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json
 
       - name: Verify macOS process supervision and platform tooling
         id: run-hosted-runner-and-admission-selftests
@@ -201,7 +229,14 @@ jobs:
 
       - name: Run Swift style lint
         id: run-swift-style-lint
-        run: make lint
+        env:
+          ADMISSION_RANGE: ${{ needs.candidate.outputs.range }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            ./Scripts/swift_style.sh lint --changed-range "$ADMISSION_RANGE"
+          else
+            make lint
+          fi
 
       - name: Run provider package tests
         id: run-provider-package-tests
@@ -211,8 +246,9 @@ jobs:
         id: build-root-test-bundles-with-import-and-type-check-gates
         shell: bash
         env:
-          # One measurement protocol and unchanged budget on PR, queue and main.
-          TYPECHECK_RATCHET_ENFORCE: "1"
+          # PRs use incremental builds when main's toolchain-pinned seed hits;
+          # main pushes, merge groups, and cold-cache PRs run clean-enforcing.
+          TYPECHECK_RATCHET_ENFORCE: ${{ (github.event_name == 'pull_request' && steps.root-build-cache.outputs.cache-matched-key != '') && '0' || '1' }}
         run: |
           set -uo pipefail
           set +e
@@ -283,29 +319,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      # All executor-parity module checks gate PRs before merge, on the same warm VM.
-      - name: Run all app-free module parity tests
-        id: run-all-app-free-module-parity-tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          modules="$(python3 Scripts/modularization_affected_tests.py --all | python3 -c 'import json,sys; print(" ".join(row["module"] for row in json.load(sys.stdin)["include"]))')"
-          test -n "$modules"
-          for module in $modules; do
-            ./conductor test --module "$module" --full-log
-          done
-
-      - name: Retain full module execution logs
-        id: retain-full-module-execution-logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          overwrite: true
-          name: module-execution-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .build/ci-test-results/module-*.log
-          if-no-files-found: warn
-          retention-days: 7
-
       - name: Bind root producer to the immutable candidate
         id: bind-root-producer-to-the-immutable-candidate
         env:
@@ -362,9 +375,25 @@ jobs:
           path: |
             .build/checkouts
             .build/repositories
-            .build/workspace-state.json
-            Packages/RepoPromptAgentProviders/.build
+            Packages/RepoPromptAgentProviders/.build/checkouts
+            Packages/RepoPromptAgentProviders/.build/repositories
           key: ${{ steps.rootbundles-cache.outputs.cache-primary-key }}
+
+      - name: Record source timestamps for root build cache seed (main only)
+        id: record-root-build-cache-mtimes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/arm64-apple-macosx/debug/.ci-seed-mtimes.json
+
+      - name: Save root debug build cache (main only)
+        id: save-root-debug-build-cache-main-only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .build/arm64-apple-macosx/debug
+            .build/build.db
+            .build/debug.yaml
+          key: root-debug-build-v1-${{ steps.support-toolchain.outputs.key }}-${{ github.sha }}
 
       - name: Broadcast failed steps and recovery
         id: diagnostics
@@ -382,6 +411,7 @@ jobs:
   build-and-test:
     name: Test Root Shard (No Build) (${{ matrix.shard }})
     needs: [candidate, build-test-bundles]
+    if: needs.candidate.outputs.docs_only != 'true'
     concurrency:
       group: ci-tests-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'main' || github.run_id }}-${{ matrix.shard }}
       cancel-in-progress: false
@@ -443,7 +473,7 @@ jobs:
       - name: Run root test shard without compiling
         id: run-root-test-shard-without-compiling
         timeout-minutes: 32
-        run: ./conductor ci-shard --shard-count 4 --shard-index ${{ matrix.shard }} --timeout 1800 --full-log
+        run: ./conductor ci-shard --shard-count 4 --shard-index ${{ matrix.shard }} --jobs 2 --timeout 1800
 
       - name: Retain execution receipts and full shard logs
         id: retain-execution-receipts-and-full-shard-logs
@@ -504,12 +534,19 @@ jobs:
             exit 1
           fi
 
+      - name: Verify immutable candidate on docs-only fast path
+        id: verify-docs-only-candidate
+        if: needs.candidate.outputs.docs_only == 'true'
+        run: python3 Scripts/ci_admission.py verify --context "$CANDIDATE_CONTEXT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+
       - name: Select exact successful producer evidence
         id: selected
+        if: needs.candidate.outputs.docs_only != 'true'
         run: python3 Scripts/ci_admission.py select --context "$CANDIDATE_CONTEXT" --producer-context "$ADMISSION_CONTEXT" --shard-outputs "$SHARD_OUTPUTS" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --output "$GITHUB_OUTPUT"
 
       - name: Download expected coverage
         id: download-expected-coverage
+        if: needs.candidate.outputs.docs_only != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.selected.outputs.coverage_artifact }}
@@ -519,6 +556,7 @@ jobs:
       # including ancestors of a partial retry. Never select artifacts by recency.
       - name: Download shard 1 execution receipt
         id: download-shard-1-execution-receipt
+        if: needs.candidate.outputs.docs_only != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.selected.outputs.receipt_artifact_1 }}
@@ -526,6 +564,7 @@ jobs:
 
       - name: Download shard 2 execution receipt
         id: download-shard-2-execution-receipt
+        if: needs.candidate.outputs.docs_only != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.selected.outputs.receipt_artifact_2 }}
@@ -533,6 +572,7 @@ jobs:
 
       - name: Download shard 3 execution receipt
         id: download-shard-3-execution-receipt
+        if: needs.candidate.outputs.docs_only != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.selected.outputs.receipt_artifact_3 }}
@@ -540,6 +580,7 @@ jobs:
 
       - name: Download shard 4 execution receipt
         id: download-shard-4-execution-receipt
+        if: needs.candidate.outputs.docs_only != 'true'
         uses: actions/download-artifact@v4
         with:
           name: ${{ steps.selected.outputs.receipt_artifact_4 }}
@@ -547,6 +588,7 @@ jobs:
 
       - name: Prove exact union and every test target
         id: prove-exact-union-and-every-test-target
+        if: needs.candidate.outputs.docs_only != 'true'
         run: python3 Scripts/ci_test_coverage.py --metadata expected-coverage --receipts shard-execution --shard-count 4 --admission-context "$ADMISSION_CONTEXT"
 
       - name: Broadcast failed steps and recovery

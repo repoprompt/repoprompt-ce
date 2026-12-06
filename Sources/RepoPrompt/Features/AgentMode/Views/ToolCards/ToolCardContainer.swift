@@ -1,3 +1,5 @@
+import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import SwiftUI
 
@@ -40,11 +42,47 @@ struct AgentToolCardRenderState: Equatable {
     let renderMode: AgentToolCardRenderMode?
 }
 
-struct AgentToolCardRenderStatePreferenceKey: PreferenceKey {
-    static var defaultValue: [UUID: AgentToolCardRenderState] = [:]
+#if DEBUG
+    extension EnvironmentValues {
+        @Entry var collectsAgentToolCardRenderStates = false
+    }
 
-    static func reduce(value: inout [UUID: AgentToolCardRenderState], nextValue: () -> [UUID: AgentToolCardRenderState]) {
-        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    struct AgentToolCardRenderStatePreferenceKey: PreferenceKey {
+        static var defaultValue: [UUID: AgentToolCardRenderState] = [:]
+
+        static func reduce(value: inout [UUID: AgentToolCardRenderState], nextValue: () -> [UUID: AgentToolCardRenderState]) {
+            value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+        }
+    }
+#endif
+
+extension ToolCardContainer where Content == ToolMarkdownExpandedContent {
+    init(
+        iconName: String,
+        iconColor: Color,
+        title: String,
+        detailText: String? = nil,
+        subtitle: String?,
+        status: ToolCardStatus,
+        item: AgentChatItem,
+        headerTrailingView: AnyView? = nil,
+        isExpandable: Bool? = nil,
+        isExpanded: Binding<Bool>
+    ) {
+        self.init(
+            iconName: iconName,
+            iconColor: iconColor,
+            title: title,
+            detailText: detailText,
+            subtitle: subtitle,
+            status: status,
+            timestamp: item.timestamp,
+            headerTrailingView: headerTrailingView,
+            isExpandable: isExpandable ?? toolResultHasPayload(item),
+            isExpanded: isExpanded
+        ) {
+            ToolMarkdownExpandedContent(item: item)
+        }
     }
 }
 
@@ -71,6 +109,9 @@ struct ToolCardContainer<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     @Environment(\.colorScheme) private var colorScheme
+    #if DEBUG
+        @Environment(\.collectsAgentToolCardRenderStates) private var collectsRenderStates
+    #endif
 
     init(
         iconName: String,
@@ -84,46 +125,7 @@ struct ToolCardContainer<Content: View>: View {
         showsTimestamp: Bool = true,
         headerTrailingView: AnyView? = nil,
         isExpandable: Bool = true,
-        debugItemID: UUID? = nil,
-        debugToolName: String? = nil,
-        debugBashPhase: AgentToolCardRenderedBashPhase? = nil,
-        debugRenderMode: AgentToolCardRenderMode? = nil,
-        isExpanded: Binding<Bool>,
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        self.iconName = iconName
-        self.iconColor = iconColor
-        self.title = title
-        self.headerStatusText = headerStatusText
-        self.detailText = detailText
-        self.subtitle = subtitle
-        self.status = status
-        self.timestamp = timestamp
-        self.showsTimestamp = showsTimestamp
-        self.headerTrailingView = headerTrailingView
-        self.isExpandable = isExpandable
-        managesOwnExpansion = false
-        self.debugItemID = debugItemID
-        self.debugToolName = debugToolName
-        self.debugBashPhase = debugBashPhase
-        self.debugRenderMode = debugRenderMode
-        _isExpanded = isExpanded
-        self.content = content
-    }
-
-    init(
-        iconName: String,
-        iconColor: Color = .orange,
-        title: String,
-        headerStatusText: String? = nil,
-        detailText: String? = nil,
-        subtitle: String? = nil,
-        status: ToolCardStatus = .neutral,
-        timestamp: Date? = nil,
-        showsTimestamp: Bool = true,
-        headerTrailingView: AnyView? = nil,
-        isExpandable: Bool = true,
-        managesOwnExpansion: Bool,
+        managesOwnExpansion: Bool = false,
         debugItemID: UUID? = nil,
         debugToolName: String? = nil,
         debugBashPhase: AgentToolCardRenderedBashPhase? = nil,
@@ -152,11 +154,22 @@ struct ToolCardContainer<Content: View>: View {
     }
 
     var body: some View {
+        #if DEBUG
+            if collectsRenderStates {
+                cardLayout.preference(key: AgentToolCardRenderStatePreferenceKey.self, value: debugRenderStatePreference)
+            } else {
+                cardLayout
+            }
+        #else
+            cardLayout
+        #endif
+    }
+
+    private var cardLayout: some View {
         HStack {
             cardBody
             Spacer(minLength: 40)
         }
-        .preference(key: AgentToolCardRenderStatePreferenceKey.self, value: debugRenderStatePreference)
     }
 
     private var cardBody: some View {
@@ -182,7 +195,7 @@ struct ToolCardContainer<Content: View>: View {
             }
         }
         .padding(10)
-        .background(backgroundColor)
+        .background(status.cardBackgroundColor(colorScheme: colorScheme))
         .cornerRadius(12)
         .contentShape(Rectangle())
     }
@@ -202,13 +215,7 @@ struct ToolCardContainer<Content: View>: View {
                 }
                 .buttonStyle(.plain)
 
-                if let headerTrailingView {
-                    headerTrailingView
-                } else if showsTimestamp, let timestamp {
-                    MessageTimestampText(date: timestamp)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.7))
-                }
+                toolCardHeaderTrailing(headerTrailingView, showsTimestamp: showsTimestamp, timestamp: timestamp)
             }
 
             if let detailText {
@@ -227,13 +234,7 @@ struct ToolCardContainer<Content: View>: View {
                 headerLeadingContent
                 Spacer()
 
-                if let headerTrailingView {
-                    headerTrailingView
-                } else if showsTimestamp, let timestamp {
-                    MessageTimestampText(date: timestamp)
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary.opacity(0.7))
-                }
+                toolCardHeaderTrailing(headerTrailingView, showsTimestamp: showsTimestamp, timestamp: timestamp)
             }
 
             if let detailText {
@@ -243,28 +244,11 @@ struct ToolCardContainer<Content: View>: View {
     }
 
     private var headerLeadingContent: some View {
-        HStack(spacing: 6) {
-            Image(systemName: iconName)
-                .font(.system(size: 11))
-                .foregroundColor(iconColor)
-
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.primary)
-                .lineLimit(1)
-
+        toolCardHeaderLeading(iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle) {
             if let headerStatusText, !headerStatusText.isEmpty {
                 StatusBadge(text: headerStatusText, status: status)
             } else {
                 StatusDot(status: status, size: 6)
-            }
-
-            if let subtitle {
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
             }
         }
     }
@@ -276,17 +260,6 @@ struct ToolCardContainer<Content: View>: View {
             .lineLimit(1)
             .truncationMode(.tail)
             .padding(.leading, 17)
-    }
-
-    private var backgroundColor: Color {
-        switch status {
-        case .running:
-            BubbleColors.toolCallBackground(colorScheme: colorScheme)
-        case .failure:
-            BubbleColors.errorBackground(colorScheme: colorScheme)
-        default:
-            BubbleColors.toolResultBackground(colorScheme: colorScheme)
-        }
     }
 
     private var debugRenderStatePreference: [UUID: AgentToolCardRenderState] {
@@ -388,7 +361,7 @@ struct StaticToolCardContainer<Content: View>: View {
             content()
         }
         .padding(10)
-        .background(backgroundColor)
+        .background(status.cardBackgroundColor(colorScheme: colorScheme))
         .cornerRadius(12)
         .contentShape(Rectangle())
     }
@@ -411,41 +384,60 @@ struct StaticToolCardContainer<Content: View>: View {
                 Spacer()
             }
 
-            if let headerTrailingView {
-                headerTrailingView
-            } else if showsTimestamp, let timestamp {
-                MessageTimestampText(date: timestamp)
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary.opacity(0.7))
-            }
+            toolCardHeaderTrailing(headerTrailingView, showsTimestamp: showsTimestamp, timestamp: timestamp)
         }
     }
 
     private var headerLeadingContent: some View {
-        HStack(spacing: 6) {
-            Image(systemName: iconName)
-                .font(.system(size: 11))
-                .foregroundColor(iconColor)
-
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.primary)
-                .lineLimit(1)
-
+        toolCardHeaderLeading(iconName: iconName, iconColor: iconColor, title: title, subtitle: subtitle) {
             StatusDot(status: status, size: 6)
-
-            if let subtitle {
-                Text(subtitle)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
         }
     }
+}
 
-    private var backgroundColor: Color {
-        switch status {
+@MainActor
+@ViewBuilder
+private func toolCardHeaderTrailing(_ custom: AnyView?, showsTimestamp: Bool, timestamp: Date?) -> some View {
+    if let custom {
+        custom
+    } else if showsTimestamp, let timestamp {
+        MessageTimestampText(date: timestamp)
+            .font(.system(size: 10))
+            .foregroundColor(.secondary.opacity(0.7))
+    }
+}
+
+@MainActor
+private func toolCardHeaderLeading(
+    iconName: String,
+    iconColor: Color,
+    title: String,
+    subtitle: String?,
+    @ViewBuilder status: () -> some View
+) -> some View {
+    HStack(spacing: 6) {
+        Image(systemName: iconName)
+            .font(.system(size: 11))
+            .foregroundColor(iconColor)
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(.primary)
+            .lineLimit(1)
+        status()
+        if let subtitle {
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+}
+
+private extension ToolCardStatus {
+    @MainActor
+    func cardBackgroundColor(colorScheme: ColorScheme) -> Color {
+        switch self {
         case .running:
             BubbleColors.toolCallBackground(colorScheme: colorScheme)
         case .failure:
@@ -477,147 +469,12 @@ struct ToolCardCancelButton: View {
 
 /// Get appropriate SF Symbol icon for a tool
 func toolIcon(for toolName: String?) -> String {
-    let normalized = normalizedToolCardName(toolName) ?? toolName
-    switch normalized {
-    case "ask_user_question", "ask_user", "AskUserQuestion", "request_user_input", "requestUserInput":
-        return "questionmark.circle"
-    case "read", "Read", "read_file", "mcp__RepoPrompt__read_file":
-        return "doc.text"
-    case "bash", "shell", "local_shell", "unified_exec", "exec_command", "run_shell_command":
-        return "terminal"
-    case "search", "web_read":
-        return "globe"
-    case "apply_edits", "mcp__RepoPrompt__apply_edits":
-        return "pencil"
-    case "apply_patch", "edit":
-        return "pencil"
-    case "file_actions", "mcp__RepoPrompt__file_actions":
-        return "doc.badge.plus"
-    case "file_search", "mcp__RepoPrompt__file_search":
-        return "magnifyingglass.circle"
-    case "get_file_tree", "mcp__RepoPrompt__get_file_tree":
-        return "folder"
-    case "get_code_structure", "mcp__RepoPrompt__get_code_structure":
-        return "list.bullet.indent"
-    case "manage_selection", "mcp__RepoPrompt__manage_selection":
-        return "checkmark.circle"
-    case "workspace_context", "mcp__RepoPrompt__workspace_context":
-        return "square.stack.3d.up"
-    case "ask_oracle", "mcp__RepoPrompt__ask_oracle":
-        return "brain"
-    case "oracle_send", "mcp__RepoPrompt__oracle_send":
-        return "bubble.left.and.bubble.right"
-    case "oracle_chat_log", "mcp__RepoPrompt__oracle_chat_log":
-        return "clock.arrow.circlepath"
-    case "chat_send", "mcp__RepoPrompt__chat_send":
-        return "bubble.left.and.bubble.right"
-    case "context_builder", "mcp__RepoPrompt__context_builder":
-        return "sparkles"
-    case "git", "mcp__RepoPrompt__git":
-        return "arrow.triangle.branch"
-    case "manage_worktree", "mcp__RepoPrompt__manage_worktree":
-        return "rectangle.split.3x1"
-    case "prompt", "mcp__RepoPrompt__prompt":
-        return "text.quote"
-    case "chats", "mcp__RepoPrompt__chats":
-        return "bubble.left.and.bubble.right"
-    case "list_models", "mcp__RepoPrompt__list_models":
-        return "cpu"
-    case "bind_context", "mcp__RepoPrompt__bind_context":
-        return "scope"
-    case "manage_workspaces", "mcp__RepoPrompt__manage_workspaces":
-        return "rectangle.3.group"
-    case "agent_explore", "mcp__RepoPrompt__agent_explore":
-        return "magnifyingglass.circle"
-    case "agent_run", "mcp__RepoPrompt__agent_run":
-        return "play.circle"
-    case "agent_manage", "mcp__RepoPrompt__agent_manage":
-        return "tray.full"
-    case "app_settings", "mcp__RepoPrompt__app_settings":
-        return "gearshape.2"
-    default:
-        return "gearshape.fill"
-    }
+    RepoPromptAgentRuntime.toolIcon(for: toolName)
 }
 
 /// Get human-readable display name for a tool
 func toolDisplayName(for toolName: String?) -> String {
-    guard let nameRaw = toolName else { return "Tool" }
-    let name = normalizedToolCardName(nameRaw) ?? nameRaw
-
-    // Strip MCP prefix if present
-    let stripped = name.replacingOccurrences(of: "mcp__RepoPrompt__", with: "")
-
-    switch stripped {
-    case "ask_user_question", "ask_user", "AskUserQuestion", "request_user_input", "requestUserInput":
-        return "Question"
-    case "bash", "shell", "local_shell", "unified_exec", "exec_command", "run_shell_command":
-        return "Bash"
-    case "search":
-        return "Web Search"
-    case "web_read":
-        return "Read Web Page"
-    case "read", "Read":
-        return "Read"
-    case "read_file":
-        return "Read File"
-    case "apply_edits":
-        return "Edit"
-    case "apply_patch":
-        return "Patch"
-    case "edit":
-        return "Edit File"
-    case "file_actions":
-        return "File Action"
-    case "file_search":
-        return "Search"
-    case "get_file_tree":
-        return "File Tree"
-    case "get_code_structure":
-        return "Code Structure"
-    case "manage_selection":
-        return "Selection"
-    case "workspace_context":
-        return "Context"
-    case "ask_oracle":
-        return "Oracle"
-    case "oracle_send":
-        return "Oracle"
-    case "oracle_chat_log":
-        return "Oracle Log"
-    case "chat_send":
-        return "Chat"
-    case "context_builder":
-        return "Context Builder"
-    case "git":
-        return "Git"
-    case "manage_worktree":
-        return "Worktrees"
-    case "prompt":
-        return "Prompt"
-    case "chats":
-        return "Chats"
-    case "list_models":
-        return "Models"
-    case "bind_context":
-        return "Bind Context"
-    case "manage_workspaces":
-        return "Workspaces"
-    case "agent_explore":
-        return "Agent Explore"
-    case "agent_run":
-        return "Agent Run"
-    case "agent_manage":
-        return "Agent Manage"
-    case "app_settings":
-        return "App Settings"
-    default:
-        // Convert snake_case to Title Case
-        return stripped
-            .split(separator: "_")
-            .map { $0.prefix(1).uppercased() + $0.dropFirst() }
-            .joined(separator: " ")
-    }
+    RepoPromptAgentRuntime.toolDisplayName(for: toolName)
 }
 
 // MARK: - Path Helpers

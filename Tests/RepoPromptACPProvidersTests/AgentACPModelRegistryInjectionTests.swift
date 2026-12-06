@@ -70,6 +70,50 @@ final class AgentACPModelRegistryInjectionTests: XCTestCase {
         XCTAssertEqual(store.counts.loadAll, 1)
     }
 
+    func testCurrentSelectionChangesStillSaveWithoutInvalidatingEquivalentOptions() async {
+        let store = ACPRegistryMemoryStore()
+        let low = snapshot("fixture-low").options[0]
+        let high = snapshot("fixture-high").options[0]
+        let before = ACPDiscoveredSessionModels(options: [low, high], currentModelRaw: low.rawValue)
+        let after = ACPDiscoveredSessionModels(options: [low, high], currentModelRaw: high.rawValue)
+        store.seed(before, provider: .antigravity)
+        let registry = AgentACPModelRegistry(dependencies: store.dependencies)
+        await registry.warmStandardStoreIfNeeded()
+        XCTAssertEqual(store.invalidated, [.antigravity])
+        XCTAssertTrue(registry.updateDiscoveredModels(after, for: .antigravity))
+        XCTAssertFalse(registry.updateDiscoveredModels(after, for: .antigravity))
+        XCTAssertTrue(registry.updateDiscoveredModels(before, for: .antigravity))
+        XCTAssertEqual(store.counts.save, 2)
+        XCTAssertEqual(store.invalidated, [.antigravity])
+        XCTAssertEqual(registry.resolvedSnapshot(for: .antigravity)?.currentModelRaw, low.rawValue)
+
+        XCTAssertTrue(registry.updateDiscoveredModels(before, for: .openCode))
+        XCTAssertTrue(registry.updateDiscoveredModels(after, for: .openCode))
+        XCTAssertEqual(store.invalidated, [.antigravity, .openCode])
+        XCTAssertEqual(store.counts.save, 4)
+    }
+
+    func testDevinThinkingChoiceRemovalInvalidatesEvenWithIdenticalOptions() {
+        let store = ACPRegistryMemoryStore()
+        let registry = AgentACPModelRegistry(dependencies: store.dependencies)
+        let base = snapshot("fixture-medium")
+        func withThinkingChoices(_ values: [String]) -> ACPDiscoveredSessionModels {
+            .init(options: base.options, currentModelRaw: base.currentModelRaw, modelParameterSets: [
+                .init(baseModelRaw: "fixture-medium", parameters: [
+                    .init(kind: .thinking, configID: "thought_level", displayName: "Thinking", choices: values.map {
+                        .init(rawValue: $0, displayName: $0)
+                    }, currentValueRaw: "medium")
+                ])
+            ])
+        }
+
+        XCTAssertTrue(registry.updateDiscoveredModels(withThinkingChoices(["medium", "high"]), for: .devin))
+        XCTAssertNotNil(registry.currentDevinCatalog().entry(matching: "fixture-high"))
+        XCTAssertTrue(registry.updateDiscoveredModels(withThinkingChoices(["medium"]), for: .devin))
+        XCTAssertNil(registry.currentDevinCatalog().entry(matching: "fixture-high"))
+        XCTAssertEqual(store.invalidated, [.devin, .devin])
+    }
+
     func testInvalidatorCanReadAnotherRegistryWithoutSharedGuardState() {
         let firstStore = ACPRegistryMemoryStore()
         let otherStore = ACPRegistryMemoryStore()

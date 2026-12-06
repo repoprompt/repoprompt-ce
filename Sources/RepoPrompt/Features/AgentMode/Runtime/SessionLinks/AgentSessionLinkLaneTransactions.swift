@@ -72,6 +72,37 @@ struct AgentSessionLaneAdmissionFailure: Error, Equatable {
         self.retainedAdmission = retainedAdmission
     }
 
+    @MainActor
+    init?(result: WorkspaceAgentFreshAdmission.Result) {
+        let receipt: AgentAdmissionPersistenceReceipt
+        let reason: AgentSessionLifecycleAuthority.RejectionReason
+        let retained: RetainedAdmission?
+        switch result {
+        case .created: return nil
+        case let .rejected(failed, rejection):
+            (receipt, reason, retained) = (failed, rejection, nil)
+        case let .recoveryRequired(identity, failed, rejection, recovery):
+            receipt = failed
+            reason = rejection
+            let disposition: RetainedAdmission.Recovery = switch recovery {
+            case .recovered: .recovered
+            case .alreadyRecovered: .alreadyRecovered
+            case .localOnly: .localOnly
+            case .ownershipChanged: .ownershipChanged
+            case .retryablePartial: .retryablePartial
+            case let .failed(category): .failed(category.rawValue)
+            case let .blockedManual(category): .blockedManual(category.rawValue)
+            }
+            retained = .init(identity: identity, recovery: disposition)
+        }
+        self.init(
+            reason: reason.rawValue, saveResult: receipt.outcome.diagnosticCategory,
+            category: receipt.outcome.normalizedFailureCategory?.rawValue ?? "none",
+            domainDiagnostic: receipt.outcome.domainDiagnostic, domainErrorCode: receipt.outcome.domainErrorCode?.rawValue,
+            workingCommitted: receipt.outcome.workingCommitted || receipt.commitEvidence != .none, retainedAdmission: retained
+        )
+    }
+
     var detail: String {
         "Lane admission did not complete (reason=\(reason), save=\(saveResult), category=\(category)). No provider was started."
     }
@@ -140,6 +171,7 @@ struct AgentSessionLaneCreateReceipt: Equatable {
         case hostUnavailable = "host_unavailable"
         case laneLimitReached = "lane_limit_reached"
         case admissionUnstable = "admission_unstable"
+        case workflowUnavailable = "workflow_unavailable"
         case roleUnavailable = "role_unavailable"
         case modelUnavailable = "model_unavailable"
         case idempotencyConflict = "idempotency_conflict"
@@ -158,6 +190,8 @@ struct AgentSessionLaneCreateReceipt: Equatable {
     let firstTask: FirstTask
     let laneCount: Int
     var duplicate = false
+    /// Whether full access waived the creator-lane quota at admission.
+    var laneQuotaWaived = false
     var firstTaskReason: String?
     var refusalDetail: String?
     var admissionSubreason: String?
@@ -181,6 +215,14 @@ struct AgentSessionLaneCreateReceipt: Equatable {
 
 /// Retirement may stash a settled subtree, but must preserve every descendant that still owns work.
 struct AgentSessionLaneChildRetirementRecord {
+    static func merge(live: [Self], persisted: [Self]) -> [Self] {
+        let savedByID = Dictionary(grouping: persisted, by: \.sessionID)
+        let liveByID = Dictionary(grouping: live, by: \.sessionID)
+        return Set(savedByID.keys).union(liveByID.keys).flatMap { id in
+            merging(sessionID: id, live: liveByID[id, default: []], persisted: savedByID[id, default: []])
+        }
+    }
+
     /// Which evidence produced the record. Only a hydrated session is newer than its unflushed disk
     /// header, so only it may shadow persisted or index blocking state; the rest can add edges and
     /// blocking evidence but never erase them.

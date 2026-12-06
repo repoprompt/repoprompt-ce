@@ -37,8 +37,7 @@ extension GitDiffEngine {
         self.init(
             backendResolver: vcsService,
             gitCommands: GitDiffCommandClient(
-                statusPorcelainZ: { try await gitService.getStatusPorcelainZ(at: $0) },
-                splitUnifiedDiffByFile: { GitService.splitUnifiedDiffByFile($0) }
+                statusPorcelainZ: { try await gitService.getStatusPorcelainZ(at: $0) }
             ),
             cacheLimits: cacheLimits
         )
@@ -55,6 +54,10 @@ extension GitDiffSnapshotPublisher {
     ) {
         self.init(engine: engine, store: store, backendResolver: vcsService)
     }
+}
+
+extension GitWorktreeMergePreviewPublisher {
+    static let shared = GitWorktreeMergePreviewPublisher(snapshotPublisher: .shared)
 }
 
 /// The app translates its existing workspace-root projection at the module boundary.

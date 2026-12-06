@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -67,6 +68,31 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
         session.selectedModelRaw = "claude-opus-5-5"
         viewModel.updateBindingsFromSession(session)
         return session
+    }
+
+    @MainActor
+    func testAntigravitySecurePermissionNotificationRefreshesBothWindows() async throws {
+        let first = effortViewModel()
+        let second = effortViewModel(windowID: 2)
+        first.test_setupObservers()
+        second.test_setupObservers()
+        let firstPreferences = first.providerBindingService.preferences
+        let secondPreferences = second.providerBindingService.preferences
+        let secureStore = try XCTUnwrap(firstPreferences.securePermissions)
+        XCTAssertTrue(secondPreferences.securePermissions === secureStore)
+        let firstRevision = firstPreferences.revision(for: .antigravity)
+        let secondRevision = secondPreferences.revision(for: .antigravity)
+
+        NotificationCenter.default.post(
+            name: .agentPermissionSecureStoreDidChange, object: secureStore,
+            userInfo: [AgentPermissionSecureStoreNotificationKey.domain: AgentPermissionSecureDomain.antigravity.rawValue]
+        )
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        XCTAssertEqual(firstPreferences.revision(for: .antigravity), firstRevision + 1)
+        XCTAssertEqual(secondPreferences.revision(for: .antigravity), secondRevision + 1)
     }
 
     @MainActor
@@ -357,7 +383,7 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
             forModelRaw: session.selectedModelRaw, agentKind: session.selectedAgent
         )
         XCTAssertEqual(settings.controlsBinding(for: .claude)?.claudeTools?.effortLevel, expected)
-        await viewModel.flushSave(for: tabID)
+        await viewModel.persistenceRuntime.flushSave(for: tabID)
         XCTAssertTrue(saves.isEmpty, "Projecting cold controls must not persist an incomplete existing conversation")
         XCTAssertNil(session.selectedClaudeEffortRaw, "Default adoption waits for authoritative hydration")
 
@@ -371,7 +397,7 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
             "Only the applied conversation payload may permit the legacy-effort migration save."
         )
         viewModel.restoreClaudeEffort(from: AgentSession(id: sessionID, name: "Legacy conversation"), to: session)
-        await viewModel.flushSave(for: tabID)
+        await viewModel.persistenceRuntime.flushSave(for: tabID)
         XCTAssertEqual(saves.count, 1)
         let saved = try XCTUnwrap(saves.last)
         XCTAssertEqual(saved.id, sessionID)
@@ -451,7 +477,7 @@ final class ClaudeNativeEffortResolutionTests: XCTestCase {
         XCTAssertEqual(session.selectedReasoningEffortRaw, "low")
         XCTAssertEqual(session.persistedReasoningEffortRaw, "low")
         session.isDirty = true
-        await viewModel.flushSave(for: tabID)
+        await viewModel.persistenceRuntime.flushSave(for: tabID)
         let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: savedFile))
         XCTAssertEqual(saved.agentReasoningEffort, "low")
         XCTAssertEqual(viewModel.ownerValidatedSessionIndex[sessionID]?.agentReasoningEffortRaw, "low")
@@ -537,7 +563,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
     }
 
     @MainActor
-    private func fixture(_ controller: ClaudeNativeProcessSessionController) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeAgentModeCoordinator.NativeSessionIntent) {
+    private func fixture(_ controller: ClaudeNativeProcessSessionController) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeNativeSessionIntent) {
         let coordinator = ClaudeAgentModeCoordinator(
             windowID: 1, workspacePathProvider: { _ in nil },
             claudeControllerFactory: { _, _, _, _ in controller }, autoEffortConfigurationProvider: { .init(enabled: true, selectedBackendRawValue: nil, revision: 0) }
@@ -546,8 +572,11 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
         session.selectedAgent = .claudeCode
         session.selectedModelRaw = "claude-opus-5-5:high"
         session.hasLoadedPersistedState = true
-        session.testInstallPersistentSessionBinding(sessionID: UUID())
+        let scope = AgentSessionRuntimeStore.shared.makeScope()
+        scope.replaceSessions([session.tabID: session])
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        addTeardownBlock { @MainActor in scope.replaceSessions([:]) }
         _ = try XCTUnwrap(
             session.permitsBoundOperationAndSave ? session.currentRestorationBindingToken : nil,
             "The restored conversation must be ready before exercising native Auto fallback."
@@ -578,7 +607,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
                 if afterClassification { await controller.test_setBeforeApplicationErrorReturn { await gate.pause() } }
                 let (coordinator, session, intent) = try fixture(controller)
                 let send = Task {
-                    await coordinator.sendClaudeNativeMessage(
+                    await coordinator.test_sendClaudeNativeMessage(
                         session: session, text: "older ordinary turn", attachments: [], intent: intent,
                         allowsCatalogRouteControllerRecovery: false,
                         autoEffortSelection: .init(
@@ -622,7 +651,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
             return [:]
         }, write: { writes.append($0) })
         let (coordinator, session, intent) = try fixture(controller)
-        let outcome = await coordinator.sendClaudeNativeMessage(
+        let outcome = await coordinator.test_sendClaudeNativeMessage(
             session: session, text: "current ordinary turn", attachments: [], intent: intent,
             allowsCatalogRouteControllerRecovery: false,
             autoEffortSelection: .init(
@@ -660,14 +689,14 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
             return [:]
         }, write: { writes.append($0) })
         let (coordinator, session, intent) = try fixture(controller)
-        let ensured = await coordinator.ensureClaudeNativeSession(session: session, intent: intent)
+        let ensured = await coordinator.test_ensureClaudeNativeSession(session: session, intent: intent)
         XCTAssertEqual(ensured, .ready)
         let picker = Task { await coordinator.applyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "test.picker") }
         defer { picker.cancel()
             pickerGate.resume()
         }
         try await pickerGate.waitUntilEntered()
-        let auto = await coordinator.sendClaudeNativeMessage(
+        let auto = await coordinator.test_sendClaudeNativeMessage(
             session: session, text: "Auto turn", attachments: [], intent: intent,
             allowsCatalogRouteControllerRecovery: false,
             autoEffortSelection: .init(
@@ -684,7 +713,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
         XCTAssertFalse(inFlight)
         pickerGate.resume()
         await picker.value
-        let manual = await coordinator.sendClaudeNativeMessage(
+        let manual = await coordinator.test_sendClaudeNativeMessage(
             session: session, text: "Manual turn", attachments: [], intent: intent,
             allowsCatalogRouteControllerRecovery: false
         )
@@ -716,7 +745,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
         }, write: { writes.append($0) })
         let (coordinator, session, intent) = try fixture(controller)
         let auto = Task {
-            await coordinator.sendClaudeNativeMessage(
+            await coordinator.test_sendClaudeNativeMessage(
                 session: session, text: "Superseded Auto turn", attachments: [], intent: intent,
                 allowsCatalogRouteControllerRecovery: false,
                 autoEffortSelection: .init(
@@ -739,7 +768,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
         XCTAssertEqual(writes.count, 0)
         pickerGate.resume()
         await picker.value
-        let manual = await coordinator.sendClaudeNativeMessage(
+        let manual = await coordinator.test_sendClaudeNativeMessage(
             session: session, text: "Manual turn", attachments: [], intent: intent,
             allowsCatalogRouteControllerRecovery: false
         )
@@ -767,7 +796,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
         }, write: { writes.append($0) })
         let (coordinator, session, intent) = try fixture(controller)
         let auto = Task {
-            await coordinator.sendClaudeNativeMessage(
+            await coordinator.test_sendClaudeNativeMessage(
                 session: session, text: "Superseded Auto turn", attachments: [], intent: intent,
                 allowsCatalogRouteControllerRecovery: false,
                 autoEffortSelection: .init(
@@ -787,7 +816,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
         guard case .failed = outcome else { return XCTFail("Superseded Auto must not send: \(outcome)") }
         XCTAssertEqual(writes.count, 0)
         try assertLastAppliedEffort(applied, equals: "low")
-        let manual = await coordinator.sendClaudeNativeMessage(
+        let manual = await coordinator.test_sendClaudeNativeMessage(
             session: session, text: "Manual turn", attachments: [], intent: intent,
             allowsCatalogRouteControllerRecovery: false
         )

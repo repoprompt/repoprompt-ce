@@ -165,6 +165,7 @@ conductor-portable-selftest:
 	python3 Scripts/test_conductor_job_timings.py
 	python3 Scripts/test_conductor_job_phases.py
 	python3 Scripts/test_conductor_cache_retry.py
+	python3 Scripts/test_conductor_storage_retention.py
 	python3 Scripts/test_conductor_heavy_admission.py
 	python3 Scripts/test_security_inventory.py
 
@@ -182,6 +183,7 @@ ci-macos-selftest:
 
 ci-workflow-selftest:
 	python3 Scripts/test_ci_admission.py
+	python3 Scripts/test_ci_build_cache_mtimes.py
 	python3 Scripts/test_ci_recovery.py
 	python3 Scripts/test_ci_job_diagnostics.py
 	python3 Scripts/test_modularization_tooling.py
@@ -205,6 +207,7 @@ release-portable-selftest:
 	python3 -B Scripts/test_tip_release_history_hooks.py
 	python3 -B Scripts/tip_history.py lint-fragments --root .
 	python3 Scripts/test_release_tooling.py
+	python3 -B Scripts/test_identity_rollout_capabilities.py
 	python3 Scripts/test_macos_runtime_symbols.py
 	python3 Scripts/test_macos_compatibility.py
 	python3 Scripts/test_publish_tip_release.py

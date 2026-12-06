@@ -8,6 +8,50 @@ import XCTest
 final class SessionAdminToolCatalogPolicyTests: XCTestCase {
     private let toolName = MCPWindowToolName.sessionAdmin
 
+    func testCleanupSubagentsHasDistinctNormalizedOperationIdentity() throws {
+        let toolName = MCPWindowToolName.agentManage
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))
+        let properties = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+        XCTAssertTrue(properties["op"]?.objectValue?["enum"]?.arrayValue?.contains(.string("cleanup_subagents")) == true)
+        XCTAssertEqual(properties["action"]?.objectValue?["enum"], .array([.string("delete"), .string("archive")]))
+        XCTAssertTrue(definition.description.contains("- `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100)."))
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value(" CLEANUP_SUBAGENTS ")).normalizedOperation,
+            "cleanup_subagents"
+        )
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: toolName, input: .value("cleanup_sessions")).normalizedOperation,
+            "cleanup_sessions"
+        )
+    }
+
+    func testCleanupSubagentsAdvertisementRequiresAnActiveSupportingRoute() async throws {
+        let runtime = try await makeRuntime()
+        let name = MCPWindowToolName.agentManage
+        _ = try await runtime.toolRegistry.register(
+            registrationID: MCPDomainToolRegistrationID(), scope: .window(id: 1), bindings: [binding(toolName: name)]
+        )
+        let policy = MCPDomainClientPolicySnapshot(
+            restrictedToolNames: [], additionalToolNames: [], role: .direct, allowsAgentExternalControlTools: false
+        )
+        let restricted = MCPRouteToolSupport.restricted(
+            supportedToolNames: [name], projections: [name: .init(operations: ["list_agents", "list_workflows"], allowedParameters: ["op", "roles_only"])]
+        )
+        for (active, support, offersCleanup) in [(true, MCPRouteToolSupport.unrestricted, true), (false, .unrestricted, false), (true, restricted, false)] {
+            let catalog = await runtime.domainHost.advertisedCatalog(.init(
+                isGloballyEnabled: true, disabledToolNames: [], policy: policy, routeToolSupport: support, hasActiveAgentRoute: active
+            ))
+            let definition = try XCTUnwrap(catalog.definitions.first { $0.name == name })
+            let fields = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+            let operations = try XCTUnwrap(fields["op"]?.objectValue?["enum"]?.arrayValue)
+            XCTAssertEqual(operations.contains(.string("cleanup_subagents")), offersCleanup)
+            XCTAssertEqual(fields["action"] != nil, offersCleanup)
+            XCTAssertEqual(definition.description.contains("cleanup_subagents"), offersCleanup)
+            XCTAssertEqual(operations.contains(.string("cleanup_sessions")), support == .unrestricted)
+            XCTAssertTrue(operations.contains(.string("list_workflows")))
+        }
+    }
+
     // MARK: - Canonical entry
 
     func testCanonicalEntryFollowsAgentSessionLinkWithItsOwnCapability() throws {
@@ -232,6 +276,93 @@ final class SessionAdminToolCatalogPolicyTests: XCTestCase {
 
         let disabled = await runtime.domainHost.advertisedCatalog(.init(isGloballyEnabled: true, disabledToolNames: [toolName], policy: engineer))
         XCTAssertEqual(disabled.hiddenReasonsByToolName[toolName], .disabled)
+    }
+
+    func testRouteProjectionRetainsOnlySurvivingFieldTagsAndCapabilityDetails() throws {
+        let support = MCPRouteToolSupport.restricted(supportedToolNames: ["context_builder", "agent_manage"],
+            projections: ["agent_manage": .init(operations: ["create_session"])],
+            contextBuilderCapabilities: .init(responseTypes: [.review, .plan], supportsExport: false))
+        XCTAssertTrue(support.supports(.contextBuilder([.review, .plan])))
+        XCTAssertFalse(support.supports(.contextBuilder([.plan], export: true)))
+        XCTAssertFalse(support.supports(.contextBuilder([.question])))
+        XCTAssertFalse(support.supports(.agentManage(["list_agents"])))
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+        let fields = try XCTUnwrap(support.project(definition).inputSchema.objectValue?["properties"]?.objectValue)
+        XCTAssertTrue(fields["model_parameters"]?.objectValue?["description"]?.stringValue?.hasPrefix("[create_session]") == true)
+        XCTAssertNil(fields["roles_only"])
+    }
+
+    func testFullOperationAndParameterProjectionPreservesCanonicalDescriptions() throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "file_actions"))
+        let fields = try XCTUnwrap(definition.inputSchema.objectValue?["properties"]?.objectValue)
+        let operations = try XCTUnwrap(fields["action"]?.objectValue?["enum"]?.arrayValue).compactMap(\.stringValue)
+        func project(_ operations: Set<String>) -> MCPDomainToolDefinition {
+            MCPRouteToolSupport.restricted(supportedToolNames: ["file_actions"], projections: [
+                "file_actions": .init(operations: operations, allowedParameters: Set(fields.keys))
+            ]).project(definition)
+        }
+        let full = project(Set(operations))
+        XCTAssertEqual(full.description, definition.description)
+        XCTAssertEqual(full.inputSchema, definition.inputSchema)
+        let narrowed = project(["create"])
+        XCTAssertEqual(narrowed.description, "Available operations: create.")
+        XCTAssertEqual(narrowed.inputSchema.objectValue?["properties"]?.objectValue?["action"]?.objectValue?["description"], .string(narrowed.description))
+    }
+
+    func testProjectionReflectsOmittedOperationAndParameterOnlyRestrictions() throws {
+        let prompt = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "prompt"))
+        for operation in ["get", "export"] {
+            let support = MCPRouteToolSupport.restricted(supportedToolNames: ["prompt"],
+                projections: ["prompt": .init(operations: [operation], allowedParameters: ["op", "path"])])
+            let schema = support.project(prompt).inputSchema
+            let required = schema.objectValue?["required"]?.arrayValue ?? []
+            XCTAssertEqual(required.contains(.string("op")), operation != "get")
+            XCTAssertEqual(support.supports(toolName: "prompt", operation: nil), operation == "get")
+        }
+        let read = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "read_file"))
+        let support = MCPRouteToolSupport.restricted(supportedToolNames: ["read_file"],
+            projections: ["read_file": .init(allowedParameters: ["path"])])
+        let projected = support.project(read)
+        XCTAssertEqual(projected.inputSchema.objectValue?["properties"]?.objectValue?.count, 1)
+        XCTAssertEqual(projected.inputSchema.objectValue?["required"], .array([.string("path")]))
+        XCTAssertFalse(projected.description.contains("start_line"))
+    }
+
+    func testRouteSupportPrecedenceAndRegistrationGeneration() async throws {
+        let runtime = try await makeRuntime()
+        let registry = runtime.toolRegistry
+        let id = MCPDomainToolRegistrationID()
+        let bindings = try MCPDomainToolCatalog.windowToolNames.map(binding)
+        let original = try await registry.register(registrationID: id, scope: .window(id: 1), bindings: bindings)
+        let before = await registry.snapshot()
+        let restricted = MCPRouteToolSupport.restricted(supportedToolNames: ["agent_manage"],
+            projections: ["agent_manage": .init(operations: ["list_agents", "list_workflows"])])
+        let replacement = try await registry.registerWithResult(registrationID: id, scope: .window(id: 1), bindings: bindings, routeToolSupport: restricted)
+        let after = await registry.snapshot()
+        XCTAssertEqual(replacement.disposition, .replaced)
+        XCTAssertNotEqual(original.generation, replacement.handle.generation)
+        XCTAssertGreaterThan(after.revision, before.revision)
+        XCTAssertEqual(before.catalogFingerprint, after.catalogFingerprint)
+        let support = await registry.routeToolSupport(for: .window(id: 1))
+        XCTAssertEqual(support, restricted)
+        try await registry.register(registrationID: .init(), scope: .application, bindings: MCPDomainToolCatalog.globalToolNames.map(binding))
+        let policy = MCPDomainClientPolicySnapshot(restrictedToolNames: ["read_file"], additionalToolNames: [], role: .direct,
+            allowsAgentExternalControlTools: true, hasExactAgentSessionLinkGrant: true)
+        let result = await runtime.domainHost.advertisedCatalog(.init(isGloballyEnabled: true, disabledToolNames: ["git"],
+            policy: policy, routeToolSupport: restricted))
+        XCTAssertEqual(result.hiddenReasonsByToolName["read_file"], .restricted)
+        XCTAssertEqual(result.hiddenReasonsByToolName["git"], .disabled)
+        for name in ["ask_oracle", "agent_explore", "agent_session_link"] {
+            XCTAssertEqual(result.hiddenReasonsByToolName[name], .unsupportedByRoute)
+        }
+        XCTAssertTrue(Set(MCPDomainToolCatalog.globalToolNames).isSubset(of: Set(result.definitions.map(\.name))))
+        let full = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
+        XCTAssertEqual(MCPRouteToolSupport.unrestricted.project(full).inputSchema, full.inputSchema)
+        let projected = restricted.project(full)
+        XCTAssertFalse(projected.description.contains("Cursor"))
+        let fields = try XCTUnwrap(projected.inputSchema.objectValue?["properties"]?.objectValue)
+        XCTAssertEqual(Set(fields.keys), ["op", "roles_only"])
+        XCTAssertEqual(fields["op"]?.objectValue?["enum"], .array([.string("list_agents"), .string("list_workflows")]))
     }
 
     // MARK: - Fixtures

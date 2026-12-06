@@ -514,15 +514,8 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                 let lookup: HistoryDirectSessionLookup
                 do {
                     lookup = try await scanner.locateSession(sessionID: id, requestBudget: read.budget)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let error as HistorySessionScannerError {
-                    try Task.checkCancellation()
-                    if case .workBudgetExceeded = error { throw AgentSessionInventoryReadFailure.budgetExceeded }
-                    throw AgentSessionInventoryReadFailure.incomplete(.historyLookupFailed)
                 } catch {
-                    try Task.checkCancellation()
-                    throw AgentSessionInventoryReadFailure.incomplete(.historyLookupFailed)
+                    try Self.rejectHistoryLookup(error)
                 }
                 try await Self.projectionCheckpoint(projected: visited.count, budget: read.budget)
                 guard lookup.isComplete else { throw AgentSessionInventoryReadFailure.incomplete(.historyIndexIncomplete) }
@@ -531,17 +524,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                 let record = metadata.record
                 guard record.id == id else { throw AgentSessionInventoryReadFailure.incomplete(.historyRecordMismatch) }
                 historyByID[id] = (record, location.workspaceName)
-                records.append(DomainAgentSessionInventoryRecord(
-                    sessionID: id, name: record.name, workspaceID: metadata.workspaceID,
-                    workspaceName: location.workspaceName, isLoaded: false,
-                    organizationStateIsKnown: false,
-                    runState: .classify(rawValue: record.lastRunStateRaw),
-                    parentSessionID: record.parentSessionID,
-                    createdByOverseerSessionID: record.createdByOverseerSessionID,
-                    organizationalParentID: record.organizationalParentID,
-                    createdAt: record.firstActivityAt, lastActivityAt: record.activityDate,
-                    worktreeCount: record.worktreeBindingSummaries.count
-                ))
+                records.append(Self.historyRecord(record, workspaceID: metadata.workspaceID, workspaceName: location.workspaceName))
                 if let parent = record.organizationalParentID ?? record.parentSessionID ?? record.createdByOverseerSessionID {
                     pending.append(parent)
                 }
@@ -563,7 +546,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                         projected += 1
                         guard read.workspaceID == nil || (record.workspaceID ?? workspace.workspaceID) == read.workspaceID else { continue }
                         historyByID[record.id] = (record, workspace.workspaceName)
-                        records.append(Self.historyRecord(record, workspace: workspace))
+                        records.append(Self.historyRecord(record, workspaceID: record.workspaceID ?? workspace.workspaceID, workspaceName: workspace.workspaceName))
                     }
                 }
             } catch is CancellationError {
@@ -630,15 +613,8 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             scan = try await scanner.scanWorkspaces(
                 matching: location.workspaceDir.lastPathComponent, requestBudget: budget
             )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as HistorySessionScannerError {
-            try Task.checkCancellation()
-            if case .workBudgetExceeded = error { throw AgentSessionInventoryReadFailure.budgetExceeded }
-            throw AgentSessionInventoryReadFailure.incomplete(.historyLookupFailed)
         } catch {
-            try Task.checkCancellation()
-            throw AgentSessionInventoryReadFailure.incomplete(.historyLookupFailed)
+            try Self.rejectHistoryLookup(error)
         }
         try await Self.projectionCheckpoint(projected: 0, budget: budget)
         guard Self.isComplete(scan) else { throw AgentSessionInventoryReadFailure.incomplete(.historyIndexIncomplete) }
@@ -657,15 +633,25 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         !scan.isTruncated && !scan.workspaces.contains { $0.indexReadFailed || $0.indexSchemaVersion != nil }
     }
 
+    private static func rejectHistoryLookup(_ error: any Error) throws -> Never {
+        if error is CancellationError { throw CancellationError() }
+        try Task.checkCancellation()
+        if let error = error as? HistorySessionScannerError, case .workBudgetExceeded = error {
+            throw AgentSessionInventoryReadFailure.budgetExceeded
+        }
+        throw AgentSessionInventoryReadFailure.incomplete(.historyLookupFailed)
+    }
+
     private static func historyRecord(
         _ record: AgentSessionMetadataRecord,
-        workspace: HistoryWorkspaceScanResult
+        workspaceID: UUID?,
+        workspaceName: String
     ) -> DomainAgentSessionInventoryRecord {
         DomainAgentSessionInventoryRecord(
             sessionID: record.id,
             name: record.name,
-            workspaceID: record.workspaceID ?? workspace.workspaceID,
-            workspaceName: workspace.workspaceName,
+            workspaceID: workspaceID,
+            workspaceName: workspaceName,
             isLoaded: false,
             organizationStateIsKnown: false,
             runState: .classify(rawValue: record.lastRunStateRaw),
@@ -698,7 +684,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
 
     private enum LoadedRuntimeObservation {
         case live(DomainAgentSessionInventoryRunState)
-        case fallback(DomainAgentSessionInventoryRunState)
+        case fallback(DomainAgentSessionInventoryRunState?)
         case bindingConflict
     }
 
@@ -712,7 +698,8 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         mutating func observe(_ observation: LoadedRuntimeObservation) {
             switch observation {
             case let .live(state): liveStates.insert(state)
-            case let .fallback(state): fallbackStates.insert(state)
+            case let .fallback(state):
+                if let state { fallbackStates.insert(state) }
             case .bindingConflict: break
             }
         }
@@ -729,13 +716,45 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
     private struct LoadedCarrierProjection {
         /// Physical uniqueness is established by the shared carrier capture. Runtime is compared
         /// separately here; every other rendered fact must still agree across window replicas.
-        let record: DomainAgentSessionInventoryRecord
+        /// A replica whose metadata owner is not current (loading, suspended, or refused adoption)
+        /// still agrees on carrier fields while yielding metadata fields to an authoritative replica.
+        var record: DomainAgentSessionInventoryRecord
+        var hasCurrentMetadataOwner: Bool
+        var lastActivityAt: Date
         var runtime = LoadedRuntimeEvidence()
 
-        mutating func merge(
-            record: DomainAgentSessionInventoryRecord, observation: LoadedRuntimeObservation
+        private static func carrierFieldsMatch(
+            _ lhs: DomainAgentSessionInventoryRecord,
+            _ rhs: DomainAgentSessionInventoryRecord
         ) -> Bool {
-            guard self.record == record else { return false }
+            lhs.sessionID == rhs.sessionID
+                && lhs.name == rhs.name
+                && lhs.workspaceID == rhs.workspaceID
+                && lhs.workspaceName == rhs.workspaceName
+                && lhs.isLoaded == rhs.isLoaded
+                && lhs.isArchived == rhs.isArchived
+                && lhs.isPinned == rhs.isPinned
+                && lhs.pinnedOrder == rhs.pinnedOrder
+                && lhs.sidebarGroup == rhs.sidebarGroup
+                && lhs.sidebarGroupOrder == rhs.sidebarGroupOrder
+        }
+
+        mutating func merge(
+            record: DomainAgentSessionInventoryRecord,
+            hasCurrentMetadataOwner: Bool,
+            lastActivityAt: Date,
+            observation: LoadedRuntimeObservation
+        ) -> Bool {
+            if self.hasCurrentMetadataOwner == hasCurrentMetadataOwner {
+                guard self.record == record else { return false }
+            } else {
+                guard Self.carrierFieldsMatch(self.record, record) else { return false }
+                if hasCurrentMetadataOwner {
+                    self.record = record
+                    self.hasCurrentMetadataOwner = true
+                }
+            }
+            self.lastActivityAt = max(self.lastActivityAt, lastActivityAt)
             runtime.observe(observation)
             return true
         }
@@ -752,7 +771,7 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                 parentSessionID: record.parentSessionID,
                 createdByOverseerSessionID: record.createdByOverseerSessionID,
                 organizationalParentID: record.organizationalParentID,
-                createdAt: record.createdAt, lastActivityAt: record.lastActivityAt,
+                createdAt: record.createdAt, lastActivityAt: lastActivityAt,
                 worktreeCount: record.worktreeCount
             )
         }
@@ -800,13 +819,17 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         let observations: [LoadedRuntimeObservation] = rows.map { row in
             let candidateHistory = historyByID[row.sessionID]?.0
             let history = row.hasCurrentMetadataOwner && candidateHistory?.workspaceID == row.workspaceID ? candidateHistory : nil
-            let fallback = DomainAgentSessionInventoryRunState.classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw)
+            // The awaiting presenter has no saved run-state evidence. An independently
+            // qualified live binding can still contribute below.
+            let awaitingAdoption = row.window.agentModeViewModel.isAwaitingWorkspaceAdoption
+            let fallback: DomainAgentSessionInventoryRunState? = awaitingAdoption
+                ? nil : .classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw)
             if row.stashedTabID != nil { return .fallback(fallback) }
             let state = bindingStates[ObjectIdentifier(row.window)]?[row.sessionID]
             if state == .ambiguous { return .bindingConflict }
             if state == .idle || state == .running {
                 guard let session = row.window.agentModeViewModel.sessions[row.tab.id], session.activeAgentSessionID == row.sessionID else {
-                    return .fallback(.unknown)
+                    return .fallback(awaitingAdoption ? nil : .unknown)
                 }
                 return .live(.classify(rawValue: session.runState.rawValue))
             }
@@ -847,17 +870,26 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
                 createdByOverseerSessionID: entry?.createdByOverseerSessionID,
                 organizationalParentID: entry?.organizationalParentID,
                 createdAt: history?.firstActivityAt,
-                lastActivityAt: lastActivity,
+                lastActivityAt: .distantPast,
                 worktreeCount: entry?.worktreeBindingSummaries.count ?? history?.worktreeBindingSummaries.count ?? 0
             )
             if var existing = projections[sessionID] {
-                if existing.merge(record: record, observation: observation) {
+                if existing.merge(
+                    record: record,
+                    hasCurrentMetadataOwner: row.hasCurrentMetadataOwner,
+                    lastActivityAt: lastActivity,
+                    observation: observation
+                ) {
                     projections[sessionID] = existing
                 } else {
                     unresolved[sessionID] = AgentSessionInventoryReadFailure.Reason.replicaMismatch.rawValue
                 }
             } else {
-                var projection = LoadedCarrierProjection(record: record)
+                var projection = LoadedCarrierProjection(
+                    record: record,
+                    hasCurrentMetadataOwner: row.hasCurrentMetadataOwner,
+                    lastActivityAt: lastActivity
+                )
                 projection.runtime.observe(observation)
                 projections[sessionID] = projection
             }

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 
 /// Flat, bounded lane receipts. Failed durable admission never starts a provider.
 enum AgentSessionLaneMCPToolService {
@@ -15,16 +16,47 @@ enum AgentSessionLaneMCPToolService {
     }
 
     @MainActor
-    static func resolveDestination(workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?) -> AgentSessionLaneDestinationResolution {
-        let candidates = WindowStatesManager.shared.allWindows.compactMap { window -> Destination? in
-            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace else { return nil }
+    static func resolveDestination(
+        workspaceSelector: String?, callerWindowID: Int, callerWorkspaceID: UUID?,
+        observer: DomainAgentSessionLinkEndpointIdentity? = nil
+    ) -> AgentSessionLaneDestinationResolution {
+        let owners = WindowStatesManager.shared
+        let selectorID = workspaceSelector.flatMap(UUID.init(uuidString:))
+        let isNamedSelector = workspaceSelector != nil && selectorID == nil
+        var canonicalNamedDestination: Destination?
+        let requiredWorkspaceID: UUID?
+        if let observer, selectorID == nil || selectorID == observer.workspaceID,
+           owners.independentLinkRuntime(for: observer) != nil
+        {
+            if let host = owners.canonicalLaneHost(routeID: observer.windowID, workspaceID: observer.workspaceID),
+               let activation = host.workspaceActivation,
+               let workspace = activation.workspaceLease?.snapshot.document.metadata
+            {
+                if !isNamedSelector {
+                    return .available(.init(windowID: host.routeID, workspaceID: workspace.workspaceID, workspaceName: workspace.name))
+                }
+                canonicalNamedDestination = .init(
+                    windowID: host.routeID, workspaceID: workspace.workspaceID,
+                    workspaceName: activation.oversightWorkspaceName ?? workspace.name
+                )
+            }
+            // A single-session host can use a general host for its own project when one exists.
+            requiredWorkspaceID = isNamedSelector ? nil : observer.workspaceID
+        } else {
+            requiredWorkspaceID = nil
+        }
+        var candidates = owners.allWindows.compactMap { window -> Destination? in
+            guard !window.isClosing, let workspace = window.workspaceManager.activeWorkspace,
+                  requiredWorkspaceID == nil || workspace.id == requiredWorkspaceID else { return nil }
             return Destination(windowID: window.windowID, workspaceID: workspace.id, workspaceName: workspace.name)
         }
+        // Include the exact caller workspace in the same name ambiguity check as active windows.
+        if let canonicalNamedDestination {
+            candidates.append(canonicalNamedDestination)
+        }
         return selectDestinationResult(
-            candidates: candidates,
-            workspaceSelector: workspaceSelector,
-            callerWindowID: callerWindowID,
-            callerWorkspaceID: callerWorkspaceID
+            candidates: candidates, workspaceSelector: workspaceSelector,
+            callerWindowID: callerWindowID, callerWorkspaceID: callerWorkspaceID
         )
     }
 
@@ -95,6 +127,8 @@ enum AgentSessionLaneMCPToolService {
                 "Oversight storage is unavailable. Check the oversight dashboard's saving warning and retry after storage is available."
             case .hostUnavailable, .shuttingDown:
                 "The app host is closing or unavailable. Retry from the requesting session after the app is ready."
+            case .workflowUnavailable:
+                "Choose an available workflow for this lane."
             case .roleUnavailable:
                 "Refresh agent_manage list_agents and retry with an available role or model_id. No lane was allocated."
             case .idempotencyConflict:
@@ -137,7 +171,11 @@ enum AgentSessionLaneMCPToolService {
             "result": .string(receipt.result == .created ? "created" : "creation_incomplete"),
             "linked": .bool(receipt.linked),
             "first_task": .string(firstTask(receipt.firstTask)),
-            "lanes": .string("\(receipt.laneCount)/\(AgentSessionLanePolicy.agentSessionLaneMaximumCount)"),
+            "lanes": .string(
+                receipt.laneQuotaWaived
+                    ? "\(receipt.laneCount)"
+                    : "\(receipt.laneCount)/\(AgentSessionLanePolicy.agentSessionLaneMaximumCount)"
+            ),
             "duplicate": .bool(receipt.duplicate)
         ]
         if receipt.firstTask == .failed, let reason = receipt.firstTaskReason {

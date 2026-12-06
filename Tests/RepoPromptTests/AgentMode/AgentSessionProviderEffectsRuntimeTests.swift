@@ -9,6 +9,99 @@ import XCTest
 
 @MainActor
 final class AgentSessionAttachmentRuntimeTests: XCTestCase {
+    func testExactRetentionJoinIgnoresSiblingAndReplacementButWaitsAfterCancellation() async throws {
+        let f = try Fixture()
+        let sibling = try Fixture()
+        sibling.scope.replaceSessions([:])
+        let runtime = f.scope.attachments
+        f.scope.replaceSessions([f.session.tabID: f.session, sibling.session.tabID: sibling.session])
+        runtime.configuration = .canonical { $0 === f.session ? f.location.value : sibling.location.value }
+        let targetGate = TestReleaseFence(name: "exact attachment target")
+        let siblingGate = TestReleaseFence(name: "exact attachment sibling")
+        let targetRoot = f.root.path
+        await AgentSessionDataService.shared.test_setBeforeAttachmentRetentionHook { url in
+            await (url.path.hasPrefix(targetRoot) ? targetGate : siblingGate).enterAndWait()
+        }
+        addTeardownBlock {
+            targetGate.release()
+            siblingGate.release()
+            await runtime.waitForRetention()
+            await AgentSessionDataService.shared.test_setBeforeAttachmentRetentionHook(nil)
+            try? FileManager.default.removeItem(at: f.root)
+            try? FileManager.default.removeItem(at: sibling.root)
+        }
+        for fixture in [f, sibling] {
+            let reservation = runtime.reserveAttachmentsForTurn([fixture.attachment], session: fixture.session)
+            runtime.finalizeAttachmentsForTurn(for: fixture.session, reservationID: reservation, disposition: .deleteFiles)
+        }
+        guard await targetGate.waitUntilEntered(), await siblingGate.waitUntilEntered() else { return }
+        let replacement = AgentTabSession(tabID: f.session.tabID)
+        try replacement.installPersistentSessionBinding(XCTUnwrap(f.session.persistentSessionBindingIdentity))
+        XCTAssertFalse(runtime.hasPendingRetention(for: replacement), "Persisted ID equality is not producer ownership")
+        let replacementJoined = expectation(description: "replacement has no attachment producers")
+        var replacementFinished = false
+        let replacementWaiter = Task {
+            await runtime.waitForRetention(for: replacement)
+            replacementFinished = true
+            replacementJoined.fulfill()
+        }
+        await fulfillment(of: [replacementJoined], timeout: 3)
+        guard replacementFinished else {
+            targetGate.release()
+            siblingGate.release()
+            await replacementWaiter.value
+            return
+        }
+        // A rebind must not hide an already admitted producer from its original object.
+        f.session.installPersistentSessionBinding(.init(tabID: f.session.tabID, sessionID: UUID(), workspaceID: f.workspaceID))
+        XCTAssertTrue(runtime.hasPendingRetention(for: f.session))
+        var joined = false
+        let entered = expectation(description: "exact attachment join entered")
+        let completed = expectation(description: "target attachment joined without sibling")
+        let waiter = Task {
+            entered.fulfill()
+            await runtime.waitForRetention(for: f.session)
+            joined = true
+            completed.fulfill()
+        }
+        waiter.cancel()
+        await fulfillment(of: [entered], timeout: 3)
+        XCTAssertFalse(joined)
+        targetGate.release()
+        await fulfillment(of: [completed], timeout: 3)
+        if !joined { siblingGate.release() }
+        await waiter.value
+        XCTAssertTrue(joined)
+        XCTAssertFalse(runtime.hasPendingRetention(for: f.session))
+        XCTAssertTrue(runtime.hasPendingRetention(for: sibling.session), "Sibling work cannot block the target join")
+        XCTAssertEqual(f.session.items.first?.attachments, [f.attachment], "Rebound publication remains fenced")
+    }
+
+    func testExactHydrationRepairJoinPublishesDirtyPathsBeforeFinalSave() async throws {
+        let f = try Fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let runtime = f.scope.attachments
+        let sessionID = try XCTUnwrap(f.session.activeAgentSessionID)
+        let store = try AgentSessionAttachmentStore(rootURL: XCTUnwrap(f.location.value.retainedRoot))
+        let folder = store.sessionFolderURL(sessionID: sessionID)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let kept = folder.appendingPathComponent("\(f.attachment.id.uuidString).png")
+        try Data("retained".utf8).write(to: kept)
+        try FileManager.default.removeItem(atPath: XCTUnwrap(AgentImageAttachmentAvailabilityResolver.path(for: f.attachment)))
+        f.session.isDirty = false
+        runtime.repairRetainedAttachmentPathsAfterHydration(f.session, sessionID: sessionID)
+        XCTAssertTrue(runtime.hasPendingRetention(for: f.session))
+        let waiter = Task { await runtime.waitForRetention(for: f.session) }
+        waiter.cancel()
+        await waiter.value
+        XCTAssertEqual(f.session.items.first?.attachments.first?.source, .localFile(path: kept.path))
+        XCTAssertEqual(f.session.transcript.turns.first?.request?.attachments.first?.source, .localFile(path: kept.path))
+        XCTAssertTrue(f.session.isDirty, "Producer completion cannot acknowledge the repaired payload's durability")
+        XCTAssertFalse(runtime.hasPendingRetention(for: f.session))
+        f.scope.beginRetirement()
+        XCTAssertFalse(f.scope.releaseWriterClaimsAfterDrain(), "A subsequent acknowledged save is still required")
+    }
+
     func testProviderHooksRetainFilesAndScopeWithoutPresentationUntilDrain() async throws {
         var fixture: Fixture? = try Fixture()
         let f = try XCTUnwrap(fixture)
@@ -122,6 +215,73 @@ final class AgentSessionAttachmentRuntimeTests: XCTestCase {
         }
     }
 
+    func testCanonicalAttachmentReadsFenceOriginalMembershipAndStorageBeforeAndAfterIO() async throws {
+        enum Change: CaseIterable { case none, membership, storage, missing, resources }
+        for validationRead in [2, 3] {
+            for change in Change.allCases {
+                let f = try Fixture()
+                let runtime = f.scope.attachments
+                var workspace = WorkspaceModel(
+                    id: f.workspaceID, dateModified: Date(), name: "Canonical attachments",
+                    repoPaths: [], lastUsed: Date(), composeTabs: []
+                )
+                workspace.customStoragePath = f.root.appendingPathComponent("canonical")
+                var reads = 0
+                var missing = false
+                var resourcesCurrent = true
+                let gate = TestReleaseFence(name: "canonical attachment read \(validationRead) \(change)")
+                addTeardownBlock {
+                    gate.release()
+                    await runtime.waitForRetention()
+                    try? FileManager.default.removeItem(at: f.root)
+                }
+                let configuration = try await AgentSessionStorageInputs.canonicalAttachmentConfiguration(
+                    storage: .init(workspaceID: f.workspaceID, readWorkspace: { id in
+                        XCTAssertEqual(id, f.workspaceID)
+                        reads += 1
+                        if reads == validationRead { await gate.enterAndWait() }
+                        return missing ? nil : workspace
+                    }), workspaceDirectory: f.root, isSuppressed: false,
+                    resourcesAreCurrent: { resourcesCurrent }
+                )
+                runtime.configuration = configuration
+                let location = try XCTUnwrap(configuration.location(f.session))
+                let retained = try AgentSessionAttachmentStore(rootURL: XCTUnwrap(location.retainedRoot))
+                    .sessionFolderURL(sessionID: XCTUnwrap(f.session.activeAgentSessionID))
+                    .appendingPathComponent("\(f.attachment.id.uuidString).png")
+                let reservation = runtime.reserveAttachmentsForTurn([f.attachment], session: f.session)
+                runtime.finalizeAttachmentsForTurn(for: f.session, reservationID: reservation, disposition: .deleteFiles)
+                guard await gate.waitUntilEntered() else { return }
+                // Neither a later configuration nor reacquisition of the same object can vouch
+                // for the original disk operation's publication after its canonical read.
+                runtime.configuration = .canonical { _ in location }
+                switch change {
+                case .none: break
+                case .membership:
+                    f.scope.replaceSessions([:])
+                    f.scope.replaceSessions([f.session.tabID: f.session])
+                case .storage: workspace.customStoragePath = f.root.appendingPathComponent("successor")
+                case .missing: missing = true
+                case .resources: resourcesCurrent = false
+                }
+                let waiter = Task { await runtime.waitForRetention(for: f.session) }
+                waiter.cancel()
+                XCTAssertTrue(runtime.hasPendingRetention(for: f.session))
+                gate.release()
+                await waiter.value
+                let moved = validationRead == 3 || change == .none
+                XCTAssertEqual(FileManager.default.fileExists(atPath: retained.path), moved, "\(validationRead) \(change)")
+                let original = try XCTUnwrap(AgentImageAttachmentAvailabilityResolver.path(for: f.attachment))
+                XCTAssertEqual(FileManager.default.fileExists(atPath: original), !moved)
+                XCTAssertEqual(
+                    f.session.items.first?.attachments.first?.source,
+                    change == .none ? .localFile(path: retained.path) : f.attachment.source
+                )
+                XCTAssertFalse(runtime.hasPendingRetention(for: f.session))
+            }
+        }
+    }
+
     func testReservationCapturesTemporaryDirectoryAndRetainedRoot() async throws {
         let f = try Fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
@@ -231,20 +391,20 @@ final class AgentSessionStreamRuntimeTests: XCTestCase {
         _ = session.setRunningStatus("Thinking", source: .reasoning)
         let deltas = ["First line\nInvest", "igating the ", "parser."]
         for delta in deltas {
-            XCTAssertTrue(viewModel.test_applyClaudeReasoningStatusDelta(delta, session: session))
+            XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(delta, session: session))
         }
         let fullBlock = deltas.joined()
         XCTAssertEqual(session.claudeReasoningStatusBuffer, fullBlock)
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         // The translator can emit the complete multiline thinking block after its chunks.
-        XCTAssertFalse(viewModel.test_applyClaudeReasoningStatusDelta(fullBlock, session: session))
+        XCTAssertFalse(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(fullBlock, session: session))
         XCTAssertEqual(session.runningStatusText, "Investigating the parser.")
 
         let oversizedDelta = String(repeating: "🧠", count: 4000) + "\nLatest "
-        XCTAssertTrue(viewModel.test_applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
+        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta(oversizedDelta, session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
-        XCTAssertTrue(viewModel.test_applyClaudeReasoningStatusDelta("bounded line", session: session))
+        XCTAssertTrue(viewModel.streamRuntime.test_applyClaudeReasoningStatusDelta("bounded line", session: session))
         XCTAssertEqual(session.claudeReasoningStatusBuffer, String((oversizedDelta + "bounded line").suffix(4000)))
         XCTAssertEqual(session.claudeReasoningStatusBuffer.count, 4000)
         XCTAssertEqual(session.runningStatusText, "Latest bounded line")
@@ -1191,6 +1351,86 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
         ))
     }
 
+    func testCardActivityRenewsSharedDeadlineAndTimeoutReturnsPartialDraft() async throws {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = questionSession(in: scope)
+        let runtime = scope.interactions(routeID: 42, approvalStore: ApplyEditsApprovalStore())
+        let command = try questionCommand(in: scope, for: session)
+        let interaction = AgentAskUserInteraction(
+            timeoutSeconds: 0.5,
+            questions: [AgentAskUserQuestion(id: "notes", question: "Notes?", allowsCustom: true)]
+        )
+        let installed = expectation(description: "Question installed")
+        let attachment = observeQuestionInstallation(scope: scope, session: session, installed: installed)
+        let deadline = DomainInteractionBroker.Deadline(
+            deadline: Date().addingTimeInterval(1.3), renewalTimeoutSeconds: interaction.timeoutSeconds
+        )
+        let oldDeadline = try XCTUnwrap(deadline.acceptanceDeadline())
+        let task = Task {
+            try await DomainInteractionPresentationContext.deadlineTaskLocal.withValue(deadline) {
+                try await runtime.askUser(command: command, interaction: interaction)
+            }
+        }
+        addTeardownBlock { @MainActor in
+            task.cancel()
+            _ = await task.result
+        }
+        await fulfillment(of: [installed], timeout: 3)
+        scope.presentation.detach(attachment)
+        XCTAssertTrue(session.askUserDeadline === deadline)
+        XCTAssertTrue(runtime.updateAskUserDraft(
+            command: command, interactionID: interaction.id, questionID: "notes",
+            draft: AgentAskUserDraft(customResponse: "unfinished draft")
+        ))
+        XCTAssertTrue(runtime.noteAskUserCardActivity(command: command, interactionID: interaction.id))
+        let renewed = try XCTUnwrap(deadline.acceptanceDeadline())
+        XCTAssertGreaterThan(renewed, oldDeadline)
+        let anchor = try XCTUnwrap(session.pendingAskUser?.timeoutStartedAt)
+        XCTAssertEqual(anchor.addingTimeInterval(interaction.timeoutSeconds), renewed.addingTimeInterval(-1))
+        let response = try await task.value
+        XCTAssertTrue(response.timedOut)
+        XCTAssertFalse(response.skipped)
+        XCTAssertEqual(response.answersByQuestionID["notes"]?.answers, ["unfinished draft"])
+        XCTAssertNil(session.pendingAskUser)
+        XCTAssertNil(session.askUserDeadline)
+    }
+
+    func testCancelledCardIgnoresLaterActivity() async throws {
+        let scope = AgentSessionRuntimeStore().makeScope()
+        let session = questionSession(in: scope)
+        let runtime = scope.interactions(routeID: 42, approvalStore: ApplyEditsApprovalStore())
+        let command = try questionCommand(in: scope, for: session)
+        let interaction = runtimeQuestion()
+        let installed = expectation(description: "Question installed")
+        let attachment = observeQuestionInstallation(scope: scope, session: session, installed: installed)
+        let deadline = DomainInteractionBroker.Deadline(
+            deadline: Date().addingTimeInterval(interaction.timeoutSeconds + 1),
+            renewalTimeoutSeconds: interaction.timeoutSeconds
+        )
+        let task = Task {
+            try await DomainInteractionPresentationContext.deadlineTaskLocal.withValue(deadline) {
+                try await runtime.askUser(command: command, interaction: interaction)
+            }
+        }
+        addTeardownBlock { @MainActor in
+            task.cancel()
+            _ = await task.result
+        }
+        await fulfillment(of: [installed], timeout: 3)
+        scope.presentation.detach(attachment)
+        let waitID = try XCTUnwrap(runtime.questionWaits[ObjectIdentifier(session)]?.id)
+        XCTAssertTrue(runtime.cancelAskUserInteraction(session: session, interactionID: interaction.id, waitID: waitID))
+        let previous = deadline.acceptanceDeadline()
+        XCTAssertFalse(runtime.noteAskUserCardActivity(command: command, interactionID: interaction.id))
+        XCTAssertEqual(deadline.acceptanceDeadline(), previous)
+        XCTAssertNil(session.pendingAskUser)
+        XCTAssertNil(session.askUserDeadline)
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+    }
+
     func testProviderSwitchDeclineUsesOnlyItsOriginalLifecycleClaim() async throws {
         for drift in ["none", "released", "reacquired", "replacement", "other-scope"] {
             let scope = AgentSessionRuntimeStore().makeScope()
@@ -1594,7 +1834,7 @@ final class AgentSessionInteractionRuntimeTests: XCTestCase {
                 fatalError("Composing terminal hooks must not launch a provider")
             }
         )
-        viewModel?.ensureRunServiceMaterializedForRunStart()
+        _ = viewModel?.runService
         let runtime = try XCTUnwrap(viewModel?.interactionRuntime)
         weak let codex = viewModel?.codexCoordinator
         weak let claude = runtime.claudeCommands
@@ -2644,9 +2884,12 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
     }
 
     func testMissingRecoveryHostCannotStartContextlessClaudeReplacement() async {
+        let scope = AgentSessionRuntimeStore.shared.makeScope()
+        defer { scope.replaceSessions([:]) }
         let session = AgentTabSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
         session.hasLoadedPersistedState = true
-        session.testInstallPersistentSessionBinding(sessionID: UUID())
+        session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
         session.recordRestorationAuthoritative(.persistedPayloadApplied)
         session.selectedAgent = .claudeCode
         session.providerSessionID = "missing-original-session"
@@ -2662,7 +2905,7 @@ final class AgentSessionHandoffRuntimeTests: XCTestCase {
         let runID = UUID()
         session.installRunID(runID)
         let owner = session.beginRunAttempt(source: "test.handoff.missingHost")
-        let result = await coordinator.ensureClaudeNativeSession(session: session, intent: .runAttempt(ownership: owner, runID: runID))
+        let result = await coordinator.test_ensureClaudeNativeSession(session: session, intent: .runAttempt(ownership: owner, runID: runID))
         XCTAssertNotEqual(result, .ready)
         XCTAssertEqual(creations, 1, "No fresh controller without acknowledged recovery preparation")
         let attempts = await controller.startOrResumeExistingSessionIDs

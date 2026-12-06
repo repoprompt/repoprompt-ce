@@ -4,6 +4,7 @@ jsonschema	1.3.0	https://github.com/loopwork-ai/JSONSchema.git	jsonschema/
 keyboardshortcuts	2.3.0	https://github.com/sindresorhus/KeyboardShortcuts.git	keyboardshortcuts/
 networkimage	6.0.1	https://github.com/gonzalezreal/NetworkImage	networkimage/
 ontology	0.6.0	https://github.com/loopwork-ai/ontology.git	ontology/
+repoprompt-remote	d34e2f500890ede9e5447675aac176f402f50f8d	https://github.com/repoprompt/repoprompt-remote.git	repoprompt-remote/
 sentry-cocoa	9.17.1	https://github.com/getsentry/sentry-cocoa	sentry-cocoa/
 swift-algorithms	1.2.1	https://github.com/apple/swift-algorithms.git	swift-algorithms/
 swift-asn1	1.7.0	https://github.com/apple/swift-asn1.git	swift-asn1/
@@ -25,7 +26,7 @@ swift-nio-http2	1.43.0	https://github.com/apple/swift-nio-http2.git	swift-nio-ht
 swift-nio-ssl	2.37.0	https://github.com/apple/swift-nio-ssl.git	swift-nio-ssl/
 swift-nio-transport-services	1.28.0	https://github.com/apple/swift-nio-transport-services.git	swift-nio-transport-services/
 swift-numerics	1.1.1	https://github.com/apple/swift-numerics.git	swift-numerics/
-swift-sdk	5716de85a976a8f70dedc9cb000e50aaa0d8cc5b	https://github.com/repoprompt/swift-sdk.git	swift-sdk/
+swift-sdk	1b8ca21c560e7678023e524d9a666220e7d7194c	https://github.com/repoprompt/swift-sdk.git	swift-sdk/
 swift-service-context	1.3.0	https://github.com/apple/swift-service-context.git	swift-service-context/
 swift-service-lifecycle	2.8.0	https://github.com/swift-server/swift-service-lifecycle.git	swift-service-lifecycle/
 swift-system	1.6.4	https://github.com/apple/swift-system.git	swift-system/

@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -10,6 +11,202 @@ import XCTest
 #if DEBUG
     @MainActor
     final class ContextBuilderMultiRootDiscoveryTests: XCTestCase {
+        func testCapturedAccountingMatchesPhysicalSelectionAcrossCopyPresets() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(readmeContent: "prefix\nselected line of text\nsuffix") { driver in
+                let store = driver.files.workspaceFileContextStore
+                let context = try await driver.resolve()
+                let roots = await store.rootRefs(scope: context.lookupContext.rootScope)
+                let root = try XCTUnwrap(roots.first)
+                let content = root.standardizedFullPath + "/README.md"
+                let selection = StoredSelection(selectedPaths: [content], slices: [content: [.init(start: 2, end: 2)]], codemapAutoEnabled: false)
+                var snapshot = context.frozenTabContext
+                snapshot.selection = selection
+                let vm = driver.window.promptManager
+                let includes: Set = ["selection", "tokens", "files"]
+                var withoutMaps = BuiltInCopyPresets.standard
+                withoutMaps.codeMapUsage = CodeMapUsage.none
+                for preset in [BuiltInCopyPresets.standard, BuiltInCopyPresets.diffFollowUp, withoutMaps] {
+                    let config = vm.resolvePromptContext(preset, custom: .init())
+                    let capture = CapturedSelectionContext(codeMapsGloballyDisabled: vm.codeMapsGloballyDisabled, config: config, metaText: "", missingMeta: false, duplicatePrompt: vm.duplicateUserInstructionsAtTop, onlyIncludeSelectedRoots: true)
+                    let host = try await capture.render(selection: selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext, reviewGitContext: context.reviewGitContext, include: includes, display: .relative)
+                    func physical() async throws -> ToolResultDTOs.PromptContextDTO {
+                        try await driver.window.mcpServer.buildTabWorkspaceContext(context: snapshot, include: includes, display: .relative, copyPresetOverride: preset)
+                    }
+                    _ = try await physical()
+                    for task in driver.window.mcpServer.mcpVirtualTokenRefreshTasksByTabID[driver.tabID]?.values.map(\.self) ?? [] {
+                        await task.value
+                    }
+                    let window = try await physical()
+                    let rows = try XCTUnwrap(host.selection?.files)
+                    XCTAssertEqual(rows.map(\.tokens), window.selection?.files.map(\.tokens))
+                    XCTAssertEqual(rows.map(\.renderMode), ["slice"])
+                    XCTAssertEqual(host.selection?.totalTokens, window.selection?.totalTokens)
+                    XCTAssertEqual(host.tokenStats?.files, window.tokenStats?.files)
+                    XCTAssertEqual(host.userTokenStats?.files, window.userTokenStats?.files)
+                    XCTAssertEqual(host.selection?.copyPresetProjection, window.selection?.copyPresetProjection)
+                }
+            }
+        }
+
+        func testCapturedCompleteDiffAccountsForTheSelectedRepository() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let store = driver.files.workspaceFileContextStore
+                let unselected = try await driver.resolve()
+                let roots = await store.rootRefs(scope: unselected.lookupContext.rootScope)
+                XCTAssertEqual(roots.count, 2)
+                XCTAssertNil(unselected.reviewGitContext.completeDiffRootPath)
+                let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
+                for root in roots {
+                    let url = URL(fileURLWithPath: root.standardizedFullPath, isDirectory: true)
+                    try git.initializeRepository(at: url)
+                    try git.stage("README.md", at: url)
+                    try git.commit("Initial capture fixture", at: url)
+                }
+                let selectedRoot = try XCTUnwrap(roots.last)
+                let selectedRootURL = URL(fileURLWithPath: selectedRoot.standardizedFullPath, isDirectory: true)
+                try git.write("selected checkout changes\n", to: "README.md", at: selectedRootURL)
+                var snapshot = unselected.frozenTabContext
+                snapshot.selection = StoredSelection(selectedPaths: [selectedRootURL.appendingPathComponent("README.md").path])
+                let context = try await ContextBuilderWorkspaceContext.resolved(
+                    snapshot: snapshot, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
+                    bindings: [], workspaceRepoPaths: driver.fixture.workspace.repoPaths, workspaceDirectoryPath: driver.fixture.base.path,
+                    lookupContext: unselected.lookupContext, store: store
+                )
+                XCTAssertNotNil(context.reviewTargetResolution.availableTarget)
+                let vm = driver.window.promptManager
+                var config = vm.resolvePromptContext(BuiltInCopyPresets.standard, custom: .init())
+                config.gitInclusion = .complete
+                let capture = CapturedSelectionContext(codeMapsGloballyDisabled: true, config: config, metaText: "", missingMeta: false, duplicatePrompt: false, onlyIncludeSelectedRoots: true)
+                let result = try await capture.render(
+                    selection: snapshot.selection, prompt: snapshot.promptText, tabID: driver.tabID, files: store, lookup: context.lookupContext,
+                    reviewGitContext: context.reviewGitContext, include: ["tokens"], display: .relative
+                )
+                let diff = await OraclePromptPackaging.resolveCompleteGitDiff(rootPath: selectedRootURL.path, compareIntent: .uncommittedHEAD)
+                let expected = try XCTUnwrap(diff)
+                XCTAssertTrue(expected.contains("+selected checkout changes"))
+                XCTAssertEqual(result.tokenStats?.git, TokenCalculationService.estimateTokens(for: expected))
+
+                let alias = driver.fixture.base.appendingPathComponent("checkout-alias", isDirectory: true)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: selectedRootURL)
+                let soleRootScope = WorkspaceLookupContext(rootScope: .validatedSessionBoundWorkspace(canonicalRoots: [selectedRoot], physicalRoots: []), bindingProjection: nil)
+                let deferred = try await ContextBuilderWorkspaceContext.resolved(
+                    snapshot: unselected.frozenTabContext, workspaceID: driver.fixture.workspace.id, parentAgentSessionID: unselected.parentAgentSessionID,
+                    bindings: [], workspaceRepoPaths: [alias.path], workspaceDirectoryPath: driver.fixture.base.path,
+                    lookupContext: soleRootScope, store: store
+                )
+                guard case let .deferred(authority) = deferred.reviewTargetResolution else { return XCTFail("Empty selection should defer review checkout election") }
+                XCTAssertEqual(authority.reviewGitContext, deferred.reviewGitContext)
+                XCTAssertEqual(deferred.reviewGitContext.completeDiffRootPath, selectedRootURL.resolvingSymlinksInPath().standardizedFileURL.path)
+
+                let subfolder = selectedRootURL.appendingPathComponent("docs", isDirectory: true)
+                try git.initializeRepository(at: subfolder)
+                try git.write("nested checkout\n", to: "README.md", at: subfolder)
+                try git.stage("README.md", at: subfolder)
+                try git.commit("Initial nested checkout", at: subfolder)
+                let frozenSubfolder = subfolder.resolvingSymlinksInPath().standardizedFileURL
+                let cachedRepository = await VCSService.shared.resolveRepo(from: frozenSubfolder)
+                XCTAssertEqual(cachedRepository?.rootURL.resolvingSymlinksInPath().standardizedFileURL.path, frozenSubfolder.path)
+                try FileManager.default.moveItem(at: subfolder.appendingPathComponent(".git"), to: git.sandbox.appendingPathComponent("retired-metadata"))
+                let completeParentDiff = await OraclePromptPackaging.resolveCompleteGitDiff(
+                    rootPath: frozenSubfolder.path, compareIntent: .uncommittedHEAD, requiresExactRoot: true
+                )
+                XCTAssertEqual(completeParentDiff, PromptContextGitDiffPolicy.unavailableCompleteGitDiffMessage)
+            }
+        }
+
+        func testCodemapViewFiltersRowsSlicesAndTotalsOnMixedSelection() {
+            let rows = ["slice", "full", "codemap"].enumerated().map { index, mode in
+                ToolResultDTOs.SelectedFileInfo(path: mode, tokens: index + 1, renderMode: mode, ranges: nil, isAuto: false, codemapOrigin: nil, copyPreset: nil)
+            }
+            let reply = ToolResultDTOs.SelectionReply(files: rows, totalTokens: 6, status: "ok", blocks: ["body"], fileSlices: [.init(path: "slice", ranges: [])], tokenStats: .init(total: 16, files: 6))
+            let filtered = reply.filtered(view: "codemaps")
+            XCTAssertEqual(filtered.files, [rows[2]])
+            XCTAssertEqual(filtered.totalTokens, 3)
+            XCTAssertEqual(filtered.summary?.codemapCount, 1)
+            XCTAssertEqual(filtered.fileSlices, [])
+            XCTAssertNil(filtered.blocks)
+            XCTAssertEqual(filtered.tokenStats, reply.tokenStats)
+        }
+
+        func testContextOnlyDiscoveryWaitsForInitialDevinAvailability() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
+                let workspaceID = driver.fixture.workspace.id
+                GlobalSettingsStore.shared.setWorkspaceAgentModelsProfile(
+                    workspaceID: workspaceID,
+                    profile: .init(contextBuilderAgentRaw: AgentProviderKind.devin.rawValue)
+                )
+                let context = try await driver.resolve()
+                let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+                var devinInstalled = false
+                let apiSettings = APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keyManager),
+                    keyManager: keyManager,
+                    loadStoredDataOnInit: false,
+                    antigravityRuntimeInstalledProvider: { false },
+                    devinRuntimeInstalledProvider: { devinInstalled }
+                )
+                let promptManager = driver.window.promptManager
+                let previousAPISettings = try XCTUnwrap(promptManager.apiSettingsViewModel)
+                promptManager.setAPISettingsViewModel(apiSettings)
+                defer {
+                    promptManager.setAPISettingsViewModel(previousAPISettings)
+                    apiSettings.prepareForWindowClose()
+                }
+                driver.vm.installRunTestHooks(nil)
+                apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [])
+                XCTAssertFalse(apiSettings.isCLIAvailabilityInitialized)
+                devinInstalled = true
+
+                let authority = try await driver.authority(context)
+                XCTAssertEqual(authority.agentKind, .devin)
+                XCTAssertNil(authority.configuration.generatedResponseAuthority.execution)
+            }
+        }
+
+        func testMissingOracleRejectsPlanBeforeDiscoveryAndOffersContextOnlyFallback() async throws {
+            try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
+                let settings = GlobalSettingsStore.shared
+                let previousExposure = settings.mcpShowModelPresets()
+                settings.setMCPShowModelPresets(false, commit: false)
+                defer { settings.setMCPShowModelPresets(previousExposure, commit: false) }
+
+                settings.setWorkspaceAgentModelsProfile(workspaceID: driver.fixture.workspace.id, profile: .init(
+                    contextBuilderAgentRaw: AgentProviderKind.claudeCode.rawValue
+                ))
+                XCTAssertNil(settings.effectiveAgentModelsProfile(workspaceID: driver.fixture.workspace.id).planningModelRaw)
+                let context = try await driver.resolve()
+                let parent = try await driver.connectInvokingAgent(context)
+                let rejected = try await driver.fixture.perform("missing Oracle rejection") {
+                    try await driver.invoke(using: parent, responseType: "plan")
+                }
+                let error = ContextBuilderMultiRootDiscoveryDriver.text(rejected)
+                XCTAssertEqual(rejected.isError, true, error)
+                XCTAssertTrue(error.contains("[-32602] Invalid params:"), error)
+                XCTAssertTrue(error.contains("omit response_type, oracle_preset, and export_response"), error)
+                XCTAssertEqual(driver.constructed, 0, "Oracle admission must fail before discovery starts")
+
+                driver.streamBody = { runID in
+                    let child = try await driver.connectChild(runID: runID)
+                    try await driver.discover(using: child, loadUnrelatedRoot: false)
+                }
+                let contextOnly = try await driver.fixture.perform("context-only fallback") {
+                    try await parent.client.callTool(name: "context_builder", arguments: [
+                        "instructions": .string("Collect context for the plan"), "_rawJSON": .bool(true)
+                    ])
+                }
+                XCTAssertNotEqual(contextOnly.isError, true, ContextBuilderMultiRootDiscoveryDriver.text(contextOnly))
+                XCTAssertEqual(driver.constructed, 1)
+                let committed = try XCTUnwrap(driver.committed)
+                try await driver.assertReleased(runID: committed.nestedRunID)
+            }
+        }
+
+        func testAgentModePromptQualifiesContextBuilderOracleResponses() {
+            let prompt = SystemPromptService.agentModePrompt()
+            XCTAssertTrue(prompt.contains("require a configured Oracle model or an exposed compatible Model Preset"))
+            XCTAssertTrue(prompt.contains("If Oracle is unavailable, gather context with `context_builder` without a `response_type`"))
+        }
+
         func testActualContextBuilderReviewPackagesSiblingRootsOrReturnsLocalizedOwnershipRefusal() async throws {
             for isGit in [true, false] {
                 try await ContextBuilderMultiRootDiscoveryDriver.withDriver(routedRuntime: true) { driver in
@@ -145,7 +342,7 @@ import XCTest
                 ))
                 driver.streamBody = { runID in
                     let connection = try await driver.connectChild(runID: runID)
-                    let binding = driver.window.mcpServer.connectionBindingSnapshot(forConnection: connection.connectionID)
+                    let binding = driver.window.mcpServer.connectionBindingSnapshot(route: driver.window.mcpServer.routeResources, forConnection: connection.connectionID)
                     XCTAssertEqual(binding.runID, runID)
                     XCTAssertEqual(binding.workspaceID, driver.fixture.workspace.id)
                     try await driver.discover(using: connection)
@@ -2103,7 +2300,7 @@ import XCTest
             discovery: BoundDiscovery,
             runID: UUID
         ) throws {
-            let binding = driver.window.mcpServer.connectionBindingSnapshot(forConnection: child.connectionID)
+            let binding = driver.window.mcpServer.connectionBindingSnapshot(route: driver.window.mcpServer.routeResources, forConnection: child.connectionID)
             XCTAssertEqual(binding.runID, runID)
             XCTAssertEqual(binding.workspaceID, driver.fixture.workspace.id)
             let snapshot = try driver.promotedSnapshot(for: child)

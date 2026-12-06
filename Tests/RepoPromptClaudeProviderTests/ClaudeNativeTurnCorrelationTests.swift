@@ -13,9 +13,17 @@ private struct OwnerResolver: ClaudeCodeLaunchEnvironmentResolving {
     }
 }
 
+private struct OwnerLaunchLease: ClaudeNativeConfigLease {
+    let url: URL
+    func release() {
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 private struct OwnerHost: ClaudeNativeSessionHosting {
     var routeWitness = false
     var approvedToolName: String?
+    var launchLease: OwnerLaunchLease?
 
     func repoPromptPermissionMatch(toolName: String, requestPayload _: [String: Any]) -> ClaudeNativePermissionMatch? {
         guard toolName == approvedToolName else { return nil }
@@ -59,7 +67,7 @@ private struct OwnerHost: ClaudeNativeSessionHosting {
     }
 
     func expectedAgentClientName(for _: ClaudeCodeRuntimeVariant) -> String? {
-        nil
+        launchLease == nil ? nil : "originating-claude-process"
     }
 
     func isRawEventFileLoggingEnabled() -> Bool {
@@ -86,29 +94,32 @@ private struct OwnerHost: ClaudeNativeSessionHosting {
         }
     #endif
     func isMCPServerRunning() async -> Bool {
-        false
+        launchLease != nil
     }
 
     func prepareMCPLaunchConfig() async throws -> any ClaudeNativeConfigLease {
-        throw NSError(domain: "owner fixture", code: 1)
+        guard let launchLease else { throw NSError(domain: "owner fixture", code: 1) }
+        return launchLease
     }
 
     func registerExpectedAgentPID(_: pid_t, clientName _: String, runID _: UUID) async {}
     func clearExpectedAgentPID(_: pid_t, clientName _: String, runID _: UUID) async {}
 }
 
-private func ownerConfig() -> ClaudeCodeAgentConfig {
+private func ownerConfig(
+    command: String = "/usr/bin/false", toolContext: AgentCLIToolContext = .discoverRun, permissionMode: String = "default"
+) -> ClaudeCodeAgentConfig {
     ClaudeCodeAgentConfig(
-        commandName: "/usr/bin/false",
+        commandName: command,
         additionalPathHints: [],
         modelString: nil,
         runtimeVariant: .standard,
         enableDebugLogging: false,
         sdkConnectTimeoutSeconds: 10,
         sdkRelaunchMaxAttempts: 1,
-        permissionMode: "bypassPermissions",
+        permissionMode: permissionMode,
         allowNativeBashTool: false,
-        toolContext: .discoverRun,
+        toolContext: toolContext,
         disallowedBuiltInTools: [],
         mcpStrictMode: true,
         toolSearchEnabled: false,
@@ -117,6 +128,97 @@ private func ownerConfig() -> ClaudeCodeAgentConfig {
 }
 
 final class ClaudeNativeTurnCorrelationTests: XCTestCase {
+    func testShutdownJoinsOriginatingPIDRegistrationAndActualProcessExit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = root.appendingPathComponent("claude-fixture")
+        try "#!/bin/sh\nwhile IFS= read -r line; do :; done\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let config = root.appendingPathComponent("mcp.json")
+        try "{}".write(to: config, atomically: true, encoding: .utf8)
+        let controller = ClaudeNativeProcessSessionController(
+            host: OwnerHost(launchLease: .init(url: config)), runID: UUID(), tabID: UUID(), windowID: 1,
+            workspacePath: root.path, config: ownerConfig(command: executable.path, toolContext: .agentRun),
+            environmentResolver: OwnerResolver()
+        )
+        let registrationGate = AsyncStream<Void>.makeStream()
+        let cleanupGate = AsyncStream<Void>.makeStream()
+        defer {
+            registrationGate.continuation.finish()
+            cleanupGate.continuation.finish()
+        }
+        let registered = expectation(description: "original PID registration entered")
+        let clearing = expectation(description: "original PID cleanup entered")
+        let journal = OwnerWrittenLines()
+        let returned = OwnerWrittenLines()
+        let registrar = ClaudeNativeProcessSessionController.ExpectedAgentPIDRegistrar(
+            register: { pid, _, _ in
+                journal.append(Data(String(pid).utf8))
+                registered.fulfill()
+                for await _ in registrationGate.stream {}
+                journal.append(Data("registered".utf8))
+            },
+            clear: { pid, _, _ in
+                XCTAssertEqual(journal.count, 2, "PID cleanup must join the original registration producer")
+                XCTAssertEqual(kill(pid, 0), -1, "Shutdown must positively reap the original process before PID cleanup")
+                XCTAssertEqual(errno, ESRCH)
+                clearing.fulfill()
+                for await _ in cleanupGate.stream {}
+                journal.append(Data("cleared".utf8))
+            }
+        )
+        let start = Task {
+            await ProviderProcessLaunchPolicy.$allowsLaunchForTesting.withValue(true) {
+                do {
+                    _ = try await controller.startOrResume(
+                        existingSessionID: nil,
+                        model: nil,
+                        effortLevel: nil,
+                        systemPromptOverride: nil,
+                        expectedAgentPIDRegistrar: registrar
+                    )
+                    XCTFail("A retired startup cannot initialize")
+                } catch {}
+            }
+        }
+        addTeardownBlock {
+            registrationGate.continuation.finish()
+            cleanupGate.continuation.finish()
+            start.cancel()
+            await controller.shutdown()
+            await start.value
+        }
+        await fulfillment(of: [registered], timeout: 10)
+        let pid = try XCTUnwrap(journal.line(at: 0).flatMap { String(data: $0, encoding: .utf8) }.flatMap(Int32.init))
+        let shutdown = Task {
+            await controller.shutdown()
+            returned.append(Data())
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while kill(pid, 0) == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+        XCTAssertEqual(journal.count, 1, "Retirement cannot skip the held registration")
+        XCTAssertEqual(returned.count, 0)
+        registrationGate.continuation.finish()
+        await fulfillment(of: [clearing], timeout: 10)
+        let repeated = Task {
+            await controller.shutdown()
+            XCTAssertEqual(journal.count, 3, "Even a cancelled waiter must join actual PID cleanup")
+        }
+        repeated.cancel()
+        cleanupGate.continuation.finish()
+        await repeated.value
+        await shutdown.value
+        await start.value
+        await controller.shutdown()
+        XCTAssertEqual(journal.count, 3, "Repeated teardown must not replay registration cleanup")
+        XCTAssertEqual(returned.count, 1)
+    }
+
     func testInjectedHostRoutesLaunchAndModelPoliciesWithoutApp() async throws {
         let controller = ClaudeNativeProcessSessionController(
             host: OwnerHost(routeWitness: true), runID: UUID(), tabID: UUID(), windowID: 1,
@@ -131,6 +233,231 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         let suppressed = await controller.shouldSuppressUserFacingStreamResult(AIStreamResult(type: "error", text: "host-abort"))
         XCTAssertTrue(suppressed)
         await controller.shutdown()
+    }
+
+    func testFullAccessAnswersToolPermissionOnlyAfterHostAdmission() async throws {
+        let controller = ClaudeNativeProcessSessionController(
+            host: OwnerHost(), runID: UUID(), tabID: UUID(), windowID: 1,
+            workspacePath: nil, config: ownerConfig(permissionMode: "bypassPermissions"), environmentResolver: OwnerResolver()
+        )
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "full-access", tool: "Bash"), to: controller)
+        let request = try await nextApproval(controller)
+        XCTAssertEqual(writes.count, 0)
+        let receipt = request.requestID.displayValue
+        let refused = await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { _ in .stale })
+        XCTAssertTrue(refused, "An unowned receipt must not surface as a manual prompt")
+        XCTAssertEqual(writes.count, 0, "An unowned receipt must not be answered")
+        let stopped = await Task {
+            await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return .automatic
+            })
+        }.value
+        XCTAssertTrue(stopped)
+        XCTAssertEqual(writes.count, 0, "Stop must block a write even if ownership has not been detached")
+        let admitted = await controller.autoApproveAdmittedPermissionRequest(id: receipt, admission: { _ in .automatic })
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(writes.count, 1)
+        await controller.shutdown()
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        XCTAssertEqual((envelope["response"] as? [String: Any])?["behavior"] as? String, "allow")
+    }
+
+    func testExplicitSessionApprovalMatchesOnlyThatToolAndController() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "first", tool: "Bash"), to: controller)
+        let first = try await nextApproval(controller)
+        await controller.respondToPermissionRequest(id: first.requestID.displayValue, decision: .accept)
+        try await feed(permissionFrame(id: "second", tool: "Bash", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
+        let second = try await nextApproval(controller)
+        XCTAssertEqual(second.sessionApprovalScope, .toolSession)
+        let oneTimeDidNotPersist = await controller.autoApproveAdmittedPermissionRequest(
+            id: second.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(oneTimeDidNotPersist)
+        XCTAssertEqual(writes.count, 1)
+        await controller.respondToPermissionRequest(id: second.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true)
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        XCTAssertNil(response["updatedPermissions"], "A local grant must not forward provider persistence suggestions")
+        try await feed(permissionFrame(id: "third", tool: "Bash"), to: controller)
+        let third = try await nextApproval(controller)
+        XCTAssertEqual(writes.count, 2, "A remembered grant must wait for host admission")
+        let admitted = await controller.autoApproveAdmittedPermissionRequest(
+            id: third.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertTrue(admitted)
+        XCTAssertEqual(writes.count, 3)
+        try await feed(permissionFrame(id: "other", tool: "Write"), to: controller)
+        let other = try await nextApproval(controller, expectedCancellations: [third.requestID.displayValue])
+        let otherWasApproved = await controller.autoApproveAdmittedPermissionRequest(
+            id: other.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(otherWasApproved)
+        XCTAssertEqual(writes.count, 3)
+        await controller.shutdown()
+
+        let replacement = await self.controller()
+        let replacementWrites = OwnerWrittenLines()
+        await replacement.test_installConfigurationTransport(write: { replacementWrites.append($0) })
+        addTeardownBlock { await replacement.shutdown() }
+        try await feed(initFrame, to: replacement)
+        try await feed(permissionFrame(id: "replacement", tool: "Bash"), to: replacement)
+        let replacementRequest = try await nextApproval(replacement)
+        let replacementWasApproved = await replacement.autoApproveAdmittedPermissionRequest(
+            id: replacementRequest.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(replacementWasApproved)
+        XCTAssertEqual(replacementWrites.count, 0)
+    }
+
+    func testNativeSessionAndAmendmentDecisionsReplyOnceWithoutProviderPermissionUpdates() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        let decisions: [AgentApprovalDecision] = [.acceptForSession, .acceptWithExecpolicyAmendment(#"["echo","fixture"]"#)]
+        for (index, decision) in decisions.enumerated() {
+            let id = "synthetic-allow-\(index)"
+            try await feed(permissionFrame(id: id, tool: "Read", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
+            let request = try await nextApproval(controller)
+            let alreadyAllowed = await controller.autoApproveAdmittedPermissionRequest(
+                id: request.requestID.displayValue, admission: { _ in .automatic }
+            )
+            XCTAssertFalse(alreadyAllowed, "The prior non-card response did not remember the tool")
+            await controller.respondToPermissionRequest(id: request.requestID.displayValue, decision: decision)
+            XCTAssertEqual(writes.count, index + 1)
+            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: index))) as? [String: Any])
+            let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+            XCTAssertEqual(envelope["request_id"] as? String, id)
+            let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+            XCTAssertEqual(response["behavior"] as? String, "allow")
+            XCTAssertEqual((response["updatedInput"] as? [String: Any])?["command"] as? String, "echo fixture")
+            XCTAssertNil(response["updatedPermissions"])
+        }
+    }
+
+    func testSafeDefaultsRevokesRememberedGrantAndFencesOldCard() async throws {
+        let controller = await controller()
+        let writes = OwnerWrittenLines()
+        await controller.test_installConfigurationTransport(write: { writes.append($0) })
+        addTeardownBlock { await controller.shutdown() }
+        try await feed(initFrame, to: controller)
+        try await feed(permissionFrame(id: "explicit", tool: "Read"), to: controller)
+        let explicit = try await nextApproval(controller)
+        await controller.respondToPermissionRequest(
+            id: explicit.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        )
+        try await feed(permissionFrame(id: "old-card", tool: "Read", suggestions: [["type": "addRules", "destination": "userSettings"]]), to: controller)
+        let oldCard = try await nextApproval(controller)
+
+        let safe = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "default", allowsSessionToolGrants: false)))
+        let allowedWhileChanging = await controller.autoApproveAdmittedPermissionRequest(
+            id: oldCard.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(allowedWhileChanging)
+        XCTAssertEqual(writes.count, 1)
+        let safeApplied = await controller.applyStagedPermissionPolicy(revision: safe)
+        XCTAssertTrue(safeApplied)
+        await controller.respondToPermissionRequest(
+            id: oldCard.requestID.displayValue, decision: .acceptForSession, rememberExplicitSessionApproval: true
+        )
+        let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+        let envelope = try XCTUnwrap(frame["response"] as? [String: Any])
+        let response = try XCTUnwrap(envelope["response"] as? [String: Any])
+        XCTAssertEqual(response["behavior"] as? String, "allow")
+        XCTAssertNil(response["updatedPermissions"])
+
+        try await feed(permissionFrame(id: "safe-card", tool: "Read"), to: controller)
+        let safeCard = try await nextApproval(controller)
+        XCTAssertEqual(safeCard.sessionApprovalScope, .oneTime)
+        let safeAuto = await controller.autoApproveAdmittedPermissionRequest(
+            id: safeCard.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(safeAuto)
+        let configured = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "default", allowsSessionToolGrants: true)))
+        let configuredApplied = await controller.applyStagedPermissionPolicy(revision: configured)
+        XCTAssertTrue(configuredApplied)
+        let oldToolGrantSurvived = await controller.autoApproveAdmittedPermissionRequest(
+            id: safeCard.requestID.displayValue, admission: { _ in .automatic }
+        )
+        XCTAssertFalse(oldToolGrantSurvived)
+        XCTAssertEqual(writes.count, 2)
+    }
+
+    func testLivePermissionDowngradeRequiresItsNativeAcknowledgment() async throws {
+        for accepted in [true, false] {
+            let controller = ClaudeNativeProcessSessionController(
+                host: OwnerHost(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePath: nil, config: ownerConfig(permissionMode: "bypassPermissions"), environmentResolver: OwnerResolver()
+            )
+            let writes = OwnerWrittenLines()
+            let modeSent = expectation(description: "Live permission mode request written")
+            await controller.test_installConfigurationTransport(controlRequest: nil, write: { data in
+                writes.append(data)
+                if writes.count == 1 { modeSent.fulfill() }
+            })
+            addTeardownBlock { await controller.shutdown() }
+            try await feed(initFrame, to: controller)
+            try await feed(permissionFrame(id: "restricted", tool: "Read"), to: controller)
+            let request = try await nextApproval(controller)
+            let receipt = request.requestID.displayValue
+
+            let revision = try XCTUnwrap(controller.stagePermissionPolicy(.init(mode: "default", allowsSessionToolGrants: true)))
+            let change = Task { await controller.applyStagedPermissionPolicy(revision: revision) }
+            await fulfillment(of: [modeSent], timeout: 2)
+            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 0))) as? [String: Any])
+            let command = try XCTUnwrap(frame["request"] as? [String: Any])
+            XCTAssertEqual(frame["type"] as? String, "control_request")
+            XCTAssertEqual(command["subtype"] as? String, "set_permission_mode")
+            XCTAssertEqual(command["mode"] as? String, "default")
+            try await feed([
+                "type": "control_response",
+                "response": ["request_id": "unrelated-control", "subtype": "error", "error": "Unrelated fixture request"]
+            ], to: controller)
+            let deniedBeforeAck = await controller.autoApproveAdmittedPermissionRequest(
+                id: receipt, admission: { _ in .automatic }
+            )
+            XCTAssertFalse(deniedBeforeAck)
+            XCTAssertEqual(writes.count, 1)
+            let requestID = try XCTUnwrap(frame["request_id"] as? String)
+            var ack: [String: Any] = ["request_id": requestID, "subtype": accepted ? "success" : "error"]
+            if !accepted { ack["error"] = "Fixture rejected permission change" }
+            try await feed(["type": "control_response", "response": ack], to: controller)
+            let applied = await change.value
+            XCTAssertEqual(applied, accepted)
+            if accepted {
+                let deniedAfterAck = await controller.autoApproveAdmittedPermissionRequest(
+                    id: receipt, admission: { _ in .automatic }
+                )
+                XCTAssertFalse(deniedAfterAck, "Full Access no longer authorizes new writes")
+                XCTAssertEqual(writes.count, 1)
+            } else {
+                let denial = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(writes.line(at: 1))) as? [String: Any])
+                let envelope = try XCTUnwrap(denial["response"] as? [String: Any])
+                XCTAssertEqual(envelope["request_id"] as? String, "restricted")
+                XCTAssertEqual((envelope["response"] as? [String: Any])?["behavior"] as? String, "deny")
+                await controller.respondToPermissionRequest(id: receipt, decision: .accept)
+                XCTAssertEqual(writes.count, 2, "The retired request cannot be accepted")
+            }
+        }
+    }
+
+    private func permissionFrame(id: String, tool: String, suggestions: [[String: String]]? = nil) -> [String: Any] {
+        var request: [String: Any] = ["subtype": "can_use_tool", "tool_name": tool, "input": ["command": "echo fixture"]]
+        request["permission_suggestions"] = suggestions
+        return ["type": "control_request", "request_id": id, "request": request]
     }
 
     func testCancelledPermissionReceiptCannotAnswerReusedNativeID() async throws {
@@ -407,6 +734,123 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
     private func feed(_ payload: [String: Any], to controller: ClaudeNativeProcessSessionController) async throws {
         let data = try JSONSerialization.data(withJSONObject: payload)
         await controller.test_receiveConfigurationResponseLine(data)
+    }
+
+    func testObservedUnkeyedLocalCompactResultAnswersOnlyItsExactIdleCommand() async throws {
+        let controller = await controller()
+        let conversation = "application-proof-session"
+        try await feed(initFrame.merging(["claude_code_version": "2.1.330", "session_id": conversation]) { _, new in new }, to: controller)
+        do {
+            _ = try await controller.compactContext(expectedConversationID: "other")
+            XCTFail("The atomic write must refuse a different conversation")
+        } catch {}
+        let command = try await controller.compactContext(expectedConversationID: conversation)
+        try await feed([
+            "type": "system", "subtype": "compact_boundary", "session_id": conversation,
+            "compact_metadata": ["trigger": "manual", "pre_tokens": 979_016, "post_tokens": 12329]
+        ], to: controller)
+        try await feed(result(text: "").merging([
+            "session_id": conversation, "local_command": "compact", "queued_turn_count": 0, "is_error": false
+        ]) { _, new in new }, to: controller)
+        let events = await finish(controller)
+        let terminals = completions(events)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.0, [command])
+        XCTAssertEqual(terminals.first?.1, .completed)
+        let evidence = events.compactMap { event in
+            if case let .stream(result) = event { return result.claudeCompactEvidence }
+            return nil
+        }
+        XCTAssertEqual(evidence.map(\.turnID), [command])
+        XCTAssertEqual(evidence.map(\.postTokens), [12329])
+    }
+
+    func testCompactReceiptRejectsMissingOrUnrelatedBoundaryAndTerminal() {
+        let conversation = "fixture-conversation"
+        let turn = UUID()
+        let valid: [String: Any] = ["trigger": "manual", "pre_tokens": 979_016, "post_tokens": 12329]
+        var boundary: [String: Any] = ["type": "system", "subtype": "compact_boundary", "session_id": conversation]
+        var terminal = result(text: "")
+        terminal["session_id"] = conversation
+        terminal["local_command"] = "compact"
+        terminal["queued_turn_count"] = 0
+        terminal["is_error"] = false
+        for metadata in [
+            ["trigger": "manual", "pre_tokens": 979_016],
+            valid.merging(["post_tokens": true]) { _, new in new },
+            valid.merging(["post_tokens": 979_016]) { _, new in new },
+            valid.merging(["trigger": "auto"]) { _, new in new }
+        ] {
+            var receipt = ClaudeNativeCompactReceipt(conversationID: conversation, turnID: turn)
+            boundary["compact_metadata"] = metadata
+            receipt.observeBoundary(boundary)
+            XCTAssertNil(receipt.finish(terminal, answeredIDs: [turn], isKeyed: true, currentConversation: conversation))
+        }
+        var receipt = ClaudeNativeCompactReceipt(conversationID: conversation, turnID: turn)
+        boundary["compact_metadata"] = valid
+        receipt.observeBoundary(boundary)
+        XCTAssertNil(receipt.finish(terminal, answeredIDs: [UUID()], isKeyed: true, currentConversation: conversation))
+        XCTAssertNil(receipt.finish(terminal, answeredIDs: [turn], isKeyed: true, currentConversation: "replacement"))
+        XCTAssertNil(receipt.finish(terminal.merging(["is_error": true]) { _, new in new }, answeredIDs: [turn], isKeyed: true, currentConversation: conversation))
+        XCTAssertNil(receipt.unkeyedCommandAnswer(terminal.merging(["local_command": "other"]) { _, new in new }, currentConversation: conversation))
+        XCTAssertNil(receipt.unkeyedCommandAnswer(terminal.merging(["queued_turn_count": 1]) { _, new in new }, currentConversation: conversation))
+    }
+
+    func testLocalSizeRejectionSettlesOnlyTheCorrelatedInput() async throws {
+        for keyed in [false, true] {
+            let controller = await controller()
+            if keyed { try await feed(initFrame, to: controller) }
+            let host = try await controller.sendUserMessage("host input")
+            var rejected = result(keyed ? [host] : nil, text: "Prompt is too long")
+            rejected["session_id"] = "overfull"
+            rejected["is_error"] = true
+            rejected["duration_api_ms"] = 0
+            rejected["api_error_status"] = NSNull()
+            rejected["terminal_reason"] = "blocking_limit"
+            try await feed(syntheticSizeRejection(), to: controller)
+            var subordinate = rejected
+            subordinate["parent_tool_use_id"] = "helper"
+            try await feed(subordinate, to: controller)
+            try await feed(rejected, to: controller)
+            let events = await finish(controller)
+            let terminal = completions(events)
+            XCTAssertEqual(terminal.count, 1)
+            XCTAssertEqual(terminal.first?.0, [host])
+            XCTAssertEqual(terminal.first?.1, .claudeSizeFailure(.init(
+                kind: .inputContextRejected, source: .localCLIRejection, conversationID: "overfull"
+            )))
+            XCTAssertFalse(events.contains { event in
+                if case let .stream(value) = event { return value.text == "Prompt is too long" }
+                return false
+            })
+        }
+    }
+
+    func testUnkeyedSizeRejectionAfterKeyedNegotiationFailsClosedWithoutAdoptingProviderTurn() async throws {
+        let controller = await controller()
+        try await feed(initFrame, to: controller)
+        let host = try await controller.sendUserMessage("host input")
+        try await feed(syntheticSizeRejection(), to: controller)
+        var rejected = result(text: "Prompt is too long")
+        rejected["is_error"] = true
+        rejected["duration_api_ms"] = 0
+        rejected["api_error_status"] = NSNull()
+        rejected["terminal_reason"] = "blocking_limit"
+        try await feed(rejected, to: controller)
+        let events = await failureEvents(controller)
+        let terminal = completions(events)
+        XCTAssertEqual(terminal.count, 1)
+        XCTAssertEqual(terminal.first?.0, [host])
+        XCTAssertEqual(terminal.first?.1, .failed)
+        XCTAssertFalse(events.contains { if case .providerTurnStarted = $0 { return true }
+            return false
+        })
+    }
+
+    private func syntheticSizeRejection() -> [String: Any] {
+        ["type": "assistant", "error": "invalid_request", "session_id": "overfull", "message": [
+            "model": "<synthetic>", "content": [["type": "text", "text": "Prompt is too long"]]
+        ]]
     }
 
     private func result(_ ids: [UUID]? = nil, text: String = "answer") -> [String: Any] {
@@ -785,6 +1229,38 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             let events = await reader.value
             XCTAssertEqual(completions(events).map(\.0), [[b], [a]])
             await controller.shutdown()
+        }
+    }
+
+    func testNativeCompactBoundaryVouchesOnlyForTheIsolatedHostInput() async throws {
+        for usesKeyedProtocol in [false, true] {
+            let controller = await controller()
+            let stream = await controller.events
+            if usesKeyedProtocol { try await feed(initFrame, to: controller) }
+            let ref = await controller.currentSessionRef()
+            let conversation = try XCTUnwrap(ref.sessionID)
+            do {
+                _ = try await controller.sendIsolatedCompact(expectedConversation: "wrong-conversation")
+                XCTFail("A different conversation must not be compacted")
+            } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+            let turn = try await controller.sendIsolatedCompact(expectedConversation: conversation)
+            do {
+                _ = try await controller.sendIsolatedCompact(expectedConversation: conversation)
+                XCTFail("An outstanding input must prevent a second maintenance write")
+            } catch NativeAgentRuntimeControllerError.configurationNotCurrent {}
+            let boundary: [String: Any] = ["type": "system", "subtype": "compact_boundary"]
+            try await feed(boundary.merging(["user_message_uuid": UUID().uuidString]) { _, new in new }, to: controller)
+            try await feed(boundary.merging(["parent_tool_use_id": "nested-tool"]) { _, new in new }, to: controller)
+            try await feed(boundary.merging(["session_id": "another-conversation"]) { _, new in new }, to: controller)
+            try await feed(boundary, to: controller)
+            try await feed(result(usesKeyedProtocol ? [turn] : nil), to: controller)
+            try await feed(boundary, to: controller)
+            await controller.shutdown()
+            var proof: [UUID] = []
+            for await event in stream {
+                if case let .stream(report) = event, let input = report.nativeCompactInputID { proof.append(input) }
+            }
+            XCTAssertEqual(proof, [turn])
         }
     }
 

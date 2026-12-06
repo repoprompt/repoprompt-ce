@@ -29,12 +29,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         try await super.tearDown()
     }
 
-    private func makeFixture(failPromptsContaining: String? = nil, holdPrompts: Bool = false) async throws -> Fixture {
+    private func makeFixture(failPromptsContaining: String? = nil, holdPrompts: Bool = false, closeStdinOnNew: Bool = false) async throws -> Fixture {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("ManagedACPSteer-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let script = try AgentSessionLinkACPServerScript.write(to: directory)
         var environment: [String: String] = [:]
+        if closeStdinOnNew { environment["ACP_CLOSE_STDIN_ON_NEW"] = "1" }
         let promptGate = holdPrompts ? try AgentSessionLinkACPResponseGate(directory: directory) : nil
         if let promptGate {
             environment["ACP_HOLD_METHOD"] = "session/prompt"
@@ -64,6 +65,8 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             fileManager: files, apiSettingsViewModel: api, windowID: -1,
             settingsManager: WindowSettingsManager(windowID: -1)
         )
+        await prompt.awaitInitialModelRefreshCompletion()
+        api.isOpenCodeConnected = true // The fixture's real ACP process has already bootstrapped.
         let manager = WorkspaceManagerViewModel(
             fileManager: files, promptViewModel: prompt,
             performInitialWorkspaceActivation: false
@@ -81,9 +84,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
                 LifecycleNoopCodexController(recorder: LifecycleRecorder())
             },
             connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
-            mcpServerEnabler: { true }
+            mcpServerEnabler: { true },
+            testPromptManager: prompt,
+            testWorkspaceManager: manager
         )
-        viewModel.workspaceManager = manager
         viewModel.test_setCurrentTabIDOverride(tabID)
         viewModel.test_setAgentSessionSaver { _, _, _ in
             directory.appendingPathComponent("\(UUID().uuidString).json")
@@ -141,7 +145,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     private func steer(_ fixture: Fixture, request: AgentSessionLinkSendRequest) async
         -> AgentSessionLinkSendTransactionOutcome
     {
-        await fixture.viewModel.agentSessionLinkPerformSteer(
+        await fixture.viewModel.linkExecutionRuntime.agentSessionLinkPerformSteer(
             to: fixture.candidate, request: request,
             liveness: { Self.liveness }, commitAuthorization: { .committed }
         )
@@ -184,13 +188,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         return ([local, managed], sink)
     }
 
-    private func localSteeringInstruction(_ fixture: Fixture, draft: String) -> AgentModeViewModel.TabSession.ACPSteeringInstruction {
+    private func localSteeringInstruction(_ fixture: Fixture, draft: String, providerText: String? = nil) -> AgentModeViewModel.TabSession.ACPSteeringInstruction {
         let row = AgentChatItem.user(draft, sequenceIndex: fixture.session.nextSequenceIndex)
         fixture.session.appendItem(row)
         return .init(
             id: UUID(), targetRunID: fixture.session.runID,
             targetRunAttemptID: fixture.session.activeRunAttemptID,
-            providerText: "provider: " + draft, interruptedPromptProviderText: nil,
+            providerText: providerText ?? "provider: " + draft, interruptedPromptProviderText: nil,
             attachments: [], taggedFileAttachments: [], draftText: draft,
             optimisticUserItemID: row.id, createdAt: Date()
         )
@@ -239,6 +243,35 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(fixture.provider.promptedMessages.count, before)
     }
 
+    func testManagedResourceRevocationDuringAugmentationDoesNotDemoteTheLocalSibling() async throws {
+        let fixture = try await makeFixture()
+        let session = fixture.session
+        let service = fixture.viewModel.test_initializeRunService()
+        fixture.viewModel.storeDraftText(for: session.tabID, "private composer")
+        var resourcesAreCurrent = true
+        let (originalBatch, sink) = mixedSteeringBatch(fixture)
+        var batch = originalBatch
+        batch[1].runtimeInputAdmission = .init(isCurrent: { resourcesAreCurrent }, ownsCleanup: { true })
+        session.pendingACPSteeringInstructions = batch
+        session.pendingNonCodexUserInputTokenQueue = [11, 17]
+        fixture.viewModel.test_afterProviderInputAugmentation = { resourcesAreCurrent = false }
+        defer { fixture.viewModel.test_afterProviderInputAugmentation = nil }
+
+        let accepted = await service.submitQueuedACPSteeringIfSupported(session: session)
+        XCTAssertTrue(accepted)
+        await session.acpSteeringFlushTask?.value
+        let outcome = await sink.awaitOutcome(timeoutSeconds: 1)
+
+        guard case .notAccepted = outcome else { return XCTFail("The stale managed entry was not withdrawn: \(outcome)") }
+        XCTAssertEqual(fixture.provider.promptedMessages.count, 1)
+        XCTAssertTrue(fixture.provider.promptedMessages[0].userMessage.contains("local provider text"))
+        XCTAssertFalse(fixture.provider.promptedMessages[0].userMessage.contains("managed scheduled direction"))
+        XCTAssertTrue(session.pendingACPSteeringInstructions.isEmpty)
+        XCTAssertTrue(session.pendingInstructions.isEmpty, "A stale managed sibling must not turn healthy local steering into a follow-up")
+        XCTAssertTrue(session.pendingNonCodexUserInputTokenQueue.isEmpty)
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: session.tabID), "private composer")
+    }
+
     func testMissingWorkspaceAdmissionRequeuesMixedBatchWithoutLosingReceiptOrLocalDraft() async throws {
         let fixture = try await makeFixture()
         let session = fixture.session
@@ -268,7 +301,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let message = request("Keep the parser fix & skip the rest.")
         let outcome = await steer(fixture, request: message)
         guard case let .delivered(delivery) = outcome else { return XCTFail("Expected delivery: \(outcome)") }
-        XCTAssertEqual(delivery.deliveryState, .steered)
+        XCTAssertEqual(delivery.deliveryState, .providerPromptWritten)
         let envelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: message.observerSessionID, sourceName: message.observerDisplayName,
             linkID: message.linkID, linkGeneration: message.linkGeneration,
@@ -281,11 +314,28 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(row.crossSessionAttribution, message.attribution)
     }
 
-    func testWrittenACPPromptErrorIsUnconfirmedRatherThanRetried() async throws {
+    func testOpenCodeSteerWithBrokenPipeRequeuesAndRetainsPendingHandoff() async throws {
+        let fixture = try await makeFixture(closeStdinOnNew: true)
+        let handoff = "<forked_session>Retained OpenCode continuity</forked_session>"
+        fixture.session.pendingHandoff = .init(payload: handoff, createdAt: Date())
+        let message = request("Follow up after the pipe failure")
+
+        let outcome = await steer(fixture, request: message)
+
+        guard case let .delivered(delivery) = outcome else { return XCTFail("Expected follow-up recovery: \(outcome)") }
+        XCTAssertEqual(delivery.deliveryState, .queuedFollowUp)
+        XCTAssertEqual(fixture.session.pendingInstructions.count(where: { $0.providerText.contains(message.message) }), 1)
+        XCTAssertTrue(fixture.provider.promptedMessages.last?.userMessage.contains(handoff) == true)
+        XCTAssertEqual(fixture.session.pendingHandoff.payload, handoff)
+        XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend)
+    }
+
+    func testWrittenACPPromptReceiptSurvivesProviderErrorWithoutReplay() async throws {
         let fixture = try await makeFixture(failPromptsContaining: "REFUSE_THIS_STEER")
         let message = request("REFUSE_THIS_STEER")
         let outcome = await steer(fixture, request: message)
-        XCTAssertEqual(outcome, .blocked(.steerUnconfirmed))
+        guard case let .delivered(receipt) = outcome else { return XCTFail("Expected the physical write receipt") }
+        XCTAssertEqual(receipt.deliveryState, .providerPromptWritten)
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
         XCTAssertTrue(fixture.session.items.contains { $0.text == message.message })
     }
@@ -302,7 +352,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.session.pendingACPSteeringInstructions.append(local)
         let outcome = await steer(fixture, request: request("managed direction"))
         guard case let .delivered(delivery) = outcome else { return XCTFail("Expected delivery: \(outcome)") }
-        XCTAssertEqual(delivery.deliveryState, .steered)
+        XCTAssertEqual(delivery.deliveryState, .providerPromptWritten)
         let sent = try XCTUnwrap(fixture.provider.promptedMessages.last?.userMessage)
         XCTAssertTrue(sent.contains("local direction"))
         XCTAssertTrue(sent.contains("managed direction"))
@@ -380,7 +430,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
         XCTAssertEqual(fixture.session.runState, .running)
         await fixture.viewModel.cancelAgentRun(tabID: fixture.session.tabID)
-        let restored = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let restored = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertEqual(restored, "local draft")
         XCTAssertFalse(restored.contains("managed direction"))
         XCTAssertFalse(restored.contains("local provider text"))
@@ -389,7 +439,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     func testCompletedACPFallbackStopRestoresOnlyScheduledLocalDraft() async throws {
         let fixture = try await makeFixture()
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
         let terminalRevision = try XCTUnwrap(fixture.session.lastTerminalCommitRevision)
         XCTAssertEqual(fixture.session.runState, .completed)
         XCTAssertTrue(fixture.session.acpController === fixture.controller)
@@ -461,7 +511,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
         XCTAssertEqual(fixture.session.lastTerminalCommitRevision, terminalRevision)
         XCTAssertEqual(fixture.session.runState, .completed)
-        let draft = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertTrue(draft.contains("typed local draft"))
         XCTAssertFalse(draft.contains(message.message))
         XCTAssertFalse(draft.contains(envelope))
@@ -469,7 +519,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     func testWindowCloseJoinsGatedFollowUpWithoutLaunchingAfterRetirement() async throws {
         let fixture = try await makeFixture()
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
         let entered = AgentSessionLinkStopSignal<Void>()
         let release = AgentSessionLinkStopSignal<Void>()
         let finished = AgentSessionLinkStopSignal<Void>()
@@ -507,7 +557,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
         XCTAssertNil(fixture.session.scheduledACPFollowUp)
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
-        let draft = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertTrue(draft.contains("typed local draft"))
         XCTAssertFalse(draft.contains("managed scheduled direction"))
     }
@@ -536,7 +586,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             fixture.viewModel.test_didFinishScheduledACPFollowUpStart = nil
         }
 
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session, supportsFollowUp: true)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session, supportsFollowUp: true)
         await entered.value()
         let terminalRevision = try XCTUnwrap(fixture.session.lastTerminalCommitRevision)
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
@@ -548,7 +598,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
         XCTAssertEqual(fixture.session.lastTerminalCommitRevision, terminalRevision)
         XCTAssertEqual(fixture.session.runState, .completed)
-        let draft = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertTrue(draft.contains("typed local draft"))
         XCTAssertFalse(draft.contains("local provider text"))
         XCTAssertFalse(draft.contains("managed scheduled direction"))
@@ -557,7 +607,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
     func testViewModelCompletedFallbackStopRestoresTypedLocalDraft() async throws {
         let fixture = try await makeFixture()
         let (batch, sink) = mixedSteeringBatch(fixture)
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
         let terminalRevision = try XCTUnwrap(fixture.session.lastTerminalCommitRevision)
         XCTAssertEqual(fixture.session.runState, .completed)
         fixture.session.pendingACPSteeringInstructions.append(contentsOf: batch)
@@ -595,7 +645,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(fixture.session.runState, .completed)
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
         XCTAssertTrue(fixture.session.pendingACPSteeringInstructions.isEmpty)
-        let draft = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertTrue(draft.contains("typed local draft"))
         XCTAssertFalse(draft.contains("local provider text"))
         XCTAssertFalse(draft.contains("managed scheduled direction"))
@@ -603,7 +653,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     func testFailedSuccessorStartLeavesRemainingSiblingWithdrawableByStop() async throws {
         let fixture = try await makeFixture()
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
         let originalFence = AgentRunStartStopFence(session: fixture.session)
         let batch = (1 ... 3).map { index in
             AgentModeViewModel.TabSession.ACPSteeringInstruction(
@@ -648,13 +698,13 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         ])
         XCTAssertTrue(fixture.session.pendingInstructions.allSatisfy { $0.stopFence == originalFence })
 
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session, supportsFollowUp: true)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session, supportsFollowUp: true)
         await secondFinished.value()
         XCTAssertNil(fixture.session.scheduledACPFollowUp)
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
         XCTAssertEqual(fixture.session.pendingInstructions.map(\.providerText), ["pre-Stop payload 3"])
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), "typed draft 2")
-        let snapshot = AgentModeViewModel.agentSessionLinkDeliveryReadinessSnapshot(
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "typed draft 2")
+        let snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
             session: fixture.session, endpointMatchesGrant: true, isClosing: false
         )
         XCTAssertEqual(AgentSessionLinkStopAdmission.classify(snapshot), .pendingStart)
@@ -671,7 +721,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         guard case let .settled(receipt) = stop else { return XCTFail("Expected Stop receipt") }
         XCTAssertEqual(receipt.result, .stopped)
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
-        let recovered = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let recovered = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertEqual(recovered.components(separatedBy: "\n"), ["typed draft 3", "typed draft 2"])
 
         fixture.session.selectedAgent = .openCode
@@ -681,12 +731,12 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(prompted.contains("fresh run after Stop"))
         XCTAssertFalse(prompted.contains("pre-Stop payload 2"))
         XCTAssertFalse(prompted.contains("pre-Stop payload 3"))
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), recovered)
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), recovered)
     }
 
     func testFailedScheduledACPStartWithdrawsAllFallbacksBeforeStop() async throws {
         let fixture = try await makeFixture()
-        await fixture.viewModel.test_publishNaturalCompletion(fixture.session)
+        await fixture.viewModel.runService.test_publishNaturalCompletion(fixture.session)
         let terminalRevision = try XCTUnwrap(fixture.session.lastTerminalCommitRevision)
         let (mixed, sink) = mixedSteeringBatch(fixture, localDraft: "first typed draft")
         let secondLocal = AgentModeViewModel.TabSession.ACPSteeringInstruction(
@@ -728,7 +778,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
         XCTAssertEqual(fixture.session.lastTerminalCommitRevision, terminalRevision)
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
-        let recovered = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let recovered = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertEqual(recovered, "first typed draft\nsecond typed draft")
         XCTAssertFalse(recovered.contains("managed scheduled direction"))
 
@@ -745,7 +795,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         )
         guard case let .settled(receipt) = stop else { return XCTFail("Expected Stop receipt") }
         XCTAssertEqual(receipt.result, .notRunning)
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), recovered)
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), recovered)
         fixture.session.selectedAgent = .openCode
         await fixture.viewModel.startAgentRun(tabID: fixture.session.tabID, initialMessage: "fresh run after Stop")
         await fixture.session.agentTask?.value
@@ -809,7 +859,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             [local, managed], session: fixture.session, stopFence: oldFence
         )
         guard case .notAccepted = sink.outcome else { return XCTFail("managed steer must be refused") }
-        let draft = fixture.viewModel.retrieveDraftText(for: fixture.session.tabID)
+        let draft = fixture.viewModel.draftRuntime.text(for: fixture.session.tabID)
         XCTAssertTrue(draft.contains("local direction"))
         XCTAssertFalse(draft.contains("managed direction"))
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
@@ -838,7 +888,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         let outcome = await steering.value
         guard case .blocked = outcome else { return XCTFail("stale steer must not be delivered") }
         XCTAssertEqual(fixture.session.pendingNonCodexUserInputTokenQueue, [222])
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), "replacement draft")
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "replacement draft")
         XCTAssertTrue(
             fixture.session.items.contains(where: { $0.text == message.message }),
             "a stale flush must not remove a row from the rebound session"
@@ -881,7 +931,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     func testComposerAcceptanceAdvancesGenerationButManagedInputDoesNot() async throws {
         let fixture = try await makeFixture()
-        let endpoint = try XCTUnwrap(fixture.viewModel.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
+        let endpoint = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
         let bridge = AgentSessionLinkRuntimeBridge.shared
         // This suite builds a synthetic window. Publish its live endpoint to the shared bridge
         // so ordinary stale-endpoint sweeps cannot retire the generation during provider awaits.
@@ -908,7 +958,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
 
     func testDeferredMCPInputDoesNotBecomeLocalAfterItsDispatchScopeEnds() async throws {
         let fixture = try await makeFixture()
-        let endpoint = try XCTUnwrap(fixture.viewModel.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
+        let endpoint = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: fixture.session.tabID))
         let bridge = AgentSessionLinkRuntimeBridge.shared
         // This suite builds a synthetic window. Publish its live endpoint to the shared bridge
         // so ordinary stale-endpoint sweeps cannot retire the generation during provider awaits.
@@ -917,9 +967,9 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         bridge.attach(host: host)
         defer { WindowStatesManager.shared.attachAgentSessionLinkBridge() }
         let before = bridge.captureWaitInput(for: endpoint)
-        await fixture.viewModel.submitUserTurnAfterHydration(
-            tabID: fixture.session.tabID, originalSession: fixture.session,
-            originalBinding: fixture.session.persistentSessionBindingIdentity,
+        try await fixture.viewModel.submitUserTurnAfterHydration(
+            tabID: fixture.session.tabID,
+            originalWriter: XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: XCTUnwrap(fixture.session.activeAgentSessionID))).writer,
             trimmedText: "deferred MCP input", attachmentsToSend: [], taggedFilesToSend: [],
             activeWorkflow: nil, stopFence: AgentRunStartStopFence(session: fixture.session),
             isLocalComposerInput: false
@@ -997,10 +1047,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             entered.fulfill()
             await release.value()
         }
-        fixture.viewModel.test_setBeforeCancellationCommit { _ in withdrawn.fulfill() }
+        fixture.viewModel.runService.testBeforeCancellationCommit = { _ in withdrawn.fulfill() }
         defer {
             fixture.viewModel.test_beforeACPToolIdleWait = nil
-            fixture.viewModel.test_setBeforeCancellationCommit(nil)
+            fixture.viewModel.runService.testBeforeCancellationCommit = nil
         }
         let first = localSteeringInstruction(fixture, draft: "first local draft")
         fixture.viewModel.storeDraftText(for: fixture.session.tabID, "still typing")
@@ -1020,15 +1070,15 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         await fulfillment(of: [withdrawn], timeout: 5)
         release.finish(())
         await stop.value
-        fixture.viewModel.test_setBeforeCancellationCommit(nil)
+        fixture.viewModel.runService.testBeforeCancellationCommit = nil
         let outcome = await steering.value
         XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), "first local draft\nsecond local draft\nstill typing")
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "first local draft\nsecond local draft\nstill typing")
         XCTAssertTrue(fixture.session.pendingACPSteeringInstructions.isEmpty)
         XCTAssertTrue(fixture.session.pendingNonCodexUserInputTokenQueue.isEmpty)
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
         await fixture.viewModel.cancelAgentRun(tabID: fixture.session.tabID)
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), "first local draft\nsecond local draft\nstill typing")
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "first local draft\nsecond local draft\nstill typing")
     }
 
     func testUserStopRestoresDequeuedLocalACPTextWithoutManagedEnvelope() async throws {
@@ -1041,10 +1091,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             entered.fulfill()
             await release.value()
         }
-        fixture.viewModel.test_setBeforeCancellationCommit { _ in withdrawn.fulfill() }
+        fixture.viewModel.runService.testBeforeCancellationCommit = { _ in withdrawn.fulfill() }
         defer {
             fixture.viewModel.test_afterProviderInputAugmentation = nil
-            fixture.viewModel.test_setBeforeCancellationCommit(nil)
+            fixture.viewModel.runService.testBeforeCancellationCommit = nil
         }
         let local = localSteeringInstruction(fixture, draft: "typed local draft")
         fixture.session.pendingACPSteeringInstructions = [local]
@@ -1058,7 +1108,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         await stop.value
         let outcome = await steering.value
         XCTAssertEqual(outcome, .blocked(.steerNotAccepted))
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), "typed local draft")
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "typed local draft")
         XCTAssertTrue(fixture.session.pendingNonCodexUserInputTokenQueue.isEmpty)
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
@@ -1070,14 +1120,21 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.session.pendingACPSteeringInstructions = [local]
         fixture.session.pendingNonCodexUserInputTokenQueue = [11]
         let message = request("in-flight managed direction")
-        let steering = Task { await self.steer(fixture, request: message) }
+        let receiptReady = expectation(description: "transport receipt before provider completion")
+        let steering = Task {
+            let outcome = await self.steer(fixture, request: message)
+            receiptReady.fulfill()
+            return outcome
+        }
         try await XCTUnwrap(fixture.promptGate).waitUntilEntered()
+        await fulfillment(of: [receiptReady], timeout: 3)
         XCTAssertTrue(fixture.session.pendingACPSteeringInstructions.isEmpty)
         let managedRow = try XCTUnwrap(fixture.session.items.first { $0.text == message.message })
         await fixture.viewModel.cancelAgentRun(tabID: fixture.session.tabID, completion: .terminalTeardownCompleted)
         let outcome = await steering.value
-        XCTAssertEqual(outcome, .blocked(.steerUnconfirmed))
-        XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.session.tabID), "still typing")
+        guard case let .delivered(receipt) = outcome else { return XCTFail("Expected the physical write receipt") }
+        XCTAssertEqual(receipt.deliveryState, .providerPromptWritten)
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "still typing")
         XCTAssertTrue(fixture.session.items.contains { $0.id == local.optimisticUserItemID })
         XCTAssertTrue(fixture.session.items.contains { $0.id == managedRow.id })
         XCTAssertTrue(fixture.session.pendingInstructions.isEmpty)
@@ -1138,6 +1195,40 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
     }
 
+    func testACPDiscoveryCannotStageHandoffAfterControllerTeardown() async throws {
+        let fixture = try await makeFixture()
+        let entered = AgentSessionLinkStopSignal<Void>()
+        let release = AgentSessionLinkStopSignal<Void>()
+        let catalog = fixture.viewModel.test_providerSwitchSkillCatalog
+        catalog.markDirty()
+        catalog.test_beforePublish = {
+            entered.finish(())
+            await release.value()
+        }
+        defer { release.finish(())
+            catalog.test_beforePublish = nil
+        }
+        fixture.session.pendingHandoff = .init(payload: "<forked_session>Retained ACP continuity</forked_session>", createdAt: Date())
+        fixture.session.pendingACPSteeringInstructions = [localSteeringInstruction(
+            fixture, draft: "local discovery draft", providerText: "/fixture-skill local discovery draft"
+        )]
+        fixture.session.pendingNonCodexUserInputTokenQueue = [11]
+        let service = fixture.viewModel.test_initializeRunService()
+        let accepted = await service.submitQueuedACPSteeringIfSupported(session: fixture.session)
+        XCTAssertTrue(accepted)
+        let flush = try XCTUnwrap(fixture.session.acpSteeringFlushTask)
+        await entered.value()
+        XCTAssertTrue(fixture.session.pendingACPSteeringInstructions.isEmpty)
+        XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend)
+        await fixture.session.teardownACPControllerIfPresent()
+        release.finish(())
+        await flush.value
+        XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend)
+        XCTAssertTrue(fixture.session.pendingHandoff.hasPayload)
+        XCTAssertTrue(fixture.provider.promptedMessages.isEmpty)
+        XCTAssertEqual(fixture.viewModel.draftRuntime.text(for: fixture.session.tabID), "local discovery draft")
+    }
+
     func testInterruptedAttributedReplayUsesExactStoredProviderBytes() async throws {
         let fixture = try await makeFixture()
         let attribution = request("x").attribution
@@ -1149,7 +1240,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.session.appendItem(prior)
         let next = AgentChatItem.user("new steer", sequenceIndex: fixture.session.nextSequenceIndex)
         XCTAssertEqual(
-            fixture.viewModel.interruptedACPProviderText(for: fixture.session, before: next), exact
+            AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: next), exact
         )
         let restored = AgentChatItemPersist(from: prior).toItem()
         XCTAssertEqual(restored.dispatchedProviderText, exact)
@@ -1162,7 +1253,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         guard case let .delivered(firstDelivery) = firstOutcome else {
             return XCTFail("Expected first managed steer delivery: \(firstOutcome)")
         }
-        XCTAssertEqual(firstDelivery.deliveryState, .steered)
+        XCTAssertEqual(firstDelivery.deliveryState, .providerPromptWritten)
         let firstEnvelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: first.observerSessionID, sourceName: first.observerDisplayName,
             linkID: first.linkID, linkGeneration: first.linkGeneration,
@@ -1182,7 +1273,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         guard case let .delivered(secondDelivery) = secondOutcome else {
             return XCTFail("Expected second managed steer delivery: \(secondOutcome)")
         }
-        XCTAssertEqual(secondDelivery.deliveryState, .steered)
+        XCTAssertEqual(secondDelivery.deliveryState, .providerPromptWritten)
         let secondEnvelope = AgentSessionLinkMessageEnvelope.render(
             sourceSessionID: second.observerSessionID, sourceName: second.observerDisplayName,
             linkID: second.linkID, linkGeneration: second.linkGeneration,
@@ -1210,10 +1301,10 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
             crossSessionAttribution: attribution
         ))
         let next = AgentChatItem.user("new steer", sequenceIndex: fixture.session.nextSequenceIndex)
-        XCTAssertNil(fixture.viewModel.interruptedACPProviderText(for: fixture.session, before: next))
+        XCTAssertNil(AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: next))
         fixture.session.appendItem(.user("local message", sequenceIndex: fixture.session.nextSequenceIndex))
         let afterLocal = AgentChatItem.user("another steer", sequenceIndex: fixture.session.nextSequenceIndex)
-        XCTAssertNotNil(fixture.viewModel.interruptedACPProviderText(for: fixture.session, before: afterLocal))
+        XCTAssertNotNil(AgentSessionLinkExecutionRuntime.interruptedACPProviderText(for: fixture.session, before: afterLocal))
     }
 
     func testExistingRoutesAndUnavailableStateStayUnchanged() async throws {
@@ -1222,7 +1313,7 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         fixture.session.acpController = nil
         XCTAssertNil(fixture.viewModel.agentSessionLinkManagedSteerRoute(for: fixture.session))
         XCTAssertEqual(
-            fixture.viewModel.agentSessionLinkSteerAdmission(for: fixture.session, liveness: Self.liveness),
+            fixture.viewModel.linkExecutionRuntime.agentSessionLinkSteerAdmission(for: fixture.session, liveness: Self.liveness),
             .blocked(.steerUnavailable)
         )
         fixture.session.selectedAgent = .claudeCode

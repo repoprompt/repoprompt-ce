@@ -27,6 +27,9 @@ enum AgentSessionPayloadBuilder {
             agentReasoningEffort: session.persistedReasoningEffortRaw,
             acpModelParameterSelections: session.acpModelParameterSelections,
             lastRunState: session.runState.rawValue,
+            originWorkflowID: session.originWorkflowID,
+            originWorkflowDisplayName: session.originWorkflowDisplayName,
+            lastRunStartedAt: session.lastRunStartedAt,
             providerSessionID: session.providerSessionID,
             providerCleanupHandle: ProviderConversationCleanupHandle.resolved(
                 provider: session.selectedAgent.rawValue,
@@ -35,7 +38,8 @@ enum AgentSessionPayloadBuilder {
                 codexConversationID: session.codexConversationID,
                 codexRolloutPath: session.codexRolloutPath
             ),
-            autoEditEnabled: session.autoEditEnabled,
+            subscriptionAccountBinding: session.subscriptionAccountBinding,
+            autoEditEnabled: persistedAutoEditEnabled(session),
             autoWakeOnOversightUpdates: session.oversight.autoWakeOnUpdates,
             agentSessionLinkAutoWakeTargetSessionIDs: session.oversight.autoWakeTargetSessionIDs,
             routineWakeIntervalEnabled: session.oversight.routineWakeIntervalEnabled,
@@ -46,10 +50,12 @@ enum AgentSessionPayloadBuilder {
             automationTurnAudit: session.automationTurnAudit,
             parentSessionID: session.parentSessionID,
             createdByOverseerSessionID: session.createdByOverseerSessionID,
+            ownedSubagentOf: session.ownedSubagentOf,
             organizationalParentID: session.organizationalParentID,
             delegationScopeID: session.delegationScopeID,
             pendingHandoffProviderSwitchDelivery: session.pendingHandoff.providerSwitchDelivery,
             pendingHandoffPayload: session.pendingHandoff.payload,
+            pendingHandoffAwaitsLocalClaudeOverflowInput: session.pendingHandoff.awaitsLocalClaudeOverflowInput ? true : nil,
             pendingHandoffCreatedAt: session.pendingHandoff.createdAt,
             pendingHandoffSourceItemID: session.pendingHandoff.sourceItemID,
             pendingHandoffDefersProviderLockUntilSend: session.pendingHandoff.defersProviderLockUntilSend,
@@ -62,6 +68,14 @@ enum AgentSessionPayloadBuilder {
         )
         applyCodexPersistence(from: session, to: &agentSession)
         return agentSession
+    }
+
+    /// Owned children can be restored outside MCP control. The forced runtime value is not
+    /// their user preference, including during archive's required save.
+    private static func persistedAutoEditEnabled(_ session: AgentTabSession) -> Bool {
+        guard session.ownedSubagentOf != nil, let context = session.mcpControlContext,
+              context.forceAutoEditEnabled else { return session.autoEditEnabled }
+        return context.autoEditEnabledBeforeOverride
     }
 
     /// Freeze the actual initial payload. Write bookkeeping is excluded; unordered UUID targets
@@ -97,7 +111,7 @@ enum AgentSessionPayloadBuilder {
             providerSessionID: session.providerSessionID, codexConversationID: session.codexConversationID,
             codexRolloutPath: session.codexRolloutPath
         )
-        payload.autoEditEnabled = session.autoEditEnabled
+        payload.autoEditEnabled = persistedAutoEditEnabled(session)
         payload.autoWakeOnOversightUpdates = session.oversight.autoWakeOnUpdates
         payload.agentSessionLinkAutoWakeTargetSessionIDs = session.oversight.autoWakeTargetSessionIDs
         payload.routineWakeIntervalEnabled = session.oversight.routineWakeIntervalEnabled
@@ -106,13 +120,18 @@ enum AgentSessionPayloadBuilder {
         payload.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(session.oversight.periodicIdleWakeIntervalSeconds)
         payload.parentSessionID = session.parentSessionID
         payload.createdByOverseerSessionID = session.createdByOverseerSessionID
+        payload.ownedSubagentOf = session.ownedSubagentOf
         payload.organizationalParentID = session.organizationalParentID
         payload.delegationScopeID = session.delegationScopeID
         payload.isMCPOriginated = session.isMCPOriginated
+        payload.originWorkflowID = session.originWorkflowID
+        payload.originWorkflowDisplayName = session.originWorkflowDisplayName
+        payload.lastRunStartedAt = session.lastRunStartedAt
         payload.worktreeBindings = session.worktreeBindings
         payload.worktreeMergeOperations = session.worktreeMergeOperations
         payload.pendingHandoffProviderSwitchDelivery = session.pendingHandoff.providerSwitchDelivery
         payload.pendingHandoffPayload = session.pendingHandoff.payload
+        payload.pendingHandoffAwaitsLocalClaudeOverflowInput = session.pendingHandoff.awaitsLocalClaudeOverflowInput ? true : nil
         payload.pendingHandoffCreatedAt = session.pendingHandoff.createdAt
         payload.pendingHandoffSourceItemID = session.pendingHandoff.sourceItemID
         payload.pendingHandoffDefersProviderLockUntilSend = session.pendingHandoff.defersProviderLockUntilSend
@@ -126,6 +145,7 @@ enum AgentSessionPayloadBuilder {
     ) {
         agentSession.codexConversationID = session.codexConversationID
         agentSession.codexRolloutPath = session.codexRolloutPath
+        agentSession.codexInstructionMode = session.codexInstructionMode
         agentSession.providerCleanupHandle = ProviderConversationCleanupHandle.resolved(
             provider: session.selectedAgent.rawValue,
             explicit: session.providerCleanupHandle,
@@ -137,6 +157,7 @@ enum AgentSessionPayloadBuilder {
         agentSession.codexReasoningEffort = session.codexReasoningEffort
         agentSession.codexContextWindow = session.codexContextUsage?.modelContextWindow
         agentSession.contextWindowCapacity = session.contextWindowCapacity
+        agentSession.claudeWakeCompactionSpentConversation = session.claudeWakeCompactionSpentConversation
         agentSession.codexLastTotalTokens = session.codexContextUsage?.lastTotalTokens
         agentSession.codexTotalTotalTokens = session.codexContextUsage?.totalTotalTokens
     }

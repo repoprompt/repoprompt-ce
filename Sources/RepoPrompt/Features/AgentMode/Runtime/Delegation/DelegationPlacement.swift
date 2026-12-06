@@ -1,0 +1,147 @@
+import Foundation
+
+/// Per-session serialization of writer-owned placement flushes. Only the durable write is queued;
+/// the admitted writer applies in-memory placement synchronously before scheduling it.
+@MainActor
+enum DelegationPlacementWriteQueue {
+    private static var tails: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
+
+    /// Schedules `body` after every earlier write for `sessionID`. Scheduling itself is synchronous,
+    /// so writes run in the order their placements were applied (last applied, last written).
+    static func schedule(
+        _ sessionID: UUID,
+        _ body: @escaping @MainActor () async throws -> Void
+    ) -> Task<Void, Error> {
+        let previous = tails[sessionID]?.task
+        let work = Task { @MainActor () throws in
+            await previous?.value
+            try await body()
+        }
+        let token = UUID()
+        let tail = Task { @MainActor in
+            _ = await work.result
+            if tails[sessionID]?.token == token { tails.removeValue(forKey: sessionID) }
+        }
+        tails[sessionID] = (token, tail)
+        return work
+    }
+}
+
+enum DelegationPlacementPersistenceError: LocalizedError {
+    case ownerChanged
+    case superseded
+    case saveFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .ownerChanged: "The session owner changed before placement persistence completed."
+        case .superseded: "A newer placement superseded this change before persistence completed."
+        case let .saveFailed(message): message
+        }
+    }
+}
+
+/// A placement already applied in memory (the owner-validated index entry and the live tab), so
+/// membership checks see it at once. Production commits always carry the owning durable write;
+/// scheduling an ordinary debounced save is not a persistence acknowledgement.
+struct DelegationPlacementCommit {
+    let pendingWrite: Task<Void, Error>?
+
+    /// Waits for the durable write, if one was queued.
+    func persisted() async throws {
+        try await pendingWrite?.value
+    }
+}
+
+/// The placement facts an `agent_run start` into an existing tab is decided against.
+struct DelegationSpawnTargetPlacement: Equatable {
+    var organizationalParentID: UUID?
+    var parentSessionID: UUID?
+    var createdByOverseerSessionID: UUID?
+    var delegationScopeID: UUID?
+
+    /// Organizational parent, else spawn parent, else lane creator (the projector's tree placement).
+    var effectiveOrganizationalParentID: UUID? {
+        organizationalParentID ?? parentSessionID ?? createdByOverseerSessionID
+    }
+
+    /// Auto-join may stamp only a session it does not move: no placement of its own, no scope stamp,
+    /// and no spawn parent or lane creator other than `creatorSessionID`.
+    func admitsStamp(by creatorSessionID: UUID) -> Bool {
+        organizationalParentID == nil
+            && delegationScopeID == nil
+            && (parentSessionID == nil || parentSessionID == creatorSessionID)
+            && (createdByOverseerSessionID == nil || createdByOverseerSessionID == creatorSessionID)
+    }
+}
+
+/// What an `agent_run start` targets, for scope admission. `agent_run` itself writes the creator as
+/// spawn parent onto an existing session that has none, so the classification follows what that
+/// write would do to the session's tree placement.
+enum DelegationSpawnTarget: Equatable {
+    /// A new tab or a tab with no bound session: a new session joins under the creator.
+    case newSession
+    /// An existing session with no tree placement at all (no organizational parent, spawn parent,
+    /// or lane creator): it and its organizational subtree join under the creator.
+    case unplacedSession(UUID)
+    /// An existing session whose tree placement the start leaves unchanged (an organizational parent,
+    /// which wins; a write-once spawn parent; or a lane of this same creator). Never stamped.
+    case placedSession
+    /// A lane of another creator with no spawn parent: the spawn-parent write would move it (and its
+    /// subtree) from its lane creator to this creator, so it is refused whenever that changes the
+    /// membership of a live scope.
+    case otherCreatorsLane(UUID)
+
+    static func classify(
+        sessionID: UUID?,
+        placement: DelegationSpawnTargetPlacement?,
+        creatorSessionID: UUID?
+    ) -> DelegationSpawnTarget {
+        guard let sessionID else { return .newSession }
+        guard let placement, placement.effectiveOrganizationalParentID != nil else { return .unplacedSession(sessionID) }
+        if placement.organizationalParentID == nil, placement.parentSessionID == nil,
+           let laneCreator = placement.createdByOverseerSessionID, laneCreator != creatorSessionID
+        {
+            return .otherCreatorsLane(sessionID)
+        }
+        return .placedSession
+    }
+}
+
+extension AgentSessionRuntimeStore.Command {
+    /// The caller's final authorization and this mutation are one synchronous region. Index
+    /// projections are published before returning, but only this writer changes the live payload.
+    func commitDelegationPlacement(
+        organizationalParentID: UUID?,
+        delegationScopeID: UUID?,
+        project: (AgentSessionRuntimeStore.Writer) -> Void
+    ) throws -> DelegationPlacementCommit {
+        guard isCurrent else { throw DelegationPlacementPersistenceError.ownerChanged }
+        let session = writer.session
+        if session.organizationalParentID != organizationalParentID || session.delegationScopeID != delegationScopeID {
+            session.organizationalParentID = organizationalParentID
+            session.delegationScopeID = delegationScopeID
+            session.isDirty = true
+            writer.scope.persistence.scheduleSave(for: session)
+        }
+        project(writer)
+        let writer = writer
+        let write = DelegationPlacementWriteQueue.schedule(identity.sessionID) {
+            let requireCurrentPlacement = {
+                // Retirement closes admission, not a committed writer's required flush.
+                guard writer.isCurrent else { throw DelegationPlacementPersistenceError.ownerChanged }
+                guard session.organizationalParentID == organizationalParentID,
+                      session.delegationScopeID == delegationScopeID
+                else { throw DelegationPlacementPersistenceError.superseded }
+            }
+            try requireCurrentPlacement()
+            if case let .failure(failure) = await writer.scope.persistence.flushSaveRequired(
+                writer: writer
+            ) {
+                throw DelegationPlacementPersistenceError.saveFailed(failure.message)
+            }
+            try requireCurrentPlacement()
+        }
+        return DelegationPlacementCommit(pendingWrite: write)
+    }
+}

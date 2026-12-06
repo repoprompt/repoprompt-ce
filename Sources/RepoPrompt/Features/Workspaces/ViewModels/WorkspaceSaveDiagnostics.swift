@@ -27,6 +27,7 @@ struct WorkspaceSaveSource: Equatable, Hashable, ExpressibleByStringLiteral, Cus
     static let renameWorkspace = WorkspaceSaveSource("renameWorkspace")
     static let setWorkspaceHidden = WorkspaceSaveSource("setWorkspaceHidden")
     static let setWorkspaceHiddenFromSnapshot = WorkspaceSaveSource("setWorkspaceHiddenFromSnapshot")
+    static let setWorkspaceColor = WorkspaceSaveSource("setWorkspaceColor")
     static let consolidatedWorkspaceRestore = WorkspaceSaveSource("consolidatedWorkspaceRestore")
     static let rootReorder = WorkspaceSaveSource("rootReorder")
     static let rootRemove = WorkspaceSaveSource("rootRemove")
@@ -51,6 +52,7 @@ struct WorkspaceSaveSource: Equatable, Hashable, ExpressibleByStringLiteral, Cus
     static let mcpTabContextEndOfRun = WorkspaceSaveSource("mcpTabContextEndOfRun")
     /// Finishes this presentation's own interrupted save during Agent admission (#1089).
     static let agentAdmissionOwnedWorkingConvergence = WorkspaceSaveSource("agentAdmissionOwnedWorkingConvergence")
+    static let agentSessionLifecycleAdmission = WorkspaceSaveSource("agentSessionLifecycleAdmission")
     #if DEBUG
         /// DEBUG diagnostics/fixture save attribution for workspace selection fixture apply flows.
         static let debugWorkspaceSelectionFixtureApply = WorkspaceSaveSource("debugWorkspaceSelectionFixtureApply")

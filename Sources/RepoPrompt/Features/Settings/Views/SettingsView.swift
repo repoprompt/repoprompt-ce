@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Sidebar vibrancy wrapper so the Settings search bar area blends with the
@@ -252,7 +253,7 @@ struct SettingsView: View {
         case .workspaces:
             [.manageWorkspaces, .managePresets]
         case .general:
-            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry]
+            [.appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry, .remote]
         case .copyChat:
             // `.copyPresets` and `.chatPresets` are intentionally omitted from the
             // sidebar – they now resolve to the unified Workflow Presets surface.
@@ -294,7 +295,6 @@ struct SettingsView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .licenseUpdates:
             LicenseUpdatesSettingsView(
-                windowState: windowState,
                 closeAction: closeAction
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -320,12 +320,22 @@ struct SettingsView: View {
             AdvancedSettingsView(
                 fileManager: fileManager,
                 promptViewModel: promptViewModel,
-                windowState: windowState
+                windowID: windowState.windowID
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .telemetry:
             TelemetrySettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+        case .remote:
+            if let runtimeHost = SettingsProviderRuntimeAccess.current {
+                RemoteSettingsView(
+                    gateway: runtimeHost.remoteGatewayController,
+                    onAppearConfigure: {
+                        runtimeHost.configureRemoteGateway()
+                    }
+                )
+                .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+            }
         case .notifications:
             NotificationSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -370,7 +380,6 @@ struct SettingsView: View {
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
                 .environmentObject(windowState.workspaceManager)
-                .environmentObject(WindowStatesManager.shared)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
             if let activeWorkspace = windowState.workspaceManager.activeWorkspace {
@@ -478,7 +487,8 @@ struct SettingsView: View {
             securePermissions: securePermissions,
             diagnostics: diagnostics,
             onProviderPreferenceChanged: { [weak agentModeVM] providerID in
-                guard let agentModeVM else { return }
+                guard let agentModeVM,
+                      providerID != .antigravity || agentModeVM.providerBindingService.preferences.securePermissions == nil else { return }
                 agentModeVM.providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
             },
             claudeEffortLevelProvider: { [weak agentModeVM] in
@@ -590,6 +600,7 @@ enum SettingsTab: String, CaseIterable {
     case keyboardShortcuts
     case advanced
     case telemetry
+    case remote
     case notifications
     case chatSettings
     case apiGeneral
@@ -621,6 +632,7 @@ enum SettingsTab: String, CaseIterable {
         case .keyboardShortcuts: "Keyboard Shortcuts"
         case .advanced: "Advanced"
         case .telemetry: "Telemetry"
+        case .remote: "Remote"
         case .notifications: "Notifications"
         case .chatSettings: "Chat Settings"
         case .apiGeneral: "API Providers"
@@ -654,6 +666,7 @@ enum SettingsTab: String, CaseIterable {
         case .keyboardShortcuts: "keyboard"
         case .advanced: "gearshape.2"
         case .telemetry: "lock.shield"
+        case .remote: "antenna.radiowaves.left.and.right"
         case .notifications: "bell.badge"
         case .chatSettings: "message"
         case .apiGeneral: "key"
@@ -702,7 +715,7 @@ enum SettingsTab: String, CaseIterable {
             .workspaces
 
         // General
-        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry:
+        case .appearance, .notifications, .licenseUpdates, .keyboardShortcuts, .advanced, .telemetry, .remote:
             .general
 
         // Copy & Chat workflows
@@ -807,6 +820,22 @@ enum SettingsTab: String, CaseIterable {
             ]
         case .telemetry:
             ["telemetry", "privacy", "crash", "diagnostics", "sentry"]
+        case .remote:
+            [
+                "remote",
+                "remote control",
+                "phone",
+                "mobile",
+                "pairing",
+                "qr code",
+                "bonjour",
+                "local network",
+                "https",
+                "tls",
+                "gateway",
+                "read only",
+                "observe"
+            ]
         case .notifications:
             [
                 "notifications",

@@ -1,20 +1,14 @@
 import Combine
-import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 
 struct AgentRepromptPill: View {
     let props: AgentRepromptPillProps
-    @ObservedObject var store: AgentRepromptUIStore
     let viewModel: AgentModeViewModel
-    let setEnabled: (Bool, String?) -> Void
+    let canRepromptDraft: Bool
+    let setEnabled: (Bool) -> Void
     let openSettings: () -> Void
-    @State private var showingDisclosure = false
-    @State private var disclosedProviderID: String?
-    @State private var oneShotRequestID: UUID?
-    @State private var showingHowItWorks = false
-    /// The composer that opened the disclosure, captured at open time rather than at dismissal.
-    @State private var disclosureSourceTabID: UUID?
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @ObservedObject private var shortcutDisplay = GlobalKeyboardShortcutsCoordinator.shared.bindingDisplay
 
@@ -24,66 +18,66 @@ struct AgentRepromptPill: View {
 
     /// Model availability loads asynchronously after the pill snapshot is first built.
     /// Rebuild the snapshot when it changes so first use does not stay on "Choose a model".
-    private var availableModelChanges: AnyPublisher<[AIModel], Never> {
-        viewModel.promptManager?.$availableModels.dropFirst().eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
+    private var availableModelChanges: AnyPublisher<Void, Never> {
+        guard let promptManager = viewModel.promptManager else { return Empty().eraseToAnyPublisher() }
+        let models = promptManager.$availableModels.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        guard let api = promptManager.apiSettingsViewModel else { return models }
+        // Key validation can fail without publishing a new model list.
+        let readiness = Publishers.MergeMany([
+            api.$isAnthropicKeyValid, api.$isOpenAIKeyValid, api.$isGeminiKeyValid,
+            api.$isAzureKeyValid, api.$isOpenRouterKeyValid, api.$isOllamaURLValid,
+            api.$isOllamaModelValid, api.$isDeepSeekKeyValid, api.$isFireworksKeyValid,
+            api.$isCustomProviderValid, api.$isGrokKeyValid, api.$isGroqKeyValid,
+            api.$isZaiKeyValid, api.$isAntigravityCLIInstalled
+        ].map { $0.removeDuplicates().dropFirst().map { _ in () }.eraseToAnyPublisher() })
+        return models.merge(with: api.$agentAvailability.dropFirst().map { _ in () }, readiness)
+            .eraseToAnyPublisher()
     }
 
     var body: some View {
         HStack(spacing: 4) {
             AgentIconTogglePill(systemImage: "wand.and.sparkles", isOn: props.isOn, isBusy: props.isPreparing) {
-                if props.isOn { setEnabled(false, nil) }
-                else if !props.isAvailable { openSettings() }
-                else if props.requiresDisclosure {
-                    disclosedProviderID = props.providerID
-                    oneShotRequestID = nil
-                    disclosureSourceTabID = viewModel.currentTabID
-                    showingDisclosure = true
-                } else { setEnabled(true, nil) }
+                if props.isOn { setEnabled(false) }
+                else if props.isAvailable {
+                    if viewModel.validateRepromptPillDisclosure(props) { setEnabled(true) }
+                } else { openSettings() }
             }
             if !props.isAvailable { modelChooser }
         }
-        .hoverTooltip(props.unavailableReason ?? "Re-prompt · \(viewModel.repromptMode.displayName). Return rewrites, Return again sends\(rewriteKey.isEmpty ? "" : "; \(rewriteKey) rewrites again"). Model: \(props.modelDisplayName ?? "unavailable").", .top)
+        .hoverTooltip(props.unavailableReason ?? helpText, .top)
         .accessibilityLabel("Re-prompt")
         .accessibilityValue(props.isOn ? "On" : "Off")
         .contextMenu {
-            if windowIsPresentationVisible {
-                let models = viewModel.repromptMenuModels()
-                AgentRepromptModelPicker(
-                    selection: Binding(get: { viewModel.repromptModelSelectionRaw() }, set: { viewModel.setRepromptModelRaw($0) }),
-                    availableModels: models.configured,
-                    resolvedModel: models.resolved
-                )
-                if !viewModel.repromptModelSelectionRaw().isEmpty {
-                    Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
-                }
-                Picker("Mode", selection: Binding(get: { viewModel.repromptMode }, set: { viewModel.setRepromptMode($0) })) {
-                    ForEach(AgentRepromptMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                }
-                Toggle("Include recent chat context", isOn: Binding(get: { viewModel.repromptIncludesRecentChat }, set: { viewModel.setRepromptIncludesRecentChat($0) }))
-                Text("Resolved: \(models.resolved?.displayName ?? "unavailable")")
-                Button("Agent Models Settings", action: openSettings)
+            // Window occlusion can change while AppKit measures the open menu (REPOPROMPT-DK).
+            // Keep root items present and use the snapshot for their contents and enablement.
+            Button("Re-prompt This Draft", action: repromptCurrentDraft)
+                .disabled(!canRepromptDraft || !props.isAvailable || props.isPreparing)
+            Text(
+                props.dataDisclosure.isEmpty
+                    ? props.unavailableReason ?? "Choose a model to see what Re-prompt sends."
+                    : props.dataDisclosure.joined(separator: "\n")
+            )
+            Divider()
+            AgentRepromptModelPicker(
+                selection: Binding(get: { viewModel.repromptModelSelectionRaw() }, set: { viewModel.setRepromptModelRaw($0) }),
+                availableModels: props.configuredModels,
+                resolvedModel: props.resolvedModel
+            )
+            Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
+                .disabled(props.modelSelectionRaw.isEmpty)
+            Picker("Mode", selection: Binding(get: { viewModel.repromptMode }, set: { viewModel.setRepromptMode($0) })) {
+                ForEach(AgentRepromptMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
+            Toggle("Include recent chat context", isOn: Binding(get: { viewModel.repromptIncludesRecentChat }, set: { viewModel.setRepromptIncludesRecentChat($0) }))
+            Button("Agent Models Settings", action: openSettings)
         }
-        .onAppear { viewModel.syncStatusPillsUIState() }
+        .onAppear { viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot()) }
         .onReceive(availableModelChanges) { _ in
-            // @Published emits in willSet. Resolve after the new model list is stored.
+            // @Published emits in willSet. Resolve after the new state is stored.
             Task { @MainActor in
                 await Task.yield()
-                viewModel.syncStatusPillsUIState()
+                viewModel.ui.statusPills.update(viewModel.makeStatusPillsSnapshot())
             }
-        }
-        .onReceive(store.$oneShotDisclosureRequest) { request in
-            guard let request else { return }
-            oneShotRequestID = request.id
-            disclosedProviderID = viewModel.repromptPillProps().providerID
-            disclosureSourceTabID = request.target.tabID
-            showingDisclosure = true
-        }
-        .popover(isPresented: $showingDisclosure) { disclosure }
-        .onChange(of: showingDisclosure) { _, showing in
-            guard !showing else { return }
-            if store.oneShotDisclosureRequest?.id == oneShotRequestID { store.oneShotDisclosureRequest = nil }
-            disclosureSourceTabID = nil
         }
     }
 
@@ -91,12 +85,13 @@ struct AgentRepromptPill: View {
     private var modelChooser: some View {
         Menu {
             if windowIsPresentationVisible {
-                let models = viewModel.configuredRepromptModels()
-                if models.isEmpty { Text("No supported model is connected") }
-                ForEach(models, id: \.rawValue) { model in
+                if props.configuredModels.isEmpty {
+                    Text("No supported model is connected")
+                }
+                ForEach(props.configuredModels, id: \.rawValue) { model in
                     Button(model.displayName) { viewModel.setRepromptModelRaw(model.rawValue) }
                 }
-                if !viewModel.repromptModelSelectionRaw().isEmpty {
+                if !props.modelSelectionRaw.isEmpty {
                     Divider()
                     Button("Use automatic default") { viewModel.useAutomaticRepromptModel() }
                 }
@@ -111,51 +106,17 @@ struct AgentRepromptPill: View {
         .accessibilityLabel("Choose Re-prompt model")
     }
 
-    private var disclosure: some View {
-        let model = viewModel.resolvedRepromptModel()
-        let lines = AgentRepromptDisclosure.summary(
-            modelName: model?.displayName ?? props.modelDisplayName ?? "the selected model",
-            routeName: model.map { viewModel.repromptRouteName(for: $0) } ?? "its provider",
-            includesRecentChat: viewModel.repromptIncludesRecentChat
-        )
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(oneShotRequestID == nil ? "Enable Re-prompt?" : "Re-prompt this message?").font(.headline)
-            ForEach(lines, id: \.self) { line in
-                Label { Text(line) } icon: { Image(systemName: "circle.fill").font(.system(size: 4)) }
-                    .font(.caption).fixedSize(horizontal: false, vertical: true)
-            }
-            DisclosureGroup("How it works", isExpanded: $showingHowItWorks) {
-                Text(AgentRepromptDisclosure.howItWorks(
-                    rewriteKey: rewriteKey,
-                    sendOriginalKey: shortcutDisplay.localLabel(for: .repromptSendOriginal)
-                ))
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            .font(.caption)
-            HStack {
-                Spacer()
-                Button("Cancel  ⎋") {
-                    if store.oneShotDisclosureRequest?.id == oneShotRequestID { store.oneShotDisclosureRequest = nil }
-                    dismissDisclosureReturningToComposer()
-                }
-                .keyboardShortcut(.cancelAction)
-                Button(oneShotRequestID == nil ? "Enable  ↩" : "Re-prompt once  ↩") {
-                    if let oneShotRequestID, let disclosedProviderID {
-                        viewModel.confirmOneShotReprompt(requestID: oneShotRequestID, providerID: disclosedProviderID)
-                    } else { setEnabled(true, disclosedProviderID) }
-                    dismissDisclosureReturningToComposer()
-                }
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding()
-        .frame(width: 360)
+    private var helpText: String {
+        let toggle = props.isOn ? "Turn off Re-prompt on Send." : "Turn on Re-prompt on Send."
+        let manual = rewriteKey.isEmpty ? "Use Re-prompt This Draft from the menu." : "\(rewriteKey) rewrites this draft once."
+        let details = props.dataDisclosure.joined(separator: " ")
+        return "\(toggle) \(manual) \(details)"
     }
 
-    private func dismissDisclosureReturningToComposer() {
-        let tabID = disclosureSourceTabID
-        showingDisclosure = false
-        guard viewModel.currentTabID == tabID else { return }
-        store.requestComposerFocus(tabID: tabID)
+    private func repromptCurrentDraft() {
+        guard canRepromptDraft, viewModel.validateRepromptPillDisclosure(props),
+              let tabID = viewModel.currentTabID, let session = viewModel.sessions[tabID],
+              let target = viewModel.makeComposerSubmitTarget(tabID: tabID, session: session) else { return }
+        _ = viewModel.requestComposerRepromptAgain(target: target, text: session.draftText)
     }
 }

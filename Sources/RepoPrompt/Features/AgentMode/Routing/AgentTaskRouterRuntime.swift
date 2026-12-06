@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 

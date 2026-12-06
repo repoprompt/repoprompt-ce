@@ -17,7 +17,7 @@ extension GrokBuildAgentConfig {
     ) {
         self.init(
             commandName: commandName,
-            additionalPathHints: CLIPathHints.grokBuild,
+            additionalPathHints: CLILaunchProfiles.grokBuildProviderSpecificPaths,
             enableDebugLogging: enableDebugLogging,
             modelString: modelString,
             includeRepoPromptMCPServer: includeRepoPromptMCPServer,

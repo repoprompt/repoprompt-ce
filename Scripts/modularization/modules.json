@@ -2,9 +2,23 @@
   "version": 1,
   "description": "First-party SwiftPM target ownership and permitted direct target dependencies. External package products are checked by SwiftPM.",
   "modules": {
+    "CCodexZstdDecoder": {
+      "source_root": "Vendor/Zstandard",
+      "allowed_dependencies": []
+    },
     "CSwiftPCRE2": {
       "source_root": "Sources/CSwiftPCRE2",
       "allowed_dependencies": []
+    },
+    "Cuchardet": {
+      "source_root": "Vendor/UniversalCharsetDetection/Sources/Cuchardet",
+      "allowed_dependencies": []
+    },
+    "UniversalCharsetDetection": {
+      "source_root": "Vendor/UniversalCharsetDetection/Sources/UniversalCharsetDetection",
+      "allowed_dependencies": [
+        "Cuchardet"
+      ]
     },
     "RepoPrompt": {
       "source_root": "Sources/RepoPromptExecutable",
@@ -16,15 +30,20 @@
       "source_root": "Sources/RepoPrompt",
       "allowed_dependencies": [
         "RepoPromptClaudeProvider",
+        "RepoPromptClaudeCompatibleProvider",
         "RepoPromptAgentProviderContracts",
         "RepoPromptHTTPProviders",
         "RepoPromptACPProviders",
         "RepoPromptCodexProvider",
         "RepoPromptAIContracts",
+        "CCodexZstdDecoder",
         "CSwiftPCRE2",
+        "Cuchardet",
+        "UniversalCharsetDetection",
         "RepoPromptC",
         "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
+        "RepoPromptAgentRuntime",
         "RepoPromptFoundation",
         "RepoPromptInstrumentation",
         "RepoPromptProcess",
@@ -39,7 +58,9 @@
         "RepoPromptWorkspaceCore",
         "Sparkle",
         "RepoPromptWorkspaceContext",
-        "RepoPromptMCPServer"
+        "RepoPromptMCPServer",
+        "RepoPromptDesignSystem",
+        "RepoPromptSettingsUI"
       ],
       "test_target": "RepoPromptTests"
     },
@@ -62,9 +83,19 @@
         "RepoPromptCodeMapCore"
       ]
     },
+    "RepoPromptCodeMapPublicAPITests": {
+      "source_root": "Tests/RepoPromptCodeMapPublicAPITests",
+      "allowed_dependencies": [
+        "RepoPromptCodeMapCore"
+      ]
+    },
+    "RepoPromptClaudeCompatibleProvider": {
+      "source_root": "Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider",
+      "allowed_dependencies": []
+    },
     "RepoPromptClaudeProvider": {
       "source_root": "Sources/RepoPromptClaudeProvider",
-      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota"],
+      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptClaudeCompatibleProvider"],
       "test_target": "RepoPromptClaudeProviderTests",
       "app_free_tests": true
     },
@@ -132,6 +163,34 @@
       "source_root": "Tests/RepoPromptProviderQuotaTests",
       "allowed_dependencies": [
         "RepoPromptProviderQuota"
+      ]
+    },
+    "RepoPromptAgentRuntime": {
+      "source_root": "Sources/RepoPromptAgentRuntime",
+      "allowed_dependencies": [
+        "RepoPromptAgentProviderContracts",
+        "RepoPromptAIContracts",
+        "RepoPromptDomainRuntime",
+        "RepoPromptInstrumentation",
+        "RepoPromptPersistence",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
+        "RepoPromptVCS"
+      ],
+      "test_target": "RepoPromptAgentRuntimeTests",
+      "app_free_tests": true
+    },
+    "RepoPromptAgentRuntimeTests": {
+      "source_root": "Tests/RepoPromptAgentRuntimeTests",
+      "allowed_dependencies": [
+        "RepoPromptAgentProviderContracts",
+        "RepoPromptAgentRuntime",
+        "RepoPromptAIContracts",
+        "RepoPromptDomainRuntime",
+        "RepoPromptPersistence",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
+        "RepoPromptVCS"
       ]
     },
     "RepoPromptDomainRuntime": {
@@ -244,13 +303,21 @@
         "RepoPromptRegexCore"
       ]
     },
+    "RepoPromptRegexPublicAPITests": {
+      "source_root": "Tests/RepoPromptRegexPublicAPITests",
+      "allowed_dependencies": [
+        "RepoPromptRegexCore"
+      ]
+    },
     "RepoPromptFileSystem": {
       "source_root": "Sources/RepoPromptFileSystem",
       "allowed_dependencies": [
         "RepoPromptFoundation",
         "RepoPromptDomainRuntime",
         "RepoPromptWorkspaceCore",
-        "RepoPromptC"
+        "RepoPromptC",
+        "UniversalCharsetDetection",
+        "Cuchardet"
       ],
       "test_target": "RepoPromptFileSystemTests",
       "app_free_tests": true
@@ -323,6 +390,12 @@
       "source_root": "Tests/RepoPromptTestSupport",
       "allowed_dependencies": []
     },
+    "RepoPromptSentryTests": {
+      "source_root": "Tests/RepoPromptSentryTests",
+      "allowed_dependencies": [
+        "RepoPromptApp"
+      ]
+    },
     "RepoPromptTests": {
       "source_root": "Tests/RepoPromptTests",
       "allowed_dependencies": [
@@ -335,6 +408,7 @@
         "RepoPromptApp",
         "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
+        "RepoPromptAgentRuntime",
         "RepoPromptFoundation",
         "RepoPromptInstrumentation",
         "RepoPromptMCPCore",
@@ -350,7 +424,9 @@
         "RepoPromptWorkspaceCore",
         "RepoPromptWorkspaceContext",
         "RepoPromptWorkspaceContextTestSupport",
-        "RepoPromptMCPServer"
+        "RepoPromptMCPServer",
+        "RepoPromptDesignSystem",
+        "RepoPromptSettingsUI"
       ]
     },
     "RepoPromptWorkspaceCore": {
@@ -452,6 +528,38 @@
         "RepoPromptShared",
         "RepoPromptInstrumentation"
       ]
+    },
+    "RepoPromptRemoteProtocolTests": {
+      "source_root": "Tests/RepoPromptRemoteProtocolTests",
+      "allowed_dependencies": []
+    },
+    "RepoPromptIrohSpikeMac": {
+      "source_root": "Spikes/IrohTransportSpikeMac",
+      "allowed_dependencies": []
+    },
+    "RepoPromptDesignSystem": {
+      "source_root": "Sources/RepoPromptDesignSystem",
+      "allowed_dependencies": ["RepoPromptC", "RepoPromptInstrumentation", "RepoPromptSettingsCore"],
+      "test_target": "RepoPromptDesignSystemTests",
+      "app_free_tests": true
+    },
+    "RepoPromptDesignSystemTests": {
+      "source_root": "Tests/RepoPromptDesignSystemTests",
+      "allowed_dependencies": ["RepoPromptDesignSystem"]
+    },
+    "RepoPromptSettingsUI": {
+      "source_root": "Sources/RepoPromptSettingsUI",
+      "allowed_dependencies": [
+        "RepoPromptDesignSystem",
+        "RepoPromptSettingsCore",
+        "RepoPromptSecureStorage"
+      ],
+      "test_target": "RepoPromptSettingsUITests",
+      "app_free_tests": true
+    },
+    "RepoPromptSettingsUITests": {
+      "source_root": "Tests/RepoPromptSettingsUITests",
+      "allowed_dependencies": ["RepoPromptSettingsUI", "RepoPromptSecureStorage"]
     }
   },
   "moved_families": {
@@ -845,7 +953,13 @@
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeTrackedCheckoutClone.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/JJCommandRunner.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/VCSBackend.swift",
-        "Sources/RepoPrompt/Infrastructure/VCS/VCSModels.swift"
+        "Sources/RepoPrompt/Infrastructure/VCS/VCSModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitBranchSwitchModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitReadSafety.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeDefaultPathPlanner.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeIncludeCopier.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeMergePreviewPublisher.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/JujutsuBackend.swift"
       ]
     },
     "Persistence": {
@@ -912,6 +1026,207 @@
         "Sources/RepoPrompt/Infrastructure/MCP/BootstrapSocketOwnership.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPBootstrapMessages.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/RepoPromptMCPInstructions.swift"
+      ]
+    },
+    "AgentRuntime": {
+      "owner": "RepoPromptAgentRuntime",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentChatModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentTranscriptModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentLaneUpdateDisplayAttribution.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/CompressedTranscriptItem.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentToolNamePolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/UserInteractionModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentLogModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentSessionHandoffInstructionsPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentSessionSelfCompactNotePolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Views/ToolCards/ToolJSON.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Views/ToolCards/ToolArgsDTOs.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Views/ToolCards/ClusterToolCategory.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Views/ToolCards/ToolCardProjectionCache.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentTranscriptServices.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentToolResultPersistencePolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentToolCardRenderSummary.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentWebToolActionPresentation.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentAskUserTranscriptExchange.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentTranscriptToolVisibilityPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentTranscriptHistoricalTruncationPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentTranscriptPolicyPipeline.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentTranscriptQualityRepair.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPassiveStatusNotices.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkAutoWakeSnooze.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkReadOnlyApprovalPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkSubagentCensus.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPresentationNotifications.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentOracleRoutingPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunRuntimeValues.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionSaveQueue.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/PerKeyTaskStore.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/WorkspaceLifetime/ListenerRegistry.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactInstantReturn.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactNoteEnvelope.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AgentAutomationTurnAudit.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSession.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionMetadataIndex.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRestoreSupport.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionSubscriptionBinding.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionTranscriptBuilder.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeBinding.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionWorktreeMergeOperation.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactState.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkAutoWakeModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkDeliveryReadiness.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkLocalInputDisclosure.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkManagedSteer.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkPendingSend.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkRetainedLocalInputIndex.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkSendTransaction.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkStopTransaction.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkTranscriptSanitizer.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Transcript/AgentProviderHandover.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/Shared/CodexThreadInstructionMode.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentRepromptHistory.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/AgentRepromptModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Models/CodexHookApprovalModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AgentTaskRouterDemandSource.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AgentTaskRoutingTaskExcerpt.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AutoEffortConfiguration.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AutoEffortDecisionPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AutoEffortTaskSummary.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AutoWorkflowDecisionPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/Backends/Jev/JevJudgmentBatch.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/Backends/Jev/JevRoutingClient.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/Backends/Jev/JevRoutingResponseInterpreter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/Backends/OpenAIDecisions/OpenAIDecisionsRoutingClient.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/Backends/OpenAIDecisions/OpenAIDecisionsRoutingResponseInterpreter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/Backends/OpenAIDecisions/OpenAIDecisionsWireModels.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/DecisionRoutingCapabilities.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/DecisionRoutingTiming.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAbortArtifactFilter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerEventListener.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerLaunchPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeInvalidToolErrorFilter.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeOverflowRecoveryPolicy.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeTurnSizeFailure+Presentation.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexRuntimeWorkspacePaths.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexSteerAckTracker.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeContinuityRecovery.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/DelegationScopeStore.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/OverseerContinuityRepository.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Delegation/WorktreeOwnershipStore.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactNativeCompletionCoordinator.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SelfCompact/AgentSelfCompactTerminalScheduler.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionOversightIntentStore.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Decisions/DecisionCoordinator.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Decisions/DecisionModels.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Decisions/DecisionService.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Decisions/DecisionServiceSettings.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Decisions/FiniteChoiceDecisionValidator.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexHookTrustModels.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/AppServer/CodexHookTrustService.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionDiskWriter.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceSessionSidecarMigration.swift",
+        "Sources/RepoPrompt/Features/AgentMode/WorkspaceDirectoryName.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift"
+      ]
+    },
+    "DesignSystemUI": {
+      "owner": "RepoPromptDesignSystem",
+      "former_app_roots": [
+        "Sources/RepoPrompt/Infrastructure/UI/Composer",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown",
+        "Sources/RepoPrompt/Infrastructure/UI/Services",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip",
+        "Sources/RepoPrompt/Infrastructure/UI/Typography"
+      ],
+      "former_app_files": [
+        "Sources/RepoPrompt/Infrastructure/UI/Agent/TimeoutCountdownView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/AgentModePerfRecorderEnvironment.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/AppSidebarSizing.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/BubbleColors.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ButtonStyles.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CGColorExtensions.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CheckboxView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CodeBlockView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CodeViewMetrics.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CollapsibleUserMessage.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CompactDualActionButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ContinuousMouseTrackingView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/DebouncedHoverModifier.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/Debouncer.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/DebugBuildIdentity.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/DualClickPopoverButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ExpandableBottomPanel.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/FileButtonStyle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/IconBadgeButtonStyle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/MessageTimestampEnvironment.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/MessageTimestampFormatter.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/NSColorExtensions.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/NotificationsButtonView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/PlainProseTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ResizeHandle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/RoundedCornerRect.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ScrollOffsetPreferenceKey.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ScrollOffsetReader.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ScrollableCodeTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/SettingsButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/StableMenuButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/TooltipBubble.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Composer/ComposerChrome.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/AgentTranscriptTailRenderProbe.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/BareURLLinkifier.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/CodeHighlightCache.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/CodeHighlighter.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/EnhancedMarkdownCompiler.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/EnhancedMarkdownView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/MarkdownFileLinkInteraction.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/MarkdownStructureDirection.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/MarkdownTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/PreHighlightedCodeBlock.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/TextViewRangeSafety.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Mentions/FileMentionPickerStyle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Mentions/MentionAssets.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Mentions/MentionModels.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/ScreenVisibleFrameResolver.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/AsyncUserWaiter.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/InputMonitor.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/OpenPanelService.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/PromptClipboardIntentCoordinator.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextDirectionPolicy.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/ConstrainedTextKitVIew.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionDrawingLayoutManager.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionOverlayController.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionSuggestionView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/TextFieldResizeHandle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/TextKitView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/TextViewUndoSafeReplacement.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/AnchorGeometryView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/TooltipHoverRuntime.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/TooltipOverlayController.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/TooltipPendingPresentation.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Typography/FontPreset.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Typography/FontScaleManager.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/WindowPresentationEnvironment.swift"
+      ]
+    },
+    "SettingsUI": {
+      "owner": "RepoPromptSettingsUI",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/Settings/ViewModels/SecureStorageRepairViewModel.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/Components/ReadOnlyInputBox.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/Components/SubscriptionAccountsReadOnlySection.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/GlobalSettingsPersistenceBlockBanner.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/PresetPersistenceErrorAlertHost.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/Router/RouterSettingsAccordionContent.swift",
+        "Sources/RepoPrompt/Features/Settings/Views/SecureStorageRepairView.swift"
+      ]
+    },
+    "WorkspaceCoreValueTypes": {
+      "owner": "RepoPromptWorkspaceCore",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceColor.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceStoragePreference.swift"
       ]
     }
   }

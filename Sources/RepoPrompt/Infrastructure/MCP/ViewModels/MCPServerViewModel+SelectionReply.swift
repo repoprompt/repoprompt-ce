@@ -606,7 +606,7 @@ extension MCPServerViewModel {
         }
 
         if let v = viewMode, v == "codemaps" {
-            reply = SelectionReplyAssembler.applyViewFilter(reply, view: v)
+            reply = reply.filtered(view: v)
         }
         return reply
     }

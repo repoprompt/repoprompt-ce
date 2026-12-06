@@ -23,104 +23,207 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         }
     }
 
-    func testColdSavedTargetCreatesBindsMergesAndUnbindsThroughPreparedCanonicalWriter() async throws {
-        try await withFixture { fixture in
-            let manager = WindowStatesManager.shared
-            // Keep the production prepared owner available across the three separate commands
-            // and their durable reads. The host must release its own nested hold each time;
-            // otherwise normal idle retirement may legitimately refuse the next command.
-            manager.beginPreparedOversightPreparation(fixture.sessionID)
-            @MainActor func cleanupPreparedOwner() async {
-                manager.endPreparedOversightPreparation(fixture.sessionID)
-                if manager.preparedOversightWindows[fixture.sessionID] != nil {
-                    let released = await manager.releasePreparedOversightOwnerForVisit(sessionID: fixture.sessionID)
-                    XCTAssertTrue(released)
-                }
-            }
-            do {
-                let viewModel = fixture.window.agentModeViewModel
-                let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
-                let savedSource = try await fixture.savedSession()
-                let source = try XCTUnwrap(savedSource)
-                _ = try await AgentSessionDataService.shared.saveAgentSession(source, for: workspace)
-                // Use the same real durable service as saved-target preparation, including if it can
-                // reuse the visible composition. No acknowledgement stub or post-command flush.
-                viewModel.test_setAgentSessionSaver { payload, workspace, count in
-                    try await AgentSessionDataService.shared.saveAgentSession(
-                        payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
-                    )
-                }
-                viewModel.test_removeSession(tabID: fixture.session.tabID)
-                XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID))
-                let host = SessionAdminWindowsWorktreeHost()
-                let created = try await host.createWorktree(
-                    forSession: fixture.sessionID, repoRoot: nil, branch: "e2e/cold-target", baseRef: nil,
-                    isStillAuthorized: { true }
-                )
-                XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
-                let sourcePath = URL(fileURLWithPath: created.path)
-                try fixture.git.write("cold merge\n", to: "cold-merge.txt", at: sourcePath)
-                try fixture.git.stage("cold-merge.txt", at: sourcePath)
-                try fixture.git.commit("Cold target change", at: sourcePath)
-                var published: Set<String>?
-                _ = try await host.bindWorktree(
-                    sessionID: fixture.sessionID, worktree: created.path, repoRoot: nil,
-                    isStillAuthorized: { true }, admitBindings: { _ in }, bindingsCommitted: { published = $0 }
-                )
-                XCTAssertEqual(published, [created.worktreeID])
-                let bound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
-                XCTAssertEqual(bound?.worktreeBindings.map(\.worktreeID), [created.worktreeID])
-                XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
-                _ = try await host.previewMerge(sessionID: fixture.sessionID, repoRoot: nil, mergeTarget: "@main", isStillAuthorized: { true })
-                let mergeCommand = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
-                let mergeOperation = try mergeCommand.writer.scope.worktrees.statusMerge(command: mergeCommand, operationID: nil)
-                let probe = MergeCommitProbe()
-                let controller = DomainMutationCommitController(
-                    physicalMutationGuard: { await probe.physicalCheck()
-                        return nil
-                    },
-                    willCommit: { await probe.commit() }
-                )
-                var applyFinished = false
-                let applying = Task { @MainActor in
-                    defer { applyFinished = true }
-                    return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
-                        try await host.applyMerge(sessionID: fixture.sessionID, operationID: mergeOperation.id, isStillAuthorized: { true })
+    func testColdSavedTargetCreatesBindsMergesAndUnbindsThroughCanonicalHost() async throws {
+        try await exerciseColdSavedTarget(holdingRootReconciliation: false)
+    }
+
+    func testColdSavedTargetWaitsForRootReconciliationBeforeRepositoryDiscovery() async throws {
+        try await exerciseColdSavedTarget(holdingRootReconciliation: true)
+    }
+
+    func testColdSavedTargetRetainsAuthorizationRefusalAfterRootReconciliation() async throws {
+        try await exerciseColdSavedTarget(holdingRootReconciliation: true, revokeAuthorization: true)
+    }
+
+    func testColdSavedTargetReportsReadinessFailureUnlessAuthorityEnded() async throws {
+        for revoked in [false, true] {
+            try await exerciseColdSavedTarget(holdingRootReconciliation: true, revokeAuthorization: revoked, rootFailure: .accessDenied)
+        }
+    }
+
+    func testColdSavedTargetWithoutRepositoryRootsReportsNoGitRepository() async throws {
+        try await exerciseColdSavedTarget(holdingRootReconciliation: false, withoutRepositoryRoots: true)
+    }
+
+    private func exerciseColdSavedTarget(
+        holdingRootReconciliation: Bool, revokeAuthorization: Bool = false,
+        rootFailure: WorkspaceRootReadinessFailure.Availability? = nil,
+        withoutRepositoryRoots: Bool = false
+    ) async throws {
+        try await withFixture(withoutRepositoryRoots: withoutRepositoryRoots) { fixture in
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            try await CanonicalSavedWorkspaceFixture.run(workspace) { canonicalWorkspace in
+                let manager = WindowStatesManager.shared
+                let rootGate = WorkspaceAuthorityRootTestFixture.Gate()
+                let rootEntered = XCTestExpectation(description: "canonical root reconciliation held before filesystem probe")
+                let originalCheckpoint = manager.test_savedHostRootProbeCheckpoint
+                let originalMode = try FileManager.default.attributesOfItem(atPath: fixture.repository.path)[.posixPermissions]
+                if holdingRootReconciliation {
+                    manager.test_savedHostRootProbeCheckpoint = { event in
+                        guard event.phase == .beforeFileSystem else { return }
+                        rootEntered.fulfill()
+                        await rootGate.wait()
                     }
                 }
-                defer { applying.cancel() }
-                try await AsyncTestWait.waitUntil("cold target merge review or early refusal") {
-                    mergeCommand.writer.session.pendingWorktreeMergeReview != nil || applyFinished
+                defer {
+                    rootGate.release()
+                    manager.test_savedHostRootProbeCheckpoint = originalCheckpoint
+                    if let originalMode { try? FileManager.default.setAttributes([.posixPermissions: originalMode], ofItemAtPath: fixture.repository.path) }
                 }
-                if applyFinished { _ = try await applying.value }
-                let review = try XCTUnwrap(mergeCommand.writer.session.pendingWorktreeMergeReview)
-                XCTAssertTrue(try XCTUnwrap(mergeCommand.writer.scope.installedInteractions).submitWorktreeMergeReviewDecision(
-                    command: mergeCommand, reviewID: review.id, decision: .accept
-                ))
-                _ = try await applying.value
-                let merged = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
-                XCTAssertEqual(merged?.worktreeMergeOperations.first?.status, .completed)
-                XCTAssertEqual(mergeCommand.writer.session.runState, .idle, "Standalone review must return to its original idle state")
-                let commits = await probe.commits
-                let physicalChecks = await probe.physicalChecks
-                XCTAssertGreaterThan(commits, 0, "Admin root composition must forward the outer journal")
-                XCTAssertGreaterThan(physicalChecks, 0, "Admin root composition must retain outer physical policy")
-                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.repository.appendingPathComponent("cold-merge.txt").path))
-                XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
-                let removed = try await host.unbindWorktrees(
-                    sessionID: fixture.sessionID, worktreeID: nil, isStillAuthorized: { true }, bindingsRemoved: { _ in }
-                )
-                XCTAssertEqual(removed, [created.worktreeID])
-                let unbound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
-                XCTAssertEqual(unbound?.worktreeBindings, [])
-                XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
-                fixture.assertForegroundUnchanged()
-            } catch {
+                // Keep the same canonical writer across the commands and their durable reads.
+                manager.beginPreparedOversightPreparation(fixture.sessionID)
+                @MainActor func cleanupPreparedOwner() async {
+                    let files: WorkspaceFileContextStore? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: fixture.sessionID) {
+                        writer.scope.executableHost?.workspaceActivation?.catalogFileLease?.resources.files
+                    } else { nil }
+                    manager.endPreparedOversightPreparation(fixture.sessionID)
+                    if let files {
+                        let released = await manager.releasePreparedOversightOwnerForVisit(sessionID: fixture.sessionID)
+                        XCTAssertTrue(released)
+                        let remainingRoots = await files.rootRefs()
+                        XCTAssertTrue(remainingRoots.isEmpty, "Retirement releases the exact independently owned roots")
+                    }
+                }
+                do {
+                    let viewModel = fixture.window.agentModeViewModel
+                    let savedSource = try await fixture.savedSession()
+                    let source = try XCTUnwrap(savedSource)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(source, for: canonicalWorkspace)
+                    let record = try await AgentSessionDataService.shared.metadataRecordForSessionID(fixture.sessionID, for: canonicalWorkspace)
+                    XCTAssertNotNil(record)
+                    // No acknowledgement stub or post-command flush on the independent host.
+                    viewModel.test_removeSession(tabID: fixture.session.tabID)
+                    XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID))
+                    let host = SessionAdminWindowsWorktreeHost()
+                    var authorized = true
+                    var createFinished = false
+                    let creating = Task { @MainActor in
+                        defer { createFinished = true }
+                        return try await host.createWorktree(
+                            forSession: fixture.sessionID, repoRoot: nil, branch: "e2e/cold-target", baseRef: nil,
+                            isStillAuthorized: { authorized }
+                        )
+                    }
+                    if holdingRootReconciliation {
+                        await fulfillment(of: [rootEntered], timeout: 10)
+                        XCTAssertFalse(createFinished, "Repository discovery must wait for root reconciliation")
+                        XCTAssertNil(try SessionAdminWindows.command(for: fixture.sessionID), "Root preparation is not a writer claim")
+                        if rootFailure == .accessDenied {
+                            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: fixture.repository.path)
+                        }
+                        if revokeAuthorization {
+                            authorized = false
+                        }
+                        rootGate.release()
+                    }
+                    if revokeAuthorization || rootFailure != nil || withoutRepositoryRoots {
+                        var refusal: SessionAdminHostError?
+                        do {
+                            _ = try await creating.value
+                            XCTFail("Unavailable repository roots or revoked authorization must prevent worktree creation")
+                        } catch let error as SessionAdminHostError {
+                            refusal = error
+                        }
+                        let expected: SessionAdminHostError = if revokeAuthorization {
+                            .authorityEnded
+                        } else if withoutRepositoryRoots {
+                            .invalid("The target session's workspace has no Git repository.")
+                        } else {
+                            .refused(
+                                code: "workspace_not_ready",
+                                detail: "The target session's workspace roots are not ready (accessDenied). Reconcile the workspace roots and retry.",
+                                nextCall: nil
+                            )
+                        }
+                        XCTAssertEqual(refusal, expected)
+                        if withoutRepositoryRoots {
+                            let owner = try XCTUnwrap(try SessionAdminWindows.command(for: fixture.sessionID)?.writer.scope.executableHost)
+                            XCTAssertEqual(owner.workspaceActivation?.catalogFileLease?.snapshot.document.metadata.repoPaths, [])
+                        }
+                        await cleanupPreparedOwner()
+                        XCTAssertNil(manager.preparedOversightPreparationInFlight[fixture.sessionID])
+                        fixture.assertForegroundUnchanged()
+                        return
+                    }
+                    let created = try await creating.value
+                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    let sourcePath = URL(fileURLWithPath: created.path)
+                    try fixture.git.write("cold merge\n", to: "cold-merge.txt", at: sourcePath)
+                    try fixture.git.stage("cold-merge.txt", at: sourcePath)
+                    try fixture.git.commit("Cold target change", at: sourcePath)
+                    var published: Set<String>?
+                    _ = try await host.bindWorktree(
+                        sessionID: fixture.sessionID, worktree: created.path, repoRoot: nil,
+                        isStillAuthorized: { true }, admitBindings: { _ in }, bindingsCommitted: { published = $0 }
+                    )
+                    XCTAssertEqual(published, [created.worktreeID])
+                    let bound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
+                    XCTAssertEqual(bound?.worktreeBindings.map(\.worktreeID), [created.worktreeID])
+                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    _ = try await host.previewMerge(sessionID: fixture.sessionID, repoRoot: nil, mergeTarget: "@main", isStillAuthorized: { true })
+                    let mergeCommand = try XCTUnwrap(SessionAdminWindows.command(for: fixture.sessionID))
+                    let mergeOperation = try mergeCommand.writer.scope.worktrees.statusMerge(command: mergeCommand, operationID: nil)
+                    let probe = MergeCommitProbe()
+                    let controller = DomainMutationCommitController(
+                        physicalMutationGuard: { await probe.physicalCheck()
+                            return nil
+                        },
+                        willCommit: { await probe.commit() }
+                    )
+                    var applyFinished = false
+                    let applying = Task { @MainActor in
+                        defer { applyFinished = true }
+                        return try await MCPDomainMutationCommitContext.controllerTaskLocal.withValue(controller) {
+                            try await host.applyMerge(sessionID: fixture.sessionID, operationID: mergeOperation.id, isStillAuthorized: { true })
+                        }
+                    }
+                    do {
+                        // Admission probes real Git checkouts before it can publish the review.
+                        try await AsyncTestWait.waitUntil("cold target merge review or early refusal", timeout: 20) {
+                            mergeCommand.writer.session.pendingWorktreeMergeReview != nil || applyFinished
+                        }
+                        if applyFinished {
+                            _ = try await applying.value
+                        }
+                        let review = try XCTUnwrap(mergeCommand.writer.session.pendingWorktreeMergeReview)
+                        let interactions = try XCTUnwrap(mergeCommand.writer.scope.installedInteractions)
+                        let accepted = interactions.submitWorktreeMergeReviewDecision(command: mergeCommand, reviewID: review.id, decision: .accept)
+                        if !accepted {
+                            applying.cancel()
+                        }
+                        XCTAssertTrue(accepted)
+                        _ = try await applying.value
+                    } catch {
+                        // Release the command's preparation claim before retiring its host.
+                        applying.cancel()
+                        _ = await applying.result
+                        throw error
+                    }
+                    let merged = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
+                    XCTAssertEqual(merged?.worktreeMergeOperations.first?.status, .completed)
+                    XCTAssertEqual(mergeCommand.writer.session.runState, .idle, "Standalone review must return to its original idle state")
+                    let commits = await probe.commits
+                    let physicalChecks = await probe.physicalChecks
+                    XCTAssertGreaterThan(commits, 0, "Admin root composition must forward the outer journal")
+                    XCTAssertGreaterThan(physicalChecks, 0, "Admin root composition must retain outer physical policy")
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.repository.appendingPathComponent("cold-merge.txt").path))
+                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    let removed = try await host.unbindWorktrees(
+                        sessionID: fixture.sessionID, worktreeID: nil, isStillAuthorized: { true }, bindingsRemoved: { _ in }
+                    )
+                    XCTAssertEqual(removed, [created.worktreeID])
+                    let unbound = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: canonicalWorkspace)
+                    XCTAssertEqual(unbound?.worktreeBindings, [])
+                    XCTAssertEqual(manager.preparedOversightPreparationInFlight[fixture.sessionID], 1)
+                    fixture.assertForegroundUnchanged()
+                } catch {
+                    rootGate.release()
+                    await cleanupPreparedOwner()
+                    throw error
+                }
                 await cleanupPreparedOwner()
-                throw error
+                XCTAssertNil(manager.preparedOversightPreparationInFlight[fixture.sessionID])
             }
-            await cleanupPreparedOwner()
-            XCTAssertNil(manager.preparedOversightPreparationInFlight[fixture.sessionID])
         }
     }
 
@@ -160,7 +263,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             ))
             fixture.session.recordRestorationAuthoritative(.persistedPayloadApplied)
             fixture.session.isDirty = true
-            let result = await viewModel.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
+            let result = await viewModel.persistenceRuntime.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
             guard case let .failure(failure) = result else { return XCTFail("An unscoped binding cannot write") }
             XCTAssertEqual(failure.message, "The session does not have a unique runtime writer for this workspace.")
             XCTAssertEqual(writes, 0)
@@ -186,12 +289,12 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             ))
             competitorScope?.replaceSessions([competitor.tabID: competitor])
             fixture.session.isDirty = true
-            let refused = await viewModel.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
+            let refused = await viewModel.persistenceRuntime.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID)
             if case .success = refused { XCTFail("Conflicting identities must never authorize a durable write") }
             XCTAssertEqual(writes, 0)
             XCTAssertTrue(fixture.session.isDirty)
             competitorScope = nil
-            try await viewModel.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID).get()
+            try await viewModel.persistenceRuntime.flushSaveRequired(for: fixture.session.tabID, workspaceID: fixture.workspaceID).get()
             XCTAssertEqual(writes, 1)
             XCTAssertFalse(fixture.session.isDirty)
             let saved = try await fixture.savedSession()
@@ -248,7 +351,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 XCTAssertEqual(repeatedEffort["result"], .string("applied"), String(describing: repeatedEffort))
                 XCTAssertEqual(repeatedEffort["changed_count"], .int(0))
                 XCTAssertEqual(repeatedEffort["state_satisfied"], .bool(true))
-                try await fixture.window.agentModeViewModel.flushSaveRequired(
+                try await fixture.window.agentModeViewModel.persistenceRuntime.flushSaveRequired(
                     for: fixture.session.tabID, workspaceID: fixture.workspaceID
                 ).get()
                 let saved = try await fixture.savedSession()
@@ -346,13 +449,14 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 peer.parentSessionID = fixture.session.parentSessionID
                 peer.createdByOverseerSessionID = fixture.session.createdByOverseerSessionID
                 peer.hasLoadedPersistedState = peerReady
-                XCTAssertEqual(fixture.replica.agentModeViewModel.test_bindingRejection(sessionID: fixture.sessionID, on: peer), .conflictingWriter)
+                XCTAssertEqual(fixture.replica.agentModeViewModel.runtimeSessionStore.bindingRejection(fixture.sessionID, on: peer), .conflictingWriter)
                 XCTAssertNil(fixture.replica.agentModeViewModel.test_installPersistentSessionBinding(
                     sessionID: fixture.sessionID, on: peer
                 ))
                 XCTAssertNil(peer.persistentSessionBindingIdentity)
-                // This refusal scenario requires legacy corruption, not an admitted second writer.
-                peer.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+                // Inject the competing claim at the same carrier after ordinary admission rejects it.
+                _ = peer.beginPersistentBindingTransition()
+                peer.installPersistentSessionBinding(.init(tabID: peer.tabID, sessionID: fixture.sessionID, workspaceID: fixture.workspaceID))
                 if peerReady { peer.recordRestorationAuthoritative(.persistedPayloadApplied) }
                 XCTAssertEqual(peer.permitsBoundOperationAndSave, peerReady)
                 XCTAssertTrue(try fixture.replica.agentModeViewModel.authoritativeLiveSession(for: fixture.sessionID) === peer)
@@ -1359,6 +1463,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
         electionRepositoryNames: (alpha: String, beta: String) = ("alpha", "beta"),
         electionRoots: ElectionRoots? = nil,
         replicaHoldsTarget: Bool = true,
+        withoutRepositoryRoots: Bool = false,
         resolver: GitRepoTargetResolver = GitRepoTargetResolver(),
         _ body: (Fixture) async throws -> Void
     ) async throws {
@@ -1396,14 +1501,14 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             let electionRepositories = try election ? Self.makeElectionRepositories(git, names: electionRepositoryNames, roots: electionRoots) : nil
             let repository = try electionRepositories?.alpha
                 ?? git.makeRepository(named: "repository", files: ["README.md": "fixture\n"])
-            let declared = electionRepositories?.declared ?? [repository]
+            let declared = withoutRepositoryRoots ? [] : electionRepositories?.declared ?? [repository]
             await replica.workspaceManager.awaitInitialized()
             await window.workspaceManager.awaitInitialized()
             let created = window.workspaceManager.createWorkspace(name: "Worktree recovery", repoPaths: declared.map(\.path), ephemeral: true)
             await window.workspaceManager.switchWorkspace(to: created, saveState: false, reason: "worktreeRecoveryTest")
             if let electionRepositories {
                 try await Self.installAdversarialOrder(electionRepositories, store: window.promptManager.workspaceFileContextStore)
-            } else {
+            } else if !withoutRepositoryRoots {
                 _ = try await window.promptManager.workspaceFileContextStore.loadRoot(path: repository.path)
             }
             var workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
@@ -1453,7 +1558,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
                 try await dataService.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
             }
             session.isDirty = true
-            try await viewModel.flushSaveRequired(for: targetTab.id, workspaceID: workspace.id).get()
+            try await viewModel.persistenceRuntime.flushSaveRequired(for: targetTab.id, workspaceID: workspace.id).get()
             XCTAssertTrue(try viewModel.authoritativeLiveSession(for: sessionID) === session)
             workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
             if replicaHoldsTarget {
@@ -1528,7 +1633,7 @@ final class SessionAdminWorktreeRecoveryTests: XCTestCase {
             var service = SessionAdminMCPToolService(
                 captureRequestMetadata: { .init(connectionID: UUID(), clientName: "worktree-recovery-test", windowID: window.windowID) },
                 requireTargetWindow: { window },
-                resolveObserverEndpoint: { _, _ in viewModel.agentSessionLinkObserverEndpoint(tabID: foregroundTabID) },
+                resolveObserverEndpoint: { _, _ in viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: foregroundTabID) },
                 scopes: { scopes }, administration: { door }
             )
             service.isToolEnabled = { true }

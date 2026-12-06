@@ -191,11 +191,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         var authorityLost = false
         for lease in batch.leases {
             let target = lease.targetSessionID
-            guard !authorityLost, context.scopes.isCurrent(lease) else {
-                authorityLost = true
-                items.append(.revoked(target))
-                continue
-            }
+            if context.appendRevocationIfNeeded(lease, authorityLost: &authorityLost, items: &items) { continue }
             guard target != observer else {
                 items.append(SessionAdminItemResult(sessionID: target, result: "not_applied", code: "self_link"))
                 continue
@@ -242,11 +238,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         var authorityLost = false
         for lease in batch.leases {
             let target = lease.targetSessionID
-            guard !authorityLost, context.scopes.isCurrent(lease) else {
-                authorityLost = true
-                items.append(.revoked(target))
-                continue
-            }
+            if context.appendRevocationIfNeeded(lease, authorityLost: &authorityLost, items: &items) { continue }
             if batch.request.preview {
                 let linked = await host.activeLinkCapabilities(observer: observer, target: target) != nil
                 items.append(SessionAdminItemResult(sessionID: target, result: linked ? "would_unlink" : "not_linked"))
@@ -475,11 +467,7 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
         var authorityLost = false
         for lease in batch.leases {
             let source = lease.targetSessionID
-            guard !authorityLost, context.scopes.isCurrent(lease) else {
-                authorityLost = true
-                items.append(.revoked(source))
-                continue
-            }
+            if context.appendRevocationIfNeeded(lease, authorityLost: &authorityLost, items: &items) { continue }
             if batch.request.preview {
                 items.append(SessionAdminItemResult(
                     sessionID: source, result: "would_move",
@@ -537,9 +525,13 @@ final class SessionAdminRestructureHandler: AgentSessionAdministrationOperationH
                 }
                 let reservation = reserve(source)
                 defer { context.scopes.release(reservation) }
-                commit = try host.commitOrganizationalPlacement(
-                    sessionID: source, parentID: destination, delegationScopeID: stampScope
-                )
+                if let preparedCommit = preparation.commit {
+                    commit = try preparedCommit(destination, stampScope)
+                } else {
+                    commit = try host.commitOrganizationalPlacement(
+                        sessionID: source, parentID: destination, delegationScopeID: stampScope
+                    )
+                }
             } catch {
                 // No placement committed for this item. Keep earlier successes and their receipts,
                 // and let later items re-validate against the placement that actually landed.

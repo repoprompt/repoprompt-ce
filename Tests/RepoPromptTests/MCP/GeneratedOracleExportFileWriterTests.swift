@@ -47,6 +47,28 @@ final class GeneratedOracleExportFileWriterTests: XCTestCase {
         }
     }
 
+    func testRevocationAtPhysicalAdmissionPreventsExport() async throws {
+        let root = try makeTemporaryRoot(name: "OracleExportAdmission")
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: root.path)
+        let destination = OracleExportDestination(workspaceID: UUID(), windowID: 1, tabID: nil, primaryRootPath: root.path)
+        let path = root.appendingPathComponent("prompt-exports/revoked.md").path
+        let gate = GeneratedOracleExportCreateGate()
+        let writer = GeneratedOracleExportFileWriter(store: store, requireCreateAuthority: {
+            await gate.wait()
+            throw CancellationError()
+        })
+        let write = Task { try await writer.write(path: path, content: "revoked", destination: destination) }
+        await gate.waitUntilEntered()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        await gate.open()
+        do {
+            _ = try await write.value
+            XCTFail("The export lost its origin during resolution")
+        } catch is CancellationError {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+    }
+
     func testGeneratedExportWriterCollisionPreservesCompetingWinner() async throws {
         let root = try makeTemporaryRoot(name: "OracleExportCompetingCreator")
         let destinationURL = root.appendingPathComponent("prompt-exports/oracle-plan-collision.md")

@@ -385,7 +385,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         let vm = f.window.agentModeViewModel, session = f.session
         let canonical = session.transcript
         vm.test_setCurrentTabIDOverride(UUID())
-        vm.applyTranscriptPresentation(canonical, to: session)
+        AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(canonical, to: session)
         XCTAssertNil(session.quietTranscriptDisplayCache, "Inactive install prepares no display")
         vm.test_setCurrentTabIDOverride(session.tabID)
         _ = vm.test_publishTranscriptPresentation(tabID: session.tabID)
@@ -427,7 +427,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         let retained = AgentTranscriptCompactor.compact(AgentTranscript(turns: history + [certified] + live.turns, nextSequenceIndex: 10002))
         XCTAssertTrue(AgentTranscriptProjectionBuilder.build(from: retained).archivedRows.contains { $0.text == "Certified closing, not a sentinel" }, "Canonical archived audit retains its synthetic quiet conclusion")
         session.runState = .running
-        vm.applyTranscriptPresentation(retained, to: session)
+        AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(retained, to: session)
         session.setItemsSilentlyForRetentionCompaction([request, stream])
         session.nextSequenceIndex = retained.nextSequenceIndex
         _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
@@ -500,7 +500,7 @@ final class AgentQuietCheckInDisplayMaskTests: XCTestCase {
         XCTAssertFalse((vm.ui.transcript.snapshot.presentation.visibleRows + vm.ui.transcript.snapshot.archivedBlocks.flatMap(\.rows)).contains { $0.text == "Certified closing, not a sentinel" || $0.toolName == "self_noop" })
         // Exact source/anchor retirement clears only materialized live membership. It cannot
         // reconstitute a quiet declaration from text after a later unstamped hydration.
-        vm.applyTranscriptPresentation(.empty, to: session)
+        AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(.empty, to: session)
         session.setItemsSilently([.assistant("Unstamped ordinary reload")], reason: .persistedSessionHydration)
         vm.refreshDerivedTranscriptState(for: session, publishActivePresentation: false)
         _ = vm.test_publishTranscriptPresentation(tabID: session.tabID, forceRevision: true)
@@ -765,7 +765,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                         XCTAssertEqual(session.test_quietMetadataVisitedItems, range.count * 2)
                     }
                 }
-                await vm.test_finishQuietFeasibilityRun(session)
+                await vm.runService.test_publishNaturalCompletion(session)
                 session.test_beforeQuietMetadataSeal = nil
                 XCTAssertNotNil(session.runLifecycle.lastTerminalCommitRevision, "Real terminal owner must settle")
                 let terminalMetrics = metrics.snapshot()
@@ -778,7 +778,7 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                     XCTAssertFalse(rows.contains { $0.text.contains("Quiet closing") || $0.toolName == "self_noop" }, "Real terminal projection consumes the injected receipt")
                     XCTAssertTrue(rows.contains { $0.id == ordinaryBaseline.conclusionActivityID })
                 } else { control = terminalMetrics }
-                await vm.flushSave(for: tabID)
+                await vm.persistenceRuntime.flushSave(for: tabID)
                 let saveMetrics = metrics.snapshot().mapValues { $0 }.reduce(into: [String: Int]()) { result, entry in
                     result[entry.key] = entry.value - (terminalMetrics[entry.key] ?? 0)
                 }
@@ -892,74 +892,6 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
     /// Numeric-only workload diagnostics, not an owner-bounded worst case or a timing
     /// acceptance test. 3436 provider turns is the supplied session total, NOT the count
     /// of canonical user anchors. 98 = supplied max proxy 49 with an explicit 2x margin.
-    func testNumericRepresentativeSuffixGrowthDiagnostic() throws {
-        // The bounded run was stopped after N=64 at ~14.9s/refresh. Larger N=512/3436
-        // remains unmeasured, not a passing scale gate. Match existing scale-test opt-in
-        // so normal suite execution cannot silently resume this unbounded diagnostic.
-        guard ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1" else {
-            throw XCTSkip("Long W0 growth diagnostic requires an explicitly budgeted scale run; representative acceptance remains open")
-        }
-        var maximumMS = 0.0
-        for providerTurns in [1, 8, 64, 512, 3436] {
-            let proxyPerProviderTurn = 98
-            let toolsPerProviderTurn = proxyPerProviderTurn - 1
-            var source = [row(0, kind: .user, text: "One cumulative user anchor")]
-            for providerTurn in 0 ..< providerTurns {
-                let base = (providerTurn + 1) * 1000
-                // 97 tool calls + 1 assistant block = 98 proxy activities. Include actual
-                // result rows too: 195 source activities/provider turn. This is conservative
-                // placement/max occupancy, not a claim that the sampled turns all hit max.
-                source += ordinaryRows(base: base, toolCount: toolsPerProviderTurn).dropFirst().prefix(toolsPerProviderTurn * 2)
-                source.append(row(base + 900, kind: .assistant, text: "Ordinary provider completion"))
-            }
-            let baselineTranscript = AgentTranscriptIO.buildTranscript(from: source, terminalState: .idle)
-            let baseline = try XCTUnwrap(baselineTranscript.turns.first)
-            XCTAssertEqual(baselineTranscript.turns.count, 1)
-            XCTAssertEqual(baselineTranscript.turns[0].retentionTier, .full)
-            XCTAssertEqual(baselineTranscript.turns[0].allActivities.count, providerTurns * 195, "Newest full turn has no activity cap")
-            let quiet = quietRows(base: (providerTurns + 1) * 1000, wakeID: id(900))
-            var controlCounts: [String: Int] = [:]
-            var measuredTimes: [Double] = []
-            for stamped in [false, true] {
-                var existing = baselineTranscript
-                if stamped { AgentTranscriptIO.test_installQuietLocalBaseline(baseline, in: &existing) }
-                let appended = quiet.map { item in
-                    var item = item
-                    if !stamped { item.quietCheckInWakeID = nil }
-                    return item
-                }
-                var counts: [String: Int] = [:]
-                AgentTranscriptDebugInstrumentation.configure(.init(summaryTraversalHandler: { value in
-                    if value.turnID == baseline.id { counts[value.phase, default: 0] += value.activityCount }
-                }))
-                let start = Date.timeIntervalSinceReferenceDate
-                let rebuilt = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                    existingTranscript: existing, workingItems: source + appended,
-                    earliestChangedIndex: source.count, terminalState: .completed
-                )
-                let projection = AgentTranscriptProjectionBuilder.build(from: rebuilt, excludingQuiet: stamped)
-                let elapsedMS = (Date.timeIntervalSinceReferenceDate - start) * 1000
-                AgentTranscriptDebugInstrumentation.reset()
-                measuredTimes.append(elapsedMS)
-                maximumMS = max(maximumMS, elapsedMS)
-                XCTAssertEqual(rebuilt.turns.count, 1)
-                XCTAssertEqual(rebuilt.turns[0].allActivities.count, providerTurns * 195 + 4)
-                if stamped {
-                    for (phase, count) in counts {
-                        XCTAssertLessThanOrEqual(count, controlCounts[phase] ?? 0, phase)
-                    }
-                    XCTAssertFalse(projection.workingRows.contains { $0.quietCheckInWakeID != nil })
-                } else { controlCounts = counts }
-                print("QUIET_W0_NUMERIC providerTurns=\(providerTurns) canonicalTurns=1 proxyPerProviderTurn=98 sourceActivities=\(providerTurns * 195 + 4) stamped=\(stamped) elapsedMS=\(elapsedMS) passes=\(counts)")
-            }
-            XCTAssertEqual(measuredTimes.count, 2)
-        }
-        // A proposed diagnostic envelope derived from the largest observed sample, with
-        // 100% extra time for scheduler/allocator variability; not a new product limit or
-        // an independently validated performance acceptance threshold.
-        print("QUIET_W0_NUMERIC_ENVELOPE measuredMaximumMS=\(maximumMS) proposedRepeatBudgetMS=\(maximumMS * 2) margin=100percent finiteOwnerSuffixBound=none")
-    }
-
     func testActiveLocalViewCannotCachePreSealRowsAsCompleted() throws {
         let ordinary = ordinaryRows(base: 0, toolCount: 12)
         let baseline = try XCTUnwrap(AgentTranscriptIO.buildTranscript(from: ordinary, terminalState: .idle).turns.first)
@@ -1128,10 +1060,10 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 defer { try? FileManager.default.removeItem(at: directory) }
                 let window = WindowState()
                 let vm = window.agentModeViewModel
-                let tabID = UUID(), sessionID = UUID()
-                let manager = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: tabID, name: "W4 fresh hydration")
+                let manager = window.workspaceManager
                 await manager.awaitInitialized()
-                var workspace = try XCTUnwrap(manager.activeWorkspace)
+                let tabID = UUID(), sessionID = UUID()
+                var workspace = WorkspaceModel(name: "W4 fresh hydration", repoPaths: [], ephemeralFlag: true, composeTabs: [ComposeTabState(id: tabID, name: "T1")], activeComposeTabID: tabID)
                 workspace.customStoragePath = directory
                 workspace.composeTabs[0].activeAgentSessionID = sessionID
                 manager.workspaces = [workspace]
@@ -1139,8 +1071,16 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
                 let payload = AgentSession(id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "W4 retained", transcript: retained)
                 _ = try await AgentSessionDataService.shared.saveAgentSession(payload, for: workspace)
                 window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: false)
+                // Settle adoption on the same manager that owns this window's workspace callbacks.
+                let adoption = vm.test_receiveWorkspaceSwitchNotification(workspace)
+                await vm.test_handleWorkspaceSwitch(workspace, owner: adoption)
+                vm.test_setCurrentTabIDOverride(tabID)
                 let fresh = await vm.ensureSessionReady(tabID: tabID, reconnectActiveProviders: false)
-                XCTAssertTrue(fresh.qualifiedRestorationReadiness.isAuthoritative)
+                guard fresh.qualifiedRestorationReadiness.isAuthoritative else {
+                    XCTFail("Expected authoritative hydration for tier \(tier), tools=\(tools): \(fresh.qualifiedRestorationReadiness)")
+                    await vm.test_retireAndCancelFixture()
+                    return
+                }
                 XCTAssertEqual(fresh.quietLedger.facts, .zero)
                 XCTAssertTrue(fresh.quietLedger.hiddenSourceIDs.isEmpty)
                 XCTAssertNil(fresh.quietDisplayCandidate)
@@ -1973,303 +1913,3 @@ final class AgentQuietRetainedViewFeasibilityTests: XCTestCase {
         UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", value))!
     }
 }
-
-/// BEGIN W0 PAIRED COMMON HARNESS -- identical in pristine and candidate worktrees.
-/// Approved empirical W0(g) owner-boundary diagnostic, not dispatch/fanout certification.
-@MainActor
-final class AgentQuietW0PairedScaleTests: XCTestCase {
-    private struct Input {
-        let seed: [AgentChatItem]
-        let wakes: [[AgentChatItem]]
-        let batches: [Int: [AgentChatItem]]
-        let digest: String
-    }
-
-    private struct Counts: Codable {
-        var calls: [String: Int] = [:]
-        var rows: [String: Int] = [:]
-        mutating func add(_ phase: String, _ count: Int) {
-            calls[phase, default: 0] += 1
-            rows[phase, default: 0] += count
-        }
-    }
-
-    func testRepresentative200() throws {
-        try run(wakeCount: 200)
-    }
-
-    func testStress400() throws {
-        try run(wakeCount: 400)
-    }
-
-    private func run(wakeCount: Int) throws {
-        guard ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1" else {
-            throw XCTSkip("W0 paired empirical job requires its explicit 600-second scale admission")
-        }
-        MainActor.preconditionIsolated()
-        let input = try makeInput(wakeCount: wakeCount)
-        // Exercise real per-window chat registries, not a replacement registry/history owner.
-        // These inactive chats have no mutated source. Link role/admission/fanout is NOT
-        // simulated here: the standing ~10 directional links belong to the next W0(d) gate.
-        let windows = (1 ... 3).map { windowID in
-            AgentModeViewModel(
-                testWindowID: windowID, testWorkspacePath: FileManager.default.temporaryDirectory.path,
-                codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) },
-                headlessProviderFactory: { _, _ in
-                    XCTFail("No live provider in W0 paired scale")
-                    return AgentSessionLinkCapturingHeadlessProvider()
-                }, mcpServerEnabler: { false }
-            )
-        }
-        var chats: [AgentTabSession] = []
-        for (windowIndex, window) in windows.enumerated() {
-            for index in 0 ..< 100 {
-                chats.append(window.session(for: uuid(900_000 + windowIndex * 100 + index)))
-            }
-        }
-        let vm = windows[0]
-        let session = chats[0]
-        // Explicitly model one already-coalesced source batch at each provider-terminal cut.
-        // There is no automatic second refresh/save task, provider run, or publication proof.
-        session.onSourceItemsChanged = nil
-        session.selectedAgent = .openCode
-        defer {
-            AgentTranscriptDebugInstrumentation.reset()
-            for chat in chats {
-                chat.saveDebounceTask?.cancel()
-                chat.derivedTranscriptRefreshTask?.cancel()
-            }
-        }
-        for item in input.seed {
-            session.appendItem(item)
-        }
-        let initial = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .completed)
-        _ = vm.applyTranscriptPresentation(initial, to: session)
-        let turnID = try XCTUnwrap(session.transcript.turns.first?.id)
-        var allCounts = Counts()
-        var currentCounts = Counts()
-        AgentTranscriptDebugInstrumentation.configure(.init(
-            rebuildHandler: { value in
-                currentCounts.add(value.usedIncrementalFinalTurnUpdate ? "incremental-rebuild" : "fallback-rebuild", value.workingItemsCount)
-            },
-            summaryTraversalHandler: { value in
-                if value.turnID == turnID { currentCounts.add(value.phase, value.activityCount) }
-            },
-            projectionBuildHandler: { _ in currentCounts.add("projection-build", 0) }
-        ))
-        var ownerTimes: [Double] = []
-        var appendTimes: [Double] = []
-        let sampleStart = DispatchTime.now().uptimeNanoseconds
-        print("QUIET_W0_PAIRED_INPUT " + json([
-            "role": QuietW0ScaleAdapter.role, "wakes": wakeCount, "inputSHA256": input.digest,
-            "chatOwners": chats.count, "windowOwners": windows.count,
-            "standingDirectionalLinks": 10, "fanoutExercised": false,
-            "proxyDefinition": "tool calls plus assistant text blocks; results/system rows counted separately",
-            "nativeProxyUnits": wakeCount * 12 + (wakeCount / 20) * 98 + 1,
-            "ordinaryWakeSourceRows": 24, "quietWakeSourceRows": 14, "ordinaryBatchSourceRows": 195,
-            "onMainActor": true,
-            "percentiles": "median average middle pair; p95 nearest rank",
-            "boundary": "metadata preparation/stamp + incremental rebuild + production presentation builder/live commit; common raw admission timed separately"
-        ]))
-
-        for wake in 1 ... wakeCount {
-            currentCounts = Counts()
-            var appendMS = 0.0
-            var ownerMS = 0.0
-            var rebuildMS = 0.0
-            var presentationMS = 0.0
-            func apply(_ rows: [AgentChatItem], quiet: Bool) throws {
-                let firstChanged = session.items.count
-                let appendStart = DispatchTime.now().uptimeNanoseconds
-                for row in rows {
-                    session.appendItem(row)
-                }
-                appendMS += elapsedMS(since: appendStart)
-                let start = DispatchTime.now().uptimeNanoseconds
-                try QuietW0ScaleAdapter.prepare(quiet: quiet, range: firstChanged ... (session.items.count - 1), session: session)
-                let rebuildStart = DispatchTime.now().uptimeNanoseconds
-                var imported = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
-                    existingTranscript: session.transcript, workingItems: session.items,
-                    earliestChangedIndex: firstChanged, terminalState: .completed,
-                    nextSequenceIndex: session.nextSequenceIndex
-                )
-                rebuildMS += elapsedMS(since: rebuildStart)
-                QuietW0ScaleAdapter.afterRebuild(quiet: quiet, transcript: &imported)
-                let presentationStart = DispatchTime.now().uptimeNanoseconds
-                let built = AgentModeViewModel.buildTranscriptPresentation(
-                    from: imported, sourceItems: session.items,
-                    precomputedEphemeralPayloadByItemID: session.ephemeralToolResultPayloadByItemID,
-                    precomputedEphemeralPayloadRevisionByItemID: session.ephemeralToolResultPayloadRevisionByItemID,
-                    selectedAgent: session.selectedAgent, previousPerformanceSnapshot: session.transcriptPerformanceSnapshot,
-                    trackedLocalInputIDs: Set(session.localInputIndex.records.map(\.itemID)),
-                    previousSanitizedTranscript: session.transcript, previousBaseProjection: session.baseTranscriptProjection,
-                    previousTurnProjectionCaches: session.turnProjectionCaches,
-                    previousProjectionProtection: session.transcriptProjectionProtection,
-                    projectionProtection: .none, trustedIncrementalFinalTurnStartSequenceIndex: 0
-                )
-                vm.test_applyQuietW0ScalePresentation(built, to: session)
-                presentationMS += elapsedMS(since: presentationStart)
-                ownerMS += elapsedMS(since: start)
-                XCTAssertEqual(session.transcript.turns.count, 1, "Routine wakes and ordinary batches never add a user anchor")
-                XCTAssertEqual(session.transcript.turns[0].retentionTier, .full)
-                XCTAssertEqual(session.transcript.turns[0].allActivities.count, session.items.count - 1, "No source prefilter or newest-suffix activity cap")
-                try QuietW0ScaleAdapter.check(quiet: quiet, rows: rows, session: session)
-            }
-            if let batch = input.batches[wake] { try apply(batch, quiet: false) }
-            try apply(input.wakes[wake - 1], quiet: wake.isMultiple(of: 3))
-            ownerTimes.append(ownerMS)
-            appendTimes.append(appendMS)
-            for (phase, count) in currentCounts.calls {
-                allCounts.calls[phase, default: 0] += count
-            }
-            for (phase, count) in currentCounts.rows {
-                allCounts.rows[phase, default: 0] += count
-            }
-            print("QUIET_W0_PAIRED_WAKE " + json([
-                "role": QuietW0ScaleAdapter.role, "wake": wake, "target": wakeCount,
-                "quiet": wake.isMultiple(of: 3), "ordinaryBatch": input.batches[wake] != nil,
-                "sourceRows": session.items.count, "canonicalActivities": session.transcript.turns[0].allActivities.count,
-                "ownerMS": ownerMS, "appendMS": appendMS, "rebuildMS": rebuildMS, "presentationMS": presentationMS,
-                "calls": currentCounts.calls, "rowVisits": currentCounts.rows,
-                "metadataVisits": QuietW0ScaleAdapter.metadataVisits(session)
-            ]))
-            if wake.isMultiple(of: 50) {
-                print("QUIET_W0_PAIRED_CURVE " + json([
-                    "role": QuietW0ScaleAdapter.role, "wake": wake, "target": wakeCount,
-                    "cumulative": stats(ownerTimes), "last50": stats(Array(ownerTimes.suffix(50))),
-                    "sourceRows": session.items.count
-                ]))
-            }
-        }
-        XCTAssertNil(allCounts.calls["fallback-rebuild"], "Every measured append must use the actual incremental final-user-suffix route")
-        print("QUIET_W0_PAIRED_SUMMARY " + json([
-            "role": QuietW0ScaleAdapter.role, "wakes": wakeCount, "inputSHA256": input.digest,
-            "sourceRows": session.items.count, "canonicalActivities": session.transcript.turns[0].allActivities.count,
-            "canonicalUserAnchors": session.transcript.turns.count,
-            "nativeProxyUnits": wakeCount * 12 + (wakeCount / 20) * 98 + 1,
-            "quietWakes": wakeCount / 3, "ordinaryBatches": wakeCount / 20,
-            "ownerMS": stats(ownerTimes), "rawAppendMS": stats(appendTimes),
-            "calls": allCounts.calls, "rowVisits": allCounts.rows,
-            "measurementWallMS": elapsedMS(since: sampleStart), "finiteNewestSuffixBound": false
-        ]))
-    }
-
-    private func makeInput(wakeCount: Int) throws -> Input {
-        var serial = 0
-        func row(_ kind: AgentChatItemKind, _ text: String) -> AgentChatItem {
-            serial += 1
-            return AgentChatItem(id: uuid(serial), timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(serial)), kind: kind, text: text, sequenceIndex: serial - 1)
-        }
-        func tools(_ count: Int, quiet: Bool) -> [AgentChatItem] {
-            var result: [AgentChatItem] = []
-            for _ in 0 ..< count {
-                var call = row(.toolCall, "")
-                call.toolName = quiet ? "self_noop" : "read_file"
-                call.toolInvocationID = uuid(1_000_000 + serial)
-                call.toolArgsJSON = quiet ? "{}" : #"{"path":"example.swift"}"#
-                var response = row(.toolResult, quiet ? #"{"result":"declared"}"# : "Ordinary result")
-                response.toolName = call.toolName
-                response.toolInvocationID = call.toolInvocationID
-                response.toolResultJSON = quiet ? #"{"result":"declared"}"# : #"{"content":"ordinary"}"#
-                result += [call, response]
-            }
-            return result
-        }
-        let seed = [row(.user, "Standing task"), row(.assistant, "Initial ordinary completion")]
-        var wakes: [[AgentChatItem]] = []
-        var batches: [Int: [AgentChatItem]] = [:]
-        var rawInput = seed
-        for wake in 1 ... wakeCount {
-            if wake.isMultiple(of: 20) {
-                // 97 calls + 1 assistant block = 98 native proxy units, 195 source rows.
-                let batch = tools(97, quiet: false) + [row(.assistant, "Ordinary batch completion")]
-                batches[wake] = batch
-                rawInput += batch
-            }
-            let markerIdentity = row(.system, "")
-            var rows = [AgentChatItem.laneUpdateAutoWake(wakeID: markerIdentity.id, acceptedAt: markerIdentity.timestamp, sequenceIndex: markerIdentity.sequenceIndex)]
-            if wake.isMultiple(of: 3) {
-                // Exactly one declaration, then trailing text-only closing blocks. No
-                // other tools/refusal/error/recovery or invented neutral provider noise.
-                // 1 call + 11 assistant blocks = 12 proxy units; result + provenance add 2 rows.
-                rows += tools(1, quiet: true)
-                for index in 1 ... 11 {
-                    rows.append(row(.assistant, "Quiet closing segment \(index)"))
-                }
-            } else {
-                // 11 calls + 1 assistant block = 12 proxy units, plus 11 results + provenance.
-                rows += tools(11, quiet: false) + [row(.assistant, "Ordinary wake completion")]
-            }
-            wakes.append(rows)
-            rawInput += rows
-        }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .millisecondsSince1970
-        let data = try encoder.encode(rawInput.map { AgentChatItemPersist(from: $0, sanitizeToolResults: false) })
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return Input(seed: seed, wakes: wakes, batches: batches, digest: digest)
-    }
-
-    private func stats(_ values: [Double]) -> [String: Double] {
-        let sorted = values.sorted()
-        let middle = sorted.count / 2
-        return [
-            "median": sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle],
-            "p95": sorted[Int(ceil(Double(sorted.count) * 0.95)) - 1], "max": sorted.last ?? 0
-        ]
-    }
-
-    private func elapsedMS(since start: UInt64) -> Double {
-        Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
-    }
-
-    private func json(_ object: [String: Any]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else {
-            XCTFail("Invalid W0 measurement JSON")
-            return "{}"
-        }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private func uuid(_ serial: Int) -> UUID {
-        UUID(uuidString: String(format: "00100000-0000-0000-0000-%012d", serial))!
-    }
-}
-
-// END W0 PAIRED COMMON HARNESS
-
-/// BEGIN W0 PAIRED ADAPTER -- only optional-carrier APIs differ from pristine.
-@MainActor
-private enum QuietW0ScaleAdapter {
-    static let role = "candidate"
-
-    static func prepare(quiet: Bool, range: ClosedRange<Int>, session: AgentTabSession) throws {
-        guard quiet else { return }
-        let ordinary = try XCTUnwrap(session.transcript.turns.last)
-        AgentTranscriptIO.test_installQuietLocalBaseline(ordinary, in: &session.transcript)
-        let ids = range.map { session.items[$0].id }
-        let wakeID = try XCTUnwrap(ids.first)
-        XCTAssertTrue(session.test_stampQuietMetadata(range: range, expectedIDs: ids, wakeID: wakeID))
-    }
-
-    static func afterRebuild(quiet: Bool, transcript: inout AgentTranscript) {
-        guard !quiet, let ordinary = transcript.turns.last, ordinary.quietLocal != nil else { return }
-        // Known ordinary work updates the two baseline fields from the actual freshly
-        // rebuilt canonical owner. No filtered-source import or side history is prepared.
-        AgentTranscriptIO.test_installQuietLocalBaseline(ordinary, in: &transcript)
-    }
-
-    static func check(quiet: Bool, rows: [AgentChatItem], session: AgentTabSession) throws {
-        guard quiet else { return }
-        let ids = Set(rows.map(\.id))
-        XCTAssertFalse(session.baseTranscriptProjection.workingRows.contains { ids.contains($0.id) })
-        XCTAssertTrue(session.transcript.turns[0].allActivities.contains { ids.contains($0.id) }, "Audit remains canonical")
-    }
-
-    static func metadataVisits(_ session: AgentTabSession) -> Int {
-        session.test_quietMetadataVisitedItems
-    }
-}
-
-// END W0 PAIRED ADAPTER

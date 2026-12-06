@@ -10,17 +10,23 @@ second success registry. Version 1/2 receipts are rejected rather than relabelle
 under the changed guarantee.
 
 The same profile runs for PRs targeting `main`, merge queue `checks_requested`,
-and main pushes. Successful integration requires all obligations (no path exemptions):
+and main pushes. On `pull_request` events whose verified diff (`base..head`)
+touches exclusively non-executable documentation files (fail-closed allowlist in
+`Scripts/ci_admission.py`), `candidate`, `workflow-contracts`, `secret-scan`,
+and final `Style` still run and must pass while macOS jobs are skipped. Main
+pushes, merge queue candidates, and all code/config/script/workflow PRs require
+all obligations:
 
-- existing static/style/secret/import/index gates, provider and module parity tests;
-- one clean root test build with the existing enforcing type-check budgets;
+- existing static/style/secret/import/index gates and provider package tests;
+- one clean root test build with the existing enforcing type-check budgets (covering all root and app-free test targets);
 - all four root shards with exact listing/target/assignment/union verification;
-- a Sentry-enabled app build and serialized privacy tests.
+- a Sentry-enabled app build and isolated `RepoPromptSentryTests` privacy tests.
 
 Sentry/privacy remains a blocking secret-free job in `ci-integration-products.yml`,
-with read-only contents permission and no inherited secrets. It starts only after
-root build/static gates, all four shards and secret scan pass. Failed, skipped,
-cancelled or missing obligations cannot make Style green.
+with read-only contents permission and no inherited secrets. It starts once
+root build/static gates and secret scan pass, running in parallel with the four
+root test shards. Failed, skipped (except on the verified docs-only PR fast path),
+cancelled, or missing obligations cannot make Style green.
 
 ### Release qualification is a separate obligation
 
@@ -47,8 +53,9 @@ release packaging, notarization, older macOS, or Computer Use works.
   It remains manual, never an automatic second universal build for every push.
   The diagnostic is not a replacement for qualification of the subsequently signed
   artifact and does not itself enforce branch protection.
-- **Standalone `CI (main)`:** manual Sentry diagnostics only; the same obligation
-  already blocks Style. It need not be run routinely.
+- **Manual Sentry diagnostics:** `Secret-free Integration Checks` (`ci-integration-products.yml`)
+  also supports `workflow_dispatch` directly; the redundant standalone `CI (main)`
+  workflow has been removed.
 
 The manual candidate retains conductor's four-hour package deadline inside a
 245-minute step / 270-minute job envelope, unbuffered logs, a private conductor state
@@ -66,6 +73,12 @@ removed from per-candidate integration, the measured workload, and rollout limit
 ## Candidate and evidence boundaries
 
 PRs check out `github.sha` (the synthetic merge), never just the topic head.
+For a native stack, GitHub can use the previous layer's synthetic merge as the first parent.
+Admission checks the topic against the second parent and verifies the direct base branch
+through the first parent or the previous layer's second parent. A chain of synthetic
+merges must lead back to the pinned `main` commit along first parents, and the direct
+base branch must contain that commit. The scan starts at the pinned trunk, so it includes
+lower-layer commits even when they have their own PR checks.
 Queue events require the payload's `head_sha` and fully-qualified `head_ref` to
 match `GITHUB_SHA` and `GITHUB_REF`, and `base_ref == refs/heads/main`. Pushes use
 `before` and `after`. A real, available ancestor base is required. The secret
@@ -109,8 +122,9 @@ old admission identity before selftests/builds. The build helper also invalidate
 identity and timing data before a clean/rebuild, including failed cleans. A fresh
 binding is written only after all producer gates pass. Hosted pack/shard/aggregate
 boundaries require that binding; only non-hosted/local callers may omit it.
-The Sentry lane restores checksum-verified dependency binaries only, never compiled
-app products or gate metadata.
+The Sentry lane restores main-seeded SwiftPM dependency git mirrors/checkouts
+and checksum-verified dependency binaries only, never compiled app products or
+gate metadata.
 
 The manual Release Candidate job separately restores `.build/public-release-swiftpm`,
 including both architectures' intermediates. Its exact key includes OS/architecture,
@@ -169,7 +183,8 @@ available shard overlap. The build-once producer predates that experiment and is
 retained; no worker recompiles. Universal packaging and its two artifact checks
 remain release-only. See the [rollback decision](ci-reliability-2026-11-05.md#selective-rollback-of-unproven-worker-consolidation).
 
-Sentry still waits for root gates to reject bad candidates before allocating a VM.
+Sentry waits for root build/static gates and secret scan to reject bad candidates
+before allocating a VM, then runs in parallel with the four root test shards.
 The four-shard matrix uses `fail-fast: false` and a separate concurrency group per
 shard, so a sibling cannot serialize or evict another sibling. Each worker verifies
 the same root producer, retains the 1,800-second conductor execution deadline and
@@ -287,12 +302,20 @@ A removed/replaced queue candidate cannot authorize a different candidate.
 
 ## Timing policy
 
-PR, queue, and main use `TYPECHECK_RATCHET_ENFORCE=1`, which cleans before compiling.
-There is no main-only timing blocker, tolerance, baseline increase, or retry on a
-ratchet failure. `typecheck-timing-<run>-<attempt>` retains per-location maxima,
-counts, the unchanged budget, policy, and compiler exit status on both ordinary
-success and failure (14 days). Missing/aborted compilation is not a valid sample;
-clean failure clears prior measurements rather than uploading an old sample.
+Main pushes and merge groups use `TYPECHECK_RATCHET_ENFORCE=1`, which builds
+clean and enforces the full type-check and warning ratchets while seeding the
+toolchain-pinned `root-debug-build-v1-*` incremental cache for PRs. Pull
+requests restore the latest compatible `main` build seed (with SHA-256-verified
+source timestamps via `Scripts/ci_build_cache_mtimes.py`) and run incremental
+builds (`TYPECHECK_RATCHET_ENFORCE=0`, `incremental-report-only`) on cache hit,
+falling back to a clean enforcing build on cache miss. Likewise, `pull_request`
+style lint scopes to `--changed-range` (falling back to full-repo lint whenever
+style config changes), while `push` and `merge_group` run full-repo `make lint`.
+There is no tolerance, baseline increase, or retry on a ratchet failure.
+`typecheck-timing-<run>-<attempt>` retains per-location maxima, counts, the
+unchanged budget, policy, and compiler exit status on both ordinary success and
+failure (14 days). Missing/aborted compilation is not a valid sample; clean
+failure clears prior measurements rather than uploading an old sample.
 Thresholds remain CPU-time-sensitive; the change does not claim to eliminate runner
 variance. Reclassification or a different measurement protocol requires a separate,
 evidence-led policy decision. The 200001-file test contract is unchanged here.

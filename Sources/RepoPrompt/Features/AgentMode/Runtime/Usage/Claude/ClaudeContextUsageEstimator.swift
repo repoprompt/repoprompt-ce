@@ -43,8 +43,8 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
         return session.pendingNonCodexUserInputTokenQueue.removeFirst()
     }
 
-    func beginTurn(session: AgentTabSession, initialMessage: String) {
-        let userTokens = dequeueQueuedUserTurnEstimate(session: session) ?? tokenEstimate(for: initialMessage)
+    func beginTurn(session: AgentTabSession, initialMessage: String, queuedTokens: Int?) {
+        let userTokens = queuedTokens ?? tokenEstimate(for: initialMessage)
         session.activeNonCodexTurnTokenAccumulator = AgentModeViewModel.NonCodexTurnTokenAccumulator(
             estimatedUserInputTokens: max(0, userTokens),
             estimatedToolInputTokens: 0,
@@ -188,6 +188,12 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
         else { return }
         let normalized = systemText.lowercased()
         guard normalized.hasPrefix("context compacted") else { return }
+        if session.selectedAgent == .claudeCode {
+            session.claudeCompactBoundaryID = UUID()
+            if let conversation = session.providerSessionID, !conversation.isEmpty {
+                session.claudeWakeCompactionSpentConversation = conversation
+            }
+        }
         session.contextCompactedAt = Date()
         // compact_boundary reports pre_tokens, not the size of the compacted context.
         // Invalidate both ring fallbacks and this turn's pre-boundary observation while
@@ -408,25 +414,6 @@ final class ClaudeContextUsageEstimator: ContextUsageEstimating {
             return nil
         }
         return normalized
-    }
-
-    private func updateSnapshot(
-        from usage: AgentContextUsage?,
-        source: ContextUsageSnapshotSource,
-        confidence: ContextUsageSnapshotConfidence,
-        session: AgentTabSession
-    ) -> ContextUsageSnapshot? {
-        let next = ContextUsageSnapshot.fromAgentContextUsage(
-            usage,
-            source: source,
-            confidence: confidence,
-            compactedAt: session.contextCompactedAt
-        )
-        if session.contextUsageSnapshot != next {
-            session.contextUsageSnapshot = next
-            return next
-        }
-        return nil
     }
 
     private func tokenEstimate(for payload: String?) -> Int {

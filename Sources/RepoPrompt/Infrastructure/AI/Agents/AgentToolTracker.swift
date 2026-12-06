@@ -112,9 +112,9 @@ actor AgentToolTracker {
 
         if let token {
             await manager.unregisterToolEventObserver(for: runID, token: token)
-        } else {
-            await manager.unregisterToolObservers(for: runID)
         }
+        // Registration publishes trackedRunID and token together. No token means no owned
+        // observer, never permission to unregister another tracker's run-scoped observers.
     }
 
     /// Detaches the observer if one was registered.
@@ -169,12 +169,6 @@ final class AgentToolEventDeliveryMailbox: @unchecked Sendable {
     #if DEBUG
         func idleWaiterCountForTesting() -> Int {
             lock.withLock { idleContinuations.count }
-        }
-
-        func queuedOperationCountForTesting() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return queuedOperations.count - queuedOperationHead
         }
     #endif
 
@@ -511,10 +505,6 @@ final class AgentToolTrackingController {
     }
 
     #if DEBUG
-        func waitForPendingEventDeliveriesForTesting() async {
-            await waitForPendingEventDeliveries()
-        }
-
         var pendingEventDeliveryWaiterCountForTesting: Int {
             eventDeliveryMailbox.idleWaiterCountForTesting()
         }

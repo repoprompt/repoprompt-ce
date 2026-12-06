@@ -7,21 +7,30 @@ import RepoPromptWorkspaceCore
 /// This value deliberately carries no live view-model references. Later packaging stages may
 /// consume it, but must not reacquire repository, comparison, workspace, or tab identity.
 struct FrozenPromptGitReviewContext: Equatable {
-    let artifactCapability: SelectedGitArtifactCapability?
+    var artifactCapability: SelectedGitArtifactCapability?
     let artifactDelegationConsumer: SelectedGitArtifactDelegationConsumer?
+    private(set) var completeDiffRootPath: String?
     let compareIntent: ReviewGitCompareIntent
     let displayContext: ReviewGitDisplayContext
 
     init(
         artifactCapability: SelectedGitArtifactCapability?,
         artifactDelegationConsumer: SelectedGitArtifactDelegationConsumer? = nil,
+        completeDiffRootPath: String? = nil,
         compareIntent: ReviewGitCompareIntent,
         displayContext: ReviewGitDisplayContext
     ) {
         self.artifactCapability = artifactCapability
         self.artifactDelegationConsumer = artifactDelegationConsumer
+        self.completeDiffRootPath = completeDiffRootPath
         self.compareIntent = compareIntent
         self.displayContext = displayContext
+    }
+
+    func capturingCompleteDiffRoot(_ path: String?) -> Self {
+        var context = self
+        context.completeDiffRootPath = path
+        return context
     }
 }
 
@@ -52,6 +61,7 @@ struct SelectedGitArtifactCapability: Equatable {
     let boundCheckouts: [FrozenBoundCheckoutIdentity]
     let visibleRootCheckouts: [FrozenVisibleGitCheckoutIdentity]
     let canonicalWorkspaceRootPaths: [String]
+    var permittedCheckouts: [SelectedGitArtifactCheckoutProvenance]?
     let access: SelectedGitArtifactAccess
 
     init(
@@ -81,7 +91,7 @@ struct SelectedGitArtifactCapability: Equatable {
     }
 
     func delegated(_ delegation: SelectedGitArtifactDelegation) -> SelectedGitArtifactCapability {
-        SelectedGitArtifactCapability(
+        var result = SelectedGitArtifactCapability(
             workspaceID: workspaceID,
             workspaceDirectoryPath: workspaceDirectoryPath,
             gitDataRoot: gitDataRoot,
@@ -92,6 +102,8 @@ struct SelectedGitArtifactCapability: Equatable {
             canonicalWorkspaceRootPaths: canonicalWorkspaceRootPaths,
             access: .delegated(delegation)
         )
+        result.permittedCheckouts = permittedCheckouts
+        return result
     }
 }
 
@@ -245,6 +257,7 @@ extension FrozenPromptGitReviewContext {
         sessionID: UUID?,
         bindings: [AgentSessionWorktreeBinding],
         base: String?,
+        selectedRootPath: String? = nil,
         store: WorkspaceFileContextStore
     ) async -> FrozenPromptGitReviewContext {
         let standardizedWorkspaceDirectory = StandardizedPath.absolute(
@@ -273,13 +286,17 @@ extension FrozenPromptGitReviewContext {
                 canonicalWorkspaceRootPaths: workspaceRootPaths
             )
         }
+        let display = makeDisplayContext(workspaceRootPaths: workspaceRootPaths, bindings: bindings)
+        let selected = selectedRootPath.map { StandardizedPath.absolute(($0 as NSString).expandingTildeInPath) }
+        let declared = Set(workspaceRootPaths.map { StandardizedPath.absolute(($0 as NSString).expandingTildeInPath) })
+        let target = display.roots.first {
+            declared.contains($0.logicalRootPath) && ($0.logicalRootPath == selected || $0.physicalRootPath == selected)
+        }
         return FrozenPromptGitReviewContext(
             artifactCapability: capability,
+            completeDiffRootPath: target?.physicalRootPath,
             compareIntent: ReviewGitCompareIntent(base: base),
-            displayContext: makeDisplayContext(
-                workspaceRootPaths: workspaceRootPaths,
-                bindings: bindings
-            )
+            displayContext: display
         )
     }
 

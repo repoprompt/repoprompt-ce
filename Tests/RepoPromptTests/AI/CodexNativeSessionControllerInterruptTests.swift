@@ -5,6 +5,31 @@ import RepoPromptInstrumentation
 import XCTest
 
 final class CodexNativeSessionControllerInterruptTests: XCTestCase {
+    func testNativeDeveloperNoteMatchesApprovedBytes() throws {
+        let fixture = try XCTUnwrap(Bundle.module.url(forResource: "CodexNativeDeveloperNote", withExtension: "txt"))
+        XCTAssertEqual(Data(AgentModePrompts.codexNativeDeveloperNote().utf8), try Data(contentsOf: fixture))
+    }
+
+    func testThreadBindingsKeepBaseAndDeveloperInstructionsSeparate() async throws {
+        let note = AgentModePrompts.codexNativeDeveloperNote()
+        for useNote in [false, true] {
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: UUID(), tabID: UUID(), windowID: 1,
+                workspacePaths: .uniform(NSTemporaryDirectory()), options: .agentModeDefault(),
+                requestExecutor: { method, params, _ in
+                    XCTAssertEqual(params?["developerInstructions"] as? String, useNote ? note : nil)
+                    XCTAssertEqual(params?["baseInstructions"] as? String, method == "thread/start" && !useNote ? "legacy" : nil)
+                    return ["thread": ["id": "thread"]]
+                }
+            )
+            _ = try await controller.test_startThreadBinding(baseInstructions: "legacy", developerInstructions: useNote ? note : nil)
+            _ = try await controller.test_resumeThreadBinding(
+                existing: .init(conversationID: "thread", rolloutPath: nil, model: nil, reasoningEffort: nil),
+                developerInstructions: useNote ? note : nil
+            )
+        }
+    }
+
     func testActiveTurnMismatchParserMatrix() {
         let rows: [(description: String, expectedTurnID: String?)] = [
             ("turn/interrupt failed: expected active turn id `turn-old` but found `turn-new`", "turn-new"),
@@ -52,98 +77,6 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
     }
 }
 
-final class CodexCLIProviderPerfRecorderTests: XCTestCase {
-    private final class RecorderSpy: AgentModePerfRecording, @unchecked Sendable {
-        private let fallback = NoopAgentModePerfRecorder()
-        private let lock = NSLock()
-        private var phases: [AgentPerfCodexLifecyclePhase] = []
-
-        var isEnabled: Bool {
-            true
-        }
-
-        func timestampMSIfEnabled() -> Double? {
-            1
-        }
-
-        func timestampMS() -> Double {
-            fallback.timestampMS()
-        }
-
-        func elapsedMS(since startMS: Double) -> Double {
-            fallback.elapsedMS(since: startMS)
-        }
-
-        func formatMS(_ value: Double) -> String {
-            fallback.formatMS(value)
-        }
-
-        func formatElapsedMS(since startMS: Double) -> String {
-            fallback.formatElapsedMS(since: startMS)
-        }
-
-        func shortID(_ id: UUID?) -> String {
-            fallback.shortID(id)
-        }
-
-        func counterKey(_ base: String, source: String?) -> String {
-            fallback.counterKey(base, source: source)
-        }
-
-        func increment(_: String, tabID _: UUID?, by _: Int) {}
-        func event(_: String, tabID _: UUID?, fields _: [String: String]) {}
-        func durationEvent(_: String, startMS _: Double?, tabID _: UUID?, fields _: [String: String]) {}
-        func recordStoreUpdate(_: String, published _: Bool, details _: [String: String]) {}
-        func recordConversationReplay(_: AgentPerfConversationReplayEvent, startMS _: Double?) {}
-        func beginSidebarDelete(_: AgentPerfSidebarDeleteBeginContext) -> UUID {
-            UUID()
-        }
-
-        func markSidebarDeleteVisibleRemoved(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func markSidebarDeleteAgentCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func markSidebarDeleteFullCleanupComplete(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func cancelSidebarDeleteTracking(tabID _: UUID, source _: String, fields _: [String: String]) {}
-        func recordSessionSnapshot(tabID _: UUID, fields _: [String: AgentPerfSnapshotValue]) {}
-        func recordCodexLifecyclePhase(
-            _ phase: AgentPerfCodexLifecyclePhase,
-            outcome _: AgentPerfCodexLifecycleOutcome,
-            startMS _: Double?,
-            tabID _: UUID,
-            transportGeneration _: UInt64?
-        ) {
-            lock.lock()
-            phases.append(phase)
-            lock.unlock()
-        }
-
-        func recordedPhases() -> [AgentPerfCodexLifecyclePhase] {
-            lock.lock()
-            defer { lock.unlock() }
-            return phases
-        }
-    }
-
-    func testDefaultInteractiveControllerReceivesProviderRecorder() async throws {
-        let recorder = RecorderSpy()
-        let provider = CodexCLIProvider(perfRecorder: recorder)
-        let client = CodexAppServerClient()
-        let controller = try XCTUnwrap(provider.makeInteractiveSessionController(
-            appServerClient: client,
-            excludeServers: [],
-            requestTimeout: 10
-        ) as? CodexNativeSessionController)
-
-        XCTAssertTrue(provider.interactiveSessionOptions(
-            excludeServers: [], requestTimeout: 10
-        ).exactResponseUsageEnabled)
-        XCTAssertFalse(CodexNativeSessionController.Options.agentModeDefault().exactResponseUsageEnabled)
-
-        await controller.debugRecordLifecyclePhaseForTesting()
-
-        XCTAssertEqual(recorder.recordedPhases(), [.runtimeResolution])
-    }
-}
-
 final class CodexMCPDiscoveryPolicyTests: XCTestCase {
     /// Pure configuration tests: no controller/provider factory or process is reachable.
     func testOnlyRepoPromptIsRequiredWithoutChangingThirdPartyEnablement() {
@@ -182,6 +115,56 @@ final class CodexMCPDiscoveryPolicyTests: XCTestCase {
 
 final class CodexAppServerFramingTests: XCTestCase {
     private let budget = 64 * 1024 * 1024
+
+    func testOneShotRetirementRefusesLateThreadBindingBeforeFirstTurn() async {
+        let owner = CodexCLIProvider.RequestAppServer(client: CodexAppServerClient())
+        await owner.stop()
+
+        do {
+            try await owner.associateTemporaryConversation("late-thread")
+            XCTFail("A stopped request must not admit a new thread's first turn")
+        } catch is CancellationError {
+            // The caller skips turn/start.
+        } catch {
+            XCTFail("Expected cancellation, got \(error)")
+        }
+    }
+
+    func testCancelledOneShotRetirementDeletesExactConversationBeforeClosingTransport() async throws {
+        let sent = AsyncStream<Data>.makeStream()
+        defer { sent.continuation.finish() }
+        let client = CodexAppServerClient(
+            writeFrameHandler: { _, frame in sent.continuation.yield(frame) },
+            livenessProbe: { _ in true }
+        )
+        await client.debugInstallTestTransport()
+        let generation = await client.debugTransportGeneration()
+        let owner = CodexCLIProvider.RequestAppServer(client: client)
+        try await owner.associateTemporaryConversation("owned-thread")
+
+        let firstStop = Task {
+            await owner.stop()
+            sent.continuation.finish()
+        }
+        firstStop.cancel()
+        async let concurrentStop: Void = owner.stop()
+
+        var writes = sent.stream.makeAsyncIterator()
+        let nextFrame = await writes.next()
+        let frame = try XCTUnwrap(nextFrame)
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: frame) as? [String: Any])
+        XCTAssertEqual(request["method"] as? String, "thread/delete")
+        XCTAssertEqual(request["params"] as? [String: String], ["threadId": "owned-thread"])
+        let response = try JSONSerialization.data(withJSONObject: ["id": XCTUnwrap(request["id"]), "result": [String: Any]()])
+        await client.debugIngestStdoutChunk(response + Data([10]), generation: generation)
+
+        await firstStop.value
+        await concurrentStop
+        let liveGeneration = await client.healthyTransportGeneration()
+        XCTAssertNil(liveGeneration)
+        let anotherFrame = await writes.next()
+        XCTAssertNil(anotherFrame)
+    }
 
     func testRawItemOptOutInitializationAndFakeServerContract() async throws {
         let requestClient = try XCTUnwrap(CodexCLIProvider().makeRequestAppServerClient())

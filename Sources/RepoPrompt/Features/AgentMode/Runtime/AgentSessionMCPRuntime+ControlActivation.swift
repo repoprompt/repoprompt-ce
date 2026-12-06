@@ -7,6 +7,13 @@ import RepoPromptInstrumentation
 import RepoPromptMCPServer
 
 extension AgentSessionMCPRuntime {
+    /// Authorized status and transcript reads do not require subscription account admission.
+    static func requireSubscriptionAccountAdmission(_ session: AgentTabSession) throws {
+        guard !session.subscriptionAccountBinding.blocksProviderOperations else {
+            throw MCPError.invalidParams(AgentSessionSubscriptionBinding.notRunnableMessage)
+        }
+    }
+
     struct ControlActivationResources {
         let approvalStore: ApplyEditsApprovalStore
         let approvalScope: ApplyEditsApprovalScope
@@ -40,8 +47,11 @@ extension AgentSessionMCPRuntime {
                 throw MCPError.invalidParams("The requested agent session became active before MCP control activation.")
             }
             try revalidateAdmission(activationOwnership)
+            try Self.requireSubscriptionAccountAdmission(session)
         }
         try requireActivationOwner()
+        let releasePreparation = session.holdMCPControlPreparation(for: activationBindingToken)
+        defer { releasePreparation() }
         let admission = try await registerControlActivation(
             command: activationCommand, activationID: activationID, revalidateAdmission: requireActivationOwner
         )
@@ -140,6 +150,15 @@ extension AgentSessionMCPRuntime {
         session.mcpControlContext = activatedContext
         // Publication transfers ownership from the app-owned admission to this exact control context.
         activationOwnership = .installed(context: activatedContext, generation: activationGeneration)
+        func requireInstalledActivation() throws {
+            guard cancellation.permitsPublication,
+                  writer.scope.sessions[tabID] === session,
+                  session.currentRestorationBindingToken == activationBindingToken,
+                  session.mcpControlActivationGeneration == activationGeneration,
+                  session.mcpControlContext == activatedContext
+            else { throw MCPError.invalidParams("The MCP control activation was superseded during setup.") }
+            try requireActivationOwner()
+        }
         func releaseFailedInstalledActivation() async {
             // The exact provisional write belongs to this object even after removal or
             // claim loss. A copied context in its former tab slot is not a successor.
@@ -175,16 +194,7 @@ extension AgentSessionMCPRuntime {
         #if DEBUG
             await test_afterMCPControlSetupAwait?(session)
         #endif
-        guard cancellation.permitsPublication,
-              writer.scope.sessions[tabID] === session,
-              session.currentRestorationBindingToken == activationBindingToken,
-              session.mcpControlActivationGeneration == activationGeneration,
-              session.mcpControlContext == activatedContext
-        else {
-            await releaseFailedInstalledActivation()
-            throw MCPError.invalidParams("The MCP control activation was superseded during setup.")
-        }
-        do { try requireActivationOwner() } catch {
+        do { try requireInstalledActivation() } catch {
             await releaseFailedInstalledActivation()
             throw error
         }
@@ -221,16 +231,7 @@ extension AgentSessionMCPRuntime {
         #if DEBUG
             await test_afterMCPControlSetupAwait?(session)
         #endif
-        guard cancellation.permitsPublication,
-              writer.scope.sessions[tabID] === session,
-              session.currentRestorationBindingToken == activationBindingToken,
-              session.mcpControlActivationGeneration == activationGeneration,
-              session.mcpControlContext == activatedContext
-        else {
-            await releaseFailedInstalledActivation()
-            throw MCPError.invalidParams("The MCP control activation was superseded during setup.")
-        }
-        do { try requireActivationOwner() } catch {
+        do { try requireInstalledActivation() } catch {
             await releaseFailedInstalledActivation()
             throw error
         }

@@ -4,52 +4,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
-
-struct WorkspaceDuplicateGroupSummary: Identifiable, Equatable {
-    struct DuplicateWorkspaceRow: Identifiable, Equatable {
-        let id: Int
-        let workspaceID: UUID
-        let name: String
-        let windowIDs: [Int]
-    }
-
-    let id: String
-    let normalizedRepoPaths: [String]
-    let canonicalWorkspaceID: UUID
-    let canonicalWorkspaceName: String
-    let duplicateWorkspaceIDs: [UUID]
-    let duplicateWorkspaceNames: [String]
-    let windowIDsByWorkspaceID: [UUID: [Int]]
-
-    /// A value snapshot for display. Ordinal IDs keep repeated recovered workspace IDs distinct.
-    var duplicateWorkspaceRows: [DuplicateWorkspaceRow] {
-        zip(duplicateWorkspaceIDs, duplicateWorkspaceNames).enumerated().map { entry in
-            let (workspaceID, name) = entry.element
-            return DuplicateWorkspaceRow(
-                id: entry.offset,
-                workspaceID: workspaceID,
-                name: name,
-                windowIDs: windowIDsByWorkspaceID[workspaceID] ?? []
-            )
-        }
-    }
-}
-
-struct WorkspaceDuplicateCleanupSkippedItem: Equatable {
-    let workspaceID: UUID
-    let workspaceName: String
-    let windowID: Int?
-    let reason: String
-}
-
-struct WorkspaceDuplicateCleanupResult: Equatable {
-    let groupsDetected: Int
-    let groupsConsolidated: Int
-    let reassignedWindowIDs: [Int]
-    let retiredWorkspaceIDs: [UUID]
-    let skipped: [WorkspaceDuplicateCleanupSkippedItem]
-    let backupURL: URL?
-}
+import RepoPromptWorkspaceCore
 
 struct WorkspaceDuplicateCleanupBackup: Codable {
     struct BackupGroup: Codable {
@@ -153,42 +108,6 @@ enum WorkspaceDecodeSynthesis {
     }
 }
 
-/// Per-tab overrides for Context Builder (prompt overrides only for now)
-struct ContextBuilderOverrides: Codable, Equatable {
-    var useOverridePrompt: Bool
-    var overridePromptText: String
-
-    init(useOverridePrompt: Bool = false, overridePromptText: String = "") {
-        self.useOverridePrompt = useOverridePrompt
-        self.overridePromptText = overridePromptText
-    }
-}
-
-struct ContextBuilderTabConfig: Codable, Equatable {
-    var instructions: String = ""
-
-    /// Selected follow-up type for analysis (plan/review/question)
-    var followUpTypeRaw: String? = nil
-    /// Selected Context Builder prompt IDs for this tab
-    var selectedContextBuilderPromptIDs: [UUID] = []
-
-    private enum CodingKeys: String, CodingKey {
-        case instructions
-        case followUpTypeRaw
-        case selectedContextBuilderPromptIDs
-    }
-
-    init(
-        instructions: String = "",
-        followUpTypeRaw: String? = nil,
-        selectedContextBuilderPromptIDs: [UUID] = []
-    ) {
-        self.instructions = instructions
-        self.followUpTypeRaw = followUpTypeRaw
-        self.selectedContextBuilderPromptIDs = selectedContextBuilderPromptIDs
-    }
-}
-
 /// A stashed compose tab (stored for later retrieval)
 struct StashedTab: Codable, Identifiable, Equatable {
     var id: UUID
@@ -226,6 +145,28 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     var contextOverrides: ContextBuilderOverrides
     /// Active Context Builder tab config. Encodes/decodes under the legacy JSON key `discover`.
     var contextBuilder: ContextBuilderTabConfig
+
+    static func nextDefaultName(in tabs: [Self]) -> String {
+        let used = Set(tabs.compactMap { defaultTitleIndex($0.name) })
+        let firstFree = (1 ... 999).first { !used.contains($0) }
+        return "T\(firstFree ?? tabs.count + 1)"
+    }
+
+    static func defaultTitleIndex(_ name: String) -> Int? {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard trimmed.count >= 2, trimmed.first == "T" || trimmed.first == "t" else { return nil }
+        return Int(trimmed.dropFirst())
+    }
+
+    static func taskTitle(from prompt: String) -> String? {
+        let pattern = #"^[ \t]*<taskname=(?:"([^"]*)"|'([^']*)'|([^/>]+?))\s*/?>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines]),
+              let match = regex.firstMatch(in: prompt, range: NSRange(prompt.startIndex..., in: prompt)),
+              let range = (1 ..< match.numberOfRanges).compactMap({ Range(match.range(at: $0), in: prompt) }).first else { return nil }
+        let title = prompt[range].components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+            .filter { !$0.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) }
+        return title.isEmpty ? nil : String(title.prefix(80))
+    }
 
     /// Matches empty, chat-placeholder and T-number titles eligible for automatic naming.
     var hasDefaultName: Bool {
@@ -362,6 +303,14 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
     var name: String
     var repoPaths: [String]
 
+    /// User-chosen colour id (`workspace.json` key `color`); nil means None. Stored raw, so an id
+    /// unknown to this build is preserved on re-save. Render through `workspaceColor`.
+    var color: String?
+
+    var workspaceColor: WorkspaceColor? {
+        WorkspaceColor.resolve(color)
+    }
+
     var presets: [WorkspacePreset]
     var activePresetID: UUID?
     var lastUsed: Date
@@ -465,6 +414,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         dateModified: Date = Date(),
         name: String,
         repoPaths: [String],
+        color: String? = nil,
         presets: [WorkspacePreset] = [],
         activePresetID: UUID? = nil,
         lastUsed: Date = Date(),
@@ -490,6 +440,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         self.dateModified = dateModified
         self.name = name
         self.repoPaths = repoPaths
+        self.color = WorkspaceColor.normalizedID(color)
         self.presets = presets
         self.activePresetID = activePresetID
         self.lastUsed = lastUsed
@@ -531,6 +482,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         ephemeralFlag = (try? c.decode(Bool?.self, forKey: .ephemeralFlag)) ?? nil
         name = (try? c.decode(String.self, forKey: .name)) ?? "Untitled Workspace"
         repoPaths = (try? c.decode([String].self, forKey: .repoPaths)) ?? []
+        color = WorkspaceColor.normalizedID(try? c.decodeIfPresent(String.self, forKey: .color))
         presets = (try? c.decode([WorkspacePreset].self, forKey: .presets)) ?? []
         activePresetID = (try? c.decode(UUID.self, forKey: .activePresetID))
         lastUsed = (try? c.decode(Date.self, forKey: .lastUsed))
@@ -573,6 +525,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         try c.encodeIfPresent(consolidatedIntoWorkspaceID, forKey: .consolidatedIntoWorkspaceID)
         try c.encode(name, forKey: .name)
         try c.encode(repoPaths, forKey: .repoPaths)
+        try c.encodeIfPresent(color, forKey: .color)
         try c.encode(presets, forKey: .presets)
         try c.encodeIfPresent(activePresetID, forKey: .activePresetID)
         try c.encode(lastUsed, forKey: .lastUsed)
@@ -595,6 +548,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
             lhs.dateModified == rhs.dateModified &&
             lhs.name == rhs.name &&
             lhs.repoPaths == rhs.repoPaths &&
+            lhs.color == rhs.color &&
             lhs.presets == rhs.presets &&
             lhs.activePresetID == rhs.activePresetID &&
             lhs.lastUsed == rhs.lastUsed &&
@@ -627,6 +581,7 @@ struct WorkspaceModel: Codable, Identifiable, Equatable {
         case consolidatedIntoWorkspaceID
         case name
         case repoPaths
+        case color
         case presets
         case activePresetID
         case lastUsed
@@ -648,16 +603,7 @@ extension WorkspaceModel {
     /// Legacy managed scratch roots are grouped for presentation only. No document is migrated
     /// or deleted from this heuristic, and an explicit library choice always takes precedence.
     var isTemporaryWorkspace: Bool {
-        if isEphemeral { return true }
-        if let isSavedWorkspace { return !isSavedWorkspace }
-        return !repoPaths.isEmpty && repoPaths.allSatisfy { rawPath in
-            let path = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL.path
-            let components = URL(fileURLWithPath: path).pathComponents
-            return path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-                || path.hasPrefix(FileManager.default.temporaryDirectory.standardizedFileURL.path + "/")
-                || components.contains(".repoprompt-worktrees")
-                || zip(components, components.dropFirst()).contains { $0 == ".codex" && $1 == "worktrees" }
-        }
+        WorkspaceLibraryClassification.isTemporary(isEphemeral: isEphemeral, isSavedWorkspace: isSavedWorkspace, repoPaths: repoPaths)
     }
 
     /// Indicates whether this workspace should not be persisted to disk

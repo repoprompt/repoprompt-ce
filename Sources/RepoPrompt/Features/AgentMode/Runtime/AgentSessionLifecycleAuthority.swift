@@ -214,12 +214,10 @@ final class AgentSessionLifecycleAuthority {
     private struct ProjectionTabState: Equatable {
         let composeTabs: [ComposeTabState]
         let stashedTabs: [StashedTab]
-        let activeComposeTabID: UUID?
 
         init(_ workspace: WorkspaceModel) {
             composeTabs = workspace.composeTabs
             stashedTabs = workspace.stashedTabs
-            activeComposeTabID = workspace.activeComposeTabID
         }
     }
 
@@ -297,7 +295,7 @@ final class AgentSessionLifecycleAuthority {
     ) -> DurableAdmissionDecision {
         let hasCanonicalCommit = switch receipt.commitEvidence {
         case .none: false
-        case .canonicalWorking, .saved: true
+        case .canonicalWorking, .journaled, .saved: true
         }
         let durabilityRequiresRecovery = hasCanonicalCommit || {
             if case .persisted = receipt.outcome { return true }
@@ -323,8 +321,8 @@ final class AgentSessionLifecycleAuthority {
         }
 
         switch receipt.commitEvidence {
-        case .saved:
-            // Exact canonical/disk evidence wins over a lost or cancelled save response.
+        case .saved, .journaled:
+            // The publisher proved durable placement of this exact carrier.
             return .commit
         case .canonicalWorking:
             return .recoverWorkspace(.workspacePersistenceRejected)
@@ -499,12 +497,6 @@ final class AgentSessionLifecycleAuthority {
                 }
             }
 
-            if let activeTabID = currentWorkspace.activeComposeTabID,
-               protectedTabIDs.contains(activeTabID)
-            {
-                next.activeComposeTabID = activeTabID
-            }
-
             guard next != previous else { continue }
             reconciled[projectedIndex] = next
             protectedWorkspaceIDs.insert(workspaceID)
@@ -512,7 +504,6 @@ final class AgentSessionLifecycleAuthority {
                 let previousTab = previousTabsByID[claim.identity.tabID]
                 return previousTab != claim.tab
                     || previousStashedTabIDs.contains(claim.identity.tabID)
-                    || (claim.isActive && previous.activeComposeTabID != claim.identity.tabID)
             }
             protectedClaimCount += changedClaims.count
             if requiresRepairNotification(

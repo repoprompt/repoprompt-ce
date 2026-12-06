@@ -145,7 +145,7 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
                     "workflow_name": .string(description: "[create_lane, send] Case-insensitive one-message workflow name; exclusive with workflow_id."),
                     "summary": .string(description: "[set_waiting_on] Your concrete external dependency; max 280 UTF-8 bytes."),
                     "clear": .boolean(description: "[set_waiting_on, snooze_auto_wake] Clear your declaration or lane snooze; exclusive with summary/duration_seconds."),
-                    "duration_seconds": .integer(description: "[snooze_auto_wake] Routine-status pause, 60...3600 seconds (default 600); extends, never shortens. Exact attention may bypass master/lane selection and this lane’s snooze; routine status/overflow may not. Unlink, revocation, authority, readiness, and other eligibility gates remain hard. Exclusive with clear.", minimum: 60, maximum: 3600),
+                    "duration_seconds": .integer(description: "[snooze_auto_wake] Routine-status pause, 60...86400 seconds (default 600); extends, never shortens. Exact attention may bypass master/lane selection and this lane’s snooze; routine status/overflow may not. Unlink, revocation, authority, readiness, and other eligibility gates remain hard. Exclusive with clear.", minimum: AgentSessionLinkAutoWakeSnooze.minimumDurationSeconds, maximum: AgentSessionLinkAutoWakeSnooze.maximumDurationSeconds),
                     "observer_session_id": .string(description: "[request_attention] Observer UUID only to disambiguate an exact authorized inverse link; omit only when one resolves. Grants nothing."),
                     "interaction_id": .string(description: "[respond] Exact interaction_id from the latest poll or wait; a different current prompt applies nothing."),
                     "response": .string(description: "[respond] Decision (accept, decline, cancel) for approvals and elicitations, or the answer to a single-field question."),
@@ -170,6 +170,8 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             Short-lived, read-only explore child agents for narrow codebase probes. Each child runs in a fresh session with its own context window. Always uses the `explore` role; no custom `model_id`, workflows, session reuse, `steer`, or `respond`.
 
             When the app-global Model Router is enabled, each new explore child is routed across the configured subagent targets.
+
+            \(MCPWorktreeCreationCopy.agentExploreUsage)
 
             Explore children inherit the caller's worktree bindings by default; pass `inherit_worktree=false` to opt out. Start-only worktree controls can bind an existing worktree or create one before provider startup, overriding an inherited primary-root binding. Multi-message creates produce one worktree per child when branch/path are implicit and reject a shared explicit branch or path.
 
@@ -204,10 +206,10 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
                     "worktree_repo_root": .string(description: "[start] Repo/logical root selector for worktree resolution or creation. Defaults to the declared primary workspace root."),
                     "worktree_branch": .string(description: "[start + worktree_create] Optional branch name for the new worktree. Defaults to an rp/agent/<session>-... branch."),
                     "worktree_base_ref": .string(description: "[start + worktree_create] Optional base ref/commit for the new worktree."),
-                    "worktree_path": .string(description: "[start + worktree_create] Optional explicit absolute path (or ~/...). External paths require allow_external_worktree_path=true."),
+                    "worktree_path": .string(description: MCPWorktreeCreationCopy.agentWorktreePathProperty),
                     "worktree_label": .string(description: "[start] Optional visual label to persist for the bound worktree."),
                     "worktree_color": .string(description: "[start] Optional visual color to persist for the bound worktree as #RRGGBB."),
-                    "allow_external_worktree_path": .boolean(description: "[start + worktree_create] Allow explicit worktree_path outside RepoPrompt's app-managed worktree container."),
+                    "allow_external_worktree_path": .boolean(description: MCPWorktreeCreationCopy.allowExternalWorktreePathProperty),
                     "session_id": .string(description: "[poll, wait, cancel] Explore child session UUID returned by start."),
                     "session_ids": .array(description: "[wait, poll] Array of explore child session UUIDs. Mutually exclusive with session_id.", items: .string())
                 ],
@@ -240,10 +242,10 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             "worktree_repo_root": .string(description: MCPDefaultRepositoryElectionCopy.agentRunWorktreeRepoRootProperty),
             "worktree_branch": .string(description: "[start + worktree_create] Optional branch name for the new worktree. Defaults to an rp/agent/<session>-... branch."),
             "worktree_base_ref": .string(description: "[start + worktree_create] Optional base ref/commit for the new worktree."),
-            "worktree_path": .string(description: "[start + worktree_create] Optional explicit absolute path (or ~/...). External paths require allow_external_worktree_path=true."),
+            "worktree_path": .string(description: MCPWorktreeCreationCopy.agentWorktreePathProperty),
             "worktree_label": .string(description: "[start] Optional visual label to persist for the bound worktree."),
             "worktree_color": .string(description: "[start] Optional visual color to persist for the bound worktree as #RRGGBB."),
-            "allow_external_worktree_path": .boolean(description: "[start + worktree_create] Allow explicit worktree_path outside RepoPrompt's app-managed worktree container."),
+            "allow_external_worktree_path": .boolean(description: MCPWorktreeCreationCopy.allowExternalWorktreePathProperty),
             "wait": .boolean(description: "[steer] Wait for an interesting/terminal state after steering. Implied when timeout_seconds is provided."),
             "timeout_seconds": .number(description: MCPTimeoutPolicy.agentControlSteerTimeoutPropertyDescription),
             "interaction_id": .string(description: "[respond] Pending interaction UUID from the snapshot. Returned as a top-level field in poll/wait responses when the run is waiting_for_input."),
@@ -260,7 +262,9 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             name: MCPWindowToolName.agentRun,
             freshnessPolicy: .none,
             description: """
-            Spawn and control Agent Mode sessions. `start` always creates a new session/tab; use `steer` to continue an existing session.
+            \(MCPWorktreeCreationCopy.agentRunSummary)
+
+            \(MCPWorktreeCreationCopy.agentRunUsage)
 
             **Role labels** — pass as `model_id` to select via the global role-default mapping:
             - `explore` — Fast exploration and codebase mapping
@@ -274,14 +278,14 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
 
             **Operations**: start | poll | wait | cancel | steer | respond
 
-            - `start`: Launch an agent run in a **new** session/tab. Do NOT pass `session_id` — use `steer` to continue an existing session. Omit `model_id` to use the `pair` role, or pass `model_id` with a role label (resolved via the global role-default mapping in `agent_manage.list_agents` `task_labels`) or an explicit compound `model_id` from `agents[].models[].model_id`. Cursor models may also pass `model_parameters` using exact `config_id` and `value` pairs advertised for that model by `agent_manage.list_agents`. These selections are applied before the first prompt and are returned in session snapshots. When started from an Agent Mode run, the new child session inherits the source session's worktree bindings by default; pass `inherit_worktree=false` to keep parent session threading but skip worktree inheritance. \(MCPDefaultRepositoryElectionCopy.agentRunWorktreeArgs) Returns a `session_id` — save it for all follow-up calls. Waits up to `timeout` seconds when present. Omitted `timeout` uses the \(configuredWaitPhrase). Pass `detach: true` to return immediately.
+            - `start`: \(MCPDefaultRepositoryElectionCopy.agentRunStartAction) Do NOT pass `session_id` — use `steer` to continue an existing session. Omit `model_id` to use the `pair` role, or pass `model_id` with a role label (resolved via the global role-default mapping in `agent_manage.list_agents` `task_labels`) or an explicit compound `model_id` from `agents[].models[].model_id`. Cursor models may also pass `model_parameters` using exact `config_id` and `value` pairs advertised for that model by `agent_manage.list_agents`. These selections are applied before the first prompt and are returned in session snapshots. \(MCPDefaultRepositoryElectionCopy.agentRunWorktreeArgs) Returns a `session_id` — save it for all follow-up calls. Waits up to `timeout` seconds when present. Omitted `timeout` uses the \(configuredWaitPhrase). Pass `detach: true` to return immediately.
             - `poll`: Return current snapshot immediately. Accepts `session_id` (single) or `session_ids` (array — returns all current snapshots).
             - `wait`: Block until the run finishes or needs input. Omit `timeout` for the \(configuredWaitPhrase); use shorter waits for closer supervision or longer waits for well-scoped independent work. `timeout: 0` = poll. Accepts `session_id` (single) or `session_ids` (array — returns when first session reaches interesting state). Returns `interaction_id` when input is pending. Completion, questions, and parent steering can end the wait early. A steering interruption may include `wait.steering_message` as caller context; it does not acknowledge provider delivery or instruct the caller to resend.
             - `cancel`: Stop an active agent run. Only valid when the run is `running` or `waiting_for_input`. Requires `session_id`.
             - `steer`: Continue an existing agent session by sending a follow-up instruction to the `session_id` returned by `start`. If the run is still active, the instruction is steered into that run; if the last run already finished or the MCP wait/control handle expired, RepoPrompt reactivates the existing Agent session and starts the next run in the same session when it still exists. Pass `wait: true` (or `timeout_seconds`) to block until the steered run finishes or needs input. Do NOT use `steer` when status is `waiting_for_input` — use `respond` instead.
             - `respond`: Resolve the current pending interaction. Requires `session_id` and the exact `interaction_id` from the latest snapshot. For approvals, send the advertised choice in the top-level scalar `response` field, for example `response="accept"`. For MCP elicitation, use `response` (`accept`, `decline`, or `cancel`) plus optional object `content` and `meta`.
 
-            **session_id lifecycle**: `start` creates a new session and returns `session_id` in the response. All subsequent operations on that run require passing the same `session_id` back. Do NOT invent session IDs — always use the value returned by `start`.
+            **session_id lifecycle**: `start` returns `session_id` in the response. All subsequent operations on that run require passing the same `session_id` back. Do NOT invent session IDs — always use the value returned by `start`.
 
             **Sub-agent spawning**: MCP-started `orchestrate` runs can dispatch sub-agents. Sub-agents cannot recursively start additional agent runs.
 
@@ -315,7 +319,7 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             description: """
             List agents, manage sessions, and browse workflows.
 
-            **Operations**: list_agents | list_sessions | get_log | extract_handoff | handoff | create_session | resume_session | stop_session | cleanup_sessions | list_pinned_sessions | set_session_pin | reorder_pinned_sessions | list_workflows
+            **Operations**: list_agents | list_sessions | get_log | extract_handoff | handoff | create_session | resume_session | stop_session | cleanup_sessions | list_pinned_sessions | set_session_pin | reorder_pinned_sessions | list_workflows | cleanup_subagents
 
             - `list_agents`: Returns top-level `task_labels` as the authoritative role-label→model mapping (explore, engineer, pair, design), plus `agents[].models[]` with explicit compound `model_id` targets. Cursor model entries also include release-catalog `model_parameters` and exact choices; `current_value` describes the catalog default, not a live session value. The catalog does not synthesize model variants. Use `task_labels` entries for role-based routing; use `agents[].models[].model_id` for exact selections. Pass `roles_only=true` to return only `task_labels` and omit the explicit per-agent target catalog.
             - `list_sessions`: Browse sessions. Returns `session_id` for each session. Filter by MCP-facing `state` (e.g. `running`, `waiting_for_input`, `completed`, `failed`). When called from agent mode, automatically scopes to sessions spawned by the current agent session.
@@ -328,6 +332,7 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
             - `set_session_pin`: Pin or unpin one open or index-only Agent session by UUID without running it. External administrative MCP connections only.
             - `reorder_pinned_sessions`: Replace the complete pinned Agent-session order. Supply the exact current `expected_session_ids` from `list_pinned_sessions` and a permutation as `session_ids`; a concurrent change rejects the request. External administrative MCP connections only.
             - `list_workflows`: Discover workflows usable with `agent_run` operations, including `orchestrate` for planning, decomposition, and sub-agent dispatch.
+            - `cleanup_subagents`: Delete or archive your inactive direct MCP subagents. Requires action; limit 1–256 (100).
             """,
             annotations: .repoPromptLocalEphemeralState,
             inputSchema: .object(
@@ -350,7 +355,8 @@ final class MCPAgentControlToolProvider: MCPAppToolProviding {
                 Default extraction behavior: `extract_handoff` (or alias `handoff`) returns `handoff_xml` inline when `output_path` is omitted. When `output_path` is provided, XML is written to disk and omitted from the response unless `inline=true`. `output_path` must be absolute (or `~/...`); CLI shorthand resolves relative paths before calling MCP.
                 """,
                 properties: [
-                    "op": .string(description: "Operation.", enum: ["list_agents", "list_sessions", "get_log", "extract_handoff", "handoff", "create_session", "resume_session", "stop_session", "cleanup_sessions", "list_pinned_sessions", "set_session_pin", "reorder_pinned_sessions", "list_workflows"]),
+                    "op": .string(description: "Operation.", enum: ["list_agents", "list_sessions", "get_log", "extract_handoff", "handoff", "create_session", "resume_session", "stop_session", "cleanup_sessions", "list_pinned_sessions", "set_session_pin", "reorder_pinned_sessions", "list_workflows", "cleanup_subagents"]),
+                    "action": .string(enum: ["delete", "archive"]),
                     "model_id": .string(description: "[create_session, resume_session] Role label from list_agents task_labels (explore, engineer, pair, design — resolved via global role defaults), or an explicit compound model_id from list_agents agents[].models[].model_id."),
                     "model_parameters": modelParametersSchema(operations: "create_session, resume_session"),
                     "session_id": .string(description: "[get_log, extract_handoff, resume_session, stop_session] Session UUID."),

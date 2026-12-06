@@ -258,13 +258,13 @@ Explore-agent sessions are good to dismiss right away — narrow reconnaissance,
 	}
 
 	/// Provider-cost and lifecycle guardrails shared by agent-heavy workflows.
-	static func sharedAgentReliabilityGuardrails() -> String {
+	static func sharedAgentReliabilityGuardrails(supportsSessionCleanup: Bool = true) -> String {
 		"""
 Before a paid agent or Oracle call, verify the durable inputs it depends on: the intended workspace/worktree binding, current file selection, and any referenced export or review artifact. Treat admission failures as pre-provider failures unless the result explicitly says a provider started; repair the named binding, authorization, or context prerequisite before one bounded retry rather than changing models or creating duplicate sessions.
 
 Treat lifecycle outcomes as state-machine results, not generic transient errors:
 - `partialSuccessAfterCommit` or `mutation_state=indeterminate_after_commit`: do not replay the mutation. Inspect the exact operation/session/worktree state once and continue from observed state.
-- Expired wait/control handle: do not poll the same handle repeatedly. Resolve the persisted session with `agent_manage list_sessions`, then use the supported resume/steer path or start a new run only when the old session cannot be resumed.
+- Expired wait/control handle: do not poll the same handle repeatedly. \(supportsSessionCleanup ? "Resolve the persisted session with `agent_manage list_sessions`, then use the supported resume/steer path or start a new run only when the old session cannot be resumed." : "Use `agent_run poll` with the session ID to check its state.")
 - Repeated identical failure with no external state change: stop retrying, preserve the evidence, and report the blocker.
 """
 	}
@@ -301,15 +301,13 @@ rpce-cli -w <window_id> -e 'call file_actions {"action":"delete","path":"/absolu
 	static func sharedSessionCleanupSection(
 		variant: WorkflowPromptVariant,
 		heading: String,
-		includeSessionCleanupGuidance: Bool,
+		housekeeping: Housekeeping,
 		includeStrayPlanExportCleanup: Bool = false
 	) -> String {
-		guard includeSessionCleanupGuidance else { return "" }
-		var blocks: [String] = [
-			sharedAgentReliabilityGuardrails(),
-			sharedSessionCleanupHint(variant: variant),
-		]
-		if includeStrayPlanExportCleanup {
+		guard housekeeping.enabled else { return "" }
+		var blocks = [sharedAgentReliabilityGuardrails(supportsSessionCleanup: housekeeping.sessionCleanupAvailable)]
+		if housekeeping.includesSessionCleanup { blocks.append(sharedSessionCleanupHint(variant: variant)) }
+		if includeStrayPlanExportCleanup && housekeeping.includesFileCleanup {
 			blocks.append(sharedStrayPlanExportCleanupHint(variant: variant))
 		}
 		return """

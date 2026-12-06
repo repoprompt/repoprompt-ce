@@ -1,6 +1,45 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import SwiftUI
+
+extension AgentSidebarSelectionGesture {
+    @MainActor
+    static var currentEvent: Self {
+        var modifiers: AgentSidebarSelectionModifiers = []
+        let flags = NSApp.currentEvent?.modifierFlags ?? []
+        if flags.contains(.command) { modifiers.insert(.command) }
+        if flags.contains(.shift) { modifiers.insert(.shift) }
+        return Self(modifiers: modifiers)
+    }
+}
+
+@MainActor
+func agentSidebarSelectionButton(isSelected: Bool, isInteractionEnabled: Bool, title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+            .padding(6)
+            .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(-6) // Keep the row layout unchanged around the larger hit target.
+    .disabled(!isInteractionEnabled)
+    .accessibilityLabel("\(isSelected ? "Deselect" : "Select") \(title)")
+    .accessibilityValue(isSelected ? "Selected" : "Not selected")
+}
+
+@MainActor
+func agentSidebarRowActionButton(systemImage: String, isHovered: Binding<Bool>, highlightColor: Color, tooltip: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Image(systemName: systemImage)
+            .font(.system(size: 11))
+            .foregroundColor(isHovered.wrappedValue ? highlightColor : .secondary)
+    }
+    .buttonStyle(.plain)
+    .onHover { isHovered.wrappedValue = $0 }
+    .hoverTooltip(tooltip)
+}
 
 // MARK: - Stashed Session Row
 
@@ -21,20 +60,6 @@ struct AgentStashedSessionRow: View {
     @State private var isRestoreHovered = false
     @State private var isDeleteHovered = false
 
-    // MARK: - Context Menu Snapshot
-
-    /// Snapshot of conditions controlling context menu item visibility, captured
-    /// on hover to prevent NSRangeException from AppKit measuring stale item counts.
-    private struct ContextMenuSnapshot {
-        var isInteractionEnabled: Bool
-        var showsSelectionPresentation: Bool
-    }
-
-    @State private var menuSnapshot = ContextMenuSnapshot(
-        isInteractionEnabled: true,
-        showsSelectionPresentation: false
-    )
-
     /// Scaled layout metrics injected by the caller, which owns the App-layer font managers.
     /// Keeping the preset out of this file holds the row at plain SwiftUI/CoreGraphics types.
     let metrics: AgentStashedSessionRowMetrics
@@ -51,17 +76,9 @@ struct AgentStashedSessionRow: View {
         "Delete stashed tab"
     }
 
-    private var currentSelectionGesture: AgentSidebarSelectionGesture {
-        var modifiers: AgentSidebarSelectionModifiers = []
-        let flags = NSApp.currentEvent?.modifierFlags ?? []
-        if flags.contains(.command) { modifiers.insert(.command) }
-        if flags.contains(.shift) { modifiers.insert(.shift) }
-        return AgentSidebarSelectionGesture(modifiers: modifiers)
-    }
-
     private func handleRowTap() {
         guard isInteractionEnabled else { return }
-        if onSelectionGesture(currentSelectionGesture) == .activate {
+        if onSelectionGesture(.currentEvent) == .activate {
             onRestore()
         }
     }
@@ -74,17 +91,7 @@ struct AgentStashedSessionRow: View {
     var body: some View {
         HStack(spacing: metrics.rowSpacing) {
             if showsSelectionPresentation {
-                Button(action: toggleSelection) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                        .padding(6)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .padding(-6) // Keep the row layout unchanged around the larger hit target.
-                .disabled(!isInteractionEnabled)
-                .accessibilityLabel("\(isSelected ? "Deselect" : "Select") \(stashed.tab.name)")
-                .accessibilityValue(isSelected ? "Selected" : "Not selected")
+                agentSidebarSelectionButton(isSelected: isSelected, isInteractionEnabled: isInteractionEnabled, title: stashed.tab.name, action: toggleSelection)
             }
 
             Image(systemName: "tray.and.arrow.down")
@@ -133,23 +140,9 @@ struct AgentStashedSessionRow: View {
                     .allowsHitTesting(false)
                     .accessibilityLabel(commandProgressKind.rowProgressAccessibilityLabel)
             } else if isHovered, allowsDirectMutations {
-                Button(action: onRestore) {
-                    Image(systemName: "tray.and.arrow.up")
-                        .font(.system(size: 11))
-                        .foregroundColor(isRestoreHovered ? .accentColor : .secondary)
-                }
-                .buttonStyle(.plain)
-                .onHover { isRestoreHovered = $0 }
-                .hoverTooltip(restoreActionLabel)
+                agentSidebarRowActionButton(systemImage: "tray.and.arrow.up", isHovered: $isRestoreHovered, highlightColor: .accentColor, tooltip: restoreActionLabel, action: onRestore)
 
-                Button(action: onDelete) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11))
-                        .foregroundColor(isDeleteHovered ? .red : .secondary)
-                }
-                .buttonStyle(.plain)
-                .onHover { isDeleteHovered = $0 }
-                .hoverTooltip(deleteActionLabel)
+                agentSidebarRowActionButton(systemImage: "trash", isHovered: $isDeleteHovered, highlightColor: .red, tooltip: deleteActionLabel, action: onDelete)
             }
         }
         .padding(.horizontal, metrics.rowHorizontalPadding)
@@ -168,30 +161,25 @@ struct AgentStashedSessionRow: View {
         )
         .contentShape(Rectangle())
         .contextMenu {
-            if !menuSnapshot.showsSelectionPresentation {
-                if menuSnapshot.isInteractionEnabled {
-                    Button("Select chat", action: toggleSelection)
-                    Divider()
-                    Button(restoreActionLabel, action: onRestore)
-                }
-                Button(AgentSidebarSessionIDCopyAction.menuTitle) {
-                    sessionIDCopyAction.perform()
-                }
-                .disabled(!sessionIDCopyAction.isEnabled)
-                if menuSnapshot.isInteractionEnabled {
-                    Divider()
-                    Button(deleteActionLabel, role: .destructive, action: onDelete)
-                }
+            // Every item is always present; live interaction/selection state only toggles
+            // enablement. The previous hover-captured snapshot was itself @State and could
+            // change while the menu was open, shrinking the item array AppKit was measuring
+            // (REPOPROMPT-DK).
+            Button("Select chat", action: toggleSelection)
+                .disabled(!allowsDirectMutations)
+            Divider()
+            Button(restoreActionLabel, action: onRestore)
+                .disabled(!allowsDirectMutations)
+            Button(AgentSidebarSessionIDCopyAction.menuTitle) {
+                sessionIDCopyAction.perform()
             }
+            .disabled(showsSelectionPresentation || !sessionIDCopyAction.isEnabled)
+            Divider()
+            Button(deleteActionLabel, role: .destructive, action: onDelete)
+                .disabled(!allowsDirectMutations)
         }
         .onHover { hovered in
             isHovered = hovered
-            if hovered {
-                menuSnapshot = ContextMenuSnapshot(
-                    isInteractionEnabled: isInteractionEnabled,
-                    showsSelectionPresentation: showsSelectionPresentation
-                )
-            }
         }
         .onTapGesture(perform: handleRowTap)
         .focusable()

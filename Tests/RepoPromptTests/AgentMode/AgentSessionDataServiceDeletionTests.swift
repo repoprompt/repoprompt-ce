@@ -3,6 +3,232 @@ import Foundation
 import XCTest
 
 final class AgentSessionDataServiceDeletionTests: XCTestCase {
+    func testOwnedSubagentProvenanceRoundTripsThroughPayloadHeaderAndIndex() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let parent = UUID()
+        var expectedCandidates: [UUID] = []
+        for owner in [nil, parent] as [UUID?] {
+            let session = AgentSession(
+                id: UUID(), workspaceID: fixture.workspace.id, composeTabID: fixture.tabID,
+                name: "Subagent", itemCount: 0, parentSessionID: parent, ownedSubagentOf: owner
+            )
+            let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+            let header = try await fixture.service.loadAgentSessionStub(from: url)
+            let persisted = try await fixture.service.loadAgentSession(id: session.id, for: fixture.workspace)
+            let index = try await fixture.service.fastMetadataRecordsIfAvailable(for: fixture.workspace)
+            XCTAssertEqual(header.ownedSubagentOf, owner)
+            XCTAssertEqual(persisted?.ownedSubagentOf, owner)
+            let indexed = try XCTUnwrap(index?.records.first { $0.id == session.id })
+            XCTAssertEqual(indexed.ownedSubagentOf, owner)
+            XCTAssertEqual(indexed.parentSessionID, parent)
+            let validated = try await fixture.service.ownedSubagentHeader(sessionID: session.id, ownerID: parent, workspace: fixture.workspace)
+            if owner == nil {
+                XCTAssertNil(validated)
+            } else {
+                XCTAssertEqual(validated?.id, session.id)
+                expectedCandidates.append(session.id)
+            }
+        }
+        let candidates = try await fixture.service.ownedSubagentCensus(ownerID: parent, workspace: fixture.workspace, checkBudget: {})
+        XCTAssertEqual(candidates, expectedCandidates)
+    }
+
+    func testOwnedSubagentHeaderDoesNotRecoverOrPersistMissingMetadata() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        let payload = AgentSession(workspaceID: fixture.workspace.id, ownedSubagentOf: owner)
+        let url = fixture.agentSessionsFolder.appendingPathComponent(agentSessionFilename(for: payload.id))
+        let encoded = try JSONEncoder().encode(payload)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        fields.removeValue(forKey: "itemCount")
+        fields.removeValue(forKey: "transcriptProjectionCounts")
+        fields.removeValue(forKey: "lastUserMessageAt")
+        let original = try JSONSerialization.data(withJSONObject: fields)
+        try original.write(to: url)
+        let before = try FileManager.default.contentsOfDirectory(atPath: fixture.agentSessionsFolder.path).sorted()
+        let denied = try await fixture.service.ownedSubagentHeader(sessionID: payload.id, ownerID: UUID(), workspace: fixture.workspace)
+        XCTAssertNil(denied)
+        let allowed = try await fixture.service.ownedSubagentHeader(sessionID: payload.id, ownerID: owner, workspace: fixture.workspace)
+        XCTAssertNil(try XCTUnwrap(allowed).transcriptProjectionCounts, "Ownership admission must not normalize the payload")
+        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.agentSessionsFolder.path).sorted(), before)
+    }
+
+    func testOwnedSubagentCensusFindsPayloadMissingFromReadableIndex() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        let indexed = AgentSession(workspaceID: fixture.workspace.id, ownedSubagentOf: owner)
+        let uncovered = AgentSession(workspaceID: fixture.workspace.id, ownedSubagentOf: owner)
+        let indexedURL = fixture.agentSessionsFolder.appendingPathComponent(agentSessionFilename(for: indexed.id))
+        try writeSession(indexed, to: indexedURL)
+        let record = AgentSessionMetadataRecord.record(from: indexed, fileURL: indexedURL, observedFileSize: nil, observedFileModificationDate: nil)
+        let indexURL = fixture.agentSessionsFolder.appendingPathComponent("AgentSessionIndex.json")
+        let indexBytes = try JSONEncoder().encode(AgentSessionMetadataIndex(entries: [record]))
+        try indexBytes.write(to: indexURL)
+        try writeSession(uncovered, to: fixture.agentSessionsFolder.appendingPathComponent(agentSessionFilename(for: uncovered.id)))
+        let readable = try await fixture.service.fastMetadataRecordsIfAvailable(for: fixture.workspace)
+        XCTAssertEqual(readable?.records.map(\.id), [indexed.id])
+        let candidates = try await fixture.service.ownedSubagentCensus(ownerID: owner, workspace: fixture.workspace, checkBudget: {})
+        XCTAssertEqual(Set(candidates), [indexed.id, uncovered.id])
+        XCTAssertEqual(try Data(contentsOf: indexURL), indexBytes)
+    }
+
+    @MainActor
+    func testOwnedSubagentDeletionWritesOneIndexPerNonemptyBatch() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        let otherOwner = UUID()
+        let ids = (0 ..< 1258).map { _ in UUID() }.sorted { $0.uuidString < $1.uuidString }
+        let protected = [owner, UUID(), UUID()]
+        let records = try (ids + protected).map { id in
+            let provenance: UUID? = if id == protected[1] { nil } else if id == protected[2] { otherOwner } else { owner }
+            let session = AgentSession(
+                id: id, workspaceID: fixture.workspace.id, name: "Subagent", itemCount: 0,
+                parentSessionID: owner, ownedSubagentOf: provenance
+            )
+            let url = fixture.agentSessionsFolder.appendingPathComponent(agentSessionFilename(for: id))
+            try writeSession(session, to: url)
+            return AgentSessionMetadataRecord.record(
+                from: session, fileURL: url, observedFileSize: nil, observedFileModificationDate: nil
+            )
+        }
+        let indexURL = fixture.agentSessionsFolder.appendingPathComponent("AgentSessionIndex.json")
+        try JSONEncoder().encode(AgentSessionMetadataIndex(entries: records)).write(to: indexURL)
+        let clock = ContinuousClock()
+        var expectedWrites = 0
+        for offset in stride(from: 0, to: ids.count, by: 256) {
+            let batch = Array(ids.dropFirst(offset).prefix(256))
+            let result = try await fixture.service.deleteOwnedSubagents(
+                batch, ownerID: owner, workspace: fixture.workspace, deadline: clock.now.advanced(by: .seconds(20)),
+                canUnlink: { _ in true }
+            )
+            XCTAssertEqual(result.deleted, batch)
+            XCTAssertNil(result.failedSessionID)
+            XCTAssertFalse(result.indexWriteFailed)
+            XCTAssertFalse(result.stoppedEarly)
+            expectedWrites += 1
+            let writes = await fixture.service.test_metadataIndexWriteCount(forAgentSessionsFolder: fixture.agentSessionsFolder)
+            XCTAssertEqual(writes, expectedWrites)
+        }
+        let remaining = try await fixture.service.ownedSubagentCensus(ownerID: owner, workspace: fixture.workspace, checkBudget: {})
+        XCTAssertTrue(remaining.isEmpty)
+        let index = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: Data(contentsOf: indexURL))
+        XCTAssertEqual(Set(index.entries.map(\.id)), Set(protected))
+    }
+
+    func testOwnedSubagentDeletionRefusesBusyWriterWithoutWaitingForIt() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        let session = AgentSession(
+            id: fixture.sessionID, workspaceID: fixture.workspace.id, name: "Writer fence", itemCount: 0,
+            parentSessionID: owner, ownedSubagentOf: owner
+        )
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let writerFence = TestReleaseFence(name: "owned subagent writer")
+        defer { writerFence.release() }
+        await fixture.service.test_setBeforeSessionWriteHook { _ in await writerFence.enterAndWait() }
+        let save = Task { try await fixture.service.saveAgentSession(session, for: fixture.workspace) }
+        guard await writerFence.waitUntilEntered() else { return }
+        let deadline = ContinuousClock().now.advanced(by: .seconds(5))
+        let cleanup = Task {
+            try await fixture.service.deleteOwnedSubagents(
+                [session.id], ownerID: owner, workspace: fixture.workspace, deadline: deadline,
+                canUnlink: { _ in true }
+            )
+        }
+        let refused = expectation(description: "refused while the writer is still parked")
+        let observer = Task {
+            _ = await cleanup.result
+            refused.fulfill()
+        }
+        await fulfillment(of: [refused], timeout: 2)
+        writerFence.release()
+        await observer.value
+        _ = try await save.value
+        let result = try await cleanup.value
+        XCTAssertEqual(result.failedSessionID, session.id)
+        XCTAssertTrue(result.deleted.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    @MainActor
+    func testRefusedDeletionAdmissionDoesNotInstallTombstone() async throws {
+        let sessionID = UUID()
+        do {
+            _ = try await AgentSessionDurableDeletionReporter.beginDurableDeletion(
+                sessionID: sessionID, admissionIsCurrent: { false }
+            )
+            XCTFail("A stale caller cannot install a deletion fence")
+        } catch is AgentSessionDestructiveCommitRefused {
+            XCTAssertFalse(AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID))
+        }
+    }
+
+    func testOwnedSubagentFinalCommitRefusalPreservesFileAndIndex() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        let session = AgentSession(
+            id: fixture.sessionID, workspaceID: fixture.workspace.id, name: "Final fence", itemCount: 0,
+            parentSessionID: owner, ownedSubagentOf: owner
+        )
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let result = try await fixture.service.deleteOwnedSubagents(
+            [session.id], ownerID: owner, workspace: fixture.workspace,
+            deadline: ContinuousClock().now.advanced(by: .seconds(5)),
+            commitIsCurrent: { id in !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: id) },
+            canUnlink: { _ in true }
+        )
+        XCTAssertEqual(result.failedSessionID, session.id)
+        XCTAssertTrue(result.deleted.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        let index = try await fixture.service.fastMetadataRecordsIfAvailable(for: fixture.workspace)
+        XCTAssertTrue(index?.records.contains { $0.id == session.id } == true)
+    }
+
+    func testOwnedSubagentDeletionReportsFirstRefusalWhenSessionsFolderVanishes() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        try FileManager.default.removeItem(at: fixture.agentSessionsFolder)
+        let result = try await fixture.service.deleteOwnedSubagents(
+            [fixture.sessionID, UUID()], ownerID: UUID(), workspace: fixture.workspace,
+            deadline: ContinuousClock().now.advanced(by: .seconds(10)),
+            canUnlink: { _ in XCTFail("A missing sessions folder cannot authorize unlink")
+                return false
+            }
+        )
+        XCTAssertEqual(result.failedSessionID, fixture.sessionID)
+        XCTAssertFalse(result.stoppedEarly)
+        XCTAssertTrue(result.deleted.isEmpty)
+    }
+
+    func testOwnedSubagentExpiredDeadlineDoesNotAdmitUnlinkOrIndexWrite() async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.storageURL) }
+        let owner = UUID()
+        let session = AgentSession(
+            id: fixture.sessionID, workspaceID: fixture.workspace.id, name: "Deadline", itemCount: 0,
+            parentSessionID: owner, ownedSubagentOf: owner
+        )
+        let url = try await fixture.service.saveAgentSession(session, for: fixture.workspace)
+        let originalWrites = await fixture.service.test_metadataIndexWriteCount(forAgentSessionsFolder: fixture.agentSessionsFolder)
+        let result = try await fixture.service.deleteOwnedSubagents(
+            [session.id], ownerID: owner, workspace: fixture.workspace, deadline: ContinuousClock().now,
+            canUnlink: { _ in false }
+        )
+        XCTAssertTrue(result.stoppedEarly)
+        XCTAssertTrue(result.deleted.isEmpty)
+        XCTAssertNil(result.failedSessionID)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        let writes = await fixture.service.test_metadataIndexWriteCount(forAgentSessionsFolder: fixture.agentSessionsFolder)
+        XCTAssertEqual(writes, originalWrites)
+    }
+
     func testBatchDeleteIgnoresTraversalAndAbsoluteMetadataIndexFilenames() async throws {
         let cases: [(String, (URL) -> String)] = [
             ("traversal", { _ in "../external-sentinel.json" }),
@@ -1048,6 +1274,53 @@ final class AgentSessionMetadataCommitTests: XCTestCase {
         try await assertStoredAndIndexed(winner, fileURL: fileURL, fixture: fixture)
         let publicationCount = await fixture.service.test_pendingMetadataPublicationCount()
         XCTAssertEqual(publicationCount, 0)
+    }
+
+    func testStrictSaveRefusesSupersededSubmissionAndAcceptsCommittedWinner() async throws {
+        let fixture = try makeFixture()
+        let fence = TestReleaseFence(name: "strict save commit")
+        let fileURL = try await fixture.service.saveAgentSession(fixture.session, for: fixture.workspace)
+        await fixture.service.test_setBeforeSessionWriteHook { url in
+            guard url.standardizedFileURL == fileURL.standardizedFileURL else { return }
+            await fence.enterAndWait()
+        }
+        var superseded = fixture.session
+        superseded.name = "Superseded strict submission"
+        let firstPayload = superseded
+        let first = Task {
+            try await fixture.service.saveAgentSession(firstPayload, for: fixture.workspace, durability: .requireOwnCommit)
+        }
+        addTeardownBlock {
+            fence.release()
+            _ = await first.result
+            await fixture.service.test_setBeforeSessionWriteHook(nil)
+        }
+        guard await fence.waitUntilEntered() else { return }
+
+        var committed = fixture.session
+        committed.name = "Committed strict submission"
+        let winningPayload = committed
+        let second = Task {
+            try await fixture.service.saveAgentSession(winningPayload, for: fixture.workspace, durability: .requireOwnCommit)
+        }
+        addTeardownBlock {
+            fence.release()
+            _ = await second.result
+        }
+        try await AsyncTestWait.waitUntil("both strict saves admitted") {
+            await fixture.service.test_pendingSessionWriteCount(for: fileURL) == 2
+        }
+        fence.release()
+
+        switch await first.result {
+        case .failure(AgentSessionDataService.StrictSaveError.superseded):
+            break
+        default:
+            XCTFail("A superseded strict save must not report durable success")
+        }
+        let committedURL = try await second.value
+        XCTAssertEqual(committedURL, fileURL)
+        try await assertStoredAndIndexed(committed, fileURL: fileURL, fixture: fixture)
     }
 
     func testCoalescedWriterReturnsReceiptOnlyToTheCommittedOwner() async throws {

@@ -30,23 +30,35 @@ struct AgentSessionRunStopOutcome {
     let stopped: Bool
 }
 
-/// Result of an archive whose targets were checked at stash-commit time.
-struct AgentSessionArchiveOutcome {
-    var archived: Set<UUID> = []
-    /// Targets refused at commit time because they were not idle and the scope lacked `control`.
-    var requiresControl: Set<UUID> = []
+/// Archive and unarchive distinguish local projection from acknowledged owner persistence.
+struct AgentSessionStashFailure {
+    let reason: String
+    var localChanges = false
+    var persistenceConfirmed = false
 }
 
-/// Unarchive completion separates the local projection from acknowledged owner persistence.
-struct AgentSessionUnarchiveOutcome {
-    struct Failure {
-        let reason: String
-        var localChanges = false
-        var persistenceConfirmed = false
-    }
+struct AgentSessionArchiveOutcome {
+    var archived: Set<UUID> = []
+    var failures: [UUID: AgentSessionStashFailure] = [:]
+    /// Targets refused at commit time because they were not idle and the scope lacked `control`.
+    var requiresControl: Set<UUID> = []
 
+    mutating func recordOwnedStash(_ id: UUID, saveAccepted: Bool, matchesReadback: Bool, runtimeSettled: Bool) {
+        let confirmed = saveAccepted && matchesReadback
+        if confirmed, runtimeSettled {
+            archived.insert(id)
+        } else {
+            failures[id] = .init(
+                reason: confirmed ? "runtime_cleanup_unconfirmed" : "persistence_unconfirmed",
+                localChanges: true, persistenceConfirmed: confirmed
+            )
+        }
+    }
+}
+
+struct AgentSessionUnarchiveOutcome {
     var restored: Set<UUID> = []
-    var failures: [UUID: Failure] = [:]
+    var failures: [UUID: AgentSessionStashFailure] = [:]
 }
 
 /// Exact group mirrors read for a reorder, including carriers whose rank will stay unchanged.
@@ -122,9 +134,8 @@ protocol AgentSessionOrganizingBackend: AnyObject {
     func runStates(of sessionIDs: [UUID]) -> [UUID: DomainDelegationScopeTargetState]
     /// Archives (stashes) active sessions, one stash per session. `isAuthorized(sessionID)` is folded
     /// into that session's stash mutation-context check, which the stash re-evaluates after its own
-    /// suspensions and immediately before it commits; a session it refuses is not archived. Returns
-    /// the sessions that were archived.
-    func archive(_ sessionIDs: [UUID], isAuthorized: @escaping @MainActor (UUID) -> Bool) async -> Set<UUID>
+    /// suspensions and immediately before it commits. Durable success requires an exact stash readback.
+    func archive(_ sessionIDs: [UUID], isAuthorized: @escaping @MainActor (UUID) -> Bool) async -> AgentSessionArchiveOutcome
     /// Restores without switching tabs. Completion waits for owner persistence and exact carrier
     /// readback; authority is checked before mutation and again after each owning save.
     func unarchive(
@@ -371,7 +382,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         isAuthorized: @escaping @MainActor (UUID) -> Bool
     ) async -> AgentSessionGroupOrderWriteOutcome {
         guard !values.isEmpty else { return .init() }
-        let windows = liveWindows().filter { !$0.isPreparedSessionOwner }
+        let windows = liveWindows()
         var workspaceWindows = windows.filter { $0.workspaceManager.activeWorkspaceID == workspaceID }
         guard let writer = workspaceWindows.sorted(by: { $0.windowID < $1.windowID }).first(where: {
             $0.workspaceManager.canCommitComposeTabPresentation(workspaceID: workspaceID)
@@ -381,7 +392,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             return .init(failure: "compose_flush_rejected")
         }
         workspaceWindows = liveWindows().filter {
-            !$0.isPreparedSessionOwner && $0.workspaceManager.activeWorkspaceID == workspaceID
+            $0.workspaceManager.activeWorkspaceID == workspaceID
         }
         // Flushing can invoke synchronous subscribers. Re-read every replica and all authority
         // after it, immediately before accepting the one workspace presentation mutation.
@@ -430,7 +441,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         guard !writer.isClosing, manager.activeWorkspaceID == workspaceID, let published = manager.activeWorkspace else {
             return .init(failure: "group_projection_changed", localChanges: true)
         }
-        writer.promptManager.loadComposeTabsFromWorkspace(published)
+        writer.promptManager.refreshComposeTabsFromWorkspace(published)
         manager.markWorkspaceDirty()
         let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
         let workingCommitted: Bool = if case let .rejected(rejection) = persistence { rejection.workingCommitted } else { false }
@@ -491,7 +502,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 tab.sidebarGroupOrder = value
             }
             if let workspace = peer.workspaceManager.activeWorkspace {
-                peer.promptManager.loadComposeTabsFromWorkspace(workspace)
+                peer.promptManager.refreshComposeTabsFromWorkspace(workspace)
             }
         }
         guard let settled = currentProjection(), settled.rows.allSatisfy({ row in
@@ -515,10 +526,12 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
         }
     }
 
-    func archive(_ sessionIDs: [UUID], isAuthorized: @escaping @MainActor (UUID) -> Bool) async -> Set<UUID> {
-        var archived: Set<UUID> = []
+    func archive(_ sessionIDs: [UUID], isAuthorized: @escaping @MainActor (UUID) -> Bool) async -> AgentSessionArchiveOutcome {
+        var outcome = AgentSessionArchiveOutcome()
         for (window, entries) in activeLocationsByWindow(sessionIDs) {
             let workspaceID = entries[0].location.workspaceID
+            let manager = window.workspaceManager
+            var pending: [(entry: LocatedSession, stashID: UUID)] = []
             // One stash per session, each guarded by that session's own check. The stash evaluates
             // `isMutationContextCurrent` again after its preflight suspension, immediately before it
             // commits, so a session that started running meanwhile is refused at commit time. Only the
@@ -530,7 +543,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 let viewModel = window.agentModeViewModel
                 let capturedIdentity = viewModel.agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID)
                 let report = await Self.stashTabs(
-                    [entry.location.tabID],
+                    [tabID],
                     promptManager: window.promptManager,
                     expandCascade: false,
                     isMutationContextCurrent: {
@@ -539,8 +552,8 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                         guard let writable = self.locate(sessionID), writable.window === window,
                               writable.workspaceID == workspaceID, writable.tabID == tabID,
                               writable.stashedTabID == nil,
-                              window.workspaceManager.activeWorkspaceID == workspaceID,
-                              let currentTab = window.workspaceManager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
+                              manager.activeWorkspaceID == workspaceID,
+                              let currentTab = manager.modelRoutingTab(workspaceID: workspaceID, tabID: tabID),
                               currentTab.activeAgentSessionID == capturedBinding,
                               viewModel.sessions[tabID]?.activeAgentSessionID.map({ $0 == sessionID }) ?? true,
                               viewModel.agentSessionLifecycleIdentity(tabID: tabID, expectedSessionID: sessionID) == capturedIdentity
@@ -552,12 +565,121 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                         return isAuthorized(sessionID)
                     }
                 )
-                if report.removedComposeTabIDs.contains(entry.location.tabID) {
-                    archived.insert(sessionID)
+                guard report.removedComposeTabIDs.contains(tabID) else { continue }
+                guard let stashID = report.stashIDsByComposeTabID[tabID],
+                      let current = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace
+                else {
+                    outcome.failures[sessionID] = .init(reason: "target_changed", localChanges: true)
+                    continue
+                }
+                if current.isEphemeral {
+                    if let stash = current.stashedTabs.first(where: { $0.id == stashID && $0.tab.id == tabID }),
+                       stash.tab.activeAgentSessionID == sessionID || (stash.tab.activeAgentSessionID == nil && capturedBinding == nil),
+                       !current.composeTabs.contains(where: { $0.id == tabID })
+                    {
+                        outcome.archived.insert(sessionID)
+                    } else {
+                        outcome.failures[sessionID] = .init(reason: "target_changed", localChanges: true)
+                    }
+                } else {
+                    pending.append((entry, stashID))
+                }
+            }
+            guard !pending.isEmpty else { continue }
+            let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+            let accepted = persistence.acceptedForLifecycleAdmission && persistence.workspaceID == workspaceID
+            // The stash schedules its ordinary save independent of this call, even if the
+            // caller cancels during cleanup. Verify its exact durable wrapper before success.
+            let durable = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+            let stashedTabs = durable?.stashedTabs ?? []
+            let stashesByTabID = Dictionary(grouping: stashedTabs, by: \.tab.id)
+            let stashesBySessionID = Dictionary(
+                grouping: stashedTabs.compactMap(\.tab.activeAgentSessionID),
+                by: { $0 }
+            )
+            let activeTabIDs = Set((durable?.composeTabs ?? []).map(\.id))
+            let activeSessionIDs = Set((durable?.composeTabs ?? []).compactMap(\.activeAgentSessionID))
+            for (entry, stashID) in pending {
+                let id = entry.sessionID
+                let tabID = entry.location.tabID
+                let stashes = stashesByTabID[tabID] ?? []
+                let writtenBinding = stashes.first?.tab.activeAgentSessionID
+                let bindingMatches = writtenBinding == id
+                    || (writtenBinding == nil && entry.location.tab.activeAgentSessionID == nil)
+                let persisted = stashes.count == 1 && stashes[0].id == stashID && bindingMatches
+                    && (stashesBySessionID[id]?.count ?? 0) == (writtenBinding == nil ? 0 : 1)
+                    && !activeTabIDs.contains(tabID) && !activeSessionIDs.contains(id)
+                if accepted, persisted {
+                    outcome.archived.insert(id)
+                } else {
+                    outcome.failures[id] = .init(
+                        reason: accepted ? "persistence_unconfirmed" : "persistence_rejected",
+                        localChanges: true, persistenceConfirmed: persisted
+                    )
                 }
             }
         }
-        return archived
+        return outcome
+    }
+
+    /// Archive one already-admitted group as a single guarded stash. Unlike ordinary archive,
+    /// an owned subagent must have an exact durable binding rather than inferred placement.
+    func archiveOwnedSubagents(
+        _ sessionIDs: Set<UUID>, in window: WindowState, workspaceID: UUID,
+        validateBeforeRequiredSave: @escaping @MainActor () async -> Bool,
+        isAuthorized: @escaping @MainActor () -> Bool
+    ) async -> AgentSessionArchiveOutcome {
+        var outcome = AgentSessionArchiveOutcome()
+        guard !sessionIDs.isEmpty else { return outcome }
+        let manager = window.workspaceManager
+        let expected = locations(for: sessionIDs, windows: liveWindows(), writableOnly: true)
+        guard expected.count == sessionIDs.count, expected.values.allSatisfy({ row in
+            row.location.window === window && row.location.workspaceID == workspaceID
+                && row.location.stashedTabID == nil && row.location.tab.activeAgentSessionID == row.sessionID
+        }) else { return outcome }
+        let tabIDs = Set(expected.values.map(\.location.tabID))
+        guard tabIDs.count == sessionIDs.count else { return outcome }
+        let report = await window.promptManager.stashComposeTabs(
+            withIDs: tabIDs,
+            isMutationContextCurrent: {
+                guard manager.activeWorkspaceID == workspaceID, isAuthorized() else { return false }
+                let current = self.locations(for: sessionIDs, windows: self.liveWindows(), writableOnly: true)
+                return expected.allSatisfy { id, prior in
+                    guard let found = current[id]?.location else { return false }
+                    return found.window === window && found.workspaceID == workspaceID
+                        && found.tabID == prior.location.tabID && found.stashedTabID == nil
+                        && found.tab.activeAgentSessionID == id
+                }
+            },
+            validateBeforeRequiredSave: validateBeforeRequiredSave,
+            expandCascade: false
+        )
+        guard !report.removedComposeTabIDs.isEmpty else { return outcome }
+        let saved: WorkspaceModel?
+        let accepted: Bool
+        if let current = manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace, current.isEphemeral {
+            saved = current
+            accepted = true
+        } else {
+            let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+            accepted = persistence.acceptedForLifecycleAdmission && persistence.workspaceID == workspaceID
+            saved = await manager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+        }
+        let stashesByTab = Dictionary(grouping: saved?.stashedTabs ?? [], by: \.tab.id)
+        let stashesBySession = Dictionary(grouping: (saved?.stashedTabs ?? []).compactMap(\.tab.activeAgentSessionID), by: { $0 })
+        let activeTabs = Set((saved?.composeTabs ?? []).map(\.id))
+        let activeSessions = Set((saved?.composeTabs ?? []).compactMap(\.activeAgentSessionID))
+        let unsettledTabs = Set(report.cleanupIssues.map(\.tabID))
+        for (id, prior) in expected {
+            let tabID = prior.location.tabID
+            guard report.removedComposeTabIDs.contains(tabID) else { continue }
+            let stashes = stashesByTab[tabID] ?? []
+            let confirmed = stashes.count == 1 && stashes[0].id == report.stashIDsByComposeTabID[tabID]
+                && stashes[0].tab.activeAgentSessionID == id && stashesBySession[id]?.count == 1
+                && !activeTabs.contains(tabID) && !activeSessions.contains(id)
+            outcome.recordOwnedStash(id, saveAccepted: accepted, matchesReadback: confirmed, runtimeSettled: !unsettledTabs.contains(tabID))
+        }
+        return outcome
     }
 
     func runState(of sessionID: UUID) -> DomainDelegationScopeTargetState {
@@ -675,7 +797,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 }
                 continue
             }
-            window.promptManager.loadComposeTabsFromWorkspace(published.workspace)
+            window.promptManager.refreshComposeTabsFromWorkspace(published.workspace)
             manager.markWorkspaceDirty()
             let persistence = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
             guard persistence.acceptedForLifecycleAdmission, persistence.workspaceID == workspaceID else {
@@ -909,7 +1031,7 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
             _ = mutate(&tab)
         }
         guard !changed.isEmpty, let workspace = manager.activeWorkspace else { return [] }
-        window.promptManager.loadComposeTabsFromWorkspace(workspace)
+        window.promptManager.refreshComposeTabsFromWorkspace(workspace)
         manager.markWorkspaceDirty()
         manager.pollAndSaveState()
         return changed

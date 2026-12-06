@@ -1,6 +1,23 @@
 import Combine
 import Foundation
+import RepoPromptAgentProviderContracts
+import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+
+struct ClaudeContextAutoWakeHold: Equatable {
+    let id = UUID()
+    let provider: AgentProviderKind
+    let failure: ClaudeTurnSizeFailure
+    let conversationID: String?
+    var recoveryOriginAttemptID: UUID?
+
+    func blocks(provider: AgentProviderKind, conversationID: String?) -> Bool {
+        guard self.provider == provider else { return false }
+        // Unknown identity is not proof of a new conversation (e.g. during reconnect).
+        guard let held = self.conversationID, let conversationID else { return true }
+        return held == conversationID
+    }
+}
 
 /// Every oversight-subsystem value one exact `AgentTabSession` incarnation owns, in one place.
 ///
@@ -22,6 +39,8 @@ import RepoPromptDomainRuntime
 /// slot (see `pendingAutoWakeOwnsTransportBoundary`), so nothing may clear it except a path that can
 /// prove no transport call happened.
 struct AgentSessionOversightState {
+    /// Live admission policy only. A process/controller recycle does not clear the hold.
+    var claudeContextAutoWakeHold: ClaudeContextAutoWakeHold?
     /// Session-incarnation opt-in only. Never saved, restored, or cleared by ordinary unlink.
     var overseerActivation: AgentSessionOverseerActivation? {
         willSet {
@@ -302,46 +321,6 @@ struct AgentSessionOversightState {
 struct AgentSessionLinkOversightWakeDispatch: Equatable {
     let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     let instant: ContinuousClock.Instant
-}
-
-/// The approved routine-wake interval durations and the one normalization every writer shares —
-/// decode paths, the durable setter, restoration, and the picker.
-///
-/// Ceiling to an approved option: a stored 61 becomes 3 minutes rather than 1, and anything past the
-/// largest option is capped rather than rejected.
-enum AgentSessionLinkRoutineWakeInterval {
-    static let optionsSeconds = [60, 180, 300, 600, 900, 1800, 3600, 10800]
-    static let defaultSeconds = 300
-    static let maximumSeconds = 10800
-
-    static func pickerSeconds(enabled: Bool, seconds: Int) -> Int {
-        enabled ? normalized(seconds) : 0
-    }
-
-    static func pickerSelection(_ seconds: Int, retaining currentSeconds: Int) -> (enabled: Bool, seconds: Int) {
-        seconds == 0 ? (false, normalized(currentSeconds)) : (true, normalized(seconds))
-    }
-
-    static func normalized(_ seconds: Int) -> Int {
-        for option in optionsSeconds where option >= seconds {
-            return option
-        }
-        return maximumSeconds
-    }
-}
-
-/// Approved periodic-idle durations. Unsupported values round up to the next option, capped at six hours.
-enum AgentSessionLinkPeriodicWakeInterval {
-    static let optionsSeconds = [600, 1800, 3600, 7200, 21600]
-    static let defaultSeconds = 1800
-    static let maximumSeconds = 21600
-
-    static func normalized(_ seconds: Int) -> Int {
-        for option in optionsSeconds where option >= seconds {
-            return option
-        }
-        return maximumSeconds
-    }
 }
 
 extension AgentSessionLinkAutoWakeAttempt.Phase {

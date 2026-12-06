@@ -8,8 +8,10 @@ extension DevinACPAgentProvider {
         config: DevinAgentConfig,
         repoPromptMCPConfiguration: RepoPromptMCPServerConfiguration = .repoPrompt,
         launchResolver: DevinACPLaunchResolver = DevinACPLaunchResolver(),
-        isolateForeignMCPImports: Bool = false
+        isolateForeignMCPImports: Bool = false,
+        isolatedSessionsDirectory: URL? = nil
     ) {
+        let isolatedSessionsPath = isolatedSessionsDirectory?.standardizedFileURL.path
         self.init(
             config: config,
             repoPromptMCPConfiguration: repoPromptMCPConfiguration,
@@ -35,7 +37,11 @@ extension DevinACPAgentProvider {
                     sourceEnvironment: sourceEnvironment,
                     isolateForeignMCPImports: isolateForeignMCPImports
                 )
-                return PreparedIntegration(environment: integration.environment, cleanupArtifact: integration.cleanupArtifact)
+                var environment = integration.environment
+                if let isolatedSessionsPath {
+                    environment["DEVIN_SESSIONS_DIR"] = isolatedSessionsPath
+                }
+                return PreparedIntegration(environment: environment, cleanupArtifact: integration.cleanupArtifact)
             },
             cleanupIntegration: { artifact in
                 DevinIntegrationConfiguration.cleanupReportingFailures(artifact: artifact)

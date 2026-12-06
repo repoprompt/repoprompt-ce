@@ -1,4 +1,5 @@
 import RepoPromptACPProviders
+import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared
 
@@ -49,7 +50,8 @@ enum WindowSessionSnapshotBuilder {
     static func build(
         version: Int,
         candidates: [WindowSessionCaptureCandidate],
-        excludedWindowIDs: Set<Int>
+        excludedWindowIDs: Set<Int>,
+        unclaimedRestoreEntries: [WindowSessionEntry] = []
     ) -> WindowSessionSnapshot {
         var entries: [WindowSessionEntry] = []
         for candidate in candidates {
@@ -57,6 +59,7 @@ enum WindowSessionSnapshotBuilder {
             guard let entry = candidate.entry else { continue }
             entries.append(entry)
         }
+        entries.append(contentsOf: unclaimedRestoreEntries)
         return WindowSessionSnapshot(version: version, windows: entries)
     }
 }
@@ -228,311 +231,6 @@ actor WindowSessionDiskWriter {
     }
 }
 
-@MainActor
-final class WorkspaceActivityCoordinator {
-    struct ActivationLease: Equatable {
-        fileprivate let id: UUID
-        fileprivate let workspaceID: UUID
-    }
-
-    struct DeletionLease: Equatable {
-        fileprivate let id: UUID
-        let workspaceIDs: Set<UUID>
-    }
-
-    struct DeletionClaim: Equatable {
-        let lease: DeletionLease
-        let blockedReasonsByWorkspaceID: [UUID: String]
-    }
-
-    private final class WeakWorkspaceManager {
-        weak var value: WorkspaceManagerViewModel?
-
-        init(_ value: WorkspaceManagerViewModel) {
-            self.value = value
-        }
-    }
-
-    private var workspaceManagersByOwnerID: [UUID: WeakWorkspaceManager] = [:]
-    private var activationWorkspaceIDByLeaseID: [UUID: UUID] = [:]
-    private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:]
-    private var laneRetirementClaimIDByWorkspaceID: [UUID: UUID] = [:]
-    private let confirmedDeletionTimeout: Duration
-
-    init(confirmedDeletionTimeout: Duration = .seconds(15)) {
-        self.confirmedDeletionTimeout = confirmedDeletionTimeout
-    }
-
-    func register(ownerID: UUID, workspaceManager: WorkspaceManagerViewModel) {
-        workspaceManagersByOwnerID[ownerID] = WeakWorkspaceManager(workspaceManager)
-    }
-
-    func unregister(ownerID: UUID) {
-        workspaceManagersByOwnerID.removeValue(forKey: ownerID)
-    }
-
-    func beginActivation(workspaceID: UUID) -> ActivationLease? {
-        guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
-              laneRetirementClaimIDByWorkspaceID[workspaceID] == nil
-        else { return nil }
-        let lease = ActivationLease(id: UUID(), workspaceID: workspaceID)
-        activationWorkspaceIDByLeaseID[lease.id] = workspaceID
-        return lease
-    }
-
-    func endActivation(_ lease: ActivationLease) {
-        guard activationWorkspaceIDByLeaseID[lease.id] == lease.workspaceID else { return }
-        activationWorkspaceIDByLeaseID.removeValue(forKey: lease.id)
-    }
-
-    func claimLaneRetirement(workspaceID: UUID) -> UUID? {
-        guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
-              laneRetirementClaimIDByWorkspaceID[workspaceID] == nil,
-              !activationWorkspaceIDByLeaseID.values.contains(workspaceID)
-        else { return nil }
-        let claimID = UUID()
-        laneRetirementClaimIDByWorkspaceID[workspaceID] = claimID
-        return claimID
-    }
-
-    func releaseLaneRetirement(workspaceID: UUID, claimID: UUID) {
-        guard laneRetirementClaimIDByWorkspaceID[workspaceID] == claimID else { return }
-        laneRetirementClaimIDByWorkspaceID.removeValue(forKey: workspaceID)
-    }
-
-    func claimDeletion(workspaceIDs: Set<UUID>) -> DeletionClaim {
-        pruneReleasedWorkspaceManagers()
-        let activeWorkspaceIDs = Set(workspaceManagersByOwnerID.values.compactMap {
-            $0.value?.activeWorkspaceID
-        })
-        let activatingWorkspaceIDs = Set(activationWorkspaceIDByLeaseID.values)
-        let leaseID = UUID()
-        var claimedWorkspaceIDs = Set<UUID>()
-        var blockedReasonsByWorkspaceID: [UUID: String] = [:]
-
-        for workspaceID in workspaceIDs {
-            if activeWorkspaceIDs.contains(workspaceID) {
-                blockedReasonsByWorkspaceID[workspaceID] = "Workspace is active in an open window."
-            } else if activatingWorkspaceIDs.contains(workspaceID) {
-                blockedReasonsByWorkspaceID[workspaceID] = "Workspace is being activated in another window."
-            } else if deletionLeaseIDByWorkspaceID[workspaceID] != nil {
-                blockedReasonsByWorkspaceID[workspaceID] = "Workspace deletion is already in progress."
-            } else if laneRetirementClaimIDByWorkspaceID[workspaceID] != nil {
-                blockedReasonsByWorkspaceID[workspaceID] = "A lane is being retired in this workspace."
-            } else {
-                deletionLeaseIDByWorkspaceID[workspaceID] = leaseID
-                claimedWorkspaceIDs.insert(workspaceID)
-            }
-        }
-
-        return DeletionClaim(
-            lease: DeletionLease(id: leaseID, workspaceIDs: claimedWorkspaceIDs),
-            blockedReasonsByWorkspaceID: blockedReasonsByWorkspaceID
-        )
-    }
-
-    func releaseDeletion(_ lease: DeletionLease) {
-        for workspaceID in lease.workspaceIDs where deletionLeaseIDByWorkspaceID[workspaceID] == lease.id {
-            deletionLeaseIDByWorkspaceID.removeValue(forKey: workspaceID)
-        }
-    }
-
-    /// A confirmed user deletion owns the targets before closing their presentations.
-    /// Automatic cleanup continues to use the non-disruptive claim above.
-    func claimConfirmedDeletion(workspaceIDs: Set<UUID>) async -> DeletionClaim {
-        pruneReleasedWorkspaceManagers()
-        let leaseID = UUID()
-        var claimed = Set<UUID>()
-        var failures: [UUID: String] = [:]
-        let timeoutReason = "The workspace did not finish preparing for deletion before the timeout. Try deleting it again."
-        let busyReason = "Workspace switch is in progress. Wait for it to finish and try deleting this workspace again."
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: confirmedDeletionTimeout)
-        for workspaceID in workspaceIDs {
-            if deletionLeaseIDByWorkspaceID[workspaceID] != nil {
-                failures[workspaceID] = "Workspace deletion is already in progress."
-            } else if laneRetirementClaimIDByWorkspaceID[workspaceID] != nil {
-                failures[workspaceID] = "A lane is being retired in this workspace."
-            } else {
-                deletionLeaseIDByWorkspaceID[workspaceID] = leaseID
-                claimed.insert(workspaceID)
-            }
-        }
-        var cancellationTokensByWorkspaceID: [UUID: WorkspaceDeletionCancellationToken] = [:]
-        for workspaceID in claimed {
-            cancellationTokensByWorkspaceID[workspaceID] = WorkspaceDeletionCancellationToken(
-                workspaceID: workspaceID
-            )
-        }
-        defer {
-            for cancellationToken in cancellationTokensByWorkspaceID.values {
-                cancellationToken.cancel()
-            }
-        }
-        let managers = workspaceManagersByOwnerID.values.compactMap(\.value)
-        for manager in managers {
-            for workspaceID in claimed.sorted(by: { $0.uuidString < $1.uuidString }) {
-                guard failures[workspaceID] == nil else { continue }
-                guard !Task.isCancelled, clock.now < deadline else {
-                    failures[workspaceID] = timeoutReason
-                    continue
-                }
-                if manager.activeWorkspaceSwitch?.targetWorkspaceID == workspaceID
-                    || (manager.activeWorkspaceID == workspaceID && manager.isSwitchingWorkspace)
-                {
-                    failures[workspaceID] = busyReason
-                    continue
-                }
-                guard let cancellationToken = cancellationTokensByWorkspaceID[workspaceID] else {
-                    failures[workspaceID] = timeoutReason
-                    continue
-                }
-                let outcome = await awaitBoundedDeletionOperation(
-                    until: deadline,
-                    cancellationToken: cancellationToken
-                ) {
-                    await manager.finishWorkspaceCreation(workspaceIDs: [workspaceID])
-                    guard cancellationToken.isActive else { return }
-                }
-                if case .timedOut = outcome {
-                    failures[workspaceID] = timeoutReason
-                } else if manager.activeWorkspaceSwitch?.targetWorkspaceID == workspaceID
-                    || (manager.activeWorkspaceID == workspaceID && manager.isSwitchingWorkspace)
-                {
-                    failures[workspaceID] = busyReason
-                }
-            }
-        }
-        // A switch can begin after preparation completes but before the activation wait. Recheck
-        // the exact target before waiting so confirmed deletion never takes over that user action.
-        for manager in managers {
-            for workspaceID in claimed where failures[workspaceID] == nil {
-                if manager.activeWorkspaceSwitch?.targetWorkspaceID == workspaceID
-                    || (manager.activeWorkspaceID == workspaceID && manager.isSwitchingWorkspace)
-                {
-                    failures[workspaceID] = busyReason
-                }
-            }
-        }
-        // Existing activations must relinquish their leases before records can be removed.
-        let pendingActivationWorkspaceIDs = Set(claimed.filter { failures[$0] == nil })
-        while !pendingActivationWorkspaceIDs.isDisjoint(with: activationWorkspaceIDByLeaseID.values),
-              !Task.isCancelled, clock.now < deadline
-        {
-            let remaining = clock.now.duration(to: deadline)
-            guard remaining > .zero else { break }
-            try? await Task.sleep(for: min(remaining, .milliseconds(20)))
-        }
-        for workspaceID in pendingActivationWorkspaceIDs.intersection(activationWorkspaceIDByLeaseID.values) {
-            failures[workspaceID] = "The workspace did not finish cancelling its open operation. Try deleting it again."
-        }
-        if Task.isCancelled || clock.now >= deadline {
-            for workspaceID in claimed where failures[workspaceID] == nil {
-                failures[workspaceID] = timeoutReason
-            }
-        }
-        for manager in managers {
-            guard let workspaceID = manager.activeWorkspaceID,
-                  claimed.contains(workspaceID), failures[workspaceID] == nil
-            else { continue }
-            guard !Task.isCancelled, clock.now < deadline else {
-                failures[workspaceID] = timeoutReason
-                continue
-            }
-            guard let cancellationToken = cancellationTokensByWorkspaceID[workspaceID] else {
-                failures[workspaceID] = timeoutReason
-                continue
-            }
-            let outcome = await awaitBoundedDeletionOperation(
-                until: deadline,
-                cancellationToken: cancellationToken
-            ) {
-                await manager.closeForConfirmedWorkspaceDeletion(
-                    workspaceID: workspaceID,
-                    deletionToken: cancellationToken
-                )
-            }
-            if case let .completed(error) = outcome, let error {
-                failures[workspaceID] = error
-            } else if case .timedOut = outcome {
-                failures[workspaceID] = timeoutReason
-            }
-        }
-        if Task.isCancelled || clock.now >= deadline {
-            for workspaceID in claimed where failures[workspaceID] == nil {
-                failures[workspaceID] = timeoutReason
-            }
-        }
-        for workspaceID in failures.keys {
-            cancellationTokensByWorkspaceID[workspaceID]?.cancel()
-        }
-        for workspaceID in failures.keys where claimed.remove(workspaceID) != nil {
-            deletionLeaseIDByWorkspaceID.removeValue(forKey: workspaceID)
-        }
-        return DeletionClaim(
-            lease: DeletionLease(id: leaseID, workspaceIDs: claimed),
-            blockedReasonsByWorkspaceID: failures
-        )
-    }
-
-    private enum BoundedDeletionOperationResult<Value: Sendable> {
-        case completed(Value)
-        case timedOut
-    }
-
-    /// Runs one potentially uncooperative teardown step without allowing its late
-    /// completion to continue the confirmed-delete sequence after the lease expires.
-    private func awaitBoundedDeletionOperation<Value: Sendable>(
-        until deadline: ContinuousClock.Instant,
-        cancellationToken: WorkspaceDeletionCancellationToken,
-        operation: @escaping @MainActor @Sendable () async -> Value
-    ) async -> BoundedDeletionOperationResult<Value> {
-        let clock = ContinuousClock()
-        let remaining = clock.now.duration(to: deadline)
-        guard !Task.isCancelled, remaining > .zero else {
-            cancellationToken.cancel()
-            return .timedOut
-        }
-
-        let (stream, continuation) = AsyncStream<BoundedDeletionOperationResult<Value>>.makeStream()
-        let operationTask = Task { @MainActor in
-            await continuation.yield(.completed(operation()))
-            continuation.finish()
-        }
-        let outcome = await withTaskGroup(of: BoundedDeletionOperationResult<Value>.self) { group in
-            group.addTask {
-                var iterator = stream.makeAsyncIterator()
-                return await iterator.next() ?? .timedOut
-            }
-            group.addTask {
-                do {
-                    try await Task.sleep(for: remaining)
-                } catch {
-                    return .timedOut
-                }
-                return .timedOut
-            }
-            let first = await group.next() ?? .timedOut
-            group.cancelAll()
-            return first
-        }
-        continuation.finish()
-
-        switch outcome {
-        case .completed:
-            operationTask.cancel()
-        case .timedOut:
-            cancellationToken.cancel()
-            operationTask.cancel()
-        }
-        return outcome
-    }
-
-    private func pruneReleasedWorkspaceManagers() {
-        workspaceManagersByOwnerID = workspaceManagersByOwnerID.filter { $0.value.value != nil }
-    }
-}
-
 /// Manages all the open WindowState objects, letting you easily
 /// find the "latest" one or broadcast to all windows if needed.
 @MainActor
@@ -546,7 +244,16 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// 🚀 Single, shared instance for the entire app
-    static let shared = WindowStatesManager()
+    static let shared: WindowStatesManager = {
+        let manager = WindowStatesManager()
+        WorkspaceWindowRegistryAccess.currentProvider = { manager }
+        SettingsProviderRuntimeAccess.currentProvider = { manager }
+        return manager
+    }()
+
+    /// One gateway per application window catalog. Lazy ownership keeps Remote
+    /// credentials and availability services out of ordinary window/test setup.
+    lazy var remoteGatewayController = RemoteGatewayController()
 
     /// App-global bundled router registry plus shared backend credential/readiness authorities.
     let modelRouterRuntime = AgentTaskRouterRuntime()
@@ -563,7 +270,10 @@ class WindowStatesManager: ObservableObject {
     private(set) var isTerminating = false
 
     /// Prevent accidental secondary instances
-    private init(windowSessionFileURL: URL = WindowSessionStore.sessionFileURL()) {
+    let agentRuntimeStore: AgentSessionRuntimeStore
+
+    private init(windowSessionFileURL: URL = WindowSessionStore.sessionFileURL(), agentRuntimeStore: AgentSessionRuntimeStore? = nil) {
+        self.agentRuntimeStore = agentRuntimeStore ?? .shared
         windowSessionWriter = WindowSessionDiskWriter(fileURL: windowSessionFileURL)
         modelRouterRuntime.usageBalancer = providerQuotaRuntime.usageAdvisor
         autoRestoreWorkspacesEnabled = UserDefaults.standard.object(forKey: WindowStatesManager.autoRestoreDefaultsKey) as? Bool ?? false
@@ -602,33 +312,22 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
-    // Nonvisual exact-session owners are not windows: never persist them in window restore state,
-    // present them, or include them in workspace-selection UI.
-    var preparedOversightLocations: [UUID: SavedOversightSessionLocation] = [:]
-    var preparedOversightWindows: [UUID: WindowState] = [:]
-    var preparedOversightOwnerLocations: [UUID: SavedOversightSessionLocation] = [:]
+    // Admission/visit bookkeeping only. Exact saved execution is retained by the runtime store.
     var preparedOversightPreparationInFlight: [UUID: Int] = [:]
-    var preparedOversightHandoffs: Set<UUID> = []
     var preparedOversightUIVisits: Set<UUID> = []
     var preparedOversightCleanupTask: Task<Void, Never>?
     var preparedOversightCleanupDirty = false
-    var preparedOversightCarrierSubscriptions: [UUID: AnyCancellable] = [:]
-    var retiringPreparedOversightWindows: [UUID: WindowState] = [:]
     var preparedOversightConsentPairs: [UUID: Set<AgentSessionOversightIntent>] = [:]
     var preparedOversightRunObservations: [UUID: AgentSessionLinkObservationToken] = [:]
     var preparedOversightPendingVisits: [UUID: @MainActor () async -> Void] = [:]
-    var sessionRuntimeWindows: [WindowState] {
-        guard !preparedOversightWindows.isEmpty else { return allWindows }
-        return allWindows + preparedOversightWindows.compactMap { id, owner in
-            guard let witness = preparedOversightOwnerLocations[id], witness.isCurrent,
-                  let current = preparedOversightLocations[id], witness.agreesOnCarrierAndProvenance(with: current),
-                  !preparedOversightHandoffs.contains(id) else { return nil }
-            return owner
-        }
-    }
+    var canonicalDeferredVisitTickets: [UUID: UUID] = [:]
+    #if DEBUG
+        var test_scheduleCanonicalVisitResume: ((@escaping @MainActor () async -> Void) -> Void)?
+    #endif
 
     #if DEBUG
-        var test_preparedOversightOwnerFactory: ((WorkspaceModel, WindowState) -> WindowState)?
+        var test_savedHostProviderEnvironments: [UUID: AppSavedAgentSessionExecution.ProviderEnvironment] = [:]
+        var test_savedHostRootProbeCheckpoint: WorkspaceRootDirectoryProbe.Checkpoint?
     #endif
 
     private var modelRoutingWindowIndexes: [Int: Int] = [:]
@@ -636,11 +335,6 @@ class WindowStatesManager: ObservableObject {
     /// Read-only exact lookup for configuration-only routing. Never falls back to discovery.
     func modelRoutingWindow(withID id: Int) -> WindowState? {
         guard !isTerminating else { return nil }
-        if !preparedOversightWindows.isEmpty,
-           let prepared = sessionRuntimeWindows.first(where: { $0.isPreparedSessionOwner && $0.windowID == id && !$0.isClosing })
-        {
-            return prepared
-        }
         guard let index = modelRoutingWindowIndexes[id],
               allWindows.indices.contains(index), allWindows[index].windowID == id,
               !allWindows[index].isClosing else { return nil }
@@ -690,6 +384,7 @@ class WindowStatesManager: ObservableObject {
         let id: UUID
         let excludeWindowIDs: Set<Int>
         let expectedInitialRefreshDeferralID: UUID?
+        let restoreWorkspaceID: UUID?
         let continuation: CheckedContinuation<WindowState, Error>
 
         var defersInitialAgentSystemWorkspaceRefresh: Bool {
@@ -712,6 +407,57 @@ class WindowStatesManager: ObservableObject {
     private var restoreQueue: [WindowSessionEntry] = []
     private var hasLoadedRestoreSession = false
     private var restorePersistenceGate = WindowSessionRestorePersistenceGate()
+    private struct WorkspaceLinkRestoreWaiter {
+        let workspaceID: UUID
+        let openedWindowID: Int?
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private var workspaceLinkRestoreWaiters: [UUID: WorkspaceLinkRestoreWaiter] = [:]
+
+    var isLoadingWindowRestoreSnapshot: Bool {
+        restorePersistenceGate.isRestoreSessionLoadPending
+    }
+
+    private func isWaitingForWindowRestore(workspaceID: UUID, openedWindowID: Int?) -> Bool {
+        if let openedWindowID {
+            return allWindows.contains { $0.windowID == openedWindowID && !$0.isClosing && $0.hasUnfinishedRestoreExecution }
+        }
+        // A legacy entry without a UUID can still resolve by name or path. Entries with another
+        // UUID cannot supply this workspace, so they need not hold the route through the grace.
+        return isLoadingWindowRestoreSnapshot || (
+            restorePersistenceGate.pendingRestoreEntryCount > 0 && restoreQueue.contains { $0.workspaceID == workspaceID || $0.workspaceID == nil }
+        ) || allWindows.contains { !$0.isClosing && $0.hasUnfinishedRestoreExecution }
+    }
+
+    /// Waits only if startup restore can still provide a window. Uses the same grace and failure
+    /// transitions as restore itself, so an entry whose window never registers does not block links.
+    @discardableResult
+    func waitForWindowRestoreBeforeWorkspaceLink(workspaceID: UUID, openedWindowID: Int? = nil) async -> Bool {
+        guard !isTerminating, !Task.isCancelled, isWaitingForWindowRestore(workspaceID: workspaceID, openedWindowID: openedWindowID) else { return false }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            while !isTerminating, !Task.isCancelled, isWaitingForWindowRestore(workspaceID: workspaceID, openedWindowID: openedWindowID) {
+                await withCheckedContinuation { continuation in
+                    workspaceLinkRestoreWaiters[id] = WorkspaceLinkRestoreWaiter(
+                        workspaceID: workspaceID, openedWindowID: openedWindowID, continuation: continuation
+                    )
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                self?.workspaceLinkRestoreWaiters.removeValue(forKey: id)?.continuation.resume()
+            }
+        }
+        return true
+    }
+
+    private func resumeWorkspaceLinkRestoreWaitersIfReady() {
+        for (id, waiter) in workspaceLinkRestoreWaiters where isTerminating || !isWaitingForWindowRestore(workspaceID: waiter.workspaceID, openedWindowID: waiter.openedWindowID) {
+            workspaceLinkRestoreWaiters.removeValue(forKey: id)
+            waiter.continuation.resume()
+        }
+    }
 
     /// Why the restore gate became idle, published for automatic oversight restoration.
     ///
@@ -740,6 +486,12 @@ class WindowStatesManager: ObservableObject {
         let store = AgentSessionOversightIntentStore.production(mode: mode, restorePerfRecorder: AppWorkspaceRestorePerfRecorder())
         // Delegation scopes share the oversight persistence mode: suppressed launches touch no file.
         let scopeStore = DelegationScopeStore.production(mode: mode)
+        if mode != .suppressed {
+            let directory = OverseerContinuityRepository.production().databaseURL.deletingLastPathComponent()
+            AgentSessionLinkRuntimeBridge.shared.installActivityRecorder(
+                AgentSessionLinkActivityRecorder(databaseURL: directory.appendingPathComponent("link-activity.sqlite"))
+            )
+        }
         Task { @MainActor in
             await AgentSessionLinkRuntimeBridge.shared.bootstrapContinuity(scopeStore: scopeStore, intentStore: store)
             await AgentSessionLinkRuntimeBridge.shared.worktreeOwnership.bootstrapProduction(mode: mode)
@@ -747,7 +499,8 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// Recomputes and republishes the reason-aware topology state.
-    private func updateAgentSessionOversightTopologyState() {
+    private func updateWindowRestoreConsumers() {
+        resumeWorkspaceLinkRestoreWaitersIfReady()
         let state = computeAgentSessionOversightTopologyState()
         guard state != agentSessionOversightRestoreTopologyState else {
             notifyAgentSessionLinkTopologyChanged()
@@ -769,7 +522,7 @@ class WindowStatesManager: ObservableObject {
     }
 
     func windowRestoreExecutionDidChange() {
-        updateAgentSessionOversightTopologyState()
+        updateWindowRestoreConsumers()
     }
 
     func claimInitialRefreshDeferralForNewWindow() -> WindowInitialRefreshDeferral? {
@@ -819,7 +572,7 @@ class WindowStatesManager: ObservableObject {
             #if DEBUG
                 WorkspaceRestorePerfLog.log("restore.session skipped reason=autoRestoreDisabled registeredWindows=\(allWindows.count)")
             #endif
-            updateAgentSessionOversightTopologyState()
+            updateWindowRestoreConsumers()
             return
         }
 
@@ -854,7 +607,7 @@ class WindowStatesManager: ObservableObject {
                 }
                 self.flushDeferredWindowSessionPersistIfRestoreIdle()
                 self.scheduleLeftoverRestoreEntryGraceReleaseIfNeeded()
-                self.updateAgentSessionOversightTopologyState()
+                self.updateWindowRestoreConsumers()
                 #if DEBUG
                     if let applyStartMS {
                         WorkspaceRestorePerfLog.log(
@@ -906,7 +659,10 @@ class WindowStatesManager: ObservableObject {
     ///
     /// - Returns: The newly created `WindowState`
     /// - Throws: `WindowOpenError.openerUnavailable` if no opener is installed
-    func openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: Bool = false) async throws -> WindowState {
+    func openNewMainWindow(
+        deferringInitialAgentSystemWorkspaceRefresh: Bool = false,
+        matchingRestoreWorkspaceID: UUID? = nil
+    ) async throws -> WindowState {
         // Capture existing window IDs to identify the new one
         let excludeWindowIDs = Set(allWindows.map(\.windowID))
         let waiterID = UUID()
@@ -925,6 +681,7 @@ class WindowStatesManager: ObservableObject {
                     id: waiterID,
                     excludeWindowIDs: excludeWindowIDs,
                     expectedInitialRefreshDeferralID: refreshDeferral?.id,
+                    restoreWorkspaceID: matchingRestoreWorkspaceID,
                     continuation: continuation
                 ))
 
@@ -984,14 +741,15 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// Notifies waiters when a new window is registered.
-    private func notifyWindowOpenWaiters(newState: WindowState) {
-        guard let index = windowOpenWaiterIndex(for: newState) else { return }
+    private func notifyWindowOpenWaiters(newState: WindowState) -> UUID? {
+        guard let index = windowOpenWaiterIndex(for: newState) else { return nil }
 
         let waiter = windowOpenWaiters.remove(at: index)
         if waiter.defersInitialAgentSystemWorkspaceRefresh {
             verifyInitialRefreshDeferralClaim(waiter: waiter, newState: newState)
         }
         waiter.continuation.resume(returning: newState)
+        return waiter.restoreWorkspaceID
     }
 
     private func windowOpenWaiterIndex(for newState: WindowState) -> Int? {
@@ -1054,9 +812,16 @@ class WindowStatesManager: ObservableObject {
         state.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: true)
     }
 
-    private func applyNextRestoreEntryIfAvailable(to state: WindowState) {
-        guard !restoreQueue.isEmpty else { return }
-        let entry = restoreQueue.removeFirst()
+    private func applyNextRestoreEntryIfAvailable(to state: WindowState, matching workspaceID: UUID? = nil) {
+        // A workspace link may open a new window after the startup grace period. It can satisfy
+        // an unclaimed entry for its own target without consuming another workspace's entry.
+        let index = if let workspaceID {
+            restoreQueue.firstIndex { $0.workspaceID == workspaceID }
+        } else {
+            restoreQueue.indices.first
+        }
+        guard let index else { return }
+        let entry = restoreQueue.remove(at: index)
         #if DEBUG
             WorkspaceRestorePerfLog.log(
                 "restore.entry assign windowID=\(state.windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID)) workspaceName=\(entry.workspaceName ?? "nil") isSystem=\(entry.isSystemWorkspace) remainingQueue=\(restoreQueue.count) registeredWindows=\(allWindows.count)"
@@ -1073,7 +838,7 @@ class WindowStatesManager: ObservableObject {
             guard let self else { return }
             restorePersistenceGate.finishRestoringWindow(windowID)
             flushDeferredWindowSessionPersistIfRestoreIdle()
-            updateAgentSessionOversightTopologyState()
+            updateWindowRestoreConsumers()
         }
     }
 
@@ -1108,7 +873,7 @@ class WindowStatesManager: ObservableObject {
         NotificationCenter.default.post(name: .windowCountDidChange, object: nil)
 
         // Notify any waiters for programmatic window creation
-        notifyWindowOpenWaiters(newState: state)
+        let restoreWorkspaceID = notifyWindowOpenWaiters(newState: state)
 
         // Listen for focus changes in the window state:
         state.onFocusChanged = { [weak self] isFocused in
@@ -1152,7 +917,7 @@ class WindowStatesManager: ObservableObject {
             persistWindowSession(reason: "settledProjectedWorkspaceSelection")
         }
 
-        applyNextRestoreEntryIfAvailable(to: state)
+        applyNextRestoreEntryIfAvailable(to: state, matching: restoreWorkspaceID)
 
         // Assign an initial instance number if the workspace is already set
         if let ws = state.workspaceManager.activeWorkspace {
@@ -1181,7 +946,7 @@ class WindowStatesManager: ObservableObject {
         // Bootstrapped after the bridge has a host, so the launch load's presentation and worklist
         // land on a manager that can already broadcast and enumerate.
         bootstrapAgentSessionOversightIntentStoreIfNeeded()
-        updateAgentSessionOversightTopologyState()
+        updateWindowRestoreConsumers()
         persistWindowSession(reason: "registerWindow")
         #if DEBUG
             if let registerStartMS {
@@ -1211,7 +976,7 @@ class WindowStatesManager: ObservableObject {
 
         // Skip notifications and updates during termination to prevent observation crashes
         guard !isTerminating else { return }
-        updateAgentSessionOversightTopologyState()
+        updateWindowRestoreConsumers()
 
         // Notify that window count changed
         NotificationCenter.default.post(name: .windowCountDidChange, object: nil)
@@ -1302,18 +1067,19 @@ class WindowStatesManager: ObservableObject {
         abandonedRestoreEntryCount = max(abandonedRestoreEntryCount, restorePersistenceGate.pendingRestoreEntryCount)
         restorePersistenceGate.abandonPendingRestoreEntries()
         flushDeferredWindowSessionPersistIfRestoreIdle()
-        updateAgentSessionOversightTopologyState()
+        updateWindowRestoreConsumers()
     }
 
-    /// Each window supplies its own capture decision (restore protection included); explicit-close
-    /// exclusion stays here, in `WindowSessionSnapshotBuilder`.
+    /// Keep queued entries after the grace period releases persistence. Claiming an
+    /// entry removes it from the queue, so the restored window supplies its own capture.
     private func captureCurrentSession() -> WindowSessionSnapshot {
         let candidates = allWindows.map { $0.sessionCaptureCandidate() }
 
         return WindowSessionSnapshotBuilder.build(
             version: 4,
             candidates: candidates,
-            excludedWindowIDs: explicitlyClosingWindowIDs
+            excludedWindowIDs: explicitlyClosingWindowIDs,
+            unclaimedRestoreEntries: restoreQueue
         )
     }
 
@@ -1347,7 +1113,6 @@ class WindowStatesManager: ObservableObject {
     /// Lookup a window by its ID.
     func window(withID id: Int) -> WindowState? {
         allWindows.first { $0.windowID == id }
-            ?? sessionRuntimeWindows.first { $0.isPreparedSessionOwner && $0.windowID == id && !$0.isClosing }
     }
 
     /// Check if a window with the given ID exists.
@@ -1384,23 +1149,24 @@ class WindowStatesManager: ObservableObject {
 
     /// Signals that the app is terminating. Call this at the START of applicationWillTerminate
     /// to prevent SwiftUI observation crashes during shutdown.
-    nonisolated func signalTermination() {
+    nonisolated func signalTermination(oracleInvocations: OracleBackgroundInvocationRegistry? = nil) {
         // Use MainActor.assumeIsolated since this is called from applicationWillTerminate
         // which runs on the main thread, but Swift doesn't know that statically.
         MainActor.assumeIsolated {
             self.closingWindowReferences.removeAll { $0.value == nil }
             self.terminationWindowSnapshot = self.deduplicatedWindows(
                 self.terminationWindowSnapshot +
-                    self.allWindows + Array(self.preparedOversightWindows.values) + Array(self.retiringPreparedOversightWindows.values) +
+                    self.allWindows +
                     self.closingWindowReferences.compactMap(\.value)
             )
             self.isTerminating = true
+            self.resumeWorkspaceLinkRestoreWaitersIfReady()
             // Before any async teardown: `stopAllServers()` clears each window's MCP tools request,
             // and the final session writes must still record the user's per-window switch (#143).
             for window in self.terminationWindowSnapshot {
                 window.freezeMCPToolsPreferenceForTermination()
             }
-            _ = OracleBackgroundInvocationRegistry.shared.beginShutdown()
+            _ = (oracleInvocations ?? .shared).beginShutdown()
             self.preparedOversightCleanupTask?.cancel()
             self.modelRouterRuntime.cancelAll()
             // Cancel any pending focus/workspace change notifications that might trigger updates
@@ -1411,8 +1177,8 @@ class WindowStatesManager: ObservableObject {
     #if DEBUG
         /// A test-owned manager whose session snapshots go to `windowSessionFileURL`, never to the
         /// shared Application Support session file.
-        static func makeForTesting(windowSessionFileURL: URL) -> WindowStatesManager {
-            WindowStatesManager(windowSessionFileURL: windowSessionFileURL)
+        static func makeForTesting(windowSessionFileURL: URL, agentRuntimeStore: AgentSessionRuntimeStore? = nil) -> WindowStatesManager {
+            WindowStatesManager(windowSessionFileURL: windowSessionFileURL, agentRuntimeStore: agentRuntimeStore)
         }
 
         func setTerminatingForTesting(_ isTerminating: Bool) {
@@ -1436,6 +1202,10 @@ class WindowStatesManager: ObservableObject {
         /// Seeds instance numbers from `snapshot` exactly as session restore does.
         func preseedInstanceNumberStateForTesting(from snapshot: WindowSessionSnapshot?) {
             preseedInstanceNumberState(from: snapshot)
+        }
+
+        func setUnclaimedRestoreEntriesForTesting(_ entries: [WindowSessionEntry]) {
+            restoreQueue = entries
         }
 
         /// Installs `state` (empty by default) and returns the state it replaced.
@@ -1470,7 +1240,7 @@ class WindowStatesManager: ObservableObject {
     /// Stops MCP servers in **all** windows (unconditionally).
     /// During teardown, "running" state can be stale; we just want tools off.
     func stopAllServers() async {
-        let windowIDs = (allWindows + Array(preparedOversightWindows.values)).map(\.windowID)
+        let windowIDs = allWindows.map(\.windowID)
         await withTaskGroup(of: Void.self) { group in
             for windowID in windowIDs {
                 group.addTask { @MainActor [weak self] in
@@ -1481,8 +1251,28 @@ class WindowStatesManager: ObservableObject {
         }
     }
 
+    /// Snapshot the existing host census before logout fences/auth teardown begin. A presented
+    /// retained host participates once through its runtime owner, never through both adapters.
+    static func managedCodexLogoutParticipants(
+        presenters: [AgentModeViewModel], retainedHosts: [AgentSessionRuntimeHost]
+    ) -> [any CodexManagedSessionShutdownParticipant] {
+        let retainedIDs = Set(retainedHosts.map(ObjectIdentifier.init))
+        var seen: Set<ObjectIdentifier> = []
+        var participants: [any CodexManagedSessionShutdownParticipant] = []
+        for host in retainedHosts where seen.insert(ObjectIdentifier(host)).inserted {
+            participants.append(host)
+        }
+        for presenter in presenters where !retainedIDs.contains(ObjectIdentifier(presenter.runtimeHost)) {
+            if seen.insert(ObjectIdentifier(presenter.runtimeHost)).inserted { participants.append(presenter) }
+        }
+        return participants
+    }
+
     func stopCodexSessionsAndSignOut() async -> CodexManagedAuthLogoutResult {
-        let participants: [any CodexManagedSessionShutdownParticipant] = (allWindows + Array(preparedOversightWindows.values)).map(\.agentModeViewModel)
+        let participants = Self.managedCodexLogoutParticipants(
+            presenters: allWindows.map(\.agentModeViewModel),
+            retainedHosts: AgentSessionRuntimeStore.shared.retainedExecutionHosts
+        )
         return await CodexManagedLogoutCoordinator.shared.stopSessionsAndSignOut(
             participants: participants,
             additionalTeardown: {
@@ -1500,26 +1290,35 @@ class WindowStatesManager: ObservableObject {
     /// Called during app termination to prevent orphaned child processes.
     /// Safe to call after `signalTermination()` — fences new work and joins provider/process
     /// teardown before MCP servers stop.
-    func shutdownAllAgentSessions() async {
-        let oracleDrain = OracleBackgroundInvocationRegistry.shared.beginShutdown()
+    func shutdownAllAgentSessions(oracleInvocations: OracleBackgroundInvocationRegistry? = nil) async {
+        // Snapshot executable owners before any presenter close can clear membership. These
+        // hosts include detached epochs that no longer occur in the presentation census.
+        canonicalDeferredVisitTickets.removeAll()
+        let store = agentRuntimeStore
+        var seenHosts: Set<ObjectIdentifier> = []
+        let retainedHosts = (store.retainedExecutionHosts + store.retainedDrains.compactMap(\.scope.executableHost)).filter {
+            seenHosts.insert(ObjectIdentifier($0)).inserted
+        }
+        let retainedHostIDs = Set(retainedHosts.map(ObjectIdentifier.init))
+        var seenDrains: Set<ObjectIdentifier> = []
+        let hostDrains = (retainedHosts.map { $0.beginFinalShutdown() } + store.retainedDrains).filter {
+            seenDrains.insert(ObjectIdentifier($0)).inserted
+        }
+        let hostShutdown = Task { await AgentSessionHostDrainRuntime.shutdown(hostDrains) }
+        let oracleDrain = (oracleInvocations ?? .shared).beginShutdown()
         _ = await OracleBackgroundInvocationRegistry.awaitDrain(oracleDrain, timeout: 2)
         closingWindowReferences.removeAll { $0.value == nil }
         let windows = deduplicatedWindows(
-            terminationWindowSnapshot + allWindows + Array(preparedOversightWindows.values) + Array(retiringPreparedOversightWindows.values) + closingWindowReferences.compactMap(\.value)
+            terminationWindowSnapshot + allWindows + closingWindowReferences.compactMap(\.value)
         )
         defer {
             terminationWindowSnapshot.removeAll()
-            preparedOversightWindows.removeAll()
-            retiringPreparedOversightWindows.removeAll()
-            preparedOversightOwnerLocations.removeAll()
-            preparedOversightLocations.removeAll()
-            preparedOversightCarrierSubscriptions.removeAll()
             preparedOversightConsentPairs.removeAll()
             preparedOversightRunObservations.values.forEach { $0.invalidate() }
             preparedOversightRunObservations.removeAll()
             preparedOversightPendingVisits.removeAll()
             preparedOversightPreparationInFlight.removeAll()
-            preparedOversightHandoffs.removeAll()
+            preparedOversightUIVisits.removeAll()
             preparedOversightCleanupTask?.cancel()
             preparedOversightCleanupTask = nil
         }
@@ -1527,14 +1326,18 @@ class WindowStatesManager: ObservableObject {
 
         // The strong snapshot owns every participant until both shutdown paths have joined.
         await withTaskGroup(of: Void.self) { group in
-            for window in windows where !window.isPreparedSessionOwner {
+            for window in windows {
                 group.addTask { @MainActor [window] in
                     await window.contextBuilderAgentViewModel.shutdownForAppTermination()
-                    await window.agentModeViewModel.prepareForWindowClose()
+                    if !retainedHostIDs.contains(ObjectIdentifier(window.agentModeViewModel.runtimeHost)) {
+                        await window.agentModeViewModel.retireRuntimeForClosingOrQuit()
+                    }
                 }
             }
         }
-        _ = await shutdownPreparedOversightOwners(timeout: 2)
+        // One shared two-second host deadline, not a fresh budget for each controller/window.
+        // Timed-out producers and their original hosts remain retained by the canonical store.
+        _ = await hostShutdown.value
         closingWindowReferences.removeAll { reference in
             guard let window = reference.value else { return true }
             return participatingWindowIdentities.contains(ObjectIdentifier(window))
@@ -1592,6 +1395,11 @@ class WindowStatesManager: ObservableObject {
         }
 
         let wsID = ws.id
+        // The snapshot still carries these identities. A live switch cannot take
+        // an instance number from a saved entry waiting for a window to claim it.
+        let unclaimedNumbers = Set(
+            restoreQueue.lazy.filter { $0.workspaceID == wsID }.compactMap(\.workspaceInstanceNumber)
+        )
 
         // 1) Try to reclaim a remembered number for this window and workspace if not occupied
         if let remembered = windowWorkspaceNumberHistory[windowID]?[wsID] {
@@ -1599,8 +1407,8 @@ class WindowStatesManager: ObservableObject {
                 otherWindowID != windowID && current.workspaceID == wsID && current.number == remembered
             }
             // Settled adoption must not claim a pending saved window's routing identity.
-            let isReserved = !consumeRestoredNumbers
-                && (restoredInstanceNumbersByWorkspace[wsID]?.contains(remembered) ?? false)
+            let isReserved = unclaimedNumbers.contains(remembered)
+                || (!consumeRestoredNumbers && (restoredInstanceNumbersByWorkspace[wsID]?.contains(remembered) ?? false))
             if !isOccupied, !isReserved {
                 let assignedNumber = remembered
                 assignedInstanceByWindowID[windowID] = (workspaceID: wsID, number: assignedNumber)
@@ -1621,9 +1429,10 @@ class WindowStatesManager: ObservableObject {
         // 2) Try to consume a restored instance number for this workspace
         var assignedNumber: Int
         if consumeRestoredNumbers,
-           var restored = restoredInstanceNumbersByWorkspace[wsID], !restored.isEmpty
+           var restored = restoredInstanceNumbersByWorkspace[wsID],
+           let availableIndex = restored.firstIndex(where: { !unclaimedNumbers.contains($0) })
         {
-            assignedNumber = restored.removeFirst()
+            assignedNumber = restored.remove(at: availableIndex)
             restoredInstanceNumbersByWorkspace[wsID] = restored
         } else if let next = nextInstanceNumberByWorkspace[wsID] {
             // 3) Fallback: assign from the monotonic counter (only if seeded from valid data)
@@ -1700,4 +1509,72 @@ extension Notification.Name {
     /// Posted when a window's sticky instance number changes.
     /// userInfo: ["windowID": Int, "number": Int or NSNull()]
     static let repoPromptWindowInstanceNumberDidChange = Notification.Name("repoPromptWindowInstanceNumberDidChange")
+}
+
+extension WindowStatesManager: WorkspaceWindowRegistry {
+    var workspaceWindowHosts: [any WorkspaceWindowHost] {
+        allWindows
+    }
+
+    var registryWillChange: AnyPublisher<Void, Never> {
+        objectWillChange.eraseToAnyPublisher()
+    }
+}
+
+extension WindowStatesManager: SettingsProviderRuntimeHost {
+    var codexQuotaUI: ProviderQuotaUIStore {
+        providerQuotaRuntime.codexUI
+    }
+
+    var claudeQuotaUI: ProviderQuotaUIStore {
+        providerQuotaRuntime.claudeUI
+    }
+
+    var antigravityQuotaUI: ProviderQuotaUIStore {
+        providerQuotaRuntime.antigravityUI
+    }
+
+    var currentClaudeUsageProfileID: String {
+        providerQuotaRuntime.currentClaudeUsageProfileID
+    }
+
+    func invalidateClaudeQuota() async {
+        await providerQuotaRuntime.claude.invalidate()
+    }
+
+    func applyAcquisitionConsent() {
+        providerQuotaRuntime.applyAcquisitionConsent()
+    }
+
+    func applyCodexUsageEnabled(_ enabled: Bool) {
+        providerQuotaRuntime.applyCodexUsageEnabled(enabled)
+    }
+
+    func applyUsageDisplayEnabled(_ enabled: Bool) {
+        providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
+    }
+
+    func applyAntigravityUsageEnabled(_ enabled: Bool) {
+        providerQuotaRuntime.applyAntigravityUsageEnabled(enabled)
+    }
+
+    func connectClaudeUsage(startReading: Bool) {
+        providerQuotaRuntime.connectClaudeUsage(startReading: startReading)
+    }
+
+    func disconnectClaudeUsage() {
+        providerQuotaRuntime.disconnectClaudeUsage()
+    }
+
+    func prepareClaudeUsageSetup() async throws -> URL {
+        try await providerQuotaRuntime.prepareClaudeUsageSetup()
+    }
+
+    func completeClaudeUsageSetup() async throws {
+        try await providerQuotaRuntime.completeClaudeUsageSetup()
+    }
+
+    func configureRemoteGateway() {
+        remoteGatewayController.configure(windowStatesManager: self)
+    }
 }

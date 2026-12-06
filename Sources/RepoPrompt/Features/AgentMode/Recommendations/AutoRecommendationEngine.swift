@@ -187,8 +187,23 @@ final class AutoRecommendationEngine {
             )
         }
 
+        let antigravityOption: ChatBackendOption? = if status.antigravityCLI == .ready,
+                                                       let raw = AgentModelCatalogRuntime.shared.acpRegistry
+                                                       .resolvedSnapshot(for: .antigravity)?.preferredModelRaw
+        {
+            ChatBackendOption(
+                kind: .antigravity,
+                displayName: "Google Antigravity",
+                modelString: AIModel.antigravityCustom(name: raw).rawValue,
+                description: AIModel.antigravityCustom(name: raw).displayName,
+                tradeoffs: ["Uses the Google account signed in to agy."]
+            )
+        } else {
+            nil
+        }
+
         // Determine default backend and upgrade hint
-        // Priority for CHAT: Codex CLI > OpenAI API > Claude Code
+        // Priority for CHAT: Codex CLI > OpenAI API > Claude Code > Google Antigravity
         let defaultBackend: ChatBackendKind
         var priorityPath: [String] = []
         var upgradeHint: String? = nil
@@ -204,6 +219,9 @@ final class AutoRecommendationEngine {
             defaultBackend = .claudeCode
             priorityPath = ["Claude Code"]
             upgradeHint = "For best chat experience, connect Codex CLI (requires OpenAI Plus/Pro) for \(codexPlanningLabel) – balances quality with usage limits."
+        } else if antigravityOption != nil {
+            defaultBackend = .antigravity
+            priorityPath = ["Google Antigravity"]
         } else {
             return nil
         }
@@ -214,7 +232,8 @@ final class AutoRecommendationEngine {
             openAIOption: openAIOption,
             claudeCodeOption: claudeCodeOption,
             priorityPath: priorityPath,
-            upgradeHint: upgradeHint
+            upgradeHint: upgradeHint,
+            antigravityOption: antigravityOption
         )
     }
 
@@ -362,26 +381,14 @@ final class AutoRecommendationEngine {
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
         if let agentRaw = persistedAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
            let agent = AgentProviderKind(rawValue: agentRaw),
-           AgentModelCatalog.AgentSelectionSurface.headless.allows(agent),
-           AgentModelCatalog.isAgentAvailable(agent, availability: availability)
+           contextBuilderSavedSelectionIssue(agentRaw: agentRaw, modelRaw: persistedModelRaw, availability: availability) == nil
         {
-            let modelRaw = persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if modelRaw.isEmpty {
-                return AgentModelCatalog.normalizeSelection(
-                    agentRaw: agent.rawValue,
-                    modelRaw: nil,
-                    availability: availability,
-                    surface: .headless
-                )
-            }
-            if isValidPersistedContextBuilderModel(modelRaw, for: agent, availability: availability) {
-                return AgentModelCatalog.normalizeSelection(
-                    agentRaw: agent.rawValue,
-                    modelRaw: modelRaw,
-                    availability: availability,
-                    surface: .headless
-                )
-            }
+            return AgentModelCatalog.normalizeSelection(
+                agentRaw: agent.rawValue,
+                modelRaw: persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                availability: availability,
+                surface: .contextBuilder
+            )
         }
 
         let status = ProviderStatusSnapshot(
@@ -396,13 +403,13 @@ final class AutoRecommendationEngine {
                 agentRaw: recommendation.recommendedAgent.rawValue,
                 modelRaw: recommendation.recommendedModel.rawValue,
                 availability: availability,
-                surface: .headless
+                surface: .contextBuilder
             )
         }
 
         guard let availableAgent = AgentModelCatalog.selectableAgents(
             availability: availability,
-            surface: .headless
+            surface: .contextBuilder
         ).first(where: {
             switch $0 {
             case .claudeCode:
@@ -428,6 +435,25 @@ final class AutoRecommendationEngine {
         )
     }
 
+    static func contextBuilderSavedSelectionIssue(
+        agentRaw: String?,
+        modelRaw: String?,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> String? {
+        guard let raw = agentRaw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        guard let agent = AgentProviderKind(rawValue: raw) else { return "Unknown provider: \(raw)." }
+        switch AgentModelCatalog.AgentSelectionSurface.contextBuilder.eligibility(for: agent, availability: availability) {
+        case .unsupportedOperation:
+            return "\(agent.displayName) does not support Context Builder discovery."
+        case .unavailableModel:
+            return "\(agent.displayName) is not connected."
+        case .eligible:
+            let model = modelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return model.isEmpty || isValidPersistedContextBuilderModel(model, for: agent, availability: availability)
+                ? nil : "The saved \(agent.displayName) model (\(model)) is unavailable."
+        }
+    }
+
     private static func isValidPersistedContextBuilderModel(
         _ rawModel: String,
         for agent: AgentProviderKind,
@@ -439,7 +465,7 @@ final class AutoRecommendationEngine {
         {
             return true
         }
-        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability)
+        return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability, surface: .contextBuilder)
     }
 
     // MARK: - MCP Preset Exposure Recommendation
@@ -654,6 +680,9 @@ final class AutoRecommendationEngine {
         case .openAI:
             rec.openAIOption?.modelString
                 ?? AIModel.gpt61SolHigh.rawValue
+        case .antigravity:
+            rec.antigravityOption?.modelString
+                ?? ""
         }
         let trimmedModel = modelString.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmedModel.isEmpty ? nil : trimmedModel

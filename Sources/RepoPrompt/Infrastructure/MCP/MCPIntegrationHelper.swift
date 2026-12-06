@@ -36,11 +36,11 @@ enum MCPIntegrationHelper {
         ClaudeCodeIntegrationConfiguration.mcpAddEnvironmentFlagArguments
     }
 
-    static let repoPromptMCPServerName = RepoPromptMCPServerConfiguration.defaultServerName
+    static let repoPromptMCPServerName = RepoPromptToolNameResolver.repoPromptMCPServerName
 
     /// Reserved, app-provisioned Computer Use companion MCP server name.
-    static let computerUseMCPServerName = "computer-use"
-    static let repoPromptToolNames: Set<String> = Set(MCPDomainToolCatalog.orderedToolNames).union(["ask_user_question"])
+    static let computerUseMCPServerName = RepoPromptToolNameResolver.computerUseMCPServerName
+    static let repoPromptToolNames = RepoPromptToolNameResolver.repoPromptToolNames
 
     // MARK: - Command Install Mode
 
@@ -88,12 +88,6 @@ enum MCPIntegrationHelper {
         let serverIdentifier: String?
     }
 
-    private struct RepoPromptToolNameResolution {
-        let normalizedName: String
-        let canonicalName: String?
-        let hasExplicitServerPrefix: Bool
-    }
-
     private static func canonicalizedPath(for path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
@@ -134,79 +128,27 @@ enum MCPIntegrationHelper {
     }
 
     private static func trimmedLowercasedToolName(_ rawName: String?) -> String? {
-        guard let rawName else { return nil }
-        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed.lowercased()
-    }
-
-    private static func stripFunctionsPrefix(from rawName: String) -> String {
-        var normalized = rawName
-        while normalized.hasPrefix("functions.") {
-            normalized = String(normalized.dropFirst("functions.".count))
-        }
-        return normalized
-    }
-
-    private static func stripExplicitRepoPromptPrefix(from rawName: String) -> (normalized: String, explicit: Bool) {
-        for name in [repoPromptMCPServerName, RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName] {
-            let server = name.lowercased()
-            let explicitPrefixes = [
-                "mcp__\(server)__",
-                "mcp_\(server)__",
-                "\(server)__",
-                "\(server)_"
-            ]
-            for prefix in explicitPrefixes where rawName.hasPrefix(prefix) {
-                return (String(rawName.dropFirst(prefix.count)), true)
-            }
-        }
-        return (rawName, false)
-    }
-
-    private static func canonicalRepoPromptToolAlias(for normalizedName: String) -> String? {
-        guard repoPromptToolNames.contains(normalizedName) else { return nil }
-        switch normalizedName {
-        case "ask_user", "ask_user_question":
-            return "ask_user"
-        default:
-            return normalizedName
-        }
-    }
-
-    private static func resolveRepoPromptToolName(_ rawName: String?) -> RepoPromptToolNameResolution? {
-        guard let lowered = trimmedLowercasedToolName(rawName) else { return nil }
-        let withoutFunctions = stripFunctionsPrefix(from: lowered)
-        let explicit = stripExplicitRepoPromptPrefix(from: withoutFunctions)
-        let normalizedName = explicit.normalized
-        let canonicalName = canonicalRepoPromptToolAlias(for: normalizedName)
-        return RepoPromptToolNameResolution(
-            normalizedName: normalizedName,
-            canonicalName: canonicalName,
-            hasExplicitServerPrefix: explicit.explicit && canonicalName != nil
-        )
+        RepoPromptToolNameResolver.trimmedLowercasedToolName(rawName)
     }
 
     static func normalizedRepoPromptToolName(_ rawName: String) -> String {
-        resolveRepoPromptToolName(rawName)?.normalizedName
-            ?? rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        RepoPromptToolNameResolver.normalizedRepoPromptToolName(rawName)
     }
 
     static func canonicalRepoPromptToolName(_ rawName: String?) -> String? {
-        resolveRepoPromptToolName(rawName)?.canonicalName
+        RepoPromptToolNameResolver.canonicalRepoPromptToolName(rawName)
     }
 
     static func canonicalRepoPromptAskUserToolName(_ rawName: String?) -> String? {
-        guard canonicalRepoPromptToolName(rawName) == "ask_user" else { return nil }
-        return "ask_user"
+        RepoPromptToolNameResolver.canonicalRepoPromptAskUserToolName(rawName)
     }
 
     static func isRepoPromptAskUserToolName(_ rawName: String?) -> Bool {
-        canonicalRepoPromptAskUserToolName(rawName) != nil
+        RepoPromptToolNameResolver.isRepoPromptAskUserToolName(rawName)
     }
 
     static func isRepoPromptToolName(_ rawName: String) -> Bool {
-        resolveRepoPromptToolName(rawName)?.canonicalName != nil
+        RepoPromptToolNameResolver.isRepoPromptToolName(rawName)
     }
 
     /// Returns true when the tool name is a known RepoPrompt tool, regardless of whether it
@@ -214,37 +156,27 @@ enum MCPIntegrationHelper {
     /// Use this for contexts where both prefixed and plain RepoPrompt tool names should be treated
     /// equivalently (e.g. transcript finalization).
     static func isRepoPromptToolNameAfterNormalization(_ rawName: String?) -> Bool {
-        canonicalRepoPromptToolName(rawName) != nil
+        RepoPromptToolNameResolver.isRepoPromptToolNameAfterNormalization(rawName)
     }
 
     /// Returns true only when the tool name explicitly carries a RepoPrompt server prefix.
     /// This intentionally excludes plain tool names like `read_file`.
     static func isRepoPromptToolNameWithServerPrefix(_ rawName: String) -> Bool {
-        resolveRepoPromptToolName(rawName)?.hasExplicitServerPrefix ?? false
+        RepoPromptToolNameResolver.isRepoPromptToolNameWithServerPrefix(rawName)
     }
 
     static func isRepoPromptServerIdentifier(_ rawValue: String?) -> Bool {
-        guard let rawValue else { return false }
-        let lowered = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lowered.isEmpty else { return false }
-        // Exact match only: a substring check would let look-alike servers such as
-        // `NotRepoPromptCE` borrow RepoPrompt provenance for auto-approval.
-        return repoPromptServerIdentifiers.contains(lowered)
+        RepoPromptToolNameResolver.isRepoPromptServerIdentifier(rawValue)
     }
 
     static func isComputerUseServerIdentifier(_ rawValue: String) -> Bool {
-        rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-") == computerUseMCPServerName
+        RepoPromptToolNameResolver.isComputerUseServerIdentifier(rawValue)
     }
 
     /// Reserved app-owned identities must never be populated from user-controlled definitions.
     static func isReservedMCPServerIdentifier(_ rawValue: String) -> Bool {
-        isRepoPromptServerIdentifier(rawValue) || isComputerUseServerIdentifier(rawValue)
+        RepoPromptToolNameResolver.isReservedMCPServerIdentifier(rawValue)
     }
-
-    private static let repoPromptServerIdentifiers: Set<String> = [
-        repoPromptMCPServerName.lowercased(),
-        RepoPromptMCPServerConfiguration.grokBuildRuntimeServerName.lowercased()
-    ]
 
     static func repoPromptPermissionAutoApprovalMatch(
         requestToolName: String?,
@@ -327,23 +259,13 @@ enum MCPIntegrationHelper {
     /// Computer Use companion server (`mcp__computer-use__<tool>`). Transcript-side
     /// normalization rewrites `-` to `_`, so the `mcp__computer_use__` form is also accepted.
     static func computerUseCompanionToolName(_ rawName: String?) -> String? {
-        guard let name = trimmedLowercasedToolName(rawName) else { return nil }
-        guard name.hasPrefix("mcp__") else { return nil }
-        let remainder = name.dropFirst("mcp__".count)
-        guard let separator = remainder.range(of: "__"),
-              separator.lowerBound > remainder.startIndex
-        else { return nil }
-        let server = remainder[..<separator.lowerBound]
-        let tool = remainder[separator.upperBound...]
-        let isCompanionServer = isComputerUseServerIdentifier(String(server))
-        guard !tool.isEmpty, isCompanionServer else { return nil }
-        return String(tool)
+        RepoPromptToolNameResolver.computerUseCompanionToolName(rawName)
     }
 
     /// True when the tool name is qualified with the reserved Computer Use companion
     /// server, in either the raw or the `-`→`_`-normalized prefix form.
     static func isComputerUseCompanionToolName(_ rawName: String?) -> Bool {
-        computerUseCompanionToolName(rawName) != nil
+        RepoPromptToolNameResolver.isComputerUseCompanionToolName(rawName)
     }
 
     static func repoPromptPermissionServerIdentifier(in requestPayload: [String: Any]) -> String? {
@@ -364,7 +286,7 @@ enum MCPIntegrationHelper {
     /// `mcp__OtherServer__delete_files`.
     private static func isForeignServerQualifiedToolName(_ rawName: String) -> Bool {
         guard let lowered = trimmedLowercasedToolName(rawName) else { return false }
-        let name = stripFunctionsPrefix(from: lowered)
+        let name = RepoPromptToolNameResolver.stripFunctionsPrefix(from: lowered)
         guard name.hasPrefix("mcp__") else { return false }
         let remainder = name.dropFirst("mcp__".count)
         guard let separator = remainder.range(of: "__") else { return false }

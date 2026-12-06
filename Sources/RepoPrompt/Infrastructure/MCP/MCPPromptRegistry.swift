@@ -9,49 +9,34 @@
 
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 import RepoPromptShared
 
 /// Registry for MCP prompt templates.
 /// Exposes RepoPrompt's built-in workflow prompts (rp-build, rp-investigate)
 /// via the MCP prompts/list and prompts/get protocol methods.
 enum MCPPromptRegistry {
-    // MARK: - Prompt Definitions
+    struct AgentContext {
+        let support: MCPRouteToolSupport
+        let sessionPolicy: AgentWorkflowAvailability.SessionPolicy
+        let disabledTools: Set<String>
+        let mcpEnabled: Bool
 
-    /// A prompt definition with metadata and template content.
-    struct Definition {
-        let name: String
-        let description: String
-        let arguments: [Prompt.Argument]
-        /// Template content with $ARGUMENTS placeholder for substitution
-        let template: String
+        func allows(_ descriptor: WorkflowPromptDescriptor) -> Bool {
+            AgentWorkflowAvailability.evaluate(
+                RepoPromptBuiltInAgentWorkflow(rawValue: descriptor.id.rawValue),
+                routeToolSupport: support, sessionPolicy: sessionPolicy,
+                disabledToolNames: disabledTools, isMCPEnabled: mcpEnabled
+            ) == .available
+        }
     }
 
-    /// All available prompt definitions.
-    /// These correspond to managed RepoPrompt workflow skills/commands.
-    static let definitions: [Definition] = WorkflowPromptCatalog.mcpPromptDescriptors.map { descriptor in
-        Definition(
-            name: descriptor.name,
-            description: descriptor.description,
-            arguments: descriptor.arguments.map { argument in
-                Prompt.Argument(
-                    name: argument.name,
-                    description: argument.description,
-                    required: argument.required
-                )
-            },
-            template: RepoPromptWorkflowPrompts.render(id: descriptor.id, variant: .mcp)
-        )
-    }
-
-    // MARK: - Public API
-
-    /// Returns the list of available prompts for prompts/list.
-    static func listPrompts() -> [Prompt] {
-        definitions.map { def in
-            Prompt(
-                name: def.name,
-                description: def.description,
-                arguments: def.arguments
+    static func listPrompts(agent: AgentContext? = nil) -> [Prompt] {
+        WorkflowPromptCatalog.mcpPromptDescriptors.compactMap { descriptor in
+            guard agent?.allows(descriptor) != false else { return nil }
+            return Prompt(
+                name: descriptor.name, description: descriptor.description,
+                arguments: descriptor.arguments.map { .init(name: $0.name, description: $0.description, required: $0.required) }
             )
         }
     }
@@ -62,13 +47,23 @@ enum MCPPromptRegistry {
     ///   - arguments: Optional arguments to substitute into the template
     /// - Returns: The prompt result with rendered messages
     /// - Throws: MCPError if the prompt is not found
-    static func getPrompt(named name: String, arguments: [String: Value]?) throws -> GetPrompt.Result {
-        guard let definition = definitions.first(where: { $0.name == name }) else {
+    static func getPrompt(named name: String, arguments: [String: Value]?, agent: AgentContext? = nil) throws -> GetPrompt.Result {
+        guard let definition = WorkflowPromptCatalog.mcpPromptDescriptors.first(where: { $0.name == name }), agent?.allows(definition) != false else {
             throw MCPError.invalidParams("Unknown prompt: \(name)")
         }
 
         let resolvedArgs = resolveArgumentsText(from: arguments, definition: definition)
-        let renderedContent = definition.template.replacingOccurrences(of: "$ARGUMENTS", with: resolvedArgs)
+        let template: String
+        if let agent, RepoPromptBuiltInAgentWorkflow(rawValue: definition.id.rawValue) != nil {
+            let housekeeping = AgentWorkflowAvailability.housekeeping(
+                routeToolSupport: agent.support, sessionPolicy: agent.sessionPolicy,
+                disabledToolNames: agent.disabledTools, enabled: agent.mcpEnabled
+            )
+            template = RepoPromptWorkflowPrompts.render(id: definition.id, variant: .agent, housekeeping: housekeeping)
+        } else {
+            template = RepoPromptWorkflowPrompts.render(id: definition.id, variant: .mcp)
+        }
+        let renderedContent = template.replacingOccurrences(of: "$ARGUMENTS", with: resolvedArgs)
 
         // Strip YAML frontmatter if present (between --- markers at the start)
         let cleanedContent = RepoPromptWorkflowPrompts.stripYAMLFrontmatter(renderedContent)
@@ -86,7 +81,7 @@ enum MCPPromptRegistry {
     /// Resolves arguments to a text string for $ARGUMENTS substitution.
     /// Looks for the primary argument first (task/issue), then falls back to
     /// joining all arguments.
-    private static func resolveArgumentsText(from arguments: [String: Value]?, definition: Definition) -> String {
+    private static func resolveArgumentsText(from arguments: [String: Value]?, definition: WorkflowPromptDescriptor) -> String {
         guard let arguments, !arguments.isEmpty else {
             return ""
         }

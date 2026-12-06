@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptSettingsCore
 import XCTest
 
@@ -17,7 +18,7 @@ final class SettingsCoreContractTests: XCTestCase {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let expected = #"{"chatSettingsByWorkspaceID":{"00000000-0000-0000-0000-000000000001":{"codeMapUsage":"auto","fileTreeOption":"Auto","gitInclusion":"none","manualPlanActMode":"Edit","planActMode":"Plan","proFileEdits":false,"workspaceID":"00000000-0000-0000-0000-000000000001"}},"copySettingsByWorkspaceID":{},"globalDefaults":{},"schemaLineage":"repoprompt-ce.global-settings","schemaVersion":14,"updatedAt":"1970-01-01T00:00:00Z"}"#
+        let expected = #"{"chatSettingsByWorkspaceID":{"00000000-0000-0000-0000-000000000001":{"codeMapUsage":"auto","fileTreeOption":"Auto","gitInclusion":"none","manualPlanActMode":"Edit","planActMode":"Plan","proFileEdits":false,"workspaceID":"00000000-0000-0000-0000-000000000001"}},"copySettingsByWorkspaceID":{},"globalDefaults":{},"schemaLineage":"repoprompt-ce.global-settings","schemaVersion":15,"updatedAt":"1970-01-01T00:00:00Z"}"#
         XCTAssertEqual(try encoder.encode(document), Data(expected.utf8))
 
         let decoder = JSONDecoder()
@@ -177,10 +178,20 @@ private final class ContractFileStore: GlobalSettingsFileStoring {
     let hasPendingStartupMigration = false
     var saveAttempts = 0
     var failWrites = false
-    var document = GlobalSettingsDocument(scalarPreferences: GlobalScalarPreferences(
-        contextBuilder: .init(),
-        fileSystem: .init(globalIgnoreDefaults: "")
+    private let documentLock = OSAllocatedUnfairLock(initialState: GlobalSettingsDocument(
+        scalarPreferences: GlobalScalarPreferences(
+            contextBuilder: .init(),
+            fileSystem: .init(globalIgnoreDefaults: "")
+        )
     ))
+    var document: GlobalSettingsDocument {
+        get { documentLock.withLock { $0 } }
+        set { documentLock.withLock { $0 = newValue } }
+    }
+
+    func readSnapshot() throws -> GlobalSettingsDocument? {
+        document
+    }
 
     func load() throws -> GlobalSettingsDocument {
         document

@@ -13,6 +13,90 @@ import XCTest
 
 @MainActor
 final class AgentOraclePillRoutingTests: XCTestCase {
+    func testSingleOracleModelNameTracksRequestNotPreviousAnswer() {
+        let previous = AIChatMessage(content: "old", isUser: false, modelName: "Previous")
+        var reply = AIChatMessage(content: "", isUser: false, modelName: "Recorded Model")
+        XCTAssertEqual(AgentOraclePillLogic.singleOracleModelName(messages: [previous, reply], activeQueryID: reply.id, isStreaming: true), "Recorded Model")
+        reply.setIsFinalized(true)
+        XCTAssertEqual(AgentOraclePillLogic.singleOracleModelName(messages: [previous, reply], activeQueryID: nil, isStreaming: false), "Recorded Model")
+        let missing = AIChatMessage(content: "error", isUser: false)
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, missing], activeQueryID: missing.id, isStreaming: true))
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, missing], activeQueryID: nil, isStreaming: false))
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous], activeQueryID: UUID(), isStreaming: true))
+        XCTAssertNil(AgentOraclePillLogic.singleOracleModelName(messages: [previous, AIChatMessage(content: "next", isUser: true)], activeQueryID: nil, isStreaming: false))
+    }
+
+    func testSingleOracleModelLabelSurvivesReloadAndSelectionChange() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        var session = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Recorded Oracle", messages: [StoredMessage(isUser: false, rawText: "answer", modelName: "Recorded Model")])
+        session.fileURL = try await fixture.oracleViewModel.chatData.saveChatSession(session, for: fixture.workspace)
+        fixture.oracleViewModel.sessions = [session.listStub()]
+        let loaded = await fixture.oracleViewModel.ensureSessionMessagesLoaded(session.id)
+        XCTAssertTrue(loaded)
+        let pill = AgentOraclePill(oracleViewModel: fixture.oracleViewModel, windowID: -1, currentTabID: fixture.tabID, activeAgentSessionID: nil, activeRunID: nil)
+        XCTAssertEqual(pill.popoverModelName(for: session), "Recorded Model")
+        let previousSelection = fixture.composition.promptManager.preferredModel
+        defer { fixture.composition.promptManager.preferredModel = previousSelection }
+        session.preferredAIModel = "Different Model"
+        fixture.composition.promptManager.preferredModel = "Different Model"
+        XCTAssertEqual(pill.popoverModelName(for: session), "Recorded Model")
+    }
+
+    func testOracleTranscriptPublishesBackgroundChangesOnlyToTheirLane() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        var selected = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Selected", messages: [StoredMessage(isUser: false, rawText: "Retained answer")])
+        var sibling = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Sibling", messages: [StoredMessage(isUser: false, rawText: "Another answer")])
+        selected.fileURL = try await vm.chatData.saveChatSession(selected, for: fixture.workspace)
+        sibling.fileURL = try await vm.chatData.saveChatSession(sibling, for: fixture.workspace)
+        vm.sessions = [selected.listStub(), sibling.listStub()]
+        XCTAssertNotEqual(vm.currentSessionID, selected.id)
+        XCTAssertNotEqual(vm.currentSessionID, sibling.id)
+
+        var selectedPublications = 0
+        var siblingPublications = 0
+        var wholeModelPublications = 0
+        let observers = [
+            vm.transcriptChanges(for: selected.id).sink { _ in selectedPublications += 1 },
+            vm.transcriptChanges(for: sibling.id).sink { _ in siblingPublications += 1 },
+            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+
+        let loadedSelected = await vm.ensureSessionMessagesLoaded(selected.id)
+        XCTAssertTrue(loadedSelected)
+        let retainedAnswer = try XCTUnwrap(vm.messagesSnapshot(for: selected.id).last)
+        XCTAssertTrue(retainedAnswer.isFinalized)
+        XCTAssertEqual(selectedPublications, 1)
+        XCTAssertEqual(siblingPublications, 0)
+        let loadedSibling = await vm.ensureSessionMessagesLoaded(sibling.id)
+        XCTAssertTrue(loadedSibling)
+        let siblingAnswer = try XCTUnwrap(vm.messagesSnapshot(for: sibling.id).last)
+        XCTAssertEqual(selectedPublications, 1)
+        XCTAssertEqual(siblingPublications, 1)
+
+        wholeModelPublications = 0
+        vm.updateMessage(withId: siblingAnswer.id) { $0.updateContent("Sibling delta") }
+        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertEqual(siblingPublications, 2)
+        XCTAssertEqual(selectedPublications, 1)
+        XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.content, "Retained answer")
+
+        vm.updateMessage(withId: retainedAnswer.id) { $0.updateReasoningContent("Selected reasoning delta") }
+        XCTAssertEqual(wholeModelPublications, 0)
+        XCTAssertEqual(siblingPublications, 2)
+        XCTAssertEqual(selectedPublications, 2)
+        XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningRevisionCount, 1)
+        XCTAssertEqual(vm.messagesSnapshot(for: selected.id).last?.reasoningContent, "Selected reasoning delta")
+
+        vm.purgeSessionStorage(selected.id)
+        XCTAssertEqual(selectedPublications, 3)
+        XCTAssertEqual(siblingPublications, 2)
+        XCTAssertTrue(vm.messagesSnapshot(for: selected.id).isEmpty)
+    }
+
     func testExplicitRequestStateRejectsBlankStaleTabAndMismatchedSession() throws {
         let tabID = UUID()
         let otherTabID = UUID()
@@ -575,7 +659,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertFalse(AgentOraclePillLogic.canCopyAll(latestSingle))
         XCTAssertTrue(AgentOraclePillLogic.canCopyAll(latestProjected))
         XCTAssertEqual(
-            (0 ... 4).map(OracleViewModel.oracleLabel(laneIndex:)),
+            (0 ... 4).map(OracleConversationExecution.oracleLabel(laneIndex:)),
             ["Oracle", "Oracle 2", "Oracle 3", "Oracle 4", "Oracle 5"]
         )
     }
@@ -1501,7 +1585,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
 
         let restored = try XCTUnwrap(fixture.oracleViewModel.sessions.first)
-        XCTAssertEqual(restored.name, OracleViewModel.oracleProjectionName(base: canonical.group.name, laneIndex: 0))
+        XCTAssertEqual(restored.name, OracleConversationExecution.oracleProjectionName(base: canonical.group.name, laneIndex: 0))
         XCTAssertEqual(ProjectionIdentitySnapshot(restored), beforeIdentity)
     }
 
@@ -1607,7 +1691,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             agentModeRunID: nil
         ))
         XCTAssertEqual(candidate.id, session.id)
-        XCTAssertFalse(OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+        XCTAssertFalse(OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(
             session,
             agentModeSessionID: agentSessionID,
             agentModeRunID: nil
@@ -1753,7 +1837,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let descriptor = try OracleGroupDescriptor(size: models.count)
         let memberIDs = models.map { _ in UUID() }
         let members = try models.enumerated().map { index, model in
-            let name = OracleViewModel.oracleProjectionName(base: "Canonical Group", laneIndex: index)
+            let name = OracleConversationExecution.oracleProjectionName(base: "Canonical Group", laneIndex: index)
             return try OracleGroupMember(
                 laneID: OracleLaneID(index: index),
                 memberID: OracleMemberID(rawValue: memberIDs[index]),
@@ -1794,7 +1878,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             oracleLaneIndex: member.laneID.index,
             oracleGroupSize: group.group.size,
             oracleModelRaw: member.model.modelID,
-            name: OracleViewModel.oracleProjectionName(base: group.name, laneIndex: member.laneID.index),
+            name: OracleConversationExecution.oracleProjectionName(base: group.name, laneIndex: member.laneID.index),
             shortID: member.publicChatID
         )
     }
@@ -1810,11 +1894,11 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
     }
 
-    private func oracleTabContext(_ fixture: Fixture) -> OracleViewModel.OracleSendTabContext {
-        OracleViewModel.OracleSendTabContext(
+    private func oracleTabContext(_ fixture: Fixture) -> OracleSendTabContext {
+        OracleSendTabContext(
             tabID: fixture.tabID,
             workspaceID: fixture.workspace.id,
-            packaging: OracleViewModel.OracleSendPackagingContext(
+            packaging: OracleSendPackagingContext(
                 sourceTabID: fixture.tabID,
                 sourceWorkspaceID: fixture.workspace.id,
                 sourceSelectionRevision: 0,
@@ -1961,20 +2045,20 @@ final class AgentOracleAttachmentForwardingTests: XCTestCase {
         ].joined(separator: "\n")
         for agent in [AgentProviderKind.devin, .codexExec, .grokBuild] {
             XCTAssertEqual(
-                viewModel.renderProviderMessage(text: "what do you see?", attachments: attachments, agent: agent),
+                AgentSessionProviderInputRuntime.renderProviderMessage(text: "what do you see?", attachments: attachments, agent: agent),
                 expected,
                 "\(agent)"
             )
         }
         // Image-only turns carry just the note; text-only turns are unchanged.
         XCTAssertTrue(
-            viewModel.renderProviderMessage(text: "", attachments: attachments, agent: .devin)
+            AgentSessionProviderInputRuntime.renderProviderMessage(text: "", attachments: attachments, agent: .devin)
                 .hasPrefix(AgentModeViewModel.attachmentPathNoteHeader)
         )
-        XCTAssertEqual(viewModel.renderProviderMessage(text: "hi", attachments: [], agent: .devin), "hi")
+        XCTAssertEqual(AgentSessionProviderInputRuntime.renderProviderMessage(text: "hi", attachments: [], agent: .devin), "hi")
         // @path agents keep their existing rendering.
         XCTAssertFalse(
-            viewModel.renderProviderMessage(text: "hi", attachments: attachments, agent: .claudeCode)
+            AgentSessionProviderInputRuntime.renderProviderMessage(text: "hi", attachments: attachments, agent: .claudeCode)
                 .contains(AgentModeViewModel.attachmentPathNoteHeader)
         )
     }
@@ -2055,10 +2139,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let temporaryFile = try writeTemporaryImage()
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path), title: "shot.png")
         session.appendItem(.user("look", attachments: [attachment]))
-        let reservationID = viewModel.reserveAttachmentsForTurn([attachment], session: session)
+        let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
 
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         let keptPath = AgentSessionAttachmentStore(rootURL: attachmentsRoot)
             .sessionFolderURL(sessionID: agentSessionID)
@@ -2085,19 +2169,20 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: UUID()))
         let image = try AgentFileAttachment(source: .localFile(path: writeTemporaryImage().path))
         session.appendItem(.user("retain", attachments: [image]))
-        let reservation = viewModel.reserveAttachmentsForTurn([image], session: session)
+        let reservation = viewModel.attachmentRuntime.reserveAttachmentsForTurn([image], session: session)
         let placement = try XCTUnwrap(session.attachmentRetentionPlacement)
         XCTAssertTrue(try XCTUnwrap(placement.location.retainedRoot).hasDirectoryPath)
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
         let restoration = session.currentRestorationBindingToken
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservation, disposition: .deleteFiles)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservation, disposition: .deleteFiles)
+        await viewModel.attachmentRuntime.waitForRetention()
         XCTAssertTrue(viewModel.session(for: session.tabID, createIfNeeded: false) === session)
         XCTAssertEqual(viewModel.attachmentLocation(for: session)?.retainedRoot, root.standardizedFileURL)
         XCTAssertEqual(session.persistentSessionBindingIdentity, placement.binding)
         XCTAssertEqual(session.currentRestorationBindingToken, restoration)
         XCTAssertEqual(placement.location.retainedRoot?.path, viewModel.attachmentLocation(for: session)?.retainedRoot?.path)
-        XCTAssertEqual(viewModel.attachmentRuntime.configuration?.locationIsCurrent(placement.location, session), true)
+        let locationIsCurrent = await viewModel.attachmentRuntime.configuration?.locationIsCurrent(placement.location, session)
+        XCTAssertEqual(locationIsCurrent, true)
         let retained = AgentSessionAttachmentStore(rootURL: root).sessionFolderURL(sessionID: sessionID)
             .appendingPathComponent("\(image.id.uuidString).png")
         XCTAssertTrue(FileManager.default.fileExists(atPath: retained.path))
@@ -2130,10 +2215,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let reserved = try AgentFileAttachment(source: .localFile(path: writeTemporaryImage().path))
         let consumed = try AgentFileAttachment(source: .localFile(path: writeTemporaryImage().path))
         otherSession.pendingFileAttachments = [pending]
-        _ = other.reserveAttachmentsForTurn([reserved], session: otherSession)
+        _ = other.attachmentRuntime.reserveAttachmentsForTurn([reserved], session: otherSession)
         otherSession.attachmentsPendingProviderConsumptionCleanup = [consumed]
 
-        let protection = viewModel.liveAttachmentSweepProtection()
+        let protection = AgentSessionRuntimeStore.shared.attachmentSweepProtection()
         XCTAssertTrue(protection.sessionIDs.isSuperset(of: [localID, otherID]))
         XCTAssertTrue(protection.temporaryPaths.isSuperset(of: Set([local, pending, reserved, consumed].compactMap(AgentImageAttachmentAvailabilityResolver.path(for:)))))
     }
@@ -2145,10 +2230,16 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         settings.setMCPAutoStart(false, commit: false)
         defer { settings.setMCPAutoStart(previousAutoStart, commit: false) }
         let first = WindowState()
+        let firstHost = first.agentModeViewModel.runtimeHost
+        XCTAssertTrue(firstHost.scope.executableHost === firstHost)
+        XCTAssertTrue(first.agentModeViewModel.runtimeSessionStore === firstHost.scope)
+        XCTAssertNotNil(firstHost.scope.execution, "Production composition must install execution before workspace hydration")
+        XCTAssertNotNil(firstHost.scope.linkExecution)
         WindowStatesManager.shared.registerWindowState(first)
         await first.workspaceManager.awaitInitialized()
         XCTAssertEqual(first.agentModeViewModel.attachmentPersistenceIsSuppressed(), AppLaunchConfiguration.current.suppressesAgentSessionPersistence)
         let second = WindowState()
+        XCTAssertFalse(second.agentModeViewModel.runtimeHost === firstHost, "Separate presentations cannot elect one another's executable owner")
         WindowStatesManager.shared.registerWindowState(second)
         await second.workspaceManager.awaitInitialized()
         second.beginClose()
@@ -2194,11 +2285,11 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.testInstallPersistentSessionBinding(sessionID: agentSessionID)
         let attachment = try AgentFileAttachment(source: .localFile(path: writeTemporaryImage().path))
         session.appendItem(.user("look", attachments: [attachment]))
-        let reservationID = viewModel.reserveAttachmentsForTurn([attachment], session: session)
+        let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
 
         currentRoot = switchedRoot // The window switched workspace mid-turn.
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         let keptPath = AgentSessionAttachmentStore(rootURL: reservedRoot)
             .sessionFolderURL(sessionID: agentSessionID)
@@ -2217,11 +2308,11 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.testInstallPersistentSessionBinding(sessionID: UUID())
         let temporaryFile = try writeTemporaryImage()
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path))
-        let reservationID = viewModel.reserveAttachmentsForTurn([attachment], session: session)
+        let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
         viewModel.test_installLiveSession(AgentModeViewModel.TabSession(tabID: tabID))
 
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: temporaryFile.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: attachmentsRoot.path))
@@ -2243,8 +2334,8 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let kept = folder.appendingPathComponent("\(attachment.id.uuidString).png")
         try Data("kept".utf8).write(to: kept)
 
-        viewModel.repairRetainedAttachmentPathsAfterHydration(session, sessionID: agentSessionID)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.repairRetainedAttachmentPathsAfterHydration(session, sessionID: agentSessionID)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         let row = try XCTUnwrap(session.items.last { $0.kind == .user })
         XCTAssertEqual(row.attachments.first?.source, .localFile(path: kept.path))
@@ -2268,7 +2359,7 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.runState = .completed
         session.nextSequenceIndex = transcript.nextSequenceIndex
         session.setItemsSilently(AgentTranscriptIO.workingSourceItems(from: transcript), reason: .persistedSessionHydration)
-        viewModel.applyTranscriptPresentation(transcript, to: session, isColdLoad: true)
+        AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(transcript, to: session, isColdLoad: true)
         session.isDirty = false
         let mutationGeneration = session.persistenceMutationGeneration
         XCTAssertTrue(session.items.isEmpty, "The request exists only in canonical compacted history")
@@ -2279,8 +2370,8 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let kept = folder.appendingPathComponent("\(attachment.id.uuidString).png")
         try Data("compacted kept image".utf8).write(to: kept)
 
-        viewModel.repairRetainedAttachmentPathsAfterHydration(session, sessionID: sessionID)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.repairRetainedAttachmentPathsAfterHydration(session, sessionID: sessionID)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         let expected = AgentFileAttachment(
             id: attachment.id, source: .localFile(path: kept.path), title: attachment.title, createdAt: attachment.createdAt
@@ -2345,10 +2436,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
             session.runState = .completed
             session.nextSequenceIndex = transcript.nextSequenceIndex
             session.setItemsSilently([workingRequest], reason: .persistedSessionHydration)
-            viewModel.applyTranscriptPresentation(transcript, to: session, isColdLoad: true)
+            AgentSessionTranscriptRefreshRuntime.applyTranscriptPresentation(transcript, to: session, isColdLoad: true)
 
-            viewModel.repairRetainedAttachmentPathsAfterHydration(session, sessionID: sessionID)
-            await viewModel.waitForAttachmentRetention()
+            viewModel.attachmentRuntime.repairRetainedAttachmentPathsAfterHydration(session, sessionID: sessionID)
+            await viewModel.attachmentRuntime.waitForRetention()
 
             let expectedHistorical = AgentFileAttachment(
                 id: attachmentID, source: .localFile(path: kept.path), title: historicalAttachment.title, createdAt: historicalAttachment.createdAt
@@ -2376,10 +2467,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         AttachmentTilePreviewCache.shared.retainedImages.availability.record(.available, forPath: temporaryPath)
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path))
         session.appendItem(.user("look", attachments: [attachment]))
-        let reservationID = viewModel.reserveAttachmentsForTurn([attachment], session: session)
+        let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
 
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         XCTAssertEqual(AttachmentTilePreviewCache.shared.retainedImages.availability.cachedAvailability(forPath: temporaryPath), .missing)
     }
@@ -2400,10 +2491,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         let temporaryFile = try writeTemporaryImage()
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path))
         session.appendItem(.user("look", attachments: [attachment]))
-        let reservationID = viewModel.reserveAttachmentsForTurn([attachment], session: session)
+        let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
 
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .deleteFiles)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: temporaryFile.path))
         XCTAssertEqual(session.items.last { $0.kind == .user }?.attachments, [attachment])
@@ -2418,10 +2509,10 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
         session.testInstallPersistentSessionBinding(sessionID: UUID())
         let temporaryFile = try writeTemporaryImage()
         let attachment = AgentFileAttachment(source: .localFile(path: temporaryFile.path))
-        let reservationID = viewModel.reserveAttachmentsForTurn([attachment], session: session)
+        let reservationID = viewModel.attachmentRuntime.reserveAttachmentsForTurn([attachment], session: session)
 
-        viewModel.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .restoreToPending)
-        await viewModel.waitForAttachmentRetention()
+        viewModel.attachmentRuntime.finalizeAttachmentsForTurn(for: session, reservationID: reservationID, disposition: .restoreToPending)
+        await viewModel.attachmentRuntime.waitForRetention()
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: temporaryFile.path))
         XCTAssertEqual(session.pendingFileAttachments, [attachment])
@@ -2644,7 +2735,7 @@ final class AgentImageAttachmentRetentionTests: XCTestCase {
                 XCTAssertEqual(Set(session.pendingFileAttachments.map(\.fileName)), Set(sources.map(\.lastPathComponent)))
                 XCTAssertEqual(session.pendingFileAttachments.count, sources.count)
                 XCTAssertTrue(session.items.contains { $0.kind == .error && $0.text.contains("NotAFile") })
-                let message = viewModel.renderProviderMessage(text: "Inspect these files", attachments: session.pendingFileAttachments, agent: agent)
+                let message = AgentSessionProviderInputRuntime.renderProviderMessage(text: "Inspect these files", attachments: session.pendingFileAttachments, agent: agent)
                 for attachment in session.pendingFileAttachments {
                     guard case let .localFile(path) = attachment.source else { return XCTFail("Expected owned local file") }
                     XCTAssertTrue(message.contains(path), "Non-images must reach the provider as file references, not be silently discarded")

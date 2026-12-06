@@ -368,6 +368,7 @@ struct AgentComposerProps: Equatable {
 
     var computerUse: AgentComputerUseComposerProps = .hidden
     var imageAttachmentNotice: AgentImageAttachmentNoticeProps?
+    var submitDisabledReason: String?
     let currentTabID: UUID?
     let submitTarget: AgentComposerSubmitTarget?
     let attachments: AgentAttachmentStripSnapshot
@@ -401,6 +402,7 @@ struct AgentComposerProps: Equatable {
     let stagedSlashCommand: AgentStagedSlashCommandProps?
     let draftRestorationEvent: AgentDraftRestorationProps?
     let fileTagLookupContextIdentity: AgentWorkspaceLookupContextIdentity
+    var draftText: String?
 
     func backgroundStopTarget(inputText: String) -> OracleBackgroundCancelTarget? {
         guard cancelTarget == nil, !isRoutingFreshTask,

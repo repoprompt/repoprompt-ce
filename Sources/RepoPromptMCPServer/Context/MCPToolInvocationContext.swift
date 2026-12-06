@@ -67,19 +67,23 @@ package struct MCPToolDispatchAuthorization: Sendable {
     package let lifecycleGeneration: UInt64
     package let windowIdentity: MCPWindowToolDispatchIdentity?
     package var policyAdmissionToken: MCPToolPolicyAdmissionToken?
+    /// Originating resource registration for exact cleanup; never writer or command authority.
+    package let runRoutingRegistrationID: UUID?
 
     package init(
         connectionID: UUID,
         connectionIdentity: ObjectIdentifier,
         lifecycleGeneration: UInt64,
         windowIdentity: MCPWindowToolDispatchIdentity?,
-        policyAdmissionToken: MCPToolPolicyAdmissionToken? = nil
+        policyAdmissionToken: MCPToolPolicyAdmissionToken? = nil,
+        runRoutingRegistrationID: UUID? = nil
     ) {
         self.connectionID = connectionID
         self.connectionIdentity = connectionIdentity
         self.lifecycleGeneration = lifecycleGeneration
         self.windowIdentity = windowIdentity
         self.policyAdmissionToken = policyAdmissionToken
+        self.runRoutingRegistrationID = runRoutingRegistrationID
     }
 }
 
@@ -199,7 +203,21 @@ package enum MCPInvocationContextBridge {
         currentTaskLocal.get()
     }
 
-    @TaskLocal package static var diagnosticSink: (@Sendable (MCPInvocationContextFailure) -> Void)?
+    #if DEBUG
+        package static let diagnosticSinkTaskLocal = BoxedTaskLocal<(@Sendable (MCPInvocationContextFailure) -> Void)?>(nil)
+    #endif
+
+    /// Invocation-context diagnostics are only reported in debug builds.
+    package static func withDiagnosticSink<T>(
+        _ sink: @escaping @Sendable (MCPInvocationContextFailure) -> Void,
+        operation: () async throws -> T
+    ) async rethrows -> T {
+        #if DEBUG
+            try await diagnosticSinkTaskLocal.withValue(sink, operation: operation)
+        #else
+            try await operation()
+        #endif
+    }
 
     package static func require(
         toolName: String,
@@ -242,7 +260,7 @@ package enum MCPInvocationContextBridge {
         fallback: @Sendable (MCPInvocationContextFailure) -> Void
     ) -> MCPInvocationContextFailure {
         #if DEBUG
-            if let diagnosticSink {
+            if let diagnosticSink = diagnosticSinkTaskLocal.get() {
                 diagnosticSink(failure)
             } else {
                 fallback(failure)

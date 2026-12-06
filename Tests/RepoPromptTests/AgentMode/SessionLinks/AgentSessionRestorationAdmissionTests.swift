@@ -42,6 +42,60 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(reopened.providerRequests.events.isEmpty, "Opening an empty session must not start a provider")
     }
 
+    func testReadOnlySubscriptionSessionsReopenWithoutAnUnsavableMigration() async throws {
+        let pinned = AgentSessionSubscriptionBinding.pinned(
+            profileID: .init(backend: .codex, uuid: UUID()), identityEpoch: UUID()
+        )
+        for unsupportedEnvelope in [false, true] {
+            let root = try makeRoot()
+            let tabID = UUID(), sessionID = UUID()
+            let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+            let saved = AgentSession(
+                id: sessionID, workspaceID: workspace.id, composeTabID: tabID, name: "Read-only history",
+                agentKind: AgentProviderKind.codexExec.rawValue, subscriptionAccountBinding: pinned,
+                autoEditEnabled: false,
+                selfCompactState: .init(latest: .malformedRecovery(at: Date(timeIntervalSince1970: 1)))
+            )
+            var bytes = try JSONEncoder().encode(saved)
+            if unsupportedEnvelope {
+                var document = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+                document["subscriptionAccountBinding"] = ["version": 99, "kind": "detached"]
+                bytes = try JSONSerialization.data(withJSONObject: document)
+            }
+            let url = sessionFile(root: root, sessionID: sessionID)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: url)
+            let fixture = try await makeFixture(root: root, workspace: workspace)
+            fixture.vm.test_setSuppressesAgentSessionPersistence(false)
+
+            let restored = await fixture.vm.ensureSessionReady(tabID: tabID)
+            XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
+            XCTAssertEqual(restored.subscriptionAccountBinding, unsupportedEnvelope ? .unreadable : pinned)
+            XCTAssertEqual(restored.operationAdmissionFailureMessage, AgentSessionSubscriptionBinding.notRunnableMessage)
+            XCTAssertEqual(restored.selfCompactState, saved.selfCompactState)
+            XCTAssertNil(restored.lastUserMessageAt)
+            XCTAssertFalse(restored.hasReconciledPersistedCodexCommandStatus)
+
+            let permissions = fixture.vm.interactionRuntime
+            XCTAssertNil(permissions.setAutoEditEnabled(true, for: restored))
+            permissions.applyApprovalSnapshot(
+                .init(scope: permissions.approvalScope(for: restored), autoEditEnabled: true, pendingReview: nil),
+                to: restored
+            )
+            XCTAssertFalse(restored.autoEditEnabled)
+            let originalTitle = fixture.manager.composeTab(with: tabID)?.name
+            fixture.vm.renameSession(tabID: tabID, to: "Unwritable title")
+            XCTAssertEqual(fixture.manager.composeTab(with: tabID)?.name, originalTitle)
+            XCTAssertFalse(restored.isDirty)
+            XCTAssertNil(restored.saveDebounceTask)
+
+            let removal = await fixture.vm.preflightComposeTabsRemoval([tabID], reason: .close, workspaceID: workspace.id)
+            XCTAssertEqual(removal, .proceed)
+            XCTAssertEqual(try Data(contentsOf: url), bytes)
+            XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+        }
+    }
+
     func testRebindPreparationRejectsReacquiredBoundAndUnboundMembers() async throws {
         for loss in ["none", "boundSuccess", "unboundTarget", "boundTarget", "source"] {
             let fixture = try await makeFixture()
@@ -113,6 +167,49 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: sessionFile(root: fixture.root, sessionID: sourceID)), bytes)
             XCTAssertTrue(fixture.providerRequests.events.isEmpty)
         }
+    }
+
+    func testSupersededVisitCannotCommitRebindAfterWorktreeRelease() async throws {
+        let fixture = try await makeFixture()
+        let sourceTab = await fixture.vm.createAndActivateSessionTab()
+        let targetTab = await fixture.vm.createAndActivateSessionTab()
+        let source = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(sourceTab)])
+        let target = try XCTUnwrap(fixture.vm.sessions[XCTUnwrap(targetTab)])
+        let sourceBinding = try XCTUnwrap(source.persistentSessionBindingIdentity)
+        let targetBinding = try XCTUnwrap(target.persistentSessionBindingIdentity)
+        let registry = WindowStatesManager.makeForTesting(windowSessionFileURL: fixture.root.appendingPathComponent("windows.json"))
+        fixture.vm.preparedSessionRuntimes = registry
+        let intent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
+        let gate = TestReleaseFence(name: "rebind worktree release")
+        fixture.vm.test_afterRebindWorktreeRelease = { await gate.enterAndWait() }
+        let rebind = Task { @MainActor in
+            try await fixture.vm.test_rebindPersistentSession(sourceBinding.sessionID, to: target, visitIntent: intent)
+        }
+        defer {
+            gate.release()
+            fixture.vm.test_afterRebindWorktreeRelease = nil
+        }
+        guard await gate.waitUntilEntered() else { return XCTFail("Rebind never reached the worktree release barrier") }
+        XCTAssertEqual(source.persistentSessionBindingIdentity, sourceBinding)
+        XCTAssertEqual(target.persistentSessionBindingIdentity, targetBinding)
+
+        let newerIntent = try XCTUnwrap(registry.beginRuntimeVisitIntent(sourceBinding.sessionID))
+        XCTAssertNotEqual(newerIntent, intent)
+        gate.release()
+        do {
+            _ = try await rebind.value
+            XCTFail("A superseded visit must leave both bindings intact")
+        } catch {
+            XCTAssertEqual(error as? AgentModeViewModel.PersistentBindingMutationError, .staleTransition)
+        }
+        XCTAssertEqual(source.persistentSessionBindingIdentity, sourceBinding)
+        XCTAssertEqual(target.persistentSessionBindingIdentity, targetBinding)
+        XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: source.tabID), sourceBinding.sessionID)
+        XCTAssertEqual(fixture.manager.activeAgentSessionID(forTabID: target.tabID), targetBinding.sessionID)
+        XCTAssertTrue(source.qualifiedRestorationReadiness.isAuthoritative)
+        XCTAssertFalse(source.bindingTransitionInProgress)
+        XCTAssertFalse(target.bindingTransitionInProgress)
+        XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
     func testHydrationReadCannotSettleAReacquiredSameObjectWriter() async throws {
@@ -534,7 +631,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             XCTAssertNil(source.oversight.overseerActivation, priorState)
             source.runState = .idle
             if priorState == "authoritative" {
-                let save = await fixture.vm.flushSaveRequired(for: source.tabID, workspaceID: workspace.id)
+                let save = await fixture.vm.persistenceRuntime.flushSaveRequired(for: source.tabID, workspaceID: workspace.id)
                 guard case .success = save else { return XCTFail("The unchanged source must remain saveable: \(save)") }
             }
             XCTAssertTrue(fixture.providerRequests.events.isEmpty, priorState)
@@ -665,7 +762,13 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             items: [AgentChatItemPersist(from: recoveredRow)], autoEditEnabled: false
         )
         repaired.composeTabID = tabID
-        _ = try await reopened.writer.saveAgentSession(repaired, for: workspace)
+        do {
+            _ = try await reopened.writer.saveAgentSession(repaired, for: workspace)
+            XCTFail("A normal save must preserve a file whose account binding cannot be read")
+        } catch DecodingError.dataCorrupted {
+            XCTAssertEqual(try Data(contentsOf: payloadURL), malformed)
+        }
+        try JSONEncoder().encode(repaired).write(to: payloadURL, options: .atomic)
         let retry = await reopened.vm.retrySessionRestoration(tabID: tabID)
         XCTAssertTrue(retry)
         XCTAssertTrue(restored.qualifiedRestorationReadiness.isAuthoritative)
@@ -821,11 +924,11 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let autoEdit = failed.session.autoEditEnabled
         try await removeWriteObstruction(fixture, sessionID: failed.sessionID)
 
-        let genericSave = await fixture.vm.flushSaveRequired(for: failed.session.tabID, workspaceID: fixture.workspaceID)
+        let genericSave = await fixture.vm.persistenceRuntime.flushSaveRequired(for: failed.session.tabID, workspaceID: fixture.workspaceID)
         guard case .failure = genericSave else {
             return XCTFail("A ready configured creation still requires its exact owner to save")
         }
-        await fixture.vm.flushSave(for: failed.session.tabID)
+        await fixture.vm.persistenceRuntime.flushSave(for: failed.session.tabID)
         guard case .blocked = fixture.vm.submitUserTurn(text: "Do not dispatch before retry", tabID: failed.session.tabID) else {
             return XCTFail("A failed configured first save must keep submission blocked")
         }
@@ -942,8 +1045,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(fixture.providerRequests.events.isEmpty)
     }
 
-    func testRunStartCommitsItsFreshBindingBeforeDispatchAndRefusesReacquiredAcknowledgement() async throws {
-        for reacquireAfterAcknowledgement in [false, true] {
+    func testRunStartKeepsItsOriginThroughPreparationAndConfiguredAcknowledgement() async throws {
+        for drift in ["none", "republished", "preparationReacquired", "acknowledgementReacquired"] {
+            let reacquireAfterAcknowledgement = drift == "acknowledgementReacquired"
             let fixture = try await makeFixture()
             let tabID = try XCTUnwrap(fixture.prompt.currentComposeTabs.first?.id)
             // Obtain the existing scope through an independently admitted identity, without
@@ -965,6 +1069,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             var acknowledgements = 0
             var dispatches = 0
             var created: AgentSessionCreationHandle?
+            var preparations = 0
+            let originalMembership = try XCTUnwrap(scope.membership(of: session))
+            let originalSaveRequestGeneration = session.saveRequestGeneration
             runtime.test_afterConfiguredCreationAcknowledgement = { handle in
                 acknowledgements += 1
                 XCTAssertTrue(handle.session === session)
@@ -979,7 +1086,31 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 }
             }
             var environment = AgentSessionRunStartRuntime.Environment(
-                currentWorkspaceID: { fixture.workspaceID }, prepareSession: { _ in },
+                currentWorkspaceID: { fixture.workspaceID }, prepareSession: { exact in
+                    preparations += 1
+                    guard preparations == 1 else { return }
+                    XCTAssertTrue(exact === session)
+                    let originalBinding = session.currentRestorationBindingToken
+                    await Task.yield()
+                    if drift == "preparationReacquired" {
+                        let sessions = scope.sessions
+                        var removed = sessions
+                        removed.removeValue(forKey: tabID)
+                        scope.replaceSessions(removed)
+                        scope.replaceSessions(sessions)
+                        XCTAssertFalse(originalMembership.isCurrent)
+                    } else if drift == "republished" {
+                        let sessions = scope.sessions
+                        let sibling = scope.makeSession(tabID: UUID())
+                        var republished = sessions
+                        republished[sibling.tabID] = sibling
+                        scope.replaceSessions(republished)
+                        XCTAssertTrue(originalMembership.isCurrent)
+                        scope.replaceSessions(sessions)
+                        XCTAssertTrue(originalMembership.isCurrent)
+                    }
+                    XCTAssertEqual(session.currentRestorationBindingToken, originalBinding)
+                },
                 availabilityFailure: { _ in nil },
                 bindSession: { exact in
                     let admission = bind(exact)
@@ -1003,6 +1134,18 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 claudeCoordinator: .init(windowID: -1, workspacePathProvider: { _ in nil }),
                 links: fixture.vm.linkExecutionRuntime, environment: environment
             )
+            if drift == "preparationReacquired" {
+                XCTAssertNil(created, "Old preparation must not bind the reacquired blank draft")
+                XCTAssertNil(session.activeAgentSessionID)
+                XCTAssertEqual(preparations, 1)
+                XCTAssertEqual(acknowledgements, 0)
+                XCTAssertEqual(session.saveRequestGeneration, originalSaveRequestGeneration)
+                XCTAssertNil(session.saveDebounceRequestID)
+                XCTAssertEqual(dispatches, 0)
+                XCTAssertFalse(outcome.outcome.didStart)
+                XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+                continue
+            }
             let handle = try XCTUnwrap(created)
             XCTAssertEqual(acknowledgements, 1)
             XCTAssertEqual(dispatches, reacquireAfterAcknowledgement ? 0 : 1)
@@ -1235,7 +1378,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertNotNil(fixture.vm.captureSessionCreationRetry(for: handle.session))
         XCTAssertFalse(FileManager.default.fileExists(atPath: sessionFile(root: fixture.root, sessionID: sessionID).path))
 
-        fixture.vm.scheduleSave(for: handle.session.tabID)
+        fixture.vm.persistenceRuntime.scheduleSave(for: handle.session.tabID)
         XCTAssertEqual(handle.session.saveRequestGeneration, generation, "A generic scheduling request must not invalidate the owned write")
         XCTAssertNil(handle.session.saveDebounceTask)
         fixture.vm.test_afterFreshForegroundSessionCreation = nil
@@ -1346,7 +1489,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
             }
         }
         let saving = Task { @MainActor in
-            await fixture.vm.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
+            await fixture.vm.persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
         }
         addTeardownBlock { @MainActor in
             await fixture.writer.test_setBeforeSessionWriteHook(nil)
@@ -1376,7 +1519,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         session.saveDebounceTask = nil
         retryWrite.release()
         await scheduled?.value
-        let retried = await fixture.vm.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
+        let retried = await fixture.vm.persistenceRuntime.flushSaveRequired(for: tabID, workspaceID: fixture.workspaceID)
         guard case .success = retried else { return XCTFail("The current placement must remain saveable: \(retried)") }
         XCTAssertFalse(session.isDirty)
         XCTAssertEqual(session.currentRestorationBindingToken, binding)
@@ -1562,13 +1705,13 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(session.qualifiedRestorationReadiness.isCreating)
         XCTAssertNil(fixture.vm.captureSessionCreationRetry(for: session))
         let blocker = try XCTUnwrap(session.operationAdmissionFailureMessage)
-        let requiredSave = await fixture.vm.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspaceID)
+        let requiredSave = await fixture.vm.persistenceRuntime.flushSaveRequired(for: session.tabID, workspaceID: fixture.workspaceID)
         guard case let .failure(error) = requiredSave else {
             return XCTFail("Generic required save must reject a preparing creation")
         }
         XCTAssertEqual(error.message, blocker)
         session.isDirty = true
-        await fixture.vm.flushSave(for: session.tabID)
+        await fixture.vm.persistenceRuntime.flushSave(for: session.tabID)
         let submission = fixture.vm.submitUserTurn(text: "Do not dispatch while preparing", tabID: session.tabID)
         guard case let .blocked(message) = submission else {
             return XCTFail("A preparing creation must reject submission before admitting a user row")
@@ -1640,14 +1783,14 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let candidate = try XCTUnwrap(fixture.vm.agentSessionLinkCandidate(
             tabID: session.tabID, sessionID: sessionID, tabName: "Unavailable", isWindowClosing: false
         ), file: file, line: line)
-        XCTAssertTrue(fixture.vm.agentSessionLinkLiveSession(matching: candidate) === session, file: file, line: line)
+        XCTAssertTrue(fixture.vm.linkExecutionRuntime.agentSessionLinkLiveSession(matching: candidate) === session, file: file, line: line)
         let request = AgentSessionLinkSendRequest(
             linkID: UUID(), linkGeneration: 1,
             observerEndpoint: AgentSessionLinkIdentityTestSupport.endpoint(sessionID: UUID(), windowID: 2),
             observerDisplayName: "Observer", message: "Do not append attributed history", workflow: nil
         )
         var authorizationCommits = 0
-        let delivery = await fixture.vm.agentSessionLinkPerformSend(
+        let delivery = await fixture.vm.linkExecutionRuntime.agentSessionLinkPerformSend(
             to: candidate, request: request,
             liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
             commitAuthorization: { authorizationCommits += 1
@@ -1662,7 +1805,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         // a later setting/draft mutation must not make the same unavailable session overwriteable.
         for dirty in [false, true] {
             session.isDirty = dirty
-            let flush = await fixture.vm.flushSaveRequired(for: session.tabID, workspaceID: workspace.id)
+            let flush = await fixture.vm.persistenceRuntime.flushSaveRequired(for: session.tabID, workspaceID: workspace.id)
             guard case let .failure(error) = flush else {
                 return XCTFail("Unavailable restoration must reject required save even when clean", file: file, line: line)
             }

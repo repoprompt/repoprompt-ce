@@ -4,6 +4,12 @@ import RepoPromptDomainRuntime
 /// Provider-only, process-local reservation/acceptance. No transcript row, disk read or wake.
 @MainActor
 final class OracleBackgroundAwareness {
+    private nonisolated static func text(open: Int, ready: Int, groupID: UUID, turnID: UUID) -> String {
+        AgentSessionLinkPromptBudgets.oracleAwarenessText(open: open, ready: ready, groupID: groupID, turnID: turnID)
+    }
+
+    nonisolated static let maximumTextScalars = AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars
+
     struct Context: Equatable {
         let owner: OracleBackgroundInvocationRegistry.Owner
         let runID: UUID
@@ -58,8 +64,7 @@ final class OracleBackgroundAwareness {
             let open = registry.liveInvocations(for: owner)
             if let first = open.last {
                 let ready = open.reduce(0) { $0 + $1.laneOutcomes.values.count(where: { $0 == .completed }) }
-                let remaining = open.count - 1
-                cachedText = "Oracle: \(open.count) open, \(ready) answers ready [g:\(first.reference.groupID.rawValue.uuidString)/t:\(first.reference.turnID.rawValue.uuidString)\(remaining == 0 ? "" : "; +\(remaining)")]"
+                cachedText = Self.text(open: open.count, ready: ready, groupID: first.reference.groupID.rawValue, turnID: first.reference.turnID.rawValue)
             } else { cachedText = nil }
         }
         guard let text = cachedText, inFlight == nil,

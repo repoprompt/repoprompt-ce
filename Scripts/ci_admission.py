@@ -20,6 +20,23 @@ METADATA = Path('.build/modularization/admission.json')
 SHA = re.compile(r'^[0-9a-f]{40}$')
 POSITIVE = re.compile(r'^[1-9][0-9]*$')
 RECOVERY = 'Re-run Build and Static Gates (and dependents), or Re-run all jobs; do not bypass Style.'
+DOCS_ONLY_ROOT_FILES = frozenset({'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'LICENSE', 'NOTICE'})
+DOCS_ONLY_EXTENSIONS = frozenset({'.md', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp'})
+DOCS_ONLY_EXCLUDED_PATHS = frozenset({'docs/architecture/xcode-workspace.md'})
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Fail-closed allowlist for non-executable documentation files."""
+    if not path or '\n' in path or path in DOCS_ONLY_EXCLUDED_PATHS:
+        return False
+    if path in DOCS_ONLY_ROOT_FILES:
+        return True
+    return path.startswith('docs/') and Path(path).suffix.lower() in DOCS_ONLY_EXTENSIONS
+
+
+def is_docs_only_change(event_name: str, changed_paths: list[str]) -> bool:
+    """Only pull requests whose changed paths are exclusively non-executable docs qualify."""
+    return event_name == 'pull_request' and bool(changed_paths) and all(is_docs_only_path(p) for p in changed_paths)
 
 
 class CandidateMismatch(ValueError):
@@ -36,16 +53,71 @@ def git(root: Path, *args: str) -> str:
     return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
 
 
+def changed_paths(root: Path, base: str, head: str) -> list[str]:
+    # Keep both endpoints of renames and preserve path bytes without Git's quoting.
+    paths = subprocess.check_output(
+        ['git', 'diff', '--no-renames', '--name-only', '-z', f'{base}..{head}', '--'],
+        cwd=root,
+    )
+    return [os.fsdecode(path) for path in paths.split(b'\0') if path]
+
+
+def pull_request_base(pull: dict, ref: str) -> str:
+    if not re.fullmatch(r'refs/pull/[0-9]+/merge', ref):
+        raise ValueError('PR admission requires a synthetic merge ref')
+    direct_base = pull['base']
+    stack = pull.get('stack')
+    if stack is None:
+        if direct_base['ref'] != 'main':
+            raise ValueError('PR admission requires the synthetic merge into main')
+        return direct_base['sha']
+
+    trunk = stack.get('base') if isinstance(stack, dict) else None
+    if not isinstance(trunk, dict) or trunk.get('ref') != 'main':
+        raise ValueError('stacked PR admission requires a stack rooted on main')
+    number = pull.get('number')
+    if type(number) is not int or number <= 0 or ref != f'refs/pull/{number}/merge':
+        raise ValueError('stacked PR number does not match the synthetic merge ref')
+    return trunk.get('sha')
+
+
+def verify_stacked_merge(pull: dict, trunk: str, root: Path) -> None:
+    direct_base = pull['base']['sha']
+    topic = pull['head']['sha']
+    parents = git(root, 'show', '-s', '--format=%P', 'HEAD').split()
+    if len(parents) != 2 or parents[1] != topic or not isinstance(direct_base, str) or not SHA.fullmatch(direct_base):
+        raise CandidateMismatch('stacked PR synthetic merge parents do not match its PR event')
+    preview_base = parents[0]
+    if preview_base != direct_base:
+        # GitHub can merge each layer into the previous layer's preview. The
+        # previous preview must name the raw base branch as its second parent.
+        lower_parents = git(root, 'show', '-s', '--format=%P', preview_base).split()
+        if len(lower_parents) != 2 or lower_parents[1] != direct_base:
+            raise CandidateMismatch('stacked PR synthetic merge parents do not match its PR event')
+        cursor = lower_parents[0]
+        while cursor != trunk:
+            lower_parents = git(root, 'show', '-s', '--format=%P', cursor).split()
+            if len(lower_parents) != 2:
+                raise CandidateMismatch('stacked PR synthetic merge chain is not rooted at the pinned main trunk')
+            cursor = lower_parents[0]
+    # A retry cannot add a missing trunk to this immutable candidate.
+    ancestry = subprocess.run(['git', 'merge-base', '--is-ancestor', trunk, direct_base], cwd=root)
+    if ancestry.returncode != 0:
+        raise CandidateMismatch('stacked PR direct parent does not contain the pinned main trunk; update the stack')
+
+
 def candidate(event_name: str, event: dict, sha: str, ref: str,
-              run_id: str, attempt: str, tree: str) -> dict:
+              run_id: str, attempt: str, tree: str, *, fast_path: str = 'none') -> dict:
     if not all(SHA.fullmatch(value) and value != '0' * 40 for value in (sha, tree)):
         raise ValueError('candidate commit/tree must be full nonzero object IDs')
+    if fast_path not in ('none', 'docs-only'):
+        raise ValueError('unknown admission fast_path')
+    if fast_path == 'docs-only' and event_name != 'pull_request':
+        raise ValueError('docs-only fast path is restricted to pull_request events')
     positive(run_id)
     positive(attempt)
     if event_name == 'pull_request':
-        base = event['pull_request']['base']['sha']
-        if event['pull_request']['base']['ref'] != 'main' or not re.fullmatch(r'refs/pull/[0-9]+/merge', ref):
-            raise ValueError('PR admission requires the synthetic merge into main')
+        base = pull_request_base(event['pull_request'], ref)
     elif event_name == 'merge_group':
         group = event['merge_group']
         if (event['action'] != 'checks_requested' or group['base_ref'] != 'refs/heads/main'
@@ -58,12 +130,13 @@ def candidate(event_name: str, event: dict, sha: str, ref: str,
         base = event['before']
     else:
         raise ValueError('unsupported admission event/target')
-    if not SHA.fullmatch(base) or base == '0' * 40:
+    if not isinstance(base, str) or not SHA.fullmatch(base) or base == '0' * 40:
         raise ValueError('admission requires a real base commit; no unbounded scan fallback')
+    timing_policy = 'pr-incremental-or-clean' if event_name == 'pull_request' else 'clean-enforcing'
     return {'schema': 2, 'profile': PROFILE, 'event': event_name, 'head': sha, 'base': base,
             'ref': ref, 'tree': tree, 'run_id': run_id,
-            'timing_policy': 'clean-enforcing', 'root_architecture': ROOT_ARCHITECTURE,
-            'products': 'sentry-privacy'}
+            'timing_policy': timing_policy, 'root_architecture': ROOT_ARCHITECTURE,
+            'products': 'sentry-privacy', 'fast_path': fast_path}
 
 
 def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
@@ -73,9 +146,13 @@ def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
         raise CandidateMismatch('unknown admission profile')
     if context.get('run_id') != run_id or 'attempt' in context:
         raise CandidateMismatch('candidate run identity mismatch')
-    if (context.get('timing_policy') != 'clean-enforcing' or context.get('products') != 'sentry-privacy'
+    expected_timing = 'pr-incremental-or-clean' if context.get('event') == 'pull_request' else 'clean-enforcing'
+    if (context.get('timing_policy') != expected_timing or context.get('products') != 'sentry-privacy'
             or context.get('root_architecture') != ROOT_ARCHITECTURE):
         raise CandidateMismatch('incomplete admission policy or wrong root measurement architecture')
+    fast_path = context.get('fast_path', 'none')
+    if fast_path not in ('none', 'docs-only') or (fast_path == 'docs-only' and context.get('event') != 'pull_request'):
+        raise CandidateMismatch('invalid admission fast_path for event')
     if git(root, 'rev-parse', 'HEAD') != context['head'] or git(root, 'rev-parse', 'HEAD^{tree}') != context['tree']:
         raise CandidateMismatch('admission candidate commit/tree does not match checkout')
 
@@ -190,13 +267,29 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.command == 'prepare':
-            context = candidate(args.event_name, json.loads(args.event_path.read_text()), args.sha,
-                                args.ref, args.run_id, args.attempt, git(args.root, 'rev-parse', 'HEAD^{tree}'))
+            event = json.loads(args.event_path.read_text())
+            context = candidate(args.event_name, event, args.sha, args.ref, args.run_id,
+                                args.attempt, git(args.root, 'rev-parse', 'HEAD^{tree}'))
             verify(context, args.root, args.run_id, args.attempt)
-            # Fail on incomplete history or an unrelated base, rather than scanning a different range.
-            subprocess.run(['git', 'merge-base', '--is-ancestor', context['base'], context['head']],
-                           cwd=args.root, check=True)
-            write_outputs(args.output, {'context': context, 'range': context['base'] + '..' + context['head']})
+            pull = event['pull_request'] if args.event_name == 'pull_request' else None
+            if pull is not None and pull.get('stack') is not None:
+                verify_stacked_merge(pull, context['base'], args.root)
+            else:
+                # Fail on incomplete history or an unrelated base instead of scanning a different range.
+                subprocess.run(['git', 'merge-base', '--is-ancestor', context['base'], context['head']],
+                               cwd=args.root, check=True)
+            docs_only = is_docs_only_change(
+                args.event_name, changed_paths(args.root, context['base'], context['head'])
+            )
+            if docs_only:
+                context = candidate(args.event_name, event, args.sha, args.ref, args.run_id,
+                                    args.attempt, context['tree'], fast_path='docs-only')
+                verify(context, args.root, args.run_id, args.attempt)
+            write_outputs(args.output, {
+                'context': context,
+                'range': context['base'] + '..' + context['head'],
+                'docs_only': 'true' if docs_only else 'false',
+            })
             print(json.dumps(context, sort_keys=True))
         else:
             context = json.loads(args.context)

@@ -5,11 +5,6 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 
-struct OracleToolSettlementCallbacks {
-    let prepared: @MainActor @Sendable (_ groupID: OracleGroupID, _ turnID: OracleTurnID) async -> Void
-    let settled: @MainActor @Sendable (_ result: OracleGroupResult, _ turnID: OracleTurnID, _ reconciliationGuidance: String?) -> Void
-}
-
 struct AppOracleGroupExecutionCallbacks {
     let prepared: @MainActor @Sendable (
         _ groupID: OracleGroupID,
@@ -83,7 +78,7 @@ extension OracleViewModel {
         case let .singleMCPValue(value):
             value
         case let .groupedCompletion(completion, reconciliationGuidance):
-            Self.oracleGroupValue(
+            OracleConversationExecution.oracleGroupValue(
                 completion.result,
                 mode: completion.terminalDocument.turns.last?.input.mode.rawValue ?? "chat",
                 tabContext: tabContext,
@@ -188,6 +183,7 @@ extension OracleViewModel {
             workspaceID: workspaceID,
             requireGroup: freezeGroupLanes
         )
+        try await promptVM.apiSettingsViewModel?.awaitInitialCLIAvailability()
         guard oracleBackgroundHistoryAdmissionIsOpen(workspaceID: workspaceID, groupID: selection.group?.group.id) else { throw OracleGroupClaimError.conflict }
         if let group = selection.group, OracleBackgroundInvocationRegistry.shared.hasLiveGroup(group.group.id) { throw OracleGroupClaimError.conflict }
         let beginsNewConversation: Bool = switch route {
@@ -250,8 +246,8 @@ extension OracleViewModel {
                         throw ChatToolError.invalidParams("Oracle conversation history is unavailable. Restore the chat history or set new_chat=true.")
                     }
                     var session = sessions[index]
-                    guard Self.sessionMatchesOracleOwnerForExplicitContinuation(session, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID) else {
-                        throw ChatToolError.invalidParams(Self.oracleOwnerRefusalMessage(chatID: member.publicChatID, session: session, agentModeSessionID: tabContext?.agentModeSessionID))
+                    guard OracleConversationHistory.sessionMatchesOracleOwnerForExplicitContinuation(session, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID) else {
+                        throw ChatToolError.invalidParams(OracleConversationHistory.oracleOwnerRefusalMessage(chatID: member.publicChatID, session: session, agentModeSessionID: tabContext?.agentModeSessionID))
                     }
                     session.preferredAIModel = member.model.modelID
                     if session.oracleExecutionAuthority == nil { session.selectedChatPresetID = nil }
@@ -517,7 +513,7 @@ extension OracleViewModel {
                 let baseName = ChatSession.validatedName(args["chat_name"]?.stringValue ?? "New Chat")
                 let sessionIDs = roster.orderedModels.map { _ in UUID() }
                 let members = try roster.orderedModels.enumerated().map { index, model in
-                    let sessionName = Self.oracleProjectionName(base: baseName, laneIndex: index)
+                    let sessionName = OracleConversationExecution.oracleProjectionName(base: baseName, laneIndex: index)
                     return try OracleGroupMember(
                         laneID: OracleLaneID(index: index),
                         memberID: OracleMemberID(rawValue: sessionIDs[index]),
@@ -631,7 +627,7 @@ extension OracleViewModel {
         startExecution: ResolvedOracleExecution?
     ) async throws {
         for member in group.members {
-            let expectedName = Self.oracleProjectionName(base: group.name, laneIndex: member.laneID.index)
+            let expectedName = OracleConversationExecution.oracleProjectionName(base: group.name, laneIndex: member.laneID.index)
             if let index = try validatedOracleProjectionIndex(
                 member: member,
                 group: group,
@@ -1011,14 +1007,6 @@ extension OracleViewModel {
         try OracleConversationOwner.appTab(workspaceID: workspaceID, tabID: tabID)
     }
 
-    static func oracleProjectionName(base: String, laneIndex: Int) -> String {
-        laneIndex == 0 ? base : "\(base) · \(oracleLabel(laneIndex: laneIndex))"
-    }
-
-    static func oracleLabel(laneIndex: Int) -> String {
-        OracleRosterContract.displayLabel(laneIndex: laneIndex)
-    }
-
     @MainActor
     func oracleGroupCopyPayload(containing session: ChatSession) async throws -> OracleLaneMarkdownPayload {
         guard let rawGroupID = session.oracleGroupID,
@@ -1037,54 +1025,25 @@ extension OracleViewModel {
     }
 
     static func backgroundOracleContext(_ context: OracleSendTabContext) -> OracleSendTabContext {
-        OracleSendTabContext(
-            tabID: context.tabID,
-            workspaceID: context.workspaceID,
-            origin: context.origin,
-            agentModeSessionID: context.agentModeSessionID,
-            agentModeRunID: context.agentModeRunID,
-            activationPolicy: .background,
-            packaging: context.packaging,
-            attachments: context.attachments
-        )
-    }
-
-    static func oracleGroupValue(
-        _ result: OracleGroupResult,
-        mode: String,
-        tabContext: OracleSendTabContext?,
-        reconciliationGuidance: String? = nil
-    ) -> [String: Value] {
-        var object = ContextBuilderOracleGroupReply(
-            result: result, reconciliationGuidance: reconciliationGuidance
-        ).toMCPFields()
-        object.merge([
-            "chat_id": .string(result.primary.chatID),
-            "mode": .string(mode),
-            "response": result.primary.response.map(Value.string) ?? .null,
-            "backend": .string("app")
-        ]) { _, new in new }
-        if let tabID = tabContext?.tabID { object["context_id"] = .string(tabID.uuidString) }
-        if let sessionID = tabContext?.agentModeSessionID {
-            object["agent_session_id"] = .string(sessionID.uuidString)
-        }
-        if let runID = tabContext?.agentModeRunID {
-            object["agent_run_id"] = .string(runID.uuidString)
-        }
-        return object
+        var background = context
+        background.activationPolicy = .background
+        return background
     }
 
     @MainActor
     func deleteOracleGroupIfNeeded(containing session: ChatSession) async throws -> Bool {
         guard let rawGroupID = session.oracleGroupID else { return false }
+        let workspace = session.workspaceID.flatMap(workspaceManager.workspace(withID:))
         let invalidateDeletedSnapshot = captureChatSessionCatalogDeletionFence(for: session.workspaceID, sessionID: session.id)
         guard let tabID = session.composeTabID,
               let owner = try? Self.oracleGroupOwner(workspaceID: session.workspaceID, tabID: tabID)
         else {
             throw ChatToolError.internalError("Oracle group projection is missing its tab owner.")
         }
-        guard oracleHistoryDeletingGroups.insert(OracleGroupID(rawValue: rawGroupID)).inserted else { throw OracleGroupClaimError.conflict }
-        defer { oracleHistoryDeletingGroups.remove(OracleGroupID(rawValue: rawGroupID)) }
+        let admission = OracleHistoryAdmission.shared
+        guard admission.close(.group(session.workspaceID, rawGroupID), workspace: workspace) else { throw OracleGroupClaimError.conflict }
+        defer { admission.reopen(.group(session.workspaceID, rawGroupID)) }
+        await admission.drainGroups(workspaceID: session.workspaceID, groupID: rawGroupID)
         let store = AppDomainRuntimeComposition.shared.oracleConversationStore
         guard var group = try await store.load(
             groupID: OracleGroupID(rawValue: rawGroupID),
@@ -1092,6 +1051,8 @@ extension OracleViewModel {
         ) else { return false }
         let memberIDs = Set(group.members.map(\.memberID.rawValue))
         guard memberIDs.contains(session.id) else { return false }
+        let memberScopes = memberIDs.map { OracleHistoryAdmission.Scope.session(session.workspaceID, $0) }.filter { admission.close($0, workspace: workspace) }
+        defer { memberScopes.forEach(admission.reopen) }
         await OracleBackgroundInvocationRegistry.shared.drainGroup(group.group.id).value
         guard let latest = try await store.load(groupID: group.group.id, owner: owner), latest.members == group.members else { return false }
         group = latest
@@ -1128,16 +1089,22 @@ extension OracleViewModel {
         }
         let removed = sessions.filter { memberIDs.contains($0.id) }
         var projectionCleanupFailed = false
-        for projection in removed {
-            if invalidateDeletedSnapshot.isCurrent() { clearMCPSessionUIState(for: projection.id) }
-            if let fileURL = projection.fileURL {
-                do {
-                    try await chatData.deleteChatSessionFile(fileURL)
-                } catch {
-                    projectionCleanupFailed = true
+        for member in group.members {
+            let id = member.memberID.rawValue
+            guard invalidateDeletedSnapshot.isCurrent() else { break }
+            do {
+                var projection = removed.first { $0.id == id }
+                if projection?.fileURL == nil, let workspace {
+                    // A host may have committed the file before its presenter received the save.
+                    projection = try await chatData.oracleSession(id: id, workspace: workspace)
                 }
-            }
-            if invalidateDeletedSnapshot.isCurrent() { purgeSessionStorage(projection.id) }
+                guard invalidateDeletedSnapshot.isCurrent() else { break }
+                if let projection, let fileURL = projection.fileURL {
+                    try Self.validateOracleProjectionIdentity(projection, member: member, group: group, workspaceID: session.workspaceID, tabID: tabID)
+                    try await chatData.deleteChatSessionFile(fileURL)
+                }
+            } catch { projectionCleanupFailed = true }
+            if invalidateDeletedSnapshot.isCurrent() { purgeSessionStorage(id) }
         }
         guard invalidateDeletedSnapshot.isCurrent() else {
             throw ChatToolError.internalError("The Oracle group was deleted, but projection cleanup stopped because workspace storage changed.")
@@ -1192,7 +1159,7 @@ extension OracleViewModel {
         var projectionSaveFailed = false
         for member in group.members {
             guard let index = sessions.firstIndex(where: { $0.id == member.memberID.rawValue }) else { continue }
-            sessions[index].name = Self.oracleProjectionName(base: normalizedName, laneIndex: member.laneID.index)
+            sessions[index].name = OracleConversationExecution.oracleProjectionName(base: normalizedName, laneIndex: member.laneID.index)
             let projection = sessions[index]
             if projection.id == currentSessionID {
                 let saved = await withCheckedContinuation { continuation in

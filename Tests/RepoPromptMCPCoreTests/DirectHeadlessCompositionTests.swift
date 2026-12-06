@@ -103,7 +103,13 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertTrue(repoRoot.contains("direct headless backend may name any declared root"), repoRoot)
         let inherit = try XCTUnwrap(properties["inherit_worktree"]?.objectValue?["description"]?.stringValue)
         XCTAssertTrue(inherit.contains("complete worktree binding set, secondary roots included"), inherit)
-        XCTAssertTrue(inherit.contains("bindings the target already has are kept"), inherit)
+        for defaultDescription in [
+            "New children of Agent Mode runs inherit their parent's worktree bindings by default",
+            "App-backed starts in an occupied tab preserve that session's bindings by default"
+        ] {
+            XCTAssertTrue(definition.description.contains(defaultDescription), definition.description)
+            XCTAssertTrue(inherit.contains(defaultDescription), inherit)
+        }
         XCTAssertTrue(inherit.contains("suppress parent inheritance"), inherit)
         XCTAssertEqual(properties["inherit_worktree"]?.objectValue?["type"], .string("boolean"))
         XCTAssertEqual(properties["worktree_repo_root"]?.objectValue?["type"], .string("string"))
@@ -278,11 +284,15 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         }
     }
 
-    func testHeadlessAgentManageSchemaAdvertisesListWorkflows() throws {
-        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "agent_manage"))
-        let encoded = try JSONEncoder().encode(definition.inputSchema)
-        let schema = try XCTUnwrap(String(data: encoded, encoding: .utf8))
-        XCTAssertTrue(schema.contains("\"list_workflows\""), schema)
+    func testHeadlessAgentManageAdvertisementPreservesWorkflowDiscoveryAndHidesOwnedCleanup() throws {
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.agentManage))
+        let advertisement = DirectHeadlessToolAdvertisement.project(definition)
+        let properties = try XCTUnwrap(advertisement.inputSchema.objectValue?["properties"]?.objectValue)
+        let operations = try XCTUnwrap(properties["op"]?.objectValue?["enum"]?.arrayValue)
+        XCTAssertTrue(operations.contains(.string("list_workflows")))
+        XCTAssertFalse(operations.contains(.string("cleanup_subagents")))
+        XCTAssertNil(properties["action"])
+        XCTAssertFalse(advertisement.description.contains("cleanup_subagents"))
     }
 
     func testHeadlessWorkflowSelectionAppliesCanonicalPromptAndRejectsInvalidReferences() throws {

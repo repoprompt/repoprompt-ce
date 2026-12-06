@@ -103,6 +103,19 @@ package enum AIProviderCompletionOutcome: Equatable {
     case incomplete(reason: String)
 }
 
+/// Native transport proof for a completed Claude `/compact` input, never ordinary usage.
+package struct ClaudeCompactEvidence {
+    package let conversationID: String
+    package let turnID: UUID
+    package let postTokens: Int
+
+    package init(conversationID: String, turnID: UUID, postTokens: Int) {
+        self.conversationID = conversationID
+        self.turnID = turnID
+        self.postTokens = postTokens
+    }
+}
+
 /// Updated `AIStreamResult` to include optional `reasoning`, token counts, and tool metadata.
 package struct AIStreamResult {
     /// Standard type strings for stream results
@@ -111,6 +124,9 @@ package struct AIStreamResult {
     package static let transportActivityType = "transport_activity"
     /// Provider-reported terminal state that preserves partial output without declaring success.
     package static let incompleteType = "message_incomplete"
+    /// Count-only facts about a stream that reached end-of-file without a completion
+    /// marker. Carries no assistant payload and is not a terminal outcome.
+    package static let streamEndDiagnosticsType = "stream_end_diagnostics"
 
     package let type: String // e.g. "content", "message_stop", "tool_call", "tool_result", "final_content", "lifecycle", "transport_activity"
     package let text: String? // normal content (like streaming tokens)
@@ -140,8 +156,13 @@ package struct AIStreamResult {
     /// Stable provider message identifier for content chunks when available.
     /// Used by lightweight aggregators to separate whole-message chunks without affecting token deltas.
     package let contentMessageID: String?
+    /// Native transport proof attached only to an attributed Claude compact boundary.
+    package var nativeCompactInputID: UUID?
+    package let claudeCompactEvidence: ClaudeCompactEvidence?
     /// Optional provider conversation cleanup handle, used for best-effort Oracle cleanup.
     package let cleanupHandle: ProviderConversationCleanupHandle?
+    /// Present only on `streamEndDiagnosticsType` results.
+    package let streamEndDiagnostics: ProviderStreamEndDiagnostics?
 
     package init(
         type: String,
@@ -163,7 +184,9 @@ package struct AIStreamResult {
         modelContextWindow: Int? = nil,
         contextUsedTokens: Int? = nil,
         contentMessageID: String? = nil,
-        cleanupHandle: ProviderConversationCleanupHandle? = nil
+        claudeCompactEvidence: ClaudeCompactEvidence? = nil,
+        cleanupHandle: ProviderConversationCleanupHandle? = nil,
+        streamEndDiagnostics: ProviderStreamEndDiagnostics? = nil
     ) {
         self.type = type
         self.text = text
@@ -184,7 +207,13 @@ package struct AIStreamResult {
         self.modelContextWindow = modelContextWindow
         self.contextUsedTokens = contextUsedTokens
         self.contentMessageID = contentMessageID
+        self.claudeCompactEvidence = claudeCompactEvidence
         self.cleanupHandle = cleanupHandle
+        self.streamEndDiagnostics = streamEndDiagnostics
+    }
+
+    package static func streamEnd(_ diagnostics: ProviderStreamEndDiagnostics) -> AIStreamResult {
+        AIStreamResult(type: streamEndDiagnosticsType, text: nil, streamEndDiagnostics: diagnostics)
     }
 }
 
@@ -241,6 +270,8 @@ public struct ChatStreamOutput: Sendable {
     public let terminalOutcome: ChatStreamTerminalOutcome?
     public let cleanupHandle: ProviderConversationCleanupHandle?
     public let isTransportActivity: Bool
+    /// How a stream without a completion marker ended; never set alongside content.
+    public let streamEndDiagnostics: ProviderStreamEndDiagnostics?
 
     public var isFinal: Bool {
         terminalOutcome == .completed
@@ -252,7 +283,8 @@ public struct ChatStreamOutput: Sendable {
         tokens: ChatTokenInfo,
         terminalOutcome: ChatStreamTerminalOutcome? = nil,
         cleanupHandle: ProviderConversationCleanupHandle? = nil,
-        isTransportActivity: Bool = false
+        isTransportActivity: Bool = false,
+        streamEndDiagnostics: ProviderStreamEndDiagnostics? = nil
     ) {
         self.text = text
         self.reasoning = reasoning
@@ -260,5 +292,6 @@ public struct ChatStreamOutput: Sendable {
         self.terminalOutcome = terminalOutcome
         self.cleanupHandle = cleanupHandle
         self.isTransportActivity = isTransportActivity
+        self.streamEndDiagnostics = streamEndDiagnostics
     }
 }

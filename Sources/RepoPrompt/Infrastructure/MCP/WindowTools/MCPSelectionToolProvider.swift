@@ -168,12 +168,9 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let op = (args["op"]?.stringValue ?? "get").lowercased()
         let rawPaths = args["paths"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let parsedInputs = dependencies.selection.parseManageSelectionInputs(rawPaths, args["slices"])
-        let selectionPaths = parsedInputs.paths
-        let sliceInputs = parsedInputs.sliceInputs
-        let sliceParseErrors = parsedInputs.sliceErrors
         let mode = args["mode"]?.stringValue?.lowercased() ?? "full"
-        if await dependencies.context.promptVM.codeMapsGloballyDisabled, mode == "codemap_only" || op == "demote" {
-            throw MCPError.invalidParams(MCPServerViewModel.codeMapsGloballyDisabledMCPMessage)
+        if try await (dependencies.context.requirePromptVM()).codeMapsGloballyDisabled, mode == "codemap_only" || op == "demote" {
+            throw MCPError.invalidParams(MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage)
         }
         try Task.checkCancellation()
         let view = (args["view"]?.stringValue ?? "summary").lowercased()
@@ -197,7 +194,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let lookupRootScope = lookupContext.rootScope
         if op != "get" {
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionIngressWait)
-            _ = await dependencies.context.promptVM.workspaceFileContextStore.awaitAppliedIngress(rootScope: lookupRootScope)
+            _ = try await (dependencies.context.requirePromptVM()).workspaceFileContextStore.awaitAppliedIngress(rootScope: lookupRootScope)
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionIngressWait, transition: .completed)
         }
         try Task.checkCancellation()
@@ -246,16 +243,17 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
                 fence: nil
             )
         }
-        let physicalParsedInputs = MCPServerViewModel.ManageSelectionInputs(
-            paths: lookupContext.translateInputPaths(artifactResolution.ordinaryPaths),
-            sliceInputs: lookupContext.translateSliceInputs(artifactResolution.ordinarySliceInputs),
-            sliceErrors: parsedInputs.sliceErrors,
-            hadExplicitSliceSpec: parsedInputs.hadExplicitSliceSpec
-        )
-        let physicalSelectionPaths = physicalParsedInputs.paths
-        let physicalSliceInputs = physicalParsedInputs.sliceInputs
-        let extraInvalid = sliceParseErrors + artifactResolution.invalidDiagnostics
-
+        let context = resolvedContext.snapshot
+        let vm = try dependencies.context.requirePromptVM()
+        let computed = try await MCPSelectionArguments.applying(
+            op: op, mode: mode, strict: strict, to: context.selection, inputs: parsedInputs, artifacts: artifactResolution,
+            lookup: lookupContext, service: .init(
+                store: vm.workspaceFileContextStore,
+                codemapsGloballyDisabled: vm.codeMapsGloballyDisabled,
+                codemapsGloballyDisabledMessage: MCPSelectionArguments.codeMapsGloballyDisabledMCPMessage
+            )
+        ) { paths, operation in await dependencies.selection.makeSelectionHintError(paths, operation, lookupContext) }
+        let extraInvalid = computed.invalid
         switch op {
         case "get":
             let ctx = resolvedContext.snapshot
@@ -268,42 +266,15 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             try Task.checkCancellation()
             return reply
         case "preview":
-            let context = resolvedContext.snapshot
-            if mode == "codemap_only", !physicalSliceInputs.isEmpty {
-                throw MCPError.invalidParams("mode 'codemap_only' cannot be used with slices")
-            }
-            let buildResult = await dependencies.selection.buildManageSelectionSetSelection(
-                physicalParsedInputs,
-                mode,
-                context.selection,
-                !artifactResolution.artifacts.isEmpty,
-                lookupRootScope
-            )
-            try Task.checkCancellation()
-            let selectionWithArtifacts = dependencies.selection.mutatePreResolvedFullFilePaths(
-                buildResult.selection,
-                artifactResolution.absolutePaths,
-                .add
-            )
-            let previewSelectionFinal = mode == "codemap_only"
-                ? buildResult.selection
-                : selectionWithArtifacts
-            var combinedInvalid = buildResult.invalidPaths
-            for msg in buildResult.codemapUnavailable where !combinedInvalid.contains(msg) {
-                combinedInvalid.append(msg)
-            }
-            for error in extraInvalid where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
             let previewCodeMapOverride: CodeMapUsage? = context.runID != nil ? .auto : nil
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionConstruction, transition: .completed)
             try Task.checkCancellation()
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction)
             let previewReply = try await dependencies.selection.buildSelectionPreviewReply(
-                previewSelectionFinal,
+                computed.selection,
                 includeBlocks,
                 display,
-                combinedInvalid,
+                extraInvalid,
                 view,
                 previewCodeMapOverride,
                 lookupContext,
@@ -318,295 +289,25 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             }
             await MCPToolExecutionHandlerPhaseContext.report(.manageSelectionReplyConstruction, transition: .completed)
             try Task.checkCancellation()
-            if strict {
-                let resolvedPreviewArtifactCount = artifactResolution.artifacts.count { artifact in
-                    previewReply.files?.contains { $0.path == artifact.alias } == true
-                }
-                let resolvedAny = resolvedPreviewArtifactCount > 0
-                    || (previewReply.files?.isEmpty == false)
-                    || (previewReply.fileSlices?.isEmpty == false)
-                if !resolvedAny {
-                    if !artifactResolution.invalidDiagnostics.isEmpty {
-                        throw MCPError.invalidParams(
-                            artifactResolution.invalidDiagnostics.joined(separator: "; ")
-                        )
-                    }
-                    var hintInputs = rawPaths
-                    let slicePaths = physicalSliceInputs.map(\.path)
-                    if hintInputs.isEmpty {
-                        hintInputs = slicePaths
-                    } else {
-                        for candidate in slicePaths where !hintInputs.contains(candidate) {
-                            hintInputs.append(candidate)
-                        }
-                    }
-                    let hint = await dependencies.selection.makeSelectionHintError(hintInputs, "preview", lookupContext)
-                    throw MCPError.invalidParams(hint)
-                }
+            if strict, previewReply.files?.isEmpty != false, previewReply.fileSlices?.isEmpty != false {
+                throw await MCPError.invalidParams(dependencies.selection.makeSelectionHintError(parsedInputs.paths + parsedInputs.sliceInputs.map(\.path), "preview", lookupContext))
             }
             return previewReply
-        case "set":
-            let context = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=set tab=\(context.tabID)")
-            if mode == "codemap_only", !physicalSliceInputs.isEmpty {
-                throw MCPError.invalidParams("mode 'codemap_only' cannot be used with slices")
-            }
-            let setBuildResult = await dependencies.selection.buildManageSelectionSetSelection(
-                physicalParsedInputs,
-                mode,
-                context.selection,
-                !artifactResolution.artifacts.isEmpty,
-                lookupRootScope
-            )
-            try Task.checkCancellation()
-            let currentSelection = dependencies.selection.mutatePreResolvedFullFilePaths(
-                setBuildResult.selection,
-                artifactResolution.absolutePaths,
-                .add
-            )
-            var combinedInvalid = setBuildResult.invalidPaths
-            for error in extraInvalid where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            if !combinedInvalid.isEmpty {
-                throw MCPError.invalidParams("Invalid selection inputs: \(combinedInvalid.joined(separator: ", "))")
-            }
-            for msg in setBuildResult.codemapUnavailable where !combinedInvalid.contains(msg) {
-                combinedInvalid.append(msg)
-            }
-            return try await persistAndReply(
-                resolvedContext: &resolvedContext,
-                metadata: metadata,
-                lookupContext: lookupContext,
-                baseContext: context,
-                selection: currentSelection,
-                includeBlocks: includeBlocks,
-                display: display,
-                extraInvalid: combinedInvalid,
-                view: view,
-                artifactFence: artifactResolution.fence,
-                reviewGitContext: frozenReviewContext
-            )
-        case "add":
-            if parsedInputs.paths.isEmpty, parsedInputs.sliceInputs.isEmpty { throw MCPError.invalidParams("paths or slices required for add") }
-            let context = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=add mode=\(mode) paths=\(selectionPaths.count) slices=\(sliceInputs.count) tab=\(context.tabID)")
-            var invalid: [String] = []
-            var resolvedMap: [String: String] = [:]
-            var pathMutated = false
-            var currentSelection = context.selection
-            var codemapUnavailableMsgs: [String] = []
-
-            if mode == "codemap_only", !physicalSliceInputs.isEmpty {
-                throw MCPError.invalidParams("mode 'codemap_only' cannot be used with slices")
-            }
-            if !physicalSelectionPaths.isEmpty {
-                let addResult = await dependencies.selection.addStoredSelectionPaths(currentSelection, physicalSelectionPaths, rawPaths, mode, lookupRootScope)
-                try Task.checkCancellation()
-                currentSelection = addResult.selection
-                invalid.append(contentsOf: addResult.invalidPaths)
-                codemapUnavailableMsgs.append(contentsOf: addResult.codemapUnavailable)
-                for (key, value) in addResult.resolvedMap where resolvedMap[key] == nil {
-                    resolvedMap[key] = value
-                }
-                pathMutated = addResult.mutated
-            }
-            if mode != "codemap_only" {
-                var sliceResolved = false
-                var sliceMutated = false
-                var sliceInvalid = false
-                if !physicalSliceInputs.isEmpty {
-                    let sliceResult = await dependencies.selection.computeSelectionSlicesVirtual(currentSelection, physicalSliceInputs, .add, lookupRootScope)
-                    try Task.checkCancellation()
-                    currentSelection = sliceResult.selection
-                    invalid.append(contentsOf: sliceResult.result.invalidPaths)
-                    sliceResolved = !sliceResult.result.resolvedMap.isEmpty
-                    sliceMutated = sliceResult.mutated
-                    sliceInvalid = !sliceResult.result.invalidPaths.isEmpty
-                } else if parsedInputs.hadExplicitSliceSpec && strict {
-                    let detail = sliceParseErrors.isEmpty ? "No valid slices parsed from provided specification" : sliceParseErrors.joined(separator: "; ")
-                    throw MCPError.invalidParams(detail)
-                }
-                let resolvedAnything = pathMutated || !resolvedMap.isEmpty || sliceResolved || sliceMutated
-                    || artifactResolution.resolvedCount > 0
-                if strict, !resolvedAnything {
-                    if !artifactResolution.invalidDiagnostics.isEmpty {
-                        throw MCPError.invalidParams(
-                            artifactResolution.invalidDiagnostics.joined(separator: "; ")
-                        )
-                    }
-                    if !selectionPaths.isEmpty {
-                        let hint = await dependencies.selection.makeSelectionHintError(rawPaths, "add", lookupContext)
-                        throw MCPError.invalidParams(hint)
-                    } else if !sliceInvalid {
-                        throw MCPError.invalidParams("Provided slices did not match any files")
-                    }
-                }
-            } else if strict, !pathMutated, resolvedMap.isEmpty,
-                      artifactResolution.resolvedCount == 0
-            {
-                if !artifactResolution.invalidDiagnostics.isEmpty {
-                    throw MCPError.invalidParams(
-                        artifactResolution.invalidDiagnostics.joined(separator: "; ")
-                    )
-                }
-                let hint = await dependencies.selection.makeSelectionHintError(rawPaths, "add", lookupContext)
-                throw MCPError.invalidParams(hint)
-            }
-            currentSelection = dependencies.selection.mutatePreResolvedFullFilePaths(
-                currentSelection,
-                artifactResolution.absolutePaths,
-                .add
-            )
-            var combinedInvalid = invalid
-            for error in extraInvalid where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            for error in sliceParseErrors where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            for msg in codemapUnavailableMsgs where !combinedInvalid.contains(msg) {
-                combinedInvalid.append(msg)
-            }
-            return try await persistAndReply(
-                resolvedContext: &resolvedContext,
-                metadata: metadata,
-                lookupContext: lookupContext,
-                baseContext: context,
-                selection: currentSelection,
-                includeBlocks: includeBlocks,
-                display: display,
-                extraInvalid: combinedInvalid,
-                view: view,
-                artifactFence: artifactResolution.fence,
-                reviewGitContext: frozenReviewContext
-            )
-        case "remove":
-            if parsedInputs.paths.isEmpty, parsedInputs.sliceInputs.isEmpty { throw MCPError.invalidParams("paths or slices required for remove") }
-            if mode == "codemap_only", !physicalSliceInputs.isEmpty { throw MCPError.invalidParams("mode 'codemap_only' cannot be used with slices") }
-            let context = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=remove mode=\(mode) paths=\(selectionPaths.count) slices=\(sliceInputs.count) tab=\(context.tabID)")
-            var invalid: [String] = []
-            var resolvedMap: [String: String] = [:]
-            var pathMutated = false
-            var currentSelection = context.selection
-            if !physicalSelectionPaths.isEmpty {
-                let result = await dependencies.selection.removeStoredSelectionPaths(currentSelection, physicalSelectionPaths, rawPaths, mode, lookupRootScope)
-                try Task.checkCancellation()
-                currentSelection = result.0
-                invalid.append(contentsOf: result.1)
-                for (key, value) in result.2 where resolvedMap[key] == nil {
-                    resolvedMap[key] = value
-                }
-                pathMutated = result.3
-            }
-            var sliceResolved = false
-            var sliceMutated = false
-            var sliceInvalid = false
-            if !physicalSliceInputs.isEmpty {
-                let sliceResult = await dependencies.selection.computeSelectionSlicesVirtual(currentSelection, physicalSliceInputs, .remove, lookupRootScope)
-                try Task.checkCancellation()
-                currentSelection = sliceResult.selection
-                invalid.append(contentsOf: sliceResult.result.invalidPaths)
-                sliceResolved = !sliceResult.result.resolvedMap.isEmpty
-                sliceMutated = sliceResult.mutated
-                sliceInvalid = !sliceResult.result.invalidPaths.isEmpty
-                if strict, !(pathMutated || !resolvedMap.isEmpty || sliceResolved || sliceMutated), !sliceInvalid {
-                    throw MCPError.invalidParams("Provided slices did not match any files")
-                }
-            } else if parsedInputs.hadExplicitSliceSpec, strict {
-                let detail = sliceParseErrors.isEmpty ? "No valid slices parsed from provided specification" : sliceParseErrors.joined(separator: "; ")
-                throw MCPError.invalidParams(detail)
-            }
-            if strict, !(pathMutated || !resolvedMap.isEmpty || sliceResolved || sliceMutated), !selectionPaths.isEmpty {
-                if artifactResolution.resolvedCount > 0 {
-                    // Exact artifact resolution is successful even when the structural result is a no-op.
-                } else if !artifactResolution.invalidDiagnostics.isEmpty {
-                    throw MCPError.invalidParams(
-                        artifactResolution.invalidDiagnostics.joined(separator: "; ")
-                    )
-                } else {
-                    let hint = await dependencies.selection.makeSelectionHintError(rawPaths, "remove", lookupContext)
-                    throw MCPError.invalidParams(hint)
-                }
-            }
-            currentSelection = dependencies.selection.mutatePreResolvedFullFilePaths(
-                currentSelection,
-                artifactResolution.absolutePaths,
-                .remove
-            )
-            var combinedInvalid = invalid
-            for error in extraInvalid where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            for error in sliceParseErrors where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            return try await persistAndReply(
-                resolvedContext: &resolvedContext,
-                metadata: metadata,
-                lookupContext: lookupContext,
-                baseContext: context,
-                selection: currentSelection,
-                includeBlocks: includeBlocks,
-                display: display,
-                extraInvalid: combinedInvalid,
-                view: view,
-                artifactFence: artifactResolution.fence,
-                reviewGitContext: frozenReviewContext
-            )
-        case "promote":
-            let context = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=promote paths=\(selectionPaths.count) tab=\(context.tabID)")
-            if physicalSelectionPaths.isEmpty { throw MCPError.invalidParams("paths required for promote") }
-            if !physicalSliceInputs.isEmpty { throw MCPError.invalidParams("promote does not support slices") }
-            let promoteResult = await dependencies.selection.promoteStoredSelectionPaths(context.selection, physicalSelectionPaths, rawPaths, strict, lookupRootScope)
-            try Task.checkCancellation()
-            var combinedInvalid = promoteResult.invalidPaths
-            for error in extraInvalid where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            if promoteResult.validCandidateCount == 0 {
-                let hint = combinedInvalid.isEmpty
-                    ? await dependencies.selection.makeSelectionHintError(rawPaths, "promote", lookupContext)
-                    : ""
-                throw Self.invalidOnlySelectionError(invalidPaths: combinedInvalid, fallback: hint)
-            }
-            return try await persistAndReply(resolvedContext: &resolvedContext, metadata: metadata, lookupContext: lookupContext, baseContext: context, selection: promoteResult.selection, includeBlocks: includeBlocks, display: display, extraInvalid: combinedInvalid, view: view, mutated: promoteResult.mutated)
-        case "demote":
-            let context = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=demote paths=\(selectionPaths.count) tab=\(context.tabID)")
-            if physicalSelectionPaths.isEmpty { throw MCPError.invalidParams("paths required for demote") }
-            if !physicalSliceInputs.isEmpty { throw MCPError.invalidParams("demote does not support slices") }
-            let demoteResult = await dependencies.selection.demoteStoredSelectionPaths(context.selection, physicalSelectionPaths, rawPaths, strict, lookupRootScope)
-            try Task.checkCancellation()
-            var combinedInvalid = demoteResult.invalidPaths
-            for error in extraInvalid where !combinedInvalid.contains(error) {
-                combinedInvalid.append(error)
-            }
-            for msg in demoteResult.codemapUnavailable where !combinedInvalid.contains(msg) {
-                combinedInvalid.append(msg)
-            }
-            if demoteResult.validCandidateCount == 0 {
-                let hint = combinedInvalid.isEmpty
-                    ? await dependencies.selection.makeSelectionHintError(rawPaths, "demote", lookupContext)
-                    : ""
-                throw Self.invalidOnlySelectionError(invalidPaths: combinedInvalid, fallback: hint)
-            }
-            return try await persistAndReply(resolvedContext: &resolvedContext, metadata: metadata, lookupContext: lookupContext, baseContext: context, selection: demoteResult.selection, includeBlocks: includeBlocks, display: display, extraInvalid: combinedInvalid, view: view, mutated: demoteResult.mutated)
-        case "clear":
-            let baseContext = resolvedContext.snapshot
-            selectionLog("[Virtual] manage_selection op=clear mode=\(mode) tab=\(baseContext.tabID)")
-            let clearedSelection = mode == "codemap_only"
-                ? StoredSelection(
-                    selectedPaths: baseContext.selection.selectedPaths,
-                    slices: baseContext.selection.slices,
-                    codemapAutoEnabled: false
-                )
-                : StoredSelection()
-            return try await persistAndReply(resolvedContext: &resolvedContext, metadata: metadata, lookupContext: lookupContext, baseContext: baseContext, selection: clearedSelection, includeBlocks: includeBlocks, display: display, extraInvalid: extraInvalid, view: view)
         default:
-            throw MCPError.invalidParams("Unsupported op '\(op)' for manage_selection when tab context is active")
+            return try await persistAndReply(
+                resolvedContext: &resolvedContext,
+                metadata: metadata,
+                lookupContext: lookupContext,
+                baseContext: context,
+                selection: computed.selection,
+                includeBlocks: includeBlocks,
+                display: display,
+                extraInvalid: extraInvalid,
+                view: view,
+                mutated: !["promote", "demote"].contains(op) || computed.selection != context.selection,
+                artifactFence: artifactResolution.fence,
+                reviewGitContext: frozenReviewContext
+            )
         }
     }
 

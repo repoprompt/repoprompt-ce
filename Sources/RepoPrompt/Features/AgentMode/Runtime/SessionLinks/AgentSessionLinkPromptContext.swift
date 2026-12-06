@@ -112,112 +112,6 @@ struct AgentSessionLinkPromptInventory: Hashable {
     }
 }
 
-// MARK: - Logical dispatch identity
-
-/// Identifies one **logical** outbound dispatch, not one physical send attempt.
-///
-/// Transport retries of the same logical dispatch reuse the same ID, which is what makes a
-/// revision-stable retry reuse its already-rendered fragment instead of racing a membership change
-/// mid-retry. Each provider family builds its ID from the most stable identifier it owns for a
-/// single user-visible turn: a queue entry ID where one exists, otherwise the run/attempt identity.
-struct AgentSessionLinkPromptDispatchID: Hashable, CustomStringConvertible {
-    let rawValue: String
-
-    init(rawValue: String) {
-        self.rawValue = rawValue
-    }
-
-    private init(_ family: String, _ identifier: String) {
-        rawValue = "\(family):\(identifier)"
-    }
-
-    var description: String {
-        rawValue
-    }
-
-    // MARK: Codex
-
-    /// One call of `sendCodexNativeMessage`, stable across its internal auth-retry attempts.
-    static func codexNativeSend(_ id: UUID) -> Self {
-        .init("codex.send", id.uuidString)
-    }
-
-    /// One queued Codex fallback entry, stable across queue draining and redispatch.
-    static func codexFallback(queueID: UUID) -> Self {
-        .init("codex.fallback", queueID.uuidString)
-    }
-
-    // MARK: Claude-compatible
-
-    /// One call of `sendClaudeNativeMessage`, stable across its bounded controller-retry loop.
-    static func claudeNativeSend(_ id: UUID) -> Self {
-        .init("claude.native", id.uuidString)
-    }
-
-    // MARK: Headless (Claude headless and generic providers)
-
-    static func headlessRun(runID: UUID) -> Self {
-        .init("headless.run", runID.uuidString)
-    }
-
-    // MARK: ACP
-
-    static func acpPromptTurn(runAttemptID: UUID) -> Self {
-        .init("acp.prompt", runAttemptID.uuidString)
-    }
-
-    static func acpActiveSteering(runAttemptID: UUID) -> Self {
-        .init("acp.steer", runAttemptID.uuidString)
-    }
-
-    // MARK: Waiting-instruction continuation
-
-    static func waitingContinuation(waitID: UUID) -> Self {
-        .init("waiting.continuation", waitID.uuidString)
-    }
-
-    // MARK: Auto-wake
-
-    private static let autoWakeFamily = "lane.autowake"
-
-    /// One logical auto-wake follow-up, stable across every internal transport retry of that wake.
-    ///
-    /// Keyed by the wake ID rather than by the provider attempt it ends up using, because the wake is
-    /// decided before the route is: an idle observer starts a follow-up run, a waiting one resumes a
-    /// continuation, and both are the *same* logical dispatch that must never be delivered twice. It
-    /// is substituted for the provider's own dispatch ID at the single claim seam, so every provider
-    /// family produces a claim carrying this identity without knowing what a lane update is.
-    static func autoWake(wakeID: UUID) -> Self {
-        .init(autoWakeFamily, wakeID.uuidString)
-    }
-
-    /// Whether this value claims the reserved Auto-wake family, **regardless of whether it parses**.
-    ///
-    /// Derived from the raw prefix and stores nothing. Every consumer that would otherwise treat an
-    /// unparseable ID as an ordinary provider dispatch has to consult this first: a constructor and
-    /// parser that ever disagree would otherwise turn a lane update into an unfenced ordinary call,
-    /// which is exactly the fail-open the physical-dispatch fence exists to prevent.
-    var isAutoWakeFamily: Bool {
-        rawValue.hasPrefix("\(Self.autoWakeFamily):")
-    }
-
-    /// The wake this dispatch names, or `nil` for any ordinary dispatch **and** for a malformed value
-    /// in the reserved Auto-wake family. Pair it with `isAutoWakeFamily` to tell those two apart.
-    ///
-    /// This is what lets acceptance be decided from the *claim* rather than from whatever the session
-    /// happens to hold at the moment the provider signals: a claim minted for wake A can never be
-    /// mistaken for wake B, even if the attempt was replaced in between.
-    ///
-    /// The suffix is exactly one canonical UUID. The historical `<UUID>:<epoch>` form is deliberately
-    /// **not** accepted: it names a fence that no longer exists, and silently tolerating it would let
-    /// a stale identity satisfy a current physical-dispatch check.
-    var autoWakeID: UUID? {
-        let prefix = "\(Self.autoWakeFamily):"
-        guard rawValue.hasPrefix(prefix) else { return nil }
-        return UUID(uuidString: String(rawValue.dropFirst(prefix.count)))
-    }
-}
-
 // MARK: - Claim epoch
 
 /// Opaque, never-reused identifier for one epoch of one observer's claim state.
@@ -677,6 +571,12 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         /// immutable — by acceptance time a rename, unlink, or rebind could rewrite what any live
         /// lookup would say the turn had delivered.
         let displayAttribution: AgentLaneUpdateDisplayAttribution?
+        var deliveredAttentionLinks: [DeliveredAttentionLink] = []
+    }
+
+    struct DeliveredAttentionLink: Hashable {
+        let reference: DomainAgentSessionLinkReference
+        let targetSessionID: UUID
     }
 
     let observerSessionID: UUID
@@ -1285,7 +1185,10 @@ final class AgentSessionLinkOutboundPromptClaimStore {
                     renderedEntries: renderedPassive.entries,
                     includesUnattributedOverflow: renderedPassive.includesUnattributedOverflow,
                     locationLabelsByReference: locationLabelsByReference
-                )
+                ),
+                deliveredAttentionLinks: renderedPassive.attentionRequests.map {
+                    .init(reference: $0.reference, targetSessionID: $0.targetSessionID)
+                }
             )
         }
 
@@ -1760,35 +1663,4 @@ enum AgentSessionLinkPromptComposer {
         }
         return "\(providerText)\n\n\(trimmedFragment)"
     }
-}
-
-extension AgentSessionLinkPassiveStatusNotices {
-    struct LocalInputRange: Hashable {
-        let queueEpoch: UUID
-        let reference: DomainAgentSessionLinkReference
-        let target: DomainAgentSessionLinkEndpointIdentity
-        let indexEpoch: UUID
-        let capturedFrontier: UInt64
-        let throughOrdinal: UInt64
-    }
-
-    struct LocalInputOffer: Hashable {
-        let range: LocalInputRange
-        let totalCount: UInt64
-        /// Settlement order, oldest first; at most the newest four nonempty records.
-        let candidates: [AgentSessionLinkRetainedLocalInputIndex.Record]
-    }
-}
-
-struct AgentSessionLinkLocalInputDecoration: Hashable {
-    struct Requirement: Hashable {
-        let offer: AgentSessionLinkPassiveStatusNotices.LocalInputOffer
-        /// Only physically rendered records need content proof; omissions still require exact Read.
-        let renderedRecords: [AgentSessionLinkRetainedLocalInputIndex.Record]
-    }
-
-    let fragment: String
-    /// Row markup only; the separately bounded guidance line is not charged here.
-    let markupDeltaBytes: Int
-    let requirements: [Requirement]
 }

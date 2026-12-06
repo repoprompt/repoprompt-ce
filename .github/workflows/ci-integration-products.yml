@@ -3,6 +3,7 @@ name: Secret-free Integration Checks
 # Sentry build/privacy is an integration obligation. Universal packaging and
 # older-runtime artifact checks belong to the release workflows, not every PR.
 on:
+  workflow_dispatch:
   workflow_call:
     outputs:
       failure:
@@ -36,7 +37,39 @@ jobs:
 
       - name: Verify immutable candidate
         id: verify-immutable-candidate
+        if: github.event_name != 'workflow_dispatch'
         run: python3 Scripts/ci_admission.py verify --context "$ADMISSION_CONTEXT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Identify SwiftPM support cache compatibility
+        id: support-toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$(python3 Scripts/ci_release_cache.py --sentry 0)"
+          [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Identify Sentry build cache compatibility
+        id: sentry-toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          key="$(python3 Scripts/ci_release_cache.py --sentry 1)"
+          [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      # Restore only git mirrors/checkouts seeded on main, never compiled products
+      # or gate metadata: this lane compiles the declared checkout with Sentry enabled.
+      - name: Restore SwiftPM dependency repositories
+        id: sentry-repositories-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .build/checkouts
+            .build/repositories
+            Packages/RepoPromptAgentProviders/.build/checkouts
+            Packages/RepoPromptAgentProviders/.build/repositories
+          key: support-repositories-v1-${{ steps.support-toolchain.outputs.key }}
 
       # Never restore compiled products/gate metadata here: this lane must build
       # the declared checkout with Sentry enabled, not consume a cached success.
@@ -49,25 +82,55 @@ jobs:
             .build/swiftbuild/artifacts
             Packages/RepoPromptAgentProviders/.build/artifacts
             ~/Library/Caches/org.swift.swiftpm/artifacts
-          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v1-${{ hashFiles('Package.resolved', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v2-${{ hashFiles('Package.swift', 'Package.resolved', 'Packages/RepoPromptAgentProviders/Package.swift', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
 
       - name: Resolve Sentry dependencies
         id: resolve-sentry-dependencies
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: python3 Scripts/ci_resolve_packages.py
+        run: python3 Scripts/ci_resolve_packages.py --scratch-path .build/swiftbuild
+
+      # Restore main-seeded compiled intermediates for incremental PR Sentry builds.
+      # Main pushes and merge groups always build Sentry clean and seed fresh cache.
+      - name: Restore main-seeded Sentry build cache (PR only)
+        id: sentry-build-cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v6
+        with:
+          path: .build/swiftbuild/out
+          key: sentry-swiftbuild-v1-${{ steps.sentry-toolchain.outputs.key }}-${{ github.sha }}
+          restore-keys: |
+            sentry-swiftbuild-v1-${{ steps.sentry-toolchain.outputs.key }}-
+
+      - name: Restore SHA-256-verified source timestamps for incremental Sentry build
+        id: restore-sentry-incremental-mtimes
+        if: github.event_name == 'pull_request' && steps.sentry-build-cache.outputs.cache-matched-key != ''
+        run: python3 Scripts/ci_build_cache_mtimes.py restore --input .build/swiftbuild/out/.ci-seed-mtimes.json
 
       - name: Build app with Sentry linked
         id: build-app-with-sentry-linked
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: ./conductor swift-build --product RepoPrompt --full-log
+        run: swift build --build-system swiftbuild --scratch-path .build/swiftbuild --product RepoPrompt
 
       - name: Test serialized Sentry privacy boundary
         id: test-serialized-sentry-privacy-boundary
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: ./conductor test --filter SentryTelemetryPrivacyTests --full-log
+        run: ./conductor test --module RepoPromptSentryTests --full-log
+
+      - name: Record source timestamps for Sentry build cache seed (main only)
+        id: record-sentry-build-cache-mtimes
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 Scripts/ci_build_cache_mtimes.py record --output .build/swiftbuild/out/.ci-seed-mtimes.json
+
+      - name: Save Sentry build cache (main only)
+        id: save-sentry-build-cache-main-only
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: .build/swiftbuild/out
+          key: sentry-swiftbuild-v1-${{ steps.sentry-toolchain.outputs.key }}-${{ github.sha }}
 
       - name: Broadcast failed steps and recovery
         id: diagnostics

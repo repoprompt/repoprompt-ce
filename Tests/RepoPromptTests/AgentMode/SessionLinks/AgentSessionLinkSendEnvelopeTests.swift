@@ -204,7 +204,7 @@ final class AgentSessionLinkSendEnvelopeTests: XCTestCase {
         let payload = AgentSessionLinkMessageEnvelope.providerPayload(
             envelope: envelope,
             workflow: workflow,
-            includeBuiltInSessionCleanupGuidance: true
+            housekeeping: .init()
         )
 
         let templateStart = try XCTUnwrap(payload.range(of: "OVERRIDE-PREFIX"))
@@ -223,7 +223,7 @@ final class AgentSessionLinkSendEnvelopeTests: XCTestCase {
             AgentSessionLinkMessageEnvelope.providerPayload(
                 envelope: envelope,
                 workflow: nil,
-                includeBuiltInSessionCleanupGuidance: true
+                housekeeping: .init()
             ),
             envelope
         )

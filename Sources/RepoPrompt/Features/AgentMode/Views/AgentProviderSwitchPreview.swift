@@ -1,34 +1,118 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
-/// Keep the populated composer as a stable sheet host even when no session/banner exists.
+/// Keep VM observation in the chrome sibling. Unrelated VM publications must not
+/// resubmit the cached composer content, regardless of SwiftUI's equality path.
 struct AgentProviderSwitchPresentation<Content: View>: View {
-    @ObservedObject var viewModel: AgentModeViewModel
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
+    let viewModel: AgentModeViewModel?
     let tabID: UUID?
     let content: Content
+    let bannerGap: CGFloat
     @Binding var bannerHeight: CGFloat
 
     var body: some View {
+        #if DEBUG
+            let _ = perfRecorder.increment("ui.body.providerSwitchPresentation")
+        #endif
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if let tabID, let session = viewModel.sessions[tabID] {
-                    AgentProviderSwitchBanner(viewModel: viewModel, session: session)
-                }
+            if let viewModel {
+                // A tab change can leave the measured height unchanged. Let the
+                // mounted chrome report its height for both visible and empty tabs.
+                AgentProviderSwitchChrome(viewModel: viewModel, tabID: tabID)
+                    .background(GeometryReader { geometry in
+                        Color.clear.onAppear { bannerHeight = geometry.size.height }
+                            .onChange(of: geometry.size.height) { _, height in bannerHeight = height }
+                    })
+                    .zIndex(2)
+            } else {
+                Color.clear.frame(height: 0)
+                    .onAppear { bannerHeight = 0 }
             }
-            .background(GeometryReader { geometry in
-                Color.clear.onAppear { bannerHeight = geometry.size.height }
-                    .onChange(of: geometry.size.height) { _, height in bannerHeight = height }
-            })
-            content
+            if bannerGap > 0 {
+                Color.clear
+                    .frame(height: bannerGap)
+                    .allowsHitTesting(false)
+            }
+            content.zIndex(1)
+        }
+    }
+}
+
+/// The sheet anchor is unconditional even when no session/banner exists. Broad VM
+/// publications may update this leaf, but must not resubmit its composer sibling.
+private struct AgentProviderSwitchChrome: View {
+    @Environment(\.agentModePerfRecorder) private var perfRecorder
+    @ObservedObject var viewModel: AgentModeViewModel
+    let tabID: UUID?
+
+    var body: some View {
+        #if DEBUG
+            let _ = perfRecorder.increment("ui.body.providerSwitchChrome")
+        #endif
+        VStack(spacing: 0) {
+            if let tabID, let session = viewModel.sessions[tabID] {
+                AgentProviderSwitchBanner(viewModel: viewModel, session: session)
+                ClaudeOverflowRecoveryBanner(viewModel: viewModel, session: session)
+                    .id(session.currentRestorationBindingToken)
+            }
         }
         .sheet(isPresented: Binding(
             get: {
                 guard let tabID, let session = viewModel.sessions[tabID],
                       let preview = viewModel.providerSwitchPreview else { return false }
-                return preview.session === session
+                return preview.matches(session)
             },
             set: { if !$0 { viewModel.cancelProviderSwitchPreview() } }
         )) {
             AgentProviderSwitchPreview(viewModel: viewModel)
+        }
+    }
+}
+
+private extension View {
+    func providerSwitchBannerStyle() -> some View {
+        font(.callout)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 24)
+            .padding(.bottom, 8)
+    }
+}
+
+private struct ClaudeOverflowRecoveryBanner: View {
+    let viewModel: AgentModeViewModel
+    @ObservedObject var session: AgentTabSession
+    @State private var preparing = false
+    @State private var refused = false
+
+    var body: some View {
+        if session.pendingHandoff.awaitsLocalClaudeOverflowInput {
+            Text("Fresh Claude conversation prepared. Send a new message to continue; Auto-wake is paused until then.")
+                .providerSwitchBannerStyle()
+        } else if let hold = session.activeClaudeContextAutoWakeHold, session.providerSessionID != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                if session.selfCompactState.active?.claudeOverflowHoldID == hold.id {
+                    Text("Recovering Claude context… Auto-wake is paused.")
+                } else {
+                    Text("Claude rejected the request because of a size limit. Auto-wake is paused.")
+                    Text("Your next message can start a fresh Claude conversation without replaying prior work.")
+                    Button("Continue fresh in this session") {
+                        preparing = true
+                        refused = false
+                        Task { @MainActor in
+                            refused = await !viewModel.continueFreshAfterClaudeOverflow(session, expectedHoldID: hold.id)
+                            preparing = false
+                        }
+                    }
+                    .disabled(preparing || session.runState.isActive || session.selfCompactState.active != nil)
+                    if refused {
+                        Text("Couldn't prepare a fresh conversation. Check that the session is idle and try again.")
+                    }
+                }
+            }
+            .providerSwitchBannerStyle()
         }
     }
 }
@@ -43,30 +127,20 @@ private struct AgentProviderSwitchBanner: View {
                 ProgressView().controlSize(.small)
                 Text("Finishing change…")
             }
-            .font(.callout)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal, 24)
-            .padding(.bottom, 8)
+            .providerSwitchBannerStyle()
         }
         if let outcome = viewModel.providerSwitchBackgroundOutcome,
-           outcome.session === session, outcome.binding == session.currentRestorationBindingToken
+           outcome.matches(session)
         {
             HStack {
                 Text("Change didn't finish. Check this chat before trying again.")
                 Button("OK") { viewModel.providerSwitchBackgroundOutcome = nil }
             }
-            .font(.callout)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal, 24)
-            .padding(.bottom, 8)
+            .providerSwitchBannerStyle()
         }
         if session.pendingHandoff.providerSwitchDelivery != nil {
             VStack(alignment: .leading, spacing: 6) {
-                if AgentModeViewModel.providerSwitchUnconfirmed(session) {
+                if AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session) {
                     Text("Switch not confirmed").font(.headline)
                     Text("\(session.selectedAgent.displayName) may already have the handover.")
                     Text("Your last message may be included in the handover history, and the new provider may act on it.")
@@ -82,12 +156,7 @@ private struct AgentProviderSwitchBanner: View {
                 }
                 .disabled(viewModel.providerSwitchMutation != nil)
             }
-            .font(.callout)
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal, 24)
-            .padding(.bottom, 8)
+            .providerSwitchBannerStyle()
         }
     }
 }
@@ -101,7 +170,7 @@ struct AgentProviderSwitchPreview: View {
     @State private var armedPreviewKey: String?
 
     private func forceKey(_ preview: AgentModeViewModel.ProviderSwitchPreview) -> String {
-        "\(preview.session.tabID.uuidString)|\(preview.destination.rawValue)|\(preview.model)|\(preview.isReview)"
+        "\(preview.tabID.uuidString)|\(preview.destination.rawValue)|\(preview.model)|\(preview.isReview)"
     }
 
     /// View-only copy: never echo transport errors or agent-directed refusal text.

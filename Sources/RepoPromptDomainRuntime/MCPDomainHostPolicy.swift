@@ -37,14 +37,20 @@ package struct MCPDomainCatalogAdvertisementRequest: Sendable {
     package let isGloballyEnabled: Bool
     package let disabledToolNames: Set<String>
     package let policy: MCPDomainClientPolicySnapshot
+    package let routeToolSupport: MCPRouteToolSupport
     package let agentSessionLinkSurface: AgentSessionLinkToolSurface
+    package let hasActiveAgentRoute: Bool
 
     package init(
         isGloballyEnabled: Bool,
         disabledToolNames: Set<String>,
         policy: MCPDomainClientPolicySnapshot,
-        agentSessionLinkSurface: AgentSessionLinkToolSurface = .full
+        agentSessionLinkSurface: AgentSessionLinkToolSurface = .full,
+        routeToolSupport: MCPRouteToolSupport = .unrestricted,
+        hasActiveAgentRoute: Bool = false
     ) {
+        self.routeToolSupport = routeToolSupport
+        self.hasActiveAgentRoute = hasActiveAgentRoute
         self.agentSessionLinkSurface = agentSessionLinkSurface
         self.isGloballyEnabled = isGloballyEnabled
         self.disabledToolNames = disabledToolNames
@@ -53,6 +59,7 @@ package struct MCPDomainCatalogAdvertisementRequest: Sendable {
 }
 
 package enum MCPDomainCatalogHiddenReason: String, Equatable, Sendable {
+    case unsupportedByRoute = "unsupported_by_route"
     case disabled
     case restricted
     case missingAdditionalToolGrant = "missing_additional_tool_grant"
@@ -149,6 +156,12 @@ package extension MCPDomainHost {
                 hidden[toolName] = .restricted
                 continue
             }
+            let routeSupport: MCPRouteToolSupport = MCPDomainToolCatalog.entry(named: toolName)?.scope == .window
+                ? request.routeToolSupport : .unrestricted
+            guard routeSupport.supports(toolName: toolName) else {
+                hidden[toolName] = .unsupportedByRoute
+                continue
+            }
             if MCPClientToolPolicyCatalog.policyGatedToolNames.contains(toolName),
                !request.policy.additionalToolNames.contains(toolName),
                !reachabilityOverride
@@ -167,7 +180,12 @@ package extension MCPDomainHost {
                 continue
             }
             let surface: AgentSessionLinkToolSurface = request.policy.hasActivatedOverseer ? .full : request.agentSessionLinkSurface
-            visible.append(surface.project(definition))
+            let hidesOwnedCleanup = toolName == MCPWindowToolName.agentManage && !request.hasActiveAgentRoute
+            let routeDefinition = hidesOwnedCleanup
+                && definition.inputSchema.objectValue?["properties"]?.objectValue?["action"] != nil
+                ? MCPDomainCanonicalToolDefinitions.agentManageWithoutOwnedSubagentCleanup ?? definition
+                : definition
+            visible.append(routeSupport.project(surface.project(routeDefinition)))
         }
 
         return MCPDomainCatalogAdvertisementResult(

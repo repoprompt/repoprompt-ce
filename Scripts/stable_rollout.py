@@ -7,8 +7,8 @@ duplicated in the declaration; they are derived from `version.env` and
 `Scripts/apple_identity_policy.json` and cross-checked here.
 
 Commands:
-- ``workflow-guard``: protected workflows call this to reject transition or
-  successor roles, sibling predecessors, and the successor identity.
+- ``workflow-guard``: admit only declaration-authorized build/promote/adopt operations;
+  schema-1 Stable remains legacy/preparer and schema-2 explicitly enables the shared ladder.
 - ``current-role``: print the declared role for shell callers.
 - ``feed-url``: print the policy-owned feed URL for one channel.
 - ``packaging-context``: emit policy-derived bundle, team, application, and installer identity labels.
@@ -18,8 +18,13 @@ Commands:
   policy, version metadata, and enclosure/app-manifest digests.
 - ``validate-live-tip-progression``: prove the candidate rolls or advances the
   authenticated public Tip ladder without skipping or rewriting retained history.
-- ``validate-stable-tip-floor``: keep Stable builds below the retained preparer so
-  an unprepared Stable client cannot satisfy the transition hard gate.
+  The transition role is one-shot: a live T may only advance to S.
+  Never publish another T and never reset to P.
+- ``validate-stable-tip-floor``: keep unprepared Stable builds below Tip's P, or
+  authenticate the exact shared bridge and ensure Tip leads Stable's role.
+- ``generate-adoption`` / ``validate-adoption``: unchanged Tip P projection for Stable.
+- ``validate-live-stable-progression``: preserve Stable P -> T -> S history with
+  the same one-shot transition rule.
 - ``max-build``: greatest Sparkle build in an appcast (monotonicity input).
 - ``sibling-values``: TSV projection of predecessor items for shell loops.
 
@@ -45,8 +50,7 @@ sys.dont_write_bytecode = True
 SPARKLE_NAMESPACE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ROLLOUT_NAMESPACE = "https://repoprompt.com/xml-namespaces/rollout"
 DECLARATION_SCHEMA_VERSION = 1
-TIP_DECLARATION_SCHEMA_VERSION = 2
-RESET_AUTHORITY_TYPE = "transition-to-replacement-preparer-v1"
+RETIRED_TIP_RESET_SCHEMA_VERSION = 2
 MANIFEST_SCHEMA_VERSION = 1
 POLICY_SCHEMA_VERSION = 1
 
@@ -65,6 +69,13 @@ IDENTITY_TRANSITION_PACKAGE_KEYS = {
 ROLES = ("legacy", "preparer", "transition", "successor")
 CHANNELS = ("stable", "tip")
 WORKFLOW_ALLOWED_ROLES = ("legacy", "preparer")
+# Roles whose newer builds may replace the live item while retaining the same
+# predecessors. Transition is deliberately absent: it is the one-time identity
+# crossing (privileged .pkg + bundle ID/keychain move). Every transition item
+# has the preparer build as its only Sparkle floor, so a second transition
+# would be offered to every already-transitioned client and repeat the
+# installer authorization and slow package install on each release.
+ROLLING_ROLES = ("legacy", "preparer", "successor")
 ROLE_IDENTITY = {
     "legacy": "legacy",
     "preparer": "legacy",
@@ -110,11 +121,9 @@ DECLARATION_KEYS = {
     "expectedSigningIdentity",
     "predecessors",
 }
-TIP_RESET_DECLARATION_KEYS = DECLARATION_KEYS | {"resetAuthority"}
-RESET_AUTHORITY_KEYS = {"type", "liveTip", "stableEpoch", "retainedPreparer"}
-RESET_LIVE_TIP_KEYS = {"role", "tag", "buildNumber", "rolloutManifestSha256"}
-RESET_STABLE_EPOCH_KEYS = {"marketingVersion", "buildNumber"}
-RESET_RETAINED_PREPARER_KEYS = {"role", "tag", "buildNumber", "rolloutManifestSha256"}
+STABLE_CAPABILITY_KEYS = DECLARATION_KEYS | {"runtimeMigrationProof"}
+ADOPTION_TYPE = "tip-preparer-adoption-v1"
+RUNTIME_PROOF_ACCEPTED_RISK = "unverified-accepted-risk"
 PREDECESSOR_KEYS = {"role", "tag", "rolloutManifestSha256"}
 MANIFEST_KEYS = {
     "schemaVersion",
@@ -249,76 +258,21 @@ def validate_identity_transition_package(policy: dict) -> dict:
     return transition_package
 
 
-def validate_reset_authority_shape(declaration: dict) -> None:
-    authority = declaration.get("resetAuthority")
-    if authority is None:
-        return
-    if declaration["channel"] != "tip":
-        raise RolloutError("resetAuthority is only supported for the Tip channel")
-    if declaration["currentRole"] != "preparer":
-        raise RolloutError("resetAuthority requires the preparer rollout role")
-    if declaration["expectedMigrationPhase"] != "legacy-preparer":
-        raise RolloutError("resetAuthority requires the legacy-preparer migration phase")
-    if declaration["expectedSigningIdentity"] != "legacy":
-        raise RolloutError("resetAuthority requires the legacy signing identity")
-    if declaration["predecessors"] != []:
-        raise RolloutError("resetAuthority requires no declared predecessors")
-    if not isinstance(authority, dict) or set(authority) != RESET_AUTHORITY_KEYS:
-        raise RolloutError(
-            "resetAuthority keys must be exactly "
-            + ", ".join(sorted(RESET_AUTHORITY_KEYS))
-        )
-    if authority["type"] != RESET_AUTHORITY_TYPE:
-        raise RolloutError(f"resetAuthority type must be {RESET_AUTHORITY_TYPE}")
-
-    entries = (
-        ("liveTip", authority["liveTip"], RESET_LIVE_TIP_KEYS, "transition"),
-        ("retainedPreparer", authority["retainedPreparer"], RESET_RETAINED_PREPARER_KEYS, "preparer"),
-    )
-    for label, entry, expected_keys, expected_role in entries:
-        if not isinstance(entry, dict) or set(entry) != expected_keys:
-            raise RolloutError(
-                f"resetAuthority {label} keys must be exactly "
-                + ", ".join(sorted(expected_keys))
-            )
-        if entry["role"] != expected_role:
-            raise RolloutError(
-                f"resetAuthority {label} role must be {expected_role}"
-            )
-        if not isinstance(entry["tag"], str) or not re.fullmatch(
-            r"tip-[0-9a-f]{12}", entry["tag"]
-        ):
-            raise RolloutError(f"resetAuthority {label} tag must be tip-<12 lowercase hex>")
-        if not isinstance(entry["buildNumber"], str):
-            raise RolloutError(f"resetAuthority {label} buildNumber must be a string")
-        parse_build(entry["buildNumber"], f"resetAuthority {label} build number")
-        if not isinstance(entry["rolloutManifestSha256"], str) or not re.fullmatch(
-            r"[0-9a-f]{64}", entry["rolloutManifestSha256"]
-        ):
-            raise RolloutError(
-                f"resetAuthority {label} rolloutManifestSha256 must be lowercase hex sha256"
-            )
-
-    stable_epoch = authority["stableEpoch"]
-    if not isinstance(stable_epoch, dict) or set(stable_epoch) != RESET_STABLE_EPOCH_KEYS:
-        raise RolloutError(
-            "resetAuthority stableEpoch keys must be exactly "
-            + ", ".join(sorted(RESET_STABLE_EPOCH_KEYS))
-        )
-    if not isinstance(stable_epoch["marketingVersion"], str) or not stable_epoch["marketingVersion"]:
-        raise RolloutError("resetAuthority stableEpoch marketingVersion must be nonempty")
-    if not isinstance(stable_epoch["buildNumber"], str):
-        raise RolloutError("resetAuthority stableEpoch buildNumber must be a string")
-    parse_build(stable_epoch["buildNumber"], "resetAuthority Stable epoch build number")
-
-
 def load_declaration(path: Path) -> dict:
     declaration = load_json(path, "rollout declaration")
     schema_version = declaration.get("schemaVersion")
     if schema_version == DECLARATION_SCHEMA_VERSION:
         expected_keys = DECLARATION_KEYS
-    elif schema_version == TIP_DECLARATION_SCHEMA_VERSION:
-        expected_keys = TIP_RESET_DECLARATION_KEYS
+    elif schema_version == 2 and declaration.get("channel") == "stable":
+        expected_keys = STABLE_CAPABILITY_KEYS
+        if "adoptedArtifact" in declaration:
+            expected_keys = expected_keys | {"adoptedArtifact"}
+    elif schema_version == RETIRED_TIP_RESET_SCHEMA_VERSION and declaration.get("channel") == "tip":
+        raise RolloutError(
+            "Tip resetAuthority declarations are retired: a published transition can never be "
+            "reset to a replacement preparer, because that would repeat the one-time identity "
+            "transition and offer a legacy-identity ZIP to already-transitioned clients"
+        )
     else:
         raise RolloutError("rollout declaration schema version mismatch")
     if set(declaration) != expected_keys:
@@ -326,8 +280,7 @@ def load_declaration(path: Path) -> dict:
             "rollout declaration keys must be exactly "
             + ", ".join(sorted(expected_keys))
         )
-    if schema_version == TIP_DECLARATION_SCHEMA_VERSION and declaration.get("channel") != "tip":
-        raise RolloutError("rollout declaration schema version 2 is only supported for Tip")
+    stable_capability = schema_version == 2 and declaration.get("channel") == "stable"
     if declaration["channel"] not in CHANNELS:
         raise RolloutError(f"rollout declaration channel must be one of {', '.join(CHANNELS)}")
     role = declaration["currentRole"]
@@ -347,7 +300,8 @@ def load_declaration(path: Path) -> dict:
     if not isinstance(predecessors, list):
         raise RolloutError("rollout declaration predecessors must be a list")
     for position, entry in enumerate(predecessors, start=1):
-        if not isinstance(entry, dict) or set(entry) != PREDECESSOR_KEYS:
+        expected_predecessor_keys = PREDECESSOR_KEYS | ({"sourceChannel"} if stable_capability else set())
+        if not isinstance(entry, dict) or set(entry) != expected_predecessor_keys:
             raise RolloutError(
                 f"predecessor {position} keys must be exactly " + ", ".join(sorted(PREDECESSOR_KEYS))
             )
@@ -355,9 +309,14 @@ def load_declaration(path: Path) -> dict:
             raise RolloutError(f"predecessor {position} has unknown role {entry['role']!r}")
         if not isinstance(entry["tag"], str) or not entry["tag"]:
             raise RolloutError(f"predecessor {position} tag must be a nonempty string")
-        if declaration["channel"] == "stable" and not entry["tag"].startswith("v"):
+        origin = entry.get("sourceChannel", declaration["channel"])
+        if origin not in CHANNELS:
+            raise RolloutError("predecessor sourceChannel must be stable or tip")
+        if stable_capability and origin == "tip" and (entry["role"] != "preparer" or position != len(predecessors)):
+            raise RolloutError("only the oldest preparer may originate in Tip")
+        if origin == "stable" and not entry["tag"].startswith("v"):
             raise RolloutError(f"predecessor {position} Stable tag must look like v<marketing-version>")
-        if declaration["channel"] == "tip" and not entry["tag"].startswith("tip-"):
+        if origin == "tip" and not (re.fullmatch(r"tip-[0-9a-f]{12}", entry["tag"]) if stable_capability else entry["tag"].startswith("tip-")):
             raise RolloutError(f"predecessor {position} Tip tag must start with tip-")
         digest = entry["rolloutManifestSha256"]
         if not isinstance(digest, str) or len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
@@ -369,8 +328,24 @@ def load_declaration(path: Path) -> dict:
             + " -> ".join(chain)
             + " is not an allowed newest-first rollout chain"
         )
-    if schema_version == TIP_DECLARATION_SCHEMA_VERSION:
-        validate_reset_authority_shape(declaration)
+    if stable_capability:
+        if declaration["runtimeMigrationProof"] != RUNTIME_PROOF_ACCEPTED_RISK:
+            raise RolloutError("Stable activation must explicitly acknowledge unverified-accepted-risk runtime migration")
+        adoption = declaration.get("adoptedArtifact")
+        if adoption is not None:
+            if role != "preparer" or predecessors:
+                raise RolloutError("archived adoption requires a single preparer with no predecessors")
+            if not isinstance(adoption, dict) or set(adoption) != {"type", "tag", "buildNumber", "rolloutManifestSha256"}:
+                raise RolloutError("malformed archived preparer adoption authority")
+            if adoption["type"] != ADOPTION_TYPE or not re.fullmatch(r"tip-[0-9a-f]{12}", str(adoption["tag"])):
+                raise RolloutError("adoption requires a pinned Tip preparer tag")
+            if not isinstance(adoption["buildNumber"], str):
+                raise RolloutError("adopted preparer buildNumber must be a string")
+            parse_build(adoption["buildNumber"], "adopted preparer build")
+            if not re.fullmatch(r"[0-9a-f]{64}", str(adoption["rolloutManifestSha256"])):
+                raise RolloutError("adoption requires a SHA-256 manifest pin")
+        elif role not in {"transition", "successor"} or predecessors[-1].get("sourceChannel") != "tip":
+            raise RolloutError("Stable schema 2 requires adoption or T/S retaining the shared Tip preparer")
     return declaration
 
 
@@ -428,6 +403,39 @@ def enclosure_url(update_repository: str, tag: str, name: str) -> str:
     return f"https://github.com/{update_repository}/releases/download/{tag}/{name}"
 
 
+def stable_delivery_tag(tip_tag: str) -> str:
+    return f"stable-adopt-{tip_tag}-stable-delivery-v1"
+
+
+def stable_preparer_delivery(item: dict, policy: dict) -> dict:
+    """Change transport only; the item tag/manifest pin remain the Tip origin."""
+    delivered = dict(item)
+    if item_origin(item, policy, "stable") == "tip":
+        delivered["url"] = enclosure_url(update_repository(policy, "stable"),
+                                         stable_delivery_tag(item["tag"]), item["enclosureName"])
+    return delivered
+
+
+def origin_item(item: dict, policy: dict) -> dict:
+    """Compare authenticated bridge identity independent of its validated mirror."""
+    origin = dict(item)
+    if item_origin(item, policy, "stable") == "tip":
+        origin["url"] = enclosure_url(update_repository(policy, "tip"), item["tag"], item["enclosureName"])
+    return origin
+
+
+def item_origin(item: dict, policy: dict, channel: str) -> str:
+    if channel == "stable" and str(item.get("tag", "")).startswith("tip-"):
+        if item.get("role") != "preparer":
+            raise RolloutError("only a preparer may be adopted from Tip")
+        if item.get("rolloutManifestName") != "identity-rollout.json" or not re.fullmatch(
+            r"[0-9a-f]{64}", str(item.get("rolloutManifestSha256", ""))
+        ):
+            raise RolloutError("adopted preparer must retain its exact Tip manifest binding")
+        return "tip"
+    return channel
+
+
 def validate_item_shape(
     item: dict,
     position: int,
@@ -435,6 +443,8 @@ def validate_item_shape(
     app_name: str,
     channel: str,
 ) -> None:
+    delivery_channel = channel
+    channel = item_origin(item, policy, channel)
     minimum_system = policy["sparkle"]["minimumSystemVersion"]
     role = item.get("role")
     if role not in ROLES:
@@ -465,7 +475,12 @@ def validate_item_shape(
             )
     elif not isinstance(enclosure_name, str) or not enclosure_name.endswith(ROLE_ENCLOSURE_SUFFIX[role]):
         raise RolloutError(f"appcast item {position} enclosure name has the wrong role suffix")
-    if item.get("url") != enclosure_url(update_repository(policy, channel), tag, enclosure_name):
+    allowed_urls = {enclosure_url(update_repository(policy, channel), tag, enclosure_name)}
+    if delivery_channel == "stable" and channel == "tip":
+        # Read historical publications, but allow only the deterministic Stable
+        # mirror, never an arbitrary cross-repository redirect or release tag.
+        allowed_urls.add(enclosure_url(update_repository(policy, "stable"), stable_delivery_tag(tag), enclosure_name))
+    if item.get("url") not in allowed_urls:
         raise RolloutError(f"appcast item {position} enclosure URL mismatch: {item.get('url')!r}")
     size = item.get("enclosureSize")
     if not isinstance(size, int) or size <= 0:
@@ -618,7 +633,9 @@ def render_appcast(manifest: dict) -> str:
 
 def load_manifest(path: Path) -> dict:
     manifest = load_json(path, "rollout manifest")
-    if manifest.get("schemaVersion") != MANIFEST_SCHEMA_VERSION:
+    if manifest.get("schemaVersion") != MANIFEST_SCHEMA_VERSION and not (
+        manifest.get("schemaVersion") == 2 and manifest.get("channel") == "stable" and "adoptedArtifact" in manifest
+    ):
         raise RolloutError("rollout manifest schema version mismatch")
     if not isinstance(manifest.get("appcastItems"), list) or not manifest["appcastItems"]:
         raise RolloutError("rollout manifest must contain appcast items")
@@ -643,7 +660,8 @@ def load_predecessor_manifests(
                 f"expected {entry['rolloutManifestSha256']}, got {digest}"
             )
         manifest = normalize_manifest_floor_authority(load_manifest(path))
-        if manifest.get("channel") != declaration["channel"]:
+        origin = entry.get("sourceChannel", declaration["channel"])
+        if manifest.get("channel") != origin:
             raise RolloutError(
                 f"predecessor {position} channel mismatch: declaration says {declaration['channel']}, "
                 f"manifest says {manifest.get('channel')}"
@@ -659,7 +677,7 @@ def load_predecessor_manifests(
                 f"manifest says {manifest.get('sourceTag')}"
             )
         current_item = manifest["appcastItems"][0]
-        validate_item_shape(current_item, position, policy, app_name, declaration["channel"])
+        validate_item_shape(current_item, position, policy, app_name, origin)
         loaded.append(manifest)
     return loaded
 
@@ -739,8 +757,10 @@ def build_manifest(args: argparse.Namespace) -> tuple[dict, str]:
             app_name,
             str(predecessor_item["marketingVersion"]),
             str(predecessor_item["buildNumber"]),
-            channel,
+            entry.get("sourceChannel", channel),
         )
+        if channel == "stable":
+            predecessor_item = stable_preparer_delivery(predecessor_item, policy)
         items.append(predecessor_item)
 
     for position, item in enumerate(items, start=1):
@@ -812,21 +832,23 @@ def run_validate(args: argparse.Namespace) -> None:
     )
 
 
-def validate_tip_manifest_pair(
+def validate_manifest_pair(
     policy: dict,
     manifest_path: Path,
     appcast_path: Path,
     label: str,
+    channel: str = "tip",
 ) -> dict:
     manifest = normalize_manifest_floor_authority(load_manifest(manifest_path))
-    if set(manifest) != MANIFEST_KEYS:
+    adoption = channel == "stable" and manifest.get("schemaVersion") == 2
+    if set(manifest) != MANIFEST_KEYS | ({"adoptedArtifact"} if adoption else set()):
         raise RolloutError(
             f"{label} rollout manifest keys must be exactly "
             + ", ".join(sorted(MANIFEST_KEYS))
         )
-    if manifest.get("channel") != "tip":
-        raise RolloutError(f"{label} rollout manifest must describe the Tip channel")
-    if manifest.get("updateRepository") != update_repository(policy, "tip"):
+    if manifest.get("channel") != channel:
+        raise RolloutError(f"{label} rollout manifest must describe the {channel} channel")
+    if manifest.get("updateRepository") != update_repository(policy, channel):
         raise RolloutError(f"{label} Tip update repository differs from policy")
 
     role = manifest.get("currentRole")
@@ -862,24 +884,45 @@ def validate_tip_manifest_pair(
                 f"{label} appcast item {position} keys must be exactly "
                 + ", ".join(sorted(APPCAST_ITEM_KEYS))
             )
-        validate_item_shape(item, position, policy, "RepoPrompt", "tip")
-        if position == 1:
+        origin = item_origin(item, policy, channel)
+        validate_item_shape(item, position, policy, "RepoPrompt", channel)
+        if channel == "stable" and not adoption and origin == "tip" and item != stable_preparer_delivery(item, policy):
+            raise RolloutError("native Stable ladders must retain the Stable-delivered preparer")
+        if position == 1 and not adoption:
             if item["rolloutManifestName"] is not None or item["rolloutManifestSha256"] is not None:
                 raise RolloutError(f"{label} newest appcast item must not refer to itself")
         else:
-            if item["rolloutManifestName"] != "identity-rollout.json":
+            if item["rolloutManifestName"] != rollout_manifest_name("RepoPrompt", str(item["marketingVersion"]), str(item["buildNumber"]), origin):
                 raise RolloutError(f"{label} retained item {position} has the wrong manifest name")
             if not re.fullmatch(r"[0-9a-f]{64}", str(item["rolloutManifestSha256"])):
                 raise RolloutError(f"{label} retained item {position} has a malformed manifest digest")
     validate_item_ladder(items)
 
     newest = items[0]
+    if adoption:
+        authority = manifest["adoptedArtifact"]
+        if not isinstance(authority, dict) or set(authority) != {"type", "channel", "updateRepository", "tag", "buildNumber", "rolloutManifestSha256"}:
+            raise RolloutError("malformed adopted artifact provenance")
+        if (role != "preparer" or len(items) != 1 or authority["type"] != ADOPTION_TYPE
+            or authority["channel"] != "tip" or authority["updateRepository"] != update_repository(policy, "tip")
+            or authority["tag"] != newest["tag"] or authority["buildNumber"] != newest["buildNumber"]
+            or authority["rolloutManifestSha256"] != newest["rolloutManifestSha256"]):
+            raise RolloutError("adoption provenance differs from retained Tip preparer")
     for manifest_key, item_key in (
         ("sourceTag", "tag"),
         ("currentRole", "role"),
         ("marketingVersion", "marketingVersion"),
         ("buildNumber", "buildNumber"),
     ):
+        if adoption and manifest_key == "sourceTag":
+            if manifest.get("sourceTag") not in {f"stable-adopt-{newest.get('tag')}", stable_delivery_tag(newest.get('tag'))}:
+                raise RolloutError("adoption publication tag must preserve Tip provenance")
+            projected = (stable_preparer_delivery(newest, policy)
+                         if manifest["sourceTag"] == stable_delivery_tag(newest["tag"])
+                         else origin_item(newest, policy))
+            if newest != projected:
+                raise RolloutError("adoption delivery URL differs from its publication tag")
+            continue
         if manifest.get(manifest_key) != newest.get(item_key):
             raise RolloutError(
                 f"{label} rollout manifest {manifest_key} differs from its newest appcast item"
@@ -894,10 +937,29 @@ def validate_tip_manifest_pair(
     return manifest
 
 
+def validate_tip_manifest_pair(policy: dict, manifest_path: Path, appcast_path: Path, label: str) -> dict:
+    return validate_manifest_pair(policy, manifest_path, appcast_path, label, "tip")
+
+
+def bind_live_item(live: dict, digest: str) -> dict:
+    item = dict(live["appcastItems"][0])
+    if "adoptedArtifact" not in live:
+        item["rolloutManifestName"] = rollout_manifest_name("RepoPrompt", str(item["marketingVersion"]), str(item["buildNumber"]), live["channel"])
+        item["rolloutManifestSha256"] = digest
+    return item
+
+
 def expected_retained_history(live: dict, live_digest: str, candidate_role: str) -> list[dict]:
     live_role = live["currentRole"]
     live_items = live["appcastItems"]
-    if live_role == candidate_role:
+    if live_role == "transition" and candidate_role == "transition":
+        raise RolloutError(
+            "the transition role is a one-time identity crossing: live transition "
+            f"{live.get('sourceTag')} ({live.get('buildNumber')}) must advance to successor; "
+            "publishing another transition would re-offer the privileged package to every "
+            "already-transitioned client"
+        )
+    if live_role == candidate_role and live_role in ROLLING_ROLES:
         allowed_chain = next(chain for chain in ALLOWED_ROLE_CHAINS if chain[0] == live_role)
         retained_roles = tuple(item["role"] for item in live_items[1:])
         if retained_roles != allowed_chain[1:]:
@@ -907,16 +969,12 @@ def expected_retained_history(live: dict, live_digest: str, candidate_role: str)
             )
         return live_items[1:]
     if live_role == "preparer" and candidate_role == "transition":
-        newest = dict(live_items[0])
-        newest["rolloutManifestName"] = "identity-rollout.json"
-        newest["rolloutManifestSha256"] = live_digest
+        newest = bind_live_item(live, live_digest)
         return [newest]
     if live_role == "transition" and candidate_role == "successor":
         if [item["role"] for item in live_items[1:]] != ["preparer"]:
             raise RolloutError("live transition must retain exactly the preparer predecessor")
-        newest = dict(live_items[0])
-        newest["rolloutManifestName"] = "identity-rollout.json"
-        newest["rolloutManifestSha256"] = live_digest
+        newest = bind_live_item(live, live_digest)
         return [newest, *live_items[1:]]
     raise RolloutError(
         "candidate Tip rollout role would regress or skip the live rollout state: "
@@ -924,19 +982,48 @@ def expected_retained_history(live: dict, live_digest: str, candidate_role: str)
     )
 
 
-def validate_explicit_tip_reset(
-    declaration: dict,
-    candidate: dict,
-    live: dict,
-    live_manifest_path: Path,
-    stable_epoch: dict[str, str],
-) -> None:
-    authority = declaration.get("resetAuthority")
-    if authority is None:
-        raise RolloutError(
-            "transition -> preparer requires an explicit checked-in resetAuthority"
-        )
+def predecessor_pin(item: dict) -> dict:
+    return {key: item[key] for key in ("role", "tag", "rolloutManifestSha256")}
+
+
+def run_resolve_tip_successor(args: argparse.Namespace) -> None:
+    policy = load_policy(Path(args.policy))
+    declaration = load_declaration(Path(args.declaration))
+    if declaration["channel"] != "tip" or declaration["currentRole"] != "successor":
+        raise RolloutError("live predecessor resolution requires a Tip successor declaration")
+
+    anchor, preparer = declaration["predecessors"]
+    (anchor_manifest,) = load_predecessor_manifests(
+        dict(declaration, predecessors=[anchor]), [args.transition_anchor], policy, "RepoPrompt"
+    )
+    live_manifest_path = Path(args.live_manifest)
+    live = validate_tip_manifest_pair(policy, live_manifest_path, Path(args.live_appcast), "live")
+    observed_tag = load_json(Path(args.live_release), "observed Tip release").get("tag_name")
+    if live["sourceTag"] != observed_tag or observed_tag != f"tip-{live['releaseCommit'][:12]}":
+        raise RolloutError("live Tip manifest tag differs from the observed release or its source commit")
+    if live["eligibilityProfile"] != declaration["eligibilityProfile"]:
+        raise RolloutError("live Tip eligibility profile differs from the checked-in declaration")
+
+    retained = expected_retained_history(live, sha256_file(live_manifest_path), "successor")
+    transition, published_preparer = retained
+    if predecessor_pin(published_preparer) != preparer:
+        raise RolloutError("live Tip preparer differs from the checked-in manifest pin")
+    if transition["tag"] == anchor["tag"]:
+        if predecessor_pin(transition) != anchor:
+            raise RolloutError("live Tip transition bytes differ from the checked-in manifest pin")
+    elif parse_build(transition["buildNumber"], "live transition build") <= parse_build(
+        anchor_manifest["appcastItems"][0]["buildNumber"], "pinned transition build"
+    ):
+        raise RolloutError("live Tip transition does not advance the checked-in transition anchor")
+
+    resolved = dict(declaration, predecessors=[predecessor_pin(transition), preparer])
+    Path(args.output).write_text(json.dumps(resolved, indent=2) + "\n", encoding="utf-8")
+    print(f"OK: resolved Tip successor history from {observed_tag}; retaining {transition['tag']}.")
+
+
+def validate_candidate_matches_declaration(declaration: dict, candidate: dict) -> None:
     for declaration_key, manifest_key in (
+        ("channel", "channel"),
         ("currentRole", "currentRole"),
         ("expectedSigningIdentity", "signingIdentity"),
         ("expectedMigrationPhase", "migrationPhase"),
@@ -944,83 +1031,17 @@ def validate_explicit_tip_reset(
     ):
         if declaration[declaration_key] != candidate[manifest_key]:
             raise RolloutError(
-                "reset candidate does not match its checked-in rollout declaration: "
+                "candidate does not match its checked-in rollout declaration: "
                 f"{declaration_key}={declaration[declaration_key]!r} "
                 f"manifest={candidate[manifest_key]!r}"
             )
-    if candidate["currentRole"] != "preparer" or len(candidate["appcastItems"]) != 1:
-        raise RolloutError(
-            "reset candidate must be a single-item replacement preparer rollout"
-        )
-
-    live_tip = authority["liveTip"]
-    live_manifest_digest = sha256_file(live_manifest_path)
-    if live_manifest_digest != live_tip["rolloutManifestSha256"]:
-        raise RolloutError(
-            "reset authorization live Tip manifest digest mismatch: "
-            f"expected {live_tip['rolloutManifestSha256']} got {live_manifest_digest}"
-        )
-    for authority_key, live_key in (("role", "currentRole"), ("tag", "sourceTag"), ("buildNumber", "buildNumber")):
-        if live_tip[authority_key] != live[live_key]:
-            raise RolloutError(
-                "reset authorization live Tip "
-                f"{authority_key} mismatch: expected {live_tip[authority_key]!r} "
-                f"got {live[live_key]!r}"
-            )
-
-    if [item["role"] for item in live["appcastItems"]] != ["transition", "preparer"]:
-        raise RolloutError(
-            "reset authorization requires the live transition to retain exactly one preparer"
-        )
-    retained = live["appcastItems"][1]
-    authorized_preparer = authority["retainedPreparer"]
-    for key in ("role", "tag", "buildNumber", "rolloutManifestSha256"):
-        if authorized_preparer[key] != retained[key]:
-            raise RolloutError(
-                "reset authorization retained preparer "
-                f"{key} mismatch: expected {authorized_preparer[key]!r} got {retained[key]!r}"
-            )
-
-    authorized_epoch = authority["stableEpoch"]
-    for key in ("marketingVersion", "buildNumber"):
-        if authorized_epoch[key] != stable_epoch[key]:
-            raise RolloutError(
-                "reset authorization Stable epoch "
-                f"{key} mismatch: expected {authorized_epoch[key]!r} got {stable_epoch[key]!r}"
-            )
-
-    stable_build = parse_build(stable_epoch["buildNumber"], "Stable maximum build")
-    retained_build = parse_build(
-        authorized_preparer["buildNumber"], "authorized retained preparer build"
-    )
-    if stable_build < retained_build:
-        raise RolloutError(
-            "reset authorization is only valid after the retained preparer falls below "
-            f"the Stable epoch: Stable={stable_epoch['buildNumber']} "
-            f"preparer={authorized_preparer['buildNumber']}"
-        )
-    if candidate["marketingVersion"] != authorized_epoch["marketingVersion"]:
-        raise RolloutError(
-            "replacement preparer marketingVersion must match the authorized Stable epoch: "
-            f"candidate={candidate['marketingVersion']} "
-            f"Stable={authorized_epoch['marketingVersion']}"
-        )
-
-    candidate_build = parse_build(candidate["buildNumber"], "candidate Tip build")
-    live_build = parse_build(live["buildNumber"], "live Tip build")
-    if not candidate_build > live_build or not candidate_build > stable_build:
-        raise RolloutError(
-            "replacement preparer build must be newer than both live Tip and Stable: "
-            f"candidate={candidate['buildNumber']} live Tip={live['buildNumber']} "
-            f"Stable={stable_epoch['buildNumber']}"
-        )
-    print(
-        "OK: explicit Tip reset authorized for live transition "
-        f"{live_tip['tag']} ({live_tip['buildNumber']}), replacing retained preparer "
-        f"{authorized_preparer['tag']} ({authorized_preparer['buildNumber']}) "
-        f"for Stable {authorized_epoch['marketingVersion']} ({authorized_epoch['buildNumber']}) "
-        f"with replacement preparer {candidate['buildNumber']}."
-    )
+    if declaration["channel"] == "tip" and declaration["currentRole"] == "successor":
+        transition, preparer = candidate["appcastItems"][1:]
+        anchor, preparer_pin = declaration["predecessors"]
+        if predecessor_pin(preparer) != preparer_pin:
+            raise RolloutError("candidate Tip preparer differs from the checked-in manifest pin")
+        if transition["tag"] == anchor["tag"] and predecessor_pin(transition) != anchor:
+            raise RolloutError("candidate Tip transition bytes differ from the checked-in manifest pin")
 
 
 def run_validate_live_tip_progression(args: argparse.Namespace) -> None:
@@ -1033,8 +1054,10 @@ def run_validate_live_tip_progression(args: argparse.Namespace) -> None:
 
     if bool(args.live_manifest) != bool(args.live_appcast):
         raise RolloutError("--live-manifest and --live-appcast must be supplied together")
-    if bool(args.declaration) != bool(args.stable_appcast):
-        raise RolloutError("--declaration and --stable-appcast must be supplied together")
+    if args.declaration:
+        validate_candidate_matches_declaration(
+            load_declaration(Path(args.declaration)), candidate
+        )
     if not args.live_manifest:
         if candidate["currentRole"] not in {"legacy", "preparer"} or len(candidate["appcastItems"]) != 1:
             raise RolloutError(
@@ -1068,15 +1091,6 @@ def run_validate_live_tip_progression(args: argparse.Namespace) -> None:
             f"candidate={candidate['buildNumber']} live={live['buildNumber']}"
         )
 
-    if live["currentRole"] == "transition" and candidate["currentRole"] == "preparer":
-        if args.declaration:
-            declaration = load_declaration(Path(args.declaration))
-            stable_epoch = stable_epoch_from_appcast(Path(args.stable_appcast))
-            validate_explicit_tip_reset(
-                declaration, candidate, live, live_manifest_path, stable_epoch
-            )
-            return
-
     expected = expected_retained_history(live, live_digest, candidate["currentRole"])
     actual = candidate["appcastItems"][1:]
     if actual != expected:
@@ -1087,6 +1101,101 @@ def run_validate_live_tip_progression(args: argparse.Namespace) -> None:
         "OK: candidate Tip rollout safely advances "
         f"{live['currentRole']} -> {candidate['currentRole']} with exact retained history."
     )
+
+
+def build_adoption(args: argparse.Namespace) -> dict:
+    policy = load_policy(Path(args.policy))
+    declaration = load_declaration(Path(args.declaration))
+    authority = declaration.get("adoptedArtifact")
+    if declaration["channel"] != "stable" or authority is None:
+        raise RolloutError("no archived preparer adoption is activated")
+    digest = sha256_file(Path(args.tip_manifest))
+    if digest != authority["rolloutManifestSha256"]:
+        raise RolloutError("adopted Tip manifest digest mismatch")
+    tip = validate_tip_manifest_pair(policy, Path(args.tip_manifest), Path(args.tip_appcast), "adopted")
+    if tip["currentRole"] != "preparer" or len(tip["appcastItems"]) != 1:
+        raise RolloutError("adoption requires the single-item Eric preparer")
+    if tip["sourceTag"] != authority["tag"] or tip["buildNumber"] != authority["buildNumber"]:
+        raise RolloutError("adopted Tip tag/build differs from authorization")
+    manifest = dict(tip)
+    manifest.update(schemaVersion=2, channel="stable", sourceTag=stable_delivery_tag(tip['sourceTag']),
+                    eligibilityProfile=declaration["eligibilityProfile"], updateRepository=update_repository(policy, "stable"))
+    manifest["adoptedArtifact"] = {**authority, "channel": "tip", "updateRepository": update_repository(policy, "tip")}
+    manifest["appcastItems"] = [stable_preparer_delivery(bind_live_item(tip, digest), policy)]
+    return manifest
+
+
+def run_adoption(args: argparse.Namespace) -> None:
+    manifest = build_adoption(args)
+    rendered = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    appcast = render_appcast(manifest)
+    if args.command == "generate-adoption":
+        Path(args.manifest_output).write_text(rendered, encoding="utf-8")
+        Path(args.appcast_output).write_text(appcast, encoding="utf-8")
+    elif Path(args.manifest).read_text() != rendered or Path(args.appcast).read_text() != appcast:
+        raise RolloutError("adoption artifacts differ from pinned Tip projection")
+    print("OK: unchanged Tip preparer adopted; runtime credential migration remains UNVERIFIED.")
+
+
+def run_adoption_values(args: argparse.Namespace) -> None:
+    declaration = load_declaration(Path(args.declaration))
+    authority = declaration.get("adoptedArtifact")
+    if authority is None:
+        raise RolloutError("no archived preparer adoption is activated")
+    print("\t".join((authority["tag"], authority["buildNumber"], authority["rolloutManifestSha256"], stable_delivery_tag(authority['tag']))))
+
+
+def run_validate_live_stable_progression(args: argparse.Namespace) -> None:
+    policy = load_policy(Path(args.policy))
+    candidate_path = Path(args.candidate_manifest)
+    candidate = validate_manifest_pair(policy, candidate_path, Path(args.candidate_appcast), "candidate", "stable")
+    if "adoptedArtifact" not in candidate and not re.fullmatch(r"[0-9]+", str(candidate["buildNumber"])):
+        raise RolloutError("native Stable builds must be integers")
+    if bool(args.live_manifest) != bool(args.live_appcast):
+        raise RolloutError("live manifest and appcast must be supplied together")
+    if not args.live_manifest:
+        if candidate["currentRole"] not in {"legacy", "preparer"}:
+            raise RolloutError("Stable must establish a legacy/preparer baseline first")
+        return
+    live_path = Path(args.live_manifest)
+    live = validate_manifest_pair(policy, live_path, Path(args.live_appcast), "live", "stable")
+    # One narrowly defined transport repair, not permission for a same-build
+    # app replacement or an immutable-tag rewrite. Compare every origin field.
+    if "adoptedArtifact" in live and "adoptedArtifact" in candidate:
+        origin_tag = live["adoptedArtifact"]["tag"]
+        if (live["sourceTag"] == f"stable-adopt-{origin_tag}"
+                and candidate["sourceTag"] == stable_delivery_tag(origin_tag)):
+            repaired = dict(live)
+            repaired["sourceTag"] = stable_delivery_tag(origin_tag)
+            repaired["appcastItems"] = [stable_preparer_delivery(live["appcastItems"][0], policy)]
+            if candidate != repaired:
+                raise RolloutError("Stable delivery repair must preserve every original preparer field")
+            print("OK: exact same-build preparer transport repair; no app bytes or provenance changed.")
+            return
+    if candidate["sourceTag"] == live["sourceTag"]:
+        if candidate_path.read_bytes() != live_path.read_bytes() or Path(args.candidate_appcast).read_bytes() != Path(args.live_appcast).read_bytes():
+            raise RolloutError("published Stable tag has different bytes")
+        return
+    if parse_build(candidate["buildNumber"], "candidate") <= parse_build(live["buildNumber"], "live"):
+        raise RolloutError("candidate Stable build must be strictly newer than live Stable")
+    if live["currentRole"] == "legacy" and candidate["currentRole"] in {"legacy", "preparer"}:
+        expected = []
+    else:
+        expected = expected_retained_history(live, sha256_file(live_path), candidate["currentRole"])
+    if candidate["appcastItems"][1:] != expected:
+        raise RolloutError("Stable retained history differs from authenticated live ladder")
+    print("OK: Stable progression preserves the exact preparer/transition history.")
+
+
+def run_tip_build_number(args: argparse.Namespace) -> None:
+    stable = max_build_from_appcast(Path(args.stable_appcast))
+    epoch = stable.split(".")[0]
+    if not re.fullmatch(r"[0-9]{1,4}", epoch) or not 1 <= args.sequence <= 9999:
+        raise RolloutError("Tip epoch/sequence exceeds supported build range")
+    build = f"{int(epoch)}.{args.sequence // 100}.{args.sequence % 100}"
+    if parse_build(build, "Tip") <= parse_build(stable, "Stable"):
+        raise RolloutError("Tip build must be newer than Stable")
+    print(build)
 
 
 def run_feed_url(args: argparse.Namespace) -> None:
@@ -1101,6 +1210,14 @@ def run_workflow_guard(args: argparse.Namespace) -> None:
     if declaration["channel"] != "stable":
         raise RolloutError("protected Stable workflows require a Stable rollout declaration")
     role = declaration["currentRole"]
+    if declaration.get("schemaVersion") == 2:
+        adoption = "adoptedArtifact" in declaration
+        if adoption != (args.operation == "adopt"):
+            raise RolloutError("archived adoption requires the no-build adopt operation; T/S require build or promote")
+        print(f"OK: explicit Stable capability admitted for {args.operation}: {role}; runtime proof UNVERIFIED.")
+        return
+    if args.operation == "adopt":
+        raise RolloutError("archived adoption is not activated by this declaration")
     if role not in WORKFLOW_ALLOWED_ROLES:
         raise RolloutError(
             f"protected workflows reject the {role} rollout role until successor rollout enablement"
@@ -1245,7 +1362,10 @@ def run_signing_mode(args: argparse.Namespace) -> None:
 def run_predecessor_values(args: argparse.Namespace) -> None:
     declaration = load_declaration(Path(args.declaration))
     for entry in declaration["predecessors"]:
-        print("\t".join((entry["role"], entry["tag"], entry["rolloutManifestSha256"])))
+        values = (entry["role"], entry["tag"], entry["rolloutManifestSha256"])
+        if declaration.get("schemaVersion") == 2 and declaration["channel"] == "stable":
+            values += (entry["sourceChannel"],)
+        print("\t".join(values))
 
 
 def stable_epoch_from_appcast(path: Path) -> dict[str, str]:
@@ -1300,6 +1420,18 @@ def run_validate_stable_tip_floor(args: argparse.Namespace) -> None:
         "Tip floor",
     )
     role = manifest["currentRole"]
+    stable_manifest = None
+    if args.stable_manifest:
+        stable_manifest = validate_manifest_pair(policy, Path(args.stable_manifest), Path(args.stable_appcast), "Stable handoff", "stable")
+        ranks = {"legacy": 0, "preparer": 1, "transition": 2, "successor": 3}
+        if ranks[stable_manifest["currentRole"]] > ranks[role]:
+            raise RolloutError("Tip must rehearse the role before Stable advances")
+        if stable_manifest["currentRole"] in {"transition", "successor"} or "adoptedArtifact" in stable_manifest:
+            stable_bridge = [item for item in stable_manifest["appcastItems"] if item["role"] == "preparer"]
+            tip_bridge = ([bind_live_item(manifest, sha256_file(Path(args.tip_manifest)))] if role == "preparer"
+                          else [item for item in manifest["appcastItems"] if item["role"] == "preparer"])
+            if len(stable_bridge) != 1 or [origin_item(i, policy) for i in stable_bridge] != tip_bridge:
+                raise RolloutError("Stable and Tip must retain exactly the same authenticated preparer")
     if role in {"legacy", "preparer"}:
         print(f"OK: the {role} Tip role does not require a retained preparer floor.")
         return
@@ -1312,12 +1444,16 @@ def run_validate_stable_tip_floor(args: argparse.Namespace) -> None:
     if not parse_build(stable_build, "Stable maximum build") < parse_build(
         preparer_build, "retained Tip preparer build"
     ):
-        raise RolloutError(
-            "Stable maximum build must remain below the retained Tip preparer build: "
-            f"Stable={stable_build} preparer={preparer_build}"
-        )
+        if stable_manifest is None or stable_manifest["currentRole"] == "legacy":
+            raise RolloutError(
+                "Stable maximum build must remain below the retained Tip preparer build unless an authenticated shared ladder is supplied: "
+                f"Stable={stable_build} preparer={preparer_build}"
+            )
+        stable_preparers = [item for item in stable_manifest["appcastItems"] if item["role"] == "preparer"]
+        if len(stable_preparers) != 1 or origin_item(stable_preparers[0], policy) != preparers[0]:
+            raise RolloutError("Stable and Tip must retain exactly the same authenticated preparer")
     print(
-        "OK: Stable maximum build remains below the retained Tip preparer: "
+        "OK: Stable/Tip preparer floor or authenticated shared bridge is preserved: "
         f"Stable={stable_build} preparer={preparer_build}."
     )
 
@@ -1365,6 +1501,7 @@ def build_parser() -> argparse.ArgumentParser:
     guard = subparsers.add_parser("workflow-guard")
     guard.add_argument("--declaration", required=True)
     guard.add_argument("--policy", required=True)
+    guard.add_argument("--operation", choices=("build", "promote", "adopt"), default="build")
     guard.set_defaults(func=run_workflow_guard)
 
     current_role = subparsers.add_parser("current-role")
@@ -1398,6 +1535,11 @@ def build_parser() -> argparse.ArgumentParser:
     predecessor_values.add_argument("--declaration", required=True)
     predecessor_values.set_defaults(func=run_predecessor_values)
 
+    resolve_successor = subparsers.add_parser("resolve-tip-successor")
+    for flag in ("policy", "declaration", "transition-anchor", "live-release", "live-manifest", "live-appcast", "output"):
+        resolve_successor.add_argument(f"--{flag}", required=True)
+    resolve_successor.set_defaults(func=run_resolve_tip_successor)
+
     generate = subparsers.add_parser("generate")
     add_shared_generate_arguments(generate)
     generate.add_argument("--appcast-output", required=True)
@@ -1417,7 +1559,6 @@ def build_parser() -> argparse.ArgumentParser:
     live_progression.add_argument("--live-manifest")
     live_progression.add_argument("--live-appcast")
     live_progression.add_argument("--declaration")
-    live_progression.add_argument("--stable-appcast")
     live_progression.set_defaults(func=run_validate_live_tip_progression)
 
     stable_floor = subparsers.add_parser("validate-stable-tip-floor")
@@ -1425,7 +1566,39 @@ def build_parser() -> argparse.ArgumentParser:
     stable_floor.add_argument("--stable-appcast", required=True)
     stable_floor.add_argument("--tip-manifest", required=True)
     stable_floor.add_argument("--tip-appcast", required=True)
+    stable_floor.add_argument("--stable-manifest")
     stable_floor.set_defaults(func=run_validate_stable_tip_floor)
+
+    for command in ("generate-adoption", "validate-adoption"):
+        adoption = subparsers.add_parser(command)
+        adoption.add_argument("--policy", required=True)
+        adoption.add_argument("--declaration", required=True)
+        adoption.add_argument("--tip-manifest", required=True)
+        adoption.add_argument("--tip-appcast", required=True)
+        if command == "generate-adoption":
+            adoption.add_argument("--manifest-output", required=True)
+            adoption.add_argument("--appcast-output", required=True)
+        else:
+            adoption.add_argument("--manifest", required=True)
+            adoption.add_argument("--appcast", required=True)
+        adoption.set_defaults(func=run_adoption)
+
+    adoption_values = subparsers.add_parser("adoption-values")
+    adoption_values.add_argument("--declaration", required=True)
+    adoption_values.set_defaults(func=run_adoption_values)
+
+    stable_progression = subparsers.add_parser("validate-live-stable-progression")
+    stable_progression.add_argument("--policy", required=True)
+    stable_progression.add_argument("--candidate-manifest", required=True)
+    stable_progression.add_argument("--candidate-appcast", required=True)
+    stable_progression.add_argument("--live-manifest")
+    stable_progression.add_argument("--live-appcast")
+    stable_progression.set_defaults(func=run_validate_live_stable_progression)
+
+    tip_number = subparsers.add_parser("tip-build-number")
+    tip_number.add_argument("--stable-appcast", required=True)
+    tip_number.add_argument("--sequence", type=int, required=True)
+    tip_number.set_defaults(func=run_tip_build_number)
 
     max_build = subparsers.add_parser("max-build")
     max_build.add_argument("--appcast", required=True)

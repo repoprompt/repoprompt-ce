@@ -34,7 +34,7 @@ final class AgentSessionLinkAutoWakePersistenceTests: XCTestCase {
         XCTAssertFalse(live.oversight.periodicIdleWakeEnabled)
         XCTAssertEqual(live.oversight.periodicIdleWakeIntervalSeconds, 1800)
 
-        viewModel.restoreAgentSessionLinkState(from: decodedOff, to: live)
+        AgentSessionHydrationRuntime.restoreLinkState(from: decodedOff, to: live)
 
         XCTAssertFalse(live.oversight.autoWakeOnUpdates, "the durable saved choice wins")
         XCTAssertFalse(live.oversight.routineWakeIntervalEnabled)
@@ -57,7 +57,7 @@ final class AgentSessionLinkAutoWakePersistenceTests: XCTestCase {
             periodicIdleWakeIntervalSeconds: 3600
         )
         let decodedOn = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(savedOn))
-        viewModel.restoreAgentSessionLinkState(from: decodedOn, to: live)
+        AgentSessionHydrationRuntime.restoreLinkState(from: decodedOn, to: live)
 
         XCTAssertTrue(live.oversight.autoWakeOnUpdates)
         XCTAssertTrue(live.oversight.routineWakeIntervalEnabled)
@@ -220,7 +220,9 @@ final class AgentSessionLinkAutoWakePersistenceTests: XCTestCase {
         for (stored, expected) in [
             (Int.min, 600), (600, 600), (601, 1800), (1800, 1800),
             (1801, 3600), (3600, 3600), (3601, 7200), (7200, 7200),
-            (7201, 21600), (21600, 21600), (Int.max, 21600)
+            (7201, 10800), (10800, 10800), (10801, 21600), (21600, 21600),
+            (21601, 43200), (43200, 43200), (43201, 86400), (86400, 86400),
+            (86401, 86400), (Int.max, 86400)
         ] {
             var saved = AgentSession(
                 id: UUID(),

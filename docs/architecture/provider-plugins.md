@@ -87,16 +87,7 @@ The bridge responsibilities above predate the M8 split described earlier. Keep p
 
 ## Static dependency setup
 
-The provider package lives in-repo at `Packages/RepoPromptAgentProviders/` and is composed into the root manifest with SwiftPM's path-dependency form:
-
-```swift
-// Package.swift (root)
-.package(path: "Packages/RepoPromptAgentProviders"),
-
-// RepoPromptClaudeProvider and RepoPromptApp target dependencies
-// The RepoPrompt executable shell depends only on RepoPromptApp.
-.product(name: "RepoPromptClaudeCompatibleProvider", package: "RepoPromptAgentProviders"),
-```
+The root `Package.swift` declares `RepoPromptClaudeCompatibleProvider` as a target over `Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider`. `RepoPromptClaudeProvider` and `RepoPromptApp` depend on that target by name. Both manifests use the same source files and Swift 5 language mode.
 
 The package itself exposes a single library product today:
 
@@ -127,7 +118,7 @@ make dev-provider-test
 
 When the provider package is later moved to its own repository, the plan is:
 
-1. Replace the path dependency in the root `Package.swift` with a versioned remote dependency:
+1. Replace the root target in `Package.swift` with a versioned remote package and depend on its library product:
    ```swift
    .package(url: "https://github.com/.../RepoPromptAgentProviders.git", from: "x.y.z"),
    ```
@@ -386,6 +377,23 @@ The recommended pattern when adding (for example) a hypothetical `acmeAgent` fam
    - Package-level tests for pure logic in the new product.
    - Root app tests under `Tests/RepoPromptTests/` for: adapter-to-controller wiring, model catalog snapshots (option order, defaults, raw values), launch-environment resolution, and any new permission/binding rules.
 
+## Subscription account authority in MCP and delegation
+
+Provider and model roles, model parameters, workspace/worktree provenance and delegation
+grants do not authorize a subscription account. The dark rollout leaves ordinary legacy
+starts unchanged; no MCP operation enumerates or selects a saved subscription profile.
+Authorized status and transcript reads remain available for managed records. Input,
+control activation and provider execution on those records refuse while verification is
+closed; a missing or unreadable binding must not trigger an ambient retry.
+
+Before managed activation, same-provider child starts must carry the caller's verified
+admission, not the provider's Settings default. Cross-provider delegated starts must not
+select a managed default. App-backed external starts may use a managed default only after
+an explicit local opt-in on that already-authorized surface; headless hosts remain
+legacy-only. Steering or resuming an existing session must use the target's saved binding
+and exact existing grant, not the caller's account or the current default. These are
+activation requirements, not capabilities provided by the dark rollout.
+
 ## Validation
 
 Standard checks for changes that touch the seam:
@@ -419,3 +427,25 @@ Add the relevant focused suite before any catalog/codec change, and snapshot mod
 - `Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeAgentModeCoordinator.swift` — interactive Claude-compatible coordinator.
 - SwiftPM package manifest docs: <https://docs.swift.org/package-manager/PackageDescription/PackageDescription.html>
 - Xcode local package override workflow: <https://developer.apple.com/documentation/xcode/editing-a-package-dependency-as-a-local-package>
+
+## Managed subscription rollback gate
+
+This procedure is for a **pre-activation backup restored into a separate app profile**. It does not support opening a newer profile in an older binary. Keep the newer profile and all provider state intact; never share the old and new ones.
+
+1. Before enabling any account adapter, capture the quiesced app profile, its preference domain, and a complete inventory of app-owned and custom workspace/session directories. Record the older build, target profile and effective preference domain, every retained root (including external volumes), and the build’s maximum settings schema in the same capture receipt. Do not assume a settings backup covers externally stored sessions.
+2. Restore copies into an isolated app profile. Materialize custom workspace data under the snapshot's app-owned workspace directory, remove custom storage overrides from the copied preferences and workspace index/documents, and rehome catalog file URLs. Do not symlink or hard-link retained storage into the snapshot. Keep a separate list of every retained active storage root, including external storage.
+3. Export the isolated preference domain into the snapshot, then run the static refusal precheck against the exact files to be used:
+
+   ```sh
+   python3 -B Scripts/audit_subscription_rollback.py \
+     --snapshot /isolated/profile \
+     --preferences /isolated/profile/old-preferences.plist \
+     --retained-root /current/profile \
+     --retained-root /current/external-workspaces \
+     --max-settings-schema 14
+   ```
+
+   Use the schema supported by the exact binary, not necessarily 14. The tool is intentionally conservative: it accepts only rehomed app-owned workspace storage, validates workspace indexes, catalog pointers, and working-journal destinations, and rejects known managed account/session metadata. It does not edit files or alter preferences, copy data, scan live provider stores, or authorize execution. Use a canonical, quiesced snapshot, preferably mounted read-only for the audit. The tool cannot discover omitted retained roots or verify preference-domain provenance from plist contents. The operator must attest these from the capture receipt and use the same inputs in the signed rehearsal. The schema check covers the known CE lineage rules and the supplied ceiling, not all decoder-compatibility conditions.
+4. With separate approval, rehearse on signed macOS: launch the exact older binary under the isolated preference domain and verify a legacy session can be opened and continued. Use a post-backup managed fixture in retained storage (including a previously external workspace) and prove it is absent from the older binary's lookup, resume, and deletion paths. Verify retained bytes are unchanged. Record the exact head, signing/profile identities, and redacted results. A static precheck pass does not replace this rehearsal or the per-provider verification gate.
+
+Fixture-only validation: `python3 -B Scripts/test_audit_subscription_rollback.py`.

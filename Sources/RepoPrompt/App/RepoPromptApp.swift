@@ -2,8 +2,10 @@ import AppKit
 import Darwin
 import Foundation
 import Logging
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptProcess
+import RepoPromptProviderQuota
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -164,27 +166,23 @@ struct RepoPromptSwiftUIApp: App {
                 // Override environment font
                 .environment(\.font, fontScale.preset.font)
                 .environment(\.repoPromptFontScalePreset, fontScale.preset)
-                // Advertise URL handling on existing windows so SwiftUI does not create
-                // an extra scene before the global deep-link router can choose the target.
-                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
-                .onOpenURL { incomingURL in
-                    Task { @MainActor in
-                        await AppDeepLinkRouter.shared.route(url: incomingURL)
-                    }
-                }
         }
+        .handlesExternalEvents(matching: [])
         // .windowStyle(.hiddenTitleBar)
         .windowStyle(.automatic)
         .windowToolbarStyle(.unified)
         .commands {
             UpdateMenu(sparkleManager: appDelegate.sparkleManager)
+            CommandCenterCommands()
 
-            // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
-            CommandGroup(replacing: .newItem) {
-                Button(shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow)) {
-                    AppWindowOpener.shared.requestMainWindowFromDock()
+            CommandGroup(before: .windowList) {
+                Button("MCP Connections…") {
+                    MCPBackgroundModeCoordinator.shared.showConnectionsDashboard()
                 }
             }
+
+            // Replace SwiftUI's automatic Cmd-N; otherwise it keeps reserving the key after a remap.
+            MainWindowCommands(title: shortcutDisplay.title("New Workspace Window", for: .newWorkspaceWindow))
 
             // macOS standard "Settings…" (⌘,) menu item
             CommandGroup(replacing: .appSettings) {
@@ -207,6 +205,17 @@ struct RepoPromptSwiftUIApp: App {
                     .environmentObject(versionManager)
             }
         }
+
+        Window("Command Center", id: "command-center") {
+            CommandCenterRootView()
+                .environmentObject(fontScale)
+                .environment(\.font, fontScale.preset.font)
+                .handlesExternalEvents(preferring: [], allowing: [])
+        }
+        .handlesExternalEvents(matching: [])
+        .defaultSize(width: 1050, height: 700)
+        // CommandCenterCommands supplies the remappable menu entry, not a second native command.
+        .commandsRemoved()
     }
 }
 
@@ -247,6 +256,7 @@ public enum RepoPromptApplication {
 
     public static func main() {
         if let code = ClaudeCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
+        if let code = AntigravityCLIUsageCollector.runIfInvoked(arguments: ProcessInfo.processInfo.arguments) { exit(code) }
         // Before defaults migration, provider launch snapshots, property wrappers,
         // or any settings/session singleton can observe or normalize this profile.
         let bootstrapSpan = StartupPhaseLog.begin(.bootstrap)

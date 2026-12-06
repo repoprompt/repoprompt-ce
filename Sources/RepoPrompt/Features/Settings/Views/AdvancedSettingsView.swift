@@ -1,5 +1,7 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptWorkspaceContext
 
 //
@@ -27,7 +29,7 @@ struct AdvancedSettingsView: View {
     @ObservedObject var fileManager: WorkspaceFilesViewModel
     @ObservedObject var promptViewModel: PromptViewModel
     @ObservedObject private var globalSettings = GlobalSettingsStore.shared
-    let windowState: WindowState
+    let windowID: Int
 
     private var historyIdleThresholdDoubleBinding: Binding<Double> {
         Binding(
@@ -45,6 +47,13 @@ struct AdvancedSettingsView: View {
 
     private var canonicalURLPrefix: String {
         "\(AppDeepLinkURLScheme.canonical)://"
+    }
+
+    private var respectGitignoreBinding: Binding<Bool> {
+        Binding(
+            get: { globalSettings.respectGitignore() },
+            set: { setFileSystemPreference($0, key: "file_system.respect_gitignore", store: { globalSettings.setRespectGitignore($0) }) }
+        )
     }
 
     private var respectRepoIgnoreBinding: Binding<Bool> {
@@ -94,11 +103,11 @@ struct AdvancedSettingsView: View {
     init(
         fileManager: WorkspaceFilesViewModel,
         promptViewModel: PromptViewModel,
-        windowState: WindowState
+        windowID: Int
     ) {
         self.fileManager = fileManager
         self.promptViewModel = promptViewModel
-        self.windowState = windowState
+        self.windowID = windowID
     }
 
     var body: some View {
@@ -170,6 +179,12 @@ struct AdvancedSettingsView: View {
                 title: "Workspace Folder Scanning",
                 description: "Changes refresh open folders and are shared with app_settings MCP writes."
             ) {
+                SettingToggle(
+                    title: "Respect .gitignore rules",
+                    description: "Hide paths matched by .gitignore files. Turning this off can expose ignored files to agents; other ignore rules still apply.",
+                    isOn: respectGitignoreBinding
+                )
+
                 SettingToggle(
                     title: "Respect .repo_ignore rules",
                     description: "Honor RepoPrompt-specific .repo_ignore files. Edit local .repo_ignore content through the Ignore Patterns editor or file editing tools.",
@@ -317,7 +332,7 @@ struct AdvancedSettingsView: View {
                 NotificationCenter.default.post(
                     name: .showKeyboardShortcutsSettingsTab,
                     object: nil,
-                    userInfo: ["windowID": windowState.windowID]
+                    userInfo: ["windowID": windowID]
                 )
             }
             .buttonStyle(CustomButtonStyle())

@@ -3,6 +3,7 @@
     import Combine
     import Darwin
     @testable import RepoPromptApp
+    @testable import RepoPromptDesignSystem
     import RepoPromptSettingsCore
     import SwiftUI
     import XCTest
@@ -71,9 +72,7 @@
             let window: NSWindow
             let source: [AgentChatItem]
             let recorder: Recorder
-            var store: AgentTranscriptUIStore {
-                state.agentModeViewModel.ui.transcript
-            }
+            let store: AgentTranscriptUIStore
         }
 
         private enum Refused: Error { case providerLaunch }
@@ -93,6 +92,135 @@
             let description: String
         }
 
+        func testDisclosureChoiceSurvivesRecreatedRow() {
+            let store = AgentTranscriptUIStore()
+            let workspaceID = UUID()
+            let tabID = UUID()
+            let itemID = UUID()
+            let control = "CollapsibleAssistantTranscriptContent"
+            var firstLocalValue = false
+            let first = AgentTranscriptDisclosureScope(store: store, workspaceID: workspaceID, tabID: tabID, itemID: itemID)
+            let firstBinding = first.binding(for: control, fallback: Binding(get: { firstLocalValue }, set: { firstLocalValue = $0 }))
+            XCTAssertFalse(firstBinding.wrappedValue)
+            XCTAssertFalse(first.hasChoice(for: control))
+            firstBinding.wrappedValue = true
+
+            // A newly mounted row starts with a fresh local default, but reads the existing choice.
+            let recreated = AgentTranscriptDisclosureScope(store: store, workspaceID: workspaceID, tabID: tabID, itemID: itemID)
+            XCTAssertTrue(recreated.binding(for: control, fallback: .constant(false)).wrappedValue)
+            XCTAssertFalse(recreated.binding(for: "CodePreview", fallback: .constant(false)).wrappedValue)
+            let otherTab = AgentTranscriptDisclosureScope(store: store, workspaceID: workspaceID, tabID: UUID(), itemID: itemID)
+            XCTAssertFalse(otherTab.binding(for: control, fallback: .constant(false)).wrappedValue)
+            recreated.binding(for: control, fallback: .constant(true)).wrappedValue = false
+            XCTAssertFalse(first.binding(for: control, fallback: .constant(true)).wrappedValue)
+        }
+
+        func testRemovingSessionClearsOnlyItsDisclosureChoices() {
+            let vm = AgentModeViewModel(testWindowID: -995, codexControllerFactory: { _, _, _, _, _, _ in
+                preconditionFailure("This test never starts a provider")
+            })
+            let removedTab = UUID()
+            let retainedTab = UUID()
+            _ = vm.session(for: removedTab)
+            _ = vm.session(for: retainedTab)
+            let item = UUID()
+            let removed = AgentTranscriptDisclosureScope(store: vm.ui.transcript, workspaceID: nil, tabID: removedTab, itemID: item)
+            let retained = AgentTranscriptDisclosureScope(store: vm.ui.transcript, workspaceID: nil, tabID: retainedTab, itemID: item)
+            removed.binding(for: "reply", fallback: .constant(false)).wrappedValue = true
+            retained.binding(for: "reply", fallback: .constant(false)).wrappedValue = true
+
+            vm.test_removeSession(tabID: removedTab)
+
+            XCTAssertFalse(removed.hasChoice(for: "reply"))
+            XCTAssertTrue(retained.binding(for: "reply", fallback: .constant(false)).wrappedValue)
+        }
+
+        func testAutomaticExpansionOnRecreationCannotReplaceExplicitCollapse() {
+            let store = AgentTranscriptUIStore()
+            let tab = UUID()
+            let item = UUID()
+            let first = AgentTranscriptDisclosureScope(store: store, workspaceID: nil, tabID: tab, itemID: item)
+            let control = "ContextBuilderCallCard"
+            var localExpansion = false
+            let fallback = Binding(get: { localExpansion }, set: { localExpansion = $0 })
+            first.binding(for: control, fallback: fallback, recordsChoice: false).wrappedValue = true
+            XCTAssertTrue(localExpansion)
+            XCTAssertFalse(first.hasChoice(for: control))
+            first.binding(for: control, fallback: fallback).wrappedValue = false
+
+            let recreated = AgentTranscriptDisclosureScope(store: store, workspaceID: nil, tabID: tab, itemID: item)
+            var remountedExpansion = false
+            let remounted = Binding(get: { remountedExpansion }, set: { remountedExpansion = $0 })
+            let automatic = recreated.binding(for: control, fallback: remounted, recordsChoice: false)
+            automatic.wrappedValue = true
+            XCTAssertFalse(automatic.wrappedValue)
+            XCTAssertFalse(remountedExpansion)
+            XCTAssertTrue(recreated.hasChoice(for: control))
+        }
+
+        func testRevealWorkDoesNotGrowWithHistory() async throws {
+            let short = try await countRevealWork(turns: 6)
+            let long = try await countRevealWork(turns: 60)
+            XCTAssertGreaterThanOrEqual(long.rows, short.rows * 8, "The long fixture must expose its history to the renderer")
+            XCTAssertLessThanOrEqual(long.built, short.built + 5)
+            XCTAssertLessThanOrEqual(long.measured, short.measured + 5)
+        }
+
+        private func countRevealWork(turns: Int) async throws -> (rows: Int, built: Int, measured: Int) {
+            let recorder = Recorder()
+            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
+            let fixture = try await makeFixture(turns: turns, recorder: recorder, deferMount: true)
+            defer {
+                AgentTranscriptTailRenderProbe.sink = nil
+                fixture.window.contentView = nil
+                fixture.window.close()
+            }
+            let last = try XCTUnwrap(fixture.source.last?.id)
+            XCTAssertNil(recorder.bodies[last])
+            // Supply an intentionally uncompressed presentation. The production retention policy
+            // can otherwise reduce 300 source messages to 64 rows before the host sees them.
+            let blocks = fixture.source.map { item in
+                AgentTranscriptRenderBlock(
+                    id: item.id.uuidString, kind: item.kind == .user ? .request : .standaloneAssistant,
+                    turnID: item.id, retentionTier: .full, rows: [item], isArchived: false
+                )
+            }
+            var snapshot = fixture.store.snapshot
+            let presentation = snapshot.presentation
+            snapshot.presentationRevision += 1
+            snapshot.presentation = .init(
+                tabID: fixture.tabID, revision: presentation.revision + 1,
+                visibleBlocks: blocks, workingBlocks: blocks,
+                visibleRows: fixture.source, workingRows: fixture.source,
+                isTranscriptWindowExpanded: true, bindingsHydrated: presentation.bindingsHydrated,
+                hydratedPersistentBinding: presentation.hydratedPersistentBinding,
+                hydratedBindingTransitionGeneration: presentation.hydratedBindingTransitionGeneration,
+                metadata: presentation.metadata
+            )
+            fixture.store.update(snapshot)
+            let hiddenBodies = recorder.bodies.count
+            let hiddenMeasurements = recorder.counts.count(where: { ($0.value["size"] ?? 0) > 0 })
+            recorder.bodies = [:]
+            recorder.counts = [:]
+            fixture.window.contentView = fixture.host
+            var serial = recorder.serial
+            var changedAt = ProcessInfo.processInfo.systemUptime
+            try await wait(fixture, seconds: 8, gate: "revealed tail and settled realization") {
+                if serial != recorder.serial {
+                    serial = recorder.serial
+                    changedAt = ProcessInfo.processInfo.systemUptime
+                }
+                return recorder.bodies[last] != nil && ProcessInfo.processInfo.systemUptime - changedAt >= 0.25
+            }
+            let rows = fixture.store.snapshot.presentation.visibleRows.count
+            let built = recorder.bodies.count
+            let measured = recorder.counts.count(where: { ($0.value["size"] ?? 0) > 0 })
+            let sizes = recorder.counts.values.reduce(0) { $0 + ($1["size"] ?? 0) }
+            let bodyCalls = recorder.bodies.values.reduce(0, +)
+            print("TRANSCRIPT_REVEAL turns=\(turns) rows=\(rows) hiddenBuilt=\(hiddenBodies) hiddenMeasured=\(hiddenMeasurements) built=\(built) measured=\(measured) bodyCalls=\(bodyCalls) sizeCalls=\(sizes)")
+            return (rows, built, measured)
+        }
+
         func testRowBoundaryKeepsNativeIdentitySelectionAndDeliversChangedInputs() async throws {
             let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -101,7 +229,7 @@
             }
             let recorder = Recorder()
             AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
-            let fixture = try await makeFixture(turns: 10, recorder: recorder)
+            let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600)
             defer { fixture.window.contentView = nil
                 fixture.window.close()
             }
@@ -240,15 +368,15 @@
             }
             let recorder = Recorder()
             AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
-            let fixture = try await makeFixture(turns: 10, recorder: recorder)
+            let fixture = try await makeFixture(turns: 10, recorder: recorder, viewportHeight: 2600)
             defer { fixture.window.contentView = nil
                 fixture.window.close()
             }
             let userID = fixture.source[45].id
             let tailID = fixture.source[49].id
-            let ordinaryID = fixture.source[41].id
-            let loginID = fixture.source[42].id
-            let bashID = fixture.source[43].id
+            let ordinaryID = fixture.source[46].id
+            let loginID = fixture.source[47].id
+            let bashID = fixture.source[48].id
             try await wait(fixture, seconds: 60, gate: "rich native witness") { self.hasRichWitness(userID, in: fixture) }
             var next = fixture.store.snapshot
             for (id, message) in [(ordinaryID, "Ordinary settled error"), (loginID, CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)] {
@@ -274,7 +402,7 @@
             let binding = try XCTUnwrap(session.currentRestorationBindingToken)
             let beforeSave = fixture.store.snapshot
             session.isDirty = true
-            vm.scheduleSave(for: session)
+            vm.persistenceRuntime.scheduleSave(for: session)
             let save = try XCTUnwrap(session.saveDebounceTask)
             await save.value
             XCTAssertFalse(session.isDirty, "The scheduled save must actually complete")
@@ -317,8 +445,8 @@
             XCTAssertEqual(recorder.counts[userID]?["update", default: 0] ?? 0, 0)
 
             // Exercise the normal source mutation, coalescer and VM publication path too.
-            vm.enqueueAssistantDelta(" NORMAL_VM_DELTA", session: session)
-            vm.flushPendingAssistantDelta(session)
+            vm.streamRuntime.enqueueAssistantDelta(" NORMAL_VM_DELTA", session: session)
+            vm.streamRuntime.flushPendingAssistantDelta(session)
             try await wait(fixture, seconds: 5, gate: "normal VM delta reaches attached native storage") {
                 recorder.attached(tailID, window: fixture.window).contains { $0.string.contains("NORMAL_VM_DELTA") }
             }
@@ -330,224 +458,6 @@
             var projectedStreaming: Bool {
                 self == .shortNarration
             }
-        }
-
-        func testStreamingTailInvalidationAcrossSessionSizes() async throws {
-            try await measureWorkload(.richConclusion)
-        }
-
-        func testStreamingShortNarrationInvalidationAcrossSessionSizes() async throws {
-            try await measureWorkload(.shortNarration)
-        }
-
-        private func measureWorkload(_ workload: Workload) async throws {
-            try XCTSkipUnless(ProcessInfo.processInfo.environment["RPCE_RUN_SCALE_TESTS"] == "1", "Opt-in transcript diagnostic: docs/designs/optimize-streaming-tail-runs.md (local report)")
-            let oldAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
-            let oldFont = FontScaleManager.shared.preset
-            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            FontScaleManager.shared.setPreset(.normal)
-            defer {
-                GlobalSettingsStore.shared.setMCPAutoStart(oldAutoStart, commit: false)
-                FontScaleManager.shared.setPreset(oldFont)
-            }
-            for (repeatIndex, order) in [[10, 40, 200], [40, 200, 10], [200, 10, 40]].enumerated() {
-                for turns in order {
-                    print("TAIL_SETUP turns=\(turns) repeat=\(repeatIndex + 1)")
-                    try await run(turns: turns, repeatIndex: repeatIndex + 1, workload: workload)
-                }
-            }
-        }
-
-        private func run(turns: Int, repeatIndex: Int, workload: Workload) async throws {
-            let recorder = Recorder()
-            AgentTranscriptTailRenderProbe.sink = { recorder.receive($0) }
-            defer { AgentTranscriptTailRenderProbe.sink = nil }
-            let fixture = try await makeFixture(turns: turns, recorder: recorder, workload: workload)
-            defer {
-                fixture.window.contentView = nil
-                fixture.window.close()
-            }
-            let snapshot = fixture.store.snapshot
-            let olderIDs = Set(fixture.source.filter { $0.sequenceIndex < (turns - 1) * 5 && $0.kind == .user }.map(\.id))
-            let activeID = fixture.source[(turns - 1) * 5].id
-            let tailID = try XCTUnwrap(fixture.source.last?.id)
-            print("TAIL_PRESENTATION turns=\(turns) repeat=\(repeatIndex) blocks=\(snapshot.presentation.visibleBlocks.count) rows=\(snapshot.presentation.visibleRows.count) hydrated=\(snapshot.isHydrated) pane=\(snapshot.panePresentation) font=\(FontScaleManager.shared.preset) viewport=1000x800 sourceTailStreaming=\(fixture.source.last?.isStreaming == true) projectedTailStreaming=\(snapshot.presentation.visibleRows.last(where: { $0.id == tailID })?.isStreaming == true)")
-            var failure: Error?
-            do {
-                guard snapshot.currentTabID == fixture.tabID, snapshot.presentation.tabID == fixture.tabID,
-                      snapshot.isHydrated, snapshot.panePresentation == .transcript
-                else { throw GateFailure(description: "production pane scope/hydration") }
-                try await wait(fixture, seconds: 60, gate: "attached rich native older/active witnesses") {
-                    olderIDs.contains { self.hasRichWitness($0, in: fixture) }
-                        && self.hasRichWitness(activeID, in: fixture)
-                        && fixture.host.layouts > 0
-                        && recorder.counts.values.contains { $0["ensureLayout", default: 0] > 0 }
-                }
-                print("TAIL_MOUNT_GATE passed olderRows=\(olderIDs.count(where: { self.hasRichWitness($0, in: fixture) })) active=\(recorder.attached(activeID, window: fixture.window).count) tail=\(recorder.attached(tailID, window: fixture.window).count)")
-                try await calibrateNativeUpdate(fixture, rowID: activeID)
-                try await measureChunks(fixture, turns: turns, repeatIndex: repeatIndex, tailID: tailID, workload: workload)
-            } catch {
-                print("TAIL_BASELINE_UNAVAILABLE turns=\(turns) repeat=\(repeatIndex) gate=\(error) bodies=\(recorder.bodies.count) nativeInstances=\(recorder.natives.count) attached=\(recorder.natives.values.count(where: { $0.view?.window === fixture.window })) layouts=\(fixture.host.layouts) nativeCounts=\(recorder.counts.values.reduce(into: [String: Int]()) { result, counts in for (key, value) in counts { result[key, default: 0] += value } })")
-                failure = error
-            }
-            AgentTranscriptTailRenderProbe.sink = nil
-            fixture.window.contentView = nil
-            fixture.window.close()
-            await fixture.state.tearDown()
-            ownedStates.removeAll { $0 === fixture.state }
-            if let failure { throw failure }
-        }
-
-        private func measureChunks(_ fixture: Fixture, turns: Int, repeatIndex: Int, tailID: UUID, workload: Workload) async throws {
-            let recorder = fixture.recorder
-            let evaluated = Set(recorder.bodies.keys)
-            let activeIDs = Set(fixture.source.filter { $0.sequenceIndex >= (turns - 1) * 5 }.map(\.id)).subtracting([tailID])
-            let cohorts: [(String, Set<UUID>)] = [
-                ("older", evaluated.subtracting(activeIDs).subtracting([tailID])),
-                ("activeStable", evaluated.intersection(activeIDs)), ("tail", [tailID])
-            ]
-            guard cohorts[0].1.count > 0, cohorts[1].1.count > 0 else { throw GateFailure(description: "stable cohorts empty") }
-            let mountedIDs = Set(recorder.natives.values.compactMap { $0.view?.window === fixture.window ? $0.rowID : nil })
-            var base = fixture.store.snapshot
-            var tail = try XCTUnwrap(base.presentation.visibleRows.first { $0.id == tailID })
-            let vm = fixture.state.agentModeViewModel
-            let session = vm.session(for: fixture.tabID)
-            let runInteraction = fixture.state.agentModeViewModel.ui.runInteraction.snapshot
-            guard runInteraction.runState == .running else {
-                throw GateFailure(description: "canonical run interaction must be running")
-            }
-            guard tail.isStreaming == workload.projectedStreaming, session.items.last?.isStreaming == true else {
-                throw GateFailure(description: "unexpected source/projected streaming state for \(workload.rawValue)")
-            }
-            let tailBlockKinds = base.presentation.visibleBlocks.filter { $0.rows.contains { $0.id == tailID } }.map { String(describing: $0.kind) }
-            print("TAIL_ROUTE turns=\(turns) repeat=\(repeatIndex) runState=\(runInteraction.runState) projectedStreaming=\(tail.isStreaming) blockKinds=\(tailBlockKinds) cadence=\(tail.isStreaming ? "streamingCoalesced" : "immediate")")
-            guard !MarkdownStreamingFreezeBoundaryResolver.shouldConsiderSegmentation(for: tail.text + String(repeating: "x", count: 9 * 128)) else {
-                throw GateFailure(description: "workload exceeds single native renderer boundary")
-            }
-            var publications = 0
-            let subscription = fixture.store.$snapshot.dropFirst().sink { _ in publications += 1 }
-            defer { subscription.cancel() }
-            for ordinal in 0 ... 8 {
-                // Narration stays below the production substantive-assistant boundary (80 characters).
-                let marker = workload == .richConclusion ? String(format: "CHUNK%02d", ordinal) : "n\(ordinal)"
-                let delta = workload == .richConclusion ? String(repeating: "x", count: 128 - marker.utf8.count) + marker : marker
-                let sourceBefore = session.items
-                let expectedText = tail.text + delta
-                recorder.bodies = [:]
-                recorder.blocks = [:]
-                recorder.counts = [:]
-                recorder.latestBody = [:]
-                recorder.footers = [:]
-                publications = 0
-                let layoutsBefore = fixture.host.layouts
-                let cpuBefore = try mainThreadCPU()
-                let start = ProcessInfo.processInfo.systemUptime
-                vm.enqueueAssistantDelta(delta, session: session)
-                vm.flushPendingAssistantDelta(session)
-                var driveMS = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                var serial = recorder.serial
-                var lastChange = ProcessInfo.processInfo.systemUptime
-                var quietTurns = 0
-                var acknowledged = false
-                while ProcessInfo.processInfo.systemUptime - start < 5 {
-                    let driveStart = ProcessInfo.processInfo.systemUptime
-                    fixture.host.layoutSubtreeIfNeeded()
-                    driveMS += (ProcessInfo.processInfo.systemUptime - driveStart) * 1000
-                    let now = ProcessInfo.processInfo.systemUptime
-                    if recorder.serial != serial {
-                        serial = recorder.serial
-                        lastChange = now
-                        quietTurns = 0
-                    } else { quietTurns += 1 }
-                    let ready = publications >= 1 && recorder.latestBody[tailID] == expectedText
-                        && recorder.attached(tailID, window: fixture.window).contains { $0.string.contains(marker) }
-                    if ready, quietTurns >= 2, now - lastChange >= 0.22 { acknowledged = true
-                        break
-                    }
-                    try await Task.sleep(for: .milliseconds(20))
-                }
-                let wallMS = (ProcessInfo.processInfo.systemUptime - start) * 1000
-                let cpuMS = try (mainThreadCPU()) - cpuBefore
-                let next = fixture.store.snapshot
-                tail = try XCTUnwrap(next.presentation.visibleRows.first { $0.id == tailID })
-                guard acknowledged, publications >= 1, tail.text == expectedText,
-                      tail.isStreaming == workload.projectedStreaming,
-                      session.items.last?.isStreaming == true,
-                      sourceBefore.filter({ $0.id != tailID }) == session.items.filter({ $0.id != tailID }),
-                      base.presentation.visibleRows.filter({ $0.id != tailID }) == next.presentation.visibleRows.filter({ $0.id != tailID }),
-                      base.presentation.visibleBlocks.map(\.id) == next.presentation.visibleBlocks.map(\.id),
-                      base.presentation.rowAnchorIndex == next.presentation.rowAnchorIndex,
-                      vm.ui.runInteraction.snapshot == runInteraction
-                else {
-                    throw GateFailure(description: "\(workload.rawValue) chunk=\(ordinal) VM marker/native/settle/stable-input gate publications=\(publications) projectedStreaming=\(tail.isStreaming)")
-                }
-                if ordinal > 0 {
-                    var record: [String: Any] = [
-                        "workload": workload.rawValue,
-                        "sourceStreaming": session.items.last?.isStreaming == true,
-                        "deltaBytes": delta.utf8.count,
-                        "turns": turns,
-                        "repeat": repeatIndex,
-                        "chunk": ordinal,
-                        "revision": next.presentationRevision,
-                        "publications": publications,
-                        "runState": runInteraction.runState.rawValue,
-                        "projectedStreaming": tail.isStreaming,
-                        "tailBlockKinds": tailBlockKinds,
-                        "mainDriveElapsedMS": driveMS,
-                        "mainThreadCPUMS": cpuMS,
-                        "settleWallMS": wallMS,
-                        "hostLayouts": fixture.host.layouts - layoutsBefore,
-                        "blockBuildCalls": recorder.blocks.values.reduce(0, +),
-                        "blockBuildCallsByID": recorder.blocks,
-                        "presentedRows": base.presentation.visibleRows.count,
-                        "presentedBlocks": base.presentation.visibleBlocks.count
-                    ]
-                    // Include newly evaluated/mounted IDs, not just the setup population.
-                    let observed = Set(recorder.bodies.keys).union(recorder.counts.keys).union(recorder.footers.keys)
-                    let chunkCohorts: [(String, Set<UUID>)] = [
-                        ("older", observed.subtracting(activeIDs).subtracting([tailID])),
-                        ("activeStable", observed.intersection(activeIDs)), ("tail", [tailID])
-                    ]
-                    for (name, ids) in chunkCohorts {
-                        var counters = Dictionary(uniqueKeysWithValues: ["make", "update", "replacement", "size", "ensureLayout", "draw"].map { ($0, 0) })
-                        for id in ids {
-                            for (key, value) in recorder.counts[id] ?? [:] {
-                                counters[key, default: 0] += value
-                            }
-                        }
-                        record[name] = [
-                            "setupEvaluatedDenominator": cohorts.first { $0.0 == name }!.1.count,
-                            "observedIDs": ids.map(\.uuidString).sorted(),
-                            "evaluatedDenominator": ids.count,
-                            "setupMountedNativeRows": cohorts.first { $0.0 == name }!.1.intersection(mountedIDs).count,
-                            "bodyCalls": ids.reduce(0) { $0 + recorder.bodies[$1, default: 0] },
-                            "bodyDistinct": ids.count(where: { recorder.bodies[$0, default: 0] > 0 }),
-                            "native": counters
-                        ] as [String: Any]
-                    }
-                    let json = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
-                    print("TAIL_SAMPLE \(String(decoding: json, as: UTF8.self))")
-                } else { print("TAIL_WARMUP passed turns=\(turns) repeat=\(repeatIndex)") }
-                base = next
-            }
-        }
-
-        /// CPU consumed by the current main thread, including callbacks between driver intervals.
-        private func mainThreadCPU() throws -> Double {
-            guard Thread.isMainThread else { throw GateFailure(description: "CPU clock off main thread") }
-            let thread = mach_thread_self()
-            defer { mach_port_deallocate(mach_task_self_, thread) }
-            var info = thread_basic_info_data_t()
-            var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<integer_t>.size)
-            let result = withUnsafeMutablePointer(to: &info) { pointer in
-                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                    thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
-                }
-            }
-            guard result == KERN_SUCCESS else { throw GateFailure(description: "main-thread CPU clock unavailable") }
-            return Double(info.user_time.seconds + info.system_time.seconds) * 1000
-                + Double(info.user_time.microseconds + info.system_time.microseconds) / 1000
         }
 
         private func hasRichWitness(_ id: UUID, in fixture: Fixture) -> Bool {
@@ -646,10 +556,14 @@
                 // A scheduler/coalescer servicing interval, never a substitute for the readiness oracle.
                 try await Task.sleep(for: .milliseconds(20))
             }
+            XCTFail("Transcript fixture did not reach: \(gate)")
             throw GateFailure(description: gate)
         }
 
-        private func makeFixture(turns: Int, recorder: Recorder, workload: Workload = .richConclusion) async throws -> Fixture {
+        private func makeFixture(
+            turns: Int, recorder: Recorder, workload: Workload = .richConclusion,
+            deferMount: Bool = false, viewportHeight: CGFloat = 800
+        ) async throws -> Fixture {
             _ = NSApplication.shared
             let state = WindowState(
                 agentModeViewModelFactory: { windowID, prompt, manager, server in
@@ -717,23 +631,42 @@
                 throw GateFailure(description: "live fixture did not publish running interaction")
             }
 
-            let parent = AgentModeDetailWithSidebarView(
-                agentModeVM: vm, runtimeVM: vm.ui.runtimeMetrics.runtimeVM, statusPillsUI: vm.ui.statusPills,
-                contextBuilderAgentVM: state.contextBuilderAgentViewModel, oracleViewModel: state.oracleViewModel,
-                promptManager: state.promptManager, workspaceSearchService: state.workspaceSearchService,
-                selectionCoordinator: state.selectionCoordinator, stressHarness: nil, windowID: state.windowID,
-                currentTabID: tab.id, codexManagedLoginAction: CodexManagedLoginAction(
-                    ownerID: ObjectIdentifier(vm),
-                    browser: { _ in throw Refused.providerLaunch }, deviceCode: { _ in throw Refused.providerLaunch }
-                )
-            ).environment(\.agentWindowIsFocused, false)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 800), styleMask: [.titled], backing: .buffered, defer: false)
+            let login = CodexManagedLoginAction(
+                ownerID: ObjectIdentifier(vm),
+                browser: { _ in throw Refused.providerLaunch }, deviceCode: { _ in throw Refused.providerLaunch }
+            )
+            let store = deferMount ? AgentTranscriptUIStore() : vm.ui.transcript
+            let parent: AnyView
+            if deferMount {
+                // The realization diagnostic owns its input so mount-time VM sync cannot reapply retention.
+                store.update(vm.ui.transcript.snapshot)
+                parent = AnyView(AgentModeChatDetailView(
+                    agentModeVM: vm, transcriptUI: store, runInteractionUI: vm.ui.runInteraction,
+                    statusPillsUI: vm.ui.statusPills, openContextDrawerFiles: {},
+                    contextBuilderAgentVM: state.contextBuilderAgentViewModel, isContextBuilderQuestionPresented: false,
+                    oracleViewModel: state.oracleViewModel, promptManager: state.promptManager,
+                    workspaceSearchService: state.workspaceSearchService, selectionCoordinator: state.selectionCoordinator,
+                    stressHarness: nil, runtimeVM: vm.ui.runtimeMetrics.runtimeVM, windowID: state.windowID,
+                    currentTabID: tab.id, codexManagedLoginAction: login
+                ))
+            } else {
+                parent = AnyView(AgentModeDetailWithSidebarView(
+                    agentModeVM: vm, runtimeVM: vm.ui.runtimeMetrics.runtimeVM, statusPillsUI: vm.ui.statusPills,
+                    contextBuilderAgentVM: state.contextBuilderAgentViewModel, oracleViewModel: state.oracleViewModel,
+                    promptManager: state.promptManager, workspaceSearchService: state.workspaceSearchService,
+                    selectionCoordinator: state.selectionCoordinator, stressHarness: nil, windowID: state.windowID,
+                    currentTabID: tab.id, codexManagedLoginAction: login
+                ))
+            }
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: viewportHeight), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            let host = CountingHost(rootView: AnyView(parent))
-            window.contentView = host
-            // Never order the window, activate the app, reassign rootView, or force drawing.
-            host.layoutSubtreeIfNeeded()
-            return Fixture(state: state, tabID: tab.id, host: host, window: window, source: source, recorder: recorder)
+            let host = CountingHost(rootView: AnyView(parent.environment(\.agentWindowIsFocused, false)))
+            if !deferMount {
+                window.contentView = host
+                // Never order the window, activate the app, reassign rootView, or force drawing.
+                host.layoutSubtreeIfNeeded()
+            }
+            return Fixture(state: state, tabID: tab.id, host: host, window: window, source: source, recorder: recorder, store: store)
         }
 
         private static func id(_ value: Int) -> UUID {

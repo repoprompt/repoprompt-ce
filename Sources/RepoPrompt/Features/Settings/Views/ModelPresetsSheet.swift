@@ -1,5 +1,7 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct ModelPresetsSheet: View {

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 
 struct MCPMutationRetryableFailure: Error, Equatable {
@@ -38,6 +39,18 @@ struct MCPMutationRetryableFailure: Error, Equatable {
         )
     }
 
+    /// A window-exclusive call stayed queued behind its window's lease holder until the pre-write
+    /// wait budget ran out. It never reached its provider; the holder keeps its lease.
+    static func admissionTimeout() -> MCPMutationRetryableFailure {
+        MCPMutationRetryableFailure(
+            errorCode: "tool_execution_admission_timeout",
+            errorMessage: "This call waited longer than the \(MCPTimeoutPolicy.mutationPreWriteWaitBudgetSeconds) s admission limit for an earlier tool call in its window or on its connection to finish, so it was not started. No edits or other changes were applied.",
+            retryable: true,
+            retryAfterMilliseconds: retryDelayMilliseconds,
+            suggestion: "Retry after the suggested delay. This call never started, so replay is safe."
+        )
+    }
+
     static func worktreeScopeHydrating() -> MCPMutationRetryableFailure {
         MCPMutationRetryableFailure(
             errorCode: "worktree_scope_hydrating",
@@ -73,19 +86,37 @@ struct MCPMutationRetryableFailure: Error, Equatable {
     }
 }
 
+extension MCPMutationRetryableFailure {
+    init(_ authority: MCPFileToolAuthorityFailure) {
+        if authority == .worktreeScopeUnavailable {
+            self = .worktreeScopeUnavailable(missingPhysicalRootPaths: [])
+        } else {
+            self.init(
+                errorCode: authority.errorCode,
+                errorMessage: authority.localizedDescription,
+                retryable: authority.retryable,
+                retryAfterMilliseconds: MCPFileToolAuthorityFailure.retryAfterMilliseconds,
+                suggestion: "Refresh the originating workspace or session binding before retrying."
+            )
+        }
+    }
+}
+
 extension ToolResultDTOs.FileActionReply {
     static func retryableFailure(
         action: String,
         path: String,
         newPath: String?,
-        failure: MCPMutationRetryableFailure
+        failure: MCPMutationRetryableFailure,
+        operationID: String
     ) -> ToolResultDTOs.FileActionReply {
         ToolResultDTOs.FileActionReply(
             status: "failed",
             action: action,
             path: path,
             newPath: newPath,
-            warning: nil,
+            operationID: operationID,
+            mutationState: "not_applied",
             errorMessage: failure.errorMessage,
             errorCode: failure.errorCode,
             retryable: failure.retryable,

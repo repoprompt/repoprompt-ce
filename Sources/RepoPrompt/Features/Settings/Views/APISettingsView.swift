@@ -1,5 +1,7 @@
 import AppKit
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct APISettingsView: View {

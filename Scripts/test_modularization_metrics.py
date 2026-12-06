@@ -79,6 +79,8 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(metrics["app_static_shared_declarations"], 1)
         self.assertEqual(metrics["app_shared_accessor_uses"], 1)  # only the real call site; comment excluded
         self.assertEqual(metrics["app_userdefaults_standard_uses"], 1)
+        self.assertEqual(metrics["tests_app_target_swift_files"], 1)
+        self.assertEqual(metrics["tests_app_target_swift_lines"], 2)
         self.assertEqual(metrics["tests_testable_import_app_files"], 1)
         self.assertEqual(metrics["tests_sleep_calls"], 1)
         self.assertEqual(metrics["app_wrong_way_file_edges"], 1)  # Utilities -> App; unranked Features/Chat ignored
@@ -249,6 +251,47 @@ class RatchetCommandTests(unittest.TestCase):
         current = dict(baseline, tests_sleep_calls=6)
         self.assertEqual(mm.baseline_raises(current, baseline), ["tests_sleep_calls: 5 -> 6"])
         self.assertEqual(mm.baseline_raises(dict(baseline, tests_sleep_calls=4), baseline), [])
+
+    def test_app_test_size_metrics_track_only_repo_prompt_tests_and_refuse_upward_update(self) -> None:
+        self.assertIn("tests_app_target_swift_files", mm.TRACKED_METRICS)
+        self.assertIn("tests_app_target_swift_lines", mm.TRACKED_METRICS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fixture(root)
+            write(root, "Tests/RepoPromptCodeMapCoreTests/CoreTests.swift", "let ignored = 1\n" * 10)
+            baseline = root / "ratchets.json"
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            recorded = json.loads(baseline.read_text(encoding="utf-8"))["metrics"]
+            self.assertEqual(recorded["tests_app_target_swift_files"], 1)
+            self.assertEqual(recorded["tests_app_target_swift_lines"], 2)
+
+            # Adding tests in an app-free module target must not grow RepoPromptTests size.
+            write(root, "Tests/RepoPromptCodeMapCoreTests/MoreCoreTests.swift", "let alsoIgnored = 2\n" * 5)
+            module_only = self.run_cli(root, baseline)
+            self.assertEqual(module_only.returncode, 0, module_only.stderr)
+            self.assertNotIn("tracked metrics grew", module_only.stdout)
+
+            # Growing Tests/RepoPromptTests reports tracked drift and refuses upward update without override.
+            write(root, "Tests/RepoPromptTests/ExtraTests.swift", "func testExtra() {}\n" * 3)
+            grown = self.run_cli(root, baseline)
+            self.assertEqual(grown.returncode, 0, grown.stderr)
+            self.assertIn("tests_app_target_swift_files: 1 -> 2", grown.stdout)
+            self.assertIn("tests_app_target_swift_lines: 2 -> 5", grown.stdout)
+            refused = self.run_cli(root, baseline, "update")
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("refusing to raise baseline", refused.stderr)
+            self.assertIn("tests_app_target_swift_files: 1 -> 2", refused.stderr)
+            self.assertIn("tests_app_target_swift_lines: 2 -> 5", refused.stderr)
+
+            # Shrinking Tests/RepoPromptTests reports improvement and allows plain downward update.
+            (root / "Tests/RepoPromptTests/ExtraTests.swift").unlink()
+            write(root, "Tests/RepoPromptTests/ChatTests.swift", "@testable import RepoPromptApp\n")
+            improved = self.run_cli(root, baseline)
+            self.assertEqual(improved.returncode, 0, improved.stderr)
+            self.assertIn("tests_app_target_swift_lines: 2 -> 1", improved.stdout)
+            self.assertEqual(self.run_main("update", "--root", tmp, "--baseline", str(baseline)), 0)
+            updated = json.loads(baseline.read_text(encoding="utf-8"))["metrics"]
+            self.assertEqual(updated["tests_app_target_swift_lines"], 1)
 
     def test_check_fails_without_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

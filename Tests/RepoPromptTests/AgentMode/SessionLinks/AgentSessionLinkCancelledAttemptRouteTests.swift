@@ -40,7 +40,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         let successorConnectionID = UUID()
         await manager.debugInstallDirectAdmissionConnectionForTesting(
             connectionID: oldConnectionID,
-            connection: CancelledAttemptRouteTestConnection(),
+            connection: TestMCPServerConnection(),
             pendingClientID: clientName
         )
         let capturedGeneration = await MCPRoutingWaiter.generation(runID: observer.runID)
@@ -85,7 +85,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
 
         await manager.debugInstallDirectAdmissionConnectionForTesting(
             connectionID: successorConnectionID,
-            connection: CancelledAttemptRouteTestConnection(),
+            connection: TestMCPServerConnection(),
             pendingClientID: clientName
         )
         let applied = await manager.debugApplyPendingPolicy(
@@ -192,7 +192,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             )
             XCTAssertNotNil(token, "the live route survives a cancelled attempt")
             XCTAssertNotNil(
-                window(observer).agentSessionLinkPromptContext(for: observer.session),
+                window(observer).linkExecutionRuntime.agentSessionLinkPromptContext(for: observer.session),
                 "the observer's prompt gate stays open on the still-mapped connection"
             )
             _ = try await observer.manager.debugListToolNames(for: observer.connectionID)
@@ -249,13 +249,13 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             session.runState = .idle
             session.oversight.periodicIdleWakeEnabled = true
             session.oversight.periodicIdleWakeIntervalSeconds = 21600
-            XCTAssertNotNil(viewModel.agentSessionLinkPromptContext(for: session), "prompt gate")
+            XCTAssertNotNil(viewModel.linkExecutionRuntime.agentSessionLinkPromptContext(for: session), "prompt gate")
             XCTAssertTrue(
-                AgentModeViewModel.agentSessionLinkPeriodicWakeSessionIsIdle(session),
-                "idle: \(AgentModeViewModel.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))"
+                AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session),
+                "idle: \(AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(session: session, endpointMatchesGrant: true, isClosing: false))"
             )
-            XCTAssertTrue(viewModel.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: observer.endpoint), "periodic eligibility")
-            viewModel.agentSessionLinkReconcilePeriodicWake(for: observer.endpoint)
+            XCTAssertTrue(viewModel.linkExecutionRuntime.agentSessionLinkPeriodicWakeIsEligible(session, endpoint: observer.endpoint), "periodic eligibility")
+            viewModel.linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: observer.endpoint)
             XCTAssertNotNil(
                 session.oversight.periodicDeadline,
                 "the periodic idle wake must still arm after a cancelled reused-run attempt"
@@ -266,7 +266,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             session.oversight.periodicIdleWakeEnabled = false
             session.oversight.autoWakeOnUpdates = true
             session.runState = .running
-            viewModel.agentSessionLinkPublishPassiveStatusNotices(
+            viewModel.linkExecutionRuntime.agentSessionLinkPublishPassiveStatusNotices(
                 laneSnapshot(observerEndpoint: observer.endpoint),
                 to: observer.endpoint
             )
@@ -276,7 +276,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertNotEqual(reserved?.phase, .cancelledBeforeDispatch)
             XCTAssertEqual(reserved?.admissionBasis, .routineStatusOrOverflow)
             if let reserved {
-                viewModel.cancelAgentSessionLinkAutoWake(for: reserved.observerEndpoint, reason: .settingDisabled)
+                viewModel.linkExecutionRuntime.cancelAgentSessionLinkAutoWake(for: reserved.observerEndpoint, reason: .settingDisabled)
             }
         #else
             throw XCTSkip("Requires DEBUG MCP routing fixtures.")
@@ -364,7 +364,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             }
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: consumedConnectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             // Consume the lease's first one-shot policy on the old process's child, then retire it.
@@ -391,7 +391,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertEqual(replacementPolicies.count(where: { $0.runID == runID }), 1)
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: successorConnectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             let waiter = Task {
@@ -801,7 +801,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                         sessionID: sessionID, on: session, updateWorkspaceMetadata: true
                     ))
                 } else {
-                    XCTAssertEqual(window.agentModeViewModel.test_bindingRejection(sessionID: sessionID, on: session), .conflictingWriter)
+                    XCTAssertEqual(window.agentModeViewModel.runtimeSessionStore.bindingRejection(sessionID, on: session), .conflictingWriter)
                     XCTAssertNil(window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
                     XCTAssertNil(session.persistentSessionBindingIdentity)
                     // Discovery still diagnoses legacy corruption, even though normal installation
@@ -852,7 +852,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let duplicateTabID = UUID()
             workspace.workspaces[0].composeTabs.append(ComposeTabState(id: duplicateTabID, name: "Duplicate", activeAgentSessionID: sessionID))
             let duplicate = vm.session(for: duplicateTabID)
-            XCTAssertEqual(vm.test_bindingRejection(sessionID: sessionID, on: duplicate), .conflictingWriter)
+            XCTAssertEqual(vm.runtimeSessionStore.bindingRejection(sessionID, on: duplicate), .conflictingWriter)
             XCTAssertNil(vm.test_installPersistentSessionBinding(sessionID: sessionID, on: duplicate))
             XCTAssertNil(duplicate.persistentSessionBindingIdentity)
             duplicate.testInstallPersistentSessionBinding(sessionID: sessionID)
@@ -903,30 +903,30 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 connectionID: fixture.connectionID, clientName: clientName,
                 windowID: fixture.window.windowID, runPurpose: .agentModeRun
             )
-            let original = try XCTUnwrap(server.tabContextByConnectionID[fixture.connectionID])
+            let original = try XCTUnwrap(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
             let binding = fixture.session.persistentSessionBindingIdentity
             let sessionCount = fixture.window.agentModeViewModel.sessions.count
-            let pendingCount = server.pendingPolicyRunIDMappingTokenIDByRunID.count
+            let pendingCount = server.runRouteBindings.pendingPolicyTokenIDByRunID.count
             let contextGeneration = original.readFileAutoSelectionGeneration
-            let live = await server.resolveAgentSessionLinkModelObserverEndpoint(metadata: metadata, network: fixture.manager)
+            let live = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
             XCTAssertEqual(live, fixture.endpoint)
 
-            server.tabContextByConnectionID.removeValue(forKey: fixture.connectionID)
-            let cold = await server.resolveAgentSessionLinkModelObserverEndpoint(metadata: metadata, network: fixture.manager)
+            server.runRouteBindings.tabContextByConnectionID.removeValue(forKey: fixture.connectionID)
+            let cold = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
             XCTAssertNil(cold)
-            XCTAssertNil(server.tabContextByConnectionID[fixture.connectionID], "Must not rehydrate a missing context")
-            server.tabContextByConnectionID[fixture.connectionID] = original
-            server.connectionIDByRunID[fixture.runID] = UUID()
-            let stale = await server.resolveAgentSessionLinkModelObserverEndpoint(metadata: metadata, network: fixture.manager)
+            XCTAssertNil(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID], "Must not rehydrate a missing context")
+            server.runRouteBindings.tabContextByConnectionID[fixture.connectionID] = original
+            server.runRouteBindings.connectionIDByRunID[fixture.runID] = UUID()
+            let stale = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
             XCTAssertNil(stale, "A displaced connection must not claim the successor's route")
-            server.connectionIDByRunID[fixture.runID] = fixture.connectionID
+            server.runRouteBindings.connectionIDByRunID[fixture.runID] = fixture.connectionID
             XCTAssertEqual(fixture.session.persistentSessionBindingIdentity, binding)
             XCTAssertEqual(fixture.window.agentModeViewModel.sessions.count, sessionCount)
-            XCTAssertEqual(server.pendingPolicyRunIDMappingTokenIDByRunID.count, pendingCount)
-            XCTAssertEqual(server.tabContextByConnectionID[fixture.connectionID]?.readFileAutoSelectionGeneration, contextGeneration)
-            XCTAssertEqual(server.connectionIDToRunID[fixture.connectionID], fixture.runID)
+            XCTAssertEqual(server.runRouteBindings.pendingPolicyTokenIDByRunID.count, pendingCount)
+            XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.readFileAutoSelectionGeneration, contextGeneration)
+            XCTAssertEqual(server.runRouteBindings.connectionIDToRunID[fixture.connectionID], fixture.runID)
             await fixture.manager.removeConnection(fixture.connectionID)
-            let terminal = await server.resolveAgentSessionLinkModelObserverEndpoint(metadata: metadata, network: fixture.manager)
+            let terminal = await server.resolveAgentSessionLinkModelObserverEndpoint(route: server.routeResources, metadata: metadata, network: fixture.manager)
             XCTAssertNil(terminal, "A retained presentation snapshot cannot revive a terminal connection")
         }
 
@@ -980,7 +980,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 },
                 withHeartbeat: { _, _, _, _, operation in try await operation() },
                 resolveModelObserverEndpoint: { metadata in
-                    await window.mcpServer.resolveAgentSessionLinkModelObserverEndpoint(metadata: metadata, network: fixture.manager)
+                    await window.mcpServer.resolveAgentSessionLinkModelObserverEndpoint(route: window.mcpServer.routeResources, metadata: metadata, network: fixture.manager)
                 }, bridge: bridge
             )
             let args: [String: Value] = [
@@ -996,12 +996,12 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             XCTAssertNil(target.runID)
             XCTAssertTrue(target.items.isEmpty)
             target.saveDebounceTask?.cancel()
-            window.mcpServer.tabContextByConnectionID.removeValue(forKey: fixture.connectionID)
+            window.mcpServer.runRouteBindings.tabContextByConnectionID.removeValue(forKey: fixture.connectionID)
             do {
                 _ = try await service.execute(args: args)
                 XCTFail("Cold caller must fail closed")
             } catch { XCTAssertTrue(String(describing: error).contains("already-installed")) }
-            XCTAssertNil(window.mcpServer.tabContextByConnectionID[fixture.connectionID])
+            XCTAssertNil(window.mcpServer.runRouteBindings.tabContextByConnectionID[fixture.connectionID])
             XCTAssertEqual(target.saveRequestGeneration, before + 1)
         }
 
@@ -1079,7 +1079,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             session.installRunID(runID)
             let sessionID = try installRestoredBinding(on: session, in: window.agentModeViewModel)
             let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(window.agentModeViewModel, tabID: tabID)
-            window.agentModeViewModel.agentSessionLinkPublishPromptInventory(
+            window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkPublishPromptInventory(
                 AgentSessionLinkPromptInventory(
                     observerSessionID: sessionID,
                     linkSetRevision: 1,
@@ -1117,7 +1117,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             await manager.registerExpectedAgentPID(getpid(), for: clientName, runID: runID)
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
-                connection: CancelledAttemptRouteTestConnection(),
+                connection: TestMCPServerConnection(),
                 pendingClientID: clientName
             )
             if assertModelRoutePending { await manager.debugSuspendNextPendingPolicyCommit() }
@@ -1255,7 +1255,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
                 line: line
             )
             XCTAssertNotNil(
-                host.agentSessionLinkPromptContext(for: observer.session),
+                host.linkExecutionRuntime.agentSessionLinkPromptContext(for: observer.session),
                 "\(label): observer prompt gate open",
                 file: file,
                 line: line
@@ -1376,54 +1376,6 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
         }
     #endif
 }
-
-#if DEBUG
-    private actor CancelledAttemptRouteTestConnection: MCPServerConnection {
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        nonisolated var capabilityToken: String? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-        func stop() async {}
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {}
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {}
-        func sendProgress(
-            tool _: String,
-            kind _: RepoPromptProgressKind,
-            stage _: String,
-            message _: String
-        ) async {}
-    }
-#endif
 
 private actor ReplacementPolicyHookCounter {
     private var installs = 0

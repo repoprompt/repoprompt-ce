@@ -4,13 +4,22 @@ import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 
 /// Execution-location transactions belong to the exact writer, not its presenting tab. The host
 /// supplies resource/protocol adapters; this owner sequences preparation, effects and persistence.
 @MainActor
 final class AgentSessionWorktreeRuntime {
-    typealias Intent = AgentModeViewModel.WorktreeBindingTransitionIntent
-    typealias Confirmation = AgentModeViewModel.ExecutionLocationChangeConfirmation
+    enum Confirmation: Equatable {
+        case startedThreadRestart
+        case activeRunStop
+    }
+
+    enum Intent {
+        case initialSend
+        case userExecutionLocationChange(confirmation: Confirmation?)
+        case externalManagement
+    }
 
     enum TransitionError: LocalizedError {
         case unavailable(String)
@@ -46,22 +55,73 @@ final class AgentSessionWorktreeRuntime {
     }
 
     struct Resources {
-        let store: WorkspaceFileContextStore?
+        private let store: WorkspaceFileContextStore?
         let fallbackWorkspacePath: String?
         let declaredRepoPaths: [String]
         let storageDirectory: URL?
+        private let retainedRoots: AgentHostWorkspaceResources.Lease?
+        /// Hydrating a saved session does not imply its workspace roots have finished loading.
+        let awaitRootReadiness: @MainActor () async throws -> Void
+        let validatePlacement: (@MainActor () async throws -> Void)?
         let isCurrent: @MainActor () -> Bool
 
         init(
             store: WorkspaceFileContextStore?, fallbackWorkspacePath: String?,
-            declaredRepoPaths: [String], storageDirectory: URL? = nil, isCurrent: @escaping @MainActor () -> Bool
+            declaredRepoPaths: [String], storageDirectory: URL? = nil,
+            retainedRoots: AgentHostWorkspaceResources.Lease? = nil,
+            awaitRootReadiness: @escaping @MainActor () async throws -> Void,
+            validatePlacement: (@MainActor () async throws -> Void)? = nil,
+            isCurrent: @escaping @MainActor () -> Bool
         ) {
             self.store = store
             self.fallbackWorkspacePath = fallbackWorkspacePath
             self.declaredRepoPaths = declaredRepoPaths
             self.storageDirectory = storageDirectory
+            self.retainedRoots = retainedRoots
+            self.awaitRootReadiness = awaitRootReadiness
+            self.validatePlacement = validatePlacement
             self.isCurrent = isCurrent
         }
+
+        @MainActor
+        func logicalRoots() async throws -> [WorkspaceRootRef] {
+            try await awaitRootReadiness()
+            if let retainedRoots { return retainedRoots.roots }
+            guard let store else { throw TransitionError.stale }
+            return await store.rootRefs(scope: .visibleWorkspace)
+        }
+
+        @MainActor
+        func lookup(
+            for source: AgentWorkspaceLookupContextSource
+        ) async throws -> (context: WorkspaceLookupContext, roots: [WorkspaceRootRef], mappings: [DomainMutationPhysicalRootMapping]) {
+            try await awaitRootReadiness()
+            guard let store else { throw TransitionError.stale }
+            let lookup: WorkspaceLookupContext = if let retainedRoots {
+                try await retainedRoots.lookupContext(for: source)
+            } else {
+                try await AgentWorkspaceLookupContextResolver.requiredLookupContext(source: source, store: store)
+            }
+            let roots = await store.rootRefs(scope: lookup.rootScope)
+            let mappings = await lookup.domainMutationPhysicalRootMappings(store: store)
+            guard isCurrent() else { throw TransitionError.stale }
+            return (lookup, roots, mappings)
+        }
+
+        @MainActor
+        func makeBindingMaterializer() -> WorkspaceRootBindingProjectionMaterializer? {
+            store.map(WorkspaceRootBindingProjectionMaterializer.init(store:))
+        }
+
+        func refreshMergedWorktree(at path: String) async {
+            _ = await store?.awaitAppliedIngressForExplicitRequest(userPath: path, fallbackScope: .allLoaded)
+        }
+
+        #if DEBUG
+            var test_store: WorkspaceFileContextStore? {
+                store
+            }
+        #endif
     }
 
     /// Call-scoped provenance captured before repository discovery, authorization or creation awaits.
@@ -95,10 +155,30 @@ final class AgentSessionWorktreeRuntime {
         return Admission(command: command, resources: resources, bindings: command.writer.session.worktreeBindings)
     }
 
+    /// Canonical hosts borrow their own activation at ingress. Legacy callers keep the
+    /// synchronous presenter adapter until visible composition is switched over.
+    func admitForExecution(_ command: AgentSessionRuntimeStore.Command) async throws -> Admission {
+        guard let scope, command.writer.scope === scope, command.isCurrent else { throw TransitionError.stale }
+        guard let host = scope.executableHost, let activation = host.workspaceActivation else {
+            return try admit(command)
+        }
+        let bindings = command.writer.session.worktreeBindings
+        #if DEBUG
+            await test_beforeCanonicalAdmissionCapture?()
+        #endif
+        let admission = try await activation.captureWorktreeAdmission(command: command, route: host.route)
+        #if DEBUG
+            await test_afterCanonicalAdmissionCapture?()
+        #endif
+        try admission.requireCurrent()
+        guard admission.bindings == bindings else { throw TransitionError.stale }
+        return admission
+    }
+
     struct Effects {
         let drainOracle: @MainActor (AgentTabSession) async -> Bool
         let cancelRun: @MainActor (AgentTabSession) async -> Void
-        let stageRecovery: @MainActor (AgentTabSession) async -> AgentSessionHandoffRuntime.RecoveryResult
+        let stageRecovery: @MainActor (AgentSessionRuntimeStore.Command) async -> AgentSessionHandoffRuntime.RecoveryResult
         /// Must detach synchronously before its first await and retire only captured instances.
         let retireProvider: @MainActor (AgentTabSession) async -> Void
     }
@@ -110,13 +190,19 @@ final class AgentSessionWorktreeRuntime {
         let recoveryChanged: @MainActor (AgentTabSession) -> Void
     }
 
-    private weak var scope: AgentSessionRuntimeStore.Scope?
+    private(set) weak var scope: AgentSessionRuntimeStore.Scope?
+    /// Host-composed launcher; the runtime worker never depends on a presenting VM.
+    var terminalContinuationLauncher: (@MainActor (AgentSessionRuntimeStore.Command, String, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder) async -> Void)?
     var captureResources: (@MainActor (AgentSessionRuntimeStore.Command) -> Resources?)?
     var effects: Effects?
     var presentation: Presentation?
     private(set) var pendingTransitions = 0
     private var drainWaiters: [CheckedContinuation<Void, Never>] = []
     var mergeOwners: [UUID: UUID] = [:]
+    #if DEBUG
+        var test_beforeCanonicalAdmissionCapture: (@MainActor () async -> Void)?
+        var test_afterCanonicalAdmissionCapture: (@MainActor () async -> Void)?
+    #endif
 
     func beginPendingOperation() {
         pendingTransitions += 1
@@ -124,6 +210,7 @@ final class AgentSessionWorktreeRuntime {
 
     func endPendingOperation() {
         pendingTransitions -= 1
+        scope?.noteSettlementChanged()
         if pendingTransitions == 0 {
             let waiters = drainWaiters
             drainWaiters.removeAll()
@@ -160,7 +247,7 @@ final class AgentSessionWorktreeRuntime {
         // suspended before entry use the admission overload, which validates their older snapshot.
         guard command.writer.session.worktreeBindings != desiredBindings else { return desiredBindings }
         return try await transition(
-            desiredBindings, admission: admit(command), intent: intent,
+            desiredBindings, admission: admitForExecution(command), intent: intent,
             startupContext: startupContext, initializationHintsByBindingID: initializationHintsByBindingID,
             beforeCommit: beforeCommit, revalidateAuthority: revalidateAuthority,
             commitAuthority: commitAuthority, afterCommit: afterCommit
@@ -187,6 +274,11 @@ final class AgentSessionWorktreeRuntime {
         let previousBindings = admission.bindings
         guard previousBindings != desiredBindings else { return previousBindings }
         let resources = admission.resources
+        if let validatePlacement = resources.validatePlacement {
+            try await validatePlacement()
+            try await revalidateAuthority?()
+            try admission.requireCurrent()
+        }
         guard let effects else { throw TransitionError.unavailable("The session's execution workspace is unavailable.") }
         let requiresAcknowledgedSave = switch intent {
         case .externalManagement, .userExecutionLocationChange: true
@@ -223,6 +315,11 @@ final class AgentSessionWorktreeRuntime {
                 throw TransitionError.stale
             }
         }
+        func revalidate() async throws {
+            try await revalidateAuthority?()
+            try await resources.validatePlacement?()
+            try requireCurrent()
+        }
         if let startupContext { WorktreeStartupInstrumentation.record(.bindingTransitionStarted, context: startupContext) }
         let executionRootsChanged = Self.changesExecutionRoots(
             from: previousBindings, to: desiredBindings, fallbackWorkspacePath: resources.fallbackWorkspacePath
@@ -251,7 +348,7 @@ final class AgentSessionWorktreeRuntime {
             try requireCurrent()
             try Self.requireIdle(session, ownsExecutionLocationGate: true)
         }
-        let materializer = resources.store.map(WorkspaceRootBindingProjectionMaterializer.init(store:))
+        let materializer = resources.makeBindingMaterializer()
         let preparation: WorkspaceRootBindingProjectionPreparation?
         if let materializer {
             do {
@@ -292,12 +389,10 @@ final class AgentSessionWorktreeRuntime {
                 try Self.requireIdle(session, ownsExecutionLocationGate: ownsExecutionLocationGate)
             }
             try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(desiredBindings)
-            try await revalidateAuthority?()
-            try requireCurrent()
+            try await revalidate()
             try await beforeCommit?()
             try requireCurrent()
-            try await revalidateAuthority?()
-            try requireCurrent()
+            try await revalidate()
             try Task.checkCancellation()
             try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(desiredBindings)
             guard !executionRootsChanged || session.runState.isActive == changedDuringActiveRun else { throw TransitionError.stale }
@@ -305,6 +400,14 @@ final class AgentSessionWorktreeRuntime {
                 try Self.requireIdle(session, ownsExecutionLocationGate: ownsExecutionLocationGate)
             }
             if executionRootsChanged {
+                // An unstarted initial-location change has no provider history to recover.
+                // Staging a handoff or marking provider retirement here would itself invalidate
+                // initial-start eligibility on a pre-publish refusal (such as Stop).
+                let needsRecovery = if !changedDuringActiveRun, case .initialSend = intent, session.hasEmptyIdleExecutionLocation {
+                    false
+                } else {
+                    true
+                }
                 if changedDuringActiveRun {
                     // Terminal publication detaches the old runtime: a later failure is already
                     // partial even if this command never reaches the idle-retirement adapter.
@@ -316,36 +419,53 @@ final class AgentSessionWorktreeRuntime {
                 if !changedDuringActiveRun {
                     try commitAuthority? {}
                     try requireCurrent()
-                    let previousHandoff = session.pendingHandoff
-                    switch await effects.stageRecovery(session) {
-                    case let .staged(staged): handoffRollback = (previousHandoff, staged)
-                    case .unchanged: break
-                    case .refused: throw TransitionError.stale
+                    if needsRecovery {
+                        let previousHandoff = session.pendingHandoff
+                        switch await effects.stageRecovery(command) {
+                        case let .staged(staged): handoffRollback = (previousHandoff, staged)
+                        case .unchanged: break
+                        case .refused: throw TransitionError.stale
+                        }
                     }
                     try requireCurrent()
-                    try await revalidateAuthority?()
-                    try requireCurrent()
+                }
+                if !changedDuringActiveRun || resources.validatePlacement != nil {
+                    try await revalidate()
                 }
                 try commitAuthority? {}
                 try requireCurrent()
-                providerContextInvalidated = true
+                guard !session.runState.isActive else { throw TransitionError.stale }
+                if needsRecovery {
+                    providerContextInvalidated = true
+                }
                 await effects.retireProvider(session)
                 try requireCurrent()
                 guard !session.runState.isActive else { throw TransitionError.stale }
             }
-            try await revalidateAuthority?()
-            try requireCurrent()
+            try await revalidate()
             try Task.checkCancellation()
             try AgentWorktreeRuntimeWorkspaceResolver.validateBindingsAvailable(desiredBindings)
             if let materializer, let preparation {
+                // Placement validation can suspend. Recheck authority before installing ownership,
+                // using the synchronous fence when the caller supplied one.
+                if resources.validatePlacement != nil {
+                    if let commitAuthority {
+                        try commitAuthority {}
+                    } else {
+                        try await revalidateAuthority?()
+                    }
+                    try requireCurrent()
+                    try Task.checkCancellation()
+                }
                 _ = try await materializer.commit(preparation)
                 ownershipCommitted = true
             }
-            try await revalidateAuthority?()
-            try requireCurrent()
+            try await revalidate()
             try Task.checkCancellation()
             guard !executionRootsChanged || !session.runState.isActive else { throw TransitionError.stale }
-            let previousLocation = presentation?.location(session)
+            let links = scope.linkExecution
+            let previousCanonicalLocation = links?.canonicalOversightLocationProjection(forTabID: session.tabID)
+            let previousLocation = previousCanonicalLocation == nil ? presentation?.location(session) : nil
             let publish: @MainActor () throws -> Void = {
                 try requireCurrent()
                 try Task.checkCancellation()
@@ -357,6 +477,12 @@ final class AgentSessionWorktreeRuntime {
             session.isDirty = true
             scope.persistence.scheduleSave(for: session)
             presentation?.bindingsChanged(session, previousLocation)
+            if let before = previousCanonicalLocation,
+               let after = links?.canonicalOversightLocationProjection(forTabID: session.tabID),
+               before.endpoint == after.endpoint, before.label != after.label
+            {
+                AgentSessionLinkLocationInvalidationSink.locationChanged(forExactTargetEndpoints: [after.endpoint])
+            }
             afterCommit?()
             if requiresAcknowledgedSave {
                 switch await saveOrigin() {

@@ -18,12 +18,33 @@ enum AgentSessionLanePolicy {
         let modelParameterSelections: [ACPModelParameterSelection]
     }
 
+    @MainActor
+    static func matches(
+        _ selection: AgentSessionLanePolicy.RoleSelection,
+        session: AgentTabSession
+    ) -> Bool {
+        guard session.selectedAgent.rawValue == selection.agentRaw,
+              selection.reasoningEffortRaw.map({ session.selectedReasoningEffortRaw == $0 }) ?? true
+        else { return false }
+        if session.selectedAgent == .codexExec {
+            let requested = CodexModelSpecifier(raw: selection.modelRaw)
+            let installed = CodexModelSpecifier(raw: session.selectedModelRaw)
+            return requested.baseModel == installed.baseModel
+                && requested.serviceTier == installed.serviceTier
+        }
+        if session.selectedAgent.usesClaudeNativeRuntime {
+            return ClaudeModelSpecifier(raw: selection.modelRaw).baseModel
+                == ClaudeModelSpecifier(raw: session.selectedModelRaw).baseModel
+        }
+        return session.selectedModelRaw == selection.modelRaw
+    }
+
     static func resolveModel(
         _ modelID: String,
         availability: AgentModelCatalog.AvailabilityContext
     ) throws -> RoleSelection {
         let selection = try AgentModelCatalogRuntime.shared.selection(modelID, availability: availability)
-        guard AgentModelCatalog.AgentSelectionSurface.headless.allows(selection.agent) else {
+        guard AgentModelCatalog.AgentSelectionSurface.general.allows(selection.agent) else {
             throw AgentModelCatalogRuntime.AdmissionError.unavailable
         }
         // Default selection label only: lane creation consumes the model fields and creates
@@ -70,7 +91,7 @@ enum AgentSessionLanePolicy {
             effective = storedSelection.selection
             modelParameters = storedSelection.modelParameters
         }
-        guard AgentModelCatalog.AgentSelectionSurface.headless.allows(effective.agent),
+        guard AgentModelCatalog.AgentSelectionSurface.general.allows(effective.agent),
               AgentModelCatalog.isValid(
                   rawModel: effective.modelRaw,
                   for: effective.agent,
@@ -79,10 +100,13 @@ enum AgentSessionLanePolicy {
         else {
             throw RoleResolutionError.roleUnavailable
         }
-        // Devin encodes thinking in its model ID, not in the native reasoning-effort field.
-        let effort = effective.agent == .devin
-            ? (model: effective.modelRaw, effort: nil)
-            : AgentExternalMCPRunStarter.extractReasoningEffort(from: effective.modelRaw)
+        let effort: (model: String?, effort: String?) = switch effective.agent {
+        case .antigravity, .devin:
+            // These providers encode effort in the model ID, not in a separate session field.
+            (effective.modelRaw, nil)
+        default:
+            AgentExternalMCPRunStarter.extractReasoningEffort(from: effective.modelRaw)
+        }
         return RoleSelection(
             role: role,
             agentRaw: effective.agent.rawValue,

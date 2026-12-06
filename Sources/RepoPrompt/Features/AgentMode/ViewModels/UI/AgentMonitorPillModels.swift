@@ -223,12 +223,12 @@ enum AgentMonitorAutoWakeCopy {
     static let tooltip = """
     When on, updates from every lane can start a turn for this agent, no more often than the limit \
     below. When off, only lanes you select individually can; other updates wait for its next turn. \
-    A lane that asks for attention wakes it either way.
+    A lane that asks for attention or waits for your input wakes it either way.
     """
     static let accessibilityLabel = "Auto-wake on overseen lane updates"
     static let accessibilityHint = """
     Lets updates from every lane start turns for this agent; when off, only individually selected lanes \
-    can. Attention requests wake it either way.
+    can. Attention requests and lanes waiting for your input wake it either way.
     """
     static let unavailableMessage = "That Agent session is no longer active."
     static let loadingReason = "This Agent session is still loading."
@@ -255,6 +255,7 @@ enum AgentMonitorWakeNowRefusal: Equatable {
     case sessionBusy
     /// The provider context cannot carry a lane supplement right now.
     case notReady
+    case claudeSizeFailure
 
     /// Shown in the dashboard's existing observer-control message area, and as the button tooltip.
     var message: String {
@@ -269,6 +270,8 @@ enum AgentMonitorWakeNowRefusal: Equatable {
             "This session is busy. Try again when its current turn finishes."
         case .notReady:
             "This session can’t carry an update right now."
+        case .claudeSizeFailure:
+            "Auto-wake is paused after Claude hit a size limit. See the last turn’s error for next steps."
         }
     }
 }
@@ -426,7 +429,7 @@ struct AgentMonitorPendingUpdates: Equatable {
 }
 
 enum AgentMonitorPeriodicWakeCopy {
-    static let label = "Wake after being idle for:"
+    static let label = "Keep-alive interval"
     static let intervalLabel = "Periodic wake interval"
     static let tooltip = """
     While overseeing another session, wake after this much idle time, even without updates. \
@@ -434,7 +437,7 @@ enum AgentMonitorPeriodicWakeCopy {
     """
 
     static func optionLabel(seconds: Int) -> String {
-        "\(seconds / 60) min"
+        seconds >= 3600 ? "\(seconds / 3600)h" : "\(seconds / 60) min"
     }
 }
 
@@ -679,18 +682,18 @@ enum AgentMonitorAutoWakeSnoozeCopy {
         return "Expires today at \(time)."
     }
 
-    static func minutes(forSeconds seconds: Int) -> Int {
-        max(1, seconds / 60)
+    static func durationLabel(seconds: Int) -> String {
+        AgentMonitorPeriodicWakeCopy.optionLabel(seconds: seconds)
     }
 
     static func setOptionLabel(seconds: Int) -> String {
-        "Snooze for \(minutes(forSeconds: seconds)) minutes"
+        "Snooze for \(durationLabel(seconds: seconds))"
     }
 
     /// `at least`, because the server keeps the later of the two deadlines: the horizon the user
     /// picks is a floor, never a replacement.
     static func extendOptionLabel(seconds: Int) -> String {
-        "Extend to at least \(minutes(forSeconds: seconds)) minutes from now"
+        "Extend to at least \(durationLabel(seconds: seconds)) from now"
     }
 
     /// The offers worth showing: everything when nothing is snoozed, and only the horizons that
@@ -709,10 +712,18 @@ enum AgentMonitorAutoWakeSnoozeCopy {
         seconds: Int,
         isExtension: Bool
     ) -> String {
-        isExtension
+        let duration: String
+        if seconds >= 3600 {
+            let hours = seconds / 3600
+            duration = "\(hours) \(hours == 1 ? "hour" : "hours")"
+        } else {
+            let minutes = max(1, seconds / 60)
+            duration = "\(minutes) \(minutes == 1 ? "minute" : "minutes")"
+        }
+        return isExtension
             ? "Extend status Auto-wake snooze for \(displayName) to at least "
-            + "\(minutes(forSeconds: seconds)) minutes from now"
-            : "Snooze status Auto-wake for \(displayName) for \(minutes(forSeconds: seconds)) minutes"
+            + "\(duration) from now"
+            : "Snooze status Auto-wake for \(displayName) for \(duration)"
     }
 
     static func menuAccessibilityLabel(displayName: String) -> String {
@@ -855,35 +866,6 @@ enum AgentMonitorActivityFormatter {
 }
 
 // MARK: - Location and detail line
-
-/// Resolves the **UI-only** execution-location label carried by one oversight row.
-///
-/// A session bound to a worktree on its primary root names that worktree. A session with no
-/// primary-root worktree binding — including one bound only to a secondary root — produces no
-/// indicator at all, and an empty slot in the detail line is indistinguishable from "location
-/// unknown" — which is the exact question this popover exists to answer for a user working across
-/// many windows. It therefore falls back to the workspace name
-/// qualified with `(main)`: the workspace name is what distinguishes rows across windows and
-/// workspaces, and the qualifier keeps it from reading as a worktree that does not exist.
-///
-/// Resolved in the endpoint's **own** window, so a row describing another window names that window's
-/// workspace rather than the viewer's. Like every other location value on this surface it is UI only
-/// and never enters an agent-facing snapshot, inventory, or prompt.
-enum AgentMonitorLocationLabelFormatter {
-    static func label(worktreeLabel: String?, workspaceName: String?) -> String {
-        if let worktree = worktreeLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !worktree.isEmpty
-        {
-            return worktree
-        }
-        guard let workspace = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !workspace.isEmpty
-        else {
-            return "main"
-        }
-        return "\(workspace) (main)"
-    }
-}
 
 /// Builds supporting preview, inbound, and non-layout detail lines.
 ///
@@ -1401,24 +1383,7 @@ struct AgentMonitorPillProps: Equatable {
     /// deliberately refreshed on different schedules.
     func withCanAddReason(_ reason: String?) -> AgentMonitorPillProps {
         guard reason != canAddReason else { return self }
-        return AgentMonitorPillProps(
-            sessionID: sessionID,
-            endpoint: endpoint,
-            outbound: outbound,
-            inbound: inbound,
-            recentNotices: recentNotices,
-            canAddReason: reason,
-            autoWakeOnUpdatesEnabled: autoWakeOnUpdatesEnabled,
-            autoWakeTargetSessionIDs: autoWakeTargetSessionIDs,
-            autoWakeUnavailableReason: autoWakeUnavailableReason,
-            routineWakeIntervalEnabled: routineWakeIntervalEnabled,
-            routineWakeIntervalSeconds: routineWakeIntervalSeconds,
-            periodicIdleWakeEnabled: periodicIdleWakeEnabled,
-            periodicIdleWakeIntervalSeconds: periodicIdleWakeIntervalSeconds,
-            pendingUpdates: pendingUpdates,
-            overseerBootstrapState: overseerBootstrapState,
-            persistence: persistence
-        )
+        return copying(canAddReason: reason, persistence: persistence)
     }
 
     /// Overlays the process-wide persistence level onto an authoritative or synthesized projection.
@@ -1432,7 +1397,14 @@ struct AgentMonitorPillProps: Equatable {
     ) -> AgentMonitorPillProps {
         let reason = presentation.addBlockerMessage ?? eligibilityReason
         guard reason != canAddReason || presentation != persistence else { return self }
-        return AgentMonitorPillProps(
+        return copying(canAddReason: reason, persistence: presentation)
+    }
+
+    private func copying(
+        canAddReason reason: String?,
+        persistence presentation: AgentSessionOversightPersistencePresentation
+    ) -> AgentMonitorPillProps {
+        AgentMonitorPillProps(
             sessionID: sessionID,
             endpoint: endpoint,
             outbound: outbound,
@@ -1727,6 +1699,7 @@ enum AgentSessionOversightPersistenceCopy {
 struct AgentSessionOversightWarning: Equatable, Identifiable {
     let id: String
     let message: String
+    var canRetrySessionSettlement = false
 }
 
 /// Process-wide durable-oversight state, overlaid onto every window's Oversee props.
@@ -1801,12 +1774,13 @@ struct AgentSessionOversightPersistencePresentation: Equatable {
     /// Returns `false` when nothing changed, so a caller can skip a broadcast that would repaint
     /// every window for an identical value.
     @discardableResult
-    mutating func appendWarning(id: String, message: String) -> Bool {
-        if let existing = warnings.first(where: { $0.id == id }), existing.message == message {
+    mutating func appendWarning(id: String, message: String, canRetrySessionSettlement: Bool = false) -> Bool {
+        let warning = AgentSessionOversightWarning(id: id, message: message, canRetrySessionSettlement: canRetrySessionSettlement)
+        if warnings.contains(warning) {
             return false
         }
         warnings.removeAll { $0.id == id }
-        warnings.append(AgentSessionOversightWarning(id: id, message: message))
+        warnings.append(warning)
         if warnings.count > Self.maxWarnings {
             // Oldest first: the newest failure is the one the user is currently reacting to.
             warnings.removeFirst(warnings.count - Self.maxWarnings)
@@ -1890,6 +1864,19 @@ enum AgentMonitorAddOutcome: Equatable {
     case failed(AgentSessionLinkResolveFailure)
     /// The authority refused the reservation or activation for a non-resolution reason.
     case rejected(message: String)
+
+    var sidebarActionOutcome: AgentSidebarOversightActionOutcome {
+        switch self {
+        case .added:
+            .changed
+        case .alreadyLinked:
+            .alreadyInRequestedState
+        case let .failed(failure):
+            .failed(message: failure.uiMessage)
+        case let .rejected(message):
+            .failed(message: message)
+        }
+    }
 
     var failureMessage: String? {
         switch self {

@@ -27,7 +27,9 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     private func makeFixture(
+        restored: Bool = false,
         _ plans: [[WedgeFakeCodexController.Response]],
+        windowID: Int = 1,
         mcpServerEnabler: @escaping @MainActor @Sendable () async -> Bool = { true },
         routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator = { _, _, _, _ in true },
         runtimeUnavailableMessage: @escaping () -> String? = { nil },
@@ -35,12 +37,14 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         companionReady: @escaping () -> Bool = { true },
         freshSession: Bool = false,
         shouldManageCodexTooling: Bool = true,
-        authRecovery: (any CodexManagedAuthRecovering)? = nil
+        authRecovery: (any CodexManagedAuthRecovering)? = nil,
+        watchdogProbeThreshold: TimeInterval? = nil,
+        watchdogRecoveryThreshold: TimeInterval? = nil
     ) -> Fixture {
         let factory = WedgeControllerFactory(plans: plans)
         let tabID = UUID()
         let viewModel = AgentModeViewModel(
-            testWindowID: 1,
+            testWindowID: windowID,
             testWorkspacePath: FileManager.default.temporaryDirectory.path,
             shouldManageCodexTooling: shouldManageCodexTooling,
             codexControllerFactory: { runID, _, _, _, _, _ in factory.make(runID: runID) },
@@ -54,7 +58,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             testCodexComputerUseCompanionReady: companionReady,
             testCodexComputerUseReservedEntryExists: { false },
             testCodexLeaseRoutingTimeoutMs: 5000,
-            testCodexRouteOwnerValidator: routeOwnerValidator
+            testCodexRouteOwnerValidator: routeOwnerValidator,
+            // Positive thresholds would start the background watchdog loop; park it so only the
+            // explicit recovery probes in a test drive decisions.
+            testCodexStallWatchdogPollIntervalNanos: watchdogProbeThreshold == nil ? nil : 3_600_000_000_000,
+            testCodexStallWatchdogProbeThreshold: watchdogProbeThreshold,
+            testCodexStallWatchdogRecoveryThreshold: watchdogRecoveryThreshold
         )
         let workspaceManager = AgentSessionLinkEndpointTestSupport.installWorkspace(
             on: viewModel,
@@ -64,6 +73,13 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let session = viewModel.session(for: tabID)
         session.selectedAgent = .codexExec
         session.hasLoadedPersistedState = true
+        if restored {
+            XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(
+                sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+            ))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            XCTAssertTrue(session.permitsBoundOperationAndSave)
+        }
         if freshSession {
             session.runState = .idle
         } else {
@@ -80,13 +96,26 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         // These fixtures dispatch directly to the native coordinator, so compose the same
         // terminal owner that the production command entrypoints install before dispatch.
-        viewModel.ensureRunServiceMaterializedForRunStart()
+        _ = viewModel.runService
         return Fixture(
             viewModel: viewModel,
             workspaceManager: workspaceManager,
             session: session,
             factory: factory
         )
+    }
+
+    /// Event-only replays bypass startup, which normally binds and admits the writer before
+    /// creating its attempt. Keep persistence enabled without racing a synthetic unbound attempt
+    /// against first save. This does not qualify any foreign turn, thread or stale controller.
+    private func makeQuietEventFixture() throws -> Fixture {
+        let fixture = makeFixture(restored: true, [])
+        let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: sessionID))
+        let ownership = try XCTUnwrap(fixture.session.activeRunOwnership)
+        XCTAssertTrue(command.isCurrent)
+        XCTAssertTrue(fixture.session.isCurrentRunAttemptForCurrentBinding(ownership))
+        return fixture
     }
 
     func testContextWindowSnapshotSurvivesReconnectAndResetsWithConversation() async throws {
@@ -277,6 +306,45 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(fixture.factory.controllers.isEmpty)
     }
 
+    func testProviderSwitchRollbackDoesNotResurrectCompletedComputerUseArming() async throws {
+        var release: CheckedContinuation<String?, Never>?
+        let fixture = makeFixture([], runtimePreflight: {
+            await withCheckedContinuation { release = $0 }
+        }, freshSession: true, shouldManageCodexTooling: false)
+        let arming = Task {
+            await fixture.viewModel.armComputerUseForLocalUser(session: fixture.session, confirmOptIn: { XCTFail("Rejected preflight must not prompt")
+                return false
+            })
+        }
+        try await AsyncTestWait.waitUntil("Arming request reaches fake preflight", timeout: 3) { release != nil }
+        XCTAssertNotNil(fixture.session.codexComputerUseArmingRequestID)
+        fixture.session.selectedAgent = .claudeCode
+        let rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(fixture.session)
+        release?.resume(returning: CodexComputerUseWorkflow.runtimeRequirementMessage)
+        _ = await arming.value
+        XCTAssertNil(fixture.session.codexComputerUseArmingRequestID)
+        rollback.restore(fixture.session)
+        XCTAssertEqual(fixture.session.selectedAgent, .claudeCode)
+        XCTAssertNil(fixture.session.codexComputerUseArmingRequestID, "Rollback must not resurrect a request whose async owner has finished")
+        XCTAssertNil(fixture.session.pendingCodexComputerUseActivation)
+        XCTAssertTrue(fixture.factory.controllers.isEmpty)
+    }
+
+    func testProviderSwitchRollbackPreservesCurrentComputerUseArmingOwner() {
+        let session = AgentTabSession(tabID: UUID())
+        session.selectedAgent = .claudeCode
+        let captured = UUID()
+        session.codexComputerUseArmingRequestID = captured
+        let rollback = AgentSessionHandoffRuntime.ProviderSwitchRollback(session)
+        let successor = UUID()
+        session.codexComputerUseArmingRequestID = successor
+        rollback.restore(session)
+        XCTAssertEqual(session.codexComputerUseArmingRequestID, successor, "Rollback must not replace a later arming owner")
+        session.codexComputerUseArmingRequestID = nil
+        rollback.restore(session)
+        XCTAssertNil(session.codexComputerUseArmingRequestID)
+    }
+
     func testRuntimeRejectionPrecedesComposerOptInAndSessionCreation() async {
         CodexComputerUseWorkflow.setEnabledForTesting(false)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
@@ -299,7 +367,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
 
     func testRequiredRepoPromptDiscoveryFailureIsVisibleAndTerminatesBeforeDispatch() async throws {
         for resuming in [false, true] {
-            let fixture = makeFixture([[.discoveryFailure]])
+            let fixture = makeFixture(restored: true, [[.discoveryFailure]])
             if !resuming {
                 fixture.session.codexConversationID = nil
                 fixture.session.codexRolloutPath = nil
@@ -307,8 +375,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             }
             var sendFinished = false
             let send = Task {
-                let result = await fixture.coordinator.sendCodexNativeMessage(
-                    session: fixture.session,
+                let result = await fixture.coordinator.test_sendCodexNativeMessage(
+                    session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
                     text: "continue",
                     attachments: []
                 )
@@ -380,7 +448,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testColdCompactionAfterRouteRevocationInstallsPolicyBeforeDiscovery() async throws {
-        let fixture = makeFixture([
+        let fixture = makeFixture(restored: true, [
             [.success(Self.oldThreadID)],
             [.policyRequiredResume],
             [.policyRequiredResume]
@@ -400,7 +468,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         // Host composition installs terminal ownership before dispatch; native execution
         // must not depend on an attached presentation to bootstrap, compact or send.
-        fixture.viewModel.ensureRunServiceMaterializedForRunStart()
+        _ = fixture.viewModel.runService
         fixture.coordinator.attachPresentation(nil)
         let failedStart = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         addTeardownBlock {
@@ -453,8 +521,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         fixture.session.runState = .idle
         fixture.session.beginRunAttempt(source: "send-after-cold-compact")
         let send = Task {
-            await fixture.coordinator.sendCodexNativeMessage(
-                session: fixture.session, text: "continue", attachments: []
+            await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "continue", attachments: []
             )
         }
         addTeardownBlock {
@@ -907,6 +975,34 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         try await assertComputerUseProviderStart(fixture, session: session)
     }
 
+    func testStoppedComputerUseComposerCannotArmAfterFinalPreflight() async throws {
+        CodexComputerUseWorkflow.setEnabledForTesting(true)
+        defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
+        let gate = AgentSessionLinkStopSignal<Void>()
+        var preflights = 0
+        let fixture = try makeSubmissionFixture(runtimePreflight: {
+            preflights += 1
+            if preflights == 2 { await gate.value() }
+            return nil
+        })
+        let vm = fixture.viewModel
+        let session = fixture.session
+        _ = try installRestoredBinding(fixture)
+        let text = "/computer-use inspect the screen"
+        let claim = try claimLocalComposerTurn(text, session: session, viewModel: vm)
+        let submission = Task { await vm.executeComposerSubmitAttempt(text: text, claim: claim) }
+        defer { gate.finish(())
+            submission.cancel()
+        }
+        try await AsyncTestWait.waitUntil("suspend the final Computer Use preflight", timeout: 3) { preflights == 2 }
+        await vm.cancelAgentRun(tabID: session.tabID)
+        XCTAssertTrue(claim.cancellation.isWithdrawn)
+        gate.finish(())
+        _ = await submission.value
+        XCTAssertNil(session.pendingCodexComputerUseActivation)
+        XCTAssertTrue(fixture.factory.controllers.isEmpty)
+    }
+
     func testLocallyArmedChatRunsRemoteSessionLinkSendWithComputerUse() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
@@ -922,7 +1018,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
         await vm.toggleComputerUse(tabID: session.tabID, expectedSessionIdentity: ObjectIdentifier(session))
         let request = computerUseRemoteRequest("inspect the screen")
-        let outcome = await vm.agentSessionLinkPerformSend(
+        let outcome = await vm.linkExecutionRuntime.agentSessionLinkPerformSend(
             to: candidate, request: request,
             liveness: { .init(observerEndpointIsLive: true, targetEndpointIsLive: true, targetWindowIsClosing: false) },
             commitAuthorization: { .committed }
@@ -1182,7 +1278,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     func testComputerUsePersistsAcrossCompletedLocalUserTurns() async throws {
         CodexComputerUseWorkflow.setEnabledForTesting(true)
         defer { CodexComputerUseWorkflow.setEnabledForTesting(nil) }
-        let fixture = makeFixture([])
+        let fixture = makeFixture(restored: true, [])
         let responseSessionID = try installRestoredBinding(fixture)
         // This coordinator-level fixture starts its synthetic attempt before binding. Reopen it
         // against the restored binding now required by the real interaction command boundary.
@@ -1238,7 +1334,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         func context(_ local: Bool, origin: AgentTabSession.CodexFallbackOrigin = .manual) -> AgentTabSession.CodexFallbackSubmissionContext {
             .init(queueID: UUID(), providerText: "continue locally", attachments: [], taggedFileAttachments: [], draftText: "continue locally", optimisticUserItemID: nil, origin: origin, dispatchTicket: nil, isLocalUserInput: local)
         }
-        let first = await coordinator.sendCodexNativeMessage(session: session, text: "perform the operation", attachments: [], fallbackContext: context(true))
+        let first = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "perform the operation", attachments: [], fallbackContext: context(true))
         XCTAssertTrue(first.didSend)
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "computer-use-turn"), session: session, sourceController: controller)
         let permission = AgentApprovalRequest(
@@ -1258,12 +1354,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         fixture.viewModel.interactionRuntime.submitApprovalDecision(command: command, requestID: permission.id, decision: .accept)
         try await AsyncTestWait.waitUntil("one explicit permission response", timeout: 4) { controller.qaResponseCount == 1 }
         XCTAssertNil(session.pendingApproval)
-        let followUp = await coordinator.sendCodexNativeMessage(session: session, text: "continue locally", attachments: [], fallbackContext: context(true))
+        let followUp = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "continue locally", attachments: [], fallbackContext: context(true))
         XCTAssertTrue(followUp.didSend, "Plain local input must steer an active Computer Use operation")
         XCTAssertEqual(controller.startedTurnCount, 1)
         XCTAssertEqual(controller.steeredTexts, ["continue locally"])
         for nonLocal in [nil, context(false), context(true, origin: .mcp(attemptID: UUID()))] {
-            let result = await coordinator.sendCodexNativeMessage(session: session, text: "untrusted input", attachments: [], fallbackContext: nonLocal)
+            let result = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "untrusted input", attachments: [], fallbackContext: nonLocal)
             XCTAssertTrue(result.didSend, "Local consent authorizes remote turns in the armed chat")
         }
         XCTAssertEqual(controller.steeredTexts, ["continue locally", "untrusted input", "untrusted input", "untrusted input"])
@@ -1278,12 +1374,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(session.codexControllerFeatureState?.computerUseEnabled, true)
         XCTAssertEqual(controller.shutdownCount, 0)
         session.beginRunAttempt(source: "computer-use.next-local-send")
-        let next = await coordinator.sendCodexNativeMessage(session: session, text: "ordinary local follow-up", attachments: [], fallbackContext: context(true))
+        let next = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "ordinary local follow-up", attachments: [], fallbackContext: context(true))
         XCTAssertTrue(next.didSend)
         XCTAssertEqual(flags, [true], "Later local turns must reuse the armed controller without reconnecting")
         XCTAssertEqual(controller.startedTurnCount, 2)
         XCTAssertEqual(session.pendingCodexComputerUseActivation?.id, activationID)
-        let nonLocal = await coordinator.sendCodexNativeMessage(session: session, text: "non-local second-turn steer", attachments: [], fallbackContext: context(false))
+        let nonLocal = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "non-local second-turn steer", attachments: [], fallbackContext: context(false))
         XCTAssertTrue(nonLocal.didSend, "Arming authorizes remote input on later turns")
         XCTAssertEqual(controller.startedTurnCount, 2)
         await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "second-local-turn"), session: session, sourceController: controller)
@@ -1293,7 +1389,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(session.runState, .completed, "Disarming an idle chat must not overwrite successful completion")
         XCTAssertNil(session.pendingCodexComputerUseActivation)
         session.beginRunAttempt(source: "computer-use.disarmed-local-send")
-        let ordinary = await coordinator.sendCodexNativeMessage(session: session, text: "ordinary after off", attachments: [], fallbackContext: context(true))
+        let ordinary = await coordinator.test_sendCodexNativeMessage(session: session, ownership: session.activeRunOwnership ?? session.beginRunAttempt(source: "test.codex.send"), text: "ordinary after off", attachments: [], fallbackContext: context(true))
         XCTAssertTrue(ordinary.didSend)
         XCTAssertEqual(flags, [true, false], "An ordinary turn after disarming must have no companion")
         await coordinator.shutdownCodexSession(session)
@@ -1395,9 +1491,12 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         session.pendingCodexComputerUseActivation = .init(id: UUID(), createdAt: Date())
         let activationID = try XCTUnwrap(session.pendingCodexComputerUseActivation?.id)
         var flags: [Bool] = []
+        var replacement: WedgeFakeCodexController?
         let coordinator = makeComputerUseCoordinator(fixture: fixture) { runID, enabled in
             flags.append(enabled)
-            return WedgeFakeCodexController(runID: runID, responses: [.success("armed-cu-thread")])
+            let controller = WedgeFakeCodexController(runID: runID, responses: [.success("armed-cu-thread")])
+            replacement = controller
+            return controller
         }
 
         let ensure = Task { await coordinator.ensureCodexNativeSession(session: session) }
@@ -1415,6 +1514,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertTrue(session.isCodexComputerUseArmed, "Arming must survive the transient retirement fence")
         XCTAssertEqual(session.pendingCodexComputerUseActivation?.id, activationID)
         XCTAssertEqual(flags, [true], "The replacement controller must activate Computer Use")
+        XCTAssertEqual(replacement?.developerInstructionAttempts, [AgentModePrompts.codexNativeDeveloperNote()])
         XCTAssertEqual(session.codexControllerFeatureState?.computerUseEnabled, true)
         XCTAssertEqual(controller.shutdownCount, 1)
         XCTAssertFalse(session.items.contains { $0.kind == .error && $0.text == CodexComputerUseWorkflow.ineligibleMessage })
@@ -1752,7 +1852,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
                 WedgeFakeCodexController(runID: runID, responses: [.suspendedMissingRollout(gate), .success("stale-retry")])
             }
             let session = fixture.session
-            let activation = AgentModeViewModel.CodexComputerUseActivation(id: UUID(), createdAt: Date())
+            let activation = CodexComputerUseActivation(id: UUID(), createdAt: Date())
             session.pendingCodexComputerUseActivation = activation
             let startup = Task { await coordinator.ensureCodexNativeSession(session: session) }
             let entered = await gate.waitUntilEntered(timeout: 4)
@@ -1918,7 +2018,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testResumeTimeoutRejectsSendWithOneActionableFailureAndPreservesThread() async throws {
-        let fixture = makeFixture([[.timeout], [.timeout], [.discoveryFailure]], authRecovery: MonitorStubCodexAuthRecovery())
+        let fixture = makeFixture(restored: true, [[.timeout], [.timeout], [.discoveryFailure]], authRecovery: MonitorStubCodexAuthRecovery())
         var notifications: [String?] = []
         var reasons: [DomainAgentRunSnapshot.FailureReason?] = []
         fixture.session.appendItem(.user("continue the task"))
@@ -1951,8 +2051,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             )
         }
         fixture.coordinator.installTerminalCommitBarrier(barrier, terminalSessionBinder: makeBinding)
-        guard case let .failed(message) = await fixture.coordinator.sendCodexNativeMessage(
-            session: fixture.session, text: "continue the task", attachments: []
+        guard case let .failed(message) = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "continue the task", attachments: []
         ) else { return XCTFail("A timed-out resume must reject the send") }
         assertOldTuple(fixture.session)
         XCTAssertTrue(message.contains("No new thread was started"))
@@ -2012,8 +2112,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         fixture.session.runState = .running
         fixture.session.beginRunAttempt(source: "retry-after-timeout")
         fixture.session.appendItem(.user("retry the task", sequenceIndex: fixture.session.nextSequenceIndex))
-        guard case let .failed(retryMessage) = await fixture.coordinator.sendCodexNativeMessage(
-            session: fixture.session, text: "retry the task", attachments: []
+        guard case let .failed(retryMessage) = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "retry the task", attachments: []
         ) else { return XCTFail("Discovery failure must reject the retry") }
         XCTAssertTrue(retryMessage.contains("Tool catalog not ready"))
         XCTAssertEqual(notifications, [message, authMessage, retryMessage])
@@ -2072,7 +2172,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             saved = agentSession
             return FileManager.default.temporaryDirectory.appendingPathComponent("codex-wedge-\(UUID().uuidString).json")
         }
-        await fixture.viewModel.flushSave(for: fixture.session.tabID)
+        await fixture.viewModel.persistenceRuntime.flushSave(for: fixture.session.tabID)
         XCTAssertEqual(saved?.codexConversationID, Self.oldThreadID)
         XCTAssertEqual(saved?.codexRolloutPath, Self.oldRolloutPath)
         XCTAssertEqual(saved?.providerCleanupHandle?.conversationID, Self.oldThreadID)
@@ -2164,7 +2264,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testOversizedResumeStopsWithoutReplacingTheConversation() async throws {
-        let fixture = makeFixture([
+        let fixture = makeFixture(restored: true, [
             [.oversizedResume],
             [.success("unexpected-replacement")]
         ])
@@ -2199,8 +2299,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             )
         })
         let send = Task {
-            await fixture.coordinator.sendCodexNativeMessage(
-                session: fixture.session,
+            await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
                 text: "continue the current task",
                 attachments: []
             )
@@ -2251,8 +2351,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         fixture.session.runState = .running
         fixture.session.beginRunAttempt(source: "repeat-oversized-send")
         fixture.session.appendItem(.user("continue again", sequenceIndex: fixture.session.nextSequenceIndex))
-        guard case let .failed(repeatedText) = await fixture.coordinator.sendCodexNativeMessage(
-            session: fixture.session, text: "continue again", attachments: []
+        guard case let .failed(repeatedText) = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "continue again", attachments: []
         ) else { return XCTFail("The blocked pair must reject repeat sends") }
         XCTAssertEqual(repeatedText, notice.text)
         XCTAssertEqual(fixture.factory.controllers.count, 1, "a known oversized pair must not launch another app-server")
@@ -2300,6 +2400,64 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    func testRecursiveControllerReplacementRetainsOriginatingLeaseAndStopFence() async throws {
+        for stopDuringRetirement in [false, true] {
+            let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+            let fixture = makeFixture(restored: true, [[.success("replacement-thread")]], windowID: route.identity.routeID)
+            let session = fixture.session
+            let runID = AgentModeProcessRunIdentity.startFreshProcessRun(for: session)
+            let lease = MCPBootstrapLease(
+                spec: .agentMode(tabID: session.tabID, runID: runID, gateID: UUID(), windowID: route.identity.routeID, agent: .codexExec),
+                routingOwner: route
+            )
+            let acquired = await lease.acquire()
+            XCTAssertTrue(acquired)
+            let receipts = await lease.originatingRoutingCleanupReceipts()
+            let originalReceipt = try XCTUnwrap(receipts?.last)
+            let old = WedgeFakeCodexController(runID: runID, responses: [.success("original-thread")])
+            XCTAssertTrue(old.retainRoutingCleanup(originalReceipt))
+            _ = try await old.startOrResume(existing: nil, baseInstructions: "", model: nil, reasoningEffort: nil, serviceTier: nil)
+            let retirement = TestReleaseFence(name: "Codex recursive originating retirement")
+            defer { retirement.release() }
+            old.shutdownGate = retirement
+            session.codexController = old
+            let origin = CodexAgentModeCoordinator.StartupRouting(lease: lease, stopFence: .init(session: session))
+            let start = Task {
+                await fixture.coordinator.ensureCodexNativeSession(
+                    session: session, policyAlreadyInstalled: true, deferPublicationUntilRouting: true,
+                    startupRouting: origin
+                )
+            }
+            await retirement.waitUntilEntered()
+            if stopDuringRetirement { session.stopState.invalidateScheduledStarts() }
+            retirement.release()
+            await start.value
+            XCTAssertEqual(session.runID, runID, "Recursive replacement must not adopt a different run's registration")
+            XCTAssertTrue(originalReceipt.isConsumed)
+            if stopDuringRetirement {
+                XCTAssertTrue(fixture.factory.controllers.isEmpty, "Stop during the original retirement must prevent replacement construction")
+            } else {
+                let replacement = try XCTUnwrap(fixture.factory.controllers.last)
+                let renewed = try XCTUnwrap(replacement.retainedRoutingCleanup)
+                XCTAssertNotEqual(renewed.policyID, originalReceipt.policyID)
+                XCTAssertEqual(renewed.runID, runID)
+                XCTAssertEqual(replacement.policiesAtStart, [renewed.policyID])
+                await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: originalReceipt)
+                XCTAssertFalse(renewed.isConsumed)
+                let survivingPolicy = await ServerNetworkManager.shared.debugRunPolicyState(for: runID)
+                XCTAssertNotNil(survivingPolicy)
+            }
+            session.codexEventTask?.cancel()
+            for controller in fixture.factory.controllers {
+                await controller.shutdown()
+            }
+            await lease.finishOwnedProviderRouting()
+            let finalPolicy = await ServerNetworkManager.shared.debugRunPolicyState(for: runID)
+            XCTAssertNil(finalPolicy)
+            await route.close()
+        }
+    }
+
     func testSettledOldLeaseCannotRevokeSameRunSuccessor() async {
         let runID = UUID()
         let tabID = UUID()
@@ -2342,7 +2500,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testMissingRolloutFreshStartTimeoutPreservesTupleWithoutStoppedResumeClaim() async {
-        let fixture = makeFixture([[.missingRollout, .startTimeout]], shouldManageCodexTooling: false)
+        let fixture = makeFixture(restored: true, [[.missingRollout, .startTimeout]], shouldManageCodexTooling: false)
         var notifications: [String?] = []
         var reasons: [DomainAgentRunSnapshot.FailureReason?] = []
         fixture.session.appendItem(.user("continue the task"))
@@ -2375,8 +2533,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
             )
         }
         fixture.coordinator.installTerminalCommitBarrier(barrier, terminalSessionBinder: makeBinding)
-        guard case let .failed(message) = await fixture.coordinator.sendCodexNativeMessage(
-            session: fixture.session, text: "continue the task", attachments: []
+        guard case let .failed(message) = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"), text: "continue the task", attachments: []
         ) else { return XCTFail("An unconfirmed fresh start must reject the send") }
         assertOldTuple(fixture.session)
         XCTAssertTrue(message.contains("thread/start: Request timed out after 120.0s"))
@@ -2423,9 +2581,56 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         XCTAssertEqual(fixture.session.items.count(where: { $0.text.contains("Started a fresh thread") }), 1)
     }
 
+    /// A resume follows the conversation's recorded instruction mode, not the session's current
+    /// eligibility: a native thread keeps its note after gaining a parent, and a legacy thread does
+    /// not get guidance its RepoPrompt base already carries.
+    func testResumeDeveloperNoteFollowsRecordedInstructionMode() async throws {
+        let note = AgentModePrompts.codexNativeDeveloperNote()
+        let cases: [(mode: CodexThreadInstructionMode?, hasParent: Bool, expected: String?)] = [
+            (.native, true, note),
+            (.legacy, false, nil),
+            (nil, false, note),
+            (nil, true, nil)
+        ]
+        for testCase in cases {
+            let fixture = makeFixture([[.success(Self.oldThreadID)]], shouldManageCodexTooling: false)
+            fixture.session.codexInstructionMode = testCase.mode
+            fixture.session.parentSessionID = testCase.hasParent ? UUID() : nil
+            await fixture.coordinator.ensureCodexNativeSession(session: fixture.session)
+            let controller = try XCTUnwrap(fixture.factory.controllers.first)
+            XCTAssertEqual(controller.receivedExistingIDs, [Self.oldThreadID], "\(testCase)")
+            XCTAssertEqual(controller.developerInstructionAttempts, [testCase.expected], "\(testCase)")
+            XCTAssertEqual(fixture.session.codexInstructionMode, testCase.mode, "a resume must keep the recorded mode")
+            await fixture.coordinator.shutdownCodexSession(fixture.session)
+        }
+    }
+
+    /// A missing-rollout fallback starts a new conversation, so it is offered the new-thread note
+    /// even when the lost conversation was legacy, and records the new conversation's mode.
+    func testMissingRolloutFallbackRecordsNewConversationInstructionMode() async throws {
+        let fixture = makeFixture([[.missingRollout, .success("ready-fresh-thread")]])
+        fixture.session.codexInstructionMode = .legacy
+        let startup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { startup.cancel() }
+        try await waitForPendingStart(fixture)
+        XCTAssertEqual(fixture.session.codexInstructionMode, .legacy, "staged startup must not publish the new mode early")
+        try await MCPRoutingWaiter.shared.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
+        await startup.value
+
+        XCTAssertEqual(fixture.session.codexConversationID, "ready-fresh-thread")
+        XCTAssertEqual(fixture.session.codexInstructionMode, .native)
+        XCTAssertEqual(
+            fixture.factory.controllers.first?.developerInstructionAttempts,
+            [nil, AgentModePrompts.codexNativeDeveloperNote()]
+        )
+        var persisted = AgentSession(id: UUID(), name: "Instruction mode", savedAt: Date(), autoEditEnabled: false)
+        AgentSessionPayloadBuilder.applyCodexPersistence(from: fixture.session, to: &persisted)
+        XCTAssertEqual(persisted.codexInstructionMode, .native)
+    }
+
     func testSecondCallerCannotBypassUnpublishedStartup() async throws {
         let gate = TestReleaseFence(name: "first Codex start response")
-        let fixture = makeFixture([[.suspendedSuccess("claimed-thread", gate)]])
+        let fixture = makeFixture(restored: true, [[.suspendedSuccess("claimed-thread", gate)]])
         let startup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer {
             gate.release()
@@ -2434,8 +2639,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         let entered = await gate.waitUntilEntered(timeout: 4)
         XCTAssertTrue(entered)
         await fixture.coordinator.ensureCodexNativeSession(session: fixture.session)
-        let secondSend = await fixture.coordinator.sendCodexNativeMessage(
-            session: fixture.session,
+        let secondSend = await fixture.coordinator.test_sendCodexNativeMessage(
+            session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
             text: "duplicate",
             attachments: []
         )
@@ -2560,7 +2765,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
     }
 
     func testSameRunAttemptDriftRetiresOnlyUncommittedControllerBeforeLaterSend() async throws {
-        let fixture = makeFixture([
+        let fixture = makeFixture(restored: true, [
             [.success("drifted-fresh-thread")],
             [.success("later-fresh-thread")]
         ])
@@ -2585,8 +2790,8 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         fixture.session.runState = .idle
         fixture.session.beginRunAttempt(source: "later-send")
         let later = Task {
-            await fixture.coordinator.sendCodexNativeMessage(
-                session: fixture.session,
+            await fixture.coordinator.test_sendCodexNativeMessage(
+                session: fixture.session, ownership: fixture.session.activeRunOwnership ?? fixture.session.beginRunAttempt(source: "test.codex.send"),
                 text: "continue",
                 attachments: []
             )
@@ -2738,6 +2943,12 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     private let lock = NSLock()
     private var responses: [Response]
     private var existingIDs: [String?] = []
+    private var developerNotes: [String?] = []
+
+    var developerInstructionAttempts: [String?] {
+        lock.withLock { developerNotes }
+    }
+
     private var active = false
     private var turnCount = 0
     private var compactions = 0
@@ -2746,9 +2957,37 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     private var steers: [String] = []
     private var interrupts: [String] = []
     private var shutdowns = 0
+    private var routingCleanup: MCPRunRoutingCleanupReceipt?
+    private var startupRoutingPolicies: [UUID?] = []
+
+    var policiesAtStart: [UUID?] {
+        lock.withLock { startupRoutingPolicies }
+    }
+
+    var retainedRoutingCleanup: MCPRunRoutingCleanupReceipt? {
+        lock.withLock { routingCleanup }
+    }
+
+    func retainRoutingCleanup(_ receipt: MCPRunRoutingCleanupReceipt) -> Bool {
+        lock.withLock {
+            guard shutdowns == 0, receipt.runID == runID, !receipt.isConsumed,
+                  routingCleanup == nil || routingCleanup == receipt else { return false }
+            routingCleanup = receipt
+            return true
+        }
+    }
+
     private var qaResponses = 0
     private var recoverySnapshot: CodexNativeSessionController.ThreadSnapshot?
     private var recoverySnapshotGate: TestReleaseFence?
+    private var recoverySnapshotFails = false
+
+    func setRecoverySnapshotFailure() {
+        lock.withLock {
+            recoverySnapshotFails = true
+            active = true
+        }
+    }
 
     func setRecoverySnapshot(_ snapshot: CodexNativeSessionController.ThreadSnapshot, gate: TestReleaseFence? = nil) {
         lock.withLock {
@@ -2759,8 +2998,9 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     }
 
     func readThreadSnapshot(includeTurns _: Bool, timeout _: TimeInterval?) async throws -> CodexNativeSessionController.ThreadSnapshot {
-        let (snapshot, gate) = lock.withLock { (recoverySnapshot, recoverySnapshotGate) }
+        let (snapshot, gate, fails) = lock.withLock { (recoverySnapshot, recoverySnapshotGate, recoverySnapshotFails) }
         if let gate { await gate.enterAndWait() }
+        if fails { throw CodexAppServerClient.ClientError.invalidResponse }
         return snapshot ?? .init(
             conversationID: "fake", rolloutPath: nil, model: nil, reasoningEffort: nil,
             runtimeStatus: .idle, currentTurnID: nil, activeTurnIDs: [], latestTurnStatus: nil
@@ -2849,13 +3089,33 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
 
     func startOrResume(
         existing: CodexNativeSessionController.SessionRef?,
+        baseInstructions: String,
+        model: String?,
+        reasoningEffort: String?,
+        serviceTier: String?
+    ) async throws -> CodexNativeSessionController.SessionRef {
+        try await startOrResume(
+            existing: existing,
+            baseInstructions: baseInstructions,
+            developerInstructions: nil,
+            model: model,
+            reasoningEffort: reasoningEffort,
+            serviceTier: serviceTier
+        )
+    }
+
+    func startOrResume(
+        existing: CodexNativeSessionController.SessionRef?,
         baseInstructions _: String,
+        developerInstructions: String?,
         model: String?,
         reasoningEffort: String?,
         serviceTier _: String?
     ) async throws -> CodexNativeSessionController.SessionRef {
         let response = lock.withLock { () -> Response? in
             existingIDs.append(existing?.conversationID)
+            developerNotes.append(developerInstructions)
+            startupRoutingPolicies.append(routingCleanup?.policyID)
             return responses.isEmpty ? nil : responses.removeFirst()
         }
         switch response {
@@ -2942,11 +3202,16 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
             )
         case let .success(threadID):
             lock.withLock { active = true }
+            // Mirrors the real controller on a supported runtime: a start records its mode, a
+            // resume keeps the existing one.
             return CodexNativeSessionController.SessionRef(
                 conversationID: threadID,
                 rolloutPath: nil,
                 model: model,
-                reasoningEffort: reasoningEffort
+                reasoningEffort: reasoningEffort,
+                instructionMode: existing == nil
+                    ? (developerInstructions == nil ? .legacy : .native)
+                    : existing?.instructionMode
             )
         case nil:
             throw CodexAppServerClient.ClientError.invalidResponse
@@ -2988,10 +3253,14 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
 
     func shutdown() async {
         if let shutdownGate { await shutdownGate.enterAndWait() }
-        lock.withLock {
+        let receipt = lock.withLock {
             active = false
             shutdowns += 1
+            let receipt = routingCleanup
+            routingCleanup = nil
+            return receipt
         }
+        if let receipt { await ServerNetworkManager.shared.cleanupRunRoutingState(ownedBy: receipt) }
         continuation.finish()
     }
 }
@@ -3149,7 +3418,7 @@ extension CodexResumeWedgeCommitTests {
 
     func testQuietNormalNativeCompletionVersusMissedCompletionWatchdogAndHiddenTool() async throws {
         for variant in 0 ..< 5 {
-            let f = makeFixture([])
+            let f = try makeQuietEventFixture()
             f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.runLifecycle.installRunID(runID)
@@ -3219,7 +3488,7 @@ extension CodexResumeWedgeCommitTests {
 extension CodexResumeWedgeCommitTests {
     func testQuietRawNativeIngressCurrentForeignUnknownAndFinishedAck() async throws {
         for variant in 0 ..< 18 {
-            let f = makeFixture([])
+            let f = try makeQuietEventFixture()
             f.viewModel.test_initializeRunService()
             let runID = UUID()
             f.session.installRunID(runID)
@@ -3326,7 +3595,7 @@ extension CodexResumeWedgeCommitTests {
             for ack in [false, true] {
                 for scope in ["current", "absent-turn", "null-turn", "foreign-thread", "foreign-thread-no-turn", "foreign-turn", "stale-controller", "stale-controller-no-turn", "no-request"] {
                     let label = "\(method) ack=\(ack) scope=\(scope)"
-                    let f = makeFixture([])
+                    let f = try makeQuietEventFixture()
                     f.viewModel.test_initializeRunService()
                     let runID = UUID()
                     f.session.installRunID(runID)
@@ -3533,6 +3802,80 @@ private func quietPlainCodexNotifications(reasoning: Bool, ack: Bool, replacemen
 }
 
 extension CodexResumeWedgeCommitTests {
+    func testQuietCompletionRejectsStaleOwnershipAtTheFirstSaveBoundary() async throws {
+        for restored in [false, true] {
+            let f = makeFixture(restored: restored, [])
+            let debounceGate = TestReleaseFence(name: "explicit first-save boundary")
+            f.viewModel.persistenceRuntime.debounce = {
+                await debounceGate.enterAndWait()
+                try Task.checkCancellation()
+            }
+            defer {
+                f.session.saveDebounceTask?.cancel()
+                debounceGate.release()
+            }
+            f.viewModel.test_setAgentSessionSaver { _, _, _ in
+                FileManager.default.temporaryDirectory.appendingPathComponent("quiet-first-save-\(UUID()).json")
+            }
+            let runID = UUID()
+            f.session.installRunID(runID)
+            let controller = CodexNativeSessionController(
+                client: CodexAppServerClient(), runID: runID, tabID: f.session.tabID,
+                windowID: -1, workspacePaths: .uniform(nil)
+            )
+            f.session.codexController = controller
+            f.session.codexConversationID = Self.oldThreadID
+            let owner = try XCTUnwrap(f.session.activeRunOwnership)
+            let binding = f.session.persistentSessionBindingIdentity
+            let wakeID = UUID()
+            f.session.quietLedger.markRoutineWake(owner: owner, wakeID: wakeID)
+            controller.test_installThreadState(
+                threadID: Self.oldThreadID, authoritativeTurnID: "plain-turn", routingTurnID: "plain-turn"
+            )
+            for (method, params) in quietPlainCodexNotifications(reasoning: false, ack: true, replacement: false) {
+                await controller.test_handleNotification(method: method, params: params)
+            }
+            await controller.shutdown()
+            var completionCount = 0
+            var stateBeforeCompletion = f.session.runState
+            var factsBeforeCompletion = f.session.quietLedger.facts
+            for await event in controller.events {
+                if case .turnCompleted = event {
+                    completionCount += 1
+                    // Exercise the real first-save binding allocation at the exact competing
+                    // boundary, without relying on the debounce's wall-clock scheduling.
+                    XCTAssertNotNil(f.session.saveDebounceTask, "Provider events must actually schedule persistence")
+                    f.session.saveDebounceTask?.cancel()
+                    let result = await f.viewModel.persistenceRuntime.saveSession(for: f.session.tabID)
+                    guard case .saved = result else {
+                        XCTFail("Expected observable save completion: \(result)")
+                        break
+                    }
+                    XCTAssertNotNil(f.session.persistentSessionBindingIdentity)
+                    XCTAssertEqual(f.session.persistentSessionBindingIdentity == binding, restored)
+                    XCTAssertEqual(f.session.isCurrentRunAttemptForCurrentBinding(owner), restored)
+                    stateBeforeCompletion = f.session.runState
+                    factsBeforeCompletion = f.session.quietLedger.facts
+                }
+                await f.coordinator.test_handleCodexNativeEvent(event, session: f.session, sourceController: controller)
+            }
+            XCTAssertEqual(completionCount, 1)
+            if restored {
+                XCTAssertEqual(f.session.runState, .completed)
+                XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1))
+            } else {
+                // A stale completion cannot publish or reclassify through the new binding.
+                XCTAssertEqual(f.session.runState, stateBeforeCompletion)
+                XCTAssertEqual(f.session.quietLedger.facts, factsBeforeCompletion)
+            }
+            XCTAssertEqual(f.session.lastTerminalCommitRevision?.ownership, restored ? owner : nil)
+            let pendingSave = f.session.saveDebounceTask
+            pendingSave?.cancel()
+            debounceGate.release()
+            await pendingSave?.value
+        }
+    }
+
     func testQuietCodex01601PlainStreamsAndBoundedRawAnnotations() async throws {
         let scenarios = [
             "plain",
@@ -3580,7 +3923,7 @@ extension CodexResumeWedgeCommitTests {
             for ack in [false, true] {
                 for scenario in scenarios {
                     let label = "\(scenario) reasoning=\(reasoning) ack=\(ack)"
-                    let f = makeFixture([])
+                    let f = try makeQuietEventFixture()
                     f.viewModel.test_initializeRunService()
                     let runID = UUID()
                     f.session.installRunID(runID)
@@ -3683,11 +4026,13 @@ extension CodexResumeWedgeCommitTests {
                     for await event in current.events {
                         if case let .livenessActivity(activity) = event, activity.kind == .warning { warnings.append(activity.method) }
                         if case .turnCompleted = event {
+                            XCTAssertTrue(f.session.isCurrentRunAttemptForCurrentBinding(owner), label)
                             XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: owner) == nil, ack || !neutralIngress, label)
                         }
                         await f.coordinator.test_handleCodexNativeEvent(event, session: f.session, sourceController: current)
                     }
                     XCTAssertEqual(f.session.runState, .completed, label)
+                    XCTAssertEqual(f.session.lastTerminalCommitRevision?.ownership, owner, label)
                     XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), label)
                     XCTAssertFalse(f.session.quietLedger.hiddenSourceIDs.contains(wakeID), "\(label): neither ack nor silence supplies a declaration")
                     XCTAssertTrue(f.session.quietLedger.hiddenSourceIDs.isEmpty, label)
@@ -3804,7 +4149,7 @@ extension CodexResumeWedgeCommitTests {
         for (name, payload, malformed) in cases {
             for scope in ["current", "completed-item", "foreign-thread", "foreign-turn", "stale-controller"] {
                 let label = "\(name) scope=\(scope)"
-                let f = makeFixture([])
+                let f = try makeQuietEventFixture()
                 f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
@@ -3906,7 +4251,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     private func makeQuietToolProgressFixture() async throws -> (Fixture, CodexNativeSessionController, AgentRunOwnership) {
-        let f = makeFixture([])
+        let f = try makeQuietEventFixture()
         f.viewModel.test_initializeRunService()
         let runID = UUID()
         f.session.installRunID(runID)
@@ -4090,7 +4435,7 @@ extension CodexResumeWedgeCommitTests {
         for ack in [false, true] {
             for scope in ["current", "foreign-thread", "foreign-turn", "stale-controller", "no-request"] {
                 let label = "auth refresh ack=\(ack) scope=\(scope)"
-                let f = makeFixture([])
+                let f = try makeQuietEventFixture()
                 f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
@@ -4136,6 +4481,7 @@ extension CodexResumeWedgeCommitTests {
                         default: break
                         }
                         if case .turnCompleted = event {
+                            XCTAssertTrue(f.session.isCurrentRunAttemptForCurrentBinding(owner), label)
                             XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: owner) == nil, ack || scope == "current", label)
                         }
                         await f.coordinator.test_handleCodexNativeEvent(event, session: f.session, sourceController: controller)
@@ -4167,6 +4513,7 @@ extension CodexResumeWedgeCommitTests {
                 }
                 XCTAssertEqual(warningCount, scope == "no-request" ? 0 : 1, label)
                 XCTAssertEqual(f.session.runState, .completed, label)
+                XCTAssertEqual(f.session.lastTerminalCommitRevision?.ownership, owner, label)
                 XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), label)
                 XCTAssertFalse(f.session.quietLedger.hiddenSourceIDs.contains(wakeID), label)
                 XCTAssertTrue(f.session.quietLedger.hiddenSourceIDs.isEmpty, label)
@@ -4182,7 +4529,7 @@ extension CodexResumeWedgeCommitTests {
         for ack in [false, true] {
             for scope in ["unscoped", "foreign-thread-no-turn", "foreign-turn", "stale-unscoped"] {
                 let label = "unknown notification ack=\(ack) scope=\(scope)"
-                let f = makeFixture([])
+                let f = try makeQuietEventFixture()
                 f.viewModel.test_initializeRunService()
                 let runID = UUID()
                 f.session.installRunID(runID)
@@ -4270,7 +4617,7 @@ extension CodexResumeWedgeCommitTests {
     }
 
     private func replayQuietAckModerationMetadata(_ payload: [String: CodexJSONValue], malformed: Bool) async throws {
-        let f = makeFixture([])
+        let f = try makeQuietEventFixture()
         defer { f.session.saveDebounceTask?.cancel() }
         f.viewModel.test_initializeRunService()
         let runID = UUID()
@@ -4381,7 +4728,7 @@ extension CodexResumeWedgeCommitTests {
             ("malformed-item-envelope", "item/completed", [:], true)
         ]
         for (label, method, payload, ordinary) in cases {
-            let f = makeFixture([])
+            let f = try makeQuietEventFixture()
             defer { f.session.saveDebounceTask?.cancel() }
             f.viewModel.test_initializeRunService()
             let runID = UUID()
@@ -4469,7 +4816,7 @@ enum CodexProtocolMetadataTestFixtures {
 extension CodexResumeWedgeCommitTests {
     func testPreExistingUpstreamDecoderLimitationDropsUndecodableFramesBeforeClassification() async throws {
         for badLine in ["unparseable provider bytes", "{}"] {
-            let f = makeFixture([])
+            let f = try makeQuietEventFixture()
             defer { f.session.saveDebounceTask?.cancel() }
             f.viewModel.test_initializeRunService()
             let runID = UUID()
@@ -4505,6 +4852,540 @@ extension CodexResumeWedgeCommitTests {
             XCTAssertEqual(f.session.quietLedger.facts, .init(settledThrough: 1, ordinaryThrough: 1), "The dropped frame adds no evidence, but the undeclared ack is ordinary: \(badLine)")
             XCTAssertTrue(f.session.quietLedger.hiddenSourceIDs.isEmpty)
             await client.stop()
+        }
+    }
+}
+
+// MARK: - Active-turn grace (silent extension and provider capacity retries)
+
+extension CodexResumeWedgeCommitTests {
+    private static let graceTurnID = "grace-turn"
+    private static let capacityDetails = "Selected model is at capacity. Please try a different model."
+
+    private static func graceSnapshot(active: Bool = true) -> CodexNativeSessionController.ThreadSnapshot {
+        .init(
+            conversationID: oldThreadID, rolloutPath: oldRolloutPath, model: nil, reasoningEffort: nil,
+            runtimeStatus: active ? .active(activeFlags: []) : .idle,
+            currentTurnID: active ? graceTurnID : nil,
+            activeTurnIDs: active ? [graceTurnID] : [],
+            latestTurnStatus: nil
+        )
+    }
+
+    private static func retryNotice(
+        _ message: String,
+        details: String? = capacityDetails,
+        info: String? = nil
+    ) -> CodexNativeSessionController.Event {
+        .errorNotification(.init(
+            message: message, willRetry: true, threadID: oldThreadID, turnID: graceTurnID,
+            additionalDetails: details, codexErrorInfo: info
+        ))
+    }
+
+    /// Probe 10 s, recovery 100 s, so the grace interval is 200 s.
+    private func makeGraceFixture(
+        _ plans: [[WedgeFakeCodexController.Response]] = []
+    ) async throws -> (Fixture, WedgeFakeCodexController) {
+        let f = makeFixture(
+            plans, freshSession: true, shouldManageCodexTooling: false,
+            watchdogProbeThreshold: 10, watchdogRecoveryThreshold: 100
+        )
+        _ = try installRestoredBinding(f)
+        f.viewModel.test_initializeRunService()
+        let runID = UUID()
+        f.session.installRunID(runID)
+        f.session.codexConversationID = Self.oldThreadID
+        f.session.codexRolloutPath = Self.oldRolloutPath
+        let old = WedgeFakeCodexController(runID: runID, responses: [])
+        old.setRecoverySnapshot(Self.graceSnapshot())
+        f.session.codexController = old
+        f.session.runState = .running
+        f.session.beginRunAttempt(source: "active-turn-grace")
+        await f.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: Self.graceTurnID), session: f.session, sourceController: old
+        )
+        addTeardownBlock { @MainActor in
+            await f.coordinator.shutdownCodexSession(f.session)
+            f.session.saveDebounceTask?.cancel()
+        }
+        return (f, old)
+    }
+
+    /// Moves the watchdog reference back so the turn has been silent for `seconds`.
+    private func silence(_ f: Fixture, for seconds: TimeInterval) {
+        f.session.codexWatchdogState.lastProgressAt = Date().addingTimeInterval(-seconds)
+    }
+
+    private func probe(_ f: Fixture) async -> Bool {
+        await f.coordinator.test_attemptCodexStallRecovery(session: f.session)
+    }
+
+    private func capacityNoticeCount(_ f: Fixture) -> Int {
+        f.session.items.count {
+            $0.kind == .system && $0.text == CodexAgentModeCoordinator.codexCapacityRetryNoticeText
+        }
+    }
+
+    func testSilentActiveTurnSurvivesRecoveryThresholdAndReattachesWhenGraceExpires() async throws {
+        let startup = TestReleaseFence(name: "silent grace reattach startup")
+        let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
+        silence(f, for: 150)
+
+        var failed = await probe(f)
+        XCTAssertFalse(failed)
+        XCTAssertNil(f.session.codexWatchdogState.activeTurnGrace, "a late first sample only records the comparison")
+
+        let generation = f.session.codexWatchdogState.progressGeneration
+        let beforeGrant = Date()
+        failed = await probe(f)
+        let afterGrant = Date()
+        XCTAssertFalse(failed)
+        let grace = try XCTUnwrap(f.session.codexWatchdogState.activeTurnGrace)
+        let reference = try XCTUnwrap(f.session.codexWatchdogState.lastProgressAt)
+        XCTAssertEqual(grace.reason, .stillInProgress)
+        XCTAssertEqual(grace.until.timeIntervalSince(reference), 200, accuracy: 0.001)
+        XCTAssertEqual(f.session.codexWatchdogState.progressGeneration, generation, "granting is not progress")
+        XCTAssertEqual(f.session.codexWatchdogState.stillInProgressGraceGeneration, generation)
+        XCTAssertEqual(f.session.runningStatusText, "Still working — no updates from Codex for 5 min.")
+        XCTAssertEqual(f.session.runningStatusSource, .transport)
+        let nextProbe = try XCTUnwrap(f.session.codexWatchdogState.suppressUntil)
+        XCTAssertGreaterThanOrEqual(nextProbe, beforeGrant.addingTimeInterval(10), "the next probe is one probe window away")
+        XCTAssertLessThanOrEqual(nextProbe, afterGrant.addingTimeInterval(10))
+        XCTAssertTrue(f.factory.controllers.isEmpty)
+        XCTAssertEqual(old.shutdownCount, 0)
+
+        failed = await probe(f)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace, grace, "probes inside the grace keep its deadline")
+        XCTAssertTrue(f.factory.controllers.isEmpty)
+        XCTAssertEqual(old.shutdownCount, 0)
+
+        let nearDeadline = Date().addingTimeInterval(5)
+        f.session.codexWatchdogState.activeTurnGrace?.until = nearDeadline
+        failed = await probe(f)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(f.session.codexWatchdogState.suppressUntil, nearDeadline, "the last in-grace probe is clamped to the deadline")
+        XCTAssertEqual(old.shutdownCount, 0)
+
+        f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
+        let recovery = Task { await probe(f) }
+        addTeardownBlock { @MainActor in
+            startup.release()
+            recovery.cancel()
+            _ = await recovery.value
+        }
+        let entered = await startup.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered, "an expired grace admits the existing reattach")
+        XCTAssertEqual(f.factory.controllers.count, 1)
+        XCTAssertEqual(old.shutdownCount, 1)
+        XCTAssertNotEqual(f.session.runningStatusText, CodexAgentModeCoordinator.codexStillInProgressStatusText)
+        startup.release()
+        _ = await recovery.value
+    }
+
+    func testSilentGraceIsGrantedOncePerSilenceAndClearsWithProgress() async throws {
+        let (f, old) = try await makeGraceFixture()
+        silence(f, for: 150)
+        _ = await probe(f)
+        _ = await probe(f)
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .stillInProgress)
+        XCTAssertEqual(f.session.runningStatusText, CodexAgentModeCoordinator.codexStillInProgressStatusText)
+
+        await f.coordinator.test_handleCodexNativeEvent(.assistantDelta("progress"), session: f.session, sourceController: old)
+        XCTAssertNil(f.session.codexWatchdogState.activeTurnGrace)
+        XCTAssertNil(f.session.codexWatchdogState.ownedStatusText)
+        XCTAssertNotEqual(f.session.runningStatusText, CodexAgentModeCoordinator.codexStillInProgressStatusText)
+
+        let nextGeneration = f.session.codexWatchdogState.progressGeneration
+        silence(f, for: 150)
+        _ = await probe(f)
+        _ = await probe(f)
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .stillInProgress, "a new silent stretch earns its own extension")
+        XCTAssertEqual(f.session.codexWatchdogState.stillInProgressGraceGeneration, nextGeneration)
+        XCTAssertTrue(f.factory.controllers.isEmpty)
+        XCTAssertEqual(old.shutdownCount, 0)
+    }
+
+    func testCapacityRetryGrantsAndRenewsGraceWithOnePillAndOneNotice() async throws {
+        let startup = TestReleaseFence(name: "capacity grace reattach startup")
+        let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
+
+        let before = Date()
+        await f.coordinator.test_handleCodexNativeEvent(Self.retryNotice("Reconnecting... 2/5"), session: f.session, sourceController: old)
+        let after = Date()
+        let grace = try XCTUnwrap(f.session.codexWatchdogState.activeTurnGrace)
+        XCTAssertEqual(grace.reason, .capacityRetry)
+        XCTAssertGreaterThanOrEqual(grace.until, before.addingTimeInterval(200))
+        XCTAssertLessThanOrEqual(grace.until, after.addingTimeInterval(200))
+        XCTAssertEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (2/5).")
+        XCTAssertEqual(f.session.runningStatusSource, .reconnect)
+        XCTAssertEqual(capacityNoticeCount(f), 1)
+        XCTAssertEqual(
+            f.session.items.last { $0.kind == .system }?.text,
+            "Model at capacity. Codex is retrying automatically; this can take several minutes."
+        )
+
+        silence(f, for: 150)
+        _ = await probe(f)
+        _ = await probe(f)
+        XCTAssertTrue(f.factory.controllers.isEmpty, "a live capacity grace defers reattach past the recovery threshold")
+        XCTAssertEqual(old.shutdownCount, 0)
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .capacityRetry)
+        XCTAssertEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (2/5).")
+
+        let renewedAt = Date()
+        await f.coordinator.test_handleCodexNativeEvent(Self.retryNotice("Reconnecting... 3/5"), session: f.session, sourceController: old)
+        let renewed = try XCTUnwrap(f.session.codexWatchdogState.activeTurnGrace)
+        XCTAssertEqual(renewed.reason, .capacityRetry)
+        XCTAssertGreaterThanOrEqual(renewed.until, renewedAt.addingTimeInterval(200))
+        XCTAssertEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (3/5).")
+        XCTAssertEqual(capacityNoticeCount(f), 1, "one notice per turn")
+
+        silence(f, for: 150)
+        _ = await probe(f)
+        f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
+        let recovery = Task { await probe(f) }
+        addTeardownBlock { @MainActor in
+            startup.release()
+            recovery.cancel()
+            _ = await recovery.value
+        }
+        let entered = await startup.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered, "an expired capacity grace reattaches without a further silent extension")
+        XCTAssertEqual(old.shutdownCount, 1)
+        let replacement = try XCTUnwrap(f.factory.controllers.last)
+        replacement.setRecoverySnapshot(Self.graceSnapshot())
+        startup.release()
+        _ = await recovery.value
+        XCTAssertTrue(f.session.runState.isActive, "the replacement still reports the same active turn")
+
+        await f.coordinator.test_handleCodexNativeEvent(Self.retryNotice("Reconnecting... 4/5"), session: f.session, sourceController: replacement)
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .capacityRetry)
+        XCTAssertEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (4/5).")
+        XCTAssertEqual(capacityNoticeCount(f), 1, "controller replacement keeps the same turn's single notice")
+    }
+
+    func testNoActiveTurnAndFailedProbeStillRecoverAtRecoveryThresholdDespiteGrace() async throws {
+        for variant in ["no-active-turn", "probe-failed"] {
+            let startup = TestReleaseFence(name: "ambiguous recovery startup \(variant)")
+            let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
+            await f.coordinator.test_handleCodexNativeEvent(Self.retryNotice("Reconnecting... 2/5"), session: f.session, sourceController: old)
+            XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .capacityRetry, variant)
+            if variant == "no-active-turn" {
+                old.setRecoverySnapshot(Self.graceSnapshot(active: false))
+            } else {
+                old.setRecoverySnapshotFailure()
+            }
+            silence(f, for: 150)
+
+            let firstFailed = await probe(f)
+            XCTAssertFalse(firstFailed, variant)
+            XCTAssertTrue(f.factory.controllers.isEmpty, "\(variant): first sample is only a comparison")
+            XCTAssertNotNil(f.session.codexWatchdogState.activeTurnGrace, variant)
+
+            let recovery = Task { await probe(f) }
+            addTeardownBlock { @MainActor in
+                startup.release()
+                recovery.cancel()
+                _ = await recovery.value
+            }
+            let entered = await startup.waitUntilEntered(timeout: 4)
+            XCTAssertTrue(entered, "\(variant): the grace never delays this path")
+            XCTAssertEqual(old.shutdownCount, 1, variant)
+            startup.release()
+            _ = await recovery.value
+        }
+    }
+
+    func testCapacityPillClearsOnProgressAndNoticeStaysOncePerTurn() async throws {
+        let (f, old) = try await makeGraceFixture()
+        await f.coordinator.test_handleCodexNativeEvent(Self.retryNotice("Reconnecting... 2/5"), session: f.session, sourceController: old)
+        XCTAssertEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (2/5).")
+
+        await f.coordinator.test_handleCodexNativeEvent(.assistantDelta("resumed"), session: f.session, sourceController: old)
+        XCTAssertNil(f.session.codexWatchdogState.activeTurnGrace)
+        XCTAssertNil(f.session.codexWatchdogState.ownedStatusText)
+        XCTAssertNotEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (2/5).")
+
+        await f.coordinator.test_handleCodexNativeEvent(Self.retryNotice("Reconnecting... 3/5"), session: f.session, sourceController: old)
+        XCTAssertEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (3/5).")
+        XCTAssertEqual(capacityNoticeCount(f), 1, "progress inside the same turn does not repeat the notice")
+
+        await f.coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: Self.graceTurnID, status: .completed), session: f.session, sourceController: old
+        )
+        XCTAssertEqual(f.session.runState, .completed)
+        XCTAssertNotEqual(f.session.runningStatusText, "Model at capacity. Codex retries automatically (3/5).")
+        XCTAssertEqual(capacityNoticeCount(f), 1)
+    }
+
+    func testNonCapacityAndUncountedRetryNoticesKeepExistingPresentation() async throws {
+        let (f, old) = try await makeGraceFixture()
+        await f.coordinator.test_handleCodexNativeEvent(
+            Self.retryNotice("Reconnecting... 2/5", details: "stream disconnected before completion"),
+            session: f.session, sourceController: old
+        )
+        XCTAssertEqual(f.session.runningStatusText, "Reconnecting... 2/5")
+        XCTAssertNil(f.session.codexWatchdogState.activeTurnGrace)
+        XCTAssertEqual(capacityNoticeCount(f), 0)
+
+        await f.coordinator.test_handleCodexNativeEvent(
+            Self.retryNotice("Reconnecting...", details: nil, info: "serverOverloaded"),
+            session: f.session, sourceController: old
+        )
+        XCTAssertEqual(f.session.runningStatusText, "Reconnecting...", "without a retry count the raw notice stays")
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .capacityRetry)
+        XCTAssertEqual(capacityNoticeCount(f), 1)
+    }
+
+    func testCapacityClassificationAndRetryCountParsing() {
+        func notice(details: String? = nil, info: String? = nil) -> CodexNativeSessionController.ErrorNotification {
+            .init(message: "Reconnecting... 2/5", willRetry: true, threadID: nil, turnID: nil, additionalDetails: details, codexErrorInfo: info)
+        }
+        typealias Coordinator = CodexAgentModeCoordinator
+        XCTAssertTrue(Coordinator.isCodexCapacityRetryNotification(notice(details: Self.capacityDetails)))
+        XCTAssertTrue(Coordinator.isCodexCapacityRetryNotification(notice(info: "serverOverloaded")))
+        XCTAssertTrue(Coordinator.isCodexCapacityRetryNotification(notice(info: #"{"serverOverloaded":null}"#)))
+        XCTAssertTrue(Coordinator.isCodexCapacityRetryNotification(notice(info: "server_overloaded")))
+        XCTAssertFalse(Coordinator.isCodexCapacityRetryNotification(notice(
+            details: "stream disconnected", info: #"{"responseStreamDisconnected":{"httpStatusCode":null}}"#
+        )))
+        XCTAssertFalse(Coordinator.isCodexCapacityRetryNotification(notice()))
+
+        XCTAssertEqual(Coordinator.codexRetryAttempt(fromReconnectMessage: "Reconnecting... 2/5")?.attempt, 2)
+        XCTAssertEqual(Coordinator.codexRetryAttempt(fromReconnectMessage: "Reconnecting... 5/5")?.maxAttempts, 5)
+        XCTAssertNil(Coordinator.codexRetryAttempt(fromReconnectMessage: "Reconnecting... 6/5"))
+        XCTAssertNil(Coordinator.codexRetryAttempt(fromReconnectMessage: "Reconnecting... 0/5"))
+        XCTAssertNil(Coordinator.codexRetryAttempt(fromReconnectMessage: "Reconnecting..."))
+        XCTAssertNil(Coordinator.codexRetryAttempt(fromReconnectMessage: "Stream failed 2/5"))
+        XCTAssertEqual(
+            Coordinator.codexCapacityRetryStatusText(attempt: 4, maxAttempts: 5),
+            "Model at capacity. Codex retries automatically (4/5)."
+        )
+    }
+
+    func testParseErrorNotificationKeepsAdditionalDetailsAndCodexErrorInfo() throws {
+        let nested = try XCTUnwrap(CodexNativeSessionController.test_parseErrorNotification(from: [
+            "error": [
+                "message": "Reconnecting... 2/5",
+                "codexErrorInfo": ["responseStreamDisconnected": ["httpStatusCode": NSNull()]],
+                "additionalDetails": Self.capacityDetails
+            ],
+            "willRetry": true,
+            "threadId": "thread-1",
+            "turnId": "turn-1"
+        ]))
+        XCTAssertEqual(nested.message, "Reconnecting... 2/5")
+        XCTAssertEqual(nested.willRetry, true)
+        XCTAssertEqual(nested.turnID, "turn-1")
+        XCTAssertEqual(nested.additionalDetails, Self.capacityDetails)
+        XCTAssertEqual(nested.codexErrorInfo, #"{"responseStreamDisconnected":{"httpStatusCode":null}}"#)
+
+        let snake = try XCTUnwrap(CodexNativeSessionController.test_parseErrorNotification(from: [
+            "error": ["message": "m", "additional_details": "details", "codex_error_info": "serverOverloaded"]
+        ]))
+        XCTAssertEqual(snake.additionalDetails, "details")
+        XCTAssertEqual(snake.codexErrorInfo, "serverOverloaded")
+
+        let nullFallsBack = try XCTUnwrap(CodexNativeSessionController.test_parseErrorNotification(from: [
+            "error": ["message": "m", "additionalDetails": NSNull(), "additional_details": "fallback"]
+        ]))
+        XCTAssertEqual(nullFallsBack.additionalDetails, "fallback")
+
+        let absent = try XCTUnwrap(CodexNativeSessionController.test_parseErrorNotification(from: [
+            "error": ["message": "m"]
+        ]))
+        XCTAssertNil(absent.additionalDetails)
+        XCTAssertNil(absent.codexErrorInfo)
+    }
+}
+
+// MARK: - In-flight RepoPrompt MCP calls (Codex-started, not yet tracked by the app)
+
+extension CodexResumeWedgeCommitTests {
+    private static let repoPromptApplyEditsEventName = "mcp__\(MCPIntegrationHelper.repoPromptMCPServerName)__apply_edits"
+
+    /// A `thread/read` snapshot parsed by the real parser: MCP items keep the bare `tool` name.
+    private static func repoPromptCallSnapshot(
+        itemID: UUID,
+        itemStatus: String
+    ) -> CodexNativeSessionController.ThreadSnapshot {
+        CodexNativeSessionController.test_parseThreadSnapshot([
+            "thread": [
+                "id": oldThreadID,
+                "status": ["type": "active"],
+                "turns": [[
+                    "id": graceTurnID,
+                    "status": "inProgress",
+                    "itemsView": "full",
+                    "items": [[
+                        "type": "mcpToolCall",
+                        "id": itemID.uuidString,
+                        "server": MCPIntegrationHelper.repoPromptMCPServerName,
+                        "tool": "apply_edits",
+                        "status": itemStatus
+                    ]]
+                ]]
+            ]
+        ], fallbackEffort: nil)
+    }
+
+    private func startRepoPromptCall(
+        _ f: Fixture,
+        controller: WedgeFakeCodexController,
+        invocationID: UUID
+    ) async {
+        await f.coordinator.test_handleCodexNativeEvent(
+            .toolCall(name: Self.repoPromptApplyEditsEventName, invocationID: invocationID, argsJSON: #"{"path":"a.swift"}"#),
+            session: f.session, sourceController: controller
+        )
+    }
+
+    func testInFlightRepoPromptMCPCallIsNotRecoveredDuringLongSilence() async throws {
+        let (f, old) = try await makeGraceFixture()
+        let invocationID = UUID()
+        await startRepoPromptCall(f, controller: old, invocationID: invocationID)
+        XCTAssertEqual(f.session.codexNativeToolLiveness.inFlight.count, 1, "a Codex-started RepoPrompt call opens a liveness span")
+        XCTAssertFalse(f.session.items.contains { $0.toolInvocationID == invocationID }, "the native transcript still skips it")
+
+        let snapshot = Self.repoPromptCallSnapshot(itemID: invocationID, itemStatus: "inProgress")
+        XCTAssertTrue(snapshot.hasAuthoritativeActiveTurnItems)
+        XCTAssertEqual(snapshot.activeToolItems.map(\.toolName), ["apply_edits"], "snapshots carry the bare MCP tool name")
+        XCTAssertEqual(snapshot.activeToolItems.map(\.invocationID), [invocationID])
+        old.setRecoverySnapshot(snapshot)
+
+        // Recovery is 100 s and grace 200 s in this fixture; stay silent far past both.
+        for seconds: TimeInterval in [150, 1000, 5000] {
+            silence(f, for: seconds)
+            _ = await probe(f)
+            _ = await probe(f)
+            XCTAssertTrue(f.factory.controllers.isEmpty, "silence \(seconds)s: an in-flight call is not a stall")
+            XCTAssertEqual(old.shutdownCount, 0, "silence \(seconds)s")
+            XCTAssertTrue(f.session.runState.isActive, "silence \(seconds)s")
+            XCTAssertEqual(f.session.codexNativeToolLiveness.inFlight.count, 1, "silence \(seconds)s")
+            XCTAssertNil(f.session.codexWatchdogState.activeTurnGrace, "silence \(seconds)s: corroboration is progress")
+        }
+
+        f.session.codexWatchdogState.activeTurnGrace = .init(until: Date().addingTimeInterval(-1), reason: .stillInProgress)
+        silence(f, for: 5000)
+        _ = await probe(f)
+        XCTAssertTrue(f.factory.controllers.isEmpty, "an expired grace does not override a corroborated call")
+        XCTAssertEqual(old.shutdownCount, 0)
+        XCTAssertFalse(f.session.items.contains {
+            $0.kind == .system && $0.text == "Codex became idle before the run resolved. Send a message to continue."
+        })
+    }
+
+    func testOverlappingIdenticalRepoPromptCallsKeepSeparateWatchdogLiveness() async throws {
+        let (f, old) = try await makeGraceFixture()
+        let firstID = UUID()
+        let secondID = UUID()
+        await startRepoPromptCall(f, controller: old, invocationID: firstID)
+        await startRepoPromptCall(f, controller: old, invocationID: secondID)
+
+        await f.coordinator.test_handleCodexNativeEvent(
+            .toolResult(
+                name: Self.repoPromptApplyEditsEventName, invocationID: firstID,
+                argsJSON: #"{"path":"a.swift"}"#, resultJSON: #"{"status":"completed"}"#, isError: false
+            ),
+            session: f.session, sourceController: old
+        )
+        XCTAssertEqual(Set(f.session.codexNativeToolLiveness.inFlight.keys.compactMap(\.invocationID)), [secondID])
+
+        old.setRecoverySnapshot(Self.repoPromptCallSnapshot(itemID: secondID, itemStatus: "inProgress"))
+        silence(f, for: 150)
+        _ = await probe(f)
+        _ = await probe(f)
+        XCTAssertNil(f.session.codexWatchdogState.activeTurnGrace, "the remaining call counts as progress")
+    }
+
+    func testRepoPromptMCPResultClosesSpanWithoutNativeTranscriptRow() async throws {
+        let (f, old) = try await makeGraceFixture()
+        for isError in [false, true] {
+            let invocationID = UUID()
+            await startRepoPromptCall(f, controller: old, invocationID: invocationID)
+            XCTAssertEqual(f.session.codexNativeToolLiveness.inFlight.count, 1)
+            for _ in 0 ..< 2 {
+                await f.coordinator.test_handleCodexNativeEvent(
+                    .toolResult(
+                        name: Self.repoPromptApplyEditsEventName, invocationID: invocationID,
+                        argsJSON: #"{"path":"a.swift"}"#, resultJSON: #"{"status":"completed"}"#, isError: isError
+                    ),
+                    session: f.session, sourceController: old
+                )
+                XCTAssertTrue(f.session.codexNativeToolLiveness.inFlight.isEmpty, "isError=\(isError): the result closes the span")
+            }
+            XCTAssertFalse(f.session.items.contains { $0.toolInvocationID == invocationID }, "isError=\(isError)")
+        }
+    }
+
+    func testRepoPromptSpanWithLostCompletionDoesNotProtectSilentTurn() async throws {
+        let startup = TestReleaseFence(name: "terminal repoprompt span reattach startup")
+        let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
+        let invocationID = UUID()
+        await startRepoPromptCall(f, controller: old, invocationID: invocationID)
+        old.setRecoverySnapshot(Self.repoPromptCallSnapshot(itemID: invocationID, itemStatus: "completed"))
+        silence(f, for: 150)
+
+        _ = await probe(f)
+        XCTAssertTrue(f.session.codexNativeToolLiveness.inFlight.isEmpty, "a terminal item reconciles the lost completion")
+        XCTAssertTrue(f.factory.controllers.isEmpty, "a late first sample only records the comparison")
+        _ = await probe(f)
+        XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .stillInProgress, "the silent turn earns the usual grace")
+        XCTAssertTrue(f.factory.controllers.isEmpty)
+
+        f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
+        let recovery = Task { await probe(f) }
+        addTeardownBlock { @MainActor in
+            startup.release()
+            recovery.cancel()
+            _ = await recovery.value
+        }
+        let entered = await startup.waitUntilEntered(timeout: 4)
+        XCTAssertTrue(entered, "a genuinely silent turn still reattaches when the grace expires")
+        XCTAssertEqual(old.shutdownCount, 1)
+        startup.release()
+        _ = await recovery.value
+    }
+
+    func testOpenRepoPromptSpanDoesNotDelayNoActiveTurnOrFailedProbeRecovery() async throws {
+        for variant in ["no-active-turn", "probe-failed", "active-without-item", "active-other-item"] {
+            let startup = TestReleaseFence(name: "open repoprompt span recovery startup \(variant)")
+            let (f, old) = try await makeGraceFixture([[.suspendedSuccess(Self.oldThreadID, startup)]])
+            await startRepoPromptCall(f, controller: old, invocationID: UUID())
+            switch variant {
+            case "no-active-turn":
+                old.setRecoverySnapshot(Self.graceSnapshot(active: false))
+            case "probe-failed":
+                old.setRecoverySnapshotFailure()
+            case "active-other-item":
+                // Same bare tool name, different item: identity, not the name, corroborates.
+                old.setRecoverySnapshot(Self.repoPromptCallSnapshot(itemID: UUID(), itemStatus: "inProgress"))
+            default:
+                // E.g. an app-server restarted mid-call: Codex reports the turn without the item.
+                old.setRecoverySnapshot(Self.graceSnapshot())
+            }
+            silence(f, for: 150)
+            _ = await probe(f)
+            XCTAssertTrue(f.factory.controllers.isEmpty, "\(variant): first sample is only a comparison")
+            if variant.hasPrefix("active-") {
+                _ = await probe(f)
+                XCTAssertEqual(f.session.codexWatchdogState.activeTurnGrace?.reason, .stillInProgress, variant)
+                f.session.codexWatchdogState.activeTurnGrace?.until = Date().addingTimeInterval(-1)
+            }
+
+            let recovery = Task { await probe(f) }
+            addTeardownBlock { @MainActor in
+                startup.release()
+                recovery.cancel()
+                _ = await recovery.value
+            }
+            let entered = await startup.waitUntilEntered(timeout: 4)
+            XCTAssertTrue(entered, "\(variant): an uncorroborated local span never vetoes recovery")
+            XCTAssertEqual(old.shutdownCount, 1, variant)
+            startup.release()
+            _ = await recovery.value
         }
     }
 }

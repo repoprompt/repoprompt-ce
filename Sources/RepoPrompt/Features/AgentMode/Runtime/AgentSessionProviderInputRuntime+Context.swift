@@ -4,16 +4,72 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension AgentSessionProviderInputRuntime {
-    /// Concrete inputs to the existing permissive presentation lookup policy. This is not
-    /// canonical admission: a saved runtime must supply an independently validated context.
+    /// Concrete lookup inputs. Canonical composition retains the originating lease checks with
+    /// these bytes; the legacy presentation adapter has only its existing enclosing admission.
+    /// Neither successful validation nor possession of a snapshot elects a writer.
     struct WorkspaceSource {
+        enum Validation {
+            case none
+            case startup(AgentSessionHostStartupResources)
+            case captured(isCurrent: @MainActor () -> Bool, validate: @MainActor () async -> Bool)
+        }
+
         let store: WorkspaceFileContextStore
         let lookupSource: AgentWorkspaceLookupContextSource?
+        /// Present only for an exact canonical capture; legacy callers retain their projection.
+        let workspacePaths: [String]?
+        private let retainedRoots: AgentHostWorkspaceResources.Lease?
+        private let validation: Validation
+
+        init(
+            store: WorkspaceFileContextStore, lookupSource: AgentWorkspaceLookupContextSource?,
+            workspacePaths: [String]? = nil,
+            retainedRoots: AgentHostWorkspaceResources.Lease? = nil,
+            validation: Validation = .none
+        ) {
+            self.store = store
+            self.lookupSource = lookupSource
+            self.workspacePaths = workspacePaths
+            self.retainedRoots = retainedRoots
+            self.validation = validation
+        }
+
+        @MainActor func isCurrent() -> Bool {
+            switch validation {
+            case .none: true
+            case let .startup(resources): resources.isCurrent
+            case let .captured(isCurrent, _): isCurrent()
+            }
+        }
+
+        @MainActor func validate() async -> Bool {
+            switch validation {
+            case .none: true
+            case let .startup(resources): await resources.validate()
+            case let .captured(_, validate): await validate()
+            }
+        }
+
+        func sharesValidation(with resources: AgentSessionHostStartupResources) -> Bool {
+            guard case let .startup(owner) = validation else { return false }
+            return owner === resources
+        }
 
         func lookupContext() async -> WorkspaceLookupContext {
             guard let lookupSource else { return .visibleWorkspace }
+            if let retainedRoots {
+                return await (try? retainedRoots.lookupContext(for: lookupSource))
+                    ?? AgentWorkspaceLookupContextResolver.failClosedLookupContext
+            }
             return await AgentWorkspaceLookupContextResolver.lookupContext(source: lookupSource, store: store)
         }
+    }
+
+    /// Legacy presentation bindings are resolved after skill discovery; canonical requests
+    /// must first capture the exact resource whose roots authorize that discovery.
+    enum WorkspaceCaptureOrder {
+        case afterSkillExpansion
+        case beforeSkillExpansion
     }
 
     struct InitialThreadInput {
@@ -28,31 +84,97 @@ extension AgentSessionProviderInputRuntime {
         taggedFileAttachments: [AgentTaggedFileAttachment],
         agent: AgentProviderKind,
         workspacePaths: [String],
-        workspace: @MainActor () -> WorkspaceSource?,
+        workspace: @MainActor () async throws -> WorkspaceSource?,
+        workspaceCaptureOrder: WorkspaceCaptureOrder = .afterSkillExpansion,
         session: AgentTabSession?,
         handoff: AgentSessionHandoffRuntime,
         ignoresPendingHandoff: Bool,
         skipsSlashExpansion: Bool,
-        isCurrent: @MainActor () -> Bool
-    ) async -> String {
+        isCurrent: @MainActor () -> Bool,
+        onTaggedFileFailures: ([ExplicitFileFailure]) -> Void = { _ in }
+    ) async rethrows -> String {
         guard isCurrent() else { return text }
-        let expanded = skipsSlashExpansion ? text : await expandSlashSkillInvocationIfNeeded(
-            text, agentKind: agent, workspacePaths: workspacePaths, shouldPublishCatalog: isCurrent
-        )
-        guard isCurrent() else { return expanded }
-        // Resolve mutable worktree bindings after skill discovery, at the same boundary as
-        // the original input path. Composition captures values here; it does not perform IO.
-        let context: Context? = if let workspace = workspace() {
-            await Context(store: workspace.store, lookup: workspace.lookupContext())
-        } else {
-            nil
+        // Canonical capture supplies both skill roots and rendered context. Legacy callers
+        // retain their post-discovery binding lookup; neither path reads the source twice.
+        var source: WorkspaceSource?
+        if workspaceCaptureOrder == .beforeSkillExpansion {
+            source = try await workspace()
         }
-        guard isCurrent() else { return expanded }
-        return await finishUserMessage(
-            expanded, attachments: attachments, taggedFileAttachments: taggedFileAttachments,
-            agent: agent, context: context, session: session, handoff: handoff,
-            ignoresPendingHandoff: ignoresPendingHandoff, isCurrent: isCurrent
+        func current() -> Bool {
+            isCurrent() && (source?.isCurrent() ?? true)
+        }
+        guard current() else { return text }
+        let expanded = skipsSlashExpansion ? text : await expandSlashSkillInvocationIfNeeded(
+            text, agentKind: agent, workspacePaths: source?.workspacePaths ?? workspacePaths, shouldPublishCatalog: current
         )
+        guard current() else { return expanded }
+        if workspaceCaptureOrder == .afterSkillExpansion {
+            source = try await workspace()
+        }
+        guard current() else { return expanded }
+        let fileInput = await captureTaggedFileInput(expanded, attachments: taggedFileAttachments, source: source)
+        guard current() else { return expanded }
+        let prepared = await finishUserMessage(
+            expanded, attachments: attachments, taggedFileAttachments: taggedFileAttachments,
+            agent: agent, context: fileInput.context, inferredPaths: fileInput.inferredPaths, session: session, handoff: handoff,
+            ignoresPendingHandoff: ignoresPendingHandoff, isCurrent: current,
+            onTaggedFileFailures: onTaggedFileFailures
+        )
+        #if DEBUG
+            if current(), agent.acpProviderID != nil {
+                await test_afterProviderInputAugmentation?()
+            }
+        #endif
+        return prepared
+    }
+
+    /// Read-only composer admission: skill and file bytes are captured before any user state changes.
+    func prepareUserInput(
+        _ text: String,
+        taggedFileAttachments: [AgentTaggedFileAttachment],
+        agent: AgentProviderKind,
+        workspacePaths: [String],
+        workspace: @MainActor () async throws -> WorkspaceSource?,
+        workspaceCaptureOrder: WorkspaceCaptureOrder = .afterSkillExpansion,
+        skipsSlashExpansion: Bool,
+        isCurrent: @MainActor () -> Bool
+    ) async rethrows -> TaggedFileAugmentation {
+        guard isCurrent() else { return .init(text: text, includedPaths: [], failures: []) }
+        var source: WorkspaceSource?
+        if workspaceCaptureOrder == .beforeSkillExpansion {
+            source = try await workspace()
+        }
+        func current() -> Bool {
+            isCurrent() && (source?.isCurrent() ?? true)
+        }
+        guard current() else { return .init(text: text, includedPaths: [], failures: []) }
+        let expanded = skipsSlashExpansion ? text : await expandSlashSkillInvocationIfNeeded(
+            text, agentKind: agent, workspacePaths: source?.workspacePaths ?? workspacePaths, shouldPublishCatalog: current
+        )
+        guard current() else { return .init(text: text, includedPaths: [], failures: []) }
+        if workspaceCaptureOrder == .afterSkillExpansion {
+            source = try await workspace()
+        }
+        guard current() else { return .init(text: text, includedPaths: [], failures: []) }
+        let fileInput = await captureTaggedFileInput(expanded, attachments: taggedFileAttachments, source: source)
+        guard current() else { return .init(text: text, includedPaths: [], failures: []) }
+        let prepared = await Self.prepareTaggedFileContents(
+            expanded, taggedFileAttachments: taggedFileAttachments, context: fileInput.context, inferredPaths: fileInput.inferredPaths
+        )
+        guard current() else { return .init(text: text, includedPaths: [], failures: []) }
+        return prepared
+    }
+
+    private func captureTaggedFileInput(
+        _ text: String, attachments: [AgentTaggedFileAttachment], source: WorkspaceSource?
+    ) async -> (context: Context?, inferredPaths: [String]) {
+        let inferred: [String] = if text.unicodeScalars.contains("@"), !text.contains("<file_contents>") {
+            Self.extractTaggedPaths(from: text)
+        } else {
+            []
+        }
+        guard let source, !attachments.isEmpty || !inferred.isEmpty else { return (nil, inferred) }
+        return await (Context(store: source.store, lookup: source.lookupContext()), inferred)
     }
 
     /// Resource capture remains host-composed; context construction and admission are runtime work.
@@ -60,13 +182,15 @@ extension AgentSessionProviderInputRuntime {
     func buildInitialThreadMessageIfNeeded(
         session: AgentTabSession,
         initialMessage: String,
-        input: @MainActor () -> InitialThreadInput?,
+        assumeFreshProvider: Bool = false,
+        input: @MainActor () async throws -> InitialThreadInput?,
         isCurrent: @MainActor () -> Bool
-    ) async -> String {
-        guard isCurrent(), Self.shouldIncludeInitialThreadContext(for: session),
-              let input = input(), isCurrent() else { return initialMessage }
+    ) async rethrows -> String {
+        guard isCurrent(), Self.shouldIncludeInitialThreadContext(for: session, assumeFreshProvider: assumeFreshProvider) else { return initialMessage }
+        let captured = try await input()
+        guard isCurrent(), let input = captured, input.workspace.isCurrent() else { return initialMessage }
         let context = await initialThreadContext(input)
-        guard isCurrent() else { return initialMessage }
+        guard isCurrent(), input.workspace.isCurrent() else { return initialMessage }
         return Self.composeInitialThreadMessage(
             initialMessage: initialMessage, fileTree: context.fileTree, promptText: context.promptText
         )
@@ -80,8 +204,8 @@ extension AgentSessionProviderInputRuntime {
         return (tree, input.promptText)
     }
 
-    static func shouldIncludeInitialThreadContext(for session: AgentTabSession) -> Bool {
-        guard session.providerSessionID == nil else { return false }
+    static func shouldIncludeInitialThreadContext(for session: AgentTabSession, assumeFreshProvider: Bool = false) -> Bool {
+        guard assumeFreshProvider || session.providerSessionID == nil else { return false }
         guard !session.items.contains(where: itemBlocksInitialThreadContext) else { return false }
         let userMessageCount = session.items.enumerated().reduce(into: 0) { partialResult, entry in
             let (index, item) = entry

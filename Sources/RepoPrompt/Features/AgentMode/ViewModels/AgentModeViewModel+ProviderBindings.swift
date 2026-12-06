@@ -60,7 +60,7 @@ extension AgentModeViewModel {
             guard autoEditPermissionGuidance != nil else { return false }
             autoEditPermissionGuidance = nil
             if syncUI {
-                syncStatusPillsUIState()
+                ui.statusPills.update(makeStatusPillsSnapshot())
             }
             return true
         }
@@ -75,7 +75,7 @@ extension AgentModeViewModel {
         guard autoEditPermissionGuidance != nextGuidance else { return false }
         autoEditPermissionGuidance = nextGuidance
         if syncUI {
-            syncStatusPillsUIState()
+            ui.statusPills.update(makeStatusPillsSnapshot())
         }
         return true
     }
@@ -89,6 +89,8 @@ extension AgentModeViewModel {
 
     func setProviderPermissionLevel(_ id: AgentProviderPermissionLevelID) {
         let providerID = providerBindingService.setPermissionLevel(id)
+        // Secure Antigravity writes refresh every window through the store notification.
+        guard providerID != .antigravity || providerBindingService.preferences.securePermissions == nil else { return }
         providerPreferenceDidChange(providerID, bumpProviderBindingRevision: false)
     }
 
@@ -118,7 +120,7 @@ extension AgentModeViewModel {
                 activeSession.selectedReasoningEffortRaw = level.rawValue
             }
             activeSession.isDirty = true
-            scheduleSave(for: activeSession)
+            persistenceRuntime.scheduleSave(for: activeSession)
             updateBindingsFromSession(activeSession)
             claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
                 for: activeSession,
@@ -145,13 +147,16 @@ extension AgentModeViewModel {
         if bumpProviderBindingRevision {
             providerBindingService.bumpRevision(for: providerID)
         }
+        if providerBindingService.preferences.securePermissions == nil {
+            runtimeHost.applyProviderPermissionPreferenceChange(providerID)
+        }
         providerBindingService.providerPreferenceChanged(
             providerID: providerID,
             sessions: Array(sessions.values),
             currentTabID: currentTabID,
             codexCoordinator: codexCoordinator,
             scheduleSave: { [weak self] tabID in
-                self?.scheduleSave(for: tabID)
+                self?.persistenceRuntime.scheduleSave(for: tabID)
             },
             updateActiveBindings: { [weak self] session in
                 self?.updateBindingsFromSession(session)

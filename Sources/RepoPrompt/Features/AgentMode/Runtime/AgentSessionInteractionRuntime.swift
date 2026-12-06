@@ -39,6 +39,7 @@ final class AgentSessionInteractionRuntime {
         let task = Task { [self, owner] in
             defer {
                 pendingEffects.removeValue(forKey: id)
+                owner?.noteSettlementChanged()
                 _ = owner
             }
             await operation()
@@ -158,7 +159,8 @@ final class AgentSessionInteractionRuntime {
     }
 
     func ensureApprovalSync(for session: AgentTabSession, adoptPayload: Bool = false) {
-        guard let scope, let membership = scope.membership(of: session),
+        guard !session.subscriptionAccountBinding.blocksProviderOperations,
+              let scope, let membership = scope.membership(of: session),
               membership.permitsBindingPreparation else { return }
         let identity = ObjectIdentifier(session)
         let candidate = approvalSyncs[identity]
@@ -261,12 +263,11 @@ final class AgentSessionInteractionRuntime {
     /// membership admission. The no-tab global preference remains a presentation concern.
     @discardableResult
     func setAutoEditEnabled(_ enabled: Bool, for session: AgentTabSession) -> Task<Void, Never>? {
-        guard let scope, let membership = scope.membership(of: session), membership.permitsBindingPreparation else { return nil }
+        guard !session.subscriptionAccountBinding.blocksProviderOperations,
+              let scope, let membership = scope.membership(of: session), membership.permitsBindingPreparation else { return nil }
         let command: AgentSessionRuntimeStore.Command?
-        if let sessionID = session.activeAgentSessionID {
-            guard case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
-                  writer.session === session, writer.scope === scope,
-                  case let .success(admitted) = writer.admitCommand() else { return nil }
+        if session.activeAgentSessionID != nil {
+            guard let admitted = try? scope.admit(session: session) else { return nil }
             command = admitted
         } else { command = nil }
         ensureApprovalSync(for: session)
@@ -278,13 +279,15 @@ final class AgentSessionInteractionRuntime {
                 await self?.test_beforeAutoEditWrite?()
             #endif
             guard let scope, let session, scope.holds(record.identity, for: session),
+                  !session.subscriptionAccountBinding.blocksProviderOperations,
                   command?.isCurrent != false, let lease = record.lease else { return }
             _ = await store.setAutoEditEnabled(enabled, for: address, lease: lease, updateGlobalDefault: true)
         }
     }
 
     func applyApprovalSnapshot(_ snapshot: ApplyEditsApprovalSnapshot, to session: AgentTabSession) {
-        guard let scope, scope.sessions[session.tabID] === session,
+        guard !session.subscriptionAccountBinding.blocksProviderOperations,
+              let scope, scope.sessions[session.tabID] === session,
               snapshot.scope == approvalScope(for: session) else { return }
         let changed = session.autoEditEnabled != snapshot.autoEditEnabled
         session.autoEditEnabled = snapshot.autoEditEnabled
@@ -307,6 +310,12 @@ final class AgentSessionInteractionRuntime {
     }
 
     func teardownApprovalSync(for session: AgentTabSession, cleanupScope: Bool) async {
+        await beginApprovalSyncTeardown(for: session, cleanupScope: cleanupScope).value
+        await drainPendingEffects(for: session)
+    }
+
+    /// Enqueue while the departing tab still owns its lease, before a restored tab can seed.
+    func beginApprovalSyncTeardown(for session: AgentTabSession, cleanupScope: Bool) -> Task<Void, Never> {
         let identity = ObjectIdentifier(session)
         let record = approvalSyncs.removeValue(forKey: identity)
         let mayClean = cleanupScope && record.map { record in
@@ -323,7 +332,7 @@ final class AgentSessionInteractionRuntime {
         let address = approvalScope(for: session)
         // Enqueue before the first await. A successor's begin joins this exact cleanup,
         // and an unrelated runtime's successor lease is independently protected by CAS.
-        let cleanup = enqueueApprovalEffect(for: session) { [weak self] in
+        return enqueueApprovalEffect(for: session) { [weak self] in
             #if DEBUG
                 self?.test_onApprovalListenerJoin?()
             #endif
@@ -335,8 +344,6 @@ final class AgentSessionInteractionRuntime {
                 await store.cleanupSync(scope: address, lease: lease, admittedAtOrBefore: cutoff)
             }
         }
-        await cleanup.value
-        await drainPendingEffects(for: session)
     }
 
     func cancelPendingApplyEditsReview(for session: AgentTabSession, reason: String) {
@@ -360,6 +367,7 @@ final class AgentSessionInteractionRuntime {
         let owner = scope
         let task = Task { [self, owner] in
             defer { pendingEffects.removeValue(forKey: id)
+                owner?.noteSettlementChanged()
                 _ = owner
             }
             #if DEBUG
@@ -377,6 +385,10 @@ final class AgentSessionInteractionRuntime {
             }
         }
         pendingEffects[id] = PendingEffect(sessionIdentity: ObjectIdentifier(session), task: task)
+    }
+
+    var hasPendingEffects: Bool {
+        !pendingEffects.isEmpty
     }
 
     func hasPendingEffects(for session: AgentTabSession) -> Bool {
@@ -420,6 +432,7 @@ final class AgentSessionInteractionRuntime {
     }
 
     static func invalidatePendingAskUserTimeout(for session: AgentTabSession) {
+        session.askUserDeadline = nil
         session.pendingAskUserTimeoutGeneration &+= 1
         session.askUserTimeoutTask?.cancel()
         session.askUserTimeoutTask = nil

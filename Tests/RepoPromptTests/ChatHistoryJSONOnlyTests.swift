@@ -180,7 +180,7 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
 
         let stored = StoredMessage(isUser: true, rawText: "preview", sequenceIndex: 0, fileAttachments: attachments)
         let decoded = try JSONDecoder().decode(StoredMessage.self, from: JSONEncoder().encode(stored))
-        let restored = await OracleViewModel.parseSingleRawMessage(decoded)
+        let restored = OracleViewModel.parseSingleRawMessage(decoded)
         XCTAssertEqual(restored.fileAttachments, attachments)
         XCTAssertNotEqual(attachment.thumbnailData, png)
     }

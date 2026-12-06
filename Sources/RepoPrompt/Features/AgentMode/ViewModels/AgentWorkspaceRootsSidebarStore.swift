@@ -150,6 +150,8 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
         guard let snapshot else { return .pending }
         let state: State = if snapshot.isGenerationSuspended {
             .paused
+        } else if snapshot.isNonGitCodeMapsPolicyDisabled {
+            .unavailable
         } else if snapshot.availability == .unavailable,
                   snapshot.unavailableReason == .workerRecoveryExhausted ||
                   snapshot.unavailableReason == .retryExhausted
@@ -177,7 +179,7 @@ struct AgentWorkspaceCodemapPresentation: Equatable {
             pendingCount: coverage?.pendingCount ?? 0,
             updatesPending: snapshot.updatesPending,
             graphRevision: snapshot.graphRevision,
-            graphIndexBudget: snapshot.graphIndexBudget
+            graphIndexBudget: snapshot.isNonGitCodeMapsPolicyDisabled ? nil : snapshot.graphIndexBudget
         )
     }
 }
@@ -512,25 +514,13 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
         }
     }
 
-    func moveRootUp(rowID: UUID) {
+    func moveRoot(rowID: UUID, direction: WorkspaceRootMoveDirection) {
         guard let projection = currentProjection(for: rowID) else { return }
         let visibleRootOrder = rootProjections().map(\.fullPath)
         Task { [workspaceManager] in
             await workspaceManager.moveActiveWorkspaceRoot(
                 path: projection.fullPath,
-                direction: .up,
-                visibleRootOrder: visibleRootOrder
-            )
-        }
-    }
-
-    func moveRootDown(rowID: UUID) {
-        guard let projection = currentProjection(for: rowID) else { return }
-        let visibleRootOrder = rootProjections().map(\.fullPath)
-        Task { [workspaceManager] in
-            await workspaceManager.moveActiveWorkspaceRoot(
-                path: projection.fullPath,
-                direction: .down,
+                direction: direction,
                 visibleRootOrder: visibleRootOrder
             )
         }

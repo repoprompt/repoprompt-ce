@@ -98,8 +98,10 @@ actor ChatDataService {
     /// The JSON decoder we'll use
     private let decoder = JSONDecoder()
 
-    init() {
-        // Customize encoder/decoder if desired (dates, etc.)
+    private let workspaceStorageDirectory: URL?
+
+    init(workspaceStorageDirectory: URL? = nil) {
+        self.workspaceStorageDirectory = workspaceStorageDirectory
     }
 
     private static let fileSaveQueue = DispatchQueue(label: "com.repoprompt.chatDataServiceFileSaveQueue")
@@ -182,6 +184,12 @@ actor ChatDataService {
                     workspaceRootOverride.set(root)
                     continuation.resume()
                 }
+            }
+        }
+
+        nonisolated static func test_drainFileSaveQueue() async {
+            await withCheckedContinuation { continuation in
+                fileSaveQueue.async { continuation.resume() }
             }
         }
 
@@ -297,6 +305,68 @@ actor ChatDataService {
 
     // MARK: - Public API
 
+    /// Encode off the main actor and outside the commit queue. The final rename shares the
+    /// legacy save/delete queue and the admitting actor turn, so a stale writer cannot
+    /// publish a queued response after Stop or switch to a new writer with the same ID.
+    func saveOracleSession(
+        _ session: ChatSession,
+        for workspace: WorkspaceModel,
+        requireCurrent: @MainActor @Sendable () async throws -> Void,
+        requireHistory: @MainActor @Sendable () throws -> Void = {}
+    ) async throws -> ChatSession {
+        let folder = try ensureChatsFolder(for: workspace)
+        let destination = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
+        let staged = folder.appendingPathComponent(".Oracle-\(UUID().uuidString).tmp")
+        try AppProfileLocations.current.validateMetadataFile(destination)
+        let expectedFileNumber: NSNumber?
+        if session.fileURL != nil {
+            // ChatDataService writers replace files atomically. Read the version before
+            // decoding, then compare again under the queue when installing this version.
+            expectedFileNumber = try Self.fileNumber(destination)
+            let prior = try Self.loadChatSessionStubFromDisk(from: destination)
+            guard prior.id == session.id, prior.savedAt == session.savedAt else {
+                throw ChatToolError.invalidParams("Oracle conversation changed during execution")
+            }
+        } else { expectedFileNumber = nil }
+
+        var copy = session
+        copy.savedAt = Date()
+        copy.fileURL = destination
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try JSONEncoder().encode(copy).write(to: staged, options: .withoutOverwriting)
+        try await Self.publishOracleSession(staged, to: destination, replacing: expectedFileNumber, requireCurrent: requireCurrent, requireHistory: requireHistory)
+        return copy
+    }
+
+    private nonisolated static func fileNumber(_ url: URL) throws -> NSNumber {
+        guard let number = try FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber else {
+            throw ChatToolError.invalidParams("Cannot verify Oracle history file identity")
+        }
+        return number
+    }
+
+    @MainActor
+    private static func publishOracleSession(
+        _ staged: URL,
+        to destination: URL,
+        replacing number: NSNumber?,
+        requireCurrent: @MainActor @Sendable () async throws -> Void,
+        requireHistory: @MainActor @Sendable () throws -> Void
+    ) async throws {
+        try await requireCurrent()
+        try Task.checkCancellation()
+        try requireHistory()
+        try fileSaveQueue.sync {
+            try AppProfileLocations.current.validateMetadataFile(destination)
+            if let number {
+                guard try fileNumber(destination) == number else { throw ChatToolError.invalidParams("Oracle conversation changed during execution") }
+                _ = try FileManager.default.replaceItemAt(destination, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: destination)
+            }
+        }
+    }
+
     /// Save a ChatSession for a given workspace, returning the file URL on success.
     /// Performs file I/O inline (still off the main thread due to actor isolation).
     func saveChatSession(
@@ -380,6 +450,9 @@ actor ChatDataService {
                 let fileURL = files[index]
                 group.addTask {
                     do {
+                        let lease = try await HostResourceBudget.shared.acquire(.io)
+                        defer { lease.release() }
+                        try Task.checkCancellation()
                         let session = try Self.loadChatSessionStubFromDisk(from: fileURL)
                         return .success(index: index, session: session)
                     } catch {
@@ -471,8 +544,7 @@ actor ChatDataService {
 
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let chatsFolder = try ensureChatsFolder(for: workspace)
-        let sortedFiles = try await Self.listChatSessionURLs(in: chatsFolder)
+        let sortedFiles = try await chatSessionFiles(for: workspace)
 
         // Apply the limit to logical conversations, not projection files. If any
         // header is unreadable, retain everything: an unreadable projection may
@@ -505,8 +577,8 @@ actor ChatDataService {
                 return (session.oracleGroupID.map(ConversationKey.group) ?? .single(session.id)) == key
             }
             switch key {
-            case .single:
-                for url in urls where await (try? Self.removeItem(at: url)) != nil {
+            case let .single(id):
+                for url in urls where await Self.pruneInactiveSingle(at: url, id: id) {
                     deletedURLs.insert(url)
                 }
             case let .group(rawGroupID):
@@ -537,6 +609,56 @@ actor ChatDataService {
             }
         }
         return sortedFiles.filter { !deletedURLs.contains($0) }
+    }
+
+    @MainActor
+    private static func pruneInactiveSingle(at url: URL, id: UUID) -> Bool {
+        guard OracleHistoryAdmission.shared.activeTurn(for: id) == nil else { return false }
+        do {
+            return try fileSaveQueue.sync {
+                try AppProfileLocations.current.validateMetadataFile(url)
+                // The listing prefetched the date used for ranking. A turn may have
+                // finished since then and atomically replaced this formerly stale file.
+                let current = URL(fileURLWithPath: url.path)
+                guard let rankedDate = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                      try current.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == rankedDate else { return false }
+                try FileManager.default.removeItem(at: url)
+                return true
+            }
+        } catch {
+            return false
+        }
+    }
+
+    func activeOraclePromptSelection(chatID: UUID, tabID: UUID, workspace: WorkspaceModel) async throws -> [UUID]? {
+        guard let session = try await oracleSession(id: chatID, workspace: workspace),
+              session.workspaceID == workspace.id, session.composeTabID == tabID else { return nil }
+        return session.selectedPromptIDs
+    }
+
+    func oracleSession(id: UUID, workspace: WorkspaceModel) async throws -> ChatSession? {
+        let url = workspaceFolder(for: workspace).appendingPathComponent("Chats/ChatSession-\(id.uuidString).json")
+        try AppProfileLocations.current.validateMetadataFile(url)
+        let session: ChatSession
+        do {
+            session = try await loadChatSession(from: url)
+        } catch let ChatDataError.loadFailed(error as CocoaError) where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+        guard session.id == id else { throw ChatToolError.invalidParams("Chat file identity changed") }
+        return session
+    }
+
+    /// Oracle reads must never trigger history-limit deletion.
+    func chatSessionFiles(for workspace: WorkspaceModel) async throws -> [URL] {
+        let folder = workspaceFolder(for: workspace).appendingPathComponent("Chats")
+        try AppProfileLocations.current.validateMetadataFile(folder)
+        guard FileManager.default.fileExists(atPath: folder.path) else { return [] }
+        return try await Self.listChatSessionURLs(in: folder)
+    }
+
+    private func workspaceFolder(for workspace: WorkspaceModel) -> URL {
+        WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: workspaceStorageDirectory ?? Self.workspaceRootURL())
     }
 
     /// Get metadata for recent chat sessions without loading full content
@@ -683,7 +805,7 @@ actor ChatDataService {
 
     /// Return the main folder for the workspace.
     private func workspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
-        let workspaceDir = Self.resolvedWorkspaceFolderURL(for: workspace)
+        let workspaceDir = workspaceFolder(for: workspace)
         try AppProfileLocations.current.validateMetadataFile(workspaceDir)
         if !FileManager.default.fileExists(atPath: workspaceDir.path) {
             try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)

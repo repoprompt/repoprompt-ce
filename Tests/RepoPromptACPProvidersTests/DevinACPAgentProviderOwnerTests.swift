@@ -22,27 +22,50 @@ final class DevinACPAgentProviderOwnerTests: XCTestCase {
         }
     }
 
-    func testRoutineInfoStderrIsHiddenWhileActionableOutputRemainsVisible() throws {
+    func testOnlyRetryableEmptyResponseKeepsTheSessionOpen() throws {
+        let (provider, _) = try makeProvider()
+        func error(code: Any = -32021, data: Any?) -> [String: Any] {
+            var error: [String: Any] = ["code": code, "message": "The model ended its turn without a response."]
+            error["data"] = data
+            return error
+        }
+        let emptyResponse: [String: Any] = ["cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": true]
+        XCTAssertEqual(
+            provider.sessionPreservingPromptFailure(forResponseError: error(data: emptyResponse))?.userMessage,
+            DevinACPAgentProvider.emptyResponseUserMessage
+        )
+        let ordinary: [[String: Any]] = [
+            error(code: -32000, data: emptyResponse),
+            error(data: emptyResponse.merging(["cognition.ai/errorKind": "unavailable"]) { $1 }),
+            error(data: emptyResponse.merging(["cognition.ai/retryable": false]) { $1 }),
+            error(data: emptyResponse.merging(["cognition.ai/retryable": "true"]) { $1 }),
+            error(data: ["cognition.ai/errorKind": "empty_response"]),
+            error(data: "empty_response"),
+            error(data: nil)
+        ]
+        for value in ordinary {
+            XCTAssertNil(provider.sessionPreservingPromptFailure(forResponseError: value), "\(value)")
+        }
+        // Decoded from the wire, where Foundation bridges the number `1` to `true`.
+        for (retryable, preserves) in [("true", true), ("1", false)] {
+            let wire = #"{"code": -32021, "message": "m", "data": {"cognition.ai/errorKind": "empty_response", "cognition.ai/retryable": \#(retryable)}}"#
+            let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(wire.utf8)) as? [String: Any])
+            XCTAssertEqual(provider.sessionPreservingPromptFailure(forResponseError: decoded) != nil, preserves, retryable)
+        }
+    }
+
+    func testProcessStderrIsDiagnosticOnly() throws {
         let (provider, _) = try makeProvider()
 
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-14T09:52:20.134260Z  INFO chisel: elapsed_since_main_ms=4 logging initialized"
-        ))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-14T09:52:20Z INFO chisel: logging initialized"
-        ))
-        XCTAssertTrue(provider.shouldEmitStderrLine("2026-09-14T09:52:20Z ERROR chisel: startup failed"))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-15T11:10:05.047288Z  WARN message_forest: MessageChain tree duplication: system prefix changed"
-        ))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-17T09:10:27.520189Z  WARN windsurf_api_client::remote_config: remote config revalidation failed, keeping last-good value: error sending request for url (https://unleash.codeium.com/api/client/features): operation timed out"
-        ))
-        XCTAssertFalse(provider.shouldEmitStderrLine(
-            "2026-09-17T09:11:36Z WARN windsurf_api_client::remote_config: remote config revalidation failed, keeping last-good value: error decoding response body"
-        ))
-        XCTAssertTrue(provider.shouldEmitStderrLine("2026-09-14T09:52:20Z  WARN chisel: retrying"))
-        XCTAssertTrue(provider.shouldEmitStderrLine("permission denied while reading config"))
+        for line in [
+            "2026-09-14T09:52:20Z INFO chisel: logging initialized",
+            "2026-09-14T09:52:20Z ERROR chisel: startup failed",
+            "2026-09-14T09:52:20Z  WARN chisel: retrying",
+            "permission denied while reading config"
+        ] {
+            XCTAssertFalse(provider.shouldEmitStderrLine(line), line)
+            XCTAssertEqual(provider.stderrLineDisposition(line), .diagnosticsOnly, line)
+        }
     }
 
     func testInjectedLaunchPoliciesPreserveOrderingProjectionAndCleanupArtifact() async throws {

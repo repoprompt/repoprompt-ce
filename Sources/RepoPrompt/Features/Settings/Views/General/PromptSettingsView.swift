@@ -5,6 +5,8 @@
 //  Created by Eric Provencher on 2025-05-16.
 //
 
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct PromptSettingsView: View {

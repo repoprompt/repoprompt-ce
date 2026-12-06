@@ -24,13 +24,18 @@ final class AgentSessionLinkExecutionRuntime {
         let workspaceID: @MainActor (AgentTabSession) -> UUID?
         let input: AgentSessionProviderInputRuntime
         let workspacePaths: @MainActor () -> [String]
-        let inputWorkspace: @MainActor (AgentTabSession) -> AgentSessionProviderInputRuntime.WorkspaceSource?
-        let initialThreadInput: @MainActor (AgentTabSession) -> AgentSessionProviderInputRuntime.InitialThreadInput?
+        /// Nil command is reserved for the existing unbound local-draft recovery path.
+        /// Canonical hosts require the supplied command and never elect a replacement writer.
+        let inputWorkspace: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.WorkspaceSource?
+        let initialThreadInput: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
         let modelDisplayName: @MainActor (AgentTabSession) -> String
-        let start: @MainActor (AgentTabSession, String, AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
+        let start: @MainActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
         let settleSelfCompact: @MainActor (AgentTabSession) -> Void
         let selfCompactBlocksWake: @MainActor (AgentTabSession) -> Bool
         let selfCompactHoldsWakeAcquisition: @MainActor (AgentTabSession) -> Bool
+        /// Capture resource currency from the writer's own host at managed Steer admission.
+        var managedInputEnvironment: @MainActor (AgentTabSession) -> ManagedInputEnvironment? = { _ in nil }
+        var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .afterSkillExpansion
     }
 
     private(set) weak var scope: AgentSessionRuntimeStore.Scope?
@@ -39,6 +44,14 @@ final class AgentSessionLinkExecutionRuntime {
         let task: Task<Void, Never>
     }
 
+    /// Effect inventory only: request supersession closes dispatch admission, not originating IO.
+    struct SelfCompactEffect {
+        let session: AgentTabSession
+        let requestID: UUID
+        let task: Task<Void, Never>
+    }
+
+    var pendingSelfCompactEffects: [UUID: SelfCompactEffect] = [:]
     var pendingSendEffects: [UUID: PendingSendEffect] = [:]
     var pendingStopEffects: [UUID: PendingSendEffect] = [:]
     let routeID: Int
@@ -46,8 +59,8 @@ final class AgentSessionLinkExecutionRuntime {
     let catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink
     var perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
     weak var codexCoordinator: CodexAgentModeCoordinator?
-    /// Display labels are optional and never participate in authority or receipt qualification.
-    var displayProps: (@MainActor (DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps?)?
+    /// Required host-owned drain probe. Absence blocks terminal dispatch.
+    var activeMCPToolProbe: (@MainActor (UUID) -> Bool)?
 
     init(scope: AgentSessionRuntimeStore.Scope, routeID: Int, commands: Commands, diagnostics: any AgentSessionLinkCatalogEventSink) {
         self.scope = scope
@@ -71,6 +84,8 @@ final class AgentSessionLinkExecutionRuntime {
     }
 
     #if DEBUG
+        /// Occupies the boundary between completed off-actor materialization and release.
+        var test_afterSessionLinkTranscriptPageMaterialized: (@MainActor () async -> Void)?
         var test_endpointRead: (() -> Void)?
         var test_selfCompactAfterSupport: (() async -> Void)?
         var test_beforeRoutineIdleFollowUpStart: ((AgentTabSession, UUID) -> Bool)?
@@ -109,9 +124,26 @@ final class AgentSessionLinkExecutionRuntime {
               case let .unique(writer) = scope.resolveWriter(
                   sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
               ), writer.scope === scope, writer.session.tabID == endpoint.tabID,
-              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              case let .success(command) = writer.admitCommand()
         else { return nil }
-        return try? writer.admitCommand().get()
+        return command
+    }
+
+    func publishMonitorProjection(
+        _ props: AgentMonitorPillProps, to endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) {
+        guard let scope, props.endpoint == endpoint,
+              agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint,
+              let session = scope.sessions[endpoint.tabID],
+              scope.presentation.storeMonitorProjection(props, for: endpoint)
+        else { return }
+        scope.presentation.oversightProjectionChanged(session)
+    }
+
+    func prepareForLinkActivation(_ endpoint: DomainAgentSessionLinkEndpointIdentity) async {
+        guard admit(endpoint: endpoint) != nil else { return }
+        await codexCoordinator?.awaitCodexComputerUseRetirement(for: endpoint.tabID)
     }
 
     func hasCurrentRunCatalogRouteTokenInCurrentMCPServer(_ token: AgentSessionLinkRunCatalogRouteToken, tabID: UUID) -> Bool {
@@ -132,29 +164,34 @@ final class AgentSessionLinkExecutionRuntime {
         scheduleSave(for: session)
     }
 
-    func agentSelfCompactSettleStaleParkedNote(_ session: AgentTabSession) {
-        commands.settleSelfCompact(session)
-    }
-
-    func agentSelfCompactBlocksNotificationWake(_ session: AgentTabSession) -> Bool {
-        commands.selfCompactBlocksWake(session)
-    }
-
     func agentSessionLinkClearWaitingOnAfterAcceptedTurn(_ session: AgentTabSession) {
         session.clearAgentSessionLinkWaitingOnAfterAcceptedTurn()
     }
 
-    func startAgentRun(tabID: UUID, initialMessage: String, directStartOptions: AgentDirectRunStartOptions, startOutcome: AgentRunStartOutcomeRecorder? = nil, providerSwitchPreparation: AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
-        guard let session = sessions[tabID] else { return nil }
-        return await commands.start(session, initialMessage, directStartOptions, startOutcome, providerSwitchPreparation)
+    func startAgentRun(command: AgentSessionRuntimeStore.Command, initialMessage: String, attachments: [AgentFileAttachment] = [], directStartOptions: AgentDirectRunStartOptions, startOutcome: AgentRunStartOutcomeRecorder? = nil, providerSwitchPreparation: AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome? {
+        precondition(command.writer.scope === scope, "Startup must use its originating link executor")
+        do { try command.requireCurrent() }
+        catch {
+            let message = AgentRunExecutionContracts.providerStartupFailureMessage(for: error)
+            startOutcome?.recordStartFailure(message: message)
+            return .failed(message: message)
+        }
+        return await commands.start(command, initialMessage, attachments, directStartOptions, startOutcome, providerSwitchPreparation)
+    }
+
+    func claimEmptyComposer(for candidate: AgentSessionLinkEndpointCandidate, session: TabSession) -> AgentComposerSubmitClaim? {
+        guard let target = makeComposerSubmitTarget(tabID: candidate.tabID, session: session),
+              target.route == .existingAgentSession,
+              target.expectedSourceAgentSessionID == candidate.sessionID else { return nil }
+        // Cross-session input never owns or clears the local composer's draft.
+        return claimComposerSubmitAttempt(AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
+        ))
     }
 
     func makeComposerSubmitTarget(tabID: UUID?, session: AgentTabSession?) -> AgentComposerSubmitTarget? {
         guard let scope, let tabID, let session = session ?? scope.sessions[tabID],
-              session.tabID == tabID, let id = session.activeAgentSessionID,
-              case let .unique(writer) = scope.resolveWriter(sessionID: id),
-              writer.scope === scope, writer.session === session,
-              let command = try? writer.admitCommand().get() else { return nil }
+              session.tabID == tabID, let command = try? scope.admit(session: session) else { return nil }
         return scope.submissions.programmaticTarget(command)
     }
 

@@ -1,5 +1,7 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct ChatPresetsSettingsView: View {
@@ -266,11 +268,14 @@ struct ChatPresetsSettingsView: View {
                                 presetManager.togglePresetVisibility(preset)
                             }
                             Button("Duplicate") { duplicatingPreset = preset }
-                            if preset.isBuiltIn, presetManager.hasOverrides(preset.id) {
+                            // Always present for built-ins (disabled without overrides) so the
+                            // item count cannot change while the menu is open (REPOPROMPT-DK).
+                            if preset.isBuiltIn {
                                 Divider()
                                 Button("Reset Overrides") {
                                     presetManager.clearOverrides(for: preset.id)
                                 }
+                                .disabled(!presetManager.hasOverrides(preset.id))
                             }
                             if !preset.isBuiltIn {
                                 Divider()

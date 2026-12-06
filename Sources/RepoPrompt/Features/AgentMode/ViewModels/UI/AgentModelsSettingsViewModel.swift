@@ -1,4 +1,5 @@
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 
 //
@@ -248,6 +249,18 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         )
     }
 
+    var contextBuilderSavedSelectionWarning: String? {
+        let agentRaw = profileSnapshot.contextBuilderAgentRaw
+        let modelRaw = agentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
+        guard let issue = AutoRecommendationEngine.contextBuilderSavedSelectionIssue(
+            agentRaw: agentRaw,
+            modelRaw: modelRaw,
+            availability: apiSettingsVM.contextBuilderRestorationAvailabilityContext
+        ) else { return nil }
+        let saved = [agentRaw, modelRaw].compactMap(\.self).joined(separator: " · ")
+        return "Saved choice: \(saved). \(issue) Context Builder can use a fallback without replacing the saved choice."
+    }
+
     var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection {
         let selectedAgentRaw = profileSnapshot.contextBuilderAgentRaw
         let selectedModelRaw = selectedAgentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
@@ -255,7 +268,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
             agentRaw: selectedAgentRaw,
             modelRaw: selectedModelRaw,
             availability: availability,
-            surface: .headless
+            surface: .contextBuilder
         )
     }
 
@@ -328,7 +341,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         AgentRepromptModelPolicy.resolve(
             selection: repromptModelDraft.isEmpty ? nil : repromptModelDraft,
             currentProvider: repromptCurrentProvider(),
-            configured: apiSettingsVM.availableModels.filter { AgentRepromptModelPolicy.supportsSideCall($0) && $0.canStream }
+            configured: apiSettingsVM.availableModels
         )
     }
 
@@ -842,10 +855,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     func contextBuilderAgentModelMenuItems(windowID: Int) -> [StableMenuItem] {
         let selection = selectedContextBuilderSelection
         let expectedScope = editingScope
-        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .headless).map { agent in
+        var items = AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability),
+                options: AgentModelCatalog.options(for: agent, availability: availability, surface: .contextBuilder),
                 selectedAgent: selection.agent,
                 selectedModelRaw: selection.modelRaw,
                 cursorSelections: contextBuilderModelParameters,
@@ -886,7 +899,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         AgentProviderSettingsMenuAction.appendStableMenuItem(
             to: &items,
             windowID: windowID,
-            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .headless)
+            availableAgents: AgentModelCatalog.selectableAgents(availability: availability, surface: .contextBuilder)
         )
         return items
     }
@@ -906,33 +919,15 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 cursorSelections: profileSnapshot.mcpAgentRoleModelParameters?[resolution.role.rawValue] ?? [],
                 onSelectCursorParameter: { [weak self] option, parameter in
                     guard let self else { return }
-                    reloadScopedState()
-                    guard editingScope == expectedScope,
-                          roleDefaultsResolutions.first(where: { $0.role == resolution.role })?.effective == resolution.effective else { return }
-                    let existing = profileSnapshot.mcpAgentRoleModelParameters?[resolution.role.rawValue] ?? []
-                    settingsManager.setAgentModelsRoleModelParameter(
-                        ACPModelParameterSelection.normalized(existing + [parameter]),
-                        roleRawValue: resolution.role.rawValue,
-                        displayedSelectionID: AgentModelSelectionID(agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: option.rawValue),
-                        scope: expectedScope
-                    )
-                    reloadScopedState()
-                    postAgentRoleDefaultsChanged()
+                    updateRoleModelParameters(resolution: resolution, modelRaw: option.rawValue, expectedScope: expectedScope) {
+                        ACPModelParameterSelection.normalized($0 + [parameter])
+                    }
                 },
                 onClearCursorParameter: { [weak self] option, identity in
                     guard let self else { return }
-                    reloadScopedState()
-                    guard editingScope == expectedScope,
-                          roleDefaultsResolutions.first(where: { $0.role == resolution.role })?.effective == resolution.effective else { return }
-                    let existing = profileSnapshot.mcpAgentRoleModelParameters?[resolution.role.rawValue] ?? []
-                    settingsManager.setAgentModelsRoleModelParameter(
-                        existing.filter { $0.identity != identity },
-                        roleRawValue: resolution.role.rawValue,
-                        displayedSelectionID: AgentModelSelectionID(agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: option.rawValue),
-                        scope: expectedScope
-                    )
-                    reloadScopedState()
-                    postAgentRoleDefaultsChanged()
+                    updateRoleModelParameters(resolution: resolution, modelRaw: option.rawValue, expectedScope: expectedScope) {
+                        $0.filter { $0.identity != identity }
+                    }
                 }
             ) { [weak self] selectedAgent, selectedOption in
                 guard let self else { return }
@@ -946,6 +941,26 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     // MARK: - Private helpers
+
+    private func updateRoleModelParameters(
+        resolution: MCPAgentRoleDefaultsService.RoleDefaultResolution,
+        modelRaw: String,
+        expectedScope: AgentModelsEditingScope,
+        transform: ([ACPModelParameterSelection]) -> [ACPModelParameterSelection]
+    ) {
+        reloadScopedState()
+        guard editingScope == expectedScope,
+              roleDefaultsResolutions.first(where: { $0.role == resolution.role })?.effective == resolution.effective else { return }
+        let existing = profileSnapshot.mcpAgentRoleModelParameters?[resolution.role.rawValue] ?? []
+        settingsManager.setAgentModelsRoleModelParameter(
+            transform(existing),
+            roleRawValue: resolution.role.rawValue,
+            displayedSelectionID: AgentModelSelectionID(agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: modelRaw),
+            scope: expectedScope
+        )
+        reloadScopedState()
+        postAgentRoleDefaultsChanged()
+    }
 
     private static func inheritanceMode(
         settingsManager: any SettingsManaging,
@@ -1075,8 +1090,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     /// - adding a whole-profile write path that bypasses this method — which is why the old
     ///   `persistSelectedProfile` was deleted rather than given a scope parameter.
     ///
-    /// - Returns: `true` when the profile was written. Callers with follow-up side effects
-    ///   (notifications, preset exposure) must gate them on this.
+    /// - Returns: `true` when the live profile edit was accepted. Global UI edits are saved
+    ///   off the main actor. Callers with follow-up side effects must gate them on admission.
     @discardableResult
     private func updateSelectedProfile(
         reason: String,
@@ -1114,10 +1129,10 @@ final class AgentModelsSettingsViewModel: ObservableObject {
 
         switch liveScope {
         case .global:
-            settingsManager.setGlobalAgentModelsProfile(
+            guard settingsManager.globalSettingsStore.setGlobalAgentModelsProfileWithDeferredSave(
                 profile,
                 contextBuilderWriteIntent: contextBuilderWriteIntent
-            )
+            ) else { return false }
         case let .workspace(workspaceID):
             settingsManager.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: profile)
         }

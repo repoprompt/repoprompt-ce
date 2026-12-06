@@ -3,18 +3,6 @@ import RepoPromptAIContracts
 
 // MARK: - Provider control commands
 
-/// Immutable identity carried to the final provider input seam. A pipeline start is not an
-/// acknowledgment that the bytes reached the provider.
-struct AgentSelfCompactionDispatchID: Equatable {
-    enum Stage: Equatable {
-        case compact
-        case note
-    }
-
-    let requestID: UUID
-    let stage: Stage
-}
-
 /// A provider-native maintenance command that RepoPrompt itself constructs, bound to the exact
 /// provider conversation it was admitted for.
 ///
@@ -35,17 +23,23 @@ struct AgentProviderControlCommand: Equatable {
     /// conversation; a fresh-start fallback or any other conversation refuses it.
     let expectedProviderConversation: String
     let selfCompactDispatchID: AgentSelfCompactionDispatchID?
+    let claudeWakeCompaction: ClaudeWakeCompactionAdmission?
+    let isClaudeOverflowRecovery: Bool
 
     static func compact(
         expectedBinding: AgentPersistentSessionBindingIdentity,
         expectedProviderConversation: String,
-        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil
+        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        claudeWakeCompaction: ClaudeWakeCompactionAdmission? = nil,
+        isClaudeOverflowRecovery: Bool = false
     ) -> AgentProviderControlCommand {
         AgentProviderControlCommand(
             kind: .compact,
             expectedBinding: expectedBinding,
             expectedProviderConversation: expectedProviderConversation,
-            selfCompactDispatchID: selfCompactDispatchID
+            selfCompactDispatchID: selfCompactDispatchID,
+            claudeWakeCompaction: claudeWakeCompaction,
+            isClaudeOverflowRecovery: isClaudeOverflowRecovery
         )
     }
 
@@ -125,9 +119,12 @@ struct AgentDirectRunStartOptions: Equatable {
     var stopFence: AgentRunStartStopFence?
     /// Positive, exact retained-row candidate; absent for every non-composer producer.
     var localComposerCandidate: UUID?
+    var autoEffortSelection: AutoEffortTurnSelection?
     /// Exact row appended by this submission, never inferred from transcript history.
     /// Auto-wake and maintenance producers append no user row and leave this absent.
     var initialUserItemID: UUID?
+    /// Original composer snapshot, separate from provider text containing prepared file bytes.
+    var restorationDraftText: String?
     var skipsUserAugmentation: Bool {
         isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil
     }
@@ -157,7 +154,8 @@ struct AgentDirectRunStartOptions: Equatable {
         AgentDirectRunStartOptions(
             ignoresPendingHandoff: true,
             providerControlCommand: command,
-            selfCompactDispatchID: command.selfCompactDispatchID
+            selfCompactDispatchID: command.selfCompactDispatchID,
+            stopFence: command.claudeWakeCompaction?.stopFence
         )
     }
 
@@ -207,9 +205,29 @@ final class AgentRunStartOutcomeRecorder {
         }
     }
 
-    private(set) var outcome: Outcome = .startFailed(message: nil)
+    /// Only the Claude proactive maintenance pipeline sets these. Start acceptance alone is not
+    /// evidence of a successful compact, and another run's task must never resume the parked wake.
+    var claudeWakeCompactionTask: Task<Void, Never>?
+    var claudeWakeCompactionVerified = false
 
-    init() {}
+    private(set) var hasRecordedOutcome = false
+    private(set) var outcome: Outcome = .startFailed(message: nil) {
+        didSet { hasRecordedOutcome = true }
+    }
+
+    var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+
+    let allowsStartup: () -> Bool
+    private let attemptStarted: ((AgentRunOwnership) -> Void)?
+
+    init(allowsStartup: @escaping () -> Bool = { true }, attemptStarted: ((AgentRunOwnership) -> Void)? = nil) {
+        self.allowsStartup = allowsStartup
+        self.attemptStarted = attemptStarted
+    }
+
+    func recordNewAttempt(_ ownership: AgentRunOwnership) {
+        attemptStarted?(ownership)
+    }
 
     func recordAccepted() {
         outcome = .accepted

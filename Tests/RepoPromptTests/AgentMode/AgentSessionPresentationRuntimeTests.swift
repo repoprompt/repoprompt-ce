@@ -38,6 +38,27 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(events.failures, 0)
     }
 
+    func testPresenterClosedToAdmissionStillReceivesTerminalActivityUntilDetach() {
+        let runtime = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID())
+        let events = Events()
+        var closing = false
+        var sink = events.sink
+        sink.admitsNewWork = { !closing }
+        let attachment = runtime.attach(session, sink: sink)
+        XCTAssertEqual(runtime.admissionAttachment(for: session), attachment)
+        runtime.setAgentRunActive(session, isActive: true)
+
+        closing = true
+        XCTAssertNil(runtime.admissionAttachment(for: session))
+        XCTAssertTrue(runtime.hasPresenter(for: session))
+        runtime.setAgentRunActive(session, isActive: false)
+        XCTAssertEqual(events.activity, [true, false])
+
+        runtime.detach(attachment)
+        XCTAssertFalse(runtime.hasPresenter(for: session))
+    }
+
     func testOldDetachCannotDisconnectNewAttachmentAndRecycledTabCannotReceiveCallbacks() {
         let runtime = AgentSessionPresentationRuntime()
         let session = AgentTabSession(tabID: UUID())
@@ -68,7 +89,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         )
         let first = AgentTabSession(tabID: UUID())
         vm?.test_installLiveSession(first)
-        let hooks = try XCTUnwrap(vm?.test_runPresentationHooks())
+        let hooks = try XCTUnwrap(vm?.runtimeSessionStore.presentation.makeRunHooks())
         hooks.setAgentRunActive(first, true)
         XCTAssertEqual(vm?.tabsWithActiveAgentRun, [first.tabID])
         let replacement = AgentTabSession(tabID: first.tabID)
@@ -81,6 +102,77 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         vm = nil
         hooks.setAgentRunActive(replacement, false)
         XCTAssertNil(replacement.activeAgentRunStartedAt)
+    }
+
+    func testReattachmentSeedsAlreadySettledStateWithoutReplayingCompletion() throws {
+        let runtime = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID())
+        let outgoing = Events(), incoming = Events()
+        let initial = runtime.attach(session, sink: outgoing.sink)
+        let hooks = runtime.makeRunHooks()
+        session.runState = .running
+        hooks.setAgentRunActive(session, true)
+        runtime.detach(initial)
+        session.runState = .idle
+        hooks.setAgentRunActive(session, false)
+        hooks.notifyAgentTurnComplete(session)
+
+        var epochIsCurrent = true
+        var seeds = 0
+        let next = try XCTUnwrap(runtime.attachCurrent(session, sink: incoming.sink, isDestinationCurrent: { epochIsCurrent }) { settled in
+            XCTAssertTrue(settled === session)
+            XCTAssertEqual(settled.runState, .idle)
+            XCTAssertNil(settled.activeAgentRunStartedAt)
+            seeds += 1
+        })
+        XCTAssertEqual(seeds, 1)
+        XCTAssertEqual(incoming.completions, 0)
+        runtime.detach(initial)
+        hooks.requestUIRefresh(session, true)
+        XCTAssertEqual(incoming.refreshes, 1)
+        epochIsCurrent = false
+        hooks.requestUIRefresh(session, true)
+        XCTAssertEqual(incoming.refreshes, 1)
+        runtime.detach(next)
+    }
+
+    func testRejectedProvisionalAttachmentLeavesCurrentPresenterInstalled() {
+        let runtime = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID())
+        let incumbent = Events(), candidate = Events()
+        _ = runtime.attach(session, sink: incumbent.sink)
+        var destinationIsCurrent = true
+        runtime.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: {
+            destinationIsCurrent = false
+        })
+
+        let refused = runtime.attachCurrent(session, sink: candidate.sink, isDestinationCurrent: { destinationIsCurrent }) { _ in
+            XCTFail("The destination was invalidated before seeding")
+        }
+
+        XCTAssertNil(refused)
+        runtime.makeRunHooks().requestUIRefresh(session, true)
+        XCTAssertEqual(incumbent.refreshes, 1)
+        XCTAssertEqual(candidate.refreshes, 0)
+    }
+
+    func testReentrantSuccessorAttachmentPreventsObsoleteSeed() {
+        let runtime = AgentSessionPresentationRuntime()
+        let session = AgentTabSession(tabID: UUID())
+        let obsolete = Events(), successor = Events()
+        runtime.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: {
+            runtime.detachedSink = nil
+            _ = runtime.attach(session, sink: successor.sink)
+        })
+
+        let stale = runtime.attachCurrent(session, sink: obsolete.sink, isDestinationCurrent: { true }) { _ in
+            XCTFail("An obsolete presenter must not seed over its successor")
+        }
+
+        XCTAssertNil(stale)
+        runtime.makeRunHooks().requestUIRefresh(session, true)
+        XCTAssertEqual(successor.refreshes, 1)
+        XCTAssertEqual(obsolete.refreshes, 0)
     }
 
     func testRouterHooksDoNotRetainOptionalPresenter() throws {

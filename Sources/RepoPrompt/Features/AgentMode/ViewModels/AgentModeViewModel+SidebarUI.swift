@@ -1,3 +1,5 @@
+import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import SwiftUI
 
@@ -399,18 +401,6 @@ extension AgentModeViewModel {
             diagnosticSource: "collapseAllButton.applyExpand"
         )
         ui.sessionSidebar.expandAllSidebarThreads(eligibleKeys: keys)
-    }
-
-    func isSidebarThreadCollapsed(_ key: AgentSidebarThreadKey) -> Bool {
-        ui.sessionSidebar.isThreadCollapsed(key)
-    }
-
-    func setSidebarThreadCollapsed(_ collapsed: Bool, for key: AgentSidebarThreadKey) {
-        ui.sessionSidebar.setThreadCollapsed(collapsed, for: key)
-    }
-
-    func toggleSidebarThreadCollapse(_ key: AgentSidebarThreadKey) {
-        ui.sessionSidebar.toggleThreadCollapse(key)
     }
 
     func requestSidebarThreadDisclosureToggle(for row: SidebarSession) {

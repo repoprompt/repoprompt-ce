@@ -5,15 +5,15 @@ work manageable and gives maintainers room to review changes carefully.
 
 ## Contribution Gate
 
-New issues and pull requests from accounts that are not approved are closed
-automatically. Maintainers may reopen worthwhile issues after review.
+The issue gate automatically closes new issues from accounts without issue
+approval. Maintainers may reopen worthwhile issues after review. Maintainers
+triage pull requests using the contributor allowlist.
 
-The gate reads the tracked [`.github/APPROVED_CONTRIBUTORS`](.github/APPROVED_CONTRIBUTORS)
-file. The listed people opted in to publishing their GitHub handles. Each entry
-has one capability:
+The issue gate reads [`.github/APPROVED_CONTRIBUTORS`](.github/APPROVED_CONTRIBUTORS).
+The listed people opted in to publishing their GitHub handles.
 
-- `issue`: issues stay open.
-- `pr`: issues and pull requests stay open.
+- An `issue` entry keeps new issues open.
+- A `pr` entry keeps new issues open and records pull request approval.
 
 The allowlist does not grant repository access. Invitations and organization
 membership are managed separately.
@@ -56,3 +56,11 @@ make xcode-validate
 
 Do not change release metadata, signing identities, bundle IDs, Sparkle keys, or
 release channels unless a maintainer has explicitly requested it.
+
+### Modularization PR Review Checklist
+
+Before requesting review on any PR that adds or modifies Swift code, verify:
+
+- [ ] Place reusable non-UI logic in its owning app-free SPM module. Use the App target for app-specific product flow, platform integration, and composition.
+- [ ] Put app-free unit tests in the owning module's `*Tests` target. Use `Tests/RepoPromptTests` for coverage that exercises App behavior.
+- [ ] Check that the change adds zero new wrong-way edges and zero new compatibility bridges.

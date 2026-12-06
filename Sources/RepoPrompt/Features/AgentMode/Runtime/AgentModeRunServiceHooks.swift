@@ -26,7 +26,7 @@ extension AgentModeRunService {
     struct UsageAccountingHooks {
         let estimateRuntimeTokens: (String) -> Int
         let addUserInputTokensToActiveNonCodexTurn: (Int, AgentTabSession) -> Void
-        let startNonCodexTurnAccountingIfNeeded: (AgentTabSession, String) -> Void
+        let startNonCodexTurnAccountingIfNeeded: (AgentTabSession, String, _ consumesQueuedEstimate: Bool) -> Void
         let finalizeNonCodexTurnUsage: (AgentTabSession, Int?, Int?, Int?) -> Void
     }
 
@@ -62,6 +62,7 @@ extension AgentModeRunService {
     /// authoritative for run lifecycle decisions.
     struct RunBindingObservationHooks {
         let updateBindings: (AgentTabSession) -> Void
+        let providerResolvedDefaultModel: (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
     }
 
     /// Recovery of queued, undelivered user work when a run settles before
@@ -115,8 +116,10 @@ extension AgentModeRunService {
             _ attachments: [AgentFileAttachment],
             _ taggedFileAttachments: [AgentTaggedFileAttachment],
             _ session: AgentTabSession?,
-            _ skipsSlashExpansion: Bool
-        ) async -> String
+            _ skipsSlashExpansion: Bool,
+            _ isCurrent: @escaping @MainActor () -> Bool
+        ) async -> AgentSessionProviderInputRuntime.ProviderMessage
+        var recordTaggedFileFailures: ([AgentSessionProviderInputRuntime.ExplicitFileFailure], AgentTabSession) -> Void = { _, _ in }
         /// False refuses a fresh-session fallback whose recovery context was superseded or unavailable.
         let stageResumeRecoveryHandoffIfNeeded: (_ session: AgentTabSession) async -> Bool
         /// Prepends a staged handoff payload to provider-facing text.
@@ -152,6 +155,8 @@ extension AgentModeRunService {
         /// Acknowledges whichever opaque membership/passive components the provider accepted; their
         /// respective owners settle them behind this one runner-neutral call.
         let acceptAgentSessionLinkPrompt: (AgentTabSession, AgentSessionLinkDispatchContext?, AgentSessionLinkOutboundPromptClaim?) -> Void
+
+        var recoverUnwrittenProviderSwitch: @MainActor (AgentTabSession, AgentSessionLinkPromptDispatchID) async -> Void = { _, _ in }
 
         var proveAgentSessionLinkProviderInput: @MainActor (AgentTabSession, AgentSessionLinkOutboundPromptClaim?) async -> AgentSessionLinkProviderInputRelease.Proof = { _, claim in
             await AgentSessionLinkProviderInputRelease.prove(claim) { _ in false }
@@ -271,6 +276,53 @@ extension AgentModeRunService {
 // MARK: - Exact session partial application for terminal settlement
 
 extension AgentModeRunService.Hooks {
+    @MainActor
+    func prepareNonCodexTurnInputs(
+        session: AgentTabSession,
+        attachments turnAttachments: [AgentFileAttachment],
+        initialUserMessage: String,
+        initialMessageForRun: String,
+        consumesQueuedEstimate: Bool = true
+    ) -> UUID? {
+        let reservationID = attachments.reserveAttachmentsForTurn(turnAttachments, session)
+        if consumesQueuedEstimate, initialMessageForRun != initialUserMessage,
+           !session.pendingNonCodexUserInputTokenQueue.isEmpty
+        {
+            session.pendingNonCodexUserInputTokenQueue[0] = usage.estimateRuntimeTokens(initialMessageForRun)
+        }
+        usage.startNonCodexTurnAccountingIfNeeded(session, initialMessageForRun, consumesQueuedEstimate)
+        return reservationID
+    }
+
+    @MainActor
+    func commitAcquireFailure(
+        session: AgentTabSession,
+        outcome: MCPBootstrapLeaseAcquireFailureOutcome,
+        runID: UUID,
+        ownership: AgentRunOwnership,
+        attachmentReservationID: UUID?,
+        source: String,
+        supportsFollowUp: Bool,
+        barrier: AgentRunTerminalCommitBarrier,
+        prepareProviderState: @escaping () -> (@MainActor () async -> Void)? = { nil }
+    ) async {
+        // Acquisition and provider-specific receipt checks stay at the calling boundary.
+        await barrier.commit(.init(
+            binding: bindTerminalSession(session),
+            ownership: ownership,
+            expectedRunID: runID,
+            terminalState: outcome.terminalState,
+            source: source,
+            errorText: outcome.errorText,
+            attachmentReservationID: attachmentReservationID,
+            attachmentDisposition: .deleteFiles,
+            finalizeNonCodexUsage: true,
+            supportsFollowUp: supportsFollowUp,
+            notifyTurnComplete: false,
+            prepareProviderState: prepareProviderState
+        ))
+    }
+
     /// Binds the terminal settlement surface to the exact originating object.
     ///
     /// This is the app-host composition edge: the returned value retains that

@@ -148,6 +148,23 @@ commands, self-compaction settlement and composer claims remain required composi
 legacy app adapter still supplies those inputs; this relocation alone does not make the saved-session
 execution host independent of windows.
 
+Claude Code proactive compaction runs inside the existing wake producer, before it reserves any
+prompt claim. This applies to automatic idle lane updates (including attention) and periodic wakes,
+not `Wake now`, waiting continuations, or local sends. The threshold defaults to 80% of the
+provider-vouched effective window, with an earlier trigger if the bounded wake and output reserve
+would not fit. The context pill shows measured pressure. Billing totals, restored counts, and
+unverified windows never qualify. The session's existing save keeps one spent reservation per
+provider conversation, shared with provider-initiated compaction boundaries. Only verified low load
+(at most 60%, with room for the reserve) rearms that episode; a fresh conversation with its own
+live measurement has its own budget. A process restart or new lane fingerprint cannot rearm it.
+
+This path sends only native `/compact` against the same live Claude controller. It cannot start a
+replacement process, interrupt a turn, acknowledge a lane batch, or consume a staged handoff. A
+successful drained command with a compact boundary re-enters wake admission; an absent
+post-compact measurement is not reported as headroom. An unverified compact, or a result that still
+shows high pressure, withholds that wake attempt without consuming the notices. This is not a
+context-exhaustion hold: future eligible wakes still use their ordinary policy.
+
 The lane board is derived data in the existing passive observation pipeline, not a fifth owner. The target view model combines its own run outcome, stamped failure reason, send-readiness blockers, and a current child-session census into the observation snapshot; the runtime bridge publishes that snapshot through link authority, and `poll`/`wait` render it. A board change can advance the existing `wait(until: "change")` cursor, but it creates no new status or attention edge for the passive reducer, changes no Auto-wake admission rule, and persists no board state.
 
 Existing managed-link status and attention rows also carry cached `context_used_percent`,
@@ -693,6 +710,15 @@ An overseer role is derived from one exact live endpoint's stored `AgentMonitorP
 a session UUID, a durable intent, or an authority-wide query. `isOverseer` means exactly that the
 projection has at least one outbound row. An inbound-only session is not an overseer.
 
+The bridge publishes those rows to the endpoint's runtime host. The host's presentation store
+keeps both directions while the window is detached. An attached window reads that same store and
+repaints after publication. The observer's route ID comes from its host and can differ from the
+window ID. Auto-wake settings, snooze, and `Wake now` address the same exact executor.
+
+Target status publication and projection refresh have separate completion boundaries. Poll and
+wait join the status publication they requested. The projection coalescer continues to converge
+sidebar rows, prompt inventory, and passive notices from the accepted authority state.
+
 `agentSessionLinkIsOverseer(tabID:expectedSessionID:)` therefore fails closed unless all of these
 still agree:
 
@@ -707,6 +733,14 @@ applies the same rule only to the active compose tab, decorates a freshly resolv
 `U+1F441 U+FE0E U+0020`, and keeps its fallback title cache undecorated. The final decorated value
 flows through `displayedWindowTitle` to native tabs, the Agent titlebar cluster, `NSWindow.title`,
 and Dock window lists.
+
+## Transcript reads use the session writer
+
+The link read captures a canonical transcript snapshot from the exact writer and materializes the
+sanitized page off the main actor. Before releasing it, the runtime compares the writer
+incarnation again. Removing and reacquiring the same session object invalidates an in-flight
+read even when its visible endpoint fields still match. The bridge revalidates both endpoints and
+mints the successor cursor under the current read grant before the tool returns the page.
 
 ## One post-storage invalidation seam, two consumer schedulers
 
@@ -840,14 +874,14 @@ operations and a retry replays the stored receipt.
 | Fully idle and send-ready | The attributed send transaction (durable row, then run start) | `run_started` / `run_start_failed` |
 | Running Codex turn | Native steer, or the durable fallback queue, reported by the steer acknowledgement tracker; the deferred dispatch re-proves the exact endpoint and the exact active run, and withdraws the row (`steer_not_accepted`) if either moved | `steered` / `queued_follow_up` |
 | Running Claude-native turn | The provider's interrupt-steering queue | `queued_interrupt` |
-| Running ACP turn | The target's serialized ACP steering queue; an interrupt refusal becomes a follow-up with the original provider envelope | `steered` / `queued_follow_up` |
+| Running ACP turn | The target's serialized ACP steering queue; an interrupt refusal becomes a follow-up with the original provider envelope | `provider_prompt_written` / `queued_follow_up` |
 | Waiting for its next instruction | That instruction | `delivered_to_waiting_instruction` |
 | Any pending prompt | Refused before the fence | `target_awaiting_interaction` |
 | Between states, idle but not yet send-ready, or settled during the fence | Refused; nothing staged and the key is released | `target_busy` |
 | A provider or state with no live steering | Refused before staging | `steer_unavailable` |
 
-The running routes go through the target's own `submitPreparedUserTurn`, so a steer reaches the
-provider exactly as a local composer message would. What they never touch is composer state: no
+The running routes use the target session writer's managed input runtime. The runtime captures
+the host's workspace resources before authorizing delivery. It leaves composer state untouched: no
 draft, attachment, tagged file, workflow, interview preference, or file-selection side effect is
 read, cleared, or restored, and every withdrawal path carries an empty restoration draft, so an
 overseer's words can never reappear in the target user's composer as the user's own. ACP uses a
@@ -858,14 +892,15 @@ original provider envelope in `pendingInstructions` for the follow-up, not in th
 An interrupted attributed ACP row replays its exact dispatched envelope from
 `dispatchedProviderText`; older attributed rows lacking that field are still dropped rather than
 reconstructed from raw transcript words. After the commit fence the transaction re-proves both
-endpoints, the workspace, and admission synchronously; a run that settled during the fence is
-refused as `target_busy` rather than started from a deferred path.
+endpoints, workspace, writer, attempt, and Stop generation synchronously. A settled or replaced
+attempt returns `target_busy`. Stop or caller cancellation before the row is staged leaves no row or
+provider input. Once the runtime accepts input, its originating provider producer settles the receipt.
 A provider path that withdraws the row reports `steer_not_accepted` (key released); one whose
 outcome cannot be observed reports `steer_unconfirmed` with `delivered_unknown: true` (key spent).
-ACP records the `session/prompt` pipe write independently of its end-of-turn response. If that
-response fails after the write (including Stop shutting down the transport), the batch is not
-restored or requeued, its transcript rows remain, and managed sinks settle as unconfirmed. A write
-alone is not proof of provider acceptance or successful completion.
+ACP reports `submitted` with `delivery_state: provider_prompt_written` once the transport writes
+`session/prompt`. The write receipt spends the idempotency key and preserves the transcript row
+even if a later provider error or Stop prevents a terminal response. Read or wait on the target
+for evidence of provider acceptance and the turn outcome.
 
 The provider sees a RepoPrompt-authored envelope with `delegation="user_delegated_management"`:
 direction from the user's delegated overseer, to be followed within the session's workspace and
@@ -1065,6 +1100,11 @@ manufacture it, global MCP disable remains absolute, and the disabled-tool setti
 catalog advertisement. Reachability never supplies outbound or inverse operation authority; the
 service authorizes each direction independently.
 
+When the selector is omitted, an `ambiguous_observer` response aligns
+`candidate_observer_session_names` with `candidate_observer_session_ids` in the same order.
+Names are display labels, not selectors. A `null` entry means no name is available from a
+unique live endpoint for that UUID. Explicit selectors and denials do not enumerate candidates.
+
 After inverse authorization, the bridge awaits the existing observer-scoped authoritative projection
 refresh before revalidating the proof and enqueuing. This repairs a missing or lagging observer-local
 baseline without fabricating a grant or a one-lane reducer; all exact endpoint, eligibility, membership
@@ -1182,6 +1222,14 @@ A snooze is observer-local policy on one exact lane. It is keyed by
 `(observer endpoint, generation-qualified link reference)`, held only in process memory on the
 owning `AgentTabSession`, and dies with that incarnation — a rebind, unlink/relink, or relaunch
 always starts unsnoozed.
+
+Both user and agent requests use a 60–86,400-second clamp, with a 600-second default.
+The user menu reuses the periodic idle interval choices and compact labels; agents may request any
+integer in the range, including durations absent from that menu. A set keeps the later of the active
+deadline and `now + duration`, so a shorter agent request preserves a longer user snooze and its
+origin. Poll reports the exact remaining seconds (rounded upward), not the nearest menu choice.
+Historical one-hour tool definitions pass through an outer schema migration; their exact-match
+anchors remain intact. Lane guidance revision 15 teaches the widened range.
 
 What it does: stops routine status and overflow on that lane from being reasons an automatic turn
 starts. One still-pending attention occurrence from that exact lane may bypass this snooze, master
@@ -1303,11 +1351,38 @@ the interval is the one thing delaying a wake that would otherwise be accepted r
 omitted rather than shown as zero once elapsed. `agent_session_link` is unchanged: the interval and
 `Wake now` have no agent-facing surface.
 
+## Claude conversation size hold
+
+A correlated Claude size rejection installs a process-local hold before the run publishes idle.
+The hold names the provider and conversation, not its process, model, or last wake fingerprint.
+An unknown conversation identity does not prove a replacement. An output cap alone does not hold
+wakes. Status, exact attention, Wake now, and periodic wakes all obey the hold, including at the
+first physical acquisition. The hold does not change preferences, link authority, pending notices,
+or receipts. Explicit local input and maintenance remain available. Holds are not restored on app restart.
+
+A typed input-context refusal with a vouched context already at or above 90% can schedule one
+host-owned native `/compact` per live Claude conversation. The terminal scheduler requires the
+original failed attempt's accepted publication without a successor, exclusive binding ownership,
+and drained teardown/tools. The physical command also requires the exact idle provider
+conversation. The controller accepts an unkeyed `local_command: compact` result only in the
+uncontested command interval on that conversation; ordinary results still require their existing
+correlation. Release requires a correlated manual boundary with a positive `post_tokens` drop,
+a successful compact terminal and drained teardown/tools, and at least 20% of the vouched model
+window free. Only that request's hold can be released. The host sends no continuation prompt,
+replays no failed work, and does not touch consumed wake receipts. Newly eligible wake work can
+use the usual admission path.
+
+If recovery is unavailable or unverified, **Continue fresh in this session** stages a bounded
+handoff and retires only the Claude provider conversation. The next local composer message can
+start it with the existing session UUID, worktree, links, and grants. The saved handoff excludes
+prior prompts and tool activity. Pending fresh handoff inhibits Auto-wake, even after restore or
+failed dispatch, until the new local input is accepted. Fresh rollover is never automatic.
+
 ## Periodic idle wake
 
 Periodic waking is a separate, default-off observer-session preference, not notification admission
 spacing. It applies only while the session has at least one live outbound oversight relationship.
-The `Wake after being idle for:` checkbox and adjacent picker offer 10/30/60/120/360 minutes
+The `Wake after being idle for:` checkbox and adjacent picker offer 10 or 30 minutes, or 1, 2, 3, 6, 12 or 24 hours
 (default 30). The separate routine-interval picker includes `No delay`. The entire
 wake-controls block is visible only with outbound oversight; inbound-only sessions do not show it.
 Hiding these controls does not clear the session's saved preferences.
@@ -1390,6 +1465,19 @@ budget. Otherwise the optional location is omitted and the full sanitized task l
 Labels are stripped of format and bidi scalars, and the sentence's own curly quote delimiters are
 folded to ASCII inside a label, so an untrusted name cannot close the
 quoted span the grammar opened around it. The transcript row's canonical raw text remains unchanged.
+
+## Link activity for local viewers
+
+`Overseer/link-activity.sqlite` is a disposable database beside `Overseer/continuity.sqlite` in the app's application-support directory. It stores only link and session UUIDs and the most recent timestamp of each kind. RepoPrompt never reads it for authorization, delivery, or restoration.
+
+Schema version 1 (`PRAGMA user_version`) has two tables:
+
+- `link_activity`: `link_id` (primary key), `observer_session_id`, `target_session_id`, `last_wake_at`, `last_instruction_at`, `last_watch_at`, `last_attention_at`. IDs are UUID text. Timestamps are fractional Unix seconds in UTC (`REAL`). A `NULL` timestamp means no recorded activity of that kind.
+- `activity_state`: `singleton` (always `1`) and `revision`, incremented in the same transaction as each successful flush. Recreating the database resets the revision. Read both tables in one read transaction if you need the revision and rows from the same snapshot.
+
+A **wake** records when a provider accepts a lane-update wake, including Wake now, for every link whose status or attention request was rendered. The recorder skips overflow that does not identify links, wakes started by an observer's timer, and passive content in ordinary user turns. An **instruction** records accepted send, steer, stop, respond, or compact work for that target, excluding idempotent replays. A **watch** uses the start time of a successful poll or read, or the admission time of a wait. An admitted wait counts even if it later times out or is cancelled. **Attention** records an accepted explicit `request_attention` from the target toward the observer, including requests that coalesce with an existing one. Automatic user-wait notices do not count.
+
+The recorder batches writes in the background at least five seconds apart. When a saved relationship is restored, the recorder carries the timestamps for its directed session pair forward to the new runtime link ID. A new relationship starts with empty history, even when the same sessions were linked before. Unlink cleanup is best effort. Removing a dormant relationship without a live grant can leave an orphaned row. A failed write or app exit can also leave stale rows or lose recent activity. Viewers should get current relationships from the live inventory or saved continuity and use this database only for timestamps. If SQLite reports corruption, the recorder attempts to rename the damaged database and its companion files aside before recreating the database. In SQLite's DELETE journal mode, each successful flush commits to the main file. Open the live file with `mode=ro` for SQLite locking without write access. SQLite's [`immutable=1`](https://sqlite.org/uri.html) skips locking and change detection, so results can be unreliable during a write. For best-effort display with that flag, reopen on each refresh.
 
 ## Bounded race fixes and known deferred work
 

@@ -45,7 +45,7 @@ import XCTest
             let id = UUID()
             let beforeCancel = expectation(description: "live generation one progress delivered")
             let afterCancel = expectation(description: "live generation two progress delivered")
-            let connection = RemovalTestConnection(onProgress: { message in
+            let connection = TestMCPServerConnection(onProgress: { message in
                 if message == "before-cancel" {
                     beforeCancel.fulfill()
                 }
@@ -97,7 +97,7 @@ import XCTest
             let id = UUID()
             let otherID = UUID()
             let delivered = expectation(description: "standard progress delivered")
-            let connection = RemovalTestConnection(onProgress: { _ in delivered.fulfill() })
+            let connection = TestMCPServerConnection(onProgress: { _ in delivered.fulfill() })
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: id, connection: connection, pendingClientID: "RepoPrompt CLI test"
             )
@@ -125,12 +125,12 @@ import XCTest
             await manager.debugRemoveConnection(id)
         }
 
-        func testTerminationRevokesApprovalLivenessBeforeTransportCloseCompletes() async {
+        func testTerminationRevokesApprovalAndOracleHistoryBeforeTransportCloseCompletes() async throws {
             let manager = ServerNetworkManager(domainHost: AppDomainRuntimeComposition.shared.runtime.domainHost)
             let id = UUID()
             let gate = RemovalGate()
             let entered = expectation(description: "termination paused before transport close completes")
-            let connection = RemovalTestConnection(onTerminate: {
+            let connection = TestMCPServerConnection(onTerminate: {
                 entered.fulfill()
                 await gate.wait()
             })
@@ -140,6 +140,26 @@ import XCTest
             let initiallyLive = await manager.isConnectionLiveForApproval(id)
             XCTAssertTrue(initiallyLive)
 
+            let workspace = WorkspaceModel(name: "Revoked Oracle", repoPaths: [])
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let history = OracleConversationHistory(workspace: workspace, data: ChatDataService(workspaceStorageDirectory: directory), tabID: UUID(), sessionID: nil, runID: nil)
+            let chat = ChatSession(workspaceID: workspace.id, composeTabID: history.tabID)
+            let ticket = try OracleHistoryAdmission.shared.capture(workspaceID: workspace.id)
+            let publishGate = RemovalGate()
+            let staged = expectation(description: "Oracle history staged before its final caller check")
+            var validations = 0
+            let write = Task {
+                try await history.save(chat, ticket: ticket) {
+                    validations += 1
+                    if validations == 2 {
+                        staged.fulfill()
+                        await publishGate.wait()
+                    }
+                    guard await manager.isConnectionLiveForApproval(id) else { throw MCPFileToolAuthorityFailure.superseded }
+                }
+            }
+            await fulfillment(of: [staged], timeout: 5)
             let termination = Task {
                 await manager.terminateConnection(id, reason: .approvalDenied, message: "Denied by user")
             }
@@ -147,6 +167,13 @@ import XCTest
             let liveDuringTermination = await manager.isConnectionLiveForApproval(id)
             XCTAssertFalse(liveDuringTermination, "termination must revoke admission before transport closure becomes observable")
 
+            publishGate.release()
+            do {
+                _ = try await write.value
+                XCTFail("Revoked foreground Oracle installed history")
+            } catch MCPFileToolAuthorityFailure.superseded {}
+            let stored = try await history.data.chatSessionFiles(for: workspace)
+            XCTAssertTrue(stored.isEmpty)
             gate.release()
             await termination.value
             let after = await manager.debugDirectAdmissionStateForTesting(connectionID: id)
@@ -165,7 +192,7 @@ import XCTest
             let clientID = "cleanup-owner-test"
             await manager.debugInstallAdmissionEvictionCandidateForTesting(
                 connectionID: id,
-                connection: RemovalTestConnection(),
+                connection: TestMCPServerConnection(),
                 clientID: clientID,
                 totalToolCalls: 1,
                 createdAt: Date(timeIntervalSince1970: 1234)
@@ -232,7 +259,7 @@ import XCTest
             let clientID = "invalidated-cleanup-owner-test"
             await manager.debugInstallAdmissionEvictionCandidateForTesting(
                 connectionID: id,
-                connection: RemovalTestConnection(),
+                connection: TestMCPServerConnection(),
                 clientID: clientID,
                 totalToolCalls: 1,
                 createdAt: Date(timeIntervalSince1970: 1234)
@@ -298,76 +325,6 @@ import XCTest
         }
     }
 
-    private actor RemovalTestConnection: MCPServerConnection {
-        private let onTerminate: (@MainActor @Sendable () async -> Void)?
-        private let onProgress: (@Sendable (String?) -> Void)?
-        private var messages: [String] = []
-        private var controls: [String] = []
-
-        init(
-            onTerminate: (@MainActor @Sendable () async -> Void)? = nil,
-            onProgress: (@Sendable (String?) -> Void)? = nil
-        ) {
-            self.onTerminate = onTerminate
-            self.onProgress = onProgress
-        }
-
-        func progressMessages() -> [String] {
-            messages
-        }
-
-        func controlMessages() -> [String] {
-            controls
-        }
-
-        func sendMCPProgress(token _: ProgressToken, progress _: Double, message: String?) async {
-            if let message {
-                messages.append(message)
-            }
-            onProgress?(message)
-        }
-
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        nonisolated var capabilityToken: String? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-        func stop() async {}
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {}
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {
-            await onTerminate?()
-        }
-
-        func sendProgress(tool: String, kind _: RepoPromptProgressKind, stage: String, message: String) async {
-            controls.append("\(tool) [\(stage)]: \(message)")
-        }
-    }
-
     @MainActor
     final class MCPConnectionReplacementLivenessTests: XCTestCase {
         func testSameSessionReplacementRevokesPredecessorBeforeStopCompletes() async {
@@ -378,7 +335,7 @@ import XCTest
             let gate = StopGate()
             defer { gate.release() }
             let entered = expectation(description: "predecessor stop paused")
-            let predecessor = ReplacementTestConnection(capabilityToken: sessionToken, onFirstStop: {
+            let predecessor = TestMCPServerConnection(capabilityToken: sessionToken, onFirstStop: {
                 entered.fulfill()
                 await gate.wait()
             })
@@ -387,7 +344,7 @@ import XCTest
             )
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: replacementID,
-                connection: ReplacementTestConnection(capabilityToken: sessionToken),
+                connection: TestMCPServerConnection(capabilityToken: sessionToken),
                 pendingClientID: "replacement"
             )
             let replacementBefore = await manager.debugDirectAdmissionStateForTesting(connectionID: replacementID)
@@ -449,54 +406,5 @@ import XCTest
                 pending.forEach { $0.resume() }
             }
         }
-    }
-
-    private actor ReplacementTestConnection: MCPServerConnection {
-        nonisolated let capabilityToken: String?
-        private let onFirstStop: (@MainActor @Sendable () async -> Void)?
-        private(set) var stopCount = 0
-
-        init(capabilityToken: String, onFirstStop: (@MainActor @Sendable () async -> Void)? = nil) {
-            self.capabilityToken = capabilityToken
-            self.onFirstStop = onFirstStop
-        }
-
-        nonisolated var isFilesystemBacked: Bool {
-            false
-        }
-
-        nonisolated var connectionFolderURL: URL? {
-            nil
-        }
-
-        func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-
-        func stop() async {
-            stopCount += 1
-            if stopCount == 1 {
-                await onFirstStop?()
-            }
-        }
-
-        func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-        func notifyToolListChanged() async {}
-        func connectionState() -> ConnectionStateSnapshot {
-            .ready
-        }
-
-        func isViableForRetention() -> Bool {
-            true
-        }
-
-        func secondsSinceLastActivity() async -> TimeInterval {
-            0
-        }
-
-        func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-            nil
-        }
-
-        func terminate(reason _: TerminationReason, message _: String?) async {}
-        func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
     }
 #endif

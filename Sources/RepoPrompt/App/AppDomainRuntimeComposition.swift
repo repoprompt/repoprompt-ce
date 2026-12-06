@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 #if DEBUG
     import os
 #endif
@@ -42,6 +43,10 @@ final class AppDomainRuntimeComposition: Sendable {
     let oracleGroupRuntime: OracleGroupRuntime
     private let defaultRuntime: MCPDomainRuntime
 
+    /// A weak receipt index, not host retention or routing authority. Every resolution checks
+    /// the canonical domain generation; resource teardown removes only its own exact entry.
+    @MainActor var independentRouteOwners: [ObjectIdentifier: [Int: WeakRouteResources]] = [:]
+
     var runtime: MCPDomainRuntime {
         #if DEBUG
             if let runtime = runtimeForTesting { return runtime }
@@ -66,6 +71,7 @@ final class AppDomainRuntimeComposition: Sendable {
             // their fallback references cannot accidentally retain the first fixture's runtime.
             let network = ServerNetworkManager.shared
             _ = AppGlobalMCPServiceComposition.shared
+            _ = AgentSessionLinkRuntimeBridge.shared
             guard await !(network.isRunning()),
                   !WindowStatesManager.shared.allWindows.contains(where: \.mcpServer.windowToolsEnabled)
             else { throw RuntimeScopeError.ownersActive }
@@ -223,6 +229,9 @@ final class AppGlobalMCPServiceComposition {
             }
         }
     }
+
+    /// Single process listener shared by explicit app startup and independent provider hosts.
+    static let transport = MCPService()
 
     static let shared = AppGlobalMCPServiceComposition(
         runtime: AppDomainRuntimeComposition.shared.runtime,

@@ -1,376 +1,10 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import SwiftUI
 
-extension EnvironmentValues {
-    @Entry var agentWindowIsFocused: Bool = true
-    @Entry var navigateToLoadedAgentSession: @MainActor (UUID) async -> Void = { _ in }
-}
-
-// MARK: - Message Footer Strip
-
-/// An inline footer strip with timestamp and a subtle copy button.
-/// Always rendered inside the bubble layout so the copy button is reliably hoverable.
-///
-/// Performance notes:
-/// - Uses the shared message timestamp formatter so timestamp labels stay consistent.
-/// - Observes FontScaleManager so footer text follows Agent Mode text size.
-private struct MessageFooterStrip: View {
-    #if DEBUG
-        @Environment(\.agentTranscriptProbeRowID) private var probeRowID
-    #endif
-    @Environment(\.agentModePerfRecorder) private var perfRecorder
-    let text: String
-    let timestamp: Date
-    let isTrailing: Bool
-    var handoffConfig: AgentHandoffConfig?
-    let hasHandoffButton: Bool
-    /// When non-nil, shows this message's frozen/live runtime marker beside the timestamp.
-    var runtimeFooter: AgentMessageRuntimeFooter?
-    @Environment(\.agentWindowIsFocused) private var agentWindowIsFocused
-    @State private var isHoveringCopy = false
-    @State private var showCopied = false
-    @State private var isHoveringHandoff = false
-    @State private var showHandoffPopover = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if isTrailing { Spacer(minLength: 0) }
-
-            if isTrailing {
-                elapsedStatusView
-                timestampText
-                handoffButton
-                copyButton
-            } else {
-                copyButton
-                handoffButton
-                timestampText
-                elapsedStatusView
-            }
-
-            if !isTrailing { Spacer(minLength: 0) }
-        }
-        .padding(.horizontal, 4)
-    }
-
-    private var timestampText: some View {
-        MessageTimestampText(date: timestamp)
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-            .foregroundColor(.secondary.opacity(0.7))
-    }
-
-    @ViewBuilder
-    private var elapsedStatusView: some View {
-        if let runtimeFooter {
-            if let completedDate = runtimeFooter.completedDate {
-                #if DEBUG
-                    let _ = perfRecorder.increment("timeline.messageFooter.completed")
-                #endif
-                let elapsed = AgentRuntimeDurationFormatter.string(from: runtimeFooter.anchorDate, to: completedDate)
-                Text("\(runtimeFooter.statusText) \(elapsed)")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                    .foregroundColor(.secondary.opacity(0.7))
-                    .monospacedDigit()
-            } else if agentWindowIsFocused {
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    #if DEBUG
-                        let _ = perfRecorder.increment("timeline.messageFooter.tick")
-                    #endif
-                    runtimeFooterText(runtimeFooter, now: timeline.date)
-                }
-                #if DEBUG
-                .onAppear {
-                        perfRecorder.increment("timeline.messageFooter.liveMount")
-                    }
-                #endif
-            } else {
-                #if DEBUG
-                    let _ = perfRecorder.increment("timeline.messageFooter.unfocused")
-                #endif
-                runtimeFooterText(runtimeFooter, now: Date())
-            }
-        }
-    }
-
-    private func runtimeFooterText(_ runtimeFooter: AgentMessageRuntimeFooter, now: Date) -> some View {
-        #if DEBUG
-            AgentTranscriptTailRenderProbe.sink?(.footer(probeRowID, runtimeFooter.statusText))
-        #endif
-        let elapsed = AgentRuntimeDurationFormatter.string(from: runtimeFooter.anchorDate, to: now)
-        return Text("\(runtimeFooter.statusText) · \(elapsed)")
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-            .foregroundColor(.secondary.opacity(0.7))
-            .monospacedDigit()
-    }
-
-    private var copyButton: some View {
-        Button(action: copyToClipboard) {
-            Image(systemName: showCopied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(
-                    showCopied
-                        ? .green
-                        : (isHoveringCopy ? BubbleColors.highContrastCopyIconHover : BubbleColors.copyIconNormal)
-                )
-                .frame(width: 16, height: 16)
-        }
-        .buttonStyle(PlainButtonStyle())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
-                isHoveringCopy = hovering
-            }
-        }
-        .hoverTooltip("Copy message")
-    }
-
-    @ViewBuilder
-    private var handoffButton: some View {
-        if let config = handoffConfig {
-            Button {
-                showHandoffPopover = true
-            } label: {
-                Image(systemName: "arrow.branch")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(
-                        isHoveringHandoff ? BubbleColors.highContrastCopyIconHover : BubbleColors.copyIconNormal
-                    )
-                    .frame(width: 16, height: 16)
-            }
-            .buttonStyle(PlainButtonStyle())
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    isHoveringHandoff = hovering
-                }
-            }
-            .hoverTooltip("Handoff to new chat")
-            .popover(isPresented: $showHandoffPopover, arrowEdge: .bottom) {
-                AgentHandoffPopover(config: config) {
-                    showHandoffPopover = false
-                }
-            }
-        }
-    }
-
-    private func copyToClipboard() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        withAnimation(.easeInOut(duration: 0.15)) {
-            showCopied = true
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            withAnimation(.easeInOut(duration: 0.15)) {
-                showCopied = false
-            }
-        }
-    }
-}
-
-// MARK: - Lane Update Accessibility
-
-/// Speaks when a lane update was delivered, with date context always included.
-///
-/// The visible timestamp may omit the date, which is fine beside a row the user can see in sequence;
-/// a spoken row has no such context. Scoped to its own modifier so only lane-update rows observe the
-/// timestamp environment.
-private struct LaneUpdateDeliveryAccessibilityValue: ViewModifier {
-    let date: Date
-    @Environment(\.messageTimestampNow) private var messageTimestampNow
-    @Environment(\.calendar) private var calendar
-    @Environment(\.locale) private var locale
-
-    func body(content: Content) -> some View {
-        content.accessibilityValue(Text(
-            verbatim: AgentLaneUpdateDisplayAttribution.RowPresentation
-                .accessibilityDeliveryValue(timestamp: MessageTimestampFormatter.string(
-                    from: date,
-                    includeDateContext: true,
-                    now: messageTimestampNow,
-                    calendar: calendar,
-                    locale: locale
-                ))
-        ))
-    }
-}
-
-// MARK: - Agent Message Bubble
-
-struct CodexManagedLoginAction: Equatable {
-    /// The caller must advance revision when the callbacks change for the same owner.
-    let ownerID: ObjectIdentifier
-    var revision: UInt64 = 0
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.ownerID == rhs.ownerID && lhs.revision == rhs.revision
-    }
-
-    let browser: (@MainActor @escaping @Sendable (URL) -> Void) async throws -> Bool
-    let deviceCode: (@MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void) async throws -> Bool
-}
-
-/// Value inputs at the transcript row boundary. Actions are constructed from these values and
-/// the compared owners below, rather than passing incomparable render-time closures through equality.
-struct AgentTranscriptRowInputs: Equatable {
-    let item: AgentChatItem
-    let isMostRecentEditBubble: Bool
-    let windowID: Int
-    let workspaceID: UUID?
-    let tabID: UUID?
-    let suppressAskUserTranscriptUI: Bool
-    let activeContextBuilderCallID: UUID?
-    let activeContextBuilderResultID: UUID?
-    let rawToolResultPayload: String?
-    let rawToolResultPayloadRenderRevision: Int
-    let cancelRunID: UUID?
-    let runInteraction: AgentRunInteractionUISnapshot
-    let runtimeFooter: AgentMessageRuntimeFooter?
-    let autoExpandEnabled: Bool
-    let liveBashExecution: AgentModeViewModel.BashLiveExecutionState?
-    let isRecentAssistant: Bool
-    let approvalVisible: Bool
-}
-
-@MainActor
-struct AgentTranscriptRow: View, @MainActor Equatable {
-    @Environment(\.handoffOmittedImageCount) private var omittedHandoffImageCount
-    let inputs: AgentTranscriptRowInputs
-    let agentModeVM: AgentModeViewModel
-    let promptManager: PromptViewModel
-    let contextBuilderAgentVM: ContextBuilderAgentViewModel
-    let codexManagedLoginAction: CodexManagedLoginAction?
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.inputs == rhs.inputs
-            && lhs.agentModeVM === rhs.agentModeVM
-            && lhs.promptManager === rhs.promptManager
-            && lhs.contextBuilderAgentVM === rhs.contextBuilderAgentVM
-            && lhs.codexManagedLoginAction == rhs.codexManagedLoginAction
-    }
-
-    var body: some View {
-        let cancelAction: (() -> Void)? = inputs.cancelRunID.map { runID in
-            { [weak agentModeVM] in agentModeVM?.cancelActiveToolsForRun(runID: runID, reason: "tool_card_header_cancel") }
-        }
-        AgentMessageBubble(
-            item: inputs.item,
-            isMostRecentEditBubble: inputs.isMostRecentEditBubble,
-            windowID: inputs.windowID,
-            currentWorkspaceID: inputs.workspaceID,
-            currentTabID: inputs.tabID,
-            suppressAskUserTranscriptUI: inputs.suppressAskUserTranscriptUI,
-            contextBuilderContext: .init(
-                tabID: inputs.tabID, contextBuilderAgentVM: contextBuilderAgentVM,
-                activeContextBuilderCallItemID: inputs.activeContextBuilderCallID,
-                activeContextBuilderResultItemID: inputs.activeContextBuilderResultID,
-                oracleOpenContext: .init(windowID: inputs.windowID, workspaceID: inputs.workspaceID, tabID: inputs.tabID),
-                showRunScopedToolCancel: inputs.cancelRunID != nil, cancelActiveToolsAction: cancelAction
-            ),
-            promptManager: promptManager,
-            handoffConfig: inputs.runInteraction.canForkCurrentSession ? handoffConfig : nil,
-            rawToolResultPayload: inputs.rawToolResultPayload,
-            rawToolResultPayloadRenderRevision: inputs.rawToolResultPayloadRenderRevision,
-            showRunScopedToolCancel: inputs.cancelRunID != nil,
-            cancelActiveToolsAction: cancelAction,
-            codexManagedLoginAction: codexManagedLoginAction,
-            recentAssistantItemIDs: inputs.isRecentAssistant ? [inputs.item.id] : [],
-            runtimeFooter: inputs.runtimeFooter
-        )
-        #if DEBUG
-        .environment(\.agentTranscriptProbeRowID, inputs.item.id)
-        #endif
-        .environment(\.markdownFileLinkOpener, MarkdownFileLinkOpener { target in
-            await promptManager.fileManager.openFileForMarkdownLink(target)
-        })
-        .environment(\.agentToolCardAutoExpandEnabled, inputs.autoExpandEnabled)
-        .environment(\.agentLiveBashExecutionByItemID, inputs.liveBashExecution.map { [inputs.item.id: $0] } ?? [:])
-        .environment(\.agentApprovalVisible, inputs.approvalVisible)
-    }
-
-    var handoffConfig: AgentHandoffConfig {
-        let itemID = inputs.item.id
-        return AgentHandoffConfig(
-            itemID: itemID,
-            defaultDestinationAgent: inputs.runInteraction.selectedAgent,
-            defaultModelRaw: inputs.runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: inputs.runInteraction.selectedReasoningEffortRaw,
-            availableAgentsProvider: { [weak agentModeVM] in agentModeVM?.availableAgents ?? [] },
-            modelOptionsProvider: { [weak agentModeVM] agent in agentModeVM?.modelOptions(for: agent) ?? [] },
-            windowID: inputs.windowID,
-            buildPayloadForClipboard: { [weak agentModeVM] in await agentModeVM?.buildHandoffPayload(upToItemID: itemID) ?? "" },
-            performHandoff: { [weak agentModeVM] selection in
-                guard let vm = agentModeVM else { return }
-                try await vm.prepareHandoffToNewTab(
-                    upToItemID: itemID, destinationAgent: selection.agent,
-                    destinationModelRaw: selection.modelRaw, destinationReasoningEffortRaw: selection.reasoningEffortRaw,
-                    missingImagePolicy: .omitMissingImagesForHumanHandoff,
-                    onImagesOmitted: { omittedHandoffImageCount.wrappedValue = $0 }
-                )
-            }
-        )
-    }
-}
-
-/// Reads the navigation callback only for attributed rows. Keeping this dynamic environment
-/// dependency at its consumer lets unchanged transcript bubbles remain behind row equality.
-@MainActor
-private struct AgentCrossSessionAttributionBadge: View {
-    let attribution: AgentCrossSessionAttribution
-    let fontPreset: FontScalePreset
-    @Environment(\.navigateToLoadedAgentSession) private var navigateToLoadedAgentSession
-    @State private var isOpeningAttributionSource = false
-
-    /// Marks a user row that another Agent session delivered through a user-granted oversight link.
-    ///
-    /// The name is the sender's name captured at delivery time, never re-resolved, so the badge stays
-    /// truthful after that session is renamed or closed. The full source UUID lives in the tooltip and
-    /// accessibility text rather than the label, which would otherwise dominate the bubble.
-    var body: some View {
-        let name = attribution.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayName = (name?.isEmpty == false)
-            ? name!
-            : AgentMonitorSessionIDFormatter.short(attribution.sourceSessionID)
-        let label = "From \(displayName)"
-        let detail = "Sent by overseeing session \(attribution.sourceSessionID.uuidString) through an oversight link."
-
-        Button {
-            guard !isOpeningAttributionSource else { return }
-            isOpeningAttributionSource = true
-            Task {
-                defer { isOpeningAttributionSource = false }
-                await navigateToLoadedAgentSession(attribution.sourceSessionID)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "eye.fill")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                Text(label)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundColor(.purple)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.purple.opacity(0.15))
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            (hovering ? NSCursor.pointingHand : NSCursor.arrow).set()
-        }
-        .onDisappear { NSCursor.arrow.set() }
-        .hoverTooltip(detail)
-        .accessibilityLabel(Text(label))
-        .accessibilityHint(Text(detail))
-    }
-}
-
-/// A bubble view for displaying agent chat items (user, assistant, tool calls, etc.)
 @MainActor
 struct AgentMessageBubble: View {
     let item: AgentChatItem
@@ -465,7 +99,7 @@ struct AgentMessageBubble: View {
         case .assistant:
             assistantBubble
         case .assistantInline:
-            assistantInline
+            assistantBubble
         case .toolCall:
             if isHiddenAgentTool(item.toolName) {
                 EmptyView()
@@ -494,7 +128,7 @@ struct AgentMessageBubble: View {
             if isHiddenAgentTool(renderItem.toolName) {
                 EmptyView()
             } else if isAskUserTool(renderItem.toolName) {
-                askUserQuestionExchangeView
+                askUserQuestionExchangeView(for: renderItem)
             } else if normalizedToolName == "context_builder", let contextBuilderContext {
                 ContextBuilderResultCard(item: renderItem, context: contextBuilderContext)
                     .id(rawToolResultPayloadRenderRevision)
@@ -524,7 +158,10 @@ struct AgentMessageBubble: View {
     // MARK: - User Bubble
 
     private var userBubble: some View {
-        HStack {
+        let displayText = AgentModeViewModel.mcpResidentTaskDisplayText(
+            item.text, origin: item.userInputOrigin, attribution: item.crossSessionAttribution
+        )
+        return HStack {
             Spacer(minLength: 60)
 
             VStack(alignment: .trailing, spacing: 6) {
@@ -560,7 +197,7 @@ struct AgentMessageBubble: View {
                         TaggedFilesBadge(attachments: item.taggedFileAttachments)
                     }
                     MarkdownTextView(
-                        text: item.text,
+                        text: displayText,
                         isMarkdown: true,
                         allowInteraction: true,
                         bareURLLinkificationPolicy: .httpHTTPSOnly
@@ -571,7 +208,7 @@ struct AgentMessageBubble: View {
                 .background(BubbleColors.lightBlue)
                 .cornerRadius(20)
 
-                MessageFooterStrip(text: item.text, timestamp: item.timestamp, isTrailing: true, handoffConfig: handoffConfig, hasHandoffButton: handoffConfig != nil)
+                MessageFooterStrip(text: displayText, timestamp: item.timestamp, isTrailing: true, handoffConfig: handoffConfig, hasHandoffButton: handoffConfig != nil)
             }
         }
     }
@@ -646,27 +283,6 @@ struct AgentMessageBubble: View {
                 )
             }
 
-            Spacer(minLength: 60)
-        }
-    }
-
-    // MARK: - Assistant Inline
-
-    private var assistantInline: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                assistantContent
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                MessageFooterStrip(
-                    text: item.text,
-                    timestamp: item.timestamp,
-                    isTrailing: false,
-                    handoffConfig: handoffConfig,
-                    hasHandoffButton: handoffConfig != nil,
-                    runtimeFooter: runtimeFooter
-                )
-            }
             Spacer(minLength: 60)
         }
     }
@@ -755,7 +371,7 @@ struct AgentMessageBubble: View {
 
                     // Arguments (if present and not already summarized inline)
                     if let args = item.toolArgsJSON, !args.isEmpty, shouldShowFullArgs(toolName: item.toolName) {
-                        CollapsibleCodeBlock(
+                        AgentTranscriptCodePreview(
                             content: formatJSON(args),
                             language: "json",
                             previewLineCount: 5
@@ -830,95 +446,80 @@ struct AgentMessageBubble: View {
     /// Pending question (tool_call state) - shows structured questions while waiting for response
     private var askUserQuestionPendingView: some View {
         let summary = parseAskUserQuestionSummaryRobust(args: item.toolArgsJSON, result: nil)
-        return HStack {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "questionmark.circle.fill")
-                        .font(fontPreset.swiftUIFont(sizeAtNormal: 14))
-                        .foregroundColor(.blue)
+        return askUserQuestionBubble {
+            VStack(alignment: .leading, spacing: 6) {
+                questionTitle(summary.displayTitle)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(summary.displayTitle)
-                            .font(fontPreset.standardFont)
-                            .foregroundColor(.primary)
-                            .textSelection(.enabled)
-
-                        if let context = summary.contextLine {
-                            Text(context)
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
-                                .textSelection(.enabled)
-                        }
-
-                        askUserQuestionList(summary.questions)
-
-                        HStack(spacing: 4) {
-                            ProgressView()
-                                .scaleEffect(0.5)
-                                .frame(width: 12, height: 12)
-                            Text("Waiting for response...")
-                                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                                .foregroundColor(.secondary)
-                        }
-                    }
+                if let context = summary.contextLine {
+                    questionContext(context)
                 }
 
-                timestampView
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color.blue.opacity(0.08))
-            .cornerRadius(12)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.blue.opacity(0.2), lineWidth: 1)
-            )
+                askUserQuestionList(summary.questions)
 
-            Spacer(minLength: 40)
+                HStack(spacing: 4) {
+                    ProgressView()
+                        .scaleEffect(0.5)
+                        .frame(width: 12, height: 12)
+                    Text("Waiting for response...")
+                        .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                        .foregroundColor(.secondary)
+                }
+            }
         }
     }
 
     /// Completed question exchange (tool_result state) - shows Q&A grouped together
-    private var askUserQuestionExchangeView: some View {
+    private func askUserQuestionExchangeView(for item: AgentChatItem) -> some View {
         let summary = parseAskUserQuestionSummaryRobust(args: item.toolArgsJSON, result: item.toolResultJSON)
-        return HStack {
+        return askUserQuestionBubble {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        questionTitle(summary.displayTitle)
+                        if let status = summary.statusText {
+                            Text(status)
+                                .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.12))
+                                .cornerRadius(6)
+                        }
+                    }
+                    if let context = summary.contextLine {
+                        questionContext(context)
+                    }
+                }
+
+                AskUserQuestionResultView(summary: summary)
+            }
+        }
+    }
+
+    private func questionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(fontPreset.standardFont)
+            .foregroundColor(.primary)
+            .textSelection(.enabled)
+    }
+
+    private func questionContext(_ context: String) -> some View {
+        Text(context)
+            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+            .foregroundColor(.secondary)
+            .lineLimit(2)
+            .textSelection(.enabled)
+    }
+
+    private func askUserQuestionBubble(@ViewBuilder content: () -> some View) -> some View {
+        HStack {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "questionmark.circle.fill")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 14))
                         .foregroundColor(.blue)
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Text(summary.displayTitle)
-                                    .font(fontPreset.standardFont)
-                                    .foregroundColor(.primary)
-                                    .textSelection(.enabled)
-                                if let status = summary.statusText {
-                                    Text(status)
-                                        .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
-                                        .foregroundColor(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.secondary.opacity(0.12))
-                                        .cornerRadius(6)
-                                }
-                            }
-                            if let context = summary.contextLine {
-                                Text(context)
-                                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(2)
-                                    .textSelection(.enabled)
-                            }
-                        }
-
-                        AskUserQuestionResultView(summary: summary)
-                    }
+                    content()
                 }
-
                 timestampView
             }
             .padding(.horizontal, 12)
@@ -929,7 +530,6 @@ struct AgentMessageBubble: View {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(Color.blue.opacity(0.2), lineWidth: 1)
             )
-
             Spacer(minLength: 40)
         }
     }
@@ -987,14 +587,8 @@ struct AgentMessageBubble: View {
                     maxHeight: AgentTranscriptCollapsedCardMetrics.collapsedHeight,
                     alignment: .leading
                 )
-                .background(
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(BubbleColors.toolResultBackground(colorScheme: colorScheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .stroke(Color.secondary.opacity(0.15), lineWidth: 0.5)
-                )
+                .background(systemBubbleBackground)
+                .overlay(systemBubbleOutline)
             } else if let laneUpdate = laneUpdatePresentation {
                 laneUpdateRow(laneUpdate)
             } else {
@@ -1014,16 +608,20 @@ struct AgentMessageBubble: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 16)
-                        .fill(BubbleColors.toolResultBackground(colorScheme: colorScheme))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .stroke(Color.secondary.opacity(0.15), lineWidth: 0.5)
-                )
+                .background(systemBubbleBackground)
+                .overlay(systemBubbleOutline)
             }
         }
+    }
+
+    private var systemBubbleBackground: some View {
+        RoundedRectangle(cornerRadius: 16)
+            .fill(BubbleColors.toolResultBackground(colorScheme: colorScheme))
+    }
+
+    private var systemBubbleOutline: some View {
+        RoundedRectangle(cornerRadius: 16)
+            .stroke(Color.secondary.opacity(0.15), lineWidth: 0.5)
     }
 
     // MARK: - Lane Update Row
@@ -1614,737 +1212,3 @@ struct AgentMessageBubble: View {
         }
     }
 }
-
-// MARK: - Ask User Question Summary
-
-private struct AskUserQuestionSummary {
-    struct Question: Identifiable {
-        let id: String
-        let header: String?
-        let question: String
-        let answer: String?
-        let skipped: Bool
-    }
-
-    let title: String?
-    let context: String?
-    let questions: [Question]
-    let skipped: Bool
-    let timedOut: Bool
-    let isHistoricalScalar: Bool
-
-    var displayTitle: String {
-        if let title, !title.isEmpty {
-            return questions.count > 1 ? "\(title) (\(questions.count) questions)" : title
-        }
-        return questions.count == 1 ? "Question" : "Clarifying questions (\(questions.count) questions)"
-    }
-
-    var contextLine: String? {
-        guard let context, !context.isEmpty else { return nil }
-        return context
-    }
-
-    var statusText: String? {
-        if skipped { return "Skipped" }
-        if timedOut { return "Timed out" }
-        return nil
-    }
-}
-
-private struct AskUserQuestionArgs: Decodable {
-    struct Question: Decodable {
-        let id: String?
-        let header: String?
-        let question: String
-    }
-
-    let title: String?
-    let context: String?
-    let questions: [Question]?
-    let question: String?
-}
-
-private struct AskUserQuestionResult: Decodable {
-    struct Answer: Decodable {
-        let answers: [String]?
-        let selectedOptions: [String]?
-        let customResponse: String?
-        let skipped: Bool?
-
-        private enum CodingKeys: String, CodingKey {
-            case answers
-            case selectedOptions = "selected_options"
-            case customResponse = "custom_response"
-            case skipped
-        }
-    }
-
-    let answers: [String: Answer]?
-    let response: String?
-    let skipped: Bool?
-    let timedOut: Bool?
-
-    private enum CodingKeys: String, CodingKey {
-        case answers
-        case response
-        case skipped
-        case timedOut = "timed_out"
-    }
-}
-
-/// Robust parsing that handles the structured ask_user contract and display-only historical scalar transcripts.
-/// Write-side scalar requests are rejected by the MCP API; this parser intentionally keeps old transcript data readable.
-private func parseAskUserQuestionSummaryRobust(args: String?, result: String?) -> AskUserQuestionSummary {
-    let argsDTO = ToolJSON.decode(AskUserQuestionArgs.self, from: args)
-    let resultDTO = ToolJSON.decode(AskUserQuestionResult.self, from: result)
-    let resultString = result?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let structuredQuestions = argsDTO?.questions ?? []
-    let isStructured = !structuredQuestions.isEmpty
-    let timedOut = resultDTO?.timedOut ?? false
-    let skipped = resultDTO?.skipped ?? false
-
-    if isStructured {
-        let questions = structuredQuestions.enumerated().map { index, question -> AskUserQuestionSummary.Question in
-            let fallbackID = "question_\(index + 1)"
-            let id = normalizedNonEmpty(question.id) ?? fallbackID
-            let answer = resultDTO?.answers?[id]
-            let questionSkipped = answer?.skipped ?? skipped
-            return AskUserQuestionSummary.Question(
-                id: id,
-                header: normalizedNonEmpty(question.header),
-                question: question.question,
-                answer: questionSkipped ? "Skipped" : displayAnswer(from: answer, timedOut: timedOut),
-                skipped: questionSkipped
-            )
-        }
-        return AskUserQuestionSummary(
-            title: normalizedNonEmpty(argsDTO?.title),
-            context: normalizedNonEmpty(argsDTO?.context),
-            questions: questions.isEmpty ? [fallbackQuestion()] : questions,
-            skipped: skipped,
-            timedOut: timedOut,
-            isHistoricalScalar: false
-        )
-    }
-
-    let question = normalizedNonEmpty(argsDTO?.question) ?? "Question"
-    let response: String? = {
-        if let resultDTO {
-            return normalizedNonEmpty(resultDTO.response)
-        }
-        return normalizedNonEmpty(resultString)
-    }()
-    let scalarQuestion = AskUserQuestionSummary.Question(
-        id: "question",
-        header: nil,
-        question: question,
-        answer: scalarDisplayAnswer(response: response, skipped: skipped, timedOut: timedOut),
-        skipped: skipped
-    )
-    return AskUserQuestionSummary(
-        title: nil,
-        context: nil,
-        questions: [scalarQuestion],
-        skipped: skipped,
-        timedOut: timedOut,
-        isHistoricalScalar: true
-    )
-}
-
-private func parseAskUserQuestionSummary(args: String?, result: String?) -> AskUserQuestionSummary? {
-    let argsDTO = ToolJSON.decode(AskUserQuestionArgs.self, from: args)
-    guard argsDTO?.question != nil || !(argsDTO?.questions?.isEmpty ?? true) else { return nil }
-    return parseAskUserQuestionSummaryRobust(args: args, result: result)
-}
-
-private func normalizedNonEmpty(_ value: String?) -> String? {
-    let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return trimmed.isEmpty ? nil : trimmed
-}
-
-private func fallbackQuestion() -> AskUserQuestionSummary.Question {
-    AskUserQuestionSummary.Question(
-        id: "question",
-        header: nil,
-        question: "Question",
-        answer: nil,
-        skipped: false
-    )
-}
-
-private func displayAnswer(from answer: AskUserQuestionResult.Answer?, timedOut: Bool) -> String? {
-    guard let answer else { return timedOut ? "No response (timed out)" : nil }
-    if answer.skipped == true {
-        return "Skipped"
-    }
-    let explicitAnswers = answer.answers?.compactMap(normalizedNonEmpty) ?? []
-    if !explicitAnswers.isEmpty {
-        return explicitAnswers.joined(separator: ", ")
-    }
-    var parts = answer.selectedOptions?.compactMap(normalizedNonEmpty) ?? []
-    if let custom = normalizedNonEmpty(answer.customResponse) {
-        parts.append(custom)
-    }
-    if !parts.isEmpty {
-        return parts.joined(separator: ", ")
-    }
-    return timedOut ? "No response (timed out)" : "No response"
-}
-
-private func scalarDisplayAnswer(response: String?, skipped: Bool, timedOut: Bool) -> String {
-    if skipped { return "Skipped" }
-    if timedOut { return response ?? "Timed out" }
-    return response ?? "No response"
-}
-
-/// Parse JSON object from a raw JSON string (no markdown handling).
-private func parseJSONObject(_ jsonString: String?) -> [String: Any]? {
-    guard let data = ToolJSON.data(from: jsonString),
-          let obj = try? JSONSerialization.jsonObject(with: data),
-          let dict = obj as? [String: Any]
-    else { return nil }
-    return dict
-}
-
-private func compactSingleLine(_ text: String, maxLength: Int) -> String {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let singleLine = trimmed.replacingOccurrences(of: "\n", with: " ")
-    if singleLine.count <= maxLength {
-        return singleLine
-    }
-    let endIndex = singleLine.index(singleLine.startIndex, offsetBy: maxLength)
-    return String(singleLine[..<endIndex]) + "..."
-}
-
-enum AgentAssistantLineDerivation {
-    struct PreviewSummary: Equatable {
-        let lineCount: Int
-        let previewText: String
-        let displayedLineCount: Int
-        let remainingLineCount: Int
-        let needsCollapse: Bool
-    }
-
-    static func lineCount(upTo limit: Int, in text: String) -> (count: Int, isExact: Bool) {
-        var count = 1
-        guard limit >= count else {
-            return (count, false)
-        }
-
-        for char in text where char.isNewline {
-            count += 1
-            if count > limit {
-                return (count, false)
-            }
-        }
-        return (count, true)
-    }
-
-    static func previewSummary(for text: String, previewLineCount: Int) -> PreviewSummary {
-        let normalizedPreviewLineCount = max(0, previewLineCount)
-        let lines = text.components(separatedBy: .newlines)
-        return PreviewSummary(
-            lineCount: lines.count,
-            previewText: lines.prefix(normalizedPreviewLineCount).joined(separator: "\n"),
-            displayedLineCount: min(lines.count, normalizedPreviewLineCount),
-            remainingLineCount: max(0, lines.count - normalizedPreviewLineCount),
-            needsCollapse: lines.count > normalizedPreviewLineCount
-        )
-    }
-}
-
-private struct CollapsibleAssistantTranscriptContent: View {
-    let text: String
-    var bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    @State private var isExpanded = false
-    private let previewLineCount = 10
-
-    private var collapsedPreviewMaxHeight: CGFloat {
-        let font = fontPreset.nsFont
-        let lineHeight = ceil(font.ascender - font.descender + font.leading)
-        return max(lineHeight, 1) * CGFloat(previewLineCount)
-    }
-
-    private var lineSummary: AgentAssistantLineDerivation.PreviewSummary {
-        #if DEBUG
-            let diagnosticsStartMS = AgentTextDerivationPerfDiagnostics.start()
-        #endif
-        let summary = AgentAssistantLineDerivation.previewSummary(
-            for: text,
-            previewLineCount: previewLineCount
-        )
-        #if DEBUG
-            AgentTextDerivationPerfDiagnostics.record(
-                source: .assistantPreview,
-                startMS: diagnosticsStartMS,
-                text: text,
-                lineCount: summary.lineCount,
-                previewLineCount: previewLineCount,
-                displayedLineCount: isExpanded ? summary.lineCount : summary.displayedLineCount,
-                remainingLineCount: summary.remainingLineCount,
-                needsCollapse: summary.needsCollapse,
-                expanded: isExpanded,
-                didSplitFullArray: false
-            )
-        #endif
-        return summary
-    }
-
-    var body: some View {
-        let summary = lineSummary
-        VStack(alignment: .leading, spacing: 6) {
-            if isExpanded || !summary.needsCollapse {
-                MarkdownTextView(
-                    text: text,
-                    isMarkdown: true,
-                    allowInteraction: true,
-                    bareURLLinkificationPolicy: bareURLLinkificationPolicy
-                )
-            } else if bareURLLinkificationPolicy.isEnabled, BareURLLinkifier.containsHTTPHTTPSURLSignal(in: summary.previewText) {
-                MarkdownTextView(
-                    text: summary.previewText,
-                    isMarkdown: true,
-                    allowInteraction: true,
-                    bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                    suppressBareLinksTouchingEndBoundary: true
-                )
-                .frame(maxHeight: collapsedPreviewMaxHeight, alignment: .top)
-                .clipped()
-            } else {
-                Text(summary.previewText)
-                    .font(fontPreset.standardFont)
-                    .foregroundColor(.primary)
-                    .lineLimit(previewLineCount)
-                    .textSelection(.enabled)
-            }
-
-            if summary.needsCollapse {
-                Button {
-                    if isExpanded {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isExpanded = false
-                        }
-                    } else {
-                        isExpanded = true
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
-                        Text(isExpanded ? "Show less" : "Show \(summary.remainingLineCount) more lines")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    }
-                    .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-}
-
-private struct AskUserQuestionResultView: View {
-    let summary: AskUserQuestionSummary
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(summary.questions.enumerated()), id: \.element.id) { index, question in
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(alignment: .top, spacing: 6) {
-                        Text(summary.questions.count == 1 ? "Q" : "Q\(index + 1)")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .bold))
-                            .foregroundColor(.secondary)
-                            .frame(width: summary.questions.count == 1 ? 14 : 22, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 2) {
-                            if let header = question.header {
-                                Text(header)
-                                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                                    .foregroundColor(.primary)
-                            }
-                            Text(question.question)
-                                .font(fontPreset.standardFont)
-                                .foregroundColor(.primary)
-                                .lineLimit(3)
-                                .textSelection(.enabled)
-                        }
-                    }
-
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("A")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .bold))
-                            .foregroundColor(.secondary)
-                            .frame(width: summary.questions.count == 1 ? 14 : 22, alignment: .leading)
-                        Text(question.answer ?? "No response")
-                            .font(fontPreset.standardFont)
-                            .foregroundColor(question.skipped || summary.timedOut ? .secondary : .primary)
-                            .lineLimit(3)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Shared Components
-
-// CollapsibleUserMessage is now in Common/CollapsibleUserMessage.swift
-
-// MARK: - Tool Result Content View
-
-/// Renders tool result content with markdown support and collapsible preview
-struct ToolResultContentView: View {
-    let content: String
-    let toolName: String?
-    let previewLineCount: Int
-
-    @State private var isExpanded = false
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    init(content: String, toolName: String? = nil, previewLineCount: Int = 10) {
-        self.content = content
-        self.toolName = toolName
-        self.previewLineCount = previewLineCount
-    }
-
-    private var lines: [String] {
-        #if DEBUG
-            let diagnosticsStartMS = AgentTextDerivationPerfDiagnostics.start()
-        #endif
-        let derivedLines = content.components(separatedBy: "\n")
-        #if DEBUG
-            let diagnosticsIsDiff = diagnosticsStartMS == nil ? nil : isDiffContent
-            let diagnosticsIsJSON = diagnosticsStartMS == nil ? nil : isJSONContent
-            AgentTextDerivationPerfDiagnostics.record(
-                source: .toolResultPreview,
-                startMS: diagnosticsStartMS,
-                text: content,
-                lineCount: derivedLines.count,
-                previewLineCount: previewLineCount,
-                displayedLineCount: isExpanded ? derivedLines.count : min(derivedLines.count, previewLineCount),
-                remainingLineCount: max(0, derivedLines.count - previewLineCount),
-                needsCollapse: derivedLines.count > previewLineCount,
-                expanded: isExpanded,
-                toolName: toolName,
-                isDiff: diagnosticsIsDiff,
-                isJSON: diagnosticsIsJSON,
-                didSplitFullArray: true
-            )
-        #endif
-        return derivedLines
-    }
-
-    private var needsCollapse: Bool {
-        lines.count > previewLineCount
-    }
-
-    private var displayContent: String {
-        if isExpanded || !needsCollapse {
-            return content
-        }
-        return lines.prefix(previewLineCount).joined(separator: "\n")
-    }
-
-    private var remainingLineCount: Int {
-        max(0, lines.count - previewLineCount)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Render based on content type
-            if isDiffContent {
-                // Render diffs with syntax highlighting
-                DiffContentView(content: displayContent)
-            } else if isJSONContent {
-                // Render JSON with formatting
-                CollapsibleCodeBlock(
-                    content: prettyPrintJSON(displayContent),
-                    language: "json",
-                    previewLineCount: previewLineCount
-                )
-            } else {
-                CodeBlock(content: displayContent, allowTextInteraction: true)
-            }
-
-            if needsCollapse, !isDiffContent, !isJSONContent {
-                expandCollapseButton
-            }
-        }
-    }
-
-    /// Pretty print JSON if possible
-    private func prettyPrintJSON(_ jsonString: String) -> String {
-        #if DEBUG
-            let diagnosticsStartMS = AgentTextDerivationPerfDiagnostics.start()
-        #endif
-        let output: String
-        let didPrettyPrint: Bool
-        if let data = jsonString.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data),
-           let prettyData = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]),
-           let prettyString = String(data: prettyData, encoding: .utf8)
-        {
-            output = prettyString
-            didPrettyPrint = true
-        } else {
-            output = jsonString
-            didPrettyPrint = false
-        }
-        #if DEBUG
-            AgentTextDerivationPerfDiagnostics.record(
-                source: .toolResultJSONPrettyPrint,
-                startMS: diagnosticsStartMS,
-                text: jsonString,
-                toolName: toolName,
-                isJSON: true,
-                fields: ["prettyPrinted": String(didPrettyPrint)]
-            )
-        #endif
-        return output
-    }
-
-    private var looksLikeMarkdown: Bool {
-        false
-    }
-
-    /// Check if content looks like a diff
-    private var isDiffContent: Bool {
-        let diffIndicators = [
-            "--- a/",
-            "+++ b/",
-            "@@ ",
-            "Unified Diff",
-            "### Unified Diff"
-        ]
-        return diffIndicators.contains { content.contains($0) }
-    }
-
-    /// Check if content is JSON
-    private var isJSONContent: Bool {
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) ||
-            (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
-    }
-
-    private var expandCollapseButton: some View {
-        Button(action: {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isExpanded.toggle()
-            }
-        }) {
-            HStack(spacing: 4) {
-                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
-                Text(isExpanded ? "Show less" : "Show \(remainingLineCount) more lines")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-            }
-            .foregroundColor(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-        }
-        .buttonStyle(PlainButtonStyle())
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - Diff Content View
-
-/// Renders diff content with proper syntax highlighting for additions/deletions
-private struct DiffContentView: View {
-    let content: String
-    @State private var isExpanded = false
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    private let previewLineCount = 20
-
-    private var lines: [String] {
-        #if DEBUG
-            let diagnosticsStartMS = AgentTextDerivationPerfDiagnostics.start()
-        #endif
-        let derivedLines = content.components(separatedBy: "\n")
-        #if DEBUG
-            AgentTextDerivationPerfDiagnostics.record(
-                source: .diffPreview,
-                startMS: diagnosticsStartMS,
-                text: content,
-                lineCount: derivedLines.count,
-                previewLineCount: previewLineCount,
-                displayedLineCount: isExpanded ? derivedLines.count : min(derivedLines.count, previewLineCount),
-                remainingLineCount: max(0, derivedLines.count - previewLineCount),
-                needsCollapse: derivedLines.count > previewLineCount,
-                expanded: isExpanded,
-                isDiff: true,
-                didSplitFullArray: true
-            )
-        #endif
-        return derivedLines
-    }
-
-    private var needsCollapse: Bool {
-        lines.count > previewLineCount
-    }
-
-    private var displayLines: [String] {
-        if isExpanded || !needsCollapse {
-            return lines
-        }
-        return Array(lines.prefix(previewLineCount))
-    }
-
-    private var remainingLineCount: Int {
-        max(0, lines.count - previewLineCount)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(displayLines.enumerated()), id: \.offset) { _, line in
-                        diffLine(line)
-                    }
-                }
-            }
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 11, design: .monospaced))
-            .padding(8)
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.5))
-            .cornerRadius(6)
-
-            if needsCollapse {
-                Button(action: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isExpanded.toggle()
-                    }
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .medium))
-                        Text(isExpanded ? "Show less" : "Show \(remainingLineCount) more lines")
-                            .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    }
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                }
-                .buttonStyle(PlainButtonStyle())
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func diffLine(_ line: String) -> some View {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-        HStack(spacing: 0) {
-            if trimmed.hasPrefix("+") && !trimmed.hasPrefix("+++") {
-                // Addition line
-                Text(line)
-                    .foregroundColor(Color.green)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.green.opacity(0.1))
-            } else if trimmed.hasPrefix("-") && !trimmed.hasPrefix("---") {
-                // Deletion line
-                Text(line)
-                    .foregroundColor(Color.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.1))
-            } else if trimmed.hasPrefix("@@") {
-                // Hunk header
-                Text(line)
-                    .foregroundColor(Color.cyan)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.cyan.opacity(0.1))
-            } else if trimmed.hasPrefix("---") || trimmed.hasPrefix("+++") {
-                // File header
-                Text(line)
-                    .foregroundColor(Color.secondary)
-                    .fontWeight(.medium)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                // Context line
-                Text(line)
-                    .foregroundColor(Color.primary.opacity(0.8))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-    }
-}
-
-// MARK: - Tagged Files Badge
-
-/// Compact badge showing attached file name(s) in a user message bubble.
-/// Shows the file name for a single file, or "+N files attached" for multiple.
-private struct TaggedFilesBadge: View {
-    let attachments: [AgentTaggedFileAttachment]
-    @ObservedObject private var fontScale = FontScaleManager.shared
-    private var fontPreset: FontScalePreset {
-        fontScale.preset
-    }
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "paperclip")
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 9, weight: .semibold))
-            Text(label)
-                .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
-                .lineLimit(1)
-        }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(Color.secondary.opacity(0.1))
-        .clipShape(Capsule())
-    }
-
-    private var label: String {
-        switch attachments.count {
-        case 1:
-            attachments[0].displayName
-        default:
-            "+\(attachments.count) files attached"
-        }
-    }
-}
-
-// MARK: - Preview
-
-#if DEBUG
-    struct AgentMessageBubble_Previews: PreviewProvider {
-        static var previews: some View {
-            ScrollView {
-                VStack(spacing: 12) {
-                    AgentMessageBubble(item: .user("Hello, can you help me with my code?"), windowID: 0)
-
-                    AgentMessageBubble(item: .assistant("Of course! I'd be happy to help. What would you like to work on?"), windowID: 0)
-
-                    AgentMessageBubble(item: .toolCall(name: "read_file", argsJSON: "{\"path\": \"/src/main.swift\"}"), windowID: 0)
-
-                    AgentMessageBubble(item: .toolResult(name: "read_file", resultJSON: "import Foundation\n\nfunc main() {\n    print(\"Hello\")\n}"), windowID: 0)
-
-                    AgentMessageBubble(item: .system("Agent started"), windowID: 0)
-
-                    AgentMessageBubble(item: .error("Failed to read file: Permission denied"), windowID: 0)
-
-                    AgentMessageBubble(item: .thinking("Analyzing the codebase..."), windowID: 0)
-                }
-                .padding()
-            }
-            .frame(width: 500, height: 600)
-        }
-    }
-#endif

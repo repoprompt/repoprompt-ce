@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 /// In-memory projection scope; no persisted or reflected type identity is changed.
 enum AgentSessionPresentationRefreshScope: String, Equatable, Hashable {
@@ -32,7 +33,10 @@ final class AgentSessionPresentationRuntime {
         var elapsedTime: ((AgentTabSession) -> Void)?
         var runState: ((AgentTabSession) -> Void)?
         var oversightBinding: ((AgentTabSession) -> Void)?
+        var oversightProjection: ((AgentTabSession) -> Void)?
+        var oversightPolicy: ((AgentTabSession) -> Void)?
         var permissions: ((AgentTabSession) -> Void)?
+        var providerSwitchSummary: ((UUID) -> Void)?
         var worktreeOperations: ((AgentTabSession) -> Void)?
         var draftChanged: ((AgentTabSession, String) -> Void)?
         var draftRestored: ((AgentTabSession, AgentComposerDraftRestorationEvent) -> Void)?
@@ -40,7 +44,9 @@ final class AgentSessionPresentationRuntime {
         var reasoningEffort: ((AgentTabSession) -> Void)?
         var mcpControl: ((AgentTabSession, Bool) -> Void)?
         var hydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)?
+        var saveCommitted: ((AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)?
         var isAvailable: (() -> Bool)?
+        var admitsNewWork: (() -> Bool)?
     }
 
     /// App-only projection. This sink cannot mutate a view model or supply runtime commands.
@@ -73,6 +79,30 @@ final class AgentSessionPresentationRuntime {
 
     private var entries: [ObjectIdentifier: Entry] = [:]
     private var activeUISyncSuppressionDepth = 0
+    /// The bridge's display state for this host. A presenter can attach at any time
+    /// and read the same generation-qualified rows.
+    var monitorPropsByEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentMonitorPillProps] = [:]
+
+    @discardableResult
+    func storeMonitorProjection(
+        _ props: AgentMonitorPillProps, for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> Bool {
+        let superseded = monitorPropsByEndpoint.keys.filter { $0.tabID == endpoint.tabID && $0 != endpoint }
+        guard !superseded.isEmpty || monitorPropsByEndpoint[endpoint] != props else { return false }
+        for stale in superseded {
+            monitorPropsByEndpoint.removeValue(forKey: stale)
+        }
+        monitorPropsByEndpoint[endpoint] = props
+        return true
+    }
+
+    func oversightProjectionChanged(_ session: AgentTabSession) {
+        sink(for: session)?.oversightProjection?(session)
+    }
+
+    func oversightPolicyChanged(_ session: AgentTabSession) {
+        sink(for: session)?.oversightPolicy?(session)
+    }
 
     var isActiveUISyncSuppressed: Bool {
         activeUISyncSuppressionDepth > 0
@@ -106,16 +136,69 @@ final class AgentSessionPresentationRuntime {
         return attachment
     }
 
+    /// Seed only the exact attachment that survives both authority checks. Projection hooks can
+    /// synchronously replace the destination; an obsolete candidate must not remove its successor.
+    func attachCurrent(
+        _ session: AgentTabSession,
+        sink: Sink,
+        isDestinationCurrent: @escaping @MainActor () -> Bool,
+        seed: @MainActor (AgentTabSession) -> Void
+    ) -> Attachment? {
+        guard isDestinationCurrent(), sink.isAvailable?() != false else { return nil }
+        var qualifiedSink = sink
+        qualifiedSink.isAvailable = { isDestinationCurrent() && sink.isAvailable?() != false }
+        let identity = ObjectIdentifier(session)
+        let incumbent = entries[identity]
+        let attachment = attach(session, sink: qualifiedSink)
+        func candidateIsCurrent() -> Bool {
+            qualifiedSink.isAvailable?() == true && entries[identity]?.attachment == attachment
+        }
+        func rollBackCandidate() {
+            let validIncumbent = incumbent?.session === session && incumbent?.sink.isAvailable?() != false
+            guard entries[identity]?.attachment == attachment else { return }
+            entries[identity] = validIncumbent ? incumbent : nil
+            refreshDetachedState()
+        }
+        guard candidateIsCurrent() else {
+            rollBackCandidate()
+            return nil
+        }
+        seed(session)
+        guard candidateIsCurrent() else {
+            rollBackCandidate()
+            return nil
+        }
+        return attachment
+    }
+
     func detach(_ attachment: Attachment) {
         guard entries[attachment.sessionIdentity]?.attachment == attachment else { return }
         entries.removeValue(forKey: attachment.sessionIdentity)
         refreshDetachedState()
     }
 
+    func currentAttachment(for session: AgentTabSession) -> Attachment? {
+        qualifiedEntry(for: session)?.attachment
+    }
+
+    /// A closing presenter can still receive terminal projection without admitting work.
+    func admissionAttachment(for session: AgentTabSession) -> Attachment? {
+        let identity = ObjectIdentifier(session)
+        guard let entry = qualifiedEntry(for: session), entry.sink.admitsNewWork?() != false,
+              entries[identity]?.attachment == entry.attachment else { return nil }
+        return entry.attachment
+    }
+
+    private func qualifiedEntry(for session: AgentTabSession) -> Entry? {
+        let identity = ObjectIdentifier(session)
+        guard let entry = entries[identity], entry.session === session,
+              entry.sink.isAvailable?() != false,
+              entries[identity]?.attachment == entry.attachment else { return nil }
+        return entry
+    }
+
     private func sink(for session: AgentTabSession) -> Sink? {
-        guard let entry = entries[ObjectIdentifier(session)], entry.session === session,
-              entry.sink.isAvailable?() != false else { return nil }
-        return entry.sink
+        qualifiedEntry(for: session)?.sink
     }
 
     func assistantDeltaApplied(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
@@ -129,6 +212,10 @@ final class AgentSessionPresentationRuntime {
 
     func hydrationProjected(_ session: AgentTabSession, event: AgentSessionHydrationProjection) {
         sink(for: session)?.hydration?(session, event)
+    }
+
+    func sessionSaveCommitted(_ session: AgentTabSession, receipt: AgentSessionSaveRuntime.Receipt, canonicalItemCount: Int) {
+        sink(for: session)?.saveCommitted?(session, receipt, canonicalItemCount)
     }
 
     func permissionsChanged(_ session: AgentTabSession) {
@@ -166,6 +253,10 @@ final class AgentSessionPresentationRuntime {
 
     func elapsedTimeChanged(_ session: AgentTabSession) {
         sink(for: session)?.elapsedTime?(session)
+    }
+
+    func providerSwitchSummaryChanged(_ session: AgentTabSession) {
+        sink(for: session)?.providerSwitchSummary?(session.tabID)
     }
 
     func bindingChanged(_ session: AgentTabSession) {

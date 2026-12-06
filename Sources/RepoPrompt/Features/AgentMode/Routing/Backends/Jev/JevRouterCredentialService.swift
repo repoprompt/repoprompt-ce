@@ -9,8 +9,8 @@ actor JevRouterCredentialService: DecisionServiceConfigurationController {
         case failed(String)
     }
 
-    static let pinnedModel = "jev-1.13.0"
-    static let routingPolicyVersion = "jev-1.13.0-rpce-session-routing-v7-bounded-excerpt"
+    static let pinnedModel = JevRoutingDefaults.pinnedModel
+    static let routingPolicyVersion = JevRoutingDefaults.routingPolicyVersion
 
     private let secureKeys: SecureKeysService
     private let client: any JevRoutingClientProtocol
@@ -62,17 +62,9 @@ actor JevRouterCredentialService: DecisionServiceConfigurationController {
             }
             try secureKeys.saveAPIKey(trimmed, for: .jevRouterAPIKey, accessMode: .interactive)
             guard owns(operationID), !Task.isCancelled else { return .superseded }
-            advanceGeneration(validated: true)
-            startupValidatedGeneration = generation
-            return .saved(generation: generation, supportedModel: supportedModel)
-        } catch is CancellationError {
-            return .superseded
+            return completeValidation(supportedModel: supportedModel)
         } catch {
-            guard owns(operationID), !Task.isCancelled else { return .superseded }
-            if error as? JevRoutingClientError == .authentication {
-                advanceGeneration(validated: false)
-            }
-            return .failed(Self.redactedMessage(for: error))
+            return validationFailure(error, operationID: operationID)
         }
     }
 
@@ -95,18 +87,25 @@ actor JevRouterCredentialService: DecisionServiceConfigurationController {
                 advanceGeneration(validated: false)
                 return .failed("The account does not expose a supported Jev evaluator.")
             }
-            advanceGeneration(validated: true)
-            startupValidatedGeneration = generation
-            return .saved(generation: generation, supportedModel: supportedModel)
-        } catch is CancellationError {
-            return .superseded
+            return completeValidation(supportedModel: supportedModel)
         } catch {
-            guard owns(operationID), !Task.isCancelled else { return .superseded }
-            if error as? JevRoutingClientError == .authentication {
-                advanceGeneration(validated: false)
-            }
-            return .failed(Self.redactedMessage(for: error))
+            return validationFailure(error, operationID: operationID)
         }
+    }
+
+    private func completeValidation(supportedModel: String) -> ValidationResult {
+        advanceGeneration(validated: true)
+        startupValidatedGeneration = generation
+        return .saved(generation: generation, supportedModel: supportedModel)
+    }
+
+    private func validationFailure(_ error: Error, operationID: UUID) -> ValidationResult {
+        if error is CancellationError { return .superseded }
+        guard owns(operationID), !Task.isCancelled else { return .superseded }
+        if error as? JevRoutingClientError == .authentication {
+            advanceGeneration(validated: false)
+        }
+        return .failed(Self.redactedMessage(for: error))
     }
 
     func delete(operationID: UUID) throws {

@@ -259,7 +259,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 }
                 let task = Task {
                     do {
-                        let result = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                        let result = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                             WorkspaceExactFileInput.parse(path),
                             readableService: readableService,
                             rootScope: .visibleWorkspace,
@@ -640,7 +640,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let completion = MCPPathContractReleaseGate(name: "qualified replay read completion")
             let readTask = Task { @MainActor in
                 let readableService = WorkspaceReadableFileService(store: fixture.store)
-                let resolution = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                let resolution = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                     WorkspaceExactFileInput.parse(fixture.match.canonicalPath),
                     readableService: readableService,
                     rootScope: .visibleWorkspace,
@@ -651,7 +651,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 guard case let .workspace(match) = resolution else {
                     throw MCPPathContractTestError.unexpectedResolution(String(describing: resolution))
                 }
-                guard let snapshot = try await MCPServerViewModel.workspaceContentLoadForTesting(
+                guard let snapshot = try await MCPWorkspaceFileRead.workspaceContentLoadForTesting(
                     store: fixture.store,
                     file: match.file
                 ) else {
@@ -738,7 +738,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             )
             let completion = MCPPathContractReleaseGate(name: "bare relative read completion")
             let readTask = Task { @MainActor in
-                let resolution = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                let resolution = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                     .relative("Target.swift"),
                     readableService: WorkspaceReadableFileService(store: fixture.store),
                     rootScope: .visibleWorkspace,
@@ -776,7 +776,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             )
             let completion = MCPPathContractReleaseGate(name: "unresolved qualified read completion")
             let readTask = Task { @MainActor in
-                let resolution = try await MCPServerViewModel.resolveReadFileRequestAfterFreshness(
+                let resolution = try await MCPWorkspaceFileRead.resolveReadFileRequestAfterFreshness(
                     .explicitRoot(alias: "MissingBinding", relativePath: "Target.swift"),
                     readableService: WorkspaceReadableFileService(store: fixture.store),
                     rootScope: .visibleWorkspace,
@@ -1882,6 +1882,54 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: targetURL, encoding: .utf8), "recreated\n")
         }
 
+        func testExactMaterializationWaitsForSuccessorCleanupBeforePublishing() async throws {
+            let rootURL = try makeTemporaryDirectory(name: "ChainedCodemapCleanup")
+            let targetURL = rootURL.appendingPathComponent("Target.swift")
+            try write("Target.swift\n", to: rootURL.appendingPathComponent(".repo_ignore"))
+            try write("target\n", to: targetURL)
+            let store = WorkspaceFileContextStore()
+            let root = try await store.loadRoot(path: rootURL.path)
+            let namespace = await WorkspaceExactFileNamespace.identity(
+                roots: store.rootRefs(scope: .visibleWorkspace)
+            )
+            let first = MCPPathContractReleaseGate(name: "first CodeMap cleanup")
+            let successor = MCPPathContractReleaseGate(name: "successor CodeMap cleanup")
+            addTeardownBlock {
+                first.release()
+                successor.release()
+            }
+            let installedFirst = await store.installCodemapCleanupFlightForTesting(rootID: root.id) {
+                await first.enterAndWait()
+            }
+            XCTAssertTrue(installedFirst)
+            let task = Task {
+                try await store.resolveExactExistingWorkspaceFile(
+                    WorkspaceExactFileInput.parse(targetURL.path), namespace: namespace
+                )
+            }
+            defer { task.cancel() }
+            try await MCPPathContractAsyncWait.waitUntil("first cleanup waiter registration", timeout: 10) {
+                await store.codemapCleanupWaiterCountForTesting(rootID: root.id) == 1
+            }
+            let installedSuccessor = await store.installCodemapCleanupFlightForTesting(
+                rootID: root.id, chainAfterExisting: true
+            ) {
+                await successor.enterAndWait()
+            }
+            XCTAssertTrue(installedSuccessor)
+            first.release()
+            try await MCPPathContractAsyncWait.waitUntil("successor cleanup waiter registration", timeout: 10) {
+                await store.codemapCleanupWaiterCountForTesting(rootID: root.id) == 1
+            }
+            let before = await store.file(rootID: root.id, relativePath: "Target.swift")
+            XCTAssertNil(before)
+            successor.release()
+            guard case let .matched(match) = try await task.value else {
+                return XCTFail("Expected exact resolution after both cleanup flights drained")
+            }
+            XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(targetURL.path))
+        }
+
         func testCancellationDuringCodemapCleanupSettlesAndAllowsSubsequentMaterialization() async throws {
             let rootURL = try makeTemporaryDirectory(name: "CancelledCodemapCleanup")
             let targetURL = rootURL.appendingPathComponent("Target.swift")
@@ -2928,6 +2976,53 @@ final class MCPReadMutationPathContractTests: XCTestCase {
     }
 
     @MainActor
+    func testRelativePromptExportRetainsDestinationWhenCatalogCannotMaterializeTheWrite() async throws {
+        let peer = try makeTemporaryDirectory(name: "Peer")
+        let owner = try makeTemporaryDirectory(name: "Owner")
+        try write("seed", to: owner.appendingPathComponent("reports/seed.txt"))
+        let store = WorkspaceFileContextStore()
+        let peerRoot = try await store.loadRoot(path: peer.path)
+        let root = try await store.loadRoot(path: owner.path)
+        let rootIDs: Set<UUID> = [peerRoot.id, root.id]
+        addTeardownBlock {
+            await store.setCreateFilePostDiskWriteHandlerForTesting(nil)
+            await store.unloadRoot(id: root.id)
+            await store.unloadRoot(id: peerRoot.id)
+        }
+        // This direct write uses the two manually loaded roots and needs no workspace activation.
+        let (server, _) = try makeInProcessMCPFileActionsServer(store: store, root: nil)
+        let relativePath = "reports/export.md"
+        let target = owner.appendingPathComponent(relativePath)
+        let saved = peer.appendingPathComponent("saved.md")
+        await store.setCreateFilePostDiskWriteHandlerForTesting { writtenRootID, _ in
+            let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(Set(visibleRoots.map(\.id)), rootIDs)
+            XCTAssertEqual(writtenRootID, root.id)
+            // Drain accepted filesystem events before moving the regular file and reconciling its removal.
+            await store.stopWatchingRoot(id: writtenRootID)
+            let ingress = await store.publisherIngressDebugSnapshotForTesting(rootID: writtenRootID)
+            await store.waitUntilPublisherIngressAppliedForTesting(
+                rootID: writtenRootID, servicePublicationSequence: ingress.acceptedServicePublicationSequence
+            )
+            try FileManager.default.moveItem(at: target, to: saved)
+            await store.reconcileLoadedRootCatalogWithDisk(rootID: writtenRootID)
+            // The replacement points outside the admitted root and cannot be cataloged there.
+            try FileManager.default.createSymbolicLink(at: target, withDestinationURL: saved)
+        }
+        let visibleRoots = await store.rootRefs(scope: .visibleWorkspace)
+        XCTAssertEqual(Set(visibleRoots.map(\.id)), rootIDs)
+        let destination = try await server.writePromptExportFile(path: relativePath, content: "export", mutationRootMappings: [])
+        XCTAssertEqual(destination.rootID, root.id)
+        XCTAssertEqual(destination.absolutePath, target.standardizedFileURL.path)
+        XCTAssertEqual(destination.relativePath, relativePath)
+        XCTAssertEqual(try String(contentsOf: saved, encoding: .utf8), "export")
+        let file = await store.file(rootID: root.id, relativePath: relativePath)
+        XCTAssertNil(file)
+        let watcherIsActive = try await store.rootWatcherIsActiveForTesting(rootID: root.id)
+        XCTAssertFalse(watcherIsActive)
+    }
+
+    @MainActor
     func testPublicMCPFileActionsCollisionReturnsExistingPathError() async throws {
         let root = try makeTemporaryDirectory(name: "PublicMCPCreateCompetingCreator")
         let destination = root.appendingPathComponent("nested/NewFile.swift")
@@ -3217,7 +3312,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
     @MainActor
     private func makeInProcessMCPFileActionsServer(
         store: WorkspaceFileContextStore,
-        root: URL
+        root: URL?
     ) throws -> (server: MCPServerViewModel, connectionID: UUID) {
         let fileManager = WorkspaceFilesViewModel(workspaceFileContextStore: store)
         let keyManager = KeyManager(
@@ -3242,9 +3337,11 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             promptViewModel: prompt,
             performInitialWorkspaceActivation: false
         )
-        let workspace = WorkspaceModel(name: "Issue 859", repoPaths: [root.path])
-        workspaceManager.workspaces = [workspace]
-        workspaceManager.activeWorkspace = workspace
+        let workspace = root.map { WorkspaceModel(name: "Issue 859", repoPaths: [$0.path]) }
+        if let workspace {
+            workspaceManager.workspaces = [workspace]
+            workspaceManager.activeWorkspace = workspace
+        }
         let oracle = OracleViewModel(
             aiQueriesService: aiQueriesService,
             promptViewModel: prompt,
@@ -3270,7 +3367,9 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             }
         )
         let connectionID = UUID()
+        guard let workspace else { return (server, connectionID) }
         try server.bindTabForConnection(
+            route: server.routeResources,
             connectionID: connectionID,
             clientName: nil,
             tabID: XCTUnwrap(workspace.activeComposeTabID),

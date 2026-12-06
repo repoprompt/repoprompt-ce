@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Jev wire translation and acceptance only. Model Router policy is consumer-owned.
 struct JevDecisionService: DecisionService {
@@ -8,15 +9,7 @@ struct JevDecisionService: DecisionService {
     let id = DecisionServiceID.jev
     let displayName = "Jev by TypeSafe"
     let credentialService: JevRouterCredentialService
-    let capabilities = DecisionServiceCapabilities(
-        contextKinds: [.text],
-        finiteChoice: .init(
-            minimumChoices: 2, maximumChoices: 12, maximumContextBytes: 24 * 1024,
-            maximumInstructionsBytes: 16 * 1024, maximumChoiceDescriptionBytes: 8 * 1024,
-            maximumAggregateBytes: 128 * 1024
-        ),
-        evidence: .init(confidence: true, probabilityDistribution: true, usage: true)
-    )
+    let capabilities = DecisionServiceCapabilities.routingBackend
 
     static func settingsRegistration(controller: JevRouterCredentialService) -> DecisionServiceConfigurationRegistration {
         .init(

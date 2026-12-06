@@ -174,7 +174,7 @@
         "behavior": "source_declares_typed_invalid_params",
         "error_type": "MCPError.invalidParams",
         "source_evidence": {
-          "path": "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift",
+          "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
           "marker": "oracle_utils requires an 'op' parameter.",
           "type_marker": "MCPError.invalidParams"
         }
@@ -348,7 +348,7 @@
     "presenter_loss": "default_deny"
   },
   "main_actor": {
-    "mcp_local_declaration_count": 44,
+    "mcp_local_declaration_count": 46,
     "mcp_local_declaration_sites": [
       {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentExploreMCPToolService.swift",
@@ -415,9 +415,19 @@
         "symbol": "MCPExternalEventsMonitor"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/MCPOracleToolService.swift",
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/AppShared/MCPHostRouteResources.swift",
+        "kind": "protocol",
+        "symbol": "MCPDiscoveryRegistration"
+      },
+      {
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalContextBuilderToolService.swift",
+        "kind": "enum",
+        "symbol": "MCPPhysicalContextBuilderToolService"
+      },
+      {
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPPhysicalOracleToolService.swift",
         "kind": "struct",
-        "symbol": "MCPOracleToolService"
+        "symbol": "MCPPhysicalOracleToolService"
       },
       {
         "path": "Sources/RepoPrompt/Infrastructure/MCP/Policies/MCPGitArtifactAdvertisementRegistry.swift",
@@ -445,7 +455,7 @@
         "symbol": "StoredSelectionSource"
       },
       {
-        "path": "Sources/RepoPrompt/Infrastructure/MCP/ViewModels/MCPServerViewModel+TabContext.swift",
+        "path": "Sources/RepoPrompt/Infrastructure/MCP/AppShared/ContextBuilderTeardownPublication.swift",
         "kind": "class",
         "symbol": "ContextBuilderTeardownPublicationCoordinator"
       },
@@ -663,11 +673,11 @@
     "reviewed_delegated_hops": {
       "evidence_status": "reviewed_non_executable_inventory",
       "tools": {
-        "oracle_utils": ["MCPOracleToolService"],
-        "ask_oracle": ["MCPOracleToolService"],
-        "oracle_send": ["MCPOracleToolService"],
-        "oracle_chat_log": ["MCPOracleToolService"],
-        "context_builder": ["ContextBuilderAgentViewModel"],
+        "oracle_utils": ["MCPPhysicalOracleToolService"],
+        "ask_oracle": ["MCPPhysicalOracleToolService"],
+        "oracle_send": ["MCPPhysicalOracleToolService"],
+        "oracle_chat_log": ["MCPPhysicalOracleToolService"],
+        "context_builder": ["MCPPhysicalContextBuilderToolService", "ContextBuilderAgentViewModel"],
         "agent_explore": ["AgentExploreMCPToolService"],
         "agent_run": ["AgentRunMCPToolService", "AgentExternalMCPRunStarter", "AgentMCPStartWorktreeCoordinator"],
         "agent_manage": ["AgentManageMCPToolService"],

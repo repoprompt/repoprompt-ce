@@ -2,15 +2,34 @@ import Foundation
 
 @MainActor
 extension AgentModeViewModel {
+    func enqueuePresentedComposerInput(
+        _ attempt: AgentComposerSubmitAttempt, text: String, active: Bool, presentationStore: AgentComposerUIStore
+    ) -> AgentComposerActions.Submission {
+        switch claimComposerSubmitForImmediatePresentation(attempt, requireActiveTabOwnership: active, presentationStore: presentationStore) {
+        case let .claimed(claim):
+            .accepted(claim.scope.retainMessageEffect(for: claim.sourceSession) { [self] in
+                defer {
+                    if presentationStore !== ui.composer { presentationStore.pendingSubmissions[claim.attempt.id] = nil }
+                }
+                return await executePresentedComposerSubmitAttempt(
+                    text: text, claim: claim, createAndActivateSessionTab: active ? nil : { nil }
+                )
+            })
+        case let .rejected(rejection):
+            .rejected(rejection)
+        }
+    }
+
     /// Local UI handoff, distinct from eventual provider dispatch. The existing claim remains
     /// the only admission authority; the pending row is merely its visible projection.
-    func claimComposerSubmitForImmediatePresentation(_ attempt: AgentComposerSubmitAttempt) -> AgentComposerSubmitClaimResult {
-        if let pending = ui.composer.pendingSubmissions.values.first(where: {
-            $0.sourceTabID == attempt.sourceTabID || $0.destinationTabID == attempt.sourceTabID
-        }) {
-            return .rejected(.activeAttemptExists(activeAttemptID: pending.id))
-        }
-        let result = claimComposerSubmitAttempt(attempt, requireActiveTabOwnership: true, awaitsExecutor: true)
+    func claimComposerSubmitForImmediatePresentation(
+        _ attempt: AgentComposerSubmitAttempt, requireActiveTabOwnership: Bool = true,
+        presentationStore: AgentComposerUIStore? = nil
+    ) -> AgentComposerSubmitClaimResult {
+        let result = claimComposerSubmitAttempt(
+            attempt, requireActiveTabOwnership: requireActiveTabOwnership, awaitsExecutor: true,
+            adoptsLocalReprompt: true
+        )
         guard case let .claimed(claim) = result else { return result }
         let submittedRepromptDraft = repromptUIStore.submittedDraftSnapshot(tabID: attempt.sourceTabID)
         ui.composer.pendingSubmissions[attempt.id] = .init(
@@ -21,13 +40,11 @@ extension AgentModeViewModel {
             repromptDraft: submittedRepromptDraft,
             originalDraft: repromptDispatchOriginals[attempt.id]
         )
+        if let presentationStore, presentationStore !== ui.composer { presentationStore.pendingSubmissions[attempt.id] = ui.composer.pendingSubmissions[attempt.id] }
         // Move recovery ownership into the pending send, rather than discarding it.
         repromptUIStore.clearSubmittedDraft(submittedRepromptDraft)
         // claim captured the exact original before this clear. Any later typing is a new draft.
-        if composerSubmitClaimIsCurrent(claim) {
-            claim.cancellation.oweDraftRestoration(attempt.rawDraftSnapshot)
-            storeDraftText(for: attempt.sourceTabID, "")
-        }
+        claim.scope.submissions.captureSubmittedDraft(claim)
         return result
     }
 
@@ -38,21 +55,51 @@ extension AgentModeViewModel {
     }
 
     func cancelPresentedComposerSubmission(id: UUID) async {
+        guard let sourceTabID = withdrawPresentedComposerSubmission(id: id, explicitCancellation: true) else { return }
+        await cancelFreshTaskRouting(tabID: sourceTabID)
+    }
+
+    /// A departing presenter relinquishes only its unpublished local submissions. An admitted
+    /// attempt and programmatic submissions do not belong to the presenter's pending rows.
+    func withdrawUnpublishedComposerSubmissionsForPresentationLoss() {
+        for id in Array(ui.composer.pendingSubmissions.keys) {
+            _ = withdrawPresentedComposerSubmission(id: id, explicitCancellation: false)
+        }
+    }
+
+    private func withdrawPresentedComposerSubmission(id: UUID, explicitCancellation: Bool) -> UUID? {
         guard let pending = ui.composer.pendingSubmissions[id],
               let session = sessions[pending.sourceTabID],
-              let attempt = session.activeComposerSubmitAttempt, attempt.id == id else { return }
-        guard let claim = composerSubmitRuntime.cleanupClaim(attempt: attempt, session: session) else { return }
-        // Withdrawal restores runtime-owned text immediately, but an entered producer retains
-        // its receipt until its finalizer. Never manufacture a run to cancel an unsent input.
-        guard claim.cancellation.withdraw(on: session) || claim.cancellation.cancelPresentedInput(on: session) else { return }
+              let attempt = session.activeComposerSubmitAttempt, attempt.id == id,
+              let claim = composerSubmitRuntime.cleanupClaim(attempt: attempt, session: session) else { return nil }
+        // Once a canonical writer is bound, navigation releases presentation only.
+        if !explicitCancellation, claim.canonicalHost != nil,
+           claim.attempt.target.route == .existingAgentSession || claim.sourceSession.isUnsentForegroundComposer
+        {
+            return nil
+        }
+        // This receipt restores the draft while an entered producer still owes its own finalizer.
+        let withdrawn = if explicitCancellation {
+            claim.cancellation.withdraw(on: session) || claim.cancellation.cancelPresentedInput(on: session)
+        } else {
+            claim.cancellation.withdrawForPresentationDeparture(on: session)
+        }
+        guard withdrawn else { return nil }
         finishWithdrawnComposerSubmission(session: session, attemptID: id)
-        await cancelFreshTaskRouting(tabID: pending.sourceTabID)
+        return pending.sourceTabID
     }
 
     /// Always finish a UI handoff even if the asynchronous execution rejects a stale claim.
     /// The restoration ledger composes rejected text above newer typing, including on inactive tabs.
-    func executePresentedComposerSubmitAttempt(text: String, claim: AgentComposerSubmitClaim) async -> UserTurnSubmissionResult {
-        let result = await executeComposerSubmitAttempt(text: text, claim: claim)
+    func executePresentedComposerSubmitAttempt(
+        text: String, claim: AgentComposerSubmitClaim, createAndActivateSessionTab: (() async -> UUID?)? = nil
+    ) async -> UserTurnSubmissionResult {
+        let result = await executeComposerSubmitAttempt(
+            text: text, claim: claim, createAndActivateSessionTab: createAndActivateSessionTab
+        )
+        if case let .blocked(message) = result {
+            claim.cancellation.restoreOwedDraftIfNeeded(message: message)
+        }
         finishPresentedComposerSubmitAttempt(claim, result: result)
         return result
     }
@@ -60,7 +107,7 @@ extension AgentModeViewModel {
     /// Idempotent cleanup also covers cancellation before the asynchronous executor starts.
     func clearRepromptSubmissionState(claimID: UUID) {
         autoWorkflowJudgments.removeValue(forKey: claimID)?.cancel()
-        cancelRepromptSpeculation(claimID: claimID)
+        repromptSpeculations.removeValue(forKey: claimID)?.cancel(runtime: modelRouterRuntime)
         repromptAudits[claimID] = nil
         repromptDispatchTexts[claimID] = nil
         repromptDispatchOriginals[claimID] = nil
@@ -77,13 +124,13 @@ extension AgentModeViewModel {
     private func restorePendingComposerRepromptMetadata(_ pending: AgentComposerPendingSubmission, message: String) {
         repromptUIStore.restoreCancelledDraft(
             pending.repromptDraft.cancelledDraft, tabID: pending.sourceTabID,
-            currentDraft: retrieveDraftText(for: pending.sourceTabID)
+            currentDraft: draftRuntime.text(for: pending.sourceTabID)
         )
         if repromptUIStore.recoveries[pending.sourceTabID] == nil {
             if let original = pending.originalDraft, pending.text != original {
                 repromptUIStore.recover(
                     tabID: pending.sourceTabID, text: pending.text, originalDraft: original,
-                    reason: message, currentDraft: retrieveDraftText(for: pending.sourceTabID), requiresDecision: true
+                    reason: message, currentDraft: draftRuntime.text(for: pending.sourceTabID), requiresDecision: true
                 )
             } else {
                 repromptUIStore.recoveries[pending.sourceTabID] = pending.repromptDraft.recovery
@@ -96,7 +143,6 @@ extension AgentModeViewModel {
         if case let .blocked(message) = result,
            sessions[claim.attempt.sourceTabID] === claim.sourceSession
         {
-            claim.cancellation.restoreOwedDraftIfNeeded(message: message)
             restorePendingComposerRepromptMetadata(pending, message: message)
         }
         if case .blocked = result { clearRepromptSubmissionState(claimID: claim.attempt.id) }

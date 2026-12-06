@@ -82,6 +82,7 @@ package enum AgentApprovalRequestID: Hashable {
 package enum AgentApprovalSessionScope: Hashable {
     case oneTime
     case editsSession
+    case toolSession
 }
 
 package struct AgentApprovalRequest: Identifiable, Hashable {
@@ -241,6 +242,10 @@ package struct AgentApprovalRequest: Identifiable, Hashable {
     }
 
     package var sessionApprovalLabel: String {
-        sessionApprovalScope == .editsSession ? "Allow edits this session" : "Always Allow"
+        switch sessionApprovalScope {
+        case .editsSession: "Allow edits this session"
+        case .toolSession: "Allow this tool for this session"
+        case .oneTime, nil: "Always Allow"
+        }
     }
 }

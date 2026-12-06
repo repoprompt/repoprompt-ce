@@ -20,13 +20,21 @@ final class AppDeepLinkRouter {
     static let shared = AppDeepLinkRouter()
 
     private let windowStatesManager: WindowStatesManager
+    private var workspaceRoutesInFlight: Set<UUID> = []
+    private let oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)?
+    private lazy var oversightConfirmation = AppOversightConfirmation(manager: windowStatesManager)
 
     private init() {
         windowStatesManager = WindowStatesManager.shared
+        oversightPreview = nil
     }
 
-    init(windowStatesManager: WindowStatesManager) {
+    init(
+        windowStatesManager: WindowStatesManager,
+        oversightPreview: (@MainActor ([AgentOversightDeepLinkOperation]) async -> Void)? = nil
+    ) {
         self.windowStatesManager = windowStatesManager
+        self.oversightPreview = oversightPreview
     }
 
     func route(url: URL) async {
@@ -39,9 +47,17 @@ final class AppDeepLinkRouter {
             await routeLegacyURL(legacyURL, preferredWindow: preferredLegacyWindow)
         case let .route(.agentSession(route)):
             await routeAgentSession(route, sourceURL: url)
+        case let .route(.agentOversight(operations)):
+            if let oversightPreview {
+                await oversightPreview(operations)
+            } else {
+                await oversightConfirmation.present(operations, showPanel: true)
+            }
         case .invalidScopedRoute:
             NSApp.activate(ignoringOtherApps: true)
-        case .unsupported:
+        case let .route(.workspace(route)):
+            await routeWorkspace(route, sourceURL: url)
+        case .invalidOversightRoute, .invalidWorkspaceRoute, .unsupported:
             return
         }
     }
@@ -55,6 +71,8 @@ final class AppDeepLinkRouter {
         switch route {
         case let .agentSession(agentRoute):
             await self.route(notificationRoute: agentRoute)
+        case .workspace, .agentOversight:
+            return
         case .legacyURL:
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -332,97 +350,214 @@ final class AppDeepLinkRouter {
         }
     }
 
+    private func routeWorkspace(_ route: WorkspaceDeepLinkRoute, sourceURL: URL) async {
+        let id = route.workspaceID
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+        guard windowStatesManager.allWindows.contains(where: { !$0.isClosing }) else {
+            windowStatesManager.pendingURLs.append(sourceURL)
+            return
+        }
+        guard workspaceRoutesInFlight.insert(id).inserted else { return }
+        defer { workspaceRoutesInFlight.remove(id) }
+
+        func isShowing(_ window: WindowState) -> Bool {
+            !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
+                && window.workspaceManager.activeWorkspaceSwitch == nil && window.workspaceManager.activeWorkspaceID == id
+        }
+        func matchingWindow() -> WindowState? {
+            guard !windowStatesManager.isLoadingWindowRestoreSnapshot else { return nil }
+            let ordered = NSApp?.orderedWindows ?? []
+            var positions: [ObjectIdentifier: Int] = [:]
+            for (index, window) in ordered.enumerated() {
+                let key = ObjectIdentifier(window.sheetParent ?? window)
+                if positions[key] == nil { positions[key] = index }
+            }
+            return Self.preferredWorkspaceWindow(windowStatesManager.allWindows) { window in
+                guard isShowing(window), !window.hasUnfinishedRestoreExecution, let native = window.nsWindow else { return nil }
+                let displaysHint = route.tabID.map { tab in
+                    window.promptManager.activeComposeTabID == tab && (
+                        route.sessionID == nil
+                            || window.agentModeViewModel.isAgentSessionDisplayed(tabID: tab, sessionID: route.sessionID)
+                    )
+                } ?? false
+                return (displaysHint ? 0 : 1, positions[ObjectIdentifier(native)] ?? Int.max, window.windowID)
+            }
+        }
+
+        await Self.routeWorkspaceTarget(resolve: { () -> WorkspaceModel? in
+            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            guard let snapshot = await store.canonicalWorkspaceSnapshot(id), snapshot.health.acceptsMutations,
+                  let workspace = try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                      documentBytes: snapshot.document.documentBytes, fileURL: snapshot.document.fileURL
+                  ), workspace.id == id, !workspace.isEphemeral, workspace.consolidatedIntoWorkspaceID == nil,
+                  !self.windowStatesManager.isTerminating, !Task.isCancelled else { return nil }
+            return workspace
+        }, matchingWindow: matchingWindow, waitForRestore: {
+            await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
+        }, open: { (workspace: WorkspaceModel) -> WindowState? in
+            guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
+                deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
+            ) else { return nil }
+            defer { opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+            await opened.workspaceManager.awaitInitialized()
+            await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
+            guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
+                  windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
+            if let existing = matchingWindow() { return existing }
+            if !isShowing(opened) {
+                if let current = opened.workspaceManager.activeWorkspace, !current.isSystemWorkspace || !current.repoPaths.isEmpty {
+                    return nil
+                }
+                guard await (opened.workspaceManager.requestWorkspaceSwitch(
+                    to: workspace, saveState: true, reason: "workspaceDeepLink", silent: true
+                )).didSwitch else { return nil }
+            }
+            return opened
+        }, show: { target in
+            guard isShowing(target), !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+            if let tabID = route.tabID {
+                _ = await target.navigateAgentDeepLinkTab(tabID, sessionID: route.sessionID, workspaceID: id, workspaceLink: true)
+            }
+            guard isShowing(target), windowStatesManager.allWindows.contains(where: { $0 === target }),
+                  !windowStatesManager.isTerminating, !Task.isCancelled else { return }
+            if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == target.windowID {
+                MCPBackgroundModeCoordinator.shared.restore()
+                return
+            }
+            if target.nsWindow?.isMiniaturized == true { target.nsWindow?.deminiaturize(nil) }
+            target.focusWindowIfPossible()
+        })
+    }
+
+    static func preferredWorkspaceWindow<Window>(
+        _ windows: [Window], rank: (Window) -> (Int, Int, Int)?
+    ) -> Window? {
+        var best: (Window, (Int, Int, Int))?
+        for window in windows {
+            guard let score = rank(window), best.map({ score < $0.1 }) ?? true else { continue }
+            best = (window, score)
+        }
+        return best?.0
+    }
+
+    static func routeWorkspaceTarget<Workspace, Window>(
+        resolve: () async -> Workspace?, matchingWindow: () -> Window?,
+        waitForRestore: () async -> Bool = { false },
+        open: (Workspace) async -> Window?, show: (Window) async -> Void
+    ) async {
+        guard let workspace = await resolve(), !Task.isCancelled else { return }
+        var existing = matchingWindow()
+        if existing == nil, await waitForRestore() {
+            existing = matchingWindow()
+        }
+        guard !Task.isCancelled else { return }
+        if let existing {
+            await show(existing)
+        } else if let opened = await open(workspace), !Task.isCancelled {
+            await show(opened)
+        }
+    }
+
     @discardableResult
     private func routeAgentSession(_ route: AgentSessionDeepLinkRoute, sourceURL: URL?) async -> AgentSessionRouteResult {
         let liveWindows = windowStatesManager.allWindows.filter { !$0.isClosing }
-        if let app = NSApp {
-            app.activate(ignoringOtherApps: true)
-        }
         guard !liveWindows.isEmpty else {
             if let sourceURL {
                 windowStatesManager.pendingURLs.append(sourceURL)
+                NSApp?.activate(ignoringOtherApps: true)
             }
             return .workspaceUnavailable
         }
-        var attemptedWindowIDs = Set<Int>()
-        var latestResult: AgentSessionRouteResult = .workspaceUnavailable
-
-        for candidate in Self.agentSessionPreferredExistingWindows(for: route, in: liveWindows) {
-            attemptedWindowIDs.insert(candidate.windowID)
-            let result = await routeAgentSession(route, on: candidate)
-            latestResult = result
-            if result == .routed || !Self.shouldTryNextAgentSessionWindow(after: result) {
-                return result
+        // Cold-launch URLs may drain as soon as a window registers.
+        for window in liveWindows where !window.isClosing && !window.workspaceManager.isInitialized {
+            guard !Task.isCancelled, !windowStatesManager.isTerminating else { return .workspaceUnavailable }
+            await window.workspaceManager.awaitInitialized()
+        }
+        await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: route.workspaceID)
+        return await Self.routeAgentSessionTarget(route, candidates: { () -> [AgentSessionCandidate<WindowState>] in
+            guard !self.windowStatesManager.isTerminating else { return [] }
+            let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }
+            let preferred = windows.first { $0.windowID == route.windowID }
+            let ordered = preferred.map { [$0] } ?? []
+            return (ordered + windows.filter { $0 !== preferred }).compactMap { window in
+                let manager = window.workspaceManager
+                let showingTarget = manager.activeWorkspaceID == route.workspaceID
+                guard manager.isInitialized, !manager.isSwitchingWorkspace, manager.activeWorkspaceSwitch == nil,
+                      !window.hasUnfinishedRestoreExecution
+                else { return showingTarget ? .unready : nil }
+                if showingTarget {
+                    guard let workspace = manager.activeWorkspace, workspace.id == route.workspaceID else { return .unready }
+                    return .showing(window, workspace)
+                }
+                guard let workspace = manager.workspace(withID: route.workspaceID) else { return nil }
+                return .canSwitch(window, localEphemeralWorkspace: workspace.isEphemeral ? workspace : nil)
             }
-        }
+        }, resolveWorkspace: {
+            let store = AppDomainRuntimeComposition.shared.runtime.workspaceStore
+            guard let snapshot = await store.canonicalWorkspaceSnapshot(route.workspaceID), snapshot.health.acceptsMutations else { return nil }
+            return try? WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: snapshot.document.documentBytes,
+                fileURL: snapshot.document.fileURL,
+                preserveUnreadableDocument: false
+            )
+        }, navigate: { window, workspace in
+            await window.routeToAgentSession(route, validatedWorkspace: workspace)
+        })
+    }
 
-        for candidate in Self.agentSessionFallbackExistingWindows(for: route, in: liveWindows)
-            where !attemptedWindowIDs.contains(candidate.windowID)
-        {
-            let result = await routeAgentSession(route, on: candidate)
-            latestResult = result
-            if result == .routed || !Self.shouldTryNextAgentSessionWindow(after: result) {
-                return result
+    enum AgentSessionCandidate<Window> {
+        case showing(Window, WorkspaceModel)
+        case canSwitch(Window, localEphemeralWorkspace: WorkspaceModel? = nil)
+        case unready
+    }
+
+    static func containsAgentDeepLinkTab(_ tabID: UUID, in workspace: WorkspaceModel) -> Bool {
+        workspace.composeTabs.contains { $0.id == tabID } || workspace.stashedTabs.contains { $0.tab.id == tabID }
+    }
+
+    static func routeAgentSessionTarget<Window>(
+        _ route: AgentSessionDeepLinkRoute,
+        candidates: () -> [AgentSessionCandidate<Window>],
+        resolveWorkspace: () async -> WorkspaceModel?,
+        navigate: (Window, WorkspaceModel) async -> AgentSessionRouteResult
+    ) async -> AgentSessionRouteResult {
+        var snapshot = candidates()
+        var readWorkspace = false
+        var workspace: WorkspaceModel?
+        while !Task.isCancelled {
+            var hasActiveCopy = false
+            var hasUnreadyCopy = false
+            var switchTarget: (window: Window, localEphemeralWorkspace: WorkspaceModel?)?
+            for candidate in snapshot {
+                switch candidate {
+                case let .showing(window, activeWorkspace):
+                    hasActiveCopy = true
+                    if activeWorkspace.composeTabsDecodeWasLossy {
+                        hasUnreadyCopy = true
+                    } else if containsAgentDeepLinkTab(route.tabID, in: activeWorkspace) {
+                        return await navigate(window, activeWorkspace)
+                    }
+                case let .canSwitch(window, localEphemeralWorkspace):
+                    if switchTarget == nil { switchTarget = (window, localEphemeralWorkspace) }
+                case .unready:
+                    hasUnreadyCopy = true
+                }
             }
+            if hasUnreadyCopy { return .workspaceUnavailable }
+            if hasActiveCopy { return .tabUnavailable }
+            guard let switchTarget else { return .workspaceUnavailable }
+            let destination = switchTarget.localEphemeralWorkspace ?? workspace
+            if switchTarget.localEphemeralWorkspace != nil || readWorkspace {
+                guard let destination, destination.id == route.workspaceID,
+                      !destination.composeTabsDecodeWasLossy else { return .workspaceUnavailable }
+                guard containsAgentDeepLinkTab(route.tabID, in: destination) else { return .tabUnavailable }
+                return await navigate(switchTarget.window, destination)
+            }
+            workspace = await resolveWorkspace()
+            readWorkspace = true
+            snapshot = candidates()
         }
-        return latestResult
-    }
-
-    private func routeAgentSession(_ route: AgentSessionDeepLinkRoute, on targetWindow: WindowState) async -> AgentSessionRouteResult {
-        if let window = targetWindow.nsWindow {
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            targetWindow.focusWindowIfPossible()
-        }
-
-        return await targetWindow.routeToAgentSession(route)
-    }
-
-    @MainActor
-    static func agentSessionPreferredExistingWindows(for route: AgentSessionDeepLinkRoute, in liveWindows: [WindowState]) -> [WindowState] {
-        var ordered: [WindowState] = []
-        var seenWindowIDs = Set<Int>()
-
-        if let windowID = route.windowID,
-           let sourceWindow = liveWindows.first(where: { $0.windowID == windowID })
-        {
-            ordered.append(sourceWindow)
-            seenWindowIDs.insert(sourceWindow.windowID)
-        }
-
-        for window in liveWindows where window.workspaceManager.activeWorkspace?.id == route.workspaceID {
-            guard !seenWindowIDs.contains(window.windowID) else { continue }
-            ordered.append(window)
-            seenWindowIDs.insert(window.windowID)
-        }
-
-        return ordered
-    }
-
-    @MainActor
-    static func agentSessionPreferredExistingWindow(for route: AgentSessionDeepLinkRoute, in liveWindows: [WindowState]) -> WindowState? {
-        agentSessionPreferredExistingWindows(for: route, in: liveWindows).first
-    }
-
-    @MainActor
-    static func agentSessionFallbackExistingWindows(for route: AgentSessionDeepLinkRoute, in liveWindows: [WindowState]) -> [WindowState] {
-        liveWindows.filter { window in
-            window.workspaceManager.workspace(withID: route.workspaceID) != nil
-        }
-    }
-
-    @MainActor
-    static func agentSessionFallbackExistingWindow(for route: AgentSessionDeepLinkRoute, in liveWindows: [WindowState]) -> WindowState? {
-        agentSessionFallbackExistingWindows(for: route, in: liveWindows).first
-    }
-
-    nonisolated static func shouldTryNextAgentSessionWindow(after result: AgentSessionRouteResult) -> Bool {
-        switch result {
-        case .workspaceUnavailable, .workspaceSwitchBlocked, .tabUnavailable:
-            true
-        case .routed, .sessionUnavailable, .sessionMismatch, .blockedByActiveDifferentSession:
-            false
-        }
+        return .workspaceUnavailable
     }
 
     nonisolated static func legacyWindowPreference(for url: URL) -> LegacyWindowPreference {

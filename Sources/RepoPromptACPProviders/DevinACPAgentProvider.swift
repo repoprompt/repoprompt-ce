@@ -172,9 +172,37 @@ package struct DevinACPAgentProvider: ACPAgentProvider {
         cleanupIntegration(artifact)
     }
 
-    package func shouldEmitStderrLine(_ line: String) -> Bool {
-        let suppressedPattern = #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+(?:INFO\s+|WARN\s+(?:message_forest:\s+MessageChain tree duplication:|windsurf_api_client::remote_config:\s+remote config revalidation failed,\s+keeping last-good value:))"#
-        return line.range(of: suppressedPattern, options: .regularExpression) == nil
+    package func shouldEmitStderrLine(_: String) -> Bool {
+        false
+    }
+
+    /// Process stderr is diagnostic output, not ACP model content. The controller retains it for
+    /// diagnostics and includes the last line when the process itself fails.
+    package func stderrLineDisposition(_: String) -> ACPStderrLineDisposition {
+        .diagnosticsOnly
+    }
+
+    package static let emptyResponseUserMessage =
+        "Devin ended this turn without a response. The session is still open; send a message to continue."
+
+    /// Devin's `EmptyResponse` agent error (`-32021`, `cognition.ai/errorKind = empty_response`,
+    /// `cognition.ai/retryable = true`) ends only the turn; its ACP process and session stay usable.
+    /// Other Devin error kinds keep the ordinary failure until their session state is verified.
+    package func sessionPreservingPromptFailure(forResponseError error: [String: Any]) -> ACPSessionPreservingPromptFailure? {
+        guard error["code"] as? Int == -32021,
+              let data = error["data"] as? [String: Any],
+              Self.isRetryableEmptyResponse(errorData: data)
+        else { return nil }
+        return ACPSessionPreservingPromptFailure(userMessage: Self.emptyResponseUserMessage)
+    }
+
+    private static func isRetryableEmptyResponse(errorData data: [String: Any]) -> Bool {
+        guard data["cognition.ai/errorKind"] as? String == "empty_response",
+              // A JSON boolean only: Foundation also bridges the number `1` to `true`.
+              let retryable = data["cognition.ai/retryable"] as? NSNumber,
+              CFGetTypeID(retryable) == CFBooleanGetTypeID()
+        else { return false }
+        return retryable.boolValue
     }
 
     package func normalizeError(_ error: Error) -> Error {

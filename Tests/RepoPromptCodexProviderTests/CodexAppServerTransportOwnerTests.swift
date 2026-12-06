@@ -76,6 +76,55 @@ final class CodexAppServerTransportOwnerTests: XCTestCase {
         }
     }
 
+    func testPIDRegistrationRetainsOriginatingRegistrarAcrossSuspendedReplacement() async {
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let entered = AsyncStream<Void>.makeStream()
+        let released = AsyncStream<Void>.makeStream()
+        defer {
+            entered.continuation.finish()
+            released.continuation.finish()
+        }
+        let client = CodexAppServerClient(
+            launchHost: FixtureCodexLaunchHost(root: FileManager.default.temporaryDirectory, executable: URL(fileURLWithPath: "/unused")),
+            expectedAgentPIDRegistrar: .init(
+                register: { _, _, _ in XCTFail("Owned registration must not use the legacy registrar") },
+                clear: { _, _, _ in XCTFail("Owned cleanup must not use the legacy registrar") }
+            )
+        )
+        await client.debugInstallTestTransport()
+        let runID = UUID()
+        let original = CodexAppServerClient.ExpectedAgentPIDRegistration(
+            clientName: "fixture", runID: runID,
+            registrar: .init(register: { _, _, _ in
+                events.withLock { $0.append("old.register") }
+                entered.continuation.yield(())
+                for await _ in released.stream {
+                    break
+                }
+            }, clear: { _, _, _ in events.withLock { $0.append("old.clear") } })
+        )
+        let successor = CodexAppServerClient.ExpectedAgentPIDRegistration(
+            clientName: "fixture", runID: runID,
+            registrar: .init(
+                register: { _, _, _ in events.withLock { $0.append("new.register") } },
+                clear: { _, _, _ in events.withLock { $0.append("new.clear") } }
+            )
+        )
+        let install = Task { await client.setExpectedAgentPIDRegistration(original) }
+        var entry = entered.stream.makeAsyncIterator()
+        _ = await entry.next()
+        await client.setExpectedAgentPIDRegistration(successor)
+        released.continuation.yield(())
+        await install.value
+        let activePID = await client.activeExpectedAgentPID(for: runID)
+        XCTAssertEqual(activePID, pid_t.max, "Late original registration must not erase the successor with the same PID and run")
+        XCTAssertEqual(events.withLock { $0 }, ["old.register", "old.clear", "new.register", "old.clear"])
+        await client.stop()
+        XCTAssertEqual(events.withLock { $0 }, ["old.register", "old.clear", "new.register", "old.clear", "new.clear"])
+        await client.clearExpectedAgentPIDRegistration()
+        XCTAssertEqual(events.withLock { $0.count(where: { $0 == "new.clear" }) }, 1)
+    }
+
     func testPhysicalLaunchKeepsCapturedRuntimeAndTwoConfigurationEvaluationPoints() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -213,8 +262,30 @@ final class CodexAppServerTransportOwnerTests: XCTestCase {
         await client.debugIngestStdoutChunk(incoming, generation: firstGeneration)
         let duplicate = await requests.next()
         XCTAssertEqual(duplicate?.receipt, first.receipt, "Replay in one generation retains identity")
-        try await client.respondToServerRequest(receipt: first.receipt, result: ["accepted": true])
+        try await client.respondToServerRequest(receipt: first.receipt, result: ["accepted": true], respectingCancellation: true)
         XCTAssertEqual(frames.withLock { $0.count }, 1)
+
+        let ready = AsyncStream<Void>.makeStream()
+        let release = AsyncStream<Void>.makeStream()
+        defer { ready.continuation.finish() }
+        let response = Task {
+            ready.continuation.yield(())
+            var resumed = release.stream.makeAsyncIterator()
+            _ = await resumed.next()
+            try await client.respondToServerRequest(receipt: first.receipt, result: ["accepted": true], respectingCancellation: true)
+        }
+        var waiting = ready.stream.makeAsyncIterator()
+        _ = await waiting.next()
+        response.cancel()
+        release.continuation.finish()
+        do {
+            try await response.value
+            XCTFail("A cancelled response must be refused before writing")
+            await client.stop()
+            return
+        } catch is CancellationError {
+            XCTAssertEqual(frames.withLock { $0.count }, 1)
+        }
         await client.stop()
         await assertResponseRefused(client, receipt: first.receipt, reason: .transportUnavailable)
 

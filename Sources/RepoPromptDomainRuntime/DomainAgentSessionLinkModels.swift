@@ -253,6 +253,9 @@ package struct DomainAgentSessionLaneBoard: Hashable, Sendable {
         case agentError = "agent_error"
         case resumeTimedOut = "resume_timed_out"
         case resumeHistoryTooLarge = "resume_history_too_large"
+        case contextExhausted = "context_exhausted"
+        case requestTooLarge = "request_too_large"
+        case outputLimitReached = "output_limit_reached"
         case cancelled
     }
 
@@ -991,6 +994,8 @@ package enum DomainAgentSessionLinkDeliveryState: String, CaseIterable, Hashable
     case runStartFailed = "run_start_failed"
     /// A managed `steer` the provider confirmed it accepted into the target's active turn.
     case steered
+    /// The ACP prompt was written to the provider transport. Its turn outcome is still pending.
+    case providerPromptWritten = "provider_prompt_written"
     /// A managed `steer` accepted into the target's interrupt-steering queue. The provider receives
     /// it at the next safe interruption point of the active turn.
     case queuedInterrupt = "queued_interrupt"
