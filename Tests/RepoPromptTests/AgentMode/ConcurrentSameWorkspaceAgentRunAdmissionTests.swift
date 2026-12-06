@@ -2,6 +2,7 @@ import MCP
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptRemoteProtocol
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -1088,6 +1089,66 @@ import XCTest
                 workspaceID: workspaceID,
                 sessionID: sessionID
             ))
+        }
+
+        func testRemoteFollowUpUsesLiveOwnerWhenEarlierWindowRefusesWorkspace() async throws {
+            let fixture = try await DurableAgentAdmissionFixture.make()
+            trackCleanup { await fixture.cleanup() }
+            let replica = fixture.window
+            let liveWindow = try await fixture.makePeerWindow()
+            let recorder = AdmissionProviderRecorder(expectedCount: 1, blockProviders: false)
+            _ = try await makeAgentRunStartService(window: liveWindow, recorder: recorder).execute(args: [
+                "op": .string("start"),
+                "message": .string("Make a saved chat with a live writer"),
+                "detach": .bool(true),
+                "timeout": .int(0)
+            ])
+            let observations = await recorder.observations()
+            let observation = try XCTUnwrap(observations.first)
+            let liveAgentMode = liveWindow.agentModeViewModel
+            let session = try XCTUnwrap(liveAgentMode.sessions[observation.tabID])
+            let canonicalSnapshot = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspaceID)
+            let canonical = try XCTUnwrap(canonicalSnapshot)
+            var replicaWorkspace = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
+            replicaWorkspace.activeComposeTabID = observation.tabID
+            let replicaIndex = try XCTUnwrap(replica.workspaceManager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+            replica.workspaceManager.workspaces[replicaIndex] = replicaWorkspace
+
+            let replicaAgentMode = replica.agentModeViewModel
+            await replicaAgentMode.handleWorkspaceSwitch(replicaWorkspace)
+            XCTAssertNotNil(replicaAgentMode.refusedWorkspaceActivationOwner)
+            XCTAssertNil(replicaAgentMode.sessions[observation.tabID])
+            let readableSession = try await replicaAgentMode.mcpResolveSessionID(
+                reference: observation.sessionID.uuidString,
+                workspace: replicaWorkspace
+            )
+            XCTAssertEqual(readableSession, observation.sessionID)
+
+            var resolvedOnLiveOwner = false
+            liveAgentMode.test_setAfterExplicitTabSessionReady { resolvedOnLiveOwner = true }
+            defer { liveAgentMode.test_setAfterExplicitTabSessionReady(nil) }
+            let itemCount = session.items.count
+            let authorizationFailure = "Pairing revoked before dispatch"
+            let service = WindowRemoteAgentControlService(windowStatesManager: WindowStatesManager.shared)
+            do {
+                _ = try await service.execute(.init(
+                    operation: .followUp,
+                    workspaceID: fixture.workspaceID.uuidString,
+                    sessionID: observation.sessionID,
+                    message: "Continue the existing chat"
+                ), authorizeDispatch: {
+                    if resolvedOnLiveOwner {
+                        throw RemoteAgentControlServiceError.commandRejected(authorizationFailure)
+                    }
+                })
+                XCTFail("The command must revalidate pairing after it resolves the live owner.")
+            } catch let RemoteAgentControlServiceError.commandRejected(message) {
+                XCTAssertEqual(message, authorizationFailure)
+            }
+
+            XCTAssertTrue(resolvedOnLiveOwner)
+            XCTAssertEqual(session.items.count, itemCount)
+            XCTAssertNil(replicaAgentMode.sessions[observation.tabID])
         }
 
         func testSecondWindowCannotStartPublishedProvisionalSessionBeforeAcceptance() async throws {
