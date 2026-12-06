@@ -1035,7 +1035,12 @@ extension OracleViewModel {
         guard let currentSessionID else { return }
         let pinnedSessions = Set(pinnedSessionRefCounts.keys)
         let recentSessions = Set(recentDisplayedSessionIDs.prefix(recentDisplayedSessionLimit))
-        let protectedSessions = Set([currentSessionID]).union(streamingSessions).union(pinnedSessions).union(recentSessions)
+        let finalizingSessions = Set(finalizingAIResponses.compactMap { sessionIDByMessageId[$0] })
+        let protectedSessions = Set([currentSessionID])
+            .union(streamingSessions)
+            .union(pinnedSessions)
+            .union(recentSessions)
+            .union(finalizingSessions)
 
         for idx in sessions.indices {
             guard !protectedSessions.contains(sessions[idx].id) else { continue }
