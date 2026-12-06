@@ -903,6 +903,24 @@ package actor DomainAgentSessionLinkAuthority {
         return nil
     }
 
+    /// Presentation-only sample of this exact target's stored Manage grants. The existing
+    /// commit fences keep revocation and source consent live across the actor hop.
+    package func inboundManagePresentationProofs(
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> [DomainAgentSessionLinkCommitAuthorization] {
+        guard !isDraining, !isShutDown,
+              let target = targets[targetEndpoint.sessionID], target.endpoint == targetEndpoint else { return [] }
+        return target.inboundLinkIDs.compactMap { id in
+            guard let grant = links[id]?.grant, grant.target == targetEndpoint,
+                  grant.capabilities.contains(.manage),
+                  case let .success(lease) = authorize(
+                      operation: .monitorRespond, observerEndpoint: grant.observer,
+                      targetSessionID: targetEndpoint.sessionID
+                  ), lease.linkID == grant.id, lease.linkGeneration == grant.generation else { return nil }
+            return commitAuthorization(for: lease)
+        }
+    }
+
     package func hasActiveLink(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if hasActiveOutboundLink(observerEndpoint: endpoint) { return true }
         guard let target = targets[endpoint.sessionID], target.endpoint == endpoint else { return false }

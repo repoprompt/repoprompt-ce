@@ -150,24 +150,32 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
             // Route to agent mode UI.
             let target = try await dependencies.resolveAgentModeTabID(args, connectionID, .askUser)
             let tabID = target.tabID
-            // For non-MCP-controlled sessions, surface the tab so the user can
-            // see and answer the question. MCP-controlled runs handle interactions
-            // programmatically via `respond`, so pulling focus would be disruptive.
-            if !targetWindow.agentModeViewModel.isMCPControlled(tabID: tabID),
-               !Self.prefersNotificationOverActivation(
-                   isAppActive: NSApp?.isActive == true,
-                   preferences: GlobalSettingsStore.shared.notificationPreferences()
-               )
-            {
-                _ = await targetWindow.revealPendingInteraction(
-                    tabID: tabID,
-                    surface: .agentQuestion
-                )
-            }
             response = try await withAgentQuestionPresentation(
                 requestID: DomainInteractionPresentationContext.requestID
             ) {
-                try await targetWindow.agentModeViewModel.askUserInteraction(
+                try await revealAgentQuestionIfNeeded(
+                    shouldRevealLocally: {
+                        guard !targetWindow.isClosing else { return false }
+                        if let identity = target.identity, let sessionID = identity.sessionID {
+                            guard targetWindow.agentModeViewModel.agentSessionLinkModelIdentity(
+                                workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID
+                            ) == identity else { return false }
+                        }
+                        return !targetWindow.agentModeViewModel.isMCPControlled(tabID: tabID)
+                            && !Self.prefersNotificationOverActivation(
+                                isAppActive: NSApp?.isActive == true,
+                                preferences: GlobalSettingsStore.shared.notificationPreferences()
+                            )
+                    },
+                    hasIncomingManager: {
+                        guard let endpoint = target.identity?.monitorEndpoint(windowID: targetWindow.windowID) else { return false }
+                        return await AgentSessionLinkRuntimeBridge.shared.hasIncomingManagerForQuestion(targetEndpoint: endpoint)
+                    },
+                    reveal: {
+                        _ = await targetWindow.revealPendingInteraction(tabID: tabID, surface: .agentQuestion)
+                    }
+                )
+                return try await targetWindow.agentModeViewModel.askUserInteraction(
                     target: target,
                     interaction: parsed.interaction
                 )
@@ -206,6 +214,20 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
         case .unknown:
             throw MCPError.invalidParams("ask_user is only available during Context Builder or agent mode runs")
         }
+    }
+
+    /// An MCP controller or live inbound manager can answer questions without activating the UI.
+    /// Only the reveal is optional; the pending interaction and its response remain independent.
+    static func revealAgentQuestionIfNeeded(
+        shouldRevealLocally: () -> Bool,
+        hasIncomingManager: () async -> Bool,
+        reveal: () async -> Void
+    ) async throws {
+        guard shouldRevealLocally() else { return }
+        let managed = await hasIncomingManager()
+        try Task.checkCancellation()
+        guard !managed, shouldRevealLocally() else { return }
+        await reveal()
     }
 
     /// Own the exact Agent question invocation, including its preparation awaits. Cancellation
