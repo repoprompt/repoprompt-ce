@@ -604,7 +604,7 @@ package extension ToolOutputFormatter {
     static func formatAgentManage(
         args: [String: Value],
         value: Value,
-        devinCatalog: DevinModelCatalog?,
+        devinCatalog: () -> DevinModelCatalog?,
         codexCatalogRecords: () -> [CodexDynamicModelRecord]
     ) -> [MCP.Tool.Content] {
         guard let object = value.objectValue else {
@@ -740,7 +740,7 @@ package extension ToolOutputFormatter {
                     let afterColon = modelID.contains(":") ? String(modelID[modelID.index(after: modelID.firstIndex(of: ":")!)...]) : modelID
                     let agentPrefix = modelID.contains(":") ? String(modelID[...modelID.firstIndex(of: ":")!]) : ""
                     // Devin effort IDs are grouped by their catalog family, not by suffix parsing.
-                    let devinEntry = agentPrefix == "devin:" ? devinCatalog?.entry(matching: afterColon) : nil
+                    let devinEntry = agentPrefix == "devin:" ? devinCatalog()?.entry(matching: afterColon) : nil
                     let groupingEffort = devinEntry.map { $0.thinking?.choiceRaw }
                         ?? agentListGroupingEffort(
                             modelID: afterColon,

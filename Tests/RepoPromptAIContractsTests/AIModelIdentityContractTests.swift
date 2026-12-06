@@ -56,6 +56,20 @@ final class AIModelIdentityContractTests: XCTestCase {
         XCTAssertEqual([a: "nested"][b], "nested")
     }
 
+    func testReadableOracleModelUsesExactAliasesAndTierSelection() {
+        let executionID = "gpt-6-astra"
+        let tier = "openai_tier__priority__ gpt-6-astra-pro-high"
+        let nested = "openai_tier__flex__" + tier
+        XCTAssertEqual(AIModel.readableModelID(selectedID: tier, executionID: executionID), tier)
+        XCTAssertEqual(AIModel.readableModelID(selectedID: nested, executionID: executionID), nested)
+        XCTAssertEqual(
+            AIModel.readableModelID(selectedID: nested, executionID: executionID, preservesServiceTierVariants: true),
+            executionID
+        )
+        XCTAssertEqual(AIModel.readableModelID(selectedID: "GPT-6-ASTRA-PRO", executionID: executionID), executionID)
+        XCTAssertEqual(AIModel.readableModelID(selectedID: tier, executionID: "another"), "another")
+    }
+
     func testProviderVocabularyRetainsSynthesizedCodableGoldenEncodings() throws {
         let rows: [(AIProviderType, String)] = [
             (.anthropic, "anthropic"), (.openAI, "openAI"), (.ollama, "ollama"),

@@ -888,15 +888,20 @@ public enum AIModel: Equatable, Hashable {
 
     /// Preserves the user-selected reasoning-mode alias (such as `gpt-6-astra-pro*`) when the
     /// resolved execution model is its underlying base model (`gpt-6-astra`).
-    public static func readableModelID(selectedID: String, executionID: String?) -> String {
+    public static func readableModelID(
+        selectedID: String, executionID: String?, preservesServiceTierVariants: Bool = false
+    ) -> String {
         var normalized = selectedID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var unwrappedTier = false
         while normalized.hasPrefix(openAITierPrefix) {
+            if preservesServiceTierVariants, unwrappedTier { return executionID ?? selectedID }
             let rest = String(normalized.dropFirst(openAITierPrefix.count))
             let parts = rest.components(separatedBy: "__")
             guard parts.count >= 2 else { break }
-            normalized = parts.dropFirst().joined(separator: "__")
+            unwrappedTier = true
+            normalized = parts.dropFirst().joined(separator: "__").trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        guard openAIReasoningModeAliases.contains(normalized.lowercased()),
+        guard openAIReasoningModeAliases.contains(normalized),
               executionID == nil || executionID == "gpt-6-astra"
         else { return executionID ?? selectedID }
         return selectedID

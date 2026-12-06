@@ -1035,8 +1035,15 @@ package extension ToolOutputFormatter {
         return blocks
     }
 
-    static func formatOracleChatLog(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
-        if value.objectValue?["oracle_turn_id"] != nil, let group = formatOracleGroup(value: value, heading: "## Oracle Chat Log \(statusIcon(success: true))") { return [.text(text: group, annotations: nil, _meta: nil)] }
+    static func formatOracleChatLog(
+        args: [String: Value], value: Value, emitResources: Bool,
+        oracleModelID: (String, String?) -> String = defaultOracleModelID
+    ) -> [MCP.Tool.Content] {
+        if value.objectValue?["oracle_turn_id"] != nil,
+           let group = formatOracleGroup(value: value, heading: "## Oracle Chat Log \(statusIcon(success: true))", oracleModelID: oracleModelID)
+        {
+            return [.text(text: group, annotations: nil, _meta: nil)]
+        }
         _ = emitResources
         guard case let .object(obj) = value, let arr = obj["messages"]?.arrayValue else {
             return formatGeneric(value: value)
@@ -1334,7 +1341,10 @@ package extension ToolOutputFormatter {
         return formatGeneric(value: value)
     }
 
-    static func formatChatSend(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+    static func formatChatSend(
+        args: [String: Value], value: Value, emitResources: Bool,
+        oracleModelID: (String, String?) -> String = defaultOracleModelID
+    ) -> [MCP.Tool.Content] {
         if value.objectValue?["code"]?.stringValue?.hasPrefix("oracle_background_") == true { return formatGeneric(value: value) }
         var shortId: String? = args["chat_id"]?.stringValue
         var mode = args["mode"]?.stringValue
@@ -1372,7 +1382,7 @@ package extension ToolOutputFormatter {
             break
         }
 
-        let text = formatOracleGroup(value: value, heading: "## Chat Send ✅")
+        let text = formatOracleGroup(value: value, heading: "## Chat Send ✅", oracleModelID: oracleModelID)
             ?? chatSend(chatId: shortId, mode: mode, response: response, diffs: diffs)
         var blocks: [MCP.Tool.Content] = [.text(text)]
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {
@@ -1423,7 +1433,10 @@ package extension ToolOutputFormatter {
         return lines.joined(separator: "\n")
     }
 
-    static func formatAskOracle(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+    static func formatAskOracle(
+        args: [String: Value], value: Value, emitResources: Bool,
+        oracleModelID: (String, String?) -> String = defaultOracleModelID
+    ) -> [MCP.Tool.Content] {
         if let object = value.objectValue, object["oracle_results"] == nil,
            object["oracle_turn_id"] != nil || object["code"]?.stringValue?.hasPrefix("oracle_background_") == true
         {
@@ -1462,7 +1475,7 @@ package extension ToolOutputFormatter {
             break
         }
 
-        let text = formatOracleGroup(value: value, heading: "## Ask Oracle ✅")
+        let text = formatOracleGroup(value: value, heading: "## Ask Oracle ✅", oracleModelID: oracleModelID)
             ?? askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
         var blocks: [MCP.Tool.Content] = [.text(text)]
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {

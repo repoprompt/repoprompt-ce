@@ -21,6 +21,10 @@ package extension Value {
 }
 
 package enum ToolOutputFormatter {
+    package static let defaultOracleModelID: @Sendable (String, String?) -> String = {
+        AIModel.readableModelID(selectedID: $0, executionID: $1)
+    }
+
     package static func statusIcon(success: Bool?, warning: Bool = false) -> String {
         if let success {
             return success ? "✅" : (warning ? "⚠️" : "❌")
@@ -879,8 +883,9 @@ package extension ToolOutputFormatter {
         args: [String: Value],
         result: Value,
         emitResources: Bool,
-        devinCatalog: DevinModelCatalog?,
-        codexCatalogRecords: () -> [CodexDynamicModelRecord]
+        devinCatalog: () -> DevinModelCatalog?,
+        codexCatalogRecords: () -> [CodexDynamicModelRecord],
+        oracleModelID: (String, String?) -> String = defaultOracleModelID
     ) -> [MCP.Tool.Content] {
         // Raw JSON mode: bypass all markdown/text formatting.
         if wantsRawJSON(args: args) {
@@ -908,9 +913,9 @@ package extension ToolOutputFormatter {
         case "apply_edits":
             return formatApplyEdits(value: result, emitResources: emitResources)
         case "ask_oracle":
-            return formatAskOracle(args: args, value: result, emitResources: emitResources)
+            return formatAskOracle(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
         case "oracle_send":
-            return formatChatSend(args: args, value: result, emitResources: emitResources)
+            return formatChatSend(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
         case "oracle_utils":
             let op = args["op"]?.stringValue?.lowercased() ?? "models"
             if op == "models" {
@@ -922,12 +927,12 @@ package extension ToolOutputFormatter {
                    result.objectValue?["chat_id"]?.stringValue != nil,
                    result.objectValue?["action"] == nil
                 {
-                    return formatOracleChatLog(args: args, value: result, emitResources: emitResources)
+                    return formatOracleChatLog(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
                 }
                 return formatChatLog(value: result, emitResources: emitResources)
             }
         case "oracle_chat_log":
-            return formatOracleChatLog(args: args, value: result, emitResources: emitResources)
+            return formatOracleChatLog(args: args, value: result, emitResources: emitResources, oracleModelID: oracleModelID)
         case "file_search":
             return formatSearch(value: result)
         case "get_file_tree":
@@ -947,7 +952,7 @@ package extension ToolOutputFormatter {
         case "manage_worktree":
             return formatManageWorktree(args: args, value: result)
         case "context_builder":
-            return formatDiscoverContext(value: result)
+            return formatDiscoverContext(value: result, oracleModelID: oracleModelID)
         case "app_settings":
             return formatAppSettings(args: args, value: result)
         case "agent_explore":

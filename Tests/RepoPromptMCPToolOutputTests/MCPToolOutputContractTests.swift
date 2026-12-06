@@ -5,6 +5,28 @@ import RepoPromptMCPToolOutput
 import XCTest
 
 final class MCPToolOutputContractTests: XCTestCase {
+    func testUnrelatedToolResultsDoNotLoadModelCatalogs() {
+        let result: Value = .object(["text": .string("ok")])
+        let cases: [(String, [String: Value])] = [
+            ("read_file", [:]),
+            ("agent_manage", ["op": .string("list_agents"), "_rawJSON": .bool(true)])
+        ]
+        for (tool, args) in cases {
+            let blocks = ToolOutputFormatter.buildContentBlocks(
+                toolName: tool, args: args, result: result, emitResources: false,
+                devinCatalog: {
+                    XCTFail("Unexpected Devin catalog lookup")
+                    return nil
+                },
+                codexCatalogRecords: {
+                    XCTFail("Unexpected Codex catalog lookup")
+                    return []
+                }
+            )
+            XCTAssertFalse(blocks.isEmpty)
+        }
+    }
+
     func testSessionAdminInventoryFormatterRendersBoundedSummaryAndJSON() {
         let payload: Value = .object([
             "result": .string("ok"),

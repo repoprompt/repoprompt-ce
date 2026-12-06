@@ -563,7 +563,9 @@ package extension ToolOutputFormatter {
         return formatGeneric(value: value)
     }
 
-    static func formatDiscoverContext(value: Value) -> [MCP.Tool.Content] {
+    static func formatDiscoverContext(
+        value: Value, oracleModelID: (String, String?) -> String = defaultOracleModelID
+    ) -> [MCP.Tool.Content] {
         if case let .object(obj) = value {
             var out: [String] = []
             if let statusStr = obj["status"]?.stringValue {
@@ -604,11 +606,11 @@ package extension ToolOutputFormatter {
                     "## Generated Response"
                 }
                 let separator = blocks.isEmpty ? "" : "\n\n---\n\n"
-                if let groupBlock = formatOracleGroup(value: planObj, heading: heading) {
+                if let groupBlock = formatOracleGroup(value: planObj, heading: heading, oracleModelID: oracleModelID) {
                     blocks.append(.text(separator + groupBlock))
                 } else {
                     blocks.append(.text("\(separator)\(heading)\n"))
-                    let planBlocks = formatChatSend(args: [:], value: planObj, emitResources: false)
+                    let planBlocks = formatChatSend(args: [:], value: planObj, emitResources: false, oracleModelID: oracleModelID)
                     blocks.append(contentsOf: planBlocks)
                 }
             }
@@ -616,11 +618,11 @@ package extension ToolOutputFormatter {
             // If review was generated, format it using oracle_send formatter
             if let reviewObj = obj["review"], case .object = reviewObj {
                 let separator = blocks.isEmpty ? "" : "\n\n---\n\n"
-                if let groupBlock = formatOracleGroup(value: reviewObj, heading: "## Code Review") {
+                if let groupBlock = formatOracleGroup(value: reviewObj, heading: "## Code Review", oracleModelID: oracleModelID) {
                     blocks.append(.text(separator + groupBlock))
                 } else {
                     blocks.append(.text("\(separator)## Code Review\n"))
-                    let reviewBlocks = formatChatSend(args: [:], value: reviewObj, emitResources: false)
+                    let reviewBlocks = formatChatSend(args: [:], value: reviewObj, emitResources: false, oracleModelID: oracleModelID)
                     blocks.append(contentsOf: reviewBlocks)
                 }
             }
@@ -648,7 +650,7 @@ package extension ToolOutputFormatter {
 
     static func formatOracleGroup(
         value: Value,
-        heading: String
+        heading: String, oracleModelID: (String, String?) -> String
     ) -> String? {
         guard let dto = value.decode(ToolResultDTOs.ChatSendDTO.self),
               let count = dto.oracleCount,
@@ -685,7 +687,7 @@ package extension ToolOutputFormatter {
                 laneIndex: lane.laneIndex,
                 chatID: lane.chatID,
                 providerID: lane.executionProfile?.providerID ?? lane.providerID,
-                modelID: AIModel.readableModelID(selectedID: lane.modelID, executionID: lane.executionProfile?.modelID),
+                modelID: oracleModelID(lane.modelID, lane.executionProfile?.modelID),
                 effectiveReasoningEffort: lane.executionProfile?.effectiveReasoningEffort,
                 status: status,
                 response: lane.response,

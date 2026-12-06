@@ -1143,8 +1143,14 @@ extension AIModel {
         }
     }
 
-    /// Keep mode-bearing selections distinguishable when their execution profile
-    /// uses the shared API model ID. A different runtime model remains authoritative.
+    static func readableOracleModelID(selectedID: String, executionID: String?) -> String {
+        readableModelID(
+            selectedID: selectedID,
+            executionID: executionID,
+            preservesServiceTierVariants: UserDefaults.standard.bool(forKey: "openAIShowServiceTierVariants")
+        )
+    }
+
     /// Mode and effort are independent. Legacy Pro model IDs retain their own API behavior.
     var openAIReasoningMode: String? {
         switch openAIServiceTierBase {

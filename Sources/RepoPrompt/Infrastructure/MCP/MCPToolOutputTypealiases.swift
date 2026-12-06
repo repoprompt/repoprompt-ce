@@ -1,5 +1,6 @@
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAIContracts
 import RepoPromptMCPToolOutput
 
 typealias AgentOracleExport = RepoPromptMCPToolOutput.AgentOracleExport
@@ -26,8 +27,9 @@ extension ToolOutputFormatter {
             args: args,
             result: result,
             emitResources: emitResources,
-            devinCatalog: DevinModelCatalog.current,
-            codexCatalogRecords: { CodexDynamicModelStore.load() }
+            devinCatalog: { DevinModelCatalog.current },
+            codexCatalogRecords: { CodexDynamicModelStore.load() },
+            oracleModelID: AIModel.readableOracleModelID
         )
     }
 
@@ -35,7 +37,7 @@ extension ToolOutputFormatter {
         formatAgentManage(
             args: args,
             value: value,
-            devinCatalog: DevinModelCatalog.current,
+            devinCatalog: { DevinModelCatalog.current },
             codexCatalogRecords: { CodexDynamicModelStore.load() }
         )
     }
