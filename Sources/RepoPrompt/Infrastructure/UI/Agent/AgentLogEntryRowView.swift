@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Style variants for log entry rows

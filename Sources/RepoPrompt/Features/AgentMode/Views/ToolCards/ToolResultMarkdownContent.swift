@@ -1,6 +1,7 @@
 import CoreFoundation
 import Foundation
 import MCP
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct ToolMarkdownExpandedContent: View {

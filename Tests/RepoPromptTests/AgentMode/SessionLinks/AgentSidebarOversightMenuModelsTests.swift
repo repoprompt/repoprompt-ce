@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
