@@ -66,6 +66,10 @@ final class AgentSessionPresentationRuntime {
         return transcriptChanges.filter { $0 == nil || $0 == identity }.map { _ in () }.eraseToAnyPublisher()
     }
 
+    func transcriptSnapshotChanged(_ session: AgentTabSession) {
+        transcriptChanges.send(ObjectIdentifier(session))
+    }
+
     func hasPresenter(for session: AgentTabSession) -> Bool {
         sink(for: session) != nil
     }
@@ -212,7 +216,7 @@ final class AgentSessionPresentationRuntime {
 
     func assistantDeltaApplied(_ session: AgentTabSession, sourceItemsRevision: Int, flushGeneration: UInt64) {
         sink(for: session)?.assistantDelta?(session, sourceItemsRevision, flushGeneration)
-        transcriptChanges.send(ObjectIdentifier(session))
+        transcriptSnapshotChanged(session)
     }
 
     func mcpControlChanged(_ session: AgentTabSession, controlled: Bool) {
@@ -259,7 +263,7 @@ final class AgentSessionPresentationRuntime {
     func runStateChanged(_ session: AgentTabSession) {
         if let sink = sink(for: session) {
             sink.runState?(session)
-            transcriptChanges.send(ObjectIdentifier(session))
+            transcriptSnapshotChanged(session)
         } else {
             refreshDetachedState()
         }
@@ -276,7 +280,7 @@ final class AgentSessionPresentationRuntime {
     func bindingChanged(_ session: AgentTabSession) {
         if let sink = sink(for: session) {
             sink.binding?(session)
-            transcriptChanges.send(ObjectIdentifier(session))
+            transcriptSnapshotChanged(session)
         } else {
             refreshDetachedState()
         }
@@ -289,7 +293,7 @@ final class AgentSessionPresentationRuntime {
 
     func derivedTranscriptChanged(_ session: AgentTabSession) {
         sink(for: session)?.derivedTranscript?(session)
-        transcriptChanges.send(ObjectIdentifier(session))
+        transcriptSnapshotChanged(session)
     }
 
     static func applyRunActivity(to session: AgentTabSession, isActive: Bool) {
@@ -308,7 +312,7 @@ final class AgentSessionPresentationRuntime {
 
     func requestUIRefresh(for session: AgentTabSession, urgent: Bool = false, scope: AgentSessionPresentationRefreshScope = .full) {
         sink(for: session)?.refresh(session, urgent, scope)
-        transcriptChanges.send(ObjectIdentifier(session))
+        transcriptSnapshotChanged(session)
     }
 
     func makeRunHooks() -> AgentModeRunService.RunPresentationHooks {

@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import RepoPromptAIContracts
 import RepoPromptCodeMapCore
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore

@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import SwiftUI

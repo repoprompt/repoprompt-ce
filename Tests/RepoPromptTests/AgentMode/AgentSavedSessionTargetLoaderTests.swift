@@ -10,47 +10,6 @@ import RepoPromptShared
 import RepoPromptWorkspaceContext
 import XCTest
 
-private actor SavedHostCatalogConnection: MCPServerConnection {
-    nonisolated var isFilesystemBacked: Bool {
-        false
-    }
-
-    nonisolated var connectionFolderURL: URL? {
-        nil
-    }
-
-    nonisolated var capabilityToken: String? {
-        nil
-    }
-
-    func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-    func stop() async {}
-    func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-    func notifyToolListChanged() async {}
-    func connectionState() -> ConnectionStateSnapshot {
-        .ready
-    }
-
-    func isViableForRetention() -> Bool {
-        true
-    }
-
-    func secondsSinceLastActivity() async -> TimeInterval {
-        0
-    }
-
-    func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-        nil
-    }
-
-    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-        nil
-    }
-
-    func terminate(reason _: TerminationReason, message _: String?) async {}
-    func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
-}
-
 private actor SavedHostListenerProbe {
     private(set) var startCount = 0
     func start() {
@@ -333,7 +292,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
             if !baseline.isRunning { await manager.stop() }
             await manager.setEnabled(baseline.isEnabled)
         }
-        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: SavedHostCatalogConnection())
+        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: TestMCPServerConnection())
         let connection = await manager.debugDirectAdmissionStateForTesting(connectionID: connectionID)
         let links = try XCTUnwrap(host.scope.linkExecution)
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))

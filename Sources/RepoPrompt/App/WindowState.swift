@@ -639,6 +639,18 @@ class WindowState: ObservableObject {
         workspaceManager.isUnusedAutomaticChat = { [weak oracleViewModel] id in
             oracleViewModel?.isUnusedImplicitDefaultChat(id) == true
         }
+        contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
+            guard let self,
+                  WindowStatesManager.shared.allWindows.contains(where: { $0.windowID == self.windowID })
+            else { return false }
+            return await revealPendingInteraction(tabID: tabID, surface: .contextualQuestion)
+        }
+        promptManager.resolveClosedTabMCPContextPurge = { [weak self] in
+            guard let self, WindowStatesManager.shared.hasWindow(id: windowID) else { return nil }
+            return { [window = self] tabID in
+                window.mcpServer.purgeClosedTabContext(route: window.mcpServer.routeResources, tabID: tabID)
+            }
+        }
 
         // Set up additional actions
         oracleViewModel.setupSendPromptAction()
@@ -985,5 +997,16 @@ class WindowState: ObservableObject {
         pendingFocusSideEffectsTask?.cancel()
         // Do not call unregisterWindowState here; deinit is nonisolated and
         // you can't hop to @MainActor. Unregistration happens in ContentView onDisappear.
+    }
+}
+
+extension WindowState: WorkspaceWindowHost {
+    func hasActiveWorkPreventingDuplicateCleanup() -> Bool {
+        let impact = makeCloseImpactSnapshot()
+        return impact.activeItems.contains { $0.count > 0 } || impact.mcp.activeExecutionCount > 0
+    }
+
+    func drainTrackedAutosaves(for workspaceID: UUID) async {
+        await oracleViewModel.drainTrackedAutosaves(for: workspaceID)
     }
 }

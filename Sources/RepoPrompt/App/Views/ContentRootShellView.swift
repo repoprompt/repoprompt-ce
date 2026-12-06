@@ -183,7 +183,7 @@ struct ContentRootShellView: View {
         if viewModel.rootRoute == .workspaceEntry {
             WorkspaceEntryRootView(
                 workspaceManager: viewModel.workspaceManager,
-                windowState: viewModel.state,
+                windowID: viewModel.state.windowID,
                 tab: $viewModel.workspaceEntryTab,
                 onboardingViewModel: viewModel.onboardingViewModel,
                 onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },

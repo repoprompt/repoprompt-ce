@@ -235,7 +235,7 @@ extension WorkspaceFileContextStore {
         guard codemapRootAuthorityRecoveryFlightsByRootEpoch[rootEpoch] == nil else { return }
         let flightID = UUID()
         let predecessorCleanupTask = predecessorCleanup?.task
-        let task = Task { [weak self] in
+        let task = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await recoverCodemapRootAfterAuthorityReplacement(
                 rootEpoch: rootEpoch,
@@ -815,7 +815,9 @@ extension WorkspaceFileContextStore {
         #if DEBUG
             codemapDemandTaskCreationCountForTesting += 1
         #endif
-        let demandTask = Task { [weak self, completion] in
+        // Explicit demand requests preserve the caller's priority; background/prefetch work runs at utility priority.
+        let demandTaskPriority: TaskPriority? = priority == .demand ? nil : .utility
+        let demandTask = Task(priority: demandTaskPriority) { [weak self, completion] in
             defer { completion.resolve() }
             guard let self else { return }
             await performCodemapDemand(ticket: ticket, priority: priority)

@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -82,10 +83,10 @@ extension ClaudeAgentModeCoordinator {
 
     func test_ensureClaudeNativeSession(
         session: AgentTabSession,
-        intent: NativeSessionIntent,
+        intent: ClaudeNativeSessionIntent,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) async -> EnsureSessionOutcome {
+    ) async -> ClaudeEnsureSessionOutcome {
         guard test_hasRestoredWriter(session, file: file, line: line) else { return .superseded }
         return await ensureClaudeNativeSession(session: session, intent: intent)
     }
@@ -95,7 +96,7 @@ extension ClaudeAgentModeCoordinator {
         session: AgentTabSession,
         text: String,
         attachments: [AgentFileAttachment],
-        intent: NativeSessionIntent,
+        intent: ClaudeNativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
@@ -105,7 +106,7 @@ extension ClaudeAgentModeCoordinator {
         providerLaunchInput: AgentProviderLaunchInput? = nil,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) async -> NativeSendOutcome {
+    ) async -> ClaudeNativeSendOutcome {
         guard test_hasRestoredWriter(session, file: file, line: line) else { return .superseded }
         return await sendClaudeNativeMessage(
             session: session, text: text, attachments: attachments, intent: intent,

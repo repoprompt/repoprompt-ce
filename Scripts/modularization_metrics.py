@@ -55,6 +55,8 @@ TRACKED_METRICS: Tuple[str, ...] = (
     "app_userdefaults_standard_uses",
     "app_wrong_way_file_edges",
     "app_largest_cycle_components",
+    "tests_app_target_swift_files",
+    "tests_app_target_swift_lines",
     "tests_sleep_calls",
 )
 
@@ -285,6 +287,7 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
     app = SourceSet(root, APP_SOURCE_DIR)
     tests = SourceSet(root, APP_TEST_DIR)
     app_lines = {rel: count_lines(text) for rel, text in app.raw.items()}
+    tests_lines = {rel: count_lines(text) for rel, text in tests.raw.items()}
     first_party_lines = 0
     for directory in FIRST_PARTY_SOURCE_DIRS:
         for path in swift_files(root / directory):
@@ -306,6 +309,8 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
         "app_static_shared_declarations": total(_STATIC_SHARED, app.stripped.values()),
         "app_shared_accessor_uses": total(_SHARED_USE, app.stripped.values()),
         "app_userdefaults_standard_uses": total(_USER_DEFAULTS, app.stripped.values()),
+        "tests_app_target_swift_files": len(tests_lines),
+        "tests_app_target_swift_lines": sum(tests_lines.values()),
         "tests_testable_import_app_files": sum(1 for text in tests.raw.values() if _TESTABLE_APP.search(text)),
         "tests_sleep_calls": total(_SLEEP, tests.stripped.values()),
     }

@@ -26,17 +26,14 @@ package protocol VCSBackendResolving: Sendable {
     func getStatusFingerprint(at repoURL: URL, baseRef: String) async throws -> GitDiffFingerprint
 }
 
-/// The two Git-specific operations the diff core needs. In the app these delegate to the
-/// intact GitService, including its recovered-diff parser and process/lifecycle policy.
+/// The Git-specific command needed by the diff core. In the app this delegates to the
+/// intact GitService, including its process/lifecycle policy.
 package struct GitDiffCommandClient {
     package let statusPorcelainZ: @Sendable (URL) async throws -> Data
-    package let splitUnifiedDiffByFile: @Sendable (String) -> [String: String]
 
     package init(
-        statusPorcelainZ: @escaping @Sendable (URL) async throws -> Data,
-        splitUnifiedDiffByFile: @escaping @Sendable (String) -> [String: String]
+        statusPorcelainZ: @escaping @Sendable (URL) async throws -> Data
     ) {
         self.statusPorcelainZ = statusPorcelainZ
-        self.splitUnifiedDiffByFile = splitUnifiedDiffByFile
     }
 }

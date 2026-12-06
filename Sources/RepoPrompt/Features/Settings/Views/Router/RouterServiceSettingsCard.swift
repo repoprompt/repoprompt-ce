@@ -1,3 +1,5 @@
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct OpenAIDecisionsRouterServiceSettingsCard: View {

@@ -34,8 +34,7 @@ final class AgentRunningSessionTranscript: ObservableObject, Identifiable {
                     observation?.cancel()
                     return
                 }
-                // Projection invalidations can arrive during terminal publication. Deliver only
-                // the committed view and let the host's next refresh supply any remaining changes.
+                // The terminal barrier publishes a new invalidation when it releases the committed view.
                 guard !session.terminalCommitInProgress else { return }
                 let updated = Self.makeSnapshot(session)
                 if snapshot != updated { snapshot = updated }
@@ -69,14 +68,14 @@ extension AgentSessionRuntimeStore.Scope {
     /// A window already presenting this writer can use its ordinary chat view, even mid-run.
     /// Read access to a different runtime requires the exact saved carrier, never just its tab title.
     func runningSessionTranscript(
-        workspaceID: UUID, tabID: UUID, sessionID: UUID, title: String
+        workspaceID: UUID, tabID: UUID, sessionID: UUID, title: String?
     ) -> AgentRunningSessionTranscript? {
         guard case let .unique(writer) = resolveWriter(workspaceID: workspaceID, sessionID: sessionID),
-              writer.scope !== self, writer.session.tabID == tabID,
+              writer.scope !== self, writer.session.tabID == tabID, writer.session.runState.isActive,
               writer.session.hasLoadedPersistedState, !writer.session.terminalCommitInProgress,
-              !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
-              !writer.scope.settlement(for: writer.session).canJoinHostDrain
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID)
         else { return nil }
-        return AgentRunningSessionTranscript(writer: writer, title: title)
+        let displayName = title ?? writer.scope.persistence.composition?.displayName(tabID) ?? "Agent Session"
+        return AgentRunningSessionTranscript(writer: writer, title: displayName)
     }
 }

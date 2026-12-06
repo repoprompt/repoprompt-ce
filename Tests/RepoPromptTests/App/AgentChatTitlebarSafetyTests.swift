@@ -11,6 +11,7 @@ import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import SwiftUI
 import XCTest
 

@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 @_spi(TestSupport) @testable import RepoPromptApp
@@ -1779,7 +1780,7 @@ final class AgentSessionLinkCompactClaudeDispatchTests: XCTestCase {
         return (viewModel, session, inventory, tabID)
     }
 
-    private func intent(for session: AgentModeViewModel.TabSession) throws -> ClaudeAgentModeCoordinator.NativeSessionIntent {
+    private func intent(for session: AgentModeViewModel.TabSession) throws -> ClaudeNativeSessionIntent {
         if session.runID == nil { session.installRunID(UUID()) }
         let runID = try XCTUnwrap(session.runID)
         session.runState = .running

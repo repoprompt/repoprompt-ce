@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// A workspace whose saves are refused because RepoPrompt could not make a recovery copy of tabs it

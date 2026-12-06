@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -12,7 +13,7 @@ import RepoPromptShared
 /// consumes these same objects; it cannot create a second writer or provider lifecycle.
 @MainActor
 final class AgentSessionRuntimeHost {
-    enum RunRoutingCleanup {
+    enum RunRoutingCleanup: ClaudeControllerRoutingCleanupToken {
         case registered([MCPRunRoutingCleanupReceipt])
         /// Compatibility adapter only; an independent host may never construct this fallback.
         case legacyWindow(runID: UUID)
@@ -357,6 +358,9 @@ final class AgentSessionRuntimeHost {
             },
             acceptAgentSessionLinkPromptClaim: { session, context, claim in
                 links.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
+            },
+            observationContextLoad: { session in
+                AgentModeViewModel.observationContextLoad(for: session)
             }
         )
         capabilities.sessionRuntime = scope

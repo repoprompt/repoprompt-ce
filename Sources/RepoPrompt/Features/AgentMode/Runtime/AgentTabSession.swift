@@ -28,7 +28,7 @@ extension AgentQuietMarkerProducerLifetime {
 /// Authoritative per-tab Agent Mode state for session binding, creation, runs, and the transcript.
 /// Presentation observes this state through the existing session observation callbacks.
 @MainActor
-final class AgentTabSession: ObservableObject {
+final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     let tabID: UUID
     var quietLedger = AgentRunQuietLedger() {
         didSet {
@@ -231,6 +231,7 @@ final class AgentTabSession: ObservableObject {
     var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
     var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
     var onRunStateChanged: ((AgentTabSession) -> Void)?
+    var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
     /// Activation went set → cleared/replaced. Fired synchronously from `oversight.didSet`; never
     /// for nil → nil or nil → set.
     var onOverseerActivationRetired: ((AgentTabSession, AgentSessionOverseerActivation) -> Void)?
@@ -1681,9 +1682,11 @@ final class AgentTabSession: ObservableObject {
         runLifecycle.onTerminalCommitPhaseChange = { [weak self] in
             guard let self else { return }
             noteMonitorObservationInputsChanged()
-            if !terminalCommitInProgress, quietTranscriptDisplayCache == nil, !quietLedger.hiddenSourceIDs.isEmpty {
+            guard !terminalCommitInProgress else { return }
+            if quietTranscriptDisplayCache == nil, !quietLedger.hiddenSourceIDs.isEmpty {
                 onQuietDisplayMaskChanged?(self)
             }
+            onTerminalCommitSettled?(self)
         }
     }
 

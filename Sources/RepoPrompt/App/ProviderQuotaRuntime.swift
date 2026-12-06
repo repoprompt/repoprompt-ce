@@ -225,20 +225,3 @@ final class ProviderQuotaRuntime {
         }
     }
 }
-
-@MainActor
-enum CodexUsageQuotaRuntimeBridge {
-    static var applyEnabled: (Bool) -> Void = { enabled in
-        WindowStatesManager.shared.providerQuotaRuntime.applyCodexUsageEnabled(enabled)
-    }
-}
-
-@MainActor
-enum ClaudeUsageQuotaRuntimeBridge {
-    /// The diagnostics toggle was already persisted; recording is the combined policy
-    /// (diagnostics OR connected usage display), so turning diagnostics off never stops the
-    /// display's own telemetry.
-    static var applyEnabled: (Bool) -> Void = { _ in
-        WindowStatesManager.shared.providerQuotaRuntime.applyAcquisitionConsent()
-    }
-}

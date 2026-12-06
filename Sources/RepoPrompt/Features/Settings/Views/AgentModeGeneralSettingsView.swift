@@ -1,6 +1,8 @@
 import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import RepoPromptShared
 import SwiftUI
 

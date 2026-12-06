@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import SwiftUI
 

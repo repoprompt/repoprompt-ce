@@ -10,7 +10,7 @@ import SwiftUI
 /// Full-window entry view. Routes between full-screen onboarding and workspace chooser.
 struct WorkspaceEntryRootView: View {
     @ObservedObject var workspaceManager: WorkspaceManagerViewModel
-    @ObservedObject var windowState: WindowState
+    let windowID: Int
     @Binding var tab: WorkspaceEntryTab
 
     var onboardingViewModel: AgentOnboardingWizardViewModel?
@@ -36,7 +36,7 @@ struct WorkspaceEntryRootView: View {
         if let vm = onboardingViewModel {
             AgentOnboardingWizardView(
                 viewModel: vm,
-                windowID: windowState.windowID,
+                windowID: windowID,
                 onDismiss: {
                     // Skip All / Get Started → go to workspace chooser
                     tab = .workspaces
@@ -65,7 +65,7 @@ struct WorkspaceEntryRootView: View {
                 NotificationCenter.default.post(
                     name: .showManageWorkspacesTab,
                     object: nil,
-                    userInfo: ["windowID": windowState.windowID]
+                    userInfo: ["windowID": windowID]
                 )
             },
             onSelectFolder: {
