@@ -2,8 +2,8 @@ import MCP
 
 /// Keeps scope-selected inventory counts visible when a provider previews only the first rows.
 /// The complete structured result remains unchanged beneath this bounded summary.
-enum SessionAdminToolOutputFormatter {
-    static func format(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
+package enum SessionAdminToolOutputFormatter {
+    package static func format(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
         let json = ToolOutputFormatter.rawJSONString(value)
         guard args["op"]?.stringValue == "inventory",
               let object = value.objectValue,

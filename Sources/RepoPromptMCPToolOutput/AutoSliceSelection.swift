@@ -1,16 +1,17 @@
 import Foundation
 import RepoPromptFoundation
+import RepoPromptShared
 import RepoPromptWorkspaceContext
 
-enum AutoSliceSelection {
-    typealias SliceEntry = ReadReplySelectionPolicy.SliceEntry
-    typealias ReadFileSelection = ReadReplySelectionPolicy.Selection
+package enum AutoSliceSelection {
+    package typealias SliceEntry = ReadReplySelectionPolicy.SliceEntry
+    package typealias ReadFileSelection = ReadReplySelectionPolicy.Selection
 
-    static func shouldApply(purpose: MCPRunPurpose, hasVirtualContext: Bool) -> Bool {
+    package static func shouldApply(purpose: MCPRunPurpose, hasVirtualContext: Bool) -> Bool {
         purpose == .agentModeRun && hasVirtualContext
     }
 
-    static func readFileSelection(
+    package static func readFileSelection(
         from reply: ToolResultDTOs.ReadFileReply,
         fallbackPath: String? = nil
     ) -> ReadFileSelection? {
@@ -25,18 +26,18 @@ enum AutoSliceSelection {
         )
     }
 
-    static func preserveExistingFullFileSelection(
+    package static func preserveExistingFullFileSelection(
         _ selection: ReadFileSelection,
         existingFullPaths: [String]
     ) -> ReadFileSelection {
         ReadReplySelectionPolicy.preserveExistingFullFileSelection(selection, existingFullPaths: existingFullPaths)
     }
 
-    static func shouldSliceFileSearch(mode: SearchMode, contextLines: Int) -> Bool {
+    package static func shouldSliceFileSearch(mode: SearchMode, contextLines: Int) -> Bool {
         mode == .content && contextLines > 1
     }
 
-    static func searchEntries(
+    package static func searchEntries(
         from groups: [ToolResultDTOs.SearchResultDTO.ContentMatchGroup]
     ) -> [SliceEntry] {
         var seenPaths = Set<String>()

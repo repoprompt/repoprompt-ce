@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptWorkspaceContext
 
-extension ToolOutputFormatter {
+package extension ToolOutputFormatter {
     static func formatSearch(value: Value) -> [MCP.Tool.Content] {
         if let dto = value.decode(ToolResultDTOs.SearchResultDTO.self) {
             if let error = dto.errorMessage, !error.isEmpty {
@@ -24,13 +24,13 @@ extension ToolOutputFormatter {
 
     static func matchSnippetLines(for group: ToolResultDTOs.SearchResultDTO.ContentMatchGroup, adjacency: Int = 2) -> [String] {
         struct LineInfo {
-            let text: String
-            let isMatch: Bool
+            package let text: String
+            package let isMatch: Bool
         }
         struct Segment {
-            var start: Int
-            var end: Int
-            var lines: [Int: LineInfo]
+            package var start: Int
+            package var end: Int
+            package var lines: [Int: LineInfo]
         }
 
         var segments: [Segment] = []
@@ -507,11 +507,15 @@ extension ToolOutputFormatter {
         return [.text(lines.joined(separator: "\n"))]
     }
 
-    private static func agentListGroupingEffort(modelID: String, reasoningEffort: String?) -> String? {
+    private static func agentListGroupingEffort(
+        modelID: String,
+        reasoningEffort: String?,
+        codexCatalogRecords: () -> [CodexDynamicModelRecord]
+    ) -> String? {
         if let normalizedEffort = normalizedAgentListReasoningEffort(reasoningEffort) {
             return normalizedEffort
         }
-        return CodexModelSpecifier(raw: modelID).reasoningEffort?.rawValue
+        return CodexModelSpecifier(raw: modelID, catalogRecords: codexCatalogRecords).reasoningEffort?.rawValue
     }
 
     private static func normalizedAgentListReasoningEffort(_ raw: String?) -> String? {
@@ -597,7 +601,12 @@ extension ToolOutputFormatter {
         return Array(Set(labels.map { " \($0.lowercased())" }))
     }
 
-    static func formatAgentManage(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
+    static func formatAgentManage(
+        args: [String: Value],
+        value: Value,
+        devinCatalog: DevinModelCatalog?,
+        codexCatalogRecords: () -> [CodexDynamicModelRecord]
+    ) -> [MCP.Tool.Content] {
         guard let object = value.objectValue else {
             return formatGeneric(value: value)
         }
@@ -731,9 +740,13 @@ extension ToolOutputFormatter {
                     let afterColon = modelID.contains(":") ? String(modelID[modelID.index(after: modelID.firstIndex(of: ":")!)...]) : modelID
                     let agentPrefix = modelID.contains(":") ? String(modelID[...modelID.firstIndex(of: ":")!]) : ""
                     // Devin effort IDs are grouped by their catalog family, not by suffix parsing.
-                    let devinEntry = agentPrefix == "devin:" ? DevinModelCatalog.current.entry(matching: afterColon) : nil
+                    let devinEntry = agentPrefix == "devin:" ? devinCatalog?.entry(matching: afterColon) : nil
                     let groupingEffort = devinEntry.map { $0.thinking?.choiceRaw }
-                        ?? agentListGroupingEffort(modelID: afterColon, reasoningEffort: effort)
+                        ?? agentListGroupingEffort(
+                            modelID: afterColon,
+                            reasoningEffort: effort,
+                            codexCatalogRecords: codexCatalogRecords
+                        )
                     let base = devinEntry.map { $0.thinking == nil ? afterColon : $0.familyID }
                         ?? agentListFamilyBase(modelID: afterColon, groupingEffort: groupingEffort)
                     let familyKey = agentPrefix + base

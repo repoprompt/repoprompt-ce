@@ -1145,14 +1145,6 @@ extension AIModel {
 
     /// Keep mode-bearing selections distinguishable when their execution profile
     /// uses the shared API model ID. A different runtime model remains authoritative.
-    static func readableModelID(selectedID: String, executionID: String?) -> String {
-        guard let selected = fromModelName(selectedID),
-              selected.openAIReasoningMode != nil,
-              executionID == nil || executionID == selected.modelName
-        else { return executionID ?? selectedID }
-        return selectedID
-    }
-
     /// Mode and effort are independent. Legacy Pro model IDs retain their own API behavior.
     var openAIReasoningMode: String? {
         switch openAIServiceTierBase {

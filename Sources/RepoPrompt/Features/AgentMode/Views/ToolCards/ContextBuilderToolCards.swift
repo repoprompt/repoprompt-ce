@@ -1,5 +1,6 @@
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptMCPToolOutput
 import RepoPromptShared
 import SwiftUI
 

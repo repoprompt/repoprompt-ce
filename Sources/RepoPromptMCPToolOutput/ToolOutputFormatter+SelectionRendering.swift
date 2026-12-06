@@ -1,12 +1,11 @@
 import Foundation
 import MCP
-import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptWorkspaceContext
 
-extension ToolOutputFormatter {
+package extension ToolOutputFormatter {
     // MARK: - Tree-based Selection Rendering
 
     /// Node in a generic path tree (folder or item leaf)

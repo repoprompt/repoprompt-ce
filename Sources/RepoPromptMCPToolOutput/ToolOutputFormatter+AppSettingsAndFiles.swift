@@ -1,12 +1,11 @@
 import Foundation
 import MCP
-import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptWorkspaceContext
 
-extension ToolOutputFormatter {
+package extension ToolOutputFormatter {
     // MARK: - App Settings
 
     static func formatAppSettings(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
@@ -570,16 +569,16 @@ extension ToolOutputFormatter {
     }
 
     struct BindContextBindingDTO: Decodable {
-        let bindingKind: String
-        let windowID: Int?
-        let contextID: String?
-        let workspaceName: String?
-        let tabName: String?
-        let repoPaths: [String]?
-        let explicit: Bool?
-        let runScoped: Bool?
+        package let bindingKind: String
+        package let windowID: Int?
+        package let contextID: String?
+        package let workspaceName: String?
+        package let tabName: String?
+        package let repoPaths: [String]?
+        package let explicit: Bool?
+        package let runScoped: Bool?
 
-        enum CodingKeys: String, CodingKey {
+        package enum CodingKeys: String, CodingKey {
             case bindingKind = "binding_kind"
             case windowID = "window_id"
             case contextID = "context_id"
@@ -592,13 +591,13 @@ extension ToolOutputFormatter {
     }
 
     struct BindContextTabDTO: Decodable {
-        let contextID: String
-        let name: String
-        let isActive: Bool
-        let isBound: Bool
-        let repoPaths: [String]?
+        package let contextID: String
+        package let name: String
+        package let isActive: Bool
+        package let isBound: Bool
+        package let repoPaths: [String]?
 
-        enum CodingKeys: String, CodingKey {
+        package enum CodingKeys: String, CodingKey {
             case contextID = "context_id"
             case name
             case isActive = "is_active"
@@ -608,18 +607,18 @@ extension ToolOutputFormatter {
     }
 
     struct BindContextWindowDTO: Decodable {
-        let windowID: Int
-        let isCurrentWindow: Bool
-        let workspace: WorkspaceDTO?
-        let activeContextID: String?
-        let tabs: [BindContextTabDTO]
+        package let windowID: Int
+        package let isCurrentWindow: Bool
+        package let workspace: WorkspaceDTO?
+        package let activeContextID: String?
+        package let tabs: [BindContextTabDTO]
 
-        struct WorkspaceDTO: Decodable {
-            let id: String?
-            let name: String
+        package struct WorkspaceDTO: Decodable {
+            package let id: String?
+            package let name: String
         }
 
-        enum CodingKeys: String, CodingKey {
+        package enum CodingKeys: String, CodingKey {
             case windowID = "window_id"
             case isCurrentWindow = "is_current_window"
             case workspace

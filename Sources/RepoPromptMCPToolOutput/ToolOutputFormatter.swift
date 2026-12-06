@@ -6,7 +6,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptWorkspaceContext
 
-extension Value {
+package extension Value {
     /// Decode this Value into a Decodable type by going through JSON.
     func decode<T: Decodable>(_ type: T.Type) -> T? {
         do {
@@ -20,15 +20,15 @@ extension Value {
     }
 }
 
-enum ToolOutputFormatter {
-    static func statusIcon(success: Bool?, warning: Bool = false) -> String {
+package enum ToolOutputFormatter {
+    package static func statusIcon(success: Bool?, warning: Bool = false) -> String {
         if let success {
             return success ? "✅" : (warning ? "⚠️" : "❌")
         }
         return warning ? "⚠️" : "✅"
     }
 
-    static func bracketedModeList(chat: Bool, plan: Bool, review: Bool) -> String {
+    package static func bracketedModeList(chat: Bool, plan: Bool, review: Bool) -> String {
         var items: [String] = []
         if chat { items.append("Chat") }
         if plan { items.append("Plan") }
@@ -36,7 +36,7 @@ enum ToolOutputFormatter {
         return "[\(items.joined(separator: ", "))]"
     }
 
-    enum WorktreeScopeOperation {
+    package enum WorktreeScopeOperation {
         case codeStructure
         case fileTree
         case search
@@ -44,7 +44,7 @@ enum ToolOutputFormatter {
         case workspaceContext
     }
 
-    static func worktreeScopeLines(
+    package static func worktreeScopeLines(
         _ scope: ToolResultDTOs.WorktreeScopeDTO?,
         operation: WorktreeScopeOperation
     ) -> [String] {
@@ -81,14 +81,14 @@ enum ToolOutputFormatter {
         return lines
     }
 
-    static func nonEmpty(_ value: String?) -> String? {
+    package static func nonEmpty(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
     }
 
     // MARK: - Search
 
-    static func searchResults(dto: ToolResultDTOs.SearchResultDTO) -> String {
+    package static func searchResults(dto: ToolResultDTOs.SearchResultDTO) -> String {
         if let error = dto.errorMessage, !error.isEmpty {
             return searchErrorResults(dto: dto, error: error)
         }
@@ -176,7 +176,7 @@ enum ToolOutputFormatter {
         return lines.joined(separator: "\n")
     }
 
-    static func searchErrorResults(dto: ToolResultDTOs.SearchResultDTO, error: String) -> String {
+    package static func searchErrorResults(dto: ToolResultDTOs.SearchResultDTO, error: String) -> String {
         var lines: [String] = []
         let isBackpressure = dto.errorCode == "search_backpressure" && dto.retryable == true
         let isWorktreeUnavailable = dto.errorCode == "worktree_scope_unavailable" && dto.retryable == true
@@ -222,13 +222,13 @@ enum ToolOutputFormatter {
         return lines.joined(separator: "\n")
     }
 
-    struct SearchTreeEntry {
-        let path: String
-        let hasPathMatch: Bool
-        let totalContentMatches: Int
-        let includedContentMatches: Int
-        let omittedContentMatches: Int
-        let contentGroup: ToolResultDTOs.SearchResultDTO.ContentMatchGroup?
+    package struct SearchTreeEntry {
+        package let path: String
+        package let hasPathMatch: Bool
+        package let totalContentMatches: Int
+        package let includedContentMatches: Int
+        package let omittedContentMatches: Int
+        package let contentGroup: ToolResultDTOs.SearchResultDTO.ContentMatchGroup?
     }
 
     private static func searchMatchesTree(dto: ToolResultDTOs.SearchResultDTO) -> [String] {
@@ -354,7 +354,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Prompt State
 
-    static func promptState(prompt: String, selectedPaths: [String], fileSlices: [ToolResultDTOs.FileSliceDTO]? = nil) -> String {
+    package static func promptState(prompt: String, selectedPaths: [String], fileSlices: [ToolResultDTOs.FileSliceDTO]? = nil) -> String {
         var out: [String] = []
         out.reserveCapacity(8 + selectedPaths.count * 2)
         out.append("## Prompt State \(statusIcon(success: true))")
@@ -385,7 +385,7 @@ enum ToolOutputFormatter {
 
     // MARK: - File Tree
 
-    static func fileTreeSummary(
+    package static func fileTreeSummary(
         rootsCount: Int,
         usesLegend: Bool,
         tree: String,
@@ -415,7 +415,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Selected Code Structure
 
-    static func selectedCodeStructure(fileCount: Int, content: String) -> String {
+    package static func selectedCodeStructure(fileCount: Int, content: String) -> String {
         var out: [String] = []
         out.reserveCapacity(6 + (content.isEmpty ? 0 : content.split(separator: "\n").count + 4))
         out.append("## Selected Code Structure \(statusIcon(success: fileCount > 0))")
@@ -429,7 +429,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Read File
 
-    static func readFile(
+    package static func readFile(
         path: String,
         first: Int,
         last: Int,
@@ -452,7 +452,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Token Stats
 
-    static func tokenStats(
+    package static func tokenStats(
         total: Int,
         files: Int,
         filesContent: Int? = nil,
@@ -498,7 +498,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Apply Edits
 
-    static func applyEdits(editsRequested: Int?, editsApplied: Int?, linesChanged: Int?, chunks: Int?, diff: String?, status: String? = nil) -> String {
+    package static func applyEdits(editsRequested: Int?, editsApplied: Int?, linesChanged: Int?, chunks: Int?, diff: String?, status: String? = nil) -> String {
         let isNoChange = status?.lowercased() == "no_change"
         let applied = editsApplied ?? 0
         let requested = editsRequested ?? 0
@@ -536,7 +536,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Chat Send
 
-    static func chatSend(chatId: String?, mode: String?, response: String?, diffs: [(path: String, patch: String)]) -> String {
+    package static func chatSend(chatId: String?, mode: String?, response: String?, diffs: [(path: String, patch: String)]) -> String {
         var out: [String] = []
         out.reserveCapacity(6 + diffs.count * 2)
         out.append("## Chat Send \(statusIcon(success: true))")
@@ -561,7 +561,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Ask Oracle
 
-    static func askOracle(chatId: String?, mode: String?, response: String?, diffs: [(path: String, patch: String)]) -> String {
+    package static func askOracle(chatId: String?, mode: String?, response: String?, diffs: [(path: String, patch: String)]) -> String {
         var out: [String] = []
         out.reserveCapacity(6 + diffs.count * 2)
         out.append("## Ask Oracle \(statusIcon(success: true))")
@@ -586,7 +586,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Selected Files Content
 
-    static func selectedFiles(count: Int, blocks: [String]) -> String {
+    package static func selectedFiles(count: Int, blocks: [String]) -> String {
         var out: [String] = []
         out.reserveCapacity(6 + blocks.count)
         out.append("## Selected Files \(statusIcon(success: count > 0))")
@@ -601,7 +601,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Models
 
-    static func models(_ entries: [(id: String, name: String, desc: String?)]) -> String {
+    package static func models(_ entries: [(id: String, name: String, desc: String?)]) -> String {
         var out: [String] = []
         out.reserveCapacity(6 + entries.count)
         out.append("## Models \(statusIcon(success: !entries.isEmpty))")
@@ -618,7 +618,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Chats List
 
-    static func chatsList(_ entries: [(id: String, name: String, last: String, count: Int, files: Int, current: Bool)]) -> String {
+    package static func chatsList(_ entries: [(id: String, name: String, last: String, count: Int, files: Int, current: Bool)]) -> String {
         var out: [String] = []
         out.reserveCapacity(6 + entries.count)
         out.append("## Chats \(statusIcon(success: true))")
@@ -635,7 +635,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Generic Object Summary
 
-    static func genericSummary(title: String = "Result", value: Value) -> String {
+    package static func genericSummary(title: String = "Result", value: Value) -> String {
         var out: [String] = []
         out.append("## \(title) \(statusIcon(success: true))")
         switch value {
@@ -666,7 +666,7 @@ enum ToolOutputFormatter {
 
     // MARK: - Errors
 
-    static func operationFailed(title: String? = nil, issue: String, troubleshooting: [String]? = nil) -> String {
+    package static func operationFailed(title: String? = nil, issue: String, troubleshooting: [String]? = nil) -> String {
         var out: [String] = []
         out.append("## \(title ?? "Operation Failed") ❌")
         out.append("")
@@ -682,8 +682,8 @@ enum ToolOutputFormatter {
     }
 }
 
-enum AppSettingValueFormatter {
-    static func summaryForSubtitle(_ value: Any, maxChars: Int = 24) -> String {
+package enum AppSettingValueFormatter {
+    package static func summaryForSubtitle(_ value: Any, maxChars: Int = 24) -> String {
         if let preview = decodeLongStringPreview(value) {
             return quotedPreview(preview.preview, length: preview.length, maxChars: maxChars, markdown: false)
         }
@@ -706,7 +706,7 @@ enum AppSettingValueFormatter {
         }
     }
 
-    static func summaryForMarkdown(_ value: Value, maxChars: Int = 80) -> String {
+    package static func summaryForMarkdown(_ value: Value, maxChars: Int = 80) -> String {
         if let preview = decodeLongStringPreview(value) {
             return quotedPreview(preview.preview, length: preview.length, maxChars: maxChars, markdown: true)
         }
@@ -731,7 +731,7 @@ enum AppSettingValueFormatter {
         }
     }
 
-    static func sideEffectLabel(_ raw: String?) -> String? {
+    package static func sideEffectLabel(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         switch raw {
         case "applies_immediately":
@@ -844,7 +844,7 @@ enum AppSettingValueFormatter {
     }
 }
 
-extension ToolOutputFormatter {
+package extension ToolOutputFormatter {
     /// Encode a `Value` as compact JSON (no markdown fences).
     static func rawJSONString(_ value: Value) -> String {
         do {
@@ -878,7 +878,9 @@ extension ToolOutputFormatter {
         toolName: String,
         args: [String: Value],
         result: Value,
-        emitResources: Bool
+        emitResources: Bool,
+        devinCatalog: DevinModelCatalog?,
+        codexCatalogRecords: () -> [CodexDynamicModelRecord]
     ) -> [MCP.Tool.Content] {
         // Raw JSON mode: bypass all markdown/text formatting.
         if wantsRawJSON(args: args) {
@@ -953,7 +955,12 @@ extension ToolOutputFormatter {
         case "agent_run":
             return formatAgentRun(args: args, value: result)
         case "agent_manage":
-            return formatAgentManage(args: args, value: result)
+            return formatAgentManage(
+                args: args,
+                value: result,
+                devinCatalog: devinCatalog,
+                codexCatalogRecords: codexCatalogRecords
+            )
         case "session_admin":
             return SessionAdminToolOutputFormatter.format(args: args, value: result)
         case "history":
