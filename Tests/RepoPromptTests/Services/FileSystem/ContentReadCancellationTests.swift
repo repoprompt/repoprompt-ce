@@ -132,7 +132,7 @@ final class ContentReadCancellationTests: XCTestCase {
             physicalReadGate.release()
             return XCTFail("Watchdog did not settle within the bounded observation window")
         }
-        let watchdogResult = try observedWatchdogResult.get()
+        let watchdogResult = observedWatchdogResult.get()
         guard case let .failure(error) = watchdogResult,
               error as? MCPToolExecutionWatchdogError == .executionTimedOut(settlement: .cancellation)
         else {
@@ -248,7 +248,7 @@ final class ContentReadCancellationTests: XCTestCase {
             physicalReadGate.release()
             return XCTFail("Outer provider did not settle within the bounded observation window")
         }
-        let watchdogResult = try observedWatchdogResult.get()
+        let watchdogResult = observedWatchdogResult.get()
         guard case let .failure(error) = watchdogResult,
               error as? MCPToolExecutionWatchdogError == .executionTimedOut(settlement: .cancellation)
         else {
@@ -1276,7 +1276,7 @@ final class ContentReadCancellationTests: XCTestCase {
                 physicalReadGate.release()
                 return XCTFail("Timeout attempt \(attempt) did not settle during cancellation grace")
             }
-            let watchdogResult = try observedWatchdogResult.get()
+            let watchdogResult = observedWatchdogResult.get()
             guard case let .failure(error) = watchdogResult,
                   error as? MCPToolExecutionWatchdogError == .executionTimedOut(settlement: .cancellation)
             else {
@@ -1295,404 +1295,248 @@ final class ContentReadCancellationTests: XCTestCase {
         }
     }
 
-    func testSuccessiveDomainProviderExactResolutionPathStateStallsSettleAndRecover() async throws {
-        let parentURL = try makeTemporaryRoot()
-        let rootURLs = ["catalog-hit", "catalog-miss-a", "catalog-miss-b"].map {
-            parentURL.appendingPathComponent($0, isDirectory: true)
-        }
-        for rootURL in rootURLs {
-            try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        }
-        try "cataloged target\n".write(
-            to: rootURLs[0].appendingPathComponent("Target.swift"),
-            atomically: true,
-            encoding: .utf8
-        )
-
-        let store = WorkspaceFileContextStore()
-        for rootURL in rootURLs {
-            _ = try await store.loadRoot(path: rootURL.path)
-        }
-        let roots = await store.rootRefs(scope: .visibleWorkspace)
-        guard let catalogRoot = roots.first(where: {
-            $0.standardizedFullPath == StandardizedPath.absolute(rootURLs[0].path)
-        }), let record = await store.file(rootID: catalogRoot.id, relativePath: "Target.swift")
-        else {
-            return XCTFail("Expected cataloged target record")
-        }
-        let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
-        let missingRootIDs = roots
-            .filter { $0.standardizedFullPath != StandardizedPath.absolute(rootURLs[0].path) }
-            .map(\.id)
-        XCTAssertEqual(missingRootIDs.count, 2)
-
-        let physicalReadGates = PeriodicPhysicalReadGates(interval: 3, count: 2)
-        let physicalReadHandler: @Sendable () -> Void = {
-            physicalReadGates.reachNextProbe()
-        }
-        for rootID in missingRootIDs {
-            try await store.setContentPhysicalReadHandlerForTesting(
-                rootID: rootID,
-                physicalReadHandler
-            )
-        }
-        addTeardownBlock {
-            physicalReadGates.releaseAll()
-            for rootID in missingRootIDs {
-                try? await store.setContentPhysicalReadHandlerForTesting(rootID: rootID, nil)
-            }
+    func testSuccessiveExactResolutionStallsSettleAndRecoverAcrossProviderPaths() async throws {
+        struct Scenario {
+            let label: String
+            let windowID: Int
+            let probeInterval: Int
+            let checkBlockedLimiter: Bool
+            let runProvider: @Sendable (
+                WorkspaceFileContextStore,
+                WorkspaceFileRecord,
+                [WorkspaceRootRef]
+            ) async throws -> Void
         }
 
-        let registry = MCPCodeStructureSettlementRegistry()
-        let clock = SynchronousDurationClock()
-        func startWatchdogAttempt(
-            _ attempt: Int,
-            sleeps: ControlledWatchdogSleeps
-        ) -> Task<Result<Void, Error>, Never>? {
-            let admission = registry.admit(
+        let scenarios: [Scenario] = [
+            Scenario(
+                label: "domain provider path-state probes",
                 windowID: 949,
-                connectionID: UUID(),
-                invocationID: UUID(),
-                toolName: MCPWindowToolName.readFile,
-                now: clock.now(),
-                handlerPhase: { MCPToolExecutionHandlerPhase.readFileContentRead.rawValue }
-            )
-            guard case let .admitted(settlementSlot) = admission else {
-                XCTFail("Exact-resolution attempt \(attempt) was blocked before execution")
-                return nil
-            }
-            return Task { () -> Result<Void, Error> in
-                do {
-                    try await MCPToolExecutionWatchdog.execute(
-                        deadline: .seconds(30),
-                        cancellationGrace: .seconds(5),
-                        cleanupDisposition: .detachAndSettle,
-                        settlementSlot: settlementSlot,
-                        environment: MCPToolExecutionWatchdogEnvironment(
-                            now: { clock.now() },
-                            sleep: { duration in try await sleeps.sleep(for: duration) }
-                        )
-                    ) {
-                        try await runDomainReadProviderTask(
-                            store: store,
-                            record: record,
-                            roots: roots
-                        )
-                    }
-                    return .success(())
-                } catch {
-                    return .failure(error)
+                probeInterval: 3,
+                checkBlockedLimiter: false,
+                runProvider: { store, record, roots in
+                    try await runDomainReadProviderTask(store: store, record: record, roots: roots)
                 }
-            }
-        }
-
-        func finishWatchdogAttempt(
-            _ task: Task<Result<Void, Error>, Never>,
-            sleeps: ControlledWatchdogSleeps
-        ) async -> Result<Void, Error>? {
-            let deadlineDidRegister = await waitUntil {
-                await sleeps.pendingCountSnapshot() >= 1
-            }
-            guard deadlineDidRegister else {
-                task.cancel()
-                await sleeps.releaseAll()
-                return nil
-            }
-            guard await sleeps.releaseNext() else {
-                XCTFail("Exact-resolution deadline sleeper disappeared before release")
-                return nil
-            }
-            if let observedResult = await waitForTaskResult(task) {
-                return observedResult.get()
-            }
-            let graceDidRegister = await waitUntil {
-                await sleeps.pendingCountSnapshot() >= 1
-            }
-            guard graceDidRegister else { return nil }
-            guard await sleeps.releaseNext() else {
-                XCTFail("Exact-resolution grace sleeper disappeared before release")
-                return nil
-            }
-            guard let observedResult = await waitForTaskResult(task) else { return nil }
-            return observedResult.get()
-        }
-
-        let firstSleeps = ControlledWatchdogSleeps(clock: clock)
-        guard let firstTask = startWatchdogAttempt(1, sleeps: firstSleeps) else { return }
-        guard await waitUntil({ physicalReadGates.isBlocked(at: 0) }) else {
-            firstTask.cancel()
-            let earlyResult = await waitForTaskResult(firstTask)
-            return XCTFail("First exact-resolution path-state probe did not block; result=\(String(describing: earlyResult))")
-        }
-        let firstResult = await finishWatchdogAttempt(firstTask, sleeps: firstSleeps)
-
-        // The settlement registry's recovery horizon admits a replacement provider even
-        // while the first cancellation-ignoring producer still owns its physical work.
-        clock.advance(by: .seconds(30))
-        let secondSleeps = ControlledWatchdogSleeps(clock: clock)
-        guard let secondTask = startWatchdogAttempt(2, sleeps: secondSleeps) else {
-            physicalReadGates.releaseAll()
-            return
-        }
-        let secondPhysicalReadDidBlock = await waitUntil { physicalReadGates.isBlocked(at: 1) }
-        let secondResult = await finishWatchdogAttempt(secondTask, sleeps: secondSleeps)
-
-        let thirdAdmission = registry.admit(
-            windowID: 949,
-            connectionID: UUID(),
-            invocationID: UUID(),
-            toolName: MCPWindowToolName.readFile,
-            now: clock.now(),
-            handlerPhase: { MCPToolExecutionHandlerPhase.readFileContentRead.rawValue }
-        )
-        let thirdAdmissionSucceeded: Bool
-        switch thirdAdmission {
-        case let .admitted(slot):
-            thirdAdmissionSucceeded = true
-            _ = slot.closeBeforeExecutionExit()
-        case .busy:
-            thirdAdmissionSucceeded = false
-        }
-
-        XCTAssertTrue(secondPhysicalReadDidBlock, "The second provider remained queued behind the first actor-pinning probe")
-        for (attempt, result) in [firstResult, secondResult].enumerated() {
-            guard case let .failure(error) = result else {
-                XCTFail("Exact-resolution attempt \(attempt + 1) did not time out")
-                continue
-            }
-            XCTAssertEqual(
-                error as? MCPToolExecutionWatchdogError,
-                .executionTimedOut(settlement: .cancellation),
-                "Exact-resolution attempt \(attempt + 1) detached instead of settling cancellation"
-            )
-        }
-        XCTAssertTrue(thirdAdmissionSucceeded, "Two detached providers exhausted the released-provider allowance")
-        XCTAssertEqual(
-            registry.snapshot(windowID: 949),
-            .init(activeCount: 0, detachedCount: 0, releasedCount: 0)
-        )
-
-        physicalReadGates.releaseAll()
-        await firstSleeps.releaseAll()
-        await secondSleeps.releaseAll()
-        _ = await waitForTaskResult(firstTask)
-        _ = await waitForTaskResult(secondTask)
-        let limiterSnapshot = await waitForLimiterIdle()
-        XCTAssertTrue(limiterSnapshot.isIdle)
-
-        let recovered = try await store.resolveExactExistingWorkspaceFile(
-            WorkspaceExactFileInput.parse("Target.swift"),
-            namespace: namespace
-        )
-        guard case let .matched(match) = recovered else {
-            return XCTFail("Expected exact resolution to recover after both physical reads returned")
-        }
-        XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(rootURLs[0].appendingPathComponent("Target.swift").path))
-        let finalLimiterSnapshot = await FileSystemService.contentReadWorkerLimiterSnapshotForTesting()
-        XCTAssertTrue(finalLimiterSnapshot.isIdle)
-    }
-
-    func testSuccessiveExactResolutionMissingFileRechecksSettleAndRecover() async throws {
-        let parentURL = try makeTemporaryRoot()
-        let rootURLs = ["catalog-hit", "catalog-miss-a", "catalog-miss-b"].map {
-            parentURL.appendingPathComponent($0, isDirectory: true)
-        }
-        for rootURL in rootURLs {
-            try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        }
-        try "cataloged target\n".write(
-            to: rootURLs[0].appendingPathComponent("Target.swift"),
-            atomically: true,
-            encoding: .utf8
-        )
-
-        let store = WorkspaceFileContextStore()
-        for rootURL in rootURLs {
-            _ = try await store.loadRoot(path: rootURL.path)
-        }
-        let roots = await store.rootRefs(scope: .visibleWorkspace)
-        guard let catalogRoot = roots.first(where: {
-            $0.standardizedFullPath == StandardizedPath.absolute(rootURLs[0].path)
-        }), let record = await store.file(rootID: catalogRoot.id, relativePath: "Target.swift")
-        else {
-            return XCTFail("Expected cataloged target record")
-        }
-        let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
-        let missingRootIDs = roots
-            .filter { $0.standardizedFullPath != StandardizedPath.absolute(rootURLs[0].path) }
-            .map(\.id)
-        XCTAssertEqual(missingRootIDs.count, 2)
-
-        let physicalReadGates = PeriodicPhysicalReadGates(interval: 2, count: 2)
-        let physicalReadHandler: @Sendable () -> Void = {
-            physicalReadGates.reachNextProbe()
-        }
-        for rootID in missingRootIDs {
-            try await store.setContentPhysicalReadHandlerForTesting(
-                rootID: rootID,
-                physicalReadHandler
-            )
-        }
-        addTeardownBlock {
-            physicalReadGates.releaseAll()
-            for rootID in missingRootIDs {
-                try? await store.setContentPhysicalReadHandlerForTesting(rootID: rootID, nil)
-            }
-        }
-
-        let registry = MCPCodeStructureSettlementRegistry()
-        let clock = SynchronousDurationClock()
-        func startWatchdogAttempt(
-            _ attempt: Int,
-            sleeps: ControlledWatchdogSleeps
-        ) -> Task<Result<Void, Error>, Never>? {
-            let admission = registry.admit(
+            ),
+            Scenario(
+                label: "main-actor missing-file rechecks",
                 windowID: 950,
+                probeInterval: 2,
+                checkBlockedLimiter: true,
+                runProvider: { store, record, roots in
+                    try await runMainActorProviderTask(store: store, record: record, roots: roots)
+                }
+            )
+        ]
+
+        for scenario in scenarios {
+            let parentURL = try makeTemporaryRoot()
+            let rootURLs = ["catalog-hit", "catalog-miss-a", "catalog-miss-b"].map {
+                parentURL.appendingPathComponent($0, isDirectory: true)
+            }
+            for rootURL in rootURLs {
+                try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+            }
+            try "cataloged target\n".write(
+                to: rootURLs[0].appendingPathComponent("Target.swift"),
+                atomically: true,
+                encoding: .utf8
+            )
+
+            let store = WorkspaceFileContextStore()
+            for rootURL in rootURLs {
+                _ = try await store.loadRoot(path: rootURL.path)
+            }
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            guard let catalogRoot = roots.first(where: {
+                $0.standardizedFullPath == StandardizedPath.absolute(rootURLs[0].path)
+            }), let record = await store.file(rootID: catalogRoot.id, relativePath: "Target.swift")
+            else {
+                XCTFail("Expected cataloged target record (\(scenario.label))")
+                continue
+            }
+            let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
+            let missingRootIDs = roots
+                .filter { $0.standardizedFullPath != StandardizedPath.absolute(rootURLs[0].path) }
+                .map(\.id)
+            XCTAssertEqual(missingRootIDs.count, 2, scenario.label)
+
+            let physicalReadGates = PeriodicPhysicalReadGates(interval: scenario.probeInterval, count: 2)
+            let physicalReadHandler: @Sendable () -> Void = {
+                physicalReadGates.reachNextProbe()
+            }
+            for rootID in missingRootIDs {
+                try await store.setContentPhysicalReadHandlerForTesting(
+                    rootID: rootID,
+                    physicalReadHandler
+                )
+            }
+            addTeardownBlock {
+                physicalReadGates.releaseAll()
+                for rootID in missingRootIDs {
+                    try? await store.setContentPhysicalReadHandlerForTesting(rootID: rootID, nil)
+                }
+            }
+
+            let registry = MCPCodeStructureSettlementRegistry()
+            let clock = SynchronousDurationClock()
+            func startWatchdogAttempt(
+                _ attempt: Int,
+                sleeps: ControlledWatchdogSleeps
+            ) -> Task<Result<Void, Error>, Never>? {
+                let admission = registry.admit(
+                    windowID: scenario.windowID,
+                    connectionID: UUID(),
+                    invocationID: UUID(),
+                    toolName: MCPWindowToolName.readFile,
+                    now: clock.now(),
+                    handlerPhase: { MCPToolExecutionHandlerPhase.readFileContentRead.rawValue }
+                )
+                guard case let .admitted(settlementSlot) = admission else {
+                    XCTFail("Exact-resolution attempt \(attempt) was blocked before execution (\(scenario.label))")
+                    return nil
+                }
+                return Task { () -> Result<Void, Error> in
+                    do {
+                        try await MCPToolExecutionWatchdog.execute(
+                            deadline: .seconds(30),
+                            cancellationGrace: .seconds(5),
+                            cleanupDisposition: .detachAndSettle,
+                            settlementSlot: settlementSlot,
+                            environment: MCPToolExecutionWatchdogEnvironment(
+                                now: { clock.now() },
+                                sleep: { duration in try await sleeps.sleep(for: duration) }
+                            )
+                        ) {
+                            try await scenario.runProvider(store, record, roots)
+                        }
+                        return .success(())
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+
+            func finishWatchdogAttempt(
+                _ task: Task<Result<Void, Error>, Never>,
+                sleeps: ControlledWatchdogSleeps
+            ) async -> Result<Void, Error>? {
+                let deadlineDidRegister = await waitUntil {
+                    await sleeps.pendingCountSnapshot() >= 1
+                }
+                guard deadlineDidRegister else {
+                    task.cancel()
+                    await sleeps.releaseAll()
+                    return nil
+                }
+                guard await sleeps.releaseNext() else {
+                    XCTFail("Exact-resolution deadline sleeper disappeared before release (\(scenario.label))")
+                    return nil
+                }
+                if let observedResult = await waitForTaskResult(task) {
+                    return observedResult.get()
+                }
+                let graceDidRegister = await waitUntil {
+                    await sleeps.pendingCountSnapshot() >= 1
+                }
+                guard graceDidRegister else { return nil }
+                guard await sleeps.releaseNext() else {
+                    XCTFail("Exact-resolution grace sleeper disappeared before release (\(scenario.label))")
+                    return nil
+                }
+                guard let observedResult = await waitForTaskResult(task) else { return nil }
+                return observedResult.get()
+            }
+
+            let firstSleeps = ControlledWatchdogSleeps(clock: clock)
+            guard let firstTask = startWatchdogAttempt(1, sleeps: firstSleeps) else { continue }
+            guard await waitUntil({ physicalReadGates.isBlocked(at: 0) }) else {
+                firstTask.cancel()
+                let earlyResult = await waitForTaskResult(firstTask)
+                XCTFail("First exact-resolution probe did not block (\(scenario.label)); result=\(String(describing: earlyResult))")
+                continue
+            }
+            let firstResult = await finishWatchdogAttempt(firstTask, sleeps: firstSleeps)
+
+            // The settlement registry's recovery horizon admits a replacement provider even
+            // while the first cancellation-ignoring producer still owns its physical work.
+            clock.advance(by: .seconds(30))
+            let secondSleeps = ControlledWatchdogSleeps(clock: clock)
+            guard let secondTask = startWatchdogAttempt(2, sleeps: secondSleeps) else {
+                physicalReadGates.releaseAll()
+                continue
+            }
+            let secondPhysicalReadDidBlock = await waitUntil { physicalReadGates.isBlocked(at: 1) }
+            let secondResult = await finishWatchdogAttempt(secondTask, sleeps: secondSleeps)
+
+            let thirdAdmission = registry.admit(
+                windowID: scenario.windowID,
                 connectionID: UUID(),
                 invocationID: UUID(),
                 toolName: MCPWindowToolName.readFile,
                 now: clock.now(),
                 handlerPhase: { MCPToolExecutionHandlerPhase.readFileContentRead.rawValue }
             )
-            guard case let .admitted(settlementSlot) = admission else {
-                XCTFail("Exact-resolution attempt \(attempt) was blocked before execution")
-                return nil
+            let thirdAdmissionSucceeded: Bool
+            switch thirdAdmission {
+            case let .admitted(slot):
+                thirdAdmissionSucceeded = true
+                _ = slot.closeBeforeExecutionExit()
+            case .busy:
+                thirdAdmissionSucceeded = false
             }
-            return Task { () -> Result<Void, Error> in
-                do {
-                    try await MCPToolExecutionWatchdog.execute(
-                        deadline: .seconds(30),
-                        cancellationGrace: .seconds(5),
-                        cleanupDisposition: .detachAndSettle,
-                        settlementSlot: settlementSlot,
-                        environment: MCPToolExecutionWatchdogEnvironment(
-                            now: { clock.now() },
-                            sleep: { duration in try await sleeps.sleep(for: duration) }
-                        )
-                    ) {
-                        try await runMainActorProviderTask(
-                            store: store,
-                            record: record,
-                            roots: roots
-                        )
-                    }
-                    return .success(())
-                } catch {
-                    return .failure(error)
+
+            XCTAssertTrue(
+                secondPhysicalReadDidBlock,
+                "The second provider remained queued behind the first probe (\(scenario.label))"
+            )
+            for (attempt, result) in [firstResult, secondResult].enumerated() {
+                guard case let .failure(error) = result else {
+                    XCTFail("Exact-resolution attempt \(attempt + 1) did not time out (\(scenario.label))")
+                    continue
                 }
+                XCTAssertEqual(
+                    error as? MCPToolExecutionWatchdogError,
+                    .executionTimedOut(settlement: .cancellation),
+                    "Exact-resolution attempt \(attempt + 1) detached instead of settling cancellation (\(scenario.label))"
+                )
             }
-        }
+            XCTAssertTrue(thirdAdmissionSucceeded, "Two detached providers exhausted admission (\(scenario.label))")
+            XCTAssertEqual(
+                registry.snapshot(windowID: scenario.windowID),
+                .init(activeCount: 0, detachedCount: 0, releasedCount: 0),
+                scenario.label
+            )
+            if scenario.checkBlockedLimiter {
+                let blockedLimiterSnapshot = await FileSystemService.contentReadWorkerLimiterSnapshotForTesting()
+                XCTAssertEqual(blockedLimiterSnapshot.activePermitCount, 2, scenario.label)
+                XCTAssertEqual(blockedLimiterSnapshot.queuedWaiterCount, 0, scenario.label)
+            }
 
-        func finishWatchdogAttempt(
-            _ task: Task<Result<Void, Error>, Never>,
-            sleeps: ControlledWatchdogSleeps
-        ) async -> Result<Void, Error>? {
-            let deadlineDidRegister = await waitUntil {
-                await sleeps.pendingCountSnapshot() >= 1
-            }
-            guard deadlineDidRegister else {
-                task.cancel()
-                await sleeps.releaseAll()
-                return nil
-            }
-            guard await sleeps.releaseNext() else {
-                XCTFail("Missing-file deadline sleeper disappeared before release")
-                return nil
-            }
-            if let observedResult = await waitForTaskResult(task) {
-                return observedResult.get()
-            }
-            let graceDidRegister = await waitUntil {
-                await sleeps.pendingCountSnapshot() >= 1
-            }
-            guard graceDidRegister else { return nil }
-            guard await sleeps.releaseNext() else {
-                XCTFail("Missing-file grace sleeper disappeared before release")
-                return nil
-            }
-            guard let observedResult = await waitForTaskResult(task) else { return nil }
-            return observedResult.get()
-        }
-
-        let firstSleeps = ControlledWatchdogSleeps(clock: clock)
-        guard let firstTask = startWatchdogAttempt(1, sleeps: firstSleeps) else { return }
-        guard await waitUntil({ physicalReadGates.isBlocked(at: 0) }) else {
-            firstTask.cancel()
-            return XCTFail("First exact-resolution missing-file recheck did not block")
-        }
-        let firstResult = await finishWatchdogAttempt(firstTask, sleeps: firstSleeps)
-
-        clock.advance(by: .seconds(30))
-        let secondSleeps = ControlledWatchdogSleeps(clock: clock)
-        guard let secondTask = startWatchdogAttempt(2, sleeps: secondSleeps) else {
             physicalReadGates.releaseAll()
-            return
-        }
-        let secondPhysicalReadDidBlock = await waitUntil {
-            physicalReadGates.isBlocked(at: 1)
-        }
-        let secondResult = await finishWatchdogAttempt(secondTask, sleeps: secondSleeps)
+            await firstSleeps.releaseAll()
+            await secondSleeps.releaseAll()
+            _ = await waitForTaskResult(firstTask)
+            _ = await waitForTaskResult(secondTask)
+            let limiterSnapshot = await waitForLimiterIdle()
+            XCTAssertTrue(limiterSnapshot.isIdle, scenario.label)
 
-        let thirdAdmission = registry.admit(
-            windowID: 950,
-            connectionID: UUID(),
-            invocationID: UUID(),
-            toolName: MCPWindowToolName.readFile,
-            now: clock.now(),
-            handlerPhase: { MCPToolExecutionHandlerPhase.readFileContentRead.rawValue }
-        )
-        let thirdAdmissionSucceeded: Bool
-        switch thirdAdmission {
-        case let .admitted(slot):
-            thirdAdmissionSucceeded = true
-            _ = slot.closeBeforeExecutionExit()
-        case .busy:
-            thirdAdmissionSucceeded = false
-        }
-
-        XCTAssertTrue(
-            secondPhysicalReadDidBlock,
-            "The second provider remained queued behind the first actor-isolated regular-file probe"
-        )
-        for (attempt, result) in [firstResult, secondResult].enumerated() {
-            guard case let .failure(error) = result else {
-                XCTFail("Exact-resolution attempt \(attempt + 1) did not time out")
+            let recovered = try await store.resolveExactExistingWorkspaceFile(
+                WorkspaceExactFileInput.parse("Target.swift"),
+                namespace: namespace
+            )
+            guard case let .matched(match) = recovered else {
+                XCTFail("Expected exact resolution to recover after both probes returned (\(scenario.label))")
                 continue
             }
             XCTAssertEqual(
-                error as? MCPToolExecutionWatchdogError,
-                .executionTimedOut(settlement: .cancellation),
-                "Exact-resolution attempt \(attempt + 1) detached instead of settling cancellation"
+                match.file.standardizedFullPath,
+                StandardizedPath.absolute(rootURLs[0].appendingPathComponent("Target.swift").path),
+                scenario.label
             )
+            let finalLimiterSnapshot = await FileSystemService.contentReadWorkerLimiterSnapshotForTesting()
+            XCTAssertTrue(finalLimiterSnapshot.isIdle, scenario.label)
         }
-        XCTAssertTrue(thirdAdmissionSucceeded, "A released provider plus a second detachment exhausted admission")
-        XCTAssertEqual(
-            registry.snapshot(windowID: 950),
-            .init(activeCount: 0, detachedCount: 0, releasedCount: 0)
-        )
-        let blockedLimiterSnapshot = await FileSystemService.contentReadWorkerLimiterSnapshotForTesting()
-        XCTAssertEqual(blockedLimiterSnapshot.activePermitCount, 2)
-        XCTAssertEqual(blockedLimiterSnapshot.queuedWaiterCount, 0)
-
-        physicalReadGates.releaseAll()
-        await firstSleeps.releaseAll()
-        await secondSleeps.releaseAll()
-        _ = await waitForTaskResult(firstTask)
-        _ = await waitForTaskResult(secondTask)
-        let limiterSnapshot = await waitForLimiterIdle()
-        XCTAssertTrue(limiterSnapshot.isIdle)
-
-        let recovered = try await store.resolveExactExistingWorkspaceFile(
-            WorkspaceExactFileInput.parse("Target.swift"),
-            namespace: namespace
-        )
-        guard case let .matched(match) = recovered else {
-            return XCTFail("Expected exact resolution to recover after both missing-file probes returned")
-        }
-        XCTAssertEqual(
-            match.file.standardizedFullPath,
-            StandardizedPath.absolute(rootURLs[0].appendingPathComponent("Target.swift").path)
-        )
     }
 
     func testLimiterReportsBackpressureAndRemovesCancelledQueuedRead() async throws {
