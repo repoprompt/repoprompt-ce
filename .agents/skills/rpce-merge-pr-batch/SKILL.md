@@ -1,6 +1,6 @@
 ---
 name: rpce-merge-pr-batch
-description: Safely integrate and merge an explicitly ordered batch of RepoPrompt CE pull requests end to end: preserve a dirty original checkout, isolate each PR in an external disposable worktree, run window- and context-scoped CE `rpce-cli` Agent Mode review, validate locally, require exact-head hosted checks, merge with merge commits, and clean up. Use when an authorized maintainer asks to merge one or more ordered RepoPrompt CE PRs. Do not use for review-only triage, release-only work, or deployment-only work.
+description: "Safely integrate and merge an explicitly ordered batch of RepoPrompt CE pull requests end to end: preserve a dirty original checkout, isolate each PR in an external disposable worktree, run window- and context-scoped CE `rpce-cli` Agent Mode review, validate locally, require exact-head hosted checks, merge with merge commits, and clean up. Use when an authorized maintainer asks to merge one or more ordered RepoPrompt CE PRs. Do not use for review-only triage, release-only work, or deployment-only work."
 ---
 
 # Merge RepoPrompt CE PR Batch
