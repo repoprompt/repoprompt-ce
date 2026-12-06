@@ -1,5 +1,6 @@
 import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptHTTPProviders

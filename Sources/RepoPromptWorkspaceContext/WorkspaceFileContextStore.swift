@@ -72,6 +72,9 @@ package actor WorkspaceFileContextStore {
         }
 
         var exactFileGateForTesting: ExactFileGateForTesting?
+        var codemapPresentationRenderHookForTesting: (
+            @Sendable (WorkspaceCodemapFrozenPresentationBundleID) async -> Void
+        )?
         var watcherActivationFailurePointForNewServicesForTesting: FileSystemService.WatcherActivationFailurePoint?
         var seededShardPreparationShouldFailForTesting = false
         var pendingSeededRootDidBecomeReadyHandler: (@Sendable (String) async -> Void)?
