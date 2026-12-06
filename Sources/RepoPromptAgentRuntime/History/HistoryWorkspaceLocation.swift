@@ -1,15 +1,15 @@
 import Foundation
 
 /// Location evidence for a registered workspace. It grants no session administration authority.
-struct HistoryWorkspaceLocation: Equatable {
-    let runtimeID: UUID
-    let lifecycleGeneration: UInt64
-    let locationGeneration: UInt64
-    let workspaceID: UUID
-    let name: String
-    let directory: URL
+package struct HistoryWorkspaceLocation: Equatable {
+    package let runtimeID: UUID
+    package let lifecycleGeneration: UInt64
+    package let locationGeneration: UInt64
+    package let workspaceID: UUID
+    package let name: String
+    package let directory: URL
 
-    init(
+    package init(
         runtimeID: UUID, lifecycleGeneration: UInt64 = 1, locationGeneration: UInt64 = 1,
         workspaceID: UUID, name: String, directory: URL
     ) {
@@ -22,12 +22,12 @@ struct HistoryWorkspaceLocation: Equatable {
     }
 }
 
-enum HistoryWorkspaceSelector: Equatable {
+package enum HistoryWorkspaceSelector: Equatable {
     case id(UUID)
     case exactName(String)
 }
 
-enum HistoryWorkspaceSelection: Equatable {
+package enum HistoryWorkspaceSelection: Equatable {
     case matched(HistoryWorkspaceLocation)
     case ambiguous
     case unavailable
@@ -35,6 +35,10 @@ enum HistoryWorkspaceSelection: Equatable {
     case notRegistered
 }
 
-struct HistoryWorkspaceLocationResolver {
-    let resolve: @Sendable (HistoryWorkspaceSelector) async -> HistoryWorkspaceSelection
+package struct HistoryWorkspaceLocationResolver {
+    package let resolve: @Sendable (HistoryWorkspaceSelector) async -> HistoryWorkspaceSelection
+
+    package init(resolve: @escaping @Sendable (HistoryWorkspaceSelector) async -> HistoryWorkspaceSelection) {
+        self.resolve = resolve
+    }
 }

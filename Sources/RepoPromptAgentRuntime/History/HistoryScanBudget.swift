@@ -2,8 +2,8 @@ import Foundation
 
 // MARK: - Cooperative Work Budgets
 
-struct HistoryScanDiagnostic: Codable, Equatable {
-    enum Kind: String, Codable, Hashable {
+package struct HistoryScanDiagnostic: Codable, Equatable {
+    package enum Kind: String, Codable, Hashable {
         case workspaceCount = "workspace_count"
         case workspaceDiscovery = "workspace_discovery"
         case workspaceMetadataFileBytes = "workspace_metadata_file_bytes"
@@ -20,7 +20,7 @@ struct HistoryScanDiagnostic: Codable, Equatable {
         case diagnosticCount = "diagnostic_count"
     }
 
-    enum Unit: String, Codable {
+    package enum Unit: String, Codable {
         case workspaces
         case indexes
         case sessions
@@ -29,15 +29,15 @@ struct HistoryScanDiagnostic: Codable, Equatable {
         case milliseconds
     }
 
-    let kind: Kind
-    let retryable: Bool
-    let limit: Int64
-    let consumed: Int64
-    let unit: Unit
-    let phase: String?
-    let count: Int
+    package let kind: Kind
+    package let retryable: Bool
+    package let limit: Int64
+    package let consumed: Int64
+    package let unit: Unit
+    package let phase: String?
+    package let count: Int
 
-    init(
+    package init(
         kind: Kind,
         limit: Int64,
         consumed: Int64,
@@ -55,7 +55,7 @@ struct HistoryScanDiagnostic: Codable, Equatable {
         self.count = max(1, count)
     }
 
-    var makesInventoryIncomplete: Bool {
+    package var makesInventoryIncomplete: Bool {
         switch kind {
         case .workspaceMetadataFileBytes, .workspaceMetadataReadFailure:
             false
@@ -68,32 +68,32 @@ struct HistoryScanDiagnostic: Codable, Equatable {
     }
 }
 
-enum HistoryRemainingTimeDecision {
+package enum HistoryRemainingTimeDecision {
     case sufficient(remaining: Duration)
     case insufficient(HistoryScanDiagnostic)
 }
 
-final class HistoryRequestBudget: @unchecked Sendable {
-    enum ReadKind {
+package final class HistoryRequestBudget: @unchecked Sendable {
+    package enum ReadKind {
         case index
         case transcript
     }
 
-    let startedAt: ContinuousClock.Instant
-    let deadline: ContinuousClock.Instant
-    let maxTurns: Int
-    let yieldEveryTurns: Int
-    let maxIndexBytes: Int64
-    let maxIndexFileBytes: Int64
-    let maxTranscriptBytes: Int64
-    let maxTranscriptFileBytes: Int64
+    package let startedAt: ContinuousClock.Instant
+    package let deadline: ContinuousClock.Instant
+    package let maxTurns: Int
+    package let yieldEveryTurns: Int
+    package let maxIndexBytes: Int64
+    package let maxIndexFileBytes: Int64
+    package let maxTranscriptBytes: Int64
+    package let maxTranscriptFileBytes: Int64
 
     private let nowProvider: @Sendable () -> ContinuousClock.Instant
     private let lock = NSLock()
     private var consumedIndexBytes: Int64 = 0
     private var consumedTranscriptBytes: Int64 = 0
 
-    init(
+    package init(
         startedAt: ContinuousClock.Instant,
         deadline: ContinuousClock.Instant,
         maxTurns: Int,
@@ -115,7 +115,7 @@ final class HistoryRequestBudget: @unchecked Sendable {
         self.nowProvider = nowProvider
     }
 
-    static func standalone(
+    package static func standalone(
         maxElapsed: Duration = .seconds(20),
         maxIndexBytes: Int64 = 128 * 1024 * 1024,
         maxIndexFileBytes: Int64 = 16 * 1024 * 1024,
@@ -137,11 +137,11 @@ final class HistoryRequestBudget: @unchecked Sendable {
         )
     }
 
-    var now: ContinuousClock.Instant {
+    package var now: ContinuousClock.Instant {
         nowProvider()
     }
 
-    func elapsedDiagnostic(phase: String) -> HistoryScanDiagnostic? {
+    package func elapsedDiagnostic(phase: String) -> HistoryScanDiagnostic? {
         let current = now
         guard current >= deadline else { return nil }
         return HistoryScanDiagnostic(
@@ -153,7 +153,7 @@ final class HistoryRequestBudget: @unchecked Sendable {
         )
     }
 
-    func remainingTimeDecision(
+    package func remainingTimeDecision(
         minimumRemaining: Duration,
         phase: String
     ) -> HistoryRemainingTimeDecision {
@@ -171,7 +171,7 @@ final class HistoryRequestBudget: @unchecked Sendable {
         return .sufficient(remaining: remaining)
     }
 
-    func reserveRead(_ bytes: Int64, kind: ReadKind, phase: String) -> HistoryScanDiagnostic? {
+    package func reserveRead(_ bytes: Int64, kind: ReadKind, phase: String) -> HistoryScanDiagnostic? {
         let normalizedBytes = max(0, bytes)
         let perFileLimit = kind == .index ? maxIndexFileBytes : maxTranscriptFileBytes
         let fileKind: HistoryScanDiagnostic.Kind = kind == .index ? .indexFileBytes : .transcriptFileBytes
@@ -214,18 +214,18 @@ final class HistoryRequestBudget: @unchecked Sendable {
     }
 }
 
-struct HistoryInventoryBudget: Equatable {
-    let maxWorkspaces: Int
-    let maxIndexDecodes: Int
-    let maxIndexBytes: Int64
-    let maxIndexFileBytes: Int64
-    let maxWorkspaceMetadataFileBytes: Int64
-    let maxIndexCacheEntries: Int
-    let maxIndexCacheBytes: Int64
-    let maxTranscriptFileBytes: Int64
-    let maxTranscriptCacheBytes: Int64
+package struct HistoryInventoryBudget: Equatable {
+    package let maxWorkspaces: Int
+    package let maxIndexDecodes: Int
+    package let maxIndexBytes: Int64
+    package let maxIndexFileBytes: Int64
+    package let maxWorkspaceMetadataFileBytes: Int64
+    package let maxIndexCacheEntries: Int
+    package let maxIndexCacheBytes: Int64
+    package let maxTranscriptFileBytes: Int64
+    package let maxTranscriptCacheBytes: Int64
 
-    static let `default` = HistoryInventoryBudget(
+    package static let `default` = HistoryInventoryBudget(
         maxWorkspaces: 5000,
         maxIndexDecodes: 2000,
         maxIndexBytes: 128 * 1024 * 1024,
@@ -237,7 +237,7 @@ struct HistoryInventoryBudget: Equatable {
         maxTranscriptCacheBytes: 128 * 1024 * 1024
     )
 
-    init(
+    package init(
         maxWorkspaces: Int,
         maxIndexDecodes: Int,
         maxIndexBytes: Int64,

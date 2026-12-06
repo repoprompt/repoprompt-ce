@@ -1,17 +1,16 @@
 import Foundation
-import MCP
 import RepoPromptSettingsCore
 
-struct HistoryExecutionBudget: Equatable {
-    let maxTurns: Int
-    let maxElapsed: Duration
-    let yieldEveryTurns: Int
-    let maxIndexBytes: Int64
-    let maxIndexFileBytes: Int64
-    let maxTranscriptBytes: Int64
-    let maxTranscriptFileBytes: Int64
+package struct HistoryExecutionBudget: Equatable {
+    package let maxTurns: Int
+    package let maxElapsed: Duration
+    package let yieldEveryTurns: Int
+    package let maxIndexBytes: Int64
+    package let maxIndexFileBytes: Int64
+    package let maxTranscriptBytes: Int64
+    package let maxTranscriptFileBytes: Int64
 
-    static let `default` = HistoryExecutionBudget(
+    package static let `default` = HistoryExecutionBudget(
         maxTurns: 250_000,
         maxElapsed: .seconds(20),
         yieldEveryTurns: 64,
@@ -21,7 +20,7 @@ struct HistoryExecutionBudget: Equatable {
         maxTranscriptFileBytes: 64 * 1024 * 1024
     )
 
-    init(
+    package init(
         maxTurns: Int,
         maxElapsed: Duration,
         yieldEveryTurns: Int,
@@ -48,23 +47,23 @@ struct HistoryExecutionBudget: Equatable {
 /// DTO, or an error DTO). The provider encodes the reply to an MCP `Value` via
 /// `Value(dto)`, matching the sibling window-tool providers — no `[String: Any]`
 /// bridge is involved.
-enum HistoryMCPToolService {
+package enum HistoryMCPToolService {
     /// UserDefaults key shared with GlobalSettingsStore.setHistoryIdleThresholdMinutes.
-    static let idleThresholdSettingsKey = "history.idle_threshold_minutes"
-    static let maxFilesTouchedPerListedSession = 20
-    static let maxGetSessionEntriesPerTurn = 20
+    package static let idleThresholdSettingsKey = "history.idle_threshold_minutes"
+    package static let maxFilesTouchedPerListedSession = 20
+    package static let maxGetSessionEntriesPerTurn = 20
 
     // MARK: - Public Entry Point
 
     /// Execute a `history` tool operation.
     /// - Parameters:
-    ///   - args: The MCP tool arguments (`[String: Value]`). Must contain `"op"`.
+    ///   - args: The MCP tool arguments (`[String: HistoryToolArgumentValue]`). Must contain `"op"`.
     ///   - scanner: A ``HistorySessionScanning`` conformant object for data access.
     /// - Returns: A typed ``HistoryToolReply``. Scanner faults propagate via `throws`;
     ///   argument validation failures surface as a `.error` reply (preserving the tool's
     ///   "return a result with an `error` field" contract rather than throwing).
-    static func execute(
-        args: [String: Value],
+    package static func execute(
+        args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
         budget: HistoryExecutionBudget = .default,
         calendar: Calendar = .current,
@@ -106,8 +105,8 @@ enum HistoryMCPToolService {
 
     // MARK: - list_sessions
 
-    static func executeListSessions(
-        args: [String: Value],
+    package static func executeListSessions(
+        args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryToolReply {
@@ -233,8 +232,8 @@ enum HistoryMCPToolService {
 
     // MARK: - get_session
 
-    static func executeGetSession(
-        args: [String: Value],
+    package static func executeGetSession(
+        args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryToolReply {
@@ -466,11 +465,11 @@ enum HistoryMCPToolService {
     /// scan. `limit` caps matches, not work; without this, a broad query forces a full
     /// `AgentSession` decode across every filtered session. When the cap is hit,
     /// `scan_truncated` is surfaced in the reply.
-    static let defaultMaxSessionsScanned = 200
-    static let absoluteMaxSessionsScanned = 1000
+    package static let defaultMaxSessionsScanned = 200
+    package static let absoluteMaxSessionsScanned = 1000
 
-    static func executeSearch(
-        args: [String: Value],
+    package static func executeSearch(
+        args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryToolReply {
@@ -743,8 +742,8 @@ enum HistoryMCPToolService {
 
     // MARK: - time
 
-    static func executeTime(
-        args: [String: Value],
+    package static func executeTime(
+        args: [String: HistoryToolArgumentValue],
         scanner: HistorySessionScanning,
         requestBudget: HistoryRequestBudget,
         calendar: Calendar
@@ -875,7 +874,7 @@ enum HistoryMCPToolService {
     /// already seen and the record is passed through unchanged. The calendar-grouped `time` op already
     /// walks transcripts and does not call this. See `AgentSessionMetadataRecord`
     /// `.enrichingTranscriptDerivedFields(from:)`.
-    static func enrichingStubBuiltSessions(
+    package static func enrichingStubBuiltSessions(
         _ sessions: [HistoryFilteredSessionRecord],
         scanner: HistorySessionScanning,
         recomputeStale: Bool = false,
@@ -977,7 +976,7 @@ enum HistoryMCPToolService {
         return (enriched, diagnostics, sessionsScanned)
     }
 
-    static func sessionReadFailureDiagnostic(
+    package static func sessionReadFailureDiagnostic(
         phase: String,
         retryable: Bool = true
     ) -> HistoryScanDiagnostic {
@@ -991,7 +990,7 @@ enum HistoryMCPToolService {
         )
     }
 
-    static func sessionReadFailureDiagnostic(
+    package static func sessionReadFailureDiagnostic(
         for error: HistorySessionScannerError,
         phase: String
     ) -> HistoryScanDiagnostic {
@@ -1008,7 +1007,7 @@ enum HistoryMCPToolService {
         }
     }
 
-    static func isRequestWideStop(_ diagnostic: HistoryScanDiagnostic) -> Bool {
+    package static func isRequestWideStop(_ diagnostic: HistoryScanDiagnostic) -> Bool {
         switch diagnostic.kind {
         case .elapsedTime, .transcriptBytes, .turnCount, .indexBytes, .indexCount,
              .workspaceCount, .workspaceDiscovery:

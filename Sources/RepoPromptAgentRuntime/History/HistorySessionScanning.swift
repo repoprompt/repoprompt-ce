@@ -4,7 +4,7 @@ import Foundation
 
 /// Protocol for cross-workspace session metadata scanning.
 /// Used for dependency injection in the MCP tool service (WI-3).
-protocol HistorySessionScanning: Sendable {
+package protocol HistorySessionScanning: Sendable {
     /// Discover all workspace directories and read their session metadata indexes.
     /// Returns one result per workspace that has an AgentSessions directory.
     func scanAllWorkspaces() async throws -> [HistoryWorkspaceScanResult]
@@ -101,7 +101,7 @@ protocol HistorySessionScanning: Sendable {
     ) async throws -> Bool
 }
 
-extension HistorySessionScanning {
+package extension HistorySessionScanning {
     func scanWorkspaces(matching _: String?) async throws -> HistoryInventoryScan {
         try await HistoryInventoryScan(workspaces: scanAllWorkspaces())
     }

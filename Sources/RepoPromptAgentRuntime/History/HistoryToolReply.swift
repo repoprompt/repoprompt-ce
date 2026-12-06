@@ -16,7 +16,7 @@ import Foundation
 // `if let { dict[…] = }` injection is required.
 
 /// The single typed return value of `HistoryMCPToolService.execute`.
-enum HistoryToolReply {
+package enum HistoryToolReply {
     case listSessions(HistoryListSessionsReply)
     case search(HistorySearchReply)
     case time(HistoryTimeReply)
@@ -26,23 +26,23 @@ enum HistoryToolReply {
 
 // MARK: - list_sessions
 
-struct HistoryListSessionsReply: Codable, Equatable {
-    struct SessionDTO: Codable, Equatable {
-        let sessionID: String
-        let sessionName: String
-        let workspaceName: String
-        let firstActivityAt: String
-        let lastActivityAt: String
-        let activeDurationSeconds: Int
-        let turnCount: Int
-        let projectedItemCount: Int
-        let toolCallCount: Int
-        let filesTouched: [String]
-        let filesTouchedCount: Int
-        let hadErrors: Bool
-        let agentKind: String?
-        let agentModel: String?
-        let lastRunState: String?
+package struct HistoryListSessionsReply: Codable, Equatable {
+    package struct SessionDTO: Codable, Equatable {
+        package let sessionID: String
+        package let sessionName: String
+        package let workspaceName: String
+        package let firstActivityAt: String
+        package let lastActivityAt: String
+        package let activeDurationSeconds: Int
+        package let turnCount: Int
+        package let projectedItemCount: Int
+        package let toolCallCount: Int
+        package let filesTouched: [String]
+        package let filesTouchedCount: Int
+        package let hadErrors: Bool
+        package let agentKind: String?
+        package let agentModel: String?
+        package let lastRunState: String?
 
         private enum CodingKeys: String, CodingKey {
             case sessionID = "session_id"
@@ -62,7 +62,7 @@ struct HistoryListSessionsReply: Codable, Equatable {
             case lastRunState = "last_run_state"
         }
 
-        init(
+        package init(
             sessionID: String,
             sessionName: String,
             workspaceName: String,
@@ -97,14 +97,14 @@ struct HistoryListSessionsReply: Codable, Equatable {
         }
     }
 
-    let totalSessions: Int
-    let truncated: Bool
-    let sessionsScanned: Int
-    let scanTruncated: Bool
-    let scanDiagnostics: [HistoryScanDiagnostic]?
-    let totalsAreLowerBounds: Bool?
-    let skippedWorkspaces: [String]?
-    let sessions: [SessionDTO]
+    package let totalSessions: Int
+    package let truncated: Bool
+    package let sessionsScanned: Int
+    package let scanTruncated: Bool
+    package let scanDiagnostics: [HistoryScanDiagnostic]?
+    package let totalsAreLowerBounds: Bool?
+    package let skippedWorkspaces: [String]?
+    package let sessions: [SessionDTO]
 
     private enum CodingKeys: String, CodingKey {
         case totalSessions = "total_sessions"
@@ -116,21 +116,41 @@ struct HistoryListSessionsReply: Codable, Equatable {
         case skippedWorkspaces = "skipped_workspaces"
         case sessions
     }
+
+    package init(
+        totalSessions: Int,
+        truncated: Bool,
+        sessionsScanned: Int,
+        scanTruncated: Bool,
+        scanDiagnostics: [HistoryScanDiagnostic]?,
+        totalsAreLowerBounds: Bool?,
+        skippedWorkspaces: [String]?,
+        sessions: [SessionDTO]
+    ) {
+        self.totalSessions = totalSessions
+        self.truncated = truncated
+        self.sessionsScanned = sessionsScanned
+        self.scanTruncated = scanTruncated
+        self.scanDiagnostics = scanDiagnostics
+        self.totalsAreLowerBounds = totalsAreLowerBounds
+        self.skippedWorkspaces = skippedWorkspaces
+        self.sessions = sessions
+    }
 }
 
 // MARK: - search
 
-struct HistorySearchReply: Codable, Equatable {
-    struct MatchDTO: Codable, Equatable {
-        let sessionID: String
-        let sessionName: String
-        let workspaceName: String
-        let turnIndex: Int
-        let role: String
-        let timestamp: String
-        let snippet: String
-        let source: String
-        let turnRequestText: String?
+package struct HistorySearchReply: Codable, Equatable {
+    package struct MatchDTO: Codable, Equatable {
+        package let sessionID: String
+        package let sessionName: String
+        package let workspaceName: String
+        package let turnIndex: Int
+        package let role: String
+        package let timestamp: String
+        package let snippet: String
+        package let source: String
+        package let turnRequestText: String?
 
         private enum CodingKeys: String, CodingKey {
             case sessionID = "session_id"
@@ -144,7 +164,7 @@ struct HistorySearchReply: Codable, Equatable {
             case turnRequestText = "turn_request_text"
         }
 
-        init(
+        package init(
             sessionID: String,
             sessionName: String,
             workspaceName: String,
@@ -167,18 +187,18 @@ struct HistorySearchReply: Codable, Equatable {
         }
     }
 
-    let totalMatches: Int
-    let truncated: Bool
+    package let totalMatches: Int
+    package let truncated: Bool
     /// True when the per-session transcript scan hit `maxSessionsScanned` before
     /// exhausting the filtered set (distinct from `truncated`, which reflects the
     /// match `limit`). Surface so callers know the scan — not just the results — was
     /// bounded.
-    let scanTruncated: Bool
-    let scanDiagnostics: [HistoryScanDiagnostic]?
-    let totalsAreLowerBounds: Bool?
-    let sessionsScanned: Int
-    let skippedWorkspaces: [String]?
-    let results: [MatchDTO]
+    package let scanTruncated: Bool
+    package let scanDiagnostics: [HistoryScanDiagnostic]?
+    package let totalsAreLowerBounds: Bool?
+    package let sessionsScanned: Int
+    package let skippedWorkspaces: [String]?
+    package let results: [MatchDTO]
 
     private enum CodingKeys: String, CodingKey {
         case totalMatches = "total_matches"
@@ -190,17 +210,37 @@ struct HistorySearchReply: Codable, Equatable {
         case skippedWorkspaces = "skipped_workspaces"
         case results
     }
+
+    package init(
+        totalMatches: Int,
+        truncated: Bool,
+        scanTruncated: Bool,
+        scanDiagnostics: [HistoryScanDiagnostic]?,
+        totalsAreLowerBounds: Bool?,
+        sessionsScanned: Int,
+        skippedWorkspaces: [String]?,
+        results: [MatchDTO]
+    ) {
+        self.totalMatches = totalMatches
+        self.truncated = truncated
+        self.scanTruncated = scanTruncated
+        self.scanDiagnostics = scanDiagnostics
+        self.totalsAreLowerBounds = totalsAreLowerBounds
+        self.sessionsScanned = sessionsScanned
+        self.skippedWorkspaces = skippedWorkspaces
+        self.results = results
+    }
 }
 
 // MARK: - time
 
-struct HistoryTimeReply: Codable, Equatable {
-    struct GroupDTO: Codable, Equatable {
-        struct DetailDTO: Codable, Equatable {
-            let sessionID: String
-            let sessionName: String
-            let activeDurationSeconds: Int
-            let turnCount: Int
+package struct HistoryTimeReply: Codable, Equatable {
+    package struct GroupDTO: Codable, Equatable {
+        package struct DetailDTO: Codable, Equatable {
+            package let sessionID: String
+            package let sessionName: String
+            package let activeDurationSeconds: Int
+            package let turnCount: Int
 
             private enum CodingKeys: String, CodingKey {
                 case sessionID = "session_id"
@@ -208,14 +248,26 @@ struct HistoryTimeReply: Codable, Equatable {
                 case activeDurationSeconds = "active_duration_seconds"
                 case turnCount = "turn_count"
             }
+
+            package init(
+                sessionID: String,
+                sessionName: String,
+                activeDurationSeconds: Int,
+                turnCount: Int
+            ) {
+                self.sessionID = sessionID
+                self.sessionName = sessionName
+                self.activeDurationSeconds = activeDurationSeconds
+                self.turnCount = turnCount
+            }
         }
 
-        let key: String
-        let sessions: Int
-        let activeDurationSeconds: Int
-        let turnCount: Int
-        let toolCallCount: Int
-        let details: [DetailDTO]?
+        package let key: String
+        package let sessions: Int
+        package let activeDurationSeconds: Int
+        package let turnCount: Int
+        package let toolCallCount: Int
+        package let details: [DetailDTO]?
 
         private enum CodingKeys: String, CodingKey {
             case key
@@ -226,7 +278,7 @@ struct HistoryTimeReply: Codable, Equatable {
             case details
         }
 
-        init(
+        package init(
             key: String,
             sessions: Int,
             activeDurationSeconds: Int,
@@ -243,15 +295,15 @@ struct HistoryTimeReply: Codable, Equatable {
         }
     }
 
-    let totalSessions: Int
-    let totalActiveDurationSeconds: Int
-    let truncated: Bool
-    let sessionsScanned: Int
-    let scanTruncated: Bool
-    let scanDiagnostics: [HistoryScanDiagnostic]?
-    let totalsAreLowerBounds: Bool?
-    let skippedWorkspaces: [String]?
-    let groups: [GroupDTO]
+    package let totalSessions: Int
+    package let totalActiveDurationSeconds: Int
+    package let truncated: Bool
+    package let sessionsScanned: Int
+    package let scanTruncated: Bool
+    package let scanDiagnostics: [HistoryScanDiagnostic]?
+    package let totalsAreLowerBounds: Bool?
+    package let skippedWorkspaces: [String]?
+    package let groups: [GroupDTO]
 
     private enum CodingKeys: String, CodingKey {
         case totalSessions = "total_sessions"
@@ -264,21 +316,43 @@ struct HistoryTimeReply: Codable, Equatable {
         case skippedWorkspaces = "skipped_workspaces"
         case groups
     }
+
+    package init(
+        totalSessions: Int,
+        totalActiveDurationSeconds: Int,
+        truncated: Bool,
+        sessionsScanned: Int,
+        scanTruncated: Bool,
+        scanDiagnostics: [HistoryScanDiagnostic]?,
+        totalsAreLowerBounds: Bool?,
+        skippedWorkspaces: [String]?,
+        groups: [GroupDTO]
+    ) {
+        self.totalSessions = totalSessions
+        self.totalActiveDurationSeconds = totalActiveDurationSeconds
+        self.truncated = truncated
+        self.sessionsScanned = sessionsScanned
+        self.scanTruncated = scanTruncated
+        self.scanDiagnostics = scanDiagnostics
+        self.totalsAreLowerBounds = totalsAreLowerBounds
+        self.skippedWorkspaces = skippedWorkspaces
+        self.groups = groups
+    }
 }
 
 // MARK: - get_session
 
-struct HistoryGetSessionReply: Codable, Equatable {
-    struct TokenUsageDTO: Codable, Equatable {
-        let runID: String?
-        let turnID: String?
-        let inputTokens: Int
-        let outputTokens: Int
-        let contextUsedTokens: Int?
-        let estimatedUserInputTokens: Int
-        let estimatedToolInputTokens: Int
-        let estimatedToolOutputTokens: Int
-        let timestamp: String
+package struct HistoryGetSessionReply: Codable, Equatable {
+    package struct TokenUsageDTO: Codable, Equatable {
+        package let runID: String?
+        package let turnID: String?
+        package let inputTokens: Int
+        package let outputTokens: Int
+        package let contextUsedTokens: Int?
+        package let estimatedUserInputTokens: Int
+        package let estimatedToolInputTokens: Int
+        package let estimatedToolOutputTokens: Int
+        package let timestamp: String
 
         private enum CodingKeys: String, CodingKey {
             case runID = "run_id"
@@ -291,17 +365,39 @@ struct HistoryGetSessionReply: Codable, Equatable {
             case estimatedToolOutputTokens = "estimated_tool_output_tokens"
             case timestamp
         }
+
+        package init(
+            runID: String?,
+            turnID: String?,
+            inputTokens: Int,
+            outputTokens: Int,
+            contextUsedTokens: Int?,
+            estimatedUserInputTokens: Int,
+            estimatedToolInputTokens: Int,
+            estimatedToolOutputTokens: Int,
+            timestamp: String
+        ) {
+            self.runID = runID
+            self.turnID = turnID
+            self.inputTokens = inputTokens
+            self.outputTokens = outputTokens
+            self.contextUsedTokens = contextUsedTokens
+            self.estimatedUserInputTokens = estimatedUserInputTokens
+            self.estimatedToolInputTokens = estimatedToolInputTokens
+            self.estimatedToolOutputTokens = estimatedToolOutputTokens
+            self.timestamp = timestamp
+        }
     }
 
-    struct TokenUsageSummaryDTO: Codable, Equatable {
-        let providerInputTokens: Int
-        let providerOutputTokens: Int
-        let estimatedToolInputTokens: Int
-        let estimatedToolOutputTokens: Int
-        let attributedRunCount: Int
-        let unattributedUsageCount: Int
-        let codexLastContextTokens: Int?
-        let codexTotalTokens: Int?
+    package struct TokenUsageSummaryDTO: Codable, Equatable {
+        package let providerInputTokens: Int
+        package let providerOutputTokens: Int
+        package let estimatedToolInputTokens: Int
+        package let estimatedToolOutputTokens: Int
+        package let attributedRunCount: Int
+        package let unattributedUsageCount: Int
+        package let codexLastContextTokens: Int?
+        package let codexTotalTokens: Int?
 
         private enum CodingKeys: String, CodingKey {
             case providerInputTokens = "provider_input_tokens"
@@ -313,15 +409,35 @@ struct HistoryGetSessionReply: Codable, Equatable {
             case codexLastContextTokens = "codex_last_context_tokens"
             case codexTotalTokens = "codex_total_tokens"
         }
+
+        package init(
+            providerInputTokens: Int,
+            providerOutputTokens: Int,
+            estimatedToolInputTokens: Int,
+            estimatedToolOutputTokens: Int,
+            attributedRunCount: Int,
+            unattributedUsageCount: Int,
+            codexLastContextTokens: Int?,
+            codexTotalTokens: Int?
+        ) {
+            self.providerInputTokens = providerInputTokens
+            self.providerOutputTokens = providerOutputTokens
+            self.estimatedToolInputTokens = estimatedToolInputTokens
+            self.estimatedToolOutputTokens = estimatedToolOutputTokens
+            self.attributedRunCount = attributedRunCount
+            self.unattributedUsageCount = unattributedUsageCount
+            self.codexLastContextTokens = codexLastContextTokens
+            self.codexTotalTokens = codexTotalTokens
+        }
     }
 
-    struct EntryDTO: Codable, Equatable {
-        let role: String
-        let timestamp: String?
-        let text: String
-        let truncated: Bool?
+    package struct EntryDTO: Codable, Equatable {
+        package let role: String
+        package let timestamp: String?
+        package let text: String
+        package let truncated: Bool?
 
-        init(role: String, timestamp: String? = nil, text: String, truncated: Bool = false) {
+        package init(role: String, timestamp: String? = nil, text: String, truncated: Bool = false) {
             self.role = role
             self.timestamp = timestamp
             self.text = text
@@ -329,16 +445,16 @@ struct HistoryGetSessionReply: Codable, Equatable {
         }
     }
 
-    struct TurnDTO: Codable, Equatable {
-        let turnIndex: Int
-        let startedAt: String
-        let requestText: String?
-        let toolCallSummary: String?
-        let runIDs: [String]
-        let tokenUsage: [TokenUsageDTO]
-        let entries: [EntryDTO]
-        let truncated: Bool
-        let entriesOmitted: Int?
+    package struct TurnDTO: Codable, Equatable {
+        package let turnIndex: Int
+        package let startedAt: String
+        package let requestText: String?
+        package let toolCallSummary: String?
+        package let runIDs: [String]
+        package let tokenUsage: [TokenUsageDTO]
+        package let entries: [EntryDTO]
+        package let truncated: Bool
+        package let entriesOmitted: Int?
 
         private enum CodingKeys: String, CodingKey {
             case turnIndex = "turn_index"
@@ -352,7 +468,7 @@ struct HistoryGetSessionReply: Codable, Equatable {
             case entriesOmitted = "entries_omitted"
         }
 
-        init(
+        package init(
             turnIndex: Int,
             startedAt: String,
             requestText: String?,
@@ -375,17 +491,17 @@ struct HistoryGetSessionReply: Codable, Equatable {
         }
     }
 
-    let sessionID: String
-    let sessionName: String
-    let workspaceName: String
-    let totalTurns: Int
-    let returnedTurnStart: Int
-    let returnedTurnEnd: Int
-    let truncated: Bool
-    let scanTruncated: Bool?
-    let scanDiagnostics: [HistoryScanDiagnostic]?
-    let tokenUsageSummary: TokenUsageSummaryDTO
-    let turns: [TurnDTO]
+    package let sessionID: String
+    package let sessionName: String
+    package let workspaceName: String
+    package let totalTurns: Int
+    package let returnedTurnStart: Int
+    package let returnedTurnEnd: Int
+    package let truncated: Bool
+    package let scanTruncated: Bool?
+    package let scanDiagnostics: [HistoryScanDiagnostic]?
+    package let tokenUsageSummary: TokenUsageSummaryDTO
+    package let turns: [TurnDTO]
 
     private enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
@@ -400,18 +516,44 @@ struct HistoryGetSessionReply: Codable, Equatable {
         case tokenUsageSummary = "token_usage_summary"
         case turns
     }
+
+    package init(
+        sessionID: String,
+        sessionName: String,
+        workspaceName: String,
+        totalTurns: Int,
+        returnedTurnStart: Int,
+        returnedTurnEnd: Int,
+        truncated: Bool,
+        scanTruncated: Bool?,
+        scanDiagnostics: [HistoryScanDiagnostic]?,
+        tokenUsageSummary: TokenUsageSummaryDTO,
+        turns: [TurnDTO]
+    ) {
+        self.sessionID = sessionID
+        self.sessionName = sessionName
+        self.workspaceName = workspaceName
+        self.totalTurns = totalTurns
+        self.returnedTurnStart = returnedTurnStart
+        self.returnedTurnEnd = returnedTurnEnd
+        self.truncated = truncated
+        self.scanTruncated = scanTruncated
+        self.scanDiagnostics = scanDiagnostics
+        self.tokenUsageSummary = tokenUsageSummary
+        self.turns = turns
+    }
 }
 
 // MARK: - error
 
-struct HistoryErrorReply: Codable, Equatable {
-    let error: String
-    let retryable: Bool?
-    let scanTruncated: Bool?
-    let scanDiagnostics: [HistoryScanDiagnostic]?
-    let suggestion: String?
+package struct HistoryErrorReply: Codable, Equatable {
+    package let error: String
+    package let retryable: Bool?
+    package let scanTruncated: Bool?
+    package let scanDiagnostics: [HistoryScanDiagnostic]?
+    package let suggestion: String?
 
-    init(
+    package init(
         error: String,
         retryable: Bool? = nil,
         scanTruncated: Bool? = nil,

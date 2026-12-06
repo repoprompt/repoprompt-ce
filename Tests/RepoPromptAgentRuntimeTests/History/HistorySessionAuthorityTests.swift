@@ -1,6 +1,5 @@
 import Foundation
-import MCP
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import XCTest
 
 /// History reads must stay inside the saved Workspaces root (no symlinked components below

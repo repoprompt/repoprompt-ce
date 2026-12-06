@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import XCTest
 
 final class HistoryAnalyticsTests: XCTestCase {
