@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 // MARK: - Worktree Merge Conflict Card

@@ -6,6 +6,7 @@ import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContextTestSupport
 import RepoPromptWorkspaceCore
 import XCTest
 

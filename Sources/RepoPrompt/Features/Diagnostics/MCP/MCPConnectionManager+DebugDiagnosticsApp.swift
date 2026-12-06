@@ -2,6 +2,7 @@
 
 import Foundation
 import MCP
+import RepoPromptDesignSystem
 
 #if DEBUG
     extension ServerNetworkManager {

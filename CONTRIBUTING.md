@@ -5,15 +5,15 @@ work manageable and gives maintainers room to review changes carefully.
 
 ## Contribution Gate
 
-New issues and pull requests from accounts that are not approved are closed
-automatically. Maintainers may reopen worthwhile issues after review.
+The issue gate automatically closes new issues from accounts without issue
+approval. Maintainers may reopen worthwhile issues after review. Maintainers
+triage pull requests using the contributor allowlist.
 
-The gate reads the tracked [`.github/APPROVED_CONTRIBUTORS`](.github/APPROVED_CONTRIBUTORS)
-file. The listed people opted in to publishing their GitHub handles. Each entry
-has one capability:
+The issue gate reads [`.github/APPROVED_CONTRIBUTORS`](.github/APPROVED_CONTRIBUTORS).
+The listed people opted in to publishing their GitHub handles.
 
-- `issue`: issues stay open.
-- `pr`: issues and pull requests stay open.
+- An `issue` entry keeps new issues open.
+- A `pr` entry keeps new issues open and records pull request approval.
 
 The allowlist does not grant repository access. Invitations and organization
 membership are managed separately.

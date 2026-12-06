@@ -5,6 +5,7 @@ import MCP
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI

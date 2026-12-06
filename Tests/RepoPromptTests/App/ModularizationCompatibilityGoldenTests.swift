@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import XCTest
 
