@@ -602,14 +602,14 @@ import XCTest
         func testDiffChunkJoinKeepsLegacyTextDecodingSeparateFromMachineBytes() {
             var text = Data()
             for chunk in [Data("first".utf8), Data([0xFF]), Data("last\n".utf8)] {
-                GitService.appendDiffChunk(chunk, to: &text, legacyTextOutput: true)
+                GitOutputParsers.appendDiffChunk(chunk, to: &text, legacyTextOutput: true)
             }
             XCTAssertEqual(text, Data("first\nlast\n".utf8))
-            XCTAssertTrue(GitService.diffTextChunkBytes(Data([0xFF])).isEmpty)
+            XCTAssertTrue(GitOutputParsers.diffTextChunkBytes(Data([0xFF])).isEmpty)
 
             var machine = Data()
             for chunk in [Data([97, 0]), Data([0xFF]), Data([98, 0])] {
-                GitService.appendDiffChunk(chunk, to: &machine, legacyTextOutput: false)
+                GitOutputParsers.appendDiffChunk(chunk, to: &machine, legacyTextOutput: false)
             }
             XCTAssertEqual(machine, Data([97, 0, 0xFF, 98, 0]))
         }
