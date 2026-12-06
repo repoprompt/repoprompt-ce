@@ -3248,7 +3248,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let claim = try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkPromptClaimOutcome(for: session, dispatchID: dispatch).claim)
             vm.agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
             XCTAssertEqual(claim.routineQuietCheckIn, !ordinaryCandidate)
-            XCTAssertEqual(claim.fragment.contains("Nothing needed? Call self_noop."), !ordinaryCandidate)
+            XCTAssertEqual(claim.fragment.contains("Nothing needed? Call self_noop"), !ordinaryCandidate)
             // The production wire policy captures the held attempt. The claim tests vary
             // catalog and attention, not the transport owner underneath the provider.
             let owner = try XCTUnwrap(session.activeRunOwnership)
@@ -3287,7 +3287,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertFalse(released.mustAbortDispatch)
             XCTAssertFalse(try XCTUnwrap(released.claim).routineQuietCheckIn)
             XCTAssertEqual(released.claim?.passive?.receipt.deliveredAttentionOccurrences, [attention.occurrence])
-            XCTAssertFalse(released.text("").contains("Nothing needed? Call self_noop."))
+            XCTAssertFalse(released.text("").contains("Nothing needed? Call self_noop"))
             XCTAssertTrue(session.quietLedger.hasOrdinaryOccurrence(owner: owner), "The actual attention-bearing release, not the earlier reservation, decides quiet qualification")
         }
 
@@ -3359,7 +3359,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 _ = try await capturing.streamAgentMessage(released.message(AgentMessage(systemPrompt: "fixture", userMessage: "routine")), runID: runID)
                 let messages = await capturing.messages
                 XCTAssertEqual(messages.count, 1)
-                XCTAssertEqual(messages[0].userMessage.contains("Nothing needed? Call self_noop."), !withdraw)
+                XCTAssertEqual(messages[0].userMessage.contains("Nothing needed? Call self_noop"), !withdraw)
                 XCTAssertEqual(released.claim?.routineQuietCheckIn, !withdraw)
                 if withdraw {
                     let stillHeld = await manager.debugIsRunCatalogPublicationBeforeMainActorSuspended()

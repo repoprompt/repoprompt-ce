@@ -19,12 +19,16 @@ import XCTest
             try await exerciseRunner(.codexExec)
         }
 
-        func testClaudeRunnerRetainsActualOfferAcrossBenignPolicyRenewal() async throws {
+        func testClaudeRunnerRetainsActualOfferAcrossBenignPolicyRenewalAndUnrelatedRevisionChurn() async throws {
             try await exerciseRetainedOffer(.benign)
         }
 
         func testAbsentOfferCannotResurrectUntilFreshPositiveList() async throws {
             try await exerciseRetainedOffer(.absentThenFresh)
+        }
+
+        func testRegistrationReplacementCannotInheritPredecessorOffer() async throws {
+            try await exerciseRetainedOffer(.registrationReplacement)
         }
 
         func testReconnectionCannotInheritPredecessorOffer() async throws {
@@ -56,7 +60,7 @@ import XCTest
         }
 
         private enum RetainedOfferCase {
-            case benign, absentThenFresh, reconnect, ambiguous, mismatchedIngress, availabilityABA, expiry, committedDeletion, failedDeletion
+            case benign, absentThenFresh, reconnect, ambiguous, mismatchedIngress, availabilityABA, expiry, committedDeletion, failedDeletion, registrationReplacement
 
             var qualifies: Bool {
                 self == .benign || self == .absentThenFresh || self == .expiry
@@ -184,22 +188,25 @@ import XCTest
                 let exactRouteID = endpoint.windowID
                 runRouteID = exactRouteID
                 XCTAssertNotEqual(exactRouteID, windowID, "Provider policy belongs to the admitted writer's route")
-                guard case .added = try await bridge.addMonitorLink(observerSessionID: endpoint.sessionID, rawTargetSessionID: XCTUnwrap(target.activeAgentSessionID).uuidString) else {
+                let targetID = try XCTUnwrap(target.activeAgentSessionID)
+                if retainedOffer == .expiry {
+                    let grantee = endpoint.sessionID
+                    bridge.delegationScopes.test_suppressDecisionDelivery = true
+                    let request = try bridge.delegationScopes.requestScope(
+                        requesterSessionID: grantee, requesterTabID: nil, kind: .session(targetSessionID: targetID),
+                        capabilities: [.observe, .control, .restructure], guardrails: .init(), expiresInSeconds: 60,
+                        reason: nil, idempotencyKey: nil
+                    ).get()
+                    expiringScope = try bridge.delegationScopes.approve(requestID: request.id).get()
+                }
+                let added = await bridge.addMonitorLink(pair: .init(observerSessionID: endpoint.sessionID, targetSessionID: targetID, sourceScopeID: expiringScope?.id))
+                guard case .added = added else {
+                    XCTFail("Fixture link admission: \(added)")
                     throw CancellationError()
                 }
                 let links = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.links(forObserver: endpoint.sessionID)
                 let link = try XCTUnwrap(links.items.first)
                 grant = .init(linkID: link.linkID, generation: link.generation)
-                if retainedOffer == .expiry {
-                    let grantee = endpoint.sessionID
-                    bridge.delegationScopes.test_suppressDecisionDelivery = true
-                    let request = try bridge.delegationScopes.requestScope(
-                        requesterSessionID: grantee, requesterTabID: nil, kind: .tree(rootSessionID: grantee),
-                        capabilities: [.observe], guardrails: .init(), expiresInSeconds: 60,
-                        reason: nil, idempotencyKey: nil
-                    ).get()
-                    expiringScope = try bridge.delegationScopes.approve(requestID: request.id).get()
-                }
                 // Only the retention cases begin with a positive actual list. No fixture installs
                 // a positive projection, expected definition, or route token.
                 if !reusesConnection {
@@ -229,6 +236,28 @@ import XCTest
                 _ = try await provider.listTools()
                 XCTAssertEqual(vm.linkExecutionRuntime.selfNoopHintIsCurrent(for: observer), reusesConnection)
                 let initialOffer = await manager.debugRunCatalogProjection(for: runID)
+                if retainedOffer == .registrationReplacement {
+                    let prior = try XCTUnwrap(initialOffer)
+                    let token = try XCTUnwrap(prior.routeToken)
+                    let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                    let before = await manager.hasCurrentReturnedTool(definition, routeToken: token, projectionRevision: prior.projectionRevision)
+                    XCTAssertTrue(before)
+                    let registry = AppDomainRuntimeComposition.shared.runtime.toolRegistry
+                    let scope = MCPDomainToolRegistrationScope.window(id: token.observerEndpoint.windowID)
+                    let existing = await registry.resolve(toolName: MCPWindowToolName.selfNoop, scope: scope)
+                    let resolved = try XCTUnwrap(existing)
+                    let removed = await registry.unregister(resolved.handle)
+                    XCTAssertEqual(removed, .removed)
+                    let replacement = try await registry.register(
+                        registrationID: MCPDomainToolRegistrationID(), scope: scope, bindings: [resolved.binding]
+                    )
+                    XCTAssertNotEqual(replacement, resolved.handle)
+                    let after = await manager.hasCurrentReturnedTool(definition, routeToken: token, projectionRevision: prior.projectionRevision)
+                    XCTAssertFalse(after, "Identical tool bytes at a replacement registration are not the original offer")
+                    _ = await registry.unregister(replacement)
+                    await cleanup()
+                    return
+                }
                 XCTAssertTrue(observer.endRunAttempt(ifCurrent: catalogAttempt, source: "late-catalog begin idle qualification"))
                 observer.isPreparingInitialWorktree = true
                 observer.oversight.autoWakeOnUpdates = true
@@ -403,6 +432,24 @@ import XCTest
                             }
                         }
                         do {
+                            if retainedOffer == .benign, let prior, let token = prior.routeToken {
+                                let registry = AppDomainRuntimeComposition.shared.runtime.toolRegistry
+                                let existing = await registry.resolve(toolName: MCPWindowToolName.agentSessionLink, scope: .window(id: token.observerEndpoint.windowID))
+                                let binding = try XCTUnwrap(existing?.binding)
+                                let unrelated = try await registry.registerWithResult(
+                                    registrationID: MCPDomainToolRegistrationID(), scope: .window(id: Int.max), bindings: [binding]
+                                )
+                                _ = await registry.unregister(unrelated.handle)
+                                try await Self.churnUnrelatedLinks(around: token.observerEndpoint)
+                                let inputs = await manager.debugCurrentRunCatalogOfferInputs(for: runID)
+                                XCTAssertNotEqual(inputs?.registryRevision, prior.offerInputs?.registryRevision)
+                                XCTAssertNotEqual(inputs?.outboundRevision, prior.offerInputs?.outboundRevision)
+                                XCTAssertNotEqual(inputs?.inboundRevision, prior.offerInputs?.inboundRevision)
+                                let retained = await manager.hasCurrentReturnedTool(
+                                    AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition, routeToken: token, projectionRevision: prior.projectionRevision
+                                )
+                                XCTAssertTrue(retained, "Unrelated window and link churn must not invalidate a direct offer on this socket")
+                            }
                             if retainedOffer == .reconnect {
                                 let next = try await PersistentMCPTestEndpoint.make(label: "retained-offer-reconnect", networkManager: manager, clientName: name, useProductionAgentAdmission: true, requiredToolNames: [MCPWindowToolName.agentSessionLink])
                                 transports.append(next)
@@ -496,7 +543,9 @@ import XCTest
                     }
                 }
                 XCTAssertEqual(sent.count, 1)
-                XCTAssertEqual(try XCTUnwrap(sent.first).contains("Nothing needed? Call self_noop."), catalogBeforeSend)
+                let sentText = try XCTUnwrap(sent.first)
+                XCTAssertEqual(sentText.contains("Nothing needed? Call self_noop, then reply briefly."), catalogBeforeSend && kind == .claudeCode)
+                XCTAssertEqual(sentText.contains("Nothing needed? Call self_noop."), catalogBeforeSend && kind == .codexExec)
                 let owner = try XCTUnwrap(observer.activeRunOwnership)
                 XCTAssertEqual(observer.quietLedger.routineWakeID(owner: owner) == attempt.wakeID, catalogBeforeSend)
                 XCTAssertEqual(observer.quietLedger.hasOrdinaryOccurrence(owner: owner), !catalogBeforeSend)
@@ -514,10 +563,49 @@ import XCTest
                 XCTAssertFalse(remaining?.entries.contains { $0.isRoutineWakeEligible } ?? false)
                 XCTAssertTrue(observer.liveItemIDs.contains(attempt.wakeID))
                 XCTAssertEqual(kind == .claudeCode ? frames.userMessages.count : codex.startedTurns.count, 1)
+                if let expiringScope {
+                    let retainedSample = await manager.debugRunCatalogProjection(for: runID)
+                    let retained = try XCTUnwrap(retainedSample)
+                    let token = try XCTUnwrap(retained.routeToken)
+                    let definition = AgentSessionLinkExecutionRuntime.selfNoopCatalogDefinition
+                    let before = await manager.hasCurrentReturnedTool(definition, routeToken: token, projectionRevision: retained.projectionRevision)
+                    XCTAssertTrue(before)
+                    // Withdraw live consent before asynchronous link-row cleanup.
+                    bridge.delegationScopes.linkConsent.replace([])
+                    defer { bridge.delegationScopes.linkConsent.replace([expiringScope.grant]) }
+                    let after = await manager.hasCurrentReturnedTool(definition, routeToken: token, projectionRevision: retained.projectionRevision)
+                    XCTAssertFalse(after, "A matching offer cannot outlive its last outbound consent")
+                    let unchanged = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(unchanged?.projectionRevision, retained.projectionRevision)
+                }
                 await cleanup()
             } catch {
                 await cleanup()
                 throw error
+            }
+        }
+
+        private static func churnUnrelatedLinks(around endpoint: DomainAgentSessionLinkEndpointIdentity) async throws {
+            let authority = AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority
+            let unrelated = DomainAgentSessionLinkEndpointIdentity(
+                windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: endpoint.bindingTransitionGeneration
+            )
+            for (observer, target) in [(endpoint, unrelated), (unrelated, endpoint)] {
+                guard case let .reserved(reservation, _) = await authority.reserveLink(observer: observer, target: target) else {
+                    XCTFail("Could not reserve unrelated link")
+                    throw CancellationError()
+                }
+                let snapshot = DomainAgentSessionObservationSnapshot(
+                    sessionID: target.sessionID, displayName: "Unrelated link fixture", providerDisplayName: nil,
+                    status: .running, board: .empty, idleForSend: false, pendingInteractionKind: nil,
+                    latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date(timeIntervalSince1970: 1)
+                )
+                _ = await authority.activateLink(reservation: reservation, initialSnapshot: snapshot, sourcePublicationSequence: 0)
+                guard case .revoked = await authority.revoke(linkID: reservation.linkID, generation: reservation.generation, reason: .userRequested) else {
+                    XCTFail("Could not retire unrelated link")
+                    throw CancellationError()
+                }
             }
         }
 

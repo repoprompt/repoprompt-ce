@@ -309,12 +309,20 @@ struct MCPRunCatalogOfferInputs: Equatable {
     let advertisementRevision: UInt64
     let registryID: UUID
     let registryRevision: UInt64
+    let selfNoopRegistration: MCPDomainToolRegistrationHandle?
     let outboundRevision: UInt64
     let inboundRevision: UInt64
     let policyRevision: UUID?
     let connectionPolicyRevision: UInt64
     let connectionIdentity: ObjectIdentifier?
     let clientIdentifier: String?
+
+    func matchesExceptRegistryAndLinks(_ other: Self) -> Bool {
+        advertisementRevision == other.advertisementRevision && registryID == other.registryID
+            && selfNoopRegistration != nil && selfNoopRegistration == other.selfNoopRegistration
+            && policyRevision == other.policyRevision && connectionPolicyRevision == other.connectionPolicyRevision
+            && connectionIdentity == other.connectionIdentity && clientIdentifier == other.clientIdentifier
+    }
 }
 
 final class MCPCatalogAdvertisementClock: @unchecked Sendable {

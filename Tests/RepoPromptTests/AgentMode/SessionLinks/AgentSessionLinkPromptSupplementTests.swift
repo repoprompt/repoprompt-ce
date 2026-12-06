@@ -4496,8 +4496,12 @@ extension AgentSessionLinkPromptClaimStoreTests {
             let routine = try XCTUnwrap(store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render))
             let supports = provider == .codexExec || provider == .claudeCode
             XCTAssertEqual(routine.routineQuietCheckIn, supports)
-            XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop."), supports)
-            if !supports { XCTAssertEqual(routine.fragment, ordinary.fragment) }
+            XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop."), provider == .codexExec)
+            XCTAssertEqual(routine.fragment.contains("Nothing needed? Call self_noop, then reply briefly."), provider == .claudeCode)
+            XCTAssertFalse(ordinary.fragment.contains("Nothing needed? Call self_noop"))
+            if !supports {
+                XCTAssertEqual(routine.fragment, ordinary.fragment)
+            }
             XCTAssertEqual(renderedBits, supports ? [false, true] : [false])
             XCTAssertEqual(Set([ordinary, routine]).count, supports ? 2 : 1)
             let retry = store.claim(dispatchID: dispatch, epoch: epoch, inventory: live, passiveNotices: batch, routineQuietCheckIn: true, render: render)
@@ -4543,7 +4547,8 @@ extension AgentSessionLinkPromptClaimStoreTests {
 
 extension AgentSessionLinkPromptClaimStoreTests {
     func testQuietCopyWholeEnvelopesAcrossProvidersBasesGuidanceAndBudgetFreezeRenderedReceipts() throws {
-        let literal = "Nothing needed? Call self_noop."
+        let codexLiteral = "Nothing needed? Call self_noop."
+        let claudeLiteral = "Nothing needed? Call self_noop, then reply briefly."
         let modes = ["routine", "overflow", "attention", "manual", "periodic", "natural", "task", "piggyback", "waiting"]
         for provider in AgentSessionLinkPromptProviderContext.allCases {
             for reminder in [false, true] {
@@ -4633,11 +4638,18 @@ extension AgentSessionLinkPromptClaimStoreTests {
                         let after = try makeClaim(offersQuiet: basis == "routine" || basis == "overflow" || basis == "attention")
                         let qualifies = AgentSessionLinkPrompts.supportsQuietCheckIn(provider) && (basis == "routine" || basis == "overflow")
                         XCTAssertEqual(
-                            after.fragment.components(separatedBy: literal).count - 1,
-                            qualifies ? 1 : 0,
+                            after.fragment.components(separatedBy: codexLiteral).count - 1,
+                            qualifies && provider == .codexExec ? 1 : 0,
                             "\(provider)/\(basis)/\(reminder)/\(nearCap)"
                         )
-                        if !qualifies { XCTAssertEqual(before.fragment, after.fragment) }
+                        XCTAssertEqual(
+                            after.fragment.components(separatedBy: claudeLiteral).count - 1,
+                            qualifies && provider == .claudeCode ? 1 : 0,
+                            "\(provider)/\(basis)/\(reminder)/\(nearCap)"
+                        )
+                        if !qualifies {
+                            XCTAssertEqual(before.fragment, after.fragment)
+                        }
                         if basis == "attention" {
                             XCTAssertFalse(after.routineQuietCheckIn)
                             XCTAssertEqual(after.passive?.receipt.deliveredAttentionOccurrences.count, 1)
@@ -4664,6 +4676,7 @@ extension AgentSessionLinkPromptClaimStoreTests {
                         let data = try JSONSerialization.data(withJSONObject: measurement, options: [.sortedKeys])
                         print("QUIET_C4_ENVELOPE " + data.base64EncodedString())
                         if qualifies, !reminder, !nearCap, basis == "routine" {
+                            let literal = provider == .claudeCode ? claudeLiteral : codexLiteral
                             let range = try XCTUnwrap(after.fragment.range(of: literal))
                             let hint = String(after.fragment[range])
                             print("W2_TRIAL_HINT " + Data(literal.utf8).base64EncodedString())
