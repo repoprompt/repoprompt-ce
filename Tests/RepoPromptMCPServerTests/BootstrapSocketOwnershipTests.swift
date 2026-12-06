@@ -2,7 +2,6 @@ import Darwin
 import Foundation
 import Logging
 import MCP
-@testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptShared

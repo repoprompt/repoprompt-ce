@@ -1,8 +1,8 @@
 import Foundation
-@testable import RepoPromptApp
 @testable import RepoPromptFileSystem
 import RepoPromptFoundation
 @testable import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContextTestSupport
 import RepoPromptWorkspaceCore
 import XCTest
 

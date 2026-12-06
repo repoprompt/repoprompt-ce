@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-@testable import RepoPromptApp
 import RepoPromptFileSystem
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext

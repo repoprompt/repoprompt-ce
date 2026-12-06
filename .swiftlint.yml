@@ -15,6 +15,7 @@ included:
   - Sources/RepoPromptMCPServer
   - Tests/RepoPromptMCPServerTests
   - Sources/RepoPromptShared
+  - Sources/RepoPromptCodeMapCore/Public
   - Sources/RepoPromptFileSystem
   - Sources/RepoPromptVCS
   - Sources/RepoPromptPersistence
@@ -31,6 +32,7 @@ included:
   - Tests/RepoPromptPersistenceTests
   - Tests/RepoPromptSettingsCoreTests
   - Tests/RepoPromptProviderQuotaTests
+  - Tests/RepoPromptSentryTests
   - Tests/RepoPromptAIContractsTests
   - Tests/RepoPromptACPProvidersTests
   - Tests/RepoPromptAgentProviderContractsTests
@@ -38,6 +40,7 @@ included:
   - Tests/RepoPromptHTTPProvidersTests
   - Tests/RepoPromptCodexProviderTests
   - Tests/RepoPromptTests
+  - Tests/RepoPromptCodeMapPublicAPITests
   - Tests/RepoPromptMCPCoreTests
   - Tests/RepoPromptTestSupport
   - Packages/RepoPromptAgentProviders/Package.swift
