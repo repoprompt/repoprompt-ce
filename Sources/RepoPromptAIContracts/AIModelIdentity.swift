@@ -876,4 +876,34 @@ public enum AIModel: Equatable, Hashable {
     public static func == (lhs: AIModel, rhs: AIModel) -> Bool {
         lhs.identity == rhs.identity
     }
+
+    private static let openAITierPrefix = "openai_tier__"
+    private static let openAIReasoningModeAliases: Set<String> = [
+        "gpt-6-astra-pro",
+        "gpt-6-astra-pro-low",
+        "gpt-6-astra-pro-high",
+        "gpt-6-astra-pro-xhigh",
+        "gpt-6-astra-pro-max"
+    ]
+
+    /// Preserves the user-selected reasoning-mode alias (such as `gpt-6-astra-pro*`) when the
+    /// resolved execution model is its underlying base model (`gpt-6-astra`).
+    public static func readableModelID(
+        selectedID: String, executionID: String?, preservesServiceTierVariants: Bool = false
+    ) -> String {
+        var normalized = selectedID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var unwrappedTier = false
+        while normalized.hasPrefix(openAITierPrefix) {
+            if preservesServiceTierVariants, unwrappedTier { return executionID ?? selectedID }
+            let rest = String(normalized.dropFirst(openAITierPrefix.count))
+            let parts = rest.components(separatedBy: "__")
+            guard parts.count >= 2 else { break }
+            unwrappedTier = true
+            normalized = parts.dropFirst().joined(separator: "__").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard openAIReasoningModeAliases.contains(normalized),
+              executionID == nil || executionID == "gpt-6-astra"
+        else { return executionID ?? selectedID }
+        return selectedID
+    }
 }

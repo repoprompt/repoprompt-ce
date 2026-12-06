@@ -1,8 +1,8 @@
 import Foundation
 import RepoPromptDomainRuntime
 
-struct OracleLaneMarkdownPayload: Equatable {
-    enum Status: String {
+package struct OracleLaneMarkdownPayload: Equatable {
+    package enum Status: String {
         case running = "Running"
         case completed = "Completed"
         case failed = "Failed"
@@ -10,26 +10,54 @@ struct OracleLaneMarkdownPayload: Equatable {
         case unavailable = "Unavailable"
     }
 
-    struct Lane: Equatable {
-        let laneIndex: Int
-        let chatID: String
-        let providerID: String?
-        let modelID: String
-        let effectiveReasoningEffort: String?
-        let status: Status
-        let response: String?
-        let partialResponse: String?
-        let errorCode: String?
-        let errorMessage: String?
+    package struct Lane: Equatable {
+        package let laneIndex: Int
+        package let chatID: String
+        package let providerID: String?
+        package let modelID: String
+        package let effectiveReasoningEffort: String?
+        package let status: Status
+        package let response: String?
+        package let partialResponse: String?
+        package let errorCode: String?
+        package let errorMessage: String?
+
+        package init(
+            laneIndex: Int,
+            chatID: String,
+            providerID: String?,
+            modelID: String,
+            effectiveReasoningEffort: String?,
+            status: Status,
+            response: String?,
+            partialResponse: String?,
+            errorCode: String?,
+            errorMessage: String?
+        ) {
+            self.laneIndex = laneIndex
+            self.chatID = chatID
+            self.providerID = providerID
+            self.modelID = modelID
+            self.effectiveReasoningEffort = effectiveReasoningEffort
+            self.status = status
+            self.response = response
+            self.partialResponse = partialResponse
+            self.errorCode = errorCode
+            self.errorMessage = errorMessage
+        }
     }
 
-    let lanes: [Lane]
+    package let lanes: [Lane]
+
+    package init(lanes: [Lane]) {
+        self.lanes = lanes
+    }
 }
 
-enum OracleLaneMarkdownFormatter {
-    static let unspecifiedMetadata = "Provider default / not specified"
+package enum OracleLaneMarkdownFormatter {
+    package static let unspecifiedMetadata = "Provider default / not specified"
 
-    static func format(_ payload: OracleLaneMarkdownPayload) -> String {
+    package static func format(_ payload: OracleLaneMarkdownPayload) -> String {
         payload.lanes
             .sorted { $0.laneIndex < $1.laneIndex }
             .map(formatLane)

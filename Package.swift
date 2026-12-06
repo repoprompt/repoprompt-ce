@@ -56,6 +56,7 @@ var repoPromptAppDependencies: [Target.Dependency] = [
     "RepoPromptSettingsUI",
     "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
+    "RepoPromptMCPToolOutput",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
     "RepoPromptHTTPProviders",
@@ -109,6 +110,7 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptSettingsUI",
     "RepoPromptDesignSystem",
     "RepoPromptMCPServer",
+    "RepoPromptMCPToolOutput",
     "RepoPromptClaudeProvider",
     "RepoPromptAgentProviderContracts",
     "RepoPromptHTTPProviders",
@@ -540,6 +542,35 @@ let package = Package(
                 "RepoPromptSecureStorage"
             ],
             path: "Tests/RepoPromptSettingsUITests",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
+        ),
+        .target(
+            name: "RepoPromptMCPToolOutput",
+            dependencies: [
+                "RepoPromptACPProviders",
+                "RepoPromptAIContracts",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptFoundation",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptWorkspaceContext",
+                .product(name: "MCP", package: "swift-sdk")
+            ],
+            path: "Sources/RepoPromptMCPToolOutput",
+            swiftSettings: [.define("DEBUG", .when(configuration: .debug)), .enableUpcomingFeature("BareSlashRegexLiterals")]
+        ),
+        .testTarget(
+            name: "RepoPromptMCPToolOutputTests",
+            dependencies: [
+                "RepoPromptMCPToolOutput",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptFoundation",
+                "RepoPromptWorkspaceContext",
+                .product(name: "MCP", package: "swift-sdk")
+            ],
+            path: "Tests/RepoPromptMCPToolOutputTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(

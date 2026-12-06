@@ -1,10 +1,11 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
-extension ToolResultDTOs {
+package extension ToolResultDTOs {
     // MARK: - Apply Edits
 
     /// Compact summary returned by edit tools.
@@ -13,37 +14,37 @@ extension ToolResultDTOs {
     /// - totalLinesChanged – sum of absolute line deltas across all committed chunks.
     /// - totalChunks       – number of diff chunks applied.
     struct EditSummary: Codable, Equatable {
-        let status: String // "success", "partial", "failed", "no_change"
-        let editsRequested: Int
-        let editsApplied: Int
-        let addedLines: Int?
-        let deletedLines: Int?
-        let totalLinesChanged: Int?
-        let totalChunks: Int?
-        let results: [EditOutcome]? // Provided by diff generator utilities
-        let unifiedDiff: String?
-        let cardUnifiedDiff: String?
-        var displayUnifiedDiff: String? {
+        package let status: String // "success", "partial", "failed", "no_change"
+        package let editsRequested: Int
+        package let editsApplied: Int
+        package let addedLines: Int?
+        package let deletedLines: Int?
+        package let totalLinesChanged: Int?
+        package let totalChunks: Int?
+        package let results: [EditOutcome]? // Provided by diff generator utilities
+        package let unifiedDiff: String?
+        package let cardUnifiedDiff: String?
+        package var displayUnifiedDiff: String? {
             [cardUnifiedDiff, unifiedDiff].compactMap(\.self).first { !$0.isEmpty }
         }
 
         // Extra context – used for friendlier UI and fallback reporting
-        let note: String?
-        let fileCreated: Bool?
-        let fileOverwritten: Bool?
-        let reviewStatus: String?
-        let rejectionReason: String?
-        let requiresUserApproval: Bool?
-        let errorMessage: String?
-        let errorCode: String?
-        let retryable: Bool?
-        let retryAfterMilliseconds: Int?
-        let suggestion: String?
-        let operationID: String?
-        let mutationState: String?
-        let freshness: String?
+        package let note: String?
+        package let fileCreated: Bool?
+        package let fileOverwritten: Bool?
+        package let reviewStatus: String?
+        package let rejectionReason: String?
+        package let requiresUserApproval: Bool?
+        package let errorMessage: String?
+        package let errorCode: String?
+        package let retryable: Bool?
+        package let retryAfterMilliseconds: Int?
+        package let suggestion: String?
+        package let operationID: String?
+        package let mutationState: String?
+        package let freshness: String?
 
-        init(
+        package init(
             status: String,
             editsRequested: Int,
             editsApplied: Int,
@@ -124,11 +125,11 @@ extension ToolResultDTOs {
     }
 
     struct ApplyPatchSummary: Codable, Equatable {
-        struct Change: Codable, Equatable {
-            let path: String
-            let kind: String
-            let movePath: String?
-            let diff: String
+        package struct Change: Codable, Equatable {
+            package let path: String
+            package let kind: String
+            package let movePath: String?
+            package let diff: String
 
             private enum CodingKeys: String, CodingKey {
                 case path
@@ -136,13 +137,25 @@ extension ToolResultDTOs {
                 case movePath = "move_path"
                 case diff
             }
+
+            package init(
+                path: String,
+                kind: String,
+                movePath: String?,
+                diff: String
+            ) {
+                self.path = path
+                self.kind = kind
+                self.movePath = movePath
+                self.diff = diff
+            }
         }
 
-        let status: String
-        let changes: [Change]
-        let output: String?
-        let changeCount: Int
-        let summaryOnly: Bool?
+        package let status: String
+        package let changes: [Change]
+        package let output: String?
+        package let changeCount: Int
+        package let summaryOnly: Bool?
 
         private enum CodingKeys: String, CodingKey {
             case status
@@ -151,20 +164,34 @@ extension ToolResultDTOs {
             case changeCount = "change_count"
             case summaryOnly = "summary_only"
         }
+
+        package init(
+            status: String,
+            changes: [Change],
+            output: String?,
+            changeCount: Int,
+            summaryOnly: Bool?
+        ) {
+            self.status = status
+            self.changes = changes
+            self.output = output
+            self.changeCount = changeCount
+            self.summaryOnly = summaryOnly
+        }
     }
 
     // MARK: - Cursor Native Edit
 
     struct CursorNativeEditSummary: Decodable, Equatable {
-        struct Content: Decodable, Equatable {
-            let type: String?
-            let path: String?
-            let oldText: String?
-            let newText: String?
-            let unifiedDiff: String?
-            let oldTextTruncated: Bool?
-            let newTextTruncated: Bool?
-            let diffTruncated: Bool?
+        package struct Content: Decodable, Equatable {
+            package let type: String?
+            package let path: String?
+            package let oldText: String?
+            package let newText: String?
+            package let unifiedDiff: String?
+            package let oldTextTruncated: Bool?
+            package let newTextTruncated: Bool?
+            package let diffTruncated: Bool?
 
             private enum CodingKeys: String, CodingKey {
                 case type
@@ -185,7 +212,7 @@ extension ToolResultDTOs {
                 case diffTruncatedCamel = "diffTruncated"
             }
 
-            init(from decoder: Decoder) throws {
+            package init(from decoder: Decoder) throws {
                 let container = try decoder.container(keyedBy: CodingKeys.self)
                 type = try container.decodeIfPresent(String.self, forKey: .type)
                 path = try container.decodeIfPresent(String.self, forKey: .path)
@@ -204,15 +231,35 @@ extension ToolResultDTOs {
                 diffTruncated = try container.decodeIfPresent(Bool.self, forKey: .diffTruncated)
                     ?? container.decodeIfPresent(Bool.self, forKey: .diffTruncatedCamel)
             }
+
+            package init(
+                type: String?,
+                path: String?,
+                oldText: String?,
+                newText: String?,
+                unifiedDiff: String?,
+                oldTextTruncated: Bool?,
+                newTextTruncated: Bool?,
+                diffTruncated: Bool?
+            ) {
+                self.type = type
+                self.path = path
+                self.oldText = oldText
+                self.newText = newText
+                self.unifiedDiff = unifiedDiff
+                self.oldTextTruncated = oldTextTruncated
+                self.newTextTruncated = newTextTruncated
+                self.diffTruncated = diffTruncated
+            }
         }
 
-        let status: String?
-        let acpStatus: String?
-        let kind: String?
-        let title: String?
-        let content: [Content]?
-        let changeCount: Int?
-        let summaryOnly: Bool?
+        package let status: String?
+        package let acpStatus: String?
+        package let kind: String?
+        package let title: String?
+        package let content: [Content]?
+        package let changeCount: Int?
+        package let summaryOnly: Bool?
 
         private enum CodingKeys: String, CodingKey {
             case status
@@ -223,50 +270,96 @@ extension ToolResultDTOs {
             case changeCount = "change_count"
             case summaryOnly = "summary_only"
         }
+
+        package init(
+            status: String?,
+            acpStatus: String?,
+            kind: String?,
+            title: String?,
+            content: [Content]?,
+            changeCount: Int?,
+            summaryOnly: Bool?
+        ) {
+            self.status = status
+            self.acpStatus = acpStatus
+            self.kind = kind
+            self.title = title
+            self.content = content
+            self.changeCount = changeCount
+            self.summaryOnly = summaryOnly
+        }
     }
 
     // MARK: - Chat Send
 
     struct ChatSendDTO: Codable, Equatable {
-        struct Diff: Codable, Equatable {
-            let path: String
-            let patch: String
+        package struct Diff: Codable, Equatable {
+            package let path: String
+            package let patch: String
+
+            package init(
+                path: String,
+                patch: String
+            ) {
+                self.path = path
+                self.patch = patch
+            }
         }
 
-        struct OracleLaneErrorDTO: Codable, Equatable {
-            let code: String
-            let message: String
-            let partialResponse: String?
+        package struct OracleLaneErrorDTO: Codable, Equatable {
+            package let code: String
+            package let message: String
+            package let partialResponse: String?
 
             private enum CodingKeys: String, CodingKey {
                 case code
                 case message
                 case partialResponse = "partial_response"
             }
+
+            package init(
+                code: String,
+                message: String,
+                partialResponse: String?
+            ) {
+                self.code = code
+                self.message = message
+                self.partialResponse = partialResponse
+            }
         }
 
-        struct OracleLaneDTO: Codable, Equatable {
-            struct ExecutionProfileDTO: Codable, Equatable {
-                let providerID: String
-                let modelID: String
-                let effectiveReasoningEffort: String?
+        package struct OracleLaneDTO: Codable, Equatable {
+            package struct ExecutionProfileDTO: Codable, Equatable {
+                package let providerID: String
+                package let modelID: String
+                package let effectiveReasoningEffort: String?
 
                 private enum CodingKeys: String, CodingKey {
                     case providerID = "provider_id"
                     case modelID = "model_id"
                     case effectiveReasoningEffort = "effective_reasoning_effort"
                 }
+
+                package init(
+                    providerID: String,
+                    modelID: String,
+                    effectiveReasoningEffort: String?
+                ) {
+                    self.providerID = providerID
+                    self.modelID = modelID
+                    self.effectiveReasoningEffort = effectiveReasoningEffort
+                }
             }
 
-            let laneIndex: Int
-            let role: String
-            let chatID: String
-            let providerID: String?
-            let modelID: String
-            let status: String
-            let executionProfile: ExecutionProfileDTO?
-            let response: String?
-            let error: OracleLaneErrorDTO?
+            package let laneIndex: Int
+            package let role: String
+            package let chatID: String
+            package let providerID: String?
+            package let modelID: String
+            package let status: String
+            package let executionProfile: ExecutionProfileDTO?
+            package let response: String?
+            package let error: OracleLaneErrorDTO?
 
             private enum CodingKeys: String, CodingKey {
                 case laneIndex = "lane_index"
@@ -279,24 +372,54 @@ extension ToolResultDTOs {
                 case response
                 case error
             }
+
+            package init(
+                laneIndex: Int,
+                role: String,
+                chatID: String,
+                providerID: String?,
+                modelID: String,
+                status: String,
+                executionProfile: ExecutionProfileDTO?,
+                response: String?,
+                error: OracleLaneErrorDTO?
+            ) {
+                self.laneIndex = laneIndex
+                self.role = role
+                self.chatID = chatID
+                self.providerID = providerID
+                self.modelID = modelID
+                self.status = status
+                self.executionProfile = executionProfile
+                self.response = response
+                self.error = error
+            }
         }
 
-        struct OracleWarningDTO: Codable, Equatable {
-            let code: String
-            let message: String
+        package struct OracleWarningDTO: Codable, Equatable {
+            package let code: String
+            package let message: String
+
+            package init(
+                code: String,
+                message: String
+            ) {
+                self.code = code
+                self.message = message
+            }
         }
 
-        let chatID: String?
-        let mode: String?
-        let response: String?
-        let diffs: [Diff]?
-        let errors: [String]?
-        let oracleGroupID: String?
-        let oracleReconciliationGuidance: String?
-        let status: String?
-        let oracleCount: Int?
-        let oracleResults: [OracleLaneDTO]?
-        let warnings: [OracleWarningDTO]?
+        package let chatID: String?
+        package let mode: String?
+        package let response: String?
+        package let diffs: [Diff]?
+        package let errors: [String]?
+        package let oracleGroupID: String?
+        package let oracleReconciliationGuidance: String?
+        package let status: String?
+        package let oracleCount: Int?
+        package let oracleResults: [OracleLaneDTO]?
+        package let warnings: [OracleWarningDTO]?
 
         private enum CodingKeys: String, CodingKey {
             case chatID = "chat_id"
@@ -313,7 +436,7 @@ extension ToolResultDTOs {
             case warnings
         }
 
-        init(
+        package init(
             chatID: String?,
             mode: String?,
             response: String?,
@@ -339,7 +462,7 @@ extension ToolResultDTOs {
             self.warnings = warnings
         }
 
-        init(from decoder: Decoder) throws {
+        package init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             chatID = try container.decodeIfPresent(String.self, forKey: .chatID)
             mode = try container.decodeIfPresent(String.self, forKey: .mode)
@@ -358,7 +481,7 @@ extension ToolResultDTOs {
             warnings = try container.decodeIfPresent([OracleWarningDTO].self, forKey: .warnings)
         }
 
-        func encode(to encoder: Encoder) throws {
+        package func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
             try container.encodeIfPresent(chatID, forKey: .chatID)
             try container.encodeIfPresent(mode, forKey: .mode)
@@ -377,18 +500,18 @@ extension ToolResultDTOs {
     // MARK: - Context Builder
 
     struct ContextBuilderDTO: Codable, Equatable {
-        let tabID: String?
-        let status: String?
-        let prompt: String?
-        let fileCount: Int?
-        let totalTokens: Int?
-        let selection: String?
-        let responseType: String?
-        let plan: ChatSendDTO?
-        let review: ChatSendDTO?
-        let followUpHint: String?
-        let message: String?
-        let summary: String?
+        package let tabID: String?
+        package let status: String?
+        package let prompt: String?
+        package let fileCount: Int?
+        package let totalTokens: Int?
+        package let selection: String?
+        package let responseType: String?
+        package let plan: ChatSendDTO?
+        package let review: ChatSendDTO?
+        package let followUpHint: String?
+        package let message: String?
+        package let summary: String?
 
         private enum CodingKeys: String, CodingKey {
             case tabID = "context_id"
@@ -409,7 +532,7 @@ extension ToolResultDTOs {
             case tabID = "tab_id"
         }
 
-        init(from decoder: Decoder) throws {
+        package init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
 
@@ -427,21 +550,59 @@ extension ToolResultDTOs {
             message = try container.decodeIfPresent(String.self, forKey: .message)
             summary = try container.decodeIfPresent(String.self, forKey: .summary)
         }
+
+        package init(
+            tabID: String?,
+            status: String?,
+            prompt: String?,
+            fileCount: Int?,
+            totalTokens: Int?,
+            selection: String?,
+            responseType: String?,
+            plan: ChatSendDTO?,
+            review: ChatSendDTO?,
+            followUpHint: String?,
+            message: String?,
+            summary: String?
+        ) {
+            self.tabID = tabID
+            self.status = status
+            self.prompt = prompt
+            self.fileCount = fileCount
+            self.totalTokens = totalTokens
+            self.selection = selection
+            self.responseType = responseType
+            self.plan = plan
+            self.review = review
+            self.followUpHint = followUpHint
+            self.message = message
+            self.summary = summary
+        }
     }
 
     // MARK: - Models
 
     struct SupportedModesInfo: Codable, Equatable {
-        let chat: Bool
-        let plan: Bool
-        let review: Bool
+        package let chat: Bool
+        package let plan: Bool
+        package let review: Bool
+
+        package init(
+            chat: Bool,
+            plan: Bool,
+            review: Bool
+        ) {
+            self.chat = chat
+            self.plan = plan
+            self.review = review
+        }
     }
 
     struct ModelInfo: Codable, Equatable {
-        let id: String
-        let name: String
-        let description: String?
-        let supportedModes: SupportedModesInfo?
+        package let id: String
+        package let name: String
+        package let description: String?
+        package let supportedModes: SupportedModesInfo?
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -449,31 +610,51 @@ extension ToolResultDTOs {
             case description
             case supportedModes = "supported_modes"
         }
+
+        package init(
+            id: String,
+            name: String,
+            description: String?,
+            supportedModes: SupportedModesInfo?
+        ) {
+            self.id = id
+            self.name = name
+            self.description = description
+            self.supportedModes = supportedModes
+        }
     }
 
     struct ListModelsReply: Codable, Equatable {
-        let models: [ModelInfo]
-        let total: Int
+        package let models: [ModelInfo]
+        package let total: Int
+
+        package init(
+            models: [ModelInfo],
+            total: Int
+        ) {
+            self.models = models
+            self.total = total
+        }
     }
 
     // MARK: - File Actions
 
     struct FileActionReply: Codable, Equatable {
-        let status: String // "ok" or error/other statuses
-        let action: String // "create", "delete", "move"
-        let path: String
-        let newPath: String? // present for move/rename
-        let warning: String?
-        let operationID: String?
-        let mutationState: String?
-        let freshness: String?
-        let errorMessage: String?
-        let errorCode: String?
-        let retryable: Bool?
-        let retryAfterMilliseconds: Int?
-        let suggestion: String?
+        package let status: String // "ok" or error/other statuses
+        package let action: String // "create", "delete", "move"
+        package let path: String
+        package let newPath: String? // present for move/rename
+        package let warning: String?
+        package let operationID: String?
+        package let mutationState: String?
+        package let freshness: String?
+        package let errorMessage: String?
+        package let errorCode: String?
+        package let retryable: Bool?
+        package let retryAfterMilliseconds: Int?
+        package let suggestion: String?
 
-        init(
+        package init(
             status: String,
             action: String,
             path: String,
@@ -524,10 +705,10 @@ extension ToolResultDTOs {
 
     /// Compact identifier for a copy preset
     struct CopyPresetDescriptorDTO: Codable, Equatable {
-        let id: String // UUID string
-        let name: String
-        let kind: String? // CopyPresetKind.rawValue
-        let isBuiltIn: Bool
+        package let id: String // UUID string
+        package let name: String
+        package let kind: String? // CopyPresetKind.rawValue
+        package let isBuiltIn: Bool
 
         private enum CodingKeys: String, CodingKey {
             case id
@@ -535,22 +716,34 @@ extension ToolResultDTOs {
             case kind
             case isBuiltIn = "is_built_in"
         }
+
+        package init(
+            id: String,
+            name: String,
+            kind: String?,
+            isBuiltIn: Bool
+        ) {
+            self.id = id
+            self.name = name
+            self.kind = kind
+            self.isBuiltIn = isBuiltIn
+        }
     }
 
     /// Full preset listing with configuration details
     struct CopyPresetListItemDTO: Codable, Equatable {
-        let preset: CopyPresetDescriptorDTO
-        let description: String?
-        let icon: String?
+        package let preset: CopyPresetDescriptorDTO
+        package let description: String?
+        package let icon: String?
 
         // Raw preset fields (may be nil meaning "uses workspace/UI defaults")
-        let includeFiles: Bool?
-        let includeUserPrompt: Bool?
-        let includeMetaPrompts: Bool?
-        let includeFileTree: Bool?
-        let fileTreeMode: String? // "auto"|"full"|"selected"|"none"|nil
-        let codeMapUsage: String? // "auto"|"complete"|"selected"|"none"|nil
-        let gitInclusion: String? // "none"|"selected"|"complete"|nil
+        package let includeFiles: Bool?
+        package let includeUserPrompt: Bool?
+        package let includeMetaPrompts: Bool?
+        package let includeFileTree: Bool?
+        package let fileTreeMode: String? // "auto"|"full"|"selected"|"none"|nil
+        package let codeMapUsage: String? // "auto"|"complete"|"selected"|"none"|nil
+        package let gitInclusion: String? // "none"|"selected"|"complete"|nil
 
         private enum CodingKeys: String, CodingKey {
             case preset
@@ -564,43 +757,87 @@ extension ToolResultDTOs {
             case codeMapUsage = "codemap_usage"
             case gitInclusion = "git_inclusion"
         }
+
+        package init(
+            preset: CopyPresetDescriptorDTO,
+            description: String?,
+            icon: String?,
+            includeFiles: Bool?,
+            includeUserPrompt: Bool?,
+            includeMetaPrompts: Bool?,
+            includeFileTree: Bool?,
+            fileTreeMode: String?,
+            codeMapUsage: String?,
+            gitInclusion: String?
+        ) {
+            self.preset = preset
+            self.description = description
+            self.icon = icon
+            self.includeFiles = includeFiles
+            self.includeUserPrompt = includeUserPrompt
+            self.includeMetaPrompts = includeMetaPrompts
+            self.includeFileTree = includeFileTree
+            self.fileTreeMode = fileTreeMode
+            self.codeMapUsage = codeMapUsage
+            self.gitInclusion = gitInclusion
+        }
     }
 
     /// Active vs effective preset context (for override scenarios)
     struct CopyPresetContextDTO: Codable, Equatable {
-        let active: CopyPresetDescriptorDTO
-        let effective: CopyPresetDescriptorDTO // equals active if no override
-        let isOverridden: Bool
+        package let active: CopyPresetDescriptorDTO
+        package let effective: CopyPresetDescriptorDTO // equals active if no override
+        package let isOverridden: Bool
 
         private enum CodingKeys: String, CodingKey {
             case active
             case effective
             case isOverridden = "is_overridden"
         }
+
+        package init(
+            active: CopyPresetDescriptorDTO,
+            effective: CopyPresetDescriptorDTO,
+            isOverridden: Bool
+        ) {
+            self.active = active
+            self.effective = effective
+            self.isOverridden = isOverridden
+        }
     }
 
     /// Summary of how selection would render under a copy preset
     struct CopyPresetProjectionSummaryDTO: Codable, Equatable {
-        let codeMapUsage: String
-        let includesFiles: Bool
-        let totalTokens: Int
+        package let codeMapUsage: String
+        package let includesFiles: Bool
+        package let totalTokens: Int
 
         private enum CodingKeys: String, CodingKey {
             case codeMapUsage = "codemap_usage"
             case includesFiles = "includes_files"
             case totalTokens = "total_tokens"
         }
+
+        package init(
+            codeMapUsage: String,
+            includesFiles: Bool,
+            totalTokens: Int
+        ) {
+            self.codeMapUsage = codeMapUsage
+            self.includesFiles = includesFiles
+            self.totalTokens = totalTokens
+        }
     }
 
     // MARK: - Unified prompt + selection + context (codemaps-first)
 
     struct TokenAccountingDTO: Codable, Equatable {
-        let status: String
-        let source: String
-        let refreshPending: Bool
-        let incompleteComponents: [String]?
+        package let status: String
+        package let source: String
+        package let refreshPending: Bool
+        package let incompleteComponents: [String]?
 
-        init(
+        package init(
             status: String,
             source: String,
             refreshPending: Bool,
@@ -621,19 +858,19 @@ extension ToolResultDTOs {
     }
 
     struct TokenStats: Codable, Equatable {
-        let total: Int
-        let files: Int
-        let prompt: Int?
-        let fileTree: Int?
-        let meta: Int?
-        let git: Int?
-        let other: Int?
+        package let total: Int
+        package let files: Int
+        package let prompt: Int?
+        package let fileTree: Int?
+        package let meta: Int?
+        package let git: Int?
+        package let other: Int?
         /// Token count from full files and slices (excludes codemaps)
-        let filesContent: Int?
+        package let filesContent: Int?
         /// Token count from codemaps only
-        let codemaps: Int?
+        package let codemaps: Int?
 
-        init(
+        package init(
             total: Int,
             files: Int,
             prompt: Int? = nil,
@@ -671,36 +908,36 @@ extension ToolResultDTOs {
     // MARK: - Prompt (read/write)
 
     struct PromptReply: Codable, Equatable {
-        let prompt: String
-        let lines: Int
+        package let prompt: String
+        package let lines: Int
 
         // Preset information
-        let copyPresetName: String?
-        let chatPresetName: String?
-        let chatMode: String? // "chat", "plan", "review"
+        package let copyPresetName: String?
+        package let chatPresetName: String?
+        package let chatMode: String? // "chat", "plan", "review"
 
         // Configuration breakdown (what's included in the prompt)
-        let includesFiles: Bool?
-        let includesFileTree: Bool?
-        let includesCodemaps: Bool?
-        let includesGitDiff: Bool?
-        let includesUserPrompt: Bool?
-        let includesMetaPrompts: Bool?
-        let includesStoredPrompts: Bool?
+        package let includesFiles: Bool?
+        package let includesFileTree: Bool?
+        package let includesCodemaps: Bool?
+        package let includesGitDiff: Bool?
+        package let includesUserPrompt: Bool?
+        package let includesMetaPrompts: Bool?
+        package let includesStoredPrompts: Bool?
 
         // Detailed settings
-        let fileTreeMode: String? // "auto", "full", "selected", "none"
-        let codeMapUsage: String? // "none", "auto", "complete", "selected"
-        let gitInclusion: String? // "none", "selected", "complete"
+        package let fileTreeMode: String? // "auto", "full", "selected", "none"
+        package let codeMapUsage: String? // "none", "auto", "complete", "selected"
+        package let gitInclusion: String? // "none", "selected", "complete"
 
         // Token counts
-        let effectiveTokens: Int? // Tokens for the actual prompt being sent
-        let fullFilesTokens: Int? // Tokens if full files were included
+        package let effectiveTokens: Int? // Tokens for the actual prompt being sent
+        package let fullFilesTokens: Int? // Tokens if full files were included
 
         // Codemap details (when codemaps are included)
-        let codeMapFileCount: Int? // Number of files with codemaps
-        let codeMapTokens: Int? // Tokens consumed by codemaps
-        let codeMapFiles: [String]? // List of file paths with codemaps
+        package let codeMapFileCount: Int? // Number of files with codemaps
+        package let codeMapTokens: Int? // Tokens consumed by codemaps
+        package let codeMapFiles: [String]? // List of file paths with codemaps
 
         private enum CodingKeys: String, CodingKey {
             case prompt
@@ -724,17 +961,61 @@ extension ToolResultDTOs {
             case codeMapTokens = "codemap_tokens"
             case codeMapFiles = "codemap_files"
         }
+
+        package init(
+            prompt: String,
+            lines: Int,
+            copyPresetName: String?,
+            chatPresetName: String?,
+            chatMode: String?,
+            includesFiles: Bool?,
+            includesFileTree: Bool?,
+            includesCodemaps: Bool?,
+            includesGitDiff: Bool?,
+            includesUserPrompt: Bool?,
+            includesMetaPrompts: Bool?,
+            includesStoredPrompts: Bool?,
+            fileTreeMode: String?,
+            codeMapUsage: String?,
+            gitInclusion: String?,
+            effectiveTokens: Int?,
+            fullFilesTokens: Int?,
+            codeMapFileCount: Int?,
+            codeMapTokens: Int?,
+            codeMapFiles: [String]?
+        ) {
+            self.prompt = prompt
+            self.lines = lines
+            self.copyPresetName = copyPresetName
+            self.chatPresetName = chatPresetName
+            self.chatMode = chatMode
+            self.includesFiles = includesFiles
+            self.includesFileTree = includesFileTree
+            self.includesCodemaps = includesCodemaps
+            self.includesGitDiff = includesGitDiff
+            self.includesUserPrompt = includesUserPrompt
+            self.includesMetaPrompts = includesMetaPrompts
+            self.includesStoredPrompts = includesStoredPrompts
+            self.fileTreeMode = fileTreeMode
+            self.codeMapUsage = codeMapUsage
+            self.gitInclusion = gitInclusion
+            self.effectiveTokens = effectiveTokens
+            self.fullFilesTokens = fullFilesTokens
+            self.codeMapFileCount = codeMapFileCount
+            self.codeMapTokens = codeMapTokens
+            self.codeMapFiles = codeMapFiles
+        }
     }
 
     // MARK: - Prompt Export
 
     struct PromptExportReply: Codable, Equatable {
-        let path: String
-        let tokens: Int
-        let bytes: Int
-        let files: [SelectedFileInfo]
+        package let path: String
+        package let tokens: Int
+        package let bytes: Int
+        package let files: [SelectedFileInfo]
         /// The copy preset used for this export (if overridden or for informational purposes)
-        let copyPreset: CopyPresetDescriptorDTO?
+        package let copyPreset: CopyPresetDescriptorDTO?
 
         private enum CodingKeys: String, CodingKey {
             case path
@@ -743,20 +1024,40 @@ extension ToolResultDTOs {
             case files
             case copyPreset = "copy_preset"
         }
+
+        package init(
+            path: String,
+            tokens: Int,
+            bytes: Int,
+            files: [SelectedFileInfo],
+            copyPreset: CopyPresetDescriptorDTO?
+        ) {
+            self.path = path
+            self.tokens = tokens
+            self.bytes = bytes
+            self.files = files
+            self.copyPreset = copyPreset
+        }
     }
 
     /// Reply for list_presets operation
     struct PresetsListReply: Codable, Equatable {
-        let presets: [CopyPresetListItemDTO]
+        package let presets: [CopyPresetListItemDTO]
+
+        package init(
+            presets: [CopyPresetListItemDTO]
+        ) {
+            self.presets = presets
+        }
     }
 
     /// Envelope for prompt tool results (discriminated by `op` field)
     struct PromptToolEnvelope: Codable, Equatable {
-        let op: String
-        let prompt: PromptReply?
-        let export: PromptExportReply?
-        let presetsList: PresetsListReply?
-        let selectedPreset: CopyPresetDescriptorDTO?
+        package let op: String
+        package let prompt: PromptReply?
+        package let export: PromptExportReply?
+        package let presetsList: PresetsListReply?
+        package let selectedPreset: CopyPresetDescriptorDTO?
 
         private enum CodingKeys: String, CodingKey {
             case op
@@ -766,49 +1067,63 @@ extension ToolResultDTOs {
             case selectedPreset = "selected_preset"
         }
 
-        static func forPrompt(_ reply: PromptReply, op: String) -> PromptToolEnvelope {
+        package static func forPrompt(_ reply: PromptReply, op: String) -> PromptToolEnvelope {
             PromptToolEnvelope(op: op, prompt: reply, export: nil, presetsList: nil, selectedPreset: nil)
         }
 
-        static func forExport(_ reply: PromptExportReply) -> PromptToolEnvelope {
+        package static func forExport(_ reply: PromptExportReply) -> PromptToolEnvelope {
             PromptToolEnvelope(op: "export", prompt: nil, export: reply, presetsList: nil, selectedPreset: nil)
         }
 
-        static func forPresetsList(_ presets: [CopyPresetListItemDTO]) -> PromptToolEnvelope {
+        package static func forPresetsList(_ presets: [CopyPresetListItemDTO]) -> PromptToolEnvelope {
             PromptToolEnvelope(op: "list_presets", prompt: nil, export: nil, presetsList: PresetsListReply(presets: presets), selectedPreset: nil)
         }
 
-        static func forSelectPreset(_ preset: CopyPresetDescriptorDTO) -> PromptToolEnvelope {
+        package static func forSelectPreset(_ preset: CopyPresetDescriptorDTO) -> PromptToolEnvelope {
             PromptToolEnvelope(op: "select_preset", prompt: nil, export: nil, presetsList: nil, selectedPreset: preset)
+        }
+
+        package init(
+            op: String,
+            prompt: PromptReply?,
+            export: PromptExportReply?,
+            presetsList: PresetsListReply?,
+            selectedPreset: CopyPresetDescriptorDTO?
+        ) {
+            self.op = op
+            self.prompt = prompt
+            self.export = export
+            self.presetsList = presetsList
+            self.selectedPreset = selectedPreset
         }
     }
 
     /// Unified prompt-context payload for `workspace_context`
     struct PromptContextDTO: Codable, Equatable {
-        let prompt: String
-        let selection: SelectedFilesReply?
+        package let prompt: String
+        package let selection: SelectedFilesReply?
         /// When requested, raw content blocks (from selected files)
-        let fileBlocks: [String]?
+        package let fileBlocks: [String]?
         /// When requested (default), the codemap aggregation + unmapped files
-        let codeStructure: SelectedCodeStructureDTO?
+        package let codeStructure: SelectedCodeStructureDTO?
         /// Optional selected file tree
-        let fileTree: FileTreeDTO?
+        package let fileTree: FileTreeDTO?
         /// Optional token stats (normalized/agent view - always includes codemaps)
-        let tokenStats: TokenStats?
+        package let tokenStats: TokenStats?
         /// Token stats matching user's copy preset settings (codemaps may be disabled)
-        let userTokenStats: TokenStats?
+        package let userTokenStats: TokenStats?
         /// Explains why tokenStats and userTokenStats differ (e.g., codemap settings)
-        let tokenStatsNote: String?
+        package let tokenStatsNote: String?
         /// Cache freshness and pending refresh state for token fields.
-        let tokenAccounting: TokenAccountingDTO?
+        package let tokenAccounting: TokenAccountingDTO?
         /// Active and effective copy preset information (when override is used)
-        let copyPreset: CopyPresetContextDTO?
+        package let copyPreset: CopyPresetContextDTO?
         /// Available copy presets (when include contains "presets")
-        let copyPresets: [CopyPresetListItemDTO]?
+        package let copyPresets: [CopyPresetListItemDTO]?
         /// Active logical→effective worktree scope for filesystem-derived context.
-        let worktreeScope: WorktreeScopeDTO?
+        package let worktreeScope: WorktreeScopeDTO?
 
-        init(
+        package init(
             prompt: String,
             selection: SelectedFilesReply?,
             fileBlocks: [String]?,
@@ -853,7 +1168,7 @@ extension ToolResultDTOs {
     }
 }
 
-extension ToolResultDTOs.TokenStats {
+package extension ToolResultDTOs.TokenStats {
     static func from(breakdown: TokenComponentBreakdown, files filesTokens: Int, content filesContentTokens: Int?, codemaps codemapsTokens: Int?) -> Self {
         let promptTokens = breakdown.promptDisplay
         let metaTokens = breakdown.instructions
