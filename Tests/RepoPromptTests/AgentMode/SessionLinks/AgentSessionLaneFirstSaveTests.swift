@@ -3079,79 +3079,48 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
         return (childSessionID, target.tabID)
     }
 
-    /// A persisted `running` header plus an unhydrated idle-looking stub must still refuse the
-    /// unlink before it happens, keeping the link and the tab retryably intact.
-    func testUnhydratedChildStubKeepsPersistedActiveHeaderBlocking() async throws {
-        try await withFixture { fixture in
-            let host = WindowStatesManager.shared
-            let viewModel = fixture.window.agentModeViewModel
-            let linked = try await makeLinkedOverseer(fixture: fixture)
-            defer {
-                linked.bridge.freezeForTermination()
-                AgentSessionLinkRuntimeBridge.shared.attach(host: host)
-            }
-            let lane = try await createLinkedLane(
-                fixture: fixture, overseer: linked,
-                name: "Unhydrated-stub parent", idempotencyKey: "unhydrated-stub-blocks"
-            )
-            let child = try await seedUnhydratedBoundChild(
-                fixture: fixture, viewModel: viewModel, laneSessionID: lane.sessionID,
-                persistedRunState: AgentSessionRunState.running.rawValue
-            )
-            let blocked = await host.agentSessionLinkHasPersistedActiveChildSessions(
-                parentSessionID: lane.sessionID
-            )
-            XCTAssertTrue(blocked, "the unhydrated stub must not clear the persisted block")
-            let outcome = await linked.bridge.retireLane(
-                observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID
-            )
-            XCTAssertEqual(outcome, .notRetired(sessionID: lane.sessionID, reason: .laneInUseDiskChild))
-            let inbound = await linked.authority.links(forTarget: lane.sessionID)
-            XCTAssertEqual(inbound.items.count, 1, "a pre-unlink refusal must keep the link")
-            XCTAssertTrue(fixture.window.workspaceManager.activeWorkspace?.composeTabs.contains {
-                $0.id == lane.tabID
-            } == true, "a pre-unlink refusal must keep the tab")
-            XCTAssertFalse(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.contains {
-                $0.tab.id == lane.tabID || $0.tab.id == child.tabID
-            } == true)
-        }
-    }
+    /// Both a persisted `running` header and a header missing `lastRunState` must fail closed under
+    /// an unhydrated idle-looking stub, keeping the link and the tab retryably intact.
+    func testUnhydratedChildStubKeepsPersistedOrMissingHeaderBlocking() async throws {
+        let cases: [(label: String, idempotencyKey: String, persistedRunState: String?)] = [
+            ("persisted active header", "unhydrated-stub-blocks", AgentSessionRunState.running.rawValue),
+            ("missing header state", "unhydrated-missing-blocks", nil)
+        ]
 
-    /// A persisted header that decodes without a usable `lastRunState` fails closed; an unhydrated
-    /// stub must not clear that either.
-    func testUnhydratedChildStubKeepsMissingHeaderBlocking() async throws {
-        try await withFixture { fixture in
-            let host = WindowStatesManager.shared
-            let viewModel = fixture.window.agentModeViewModel
-            let linked = try await makeLinkedOverseer(fixture: fixture)
-            defer {
-                linked.bridge.freezeForTermination()
-                AgentSessionLinkRuntimeBridge.shared.attach(host: host)
+        for scenario in cases {
+            try await withFixture { fixture in
+                let host = WindowStatesManager.shared
+                let viewModel = fixture.window.agentModeViewModel
+                let linked = try await makeLinkedOverseer(fixture: fixture)
+                defer {
+                    linked.bridge.freezeForTermination()
+                    AgentSessionLinkRuntimeBridge.shared.attach(host: host)
+                }
+                let lane = try await createLinkedLane(
+                    fixture: fixture, overseer: linked,
+                    name: "Unhydrated-stub parent", idempotencyKey: scenario.idempotencyKey
+                )
+                let child = try await seedUnhydratedBoundChild(
+                    fixture: fixture, viewModel: viewModel, laneSessionID: lane.sessionID,
+                    persistedRunState: scenario.persistedRunState
+                )
+                let blocked = await host.agentSessionLinkHasPersistedActiveChildSessions(
+                    parentSessionID: lane.sessionID
+                )
+                XCTAssertTrue(blocked, "\(scenario.label): unhydrated stub must not clear the persisted block")
+                let outcome = await linked.bridge.retireLane(
+                    observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID
+                )
+                XCTAssertEqual(outcome, .notRetired(sessionID: lane.sessionID, reason: .laneInUseDiskChild), scenario.label)
+                let inbound = await linked.authority.links(forTarget: lane.sessionID)
+                XCTAssertEqual(inbound.items.count, 1, "\(scenario.label): pre-unlink refusal must keep the link")
+                XCTAssertTrue(fixture.window.workspaceManager.activeWorkspace?.composeTabs.contains {
+                    $0.id == lane.tabID
+                } == true, "\(scenario.label): pre-unlink refusal must keep the tab")
+                XCTAssertFalse(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.contains {
+                    $0.tab.id == lane.tabID || $0.tab.id == child.tabID
+                } == true, scenario.label)
             }
-            let lane = try await createLinkedLane(
-                fixture: fixture, overseer: linked,
-                name: "Unhydrated-stub parent", idempotencyKey: "unhydrated-missing-blocks"
-            )
-            let child = try await seedUnhydratedBoundChild(
-                fixture: fixture, viewModel: viewModel, laneSessionID: lane.sessionID,
-                persistedRunState: nil
-            )
-            let blocked = await host.agentSessionLinkHasPersistedActiveChildSessions(
-                parentSessionID: lane.sessionID
-            )
-            XCTAssertTrue(blocked, "a missing header state must fail closed under an unhydrated stub")
-            let outcome = await linked.bridge.retireLane(
-                observerEndpoint: linked.endpoint, targetSessionID: lane.sessionID
-            )
-            XCTAssertEqual(outcome, .notRetired(sessionID: lane.sessionID, reason: .laneInUseDiskChild))
-            let inbound = await linked.authority.links(forTarget: lane.sessionID)
-            XCTAssertEqual(inbound.items.count, 1, "a pre-unlink refusal must keep the link")
-            XCTAssertTrue(fixture.window.workspaceManager.activeWorkspace?.composeTabs.contains {
-                $0.id == lane.tabID
-            } == true, "a pre-unlink refusal must keep the tab")
-            XCTAssertFalse(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.contains {
-                $0.tab.id == lane.tabID || $0.tab.id == child.tabID
-            } == true)
         }
     }
 

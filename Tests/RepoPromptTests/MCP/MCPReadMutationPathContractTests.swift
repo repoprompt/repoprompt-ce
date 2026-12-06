@@ -2148,108 +2148,95 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertEqual(replayMatch.file.id, match.file.id)
     }
 
-    func testReadDisplayPathAppliesEditsToLiteralCollisionFile() async throws {
-        let parent = try makeTemporaryDirectory(name: "LiteralCollision")
-        let root = parent.appendingPathComponent("mimic", isDirectory: true)
-        let rootFile = root.appendingPathComponent("session.py")
-        let nestedFile = root.appendingPathComponent("mimic/session.py")
-        try write("root token\n", to: rootFile)
-        try write("nested token\n", to: nestedFile)
-
-        let store = WorkspaceFileContextStore()
-        _ = try await store.loadRoot(path: root.path)
-        let roots = await store.rootRefs(scope: .visibleWorkspace)
-        let namespace = WorkspaceLookupContext.visibleWorkspace.exactFileNamespace(storeRoots: roots)
-        let readableService = WorkspaceReadableFileService(store: store)
-
-        let nestedResolution = try await readableService.resolveReadFileRequest(
-            WorkspaceExactFileInput.parse("mimic/session.py"),
-            rootScope: .visibleWorkspace,
-            rootRefs: roots,
-            namespace: namespace
-        )
-        guard case let .workspace(match) = nestedResolution else {
-            return XCTFail("Expected the literal nested file")
-        }
-        XCTAssertTrue(match.canonicalPath.hasSuffix("//mimic/session.py"))
-        let applyResolution = try await store.resolveExactExistingWorkspaceFile(
-            WorkspaceExactFileInput.parse(match.canonicalPath),
-            namespace: namespace
-        )
-        guard case let .matched(applyMatch) = applyResolution else {
-            return XCTFail("Expected the read path to resolve for apply_edits")
-        }
-        XCTAssertEqual(applyMatch.file.id, match.file.id)
-
-        let host = WorkspaceFileEditHost(
-            store: store,
-            target: .existing(applyMatch.file),
-            lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
-        )
-        let result = try await ApplyEditsService(engine: .default, host: host).run(
-            ApplyEditsRequest(
-                path: match.canonicalPath,
-                mode: .single(search: "nested", replace: "edited", replaceAll: false),
-                verbose: true
+    func testReadDisplayPathAppliesEditsAcrossLiteralAndRootCollisionFiles() async throws {
+        let cases: [(
+            label: String,
+            requestPath: String,
+            expectedExactCanonical: String?,
+            expectedCanonicalSuffix: String?,
+            searchToken: String,
+            expectedRootContent: String,
+            expectedNestedContent: String
+        )] = [
+            (
+                label: "literal nested collision file",
+                requestPath: "mimic/session.py",
+                expectedExactCanonical: nil,
+                expectedCanonicalSuffix: "//mimic/session.py",
+                searchToken: "nested",
+                expectedRootContent: "root token\n",
+                expectedNestedContent: "edited token\n"
+            ),
+            (
+                label: "root file beside literal collision",
+                requestPath: "session.py",
+                expectedExactCanonical: "session.py",
+                expectedCanonicalSuffix: nil,
+                searchToken: "root",
+                expectedRootContent: "edited token\n",
+                expectedNestedContent: "nested token\n"
             )
-        )
+        ]
 
-        XCTAssertEqual(result.status, .success)
-        XCTAssertEqual(try String(contentsOf: rootFile, encoding: .utf8), "root token\n")
-        XCTAssertEqual(try String(contentsOf: nestedFile, encoding: .utf8), "edited token\n")
-    }
+        for scenario in cases {
+            let parent = try makeTemporaryDirectory(name: "LiteralCollision")
+            let root = parent.appendingPathComponent("mimic", isDirectory: true)
+            let rootFile = root.appendingPathComponent("session.py")
+            let nestedFile = root.appendingPathComponent("mimic/session.py")
+            try write("root token\n", to: rootFile)
+            try write("nested token\n", to: nestedFile)
 
-    func testReadDisplayPathAppliesEditsToRootFileBesideLiteralCollision() async throws {
-        let parent = try makeTemporaryDirectory(name: "RootCollision")
-        let root = parent.appendingPathComponent("mimic", isDirectory: true)
-        let rootFile = root.appendingPathComponent("session.py")
-        let nestedFile = root.appendingPathComponent("mimic/session.py")
-        try write("root token\n", to: rootFile)
-        try write("nested token\n", to: nestedFile)
+            let store = WorkspaceFileContextStore()
+            _ = try await store.loadRoot(path: root.path)
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            let namespace = WorkspaceLookupContext.visibleWorkspace.exactFileNamespace(storeRoots: roots)
+            let readableService = WorkspaceReadableFileService(store: store)
 
-        let store = WorkspaceFileContextStore()
-        _ = try await store.loadRoot(path: root.path)
-        let roots = await store.rootRefs(scope: .visibleWorkspace)
-        let namespace = WorkspaceLookupContext.visibleWorkspace.exactFileNamespace(storeRoots: roots)
-        let readableService = WorkspaceReadableFileService(store: store)
-        let resolution = try await readableService.resolveReadFileRequest(
-            WorkspaceExactFileInput.parse("session.py"),
-            rootScope: .visibleWorkspace,
-            rootRefs: roots,
-            namespace: namespace
-        )
-        guard case let .workspace(match) = resolution else {
-            return XCTFail("Expected the root file")
-        }
-        XCTAssertEqual(match.canonicalPath, "session.py")
-        let applyResolution = try await store.resolveExactExistingWorkspaceFile(
-            WorkspaceExactFileInput.parse(match.canonicalPath),
-            namespace: namespace
-        )
-        guard case let .matched(applyMatch) = applyResolution else {
-            return XCTFail("Expected the read path to resolve for apply_edits")
-        }
-        XCTAssertEqual(applyMatch.file.id, match.file.id)
-
-        let host = WorkspaceFileEditHost(
-            store: store,
-            target: .existing(applyMatch.file),
-            lookupRootScope: .visibleWorkspace,
-            createPathResolutionPolicy: .canonicalAliasFirst,
-            selectCreatedFiles: false
-        )
-        _ = try await ApplyEditsService(engine: .default, host: host).run(
-            ApplyEditsRequest(
-                path: match.canonicalPath,
-                mode: .single(search: "root", replace: "edited", replaceAll: false),
-                verbose: true
+            let resolution = try await readableService.resolveReadFileRequest(
+                WorkspaceExactFileInput.parse(scenario.requestPath),
+                rootScope: .visibleWorkspace,
+                rootRefs: roots,
+                namespace: namespace
             )
-        )
+            guard case let .workspace(match) = resolution else {
+                XCTFail("Expected workspace match (\(scenario.label))")
+                continue
+            }
+            if let expectedExact = scenario.expectedExactCanonical {
+                XCTAssertEqual(match.canonicalPath, expectedExact, scenario.label)
+            }
+            if let expectedSuffix = scenario.expectedCanonicalSuffix {
+                XCTAssertTrue(match.canonicalPath.hasSuffix(expectedSuffix), scenario.label)
+            }
+            let applyResolution = try await store.resolveExactExistingWorkspaceFile(
+                WorkspaceExactFileInput.parse(match.canonicalPath),
+                namespace: namespace
+            )
+            guard case let .matched(applyMatch) = applyResolution else {
+                XCTFail("Expected the read path to resolve for apply_edits (\(scenario.label))")
+                continue
+            }
+            XCTAssertEqual(applyMatch.file.id, match.file.id, scenario.label)
 
-        XCTAssertEqual(try String(contentsOf: rootFile, encoding: .utf8), "edited token\n")
-        XCTAssertEqual(try String(contentsOf: nestedFile, encoding: .utf8), "nested token\n")
+            let host = WorkspaceFileEditHost(
+                store: store,
+                target: .existing(applyMatch.file),
+                lookupRootScope: .visibleWorkspace,
+                createPathResolutionPolicy: .canonicalAliasFirst,
+                selectCreatedFiles: false
+            )
+            let result = try await ApplyEditsService(engine: .default, host: host).run(
+                ApplyEditsRequest(
+                    path: match.canonicalPath,
+                    mode: .single(search: scenario.searchToken, replace: "edited", replaceAll: false),
+                    verbose: true
+                )
+            )
+
+            XCTAssertEqual(result.status, .success, scenario.label)
+            XCTAssertEqual(try String(contentsOf: rootFile, encoding: .utf8), scenario.expectedRootContent, scenario.label)
+            XCTAssertEqual(try String(contentsOf: nestedFile, encoding: .utf8), scenario.expectedNestedContent, scenario.label)
+        }
     }
 
     func testIgnoredLiteralCollisionDoesNotFallThroughToAlias() async throws {
@@ -2785,81 +2772,69 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         )
     }
 
-    func testWorkspaceFileEditHostCreateNativeRenameExclPublishesNewFile() async throws {
-        let root = try makeTemporaryDirectory(name: "AtomicCreateNativeRenameExclSuccess")
-        let destination = root.appendingPathComponent("nested/NewFile.swift")
-        let content = "native RENAME_EXCL publication succeeds\n"
-        let store = WorkspaceFileContextStore()
-        let rootRecord = try await store.loadRoot(path: root.path)
-        let resolvedService = await store.fileSystemServiceForTesting(rootID: rootRecord.id)
-        let service = try XCTUnwrap(resolvedService)
-        let nativeSuccessProbe = Issue859ExclusiveRenameProbe()
-        await service.setCreateFileExclusiveRenameForTesting { source, destination in
-            let result = renamex_np(source, destination, UInt32(RENAME_EXCL))
-            if result == 0 {
-                nativeSuccessProbe.recordInvocation()
-                return 0
+    func testWorkspaceFileEditHostCreatePublishesNewFileAcrossNativeAndOEXCLFallback() async throws {
+        let cases: [(
+            label: String,
+            dirName: String,
+            content: String,
+            useFallback: Bool
+        )] = [
+            (
+                label: "native RENAME_EXCL",
+                dirName: "AtomicCreateNativeRenameExclSuccess",
+                content: "native RENAME_EXCL publication succeeds\n",
+                useFallback: false
+            ),
+            (
+                label: "O_EXCL fallback on ENOTSUP",
+                dirName: "AtomicCreateOEXCLFallbackSuccess",
+                content: "fallback publication succeeds\n",
+                useFallback: true
+            )
+        ]
+
+        for scenario in cases {
+            let root = try makeTemporaryDirectory(name: scenario.dirName)
+            let destination = root.appendingPathComponent("nested/NewFile.swift")
+            let store = WorkspaceFileContextStore()
+            let rootRecord = try await store.loadRoot(path: root.path)
+            let resolvedService = await store.fileSystemServiceForTesting(rootID: rootRecord.id)
+            let service = try XCTUnwrap(resolvedService, scenario.label)
+            let probe = Issue859ExclusiveRenameProbe()
+            await service.setCreateFileExclusiveRenameForTesting { source, destination in
+                if scenario.useFallback {
+                    probe.recordInvocation()
+                    return ENOTSUP
+                }
+                let result = renamex_np(source, destination, UInt32(RENAME_EXCL))
+                if result == 0 {
+                    probe.recordInvocation()
+                    return 0
+                }
+                return errno
             }
-            return errno
-        }
 
-        let host = WorkspaceFileEditHost(
-            store: store,
-            target: .create(path: destination.path),
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
-        )
-        do {
-            try await host.writeText(
-                path: destination.path,
-                content: content,
-                overwrite: false
+            let host = WorkspaceFileEditHost(
+                store: store,
+                target: .create(path: destination.path),
+                lookupRootScope: .visibleWorkspace,
+                selectCreatedFiles: false
             )
-        } catch {
+            do {
+                try await host.writeText(
+                    path: destination.path,
+                    content: scenario.content,
+                    overwrite: false
+                )
+            } catch {
+                await service.setCreateFileExclusiveRenameForTesting(nil)
+                throw error
+            }
             await service.setCreateFileExclusiveRenameForTesting(nil)
-            throw error
-        }
-        await service.setCreateFileExclusiveRenameForTesting(nil)
 
-        XCTAssertTrue(nativeSuccessProbe.wasInvoked, "The local fixture must publish through native RENAME_EXCL, not its fallback")
-        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), content)
-    }
-
-    func testWorkspaceFileEditHostCreateOEXCLFallbackPublishesNewFile() async throws {
-        let root = try makeTemporaryDirectory(name: "AtomicCreateOEXCLFallbackSuccess")
-        let destination = root.appendingPathComponent("nested/NewFile.swift")
-        let content = "fallback publication succeeds\n"
-        let store = WorkspaceFileContextStore()
-        let rootRecord = try await store.loadRoot(path: root.path)
-        guard let service = await store.fileSystemServiceForTesting(rootID: rootRecord.id) else {
-            return XCTFail("The isolated root must expose its filesystem service")
+            XCTAssertTrue(probe.wasInvoked, scenario.label)
+            XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), scenario.content, scenario.label)
         }
-        let renameProbe = Issue859ExclusiveRenameProbe()
-        await service.setCreateFileExclusiveRenameForTesting { _, _ in
-            renameProbe.recordInvocation()
-            return ENOTSUP
-        }
-
-        let host = WorkspaceFileEditHost(
-            store: store,
-            target: .create(path: destination.path),
-            lookupRootScope: .visibleWorkspace,
-            selectCreatedFiles: false
-        )
-        do {
-            try await host.writeText(
-                path: destination.path,
-                content: content,
-                overwrite: false
-            )
-        } catch {
-            await service.setCreateFileExclusiveRenameForTesting(nil)
-            throw error
-        }
-        await service.setCreateFileExclusiveRenameForTesting(nil)
-
-        XCTAssertTrue(renameProbe.wasInvoked)
-        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), content)
     }
 
     func testWorkspaceFileEditHostCreateCleansOwnedTempAfterPostOpenFailure() async throws {
