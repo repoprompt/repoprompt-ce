@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -63,18 +64,19 @@ extension CodexAgentModeCoordinator {
     }
 
     func codexWatchdogReferenceDate(for session: AgentTabSession) -> Date {
-        session.codexWatchdogState.lastProgressAt
-            ?? session.codexLastEventAt
-            ?? session.lastUserMessageAt
-            ?? session.lastActivityAt
+        CodexWatchdogPolicy.referenceDate(
+            lastProgressAt: session.codexWatchdogState.lastProgressAt,
+            lastEventAt: session.codexLastEventAt,
+            lastUserMessageAt: session.lastUserMessageAt,
+            lastActivityAt: session.lastActivityAt
+        )
     }
 
-    static let codexStillInProgressStatusText = "Still working — no updates from Codex for 5 min."
-    static let codexCapacityRetryNoticeText =
-        "Model at capacity. Codex is retrying automatically; this can take several minutes."
+    static let codexStillInProgressStatusText = CodexWatchdogPolicy.stillInProgressStatusText
+    static let codexCapacityRetryNoticeText = CodexWatchdogPolicy.capacityRetryNoticeText
 
     static func codexCapacityRetryStatusText(attempt: Int, maxAttempts: Int) -> String {
-        "Model at capacity. Codex retries automatically (\(attempt)/\(maxAttempts))."
+        CodexWatchdogPolicy.capacityRetryStatusText(attempt: attempt, maxAttempts: maxAttempts)
     }
 
     /// How long an unchanged active turn may stay silent before reattach: a silent extension
@@ -88,36 +90,15 @@ extension CodexAgentModeCoordinator {
     static func isCodexCapacityRetryNotification(
         _ notification: CodexNativeSessionController.ErrorNotification
     ) -> Bool {
-        if let details = notification.additionalDetails,
-           details.range(of: "selected model is at capacity", options: .caseInsensitive) != nil
-        {
-            return true
-        }
-        guard let info = notification.codexErrorInfo else { return false }
-        let normalized = info.lowercased().filter { $0 != "_" && $0 != "-" }
-        return normalized.contains("serveroverloaded")
+        CodexWatchdogPolicy.isCapacityRetryError(
+            additionalDetails: notification.additionalDetails,
+            codexErrorInfo: notification.codexErrorInfo
+        )
     }
 
     /// Parses Codex's "Reconnecting... n/m" retry notice into its retry number and limit.
     static func codexRetryAttempt(fromReconnectMessage message: String) -> (attempt: Int, maxAttempts: Int)? {
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.lowercased().hasPrefix("reconnecting"),
-              let range = trimmed.range(of: #"(\d+)\s*/\s*(\d+)"#, options: .regularExpression)
-        else {
-            return nil
-        }
-        let parts = trimmed[range].split(separator: "/").map {
-            Int($0.trimmingCharacters(in: .whitespaces))
-        }
-        guard parts.count == 2,
-              let attempt = parts[0],
-              let maxAttempts = parts[1],
-              attempt >= 1,
-              attempt <= maxAttempts
-        else {
-            return nil
-        }
-        return (attempt, maxAttempts)
+        CodexWatchdogPolicy.retryAttempt(fromReconnectMessage: message)
     }
 
     func setCodexWatchdogOwnedStatus(
@@ -150,10 +131,11 @@ extension CodexAgentModeCoordinator {
             reason: .capacityRetry
         )
         recordCodexWatchdogTransition("capacityGraceRenewed", session: session)
-        let turnKey = Self.nonEmptyTrimmed(session.codexAuthoritativeActiveTurn?.turnID)
-            ?? Self.nonEmptyTrimmed(notificationTurnID)
-            ?? session.activeRunAttemptID.map { "attempt:\($0.uuidString)" }
-            ?? "run"
+        let turnKey = CodexWatchdogPolicy.capacityNoticeTurnKey(
+            authoritativeTurnID: session.codexAuthoritativeActiveTurn?.turnID,
+            notificationTurnID: notificationTurnID,
+            activeRunAttemptID: session.activeRunAttemptID
+        )
         guard session.codexWatchdogState.capacityNoticeTurnKey != turnKey else { return }
         session.codexWatchdogState.capacityNoticeTurnKey = turnKey
         session.appendItem(AgentChatItem.system(
@@ -162,13 +144,6 @@ extension CodexAgentModeCoordinator {
         ))
         presentationRuntime.requestUIRefresh(for: session, urgent: true)
         persistenceRuntime?.scheduleSave(for: session)
-    }
-
-    private static func nonEmptyTrimmed(_ value: String?) -> String? {
-        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-            return nil
-        }
-        return trimmed
     }
 
     func codexWatchdogAttemptRemainsCurrent(
@@ -341,24 +316,11 @@ extension CodexAgentModeCoordinator {
     }
 
     static func isCodexWaitingOnUserInputFlag(_ flag: String) -> Bool {
-        let normalized = normalizedCodexActiveFlag(flag)
-        return normalized.contains("waiting")
-            && normalized.contains("user")
-            && normalized.contains("input")
+        CodexWatchdogPolicy.isWaitingOnUserInputFlag(flag)
     }
 
     static func isCodexWaitingOnApprovalFlag(_ flag: String) -> Bool {
-        let normalized = normalizedCodexActiveFlag(flag)
-        return normalized.contains("waiting")
-            && normalized.contains("approval")
-    }
-
-    private static func normalizedCodexActiveFlag(_ flag: String) -> String {
-        flag
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "-", with: " ")
-            .lowercased()
+        CodexWatchdogPolicy.isWaitingOnApprovalFlag(flag)
     }
 
     func reconcileCodexReportedWaitingFlags(
