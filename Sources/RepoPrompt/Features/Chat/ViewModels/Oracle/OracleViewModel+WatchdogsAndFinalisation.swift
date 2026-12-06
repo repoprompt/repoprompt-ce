@@ -396,7 +396,7 @@ extension OracleViewModel {
         }
         switch outcome {
         case .providerCompleted:
-            let residentContent = await MainActor.run { () -> String? in
+            let content = await MainActor.run { () -> String? in
                 guard let sessionID = self.sessionIDByMessageId[id],
                       let message = self.messageStore[sessionID]?.first(where: { $0.id == id && !$0.isUser }),
                       message.isFinalized
@@ -404,13 +404,6 @@ extension OracleViewModel {
                     return nil
                 }
                 return message.content
-            }
-            // A non-current unpinned session can be unloaded to a list stub right after autosave
-            // completes and streaming clears, before this waiter hops back onto MainActor.
-            let content: String? = if let residentContent {
-                residentContent
-            } else {
-                await finalisationHub.finalizedContent(for: id)
             }
             guard let content else {
                 throw OracleContextBuilderCompletionError.missingExactQuery

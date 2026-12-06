@@ -827,6 +827,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             var finishingStreams = false
             var continuations: [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = []
             var waiters: [Task<String, Error>] = []
+            var pinnedSessionIDs: [UUID] = []
             let fence = TestReleaseFence(name: "Old cancellation runtime cleanup")
             var deletionTask: Task<Void, Never>?
             oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
@@ -854,12 +855,13 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 fence.release()
                 await deletionTask?.value
                 oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
-                for projection in projections {
-                    oracle.unpinSession(projection.id)
-                }
+                pinnedSessionIDs.forEach { oracle.unpinSession($0) }
             }) {
                 var oldQueries: [UUID] = []
                 for projection in projections {
+                    // Keep the exact result resident until its waiter returns, like the production caller.
+                    oracle.pinSession(projection.id)
+                    pinnedSessionIDs.append(projection.id)
                     let admittedQuery = await oracle.sendMessage("Old lane", sessionID: projection.id, overrideModel: .gpt54)
                     let query = try XCTUnwrap(admittedQuery)
                     oldQueries.append(query)
@@ -891,6 +893,8 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                     XCTAssertEqual(outcome, "old completed")
                 }
                 await oracle.drainTrackedAutosaves(for: workspace.id)
+                pinnedSessionIDs.forEach { oracle.unpinSession($0) }
+                pinnedSessionIDs.removeAll()
                 for projection in projections {
                     XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: projection.id))
                 }
@@ -909,6 +913,7 @@ final class OracleCancellationAuthorityTests: XCTestCase {
                 var successorQueries: [UUID] = []
                 for projection in projections {
                     oracle.pinSession(projection.id)
+                    pinnedSessionIDs.append(projection.id)
                     let admittedQuery = await oracle.sendMessage("Successor lane", sessionID: projection.id, overrideModel: .gpt54)
                     let query = try XCTUnwrap(admittedQuery)
                     successorQueries.append(query)
@@ -940,14 +945,11 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
-    func testCompletedWaiterReturnsFinalizedContentAfterUnpinnedSessionUnloads() async throws {
+    func testUnpinnedSessionRemainsResidentWhileFinalizationIsInFlight() async throws {
         try await withCatalogFixture { composition, workspace, tab in
             let oracle = composition.oracleViewModel
-            composition.apiSettingsViewModel.openAIApiKey = "test-key"
-            composition.apiSettingsViewModel.isOpenAIKeyValid = true
-
             await oracle.startNewChatSession(reuseBlankSession: false)
-            XCTAssertNotNil(oracle.currentSessionID)
+            let currentID = try XCTUnwrap(oracle.currentSessionID)
 
             var backgroundSession = ChatSession(
                 workspaceID: workspace.id,
@@ -956,47 +958,24 @@ final class OracleCancellationAuthorityTests: XCTestCase {
             )
             backgroundSession.fileURL = try await oracle.chatData.saveChatSession(backgroundSession, for: workspace)
             oracle.sessions.append(backgroundSession)
-            XCTAssertNotEqual(oracle.currentSessionID, backgroundSession.id)
+            XCTAssertNotEqual(currentID, backgroundSession.id)
             XCTAssertFalse(oracle.isSessionPinnedForTesting(backgroundSession.id))
+            XCTAssertFalse(oracle.isSessionStreaming(backgroundSession.id))
 
-            let streamStarted = expectation(description: "Background stream admitted")
-            var capturedContinuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
-            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
-                let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
-                    capturedContinuation = continuation
-                }
-                streamStarted.fulfill()
-                return (UUID(), stream)
-            }
-            try await AsyncScope.withCleanup({}, cleanup: {
-                capturedContinuation?.finish()
-                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
-            }) {
-                let admittedQuery = await oracle.sendMessage("Background turn", sessionID: backgroundSession.id, overrideModel: .gpt54)
-                let query = try XCTUnwrap(admittedQuery)
-                await fulfillment(of: [streamStarted], timeout: 5)
-                let continuation = try XCTUnwrap(capturedContinuation)
-                continuation.yield(
-                    ChatStreamOutput(
-                        text: "completed before unload",
-                        reasoning: nil,
-                        tokens: ChatTokenInfo(),
-                        terminalOutcome: .completed
-                    )
-                )
-                continuation.finish()
+            // Exercise the unload boundary after streaming clears and before the finalizer publishes.
+            let response = AIChatMessage(content: "finalized background reply", isUser: false, isFinalized: true)
+            oracle.registerMessage(response.id, sessionID: backgroundSession.id)
+            oracle.withSessionMessages(backgroundSession.id) { $0.append(response) }
+            oracle.finalizingAIResponses.insert(response.id)
 
-                try await oracle.waitForOracleTurnFinalization(query)
-                await oracle.drainTrackedAutosaves(for: workspace.id)
-                oracle.unloadNonCurrentSessions()
-                XCTAssertTrue(
-                    oracle.messagesSnapshot(for: backgroundSession.id).isEmpty,
-                    "Expected unloaded non-current session storage to be purged (streaming=\(oracle.isSessionStreaming(backgroundSession.id)), current=\(String(describing: oracle.currentSessionID)))"
-                )
+            oracle.unloadNonCurrentSessions()
+            XCTAssertEqual(oracle.messagesSnapshot(for: backgroundSession.id), [response])
+            XCTAssertEqual(oracle.sessionIDByMessageId[response.id], backgroundSession.id)
 
-                let response = try await oracle.waitForContextBuilderCompletion(query)
-                XCTAssertEqual(response, "completed before unload")
-            }
+            oracle.finalizingAIResponses.remove(response.id)
+            oracle.unloadNonCurrentSessions()
+            XCTAssertTrue(oracle.messagesSnapshot(for: backgroundSession.id).isEmpty)
+            XCTAssertNil(oracle.sessionIDByMessageId[response.id])
         }
     }
 

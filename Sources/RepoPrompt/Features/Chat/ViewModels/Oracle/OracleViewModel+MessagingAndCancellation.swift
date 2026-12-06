@@ -820,19 +820,12 @@ extension OracleViewModel {
 
         // 5️⃣ Notify observers and any waiters that this message is finalised
         emitMessageLifecycleActivity(.finalizationCompleted, for: aiResponseId)
-        let finalizedContent = finalizedResponse?.isFinalized == true ? finalizedResponse?.content : nil
-        await concludeFinalisation(
-            aiResponseId,
-            sessionID: sessionID,
-            outcome: outcome,
-            finalizedContent: finalizedContent
-        )
+        await concludeFinalisation(aiResponseId, sessionID: sessionID, outcome: outcome)
     }
 
     func concludeFinalisation(
         _ id: UUID, sessionID: UUID,
-        outcome: OracleMessageFinalizationOutcome,
-        finalizedContent: String? = nil
+        outcome: OracleMessageFinalizationOutcome
     ) async {
         completionPolicies.removeValue(forKey: id)
         oracleControlledResponseIDs.remove(id)
@@ -844,8 +837,7 @@ extension OracleViewModel {
             await finishPhysicalOracleTurn(turn)
             physicalOracleWork.removeValue(forKey: id)
         }
-        finalizingAIResponses.remove(id)
-        await finalisationHub.fulfil(id, outcome: outcome, finalizedContent: finalizedContent)
+        await finalisationHub.fulfil(id, outcome: outcome)
     }
 
     // MARK: - Error Handling
