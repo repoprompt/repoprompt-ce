@@ -3,7 +3,7 @@ import RepoPromptVCS
 import XCTest
 
 final class GitOutputParsersTests: XCTestCase {
-    func testParseStatusAndPorcelainZPathsHandleRenamesAndDirectories() {
+    func testParseStatusUsesRenameDestinationAndIgnoresDirectoryPlaceholders() {
         let status = """
          M Sources/A.swift
         R  old/B.swift -> new/B.swift
@@ -16,11 +16,21 @@ final class GitOutputParsersTests: XCTestCase {
             VCSUncommittedFile(path: "new/B.swift", status: "R"),
             VCSUncommittedFile(path: "Untracked.txt", status: "??")
         ])
+    }
 
-        let porcelainZ = Data(" M Sources/A.swift\0R  new/B.swift\0old/B.swift\0?? Untracked.txt\0".utf8)
+    func testPorcelainZUsesDestinationsAndSkipsRenameAndCopySources() {
+        let records = [
+            " M Sources/A.swift",
+            "RM new/B.swift", "M  old/B.swift",
+            " C new/C.swift", "?? old/C.swift",
+            "?? Untracked.txt",
+            ""
+        ]
+        let porcelainZ = Data(records.joined(separator: "\0").utf8)
+
         XCTAssertEqual(
             GitOutputParsers.changedPathsFromPorcelainZ(porcelainZ),
-            ["Sources/A.swift", "old/B.swift", "Untracked.txt"]
+            ["Sources/A.swift", "new/B.swift", "new/C.swift", "Untracked.txt"]
         )
     }
 

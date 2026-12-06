@@ -329,27 +329,15 @@ package enum GitOutputParsers {
                 continue
             }
 
-            let indexStatus = entry[entry.startIndex]
-            let pathStart = entry.index(entry.startIndex, offsetBy: 3)
-            let path1 = String(entry[pathStart...])
-            guard !path1.isEmpty else {
-                i += 1
-                continue
+            let status = entry.prefix(2)
+            let path = String(entry.dropFirst(3))
+            if !path.isEmpty {
+                paths.append(path)
             }
 
-            // Renames/copies include a second path after NUL; prefer destination.
-            if indexStatus == "R" || indexStatus == "C" {
-                if i + 1 < entries.count, !entries[i + 1].isEmpty {
-                    paths.append(entries[i + 1])
-                } else {
-                    paths.append(path1)
-                }
-                i += 2
-                continue
-            }
-
-            paths.append(path1)
-            i += 1
+            // Porcelain -z lists the rename or copy destination first, then the source.
+            let hasSourcePath = status.contains("R") || status.contains("C")
+            i += hasSourcePath ? 2 : 1
         }
 
         return paths
