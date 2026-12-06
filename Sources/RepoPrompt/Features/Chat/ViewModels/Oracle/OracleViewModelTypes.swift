@@ -323,6 +323,7 @@ actor MessageFinalisationHub {
     private var waiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
     private var cancelledWaiters: Set<WaiterKey> = []
     private var completedOutcomes: [UUID: OracleMessageFinalizationOutcome] = [:]
+    private var completedContents: [UUID: String] = [:]
 
     func register(
         _ id: UUID,
@@ -337,9 +338,16 @@ actor MessageFinalisationHub {
         waiters[id, default: [:]][waiterID] = cont
     }
 
-    func fulfil(_ id: UUID, outcome: OracleMessageFinalizationOutcome) {
+    func fulfil(
+        _ id: UUID,
+        outcome: OracleMessageFinalizationOutcome,
+        finalizedContent: String? = nil
+    ) {
         if completedOutcomes[id] == nil {
             completedOutcomes[id] = outcome
+            if let finalizedContent {
+                completedContents[id] = finalizedContent
+            }
         }
         cancelledWaiters = Set(cancelledWaiters.filter { $0.messageID != id })
         guard let list = waiters.removeValue(forKey: id) else { return }
@@ -368,6 +376,10 @@ actor MessageFinalisationHub {
 
     func outcome(for id: UUID) -> OracleMessageFinalizationOutcome? {
         completedOutcomes[id]
+    }
+
+    func finalizedContent(for id: UUID) -> String? {
+        completedContents[id]
     }
 
     /// Clean up any orphaned waiters (safety mechanism)
