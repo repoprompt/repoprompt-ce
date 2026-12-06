@@ -1,4 +1,5 @@
 import RepoPromptAgentRuntime
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import SwiftUI
 

@@ -297,7 +297,9 @@ extension WorkspaceCodemapBindingEngine {
             cancelled: false
         )
         recordAdmission(demand: demand, rootEpoch: context.rootEpoch)
-        let task = Task { await self.executeRequest(requestID: requestID) }
+        // Explicit demand requests preserve the caller's priority; background/prefetch work runs at utility priority.
+        let requestTaskPriority: TaskPriority? = demand.priority == .demand ? nil : .utility
+        let task = Task(priority: requestTaskPriority) { await self.executeRequest(requestID: requestID) }
         guard var request = activeRequests[requestID] else {
             task.cancel()
             return

@@ -4,6 +4,7 @@ import Foundation
 import MCP
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptPersistence

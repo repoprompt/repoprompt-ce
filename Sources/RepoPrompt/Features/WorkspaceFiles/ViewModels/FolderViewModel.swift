@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptWorkspaceContext
@@ -874,12 +875,6 @@ class FolderViewModel: ObservableObject, Identifiable, FileSystemItemViewModel, 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }
-}
-
-enum CheckboxState: Equatable {
-    case checked
-    case unchecked
-    case mixed
 }
 
 extension FrozenFolderRecord {

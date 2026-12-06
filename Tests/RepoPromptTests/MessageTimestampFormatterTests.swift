@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import XCTest
 
 @MainActor
