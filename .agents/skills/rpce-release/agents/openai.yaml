@@ -1,0 +1,4 @@
+interface:
+  display_name: "RepoPrompt CE Release"
+  short_description: "Build release candidates or guide production publish and promote"
+  default_prompt: "Use $rpce-release to build a RepoPrompt CE release candidate or guide a tagged production release."
