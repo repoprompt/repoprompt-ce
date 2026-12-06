@@ -7,10 +7,15 @@ struct RemoteSettingsView: View {
     @ObservedObject private var gateway: RemoteGatewayController
     @ObservedObject private var availability: RemoteAvailabilityController
     @State private var showingStorageReset = false
+    private let onAppearConfigure: () -> Void
 
-    init(gateway: RemoteGatewayController) {
+    init(
+        gateway: RemoteGatewayController,
+        onAppearConfigure: @escaping () -> Void = {}
+    ) {
         _gateway = ObservedObject(wrappedValue: gateway)
         _availability = ObservedObject(wrappedValue: gateway.availabilityController)
+        self.onAppearConfigure = onAppearConfigure
     }
 
     private static let authorityLevels: [RemoteAuthorityLevel] = [
@@ -32,7 +37,7 @@ struct RemoteSettingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
-            gateway.configure(windowStatesManager: WindowStatesManager.shared)
+            onAppearConfigure()
         }
     }
 

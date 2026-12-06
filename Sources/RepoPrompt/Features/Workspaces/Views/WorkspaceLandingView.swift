@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import SwiftUI
 
@@ -24,7 +25,7 @@ struct WorkspaceLandingView: View {
     @State private var searchText = ""
     @State private var showTemporaryWorkspaces = false
     @ObservedObject private var fontScale = FontScaleManager.shared
-    @ObservedObject private var windowStatesManager = WindowStatesManager.shared
+    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
     private var fontPreset: FontScalePreset {
         fontScale.preset
     }
@@ -116,7 +117,7 @@ struct WorkspaceLandingView: View {
 
             Divider()
             HStack {
-                Toggle("Restore windows on launch", isOn: $windowStatesManager.autoRestoreWorkspacesEnabled)
+                Toggle("Restore windows on launch", isOn: $windowRegistry.autoRestoreWorkspacesEnabled)
                     .toggleStyle(.checkbox)
                 Spacer()
                 if let onSetupGuide {

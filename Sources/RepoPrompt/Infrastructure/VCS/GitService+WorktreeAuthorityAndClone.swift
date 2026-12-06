@@ -717,7 +717,7 @@ extension GitService {
     ) -> GitError {
         GitError(
             message: "git worktree add refused before creation in repository \(repoURL.standardizedFileURL.path): \(detail). \(worktreeCreateRequestDescription(request)). Nothing was created.",
-            worktreeCreateFailure: WorktreeCreateFailure(refusedBeforeCreation: true, branchExists: branchExists)
+            worktreeCreateFailure: GitWorktreeCreateFailure(refusedBeforeCreation: true, branchExists: branchExists)
         )
     }
 
@@ -733,7 +733,7 @@ extension GitService {
         let branchExists = request.branch.map { !$0.isEmpty && stderr.contains("a branch named '\($0)' already exists") } ?? false
         return GitError(
             message: "git worktree add failed in repository \(repoURL.standardizedFileURL.path): \(reason.isEmpty ? "git exited with status \(exitCode)" : reason). \(worktreeCreateRequestDescription(request)).",
-            worktreeCreateFailure: WorktreeCreateFailure(refusedBeforeCreation: false, branchExists: branchExists)
+            worktreeCreateFailure: GitWorktreeCreateFailure(refusedBeforeCreation: false, branchExists: branchExists)
         )
     }
 

@@ -1,5 +1,6 @@
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 

@@ -13,7 +13,7 @@ extension DevinAgentConfig {
     ) {
         self.init(
             commandName: commandName,
-            additionalPathHints: CLIPathHints.devin,
+            additionalPathHints: CLILaunchProfiles.devinProviderSpecificPaths,
             enableDebugLogging: enableDebugLogging,
             includeRepoPromptMCPServer: includeRepoPromptMCPServer,
             modelString: modelString

@@ -563,6 +563,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     let workspaceActivityCoordinator: WorkspaceActivityCoordinator
+    private weak var windowRegistry: (any WorkspaceWindowRegistry)?
+
+    var resolvedWindowRegistry: (any WorkspaceWindowRegistry)? {
+        windowRegistry ?? WorkspaceWindowRegistryAccess.current
+    }
+
     let workspaceAgentAdmissionCoordinator: WorkspaceAgentAdmissionCoordinator
     var agentSessionProjectionReconciler: ((
         _ projectedWorkspaces: [WorkspaceModel],
@@ -765,6 +771,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         promptViewModel: PromptViewModel,
         workspaceSearchService: WorkspaceSearchService = WorkspaceSearchService(),
         domainWorkspaceAuthorityClient: DomainWorkspaceAuthorityClient? = nil,
+        windowRegistry: (any WorkspaceWindowRegistry)? = nil,
         workspaceActivityCoordinator: WorkspaceActivityCoordinator? = nil,
         workspaceAgentAdmissionCoordinator: WorkspaceAgentAdmissionCoordinator = .shared,
         switchTimingPolicy: WorkspaceSwitchTimingPolicy = .production,
@@ -784,8 +791,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         self.promptViewModel = promptViewModel
         self.workspaceSearchService = workspaceSearchService
         self.domainWorkspaceAuthorityClient = domainWorkspaceAuthorityClient
+        self.windowRegistry = windowRegistry
         self.workspaceActivityCoordinator = workspaceActivityCoordinator
-            ?? WindowStatesManager.shared.workspaceActivityCoordinator
+            ?? (windowRegistry ?? WorkspaceWindowRegistryAccess.current)?.workspaceActivityCoordinator
+            ?? WorkspaceActivityCoordinator()
         self.workspaceAgentAdmissionCoordinator = workspaceAgentAdmissionCoordinator
         self.switchTimingPolicy = switchTimingPolicy
         self.promptViewModel.attachWorkspaceManager(self)
@@ -1152,12 +1161,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Check if multiple windows have the same workspace open
         // Only check if we have a valid activeWorkspaceID
         if let activeWorkspaceID {
-            // Safely access WindowStatesManager
+            let liveWindowCount = resolvedWindowRegistry?.countWindowsShowing(workspaceId: activeWorkspaceID) ?? 0
             #if DEBUG
-                let windowCount = pollTimerWindowCountOverrideForTesting
-                    ?? WindowStatesManager.shared.countWindowsShowing(workspaceId: activeWorkspaceID)
+                let windowCount = pollTimerWindowCountOverrideForTesting ?? liveWindowCount
             #else
-                let windowCount = WindowStatesManager.shared.countWindowsShowing(workspaceId: activeWorkspaceID)
+                let windowCount = liveWindowCount
             #endif
             if windowCount > 1 {
                 // Skip ordinary auto-save when multiple windows have the same workspace: a window's

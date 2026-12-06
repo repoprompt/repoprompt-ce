@@ -1,4 +1,5 @@
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 //
 //  KeyboardShortcutsSettingsView.swift

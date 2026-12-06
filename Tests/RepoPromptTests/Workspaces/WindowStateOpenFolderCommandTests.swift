@@ -386,7 +386,7 @@ import XCTest
             let payloadFile = folder.appendingPathComponent("Payload.swift")
             try Data("let payload = true\n".utf8).write(to: payloadFile)
             let storedPromptTitle = "Cancelled Creation Stored Prompt \(UUID().uuidString)"
-            let sessionProvider = FolderCommandWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "folder-command")
             window.workspaceManager.registerSwitchSessionProvider(sessionProvider)
             window.promptManager.promptText = "before"
             var completions: [AppCommandExecutionResult] = []
@@ -2518,7 +2518,7 @@ import XCTest
                 reason: "folderCommandFocusedBlockedReceivingFixture"
             )
             XCTAssertEqual(receivingSwitch, .switched)
-            let sessionProvider = FolderCommandWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "folder-command")
             receivingWindow.workspaceManager.registerSwitchSessionProvider(sessionProvider)
             activeWindow.promptManager.promptText = "active-before"
             receivingWindow.promptManager.promptText = "receiving-before"
@@ -2630,7 +2630,7 @@ import XCTest
             let countBeforeCommand = window.workspaceManager.workspaces.count
             window.promptManager.promptText = "before"
             let storedPromptTitle = "Cancelled Stored Prompt \(UUID().uuidString)"
-            let sessionProvider = FolderCommandWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "folder-command")
             window.workspaceManager.registerSwitchSessionProvider(sessionProvider)
             var completions: [AppCommandExecutionResult] = []
 
@@ -2908,20 +2908,6 @@ import XCTest
                 waiter = continuation
             }
         }
-    }
-
-    @MainActor
-    private final class FolderCommandWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
-        func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-            [WorkspaceSwitchSessionItem(
-                id: "folder-command",
-                count: 1,
-                singularLabel: "active session",
-                pluralLabel: "active sessions"
-            )]
-        }
-
-        func cancelSwitchSessions() async {}
     }
 
     private enum WindowStateOpenFolderCommandTestError: Error {

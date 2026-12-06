@@ -1,5 +1,7 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 //
 //  AppearanceSettingsView.swift

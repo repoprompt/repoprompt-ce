@@ -165,20 +165,6 @@ final class WorkspaceSwitchPresentationTests: XCTestCase {
     }
 }
 
-@MainActor
-private final class PresentationWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
-    func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-        [WorkspaceSwitchSessionItem(
-            id: "presentation",
-            count: 1,
-            singularLabel: "presentation session",
-            pluralLabel: "presentation sessions"
-        )]
-    }
-
-    func cancelSwitchSessions() async {}
-}
-
 #if DEBUG
 
     /// A nonconverging catalog/index barrier must use a bounded number of rebuilds,

@@ -7,6 +7,7 @@
 
 import AppKit
 import QuartzCore
+import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import SwiftUI
 

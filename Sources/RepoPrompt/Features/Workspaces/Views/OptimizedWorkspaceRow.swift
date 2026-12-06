@@ -1,3 +1,5 @@
+import RepoPromptDesignSystem
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 /// Optimized workspace row that minimizes re-renders

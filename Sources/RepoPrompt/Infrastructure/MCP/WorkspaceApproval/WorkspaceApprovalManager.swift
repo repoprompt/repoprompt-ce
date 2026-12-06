@@ -107,12 +107,6 @@ public final class WorkspaceApprovalManager: ObservableObject {
         }
     }
 
-    #if DEBUG
-        var pendingQueueCountForTesting: Int {
-            max(0, outstandingRequestIDs.count - (pendingRequest == nil ? 0 : 1))
-        }
-    #endif
-
     public func cancelAllPending() {
         let ids = outstandingRequestIDs
         requestsByID.removeAll()
