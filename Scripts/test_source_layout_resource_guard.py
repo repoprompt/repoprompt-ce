@@ -81,7 +81,7 @@ class M8ProviderGuardTests(unittest.TestCase):
         )
         consumers = (
             "Sources/RepoPrompt/Features/AgentMode/Runtime/Runners/ClaudeIntegratedAgentModeRunner.swift",
-            "Sources/RepoPrompt/Features/AgentMode/Runtime/Claude/ClaudeControllerEventListener.swift",
+            "Sources/RepoPromptAgentRuntime/Claude/ClaudeControllerEventListener.swift",
         )
         cases = [(f"Sources/{target}/Policy.swift", "let defaults = UserDefaults.standard", 1)
                  for target in targets]

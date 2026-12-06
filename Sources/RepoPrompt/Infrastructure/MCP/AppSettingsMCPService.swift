@@ -2,6 +2,7 @@ import Foundation
 import JSONSchema
 import MCP
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptSettingsCore

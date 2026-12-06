@@ -1,4 +1,6 @@
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct TelemetrySettingsView: View {

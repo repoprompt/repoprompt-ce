@@ -1232,3 +1232,4 @@ python3 Scripts/worktree_startup_live_benchmark.py cleanup --help
 - Style, guardrail, build, smoke, or packaging evidence when applicable.
 - For performance work: measurement protocol, retained evidence, sample validity, and timing comparison.
 - Any coverage deliberately omitted, removed, moved to diagnostics, or replaced by a guardrail, with justification.
+- [Modularization PR review checks](../CONTRIBUTING.md#modularization-pr-review-checklist) for module ownership, test placement, and dependency boundaries.

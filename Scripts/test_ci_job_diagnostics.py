@@ -74,6 +74,27 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn('not authority to publish', text)
         self.assertIn('not the final verdict', text)
 
+    def test_docs_only_fast_path_allows_skipped_macos_jobs_on_pr_only(self):
+        needs = self.needs()
+        for mac_job in diagnostics.MACOS_JOBS:
+            needs[mac_job]['result'] = 'skipped'
+        text, passed = diagnostics.prerequisite_report(needs, 'pull_request', docs_only=True)
+        self.assertTrue(passed)
+        self.assertIn('Docs-only PR fast path', text)
+        # Never allowed on push or merge_group even if docs_only were requested.
+        self.assertFalse(diagnostics.prerequisite_report(needs, 'push', docs_only=True)[1])
+        self.assertFalse(diagnostics.prerequisite_report(needs, 'merge_group', docs_only=True)[1])
+        # Non-macOS gates remain strictly required.
+        for required_job in ('candidate', 'workflow-contracts', 'secret-scan'):
+            broken = {k: dict(v) for k, v in needs.items()}
+            broken[required_job]['result'] = 'skipped'
+            self.assertFalse(diagnostics.prerequisite_report(broken, 'pull_request', docs_only=True)[1])
+        # A failed/cancelled macOS job still fails closed.
+        for mac_job in diagnostics.MACOS_JOBS:
+            broken = {k: dict(v) for k, v in needs.items()}
+            broken[mac_job]['result'] = 'failure'
+            self.assertFalse(diagnostics.prerequisite_report(broken, 'pull_request', docs_only=True)[1])
+
     def test_unexpected_dependency_fails_closed(self):
         needs = self.needs()
         needs['new-security-check'] = {'result': 'failure'}

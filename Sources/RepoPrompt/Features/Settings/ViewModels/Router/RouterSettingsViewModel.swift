@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 
 @MainActor

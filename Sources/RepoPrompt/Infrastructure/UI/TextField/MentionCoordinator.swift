@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptDesignSystem
 
 @MainActor
 final class MentionCoordinator: MentionTextViewDelegate {

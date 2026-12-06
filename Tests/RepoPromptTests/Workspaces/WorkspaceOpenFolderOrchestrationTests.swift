@@ -2065,7 +2065,7 @@ import XCTest
             )
             let activeIDBeforeOpen = manager.activeWorkspaceID
             let countBeforeOpen = manager.workspaces.count
-            let sessionProvider = OpenFolderWorkspaceSwitchSessionProvider()
+            let sessionProvider = StaticWorkspaceSwitchSessionProvider(id: "open-folder-orchestration")
             manager.registerSwitchSessionProvider(sessionProvider)
 
             let openTask = Task {
@@ -2529,20 +2529,6 @@ import XCTest
                 waiter = continuation
             }
         }
-    }
-
-    @MainActor
-    private final class OpenFolderWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
-        func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-            [WorkspaceSwitchSessionItem(
-                id: "open-folder-orchestration",
-                count: 1,
-                singularLabel: "active session",
-                pluralLabel: "active sessions"
-            )]
-        }
-
-        func cancelSwitchSessions() async {}
     }
 
     private enum WorkspaceOpenFolderOrchestrationTestError: Error {

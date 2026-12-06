@@ -2,6 +2,7 @@ import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptSettingsCore
+import RepoPromptWorkspaceCore
 import XCTest
 
 @MainActor

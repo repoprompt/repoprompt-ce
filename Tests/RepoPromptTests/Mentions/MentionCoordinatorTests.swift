@@ -1,5 +1,6 @@
 import AppKit
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import SwiftUI
 import XCTest

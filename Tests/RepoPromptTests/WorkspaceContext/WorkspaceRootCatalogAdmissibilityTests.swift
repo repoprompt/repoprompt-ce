@@ -5,7 +5,9 @@ import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
+@testable import RepoPromptWorkspaceContextTestSupport
 import RepoPromptWorkspaceCore
 import XCTest
 
@@ -2286,7 +2288,7 @@ final class WorkspaceContextCompositionTests: XCTestCase {
 
     func testClientPreservesConcreteGitProcessErrorClassification() {
         let client: any WorkspaceGitClient = GitService()
-        XCTAssertTrue(client.isGitProcessError(GitService.GitError(message: "probe failed")))
+        XCTAssertTrue(client.isGitProcessError(GitError(message: "probe failed")))
         XCTAssertFalse(client.isGitProcessError(CancellationError()))
         XCTAssertFalse(client.isGitProcessError(POSIXError(.EACCES)))
         XCTAssertFalse(client.isGitProcessError(NSError(domain: "GitService.GitError", code: 1)))

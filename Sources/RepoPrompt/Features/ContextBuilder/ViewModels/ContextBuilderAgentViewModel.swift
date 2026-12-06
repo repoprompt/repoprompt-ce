@@ -5,6 +5,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
@@ -39,6 +40,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     /// Owns active and terminal-cleanup Context Builder attempts.
     let runRegistry = ContextBuilderRunRegistry()
+
+    /// Wired by the app window host to focus the window and reveal a pending clarifying question.
+    var onRevealPendingQuestion: (@MainActor (_ tabID: UUID) async -> Bool)?
 
     #if DEBUG
         // One clock domain for source observations, admissions and the grouped poller.

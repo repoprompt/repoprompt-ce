@@ -5,6 +5,8 @@
 //  Created by Eric Provencher on 2025-03-24.
 //
 
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// This view holds exactly one @StateObject WindowState, meaning

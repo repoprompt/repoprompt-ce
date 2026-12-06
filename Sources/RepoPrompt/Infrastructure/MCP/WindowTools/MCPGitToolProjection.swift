@@ -54,7 +54,7 @@ enum MCPGitToolProjection {
                 files = diffFileDTOsWithoutHunks(from: changedFiles)
             }
             if detail == "full", let diffText {
-                let perFilePatches = GitService.splitUnifiedDiffByFile(diffText)
+                let perFilePatches = GitDiffPatchParsing.splitUnifiedDiffByFile(diffText)
                 files = filesWithParsedHunks(
                     changedFiles: changedFiles,
                     perFilePatches: perFilePatches,

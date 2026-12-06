@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import Logging
 import MCP // For ServerNetworkManager.broadcastToolListChanged()
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import SwiftUI
 

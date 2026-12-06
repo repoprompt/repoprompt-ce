@@ -1,5 +1,7 @@
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 import SwiftUI
 
 /// Settings → General → Notifications. Every toggle is driven by `NotificationSettingDescriptor`, the

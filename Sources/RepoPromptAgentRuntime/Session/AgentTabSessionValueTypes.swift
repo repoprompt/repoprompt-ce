@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 
 package struct AgentLocalComposerCandidate {
     package let itemID: UUID
@@ -105,6 +106,28 @@ package enum AgentLocalConversationOrigin: Equatable {
     case unbound
     case foregroundDraft
     case createdBinding
+}
+
+package struct AgentPersistentBindingTransitionToken: Equatable {
+    package let tabID: UUID
+    package let sessionIdentity: ObjectIdentifier
+    package let binding: AgentPersistentSessionBindingIdentity?
+    package let transitionGeneration: UInt64
+    package let sourceItemsRevision: Int
+
+    package init(
+        tabID: UUID,
+        sessionIdentity: ObjectIdentifier,
+        binding: AgentPersistentSessionBindingIdentity?,
+        transitionGeneration: UInt64,
+        sourceItemsRevision: Int
+    ) {
+        self.tabID = tabID
+        self.sessionIdentity = sessionIdentity
+        self.binding = binding
+        self.transitionGeneration = transitionGeneration
+        self.sourceItemsRevision = sourceItemsRevision
+    }
 }
 
 package struct AgentToolCorrelationScanResult {

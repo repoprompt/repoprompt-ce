@@ -926,7 +926,7 @@ extension WorkspaceManagerViewModel {
     func propagateMCPSelectionToPeerHosts(_ propagation: MCPSelectionPeerPropagation) async {
         var visitedManagers = Set<ObjectIdentifier>()
         visitedManagers.insert(ObjectIdentifier(self))
-        for window in WindowStatesManager.shared.allWindows {
+        for window in resolvedWindowRegistry?.workspaceWindowHosts ?? [] {
             guard !window.isClosing else { continue }
             let peer = window.workspaceManager
             let peerMutationFence = MCPSelectionPeerMutationFence(

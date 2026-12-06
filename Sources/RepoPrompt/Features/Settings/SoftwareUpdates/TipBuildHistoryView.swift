@@ -1,3 +1,4 @@
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct TipBuildHistoryView: View {

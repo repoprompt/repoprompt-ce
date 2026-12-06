@@ -1,6 +1,8 @@
 import Foundation
 
 #if DEBUG
+    import RepoPromptDesignSystem
+
     /// Debug-only wrappers for Agent Mode transcript/code text derivation metrics.
     ///
     /// This helper centralizes source names and low-cardinality fields for the
@@ -14,6 +16,36 @@ import Foundation
             case collapsibleCodeBlock
             case scrollableCodeHeight
             case toolResultJSONPrettyPrint
+        }
+
+        static func installDesignSystemHook() {
+            CodeTextDerivationPerfHook.install(
+                CodeTextDerivationPerfHook.Sink(
+                    start: {
+                        start()
+                    },
+                    record: { entry in
+                        let mappedSource: Source = switch entry.source {
+                        case .collapsibleCodeBlock:
+                            .collapsibleCodeBlock
+                        case .scrollableCodeHeight:
+                            .scrollableCodeHeight
+                        }
+                        record(
+                            source: mappedSource,
+                            startMS: entry.startMS,
+                            text: entry.text,
+                            lineCount: entry.lineCount,
+                            previewLineCount: entry.previewLineCount,
+                            displayedLineCount: entry.displayedLineCount,
+                            remainingLineCount: entry.remainingLineCount,
+                            needsCollapse: entry.needsCollapse,
+                            expanded: entry.expanded,
+                            didSplitFullArray: entry.didSplitFullArray
+                        )
+                    }
+                )
+            )
         }
 
         static func start() -> Double? {
