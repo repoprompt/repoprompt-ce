@@ -514,13 +514,62 @@ def helper_bundle_lister(helper: Path) -> BundleTestLister:
                     [str(helper), str(bundle), str(output)],
                     check=True,
                     capture_output=True,
+                    text=True,
                     env=dict(environment),
                 )
                 return flatten_listed_tests(json.loads(output.read_text(encoding="utf-8")))
-            except (OSError, subprocess.CalledProcessError, ValueError):
+            except subprocess.CalledProcessError as error:
+                details = ((error.stderr or "") + "\n" + (error.stdout or "")).strip()
+                if details:
+                    print(f"swiftpm-xctest-helper failed for {bundle} (exit {error.returncode}):\n{details}",
+                          file=sys.stderr, flush=True)
+                return None
+            except (OSError, ValueError) as error:
+                print(f"swiftpm-xctest-helper failed for {bundle}: {error}", file=sys.stderr, flush=True)
                 return None
 
     return list_tests
+
+
+def module_runtime_environment(
+    bundle: Path,
+    base: Mapping[str, str],
+    root: Path | None = None,
+) -> dict[str, str]:
+    """Expose swiftbuild-emitted and vendored/artifact dynamic frameworks to xctest tools."""
+    search_dirs: list[Path] = []
+
+    def add_dir(path: Path) -> None:
+        if path.is_dir() and path not in search_dirs:
+            search_dirs.append(path)
+
+    add_dir(bundle.parent)
+    add_dir(bundle.parent / "PackageFrameworks")
+    if root is not None:
+        for base_dir in (root / "Vendor", root / MODULE_SCRATCH_PATH / "artifacts"):
+            if not base_dir.is_dir():
+                continue
+            for framework in sorted(base_dir.rglob("*.framework")):
+                parent_name = framework.parent.name
+                if not parent_name.startswith("macos") or "maccatalyst" in parent_name:
+                    continue
+                binary = framework / framework.stem
+                if binary.is_file():
+                    try:
+                        if binary.read_bytes()[:8] == b"!<arch>\n":
+                            continue
+                    except OSError:
+                        continue
+                add_dir(framework.parent)
+    if not search_dirs:
+        return dict(base)
+    environment = dict(base)
+    for key in ("DYLD_FRAMEWORK_PATH", "DYLD_LIBRARY_PATH"):
+        entries = [str(path) for path in search_dirs]
+        if environment.get(key):
+            entries.append(environment[key])
+        environment[key] = ":".join(entries)
+    return environment
 
 
 def is_portable_filter(test_filter: str) -> bool:
@@ -790,6 +839,7 @@ def run_module_tests(
         return 2
     with tempfile.TemporaryDirectory(prefix="rpce-module-tests-") as directory:
         environment = isolated_suite_environment(Path(directory), module, environment)
+        environment = module_runtime_environment(bundle, environment, cwd or Path.cwd())
         if lister is None:
             helper = xctest_helper_path(swift_binary)
             if helper is None:

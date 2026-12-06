@@ -79,19 +79,19 @@ jobs:
         id: resolve-sentry-dependencies
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: python3 Scripts/ci_resolve_packages.py
+        run: python3 Scripts/ci_resolve_packages.py --scratch-path .build/swiftbuild
 
       - name: Build app with Sentry linked
         id: build-app-with-sentry-linked
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: ./conductor swift-build --product RepoPrompt --full-log
+        run: swift build --build-system swiftbuild --scratch-path .build/swiftbuild --product RepoPrompt
 
       - name: Test serialized Sentry privacy boundary
         id: test-serialized-sentry-privacy-boundary
         env:
           REPOPROMPT_ENABLE_SENTRY: "1"
-        run: ./conductor test --filter SentryTelemetryPrivacyTests --full-log
+        run: ./conductor test --module RepoPromptSentryTests --full-log
 
       - name: Broadcast failed steps and recovery
         id: diagnostics

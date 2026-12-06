@@ -732,6 +732,30 @@ class ModuleExecutionTests(unittest.TestCase):
                                        "/b/RepoPromptMCPCoreTests.xctest"))
         self.assertIn("rpce-module-tests-", calls[1][1])
 
+    def test_module_runtime_environment_exposes_swiftbuild_and_xcframework_dirs(self) -> None:
+        products = self.root / ".build/swiftbuild/out/Products/Debug"
+        pkg_frameworks = products / "PackageFrameworks"
+        pkg_frameworks.mkdir(parents=True)
+        sparkle = self.root / "Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+        sparkle.mkdir(parents=True)
+        sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry-Dynamic.xcframework/macos-arm64_x86_64/Sentry.framework"
+        sentry.mkdir(parents=True)
+        static_sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry.xcframework/macos-arm64_x86_64/Sentry.framework"
+        static_sentry.mkdir(parents=True)
+        (static_sentry / "Sentry").write_bytes(b"!<arch>\nstatic")
+        ios_sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry-Dynamic.xcframework/ios-arm64/Sentry.framework"
+        ios_sentry.mkdir(parents=True)
+        bundle = products / "RepoPromptSentryTests.xctest"
+        bundle.mkdir()
+
+        env = runner.module_runtime_environment(bundle, {"DYLD_FRAMEWORK_PATH": "/existing"}, self.root)
+        fw_paths = env["DYLD_FRAMEWORK_PATH"].split(":")
+        self.assertEqual(fw_paths[:4], [str(products), str(pkg_frameworks), str(sparkle.parent), str(sentry.parent)])
+        self.assertEqual(fw_paths[-1], "/existing")
+        self.assertNotIn(str(static_sentry.parent), fw_paths)
+        self.assertNotIn(str(ios_sentry.parent), fw_paths)
+        self.assertEqual(env["DYLD_LIBRARY_PATH"].split(":")[:4], fw_paths[:4])
+
     def test_module_run_rejects_non_test_targets_and_missing_bundles(self) -> None:
         executor = mock.Mock(return_value=0)
         with mock.patch("sys.stdout", new_callable=io.StringIO):

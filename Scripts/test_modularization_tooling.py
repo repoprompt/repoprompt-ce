@@ -403,8 +403,7 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn('build-and-test', integration)
         products = (SCRIPT_DIR.parent / '.github/workflows/ci-integration-products.yml').read_text()
         self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # Sentry/privacy only
-        self.assertIn('./conductor swift-build --product RepoPrompt --full-log', products)
-        self.assertIn('./conductor test --filter SentryTelemetryPrivacyTests --full-log', products)
+        self.assertIn('RepoPromptSentryTests', products)
         self.assertIn('support-repositories-v1-', products)
         self.assertIn("if: github.event_name != 'workflow_dispatch'", products)
         self.assertNotIn("github.event_name == 'workflow_call'", products)

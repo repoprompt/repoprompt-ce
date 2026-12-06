@@ -34,8 +34,8 @@ retain their evidence. There are no test/build retries or continue-on-error.
 
 Sentry/privacy waits for the root build/static gates and secret scan to succeed
 so rejected candidates do not consume additional macOS capacity, then runs in
-parallel with the four root shards. It runs the Sentry-enabled privacy
-suite through the App's filtered XCTest runner. On `pull_request` runs
+parallel with the four root shards using an isolated `RepoPromptSentryTests`
+target so it does not recompile the entire test suite. On `pull_request` runs
 whose verified diff touches exclusively non-executable documentation files,
 macOS jobs are skipped while candidate admission, portable checks, secret scan,
 and final Style remain blocking. Skipped Sentry/privacy remains a failing
