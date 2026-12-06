@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 import SwiftUI
 

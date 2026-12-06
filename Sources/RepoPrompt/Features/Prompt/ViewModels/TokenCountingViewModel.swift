@@ -95,10 +95,6 @@ class TokenCountingViewModel: ObservableObject {
     private var lastPublishedCodeMapUsage: CodeMapUsage?
     private var lastPublishedFilePathDisplay: FilePathDisplay?
     private var lastPublishedEntryMetricsSnapshot: PromptContextEntryMetricsSnapshot = .empty
-    #if DEBUG
-        private var debugBeforeTokenCalculationForTesting: (@MainActor @Sendable () async -> Void)?
-        private var debugTokenCalculationStartCount = 0
-    #endif
 
     // MARK: - Dependencies
 
@@ -428,16 +424,6 @@ class TokenCountingViewModel: ObservableObject {
     }
 
     #if DEBUG
-        func setBeforeTokenCalculationForTesting(
-            _ handler: (@MainActor @Sendable () async -> Void)?
-        ) {
-            debugBeforeTokenCalculationForTesting = handler
-        }
-
-        func tokenCalculationStartCountForTesting() -> Int {
-            debugTokenCalculationStartCount
-        }
-
         func debugTokenRecountStateFields() -> [String: String] {
             [
                 "pendingDirtyRaw": "\(pendingDirty.rawValue)",
@@ -559,8 +545,6 @@ class TokenCountingViewModel: ObservableObject {
     /// Heavy path (rebuild baseline and everything else).
     private func performTokenCountOffMainThread() async {
         #if DEBUG
-            debugTokenCalculationStartCount += 1
-            await debugBeforeTokenCalculationForTesting?()
             let calculateStartMS = PromptTokenRecountDiagnostics.start()
             PromptTokenRecountDiagnostics.event("tokenRecount.calculate.begin", fields: debugTokenRecountStateFields())
         #endif

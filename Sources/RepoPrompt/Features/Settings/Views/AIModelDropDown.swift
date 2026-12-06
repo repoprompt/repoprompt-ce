@@ -1,6 +1,7 @@
 import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
+import RepoPromptDesignSystem
 import SwiftUI
 
 struct AIModelDropdown: View {
