@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptWorkspaceCore
 

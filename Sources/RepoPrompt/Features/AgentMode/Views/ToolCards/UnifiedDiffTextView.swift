@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import SwiftUI
 
 private final class EdgeForwardingScrollView: NSScrollView {

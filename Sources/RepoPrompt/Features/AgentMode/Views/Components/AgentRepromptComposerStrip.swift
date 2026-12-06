@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Inline composer status only; the existing composer is the sole editable text authority.

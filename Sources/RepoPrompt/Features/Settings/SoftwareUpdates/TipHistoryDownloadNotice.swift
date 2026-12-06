@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// App-owned nonmodal surface: closing Settings does not hide an acquisition or
