@@ -1,71 +1,40 @@
 ---
 name: rpce-release
-description: Build or publish RepoPrompt CE release artifacts using the repository release scripts and GitHub workflows.
+description: Build local RepoPrompt CE release candidates or guide a maintainer through tagged production release publication and promotion. Use for `make dev-release-*`, local-production installs, `version.env` bumps, or GitHub Publish/Promote Release workflows. Do not use for ordinary debug builds (`make dev-build`) or PR merge orchestration (`rpce-merge-pr-batch`).
 ---
 
 # RepoPrompt CE Release
 
-Use this skill when preparing a RepoPrompt CE release artifact or orienting a
-maintainer through a production release.
+Read [docs/releasing.md](../../../docs/releasing.md) before any production release action. Before every tag, commit, or push, run `rpce-contribution-check` and obtain immediate explicit approval for any destructive or visible-app action.
 
-## Contributor artifact
+## 1. Contributor / verification candidate (secret-free)
 
-Run the secret-free lane:
+Build and verify the universal (`arm64+x86_64`), ad-hoc-signed packaging candidate:
 
 ```bash
 make dev-release-preflight
 make dev-release-artifact
 ```
 
-For a local-only release-mode installation signed by the user's own dedicated
-self-signed identity, install Python 3 and double-click
-[`Install RepoPrompt CE Local Production.command`](../../../Install%20RepoPrompt%20CE%20Local%20Production.command)
-in Finder, or use the coordinated CLI path:
+Report the ZIP, `SHA256SUMS`, and external artifact manifest written under `dist/`. State clearly that this artifact is ad-hoc signed, intended for packaging verification only, and **not distributable**.
+
+## 2. Local-only self-signed production install
+
+For host-native release-mode local testing signed by the user's own self-signed identity (not notarized, never uploaded or distributed):
+- Double-click [Install RepoPrompt CE Local Production.command](../../../Install%20RepoPrompt%20CE%20Local%20Production.command) in Finder (requires Python 3), or
+- Obtain immediate user approval before replacing/launching the visible app, then run:
 
 ```bash
 CONFIRM_LOCAL_PRODUCTION_INSTALL=1 make dev-install-local-production
 ```
 
-This app is not notarized and must not be distributed or uploaded to GitHub
-Releases.
+## 3. Maintainer production publish & promote
 
-Report the ZIP, `SHA256SUMS`, and external artifact manifest written under
-`dist/`. Confirm that the public candidate is universal `arm64+x86_64`, ad-hoc
-signed, intended for packaging validation, and not distributable. Debug and
-local self-signed packages remain host-native.
+1. **Bump version & sync CLI:** Update `version.env` (increment `BUILD_NUMBER` monotonically from its current value), run `make release-sync-cli-version`, run the mandatory commit preflight, and commit the synced MCP CLI version before creating the release tag.
+2. **Computer Use check:** Record the separately authorized [Computer Use release validation](../../../docs/releasing.md#computer-use-release-validation) result or explicitly mark it **not run** (debug success does not validate release companion compatibility).
+3. **Verify repo gates:** Dispatch only from protected `main` with an existing pushed `v*` tag after confirming the `release` environment reviewer gate, `main` deployment restriction, immutable `v*` tag ruleset, and GitHub Release immutability on both source and updater repos.
+4. **Publish draft:** Dispatch the **Publish Release** workflow (`release` environment secrets). Review the generated ZIP, DMG, `SHA256SUMS`, appcast, and artifact manifest, and require the secret-free exact-helper packaged roundtrip to pass.
+5. **Promote:** Dispatch **Promote Release** for the same tag, supplying the SHA-256 digest of the reviewed source-draft `SHA256SUMS`. Promotion verifies and mirrors reviewed assets without rebuilding, enforces monotonic stable build numbers, and runs anonymous post-publish checks.
+6. **Public updater smoke test:** Use the maintainer-only `Scripts/publish_public_update_test.sh` helper only when a maintainer explicitly requests public test publication. It publishes to the public artifact-only update repository and accepts only verified Developer ID signed, notarized ZIPs. See [docs/releasing.md](../../../docs/releasing.md).
 
-## Maintainer publish
-
-Read [`docs/releasing.md`](../../../docs/releasing.md) before publishing.
-Record the separately authorized [Computer Use release validation](../../../docs/releasing.md#computer-use-release-validation)
-check or explicitly mark it **not run**; debug success does not establish release
-companion compatibility.
-
-Use the environment-scoped GitHub **Publish Release** workflow for production
-draft creation. It requires an existing pushed tag and the `release`
-environment secrets documented there. Review the resulting ZIP, DMG, checksum, appcast, and artifact-manifest assets
-and require the fresh secret-free exact-helper packaged roundtrip to pass, then
-use the environment-scoped **Promote Release** workflow for the same
-tag. Promotion verifies and mirrors the existing reviewed assets, publishes
-both releases without rebuilding, resumes matching partial states, enforces a
-monotonically increasing stable build, and runs anonymous post-publish checks.
-Dispatch both workflows from protected `main` only after the `release`
-environment reviewer gate, `main` deployment restriction, and immutable `v*`
-tag ruleset are enabled, and GitHub Release immutability is enabled for both
-the source and updater repositories. Supply the SHA-256 digest of the reviewed
-source-draft `SHA256SUMS` file when dispatching promotion. Do not paste private keys,
-profiles, certificate exports, tokens, or passwords into logs or chat.
-
-RepoPrompt CE starts its independent release history at `1.0.0 (1)`.
-Increment `BUILD_NUMBER` monotonically for every later public update.
-After changing `version.env`, run `make release-sync-cli-version` and commit the
-synchronized MCP CLI version before creating the release tag.
-
-For an explicit private-source updater smoke test, use the maintainer-only
-`Scripts/publish_public_update_test.sh` helper documented in
-[`docs/releasing.md`](../../../docs/releasing.md). It publishes only verified
-Developer ID signed, notarized ZIPs to the public artifact-only update
-repository.
-
-Before a tag, commit, or push, run the repository-local
-`$rpce-contribution-check` skill and follow its approval requirements.
+Never paste private keys, provisioning profiles, certificate exports, tokens, or passwords into logs, issues, or chat.

@@ -1,30 +1,23 @@
 # Swift concurrency diagnostic playbook
 
-Use exact compiler output and current settings. Similar wording can have different causes across Swift language modes and upcoming features.
+Always inspect exact compiler output and the owning target's `Package.swift` settings—similar messages have different causes across `.v5`, `.v6`, and upcoming features.
 
-Detailed local examples are split by boundary: `isolation-sendability-samples.md`, `tasks-cancellation-continuations-samples.md`, and `synchronization-interop-samples.md`. Load only the file matching the traced diagnostic family.
+| Diagnostic family | First question | Preferred fix | Avoid |
+| --- | --- | --- | --- |
+| Main-actor member from nonisolated context | Is the caller actually UI-owned? Sync or async? | Isolate the caller/API, or make the boundary `async` when an actor hop is real. | Blanket `@MainActor`, scattered `assumeIsolated` |
+| Non-`Sendable` value crosses isolation | Can it stay in one domain or become an immutable snapshot? | Keep in one domain, transfer a `Sendable` snapshot, or prove a `sending` transfer. | `@unchecked Sendable` without a lock/ownership invariant |
+| Global/static mutable state | Who mutates and who reads it? | Express the owning global actor or encapsulate synchronization. | `nonisolated(unsafe)` by default |
+| Actor-isolated protocol conformance | Do generic/nonisolated callers need it? | Use an explicit isolated conformance when restricted; otherwise redesign the witness boundary. | `nonisolated` witnesses touching isolated state |
+| Task capture / task-isolated value | Who owns and cancels the task? | Use structured concurrency, immutable captures, or explicit task ownership. | `Task.detached` as a warning eraser |
+| Continuation / stream warning | Can callbacks fire sync, twice, or during cancel? | Centralize exactly-once state and race-safe cancellation. | Double-resume, leaked continuation, blocking executor |
+| Lock/queue-protected reference type | Single authority? Any `await` or unknown callback under lock? | Keep critical sections short, synchronous, and single-authority. | Holding locks across `await` or user callbacks |
+| Objective-C / delegate callback | What queue/actor contract does the API actually guarantee? | Encode the static actor contract where possible; bridge explicitly at the boundary. | Guessing callback thread from convention |
+| Nonisolated async execution change | Is `NonisolatedNonsendingByDefault` on? | Keep caller-actor execution unless measured work needs `@concurrent`. | Assuming `async` means background |
+| Actor state stale after `await` | What could mutate while suspended? | Re-read/revalidate state or check a generation/operation token after `await`. | Trusting pre-`await` actor state |
 
-| Diagnostic family | First questions | Preferred fix direction | Avoid |
-|---|---|---|---|
-| Main-actor member from nonisolated context | Is the caller actually UI/main-actor owned? Is the call synchronous or async? | Isolate the correct caller/API, or make the boundary async when a real actor hop is required. | Blanket `@MainActor`, scattered runtime assertions |
-| Non-Sendable value risks data races | Which value crosses which isolation boundary? Can it remain isolated or become an immutable snapshot? | Keep access in one domain or transfer a genuinely Sendable value. | `@unchecked Sendable` without a synchronization invariant |
-| Global/static mutable state | Who owns mutation and who reads it? Is it UI-owned, actor-owned, locked, or immutable after setup? | Express the true global actor or encapsulate synchronization. | `nonisolated(unsafe)` as a default |
-| Actor-isolated protocol conformance | Must every use of the conformance stay on that actor? Do generic/nonisolated consumers require broader use? | Use an explicit isolated conformance when the restricted contract is correct; otherwise redesign the witness boundary. | Making witnesses nonisolated while they still touch isolated state |
-| Task capture or task-isolated value | Is the task structured? What isolation does it inherit? Who owns and cancels it? | Use structured tasks, immutable captures, or explicit task ownership. | Detached tasks used as diagnostic erasers |
-| Continuation/sendability warning | Can completion occur synchronously, more than once, or during cancellation? | Centralize exactly-once state and make cancellation race-safe. | Resuming twice, leaking a continuation, blocking the executor |
-| Lock/queue-protected reference type | Is every access protected by the same mechanism? Can user code or `await` occur while protected? | Keep critical sections synchronous, bounded, and single-authority. | Holding locks across suspension or calling unknown code under lock |
-| Objective-C/delegate callback isolation | What queue/thread/actor contract does the imported API actually guarantee? | Encode a static actor contract where possible; bridge explicitly at the boundary. | Assuming callback queue from convention alone |
-| Nonisolated async execution changes | Is `NonisolatedNonsendingByDefault` enabled? Did old code rely on leaving the actor? | Keep caller-actor execution unless measured work must be `@concurrent`. | Assuming `async` means background |
-| Actor state after `await` | Which invariant could another task change while suspended? | Re-read or validate state after the suspension; use an operation token/version when needed. | Relying on a pre-await snapshot of mutable actor state |
-
-## Fix review questions
-
-- Does the new signature accurately communicate isolation and sendability to callers?
-- Does cancellation terminate queued or long-running work?
-- Can completion happen exactly once under all interleavings?
-- Can the task outlive its owner or retain it indefinitely?
-- Is main-actor work limited to UI-owned state and publication?
-- Does an actor method preserve its invariant across suspension?
-- Does synchronization have one clear authority?
-- Did the fix change public API, ordering, priority, or executor behavior?
-- Is the focused test deterministic and behavior-based?
+## Fix-review checklist
+- Does the new signature honestly communicate isolation and sendability to callers?
+- Does cancellation terminate queued/long-lived work and keep continuations exactly-once?
+- Can any task outlive or leak its owner?
+- Is `MainActor` limited to UI-owned state and publication?
+- Is focused verification deterministic (gates/continuations/clocks, no sleeps)?
