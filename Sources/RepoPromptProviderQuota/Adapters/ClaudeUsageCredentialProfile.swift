@@ -1,14 +1,20 @@
 import Foundation
 
 /// Config-directory identity only. Never reads credentials or establishes account identity.
-struct ClaudeUsageCredentialProfile: Equatable {
-    let directory: URL
-    let isDefault: Bool
-    var id: String {
+package struct ClaudeUsageCredentialProfile: Equatable {
+    package let directory: URL
+    package let isDefault: Bool
+
+    package init(directory: URL, isDefault: Bool) {
+        self.directory = directory
+        self.isDefault = isDefault
+    }
+
+    package var id: String {
         directory.path
     }
 
-    static func current(
+    package static func current(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Self {
