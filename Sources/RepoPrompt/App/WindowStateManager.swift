@@ -244,7 +244,12 @@ class WindowStatesManager: ObservableObject {
     }
 
     /// 🚀 Single, shared instance for the entire app
-    static let shared = WindowStatesManager()
+    static let shared: WindowStatesManager = {
+        let manager = WindowStatesManager()
+        WorkspaceWindowRegistryAccess.currentProvider = { manager }
+        SettingsProviderRuntimeAccess.currentProvider = { manager }
+        return manager
+    }()
 
     /// One gateway per application window catalog. Lazy ownership keeps Remote
     /// credentials and availability services out of ordinary window/test setup.
@@ -1504,4 +1509,72 @@ extension Notification.Name {
     /// Posted when a window's sticky instance number changes.
     /// userInfo: ["windowID": Int, "number": Int or NSNull()]
     static let repoPromptWindowInstanceNumberDidChange = Notification.Name("repoPromptWindowInstanceNumberDidChange")
+}
+
+extension WindowStatesManager: WorkspaceWindowRegistry {
+    var workspaceWindowHosts: [any WorkspaceWindowHost] {
+        allWindows
+    }
+
+    var registryWillChange: AnyPublisher<Void, Never> {
+        objectWillChange.eraseToAnyPublisher()
+    }
+}
+
+extension WindowStatesManager: SettingsProviderRuntimeHost {
+    var codexQuotaUI: ProviderQuotaUIStore {
+        providerQuotaRuntime.codexUI
+    }
+
+    var claudeQuotaUI: ProviderQuotaUIStore {
+        providerQuotaRuntime.claudeUI
+    }
+
+    var antigravityQuotaUI: ProviderQuotaUIStore {
+        providerQuotaRuntime.antigravityUI
+    }
+
+    var currentClaudeUsageProfileID: String {
+        providerQuotaRuntime.currentClaudeUsageProfileID
+    }
+
+    func invalidateClaudeQuota() async {
+        await providerQuotaRuntime.claude.invalidate()
+    }
+
+    func applyAcquisitionConsent() {
+        providerQuotaRuntime.applyAcquisitionConsent()
+    }
+
+    func applyCodexUsageEnabled(_ enabled: Bool) {
+        providerQuotaRuntime.applyCodexUsageEnabled(enabled)
+    }
+
+    func applyUsageDisplayEnabled(_ enabled: Bool) {
+        providerQuotaRuntime.applyUsageDisplayEnabled(enabled)
+    }
+
+    func applyAntigravityUsageEnabled(_ enabled: Bool) {
+        providerQuotaRuntime.applyAntigravityUsageEnabled(enabled)
+    }
+
+    func connectClaudeUsage(startReading: Bool) {
+        providerQuotaRuntime.connectClaudeUsage(startReading: startReading)
+    }
+
+    func disconnectClaudeUsage() {
+        providerQuotaRuntime.disconnectClaudeUsage()
+    }
+
+    func prepareClaudeUsageSetup() async throws -> URL {
+        try await providerQuotaRuntime.prepareClaudeUsageSetup()
+    }
+
+    func completeClaudeUsageSetup() async throws {
+        try await providerQuotaRuntime.completeClaudeUsageSetup()
+    }
+
+    func configureRemoteGateway() {
+        remoteGatewayController.configure(windowStatesManager: self)
+    }
 }

@@ -443,7 +443,7 @@ extension APISettingsViewModel {
             }
             isClaudeCodeConnected = true
             if !wasConnected {
-                await WindowStatesManager.shared.providerQuotaRuntime.claude.invalidate()
+                await SettingsProviderRuntimeAccess.current?.invalidateClaudeQuota()
             }
             setContextBuilderProviderVerified(.claudeCode, verified: true)
             setClaudeCodeCLIStatus(.binaryPresent)
@@ -582,7 +582,12 @@ extension APISettingsViewModel {
         }
         codexManagedLoginOperationID = nil
         setCodexManagedLoginFlow(nil)
-        let result = await WindowStatesManager.shared.stopCodexSessionsAndSignOut()
+        guard let runtimeHost = SettingsProviderRuntimeAccess.current else {
+            let message = "Managed Codex sign out is unavailable."
+            applyCodexConnectionPhase(.failed(message: message), error: message)
+            throw AIProviderError.invalidConfiguration(detail: message)
+        }
+        let result = await runtimeHost.stopCodexSessionsAndSignOut()
         switch result {
         case .signedOut:
             codexLogCollector = nil
