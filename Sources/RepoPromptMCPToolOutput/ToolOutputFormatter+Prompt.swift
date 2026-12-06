@@ -1,12 +1,11 @@
 import Foundation
 import MCP
-import RepoPromptACPProviders
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptWorkspaceContext
 
-extension ToolOutputFormatter {
+package extension ToolOutputFormatter {
     // MARK: - Prompt
 
     static func formatPrompt(value: Value) -> [MCP.Tool.Content] {

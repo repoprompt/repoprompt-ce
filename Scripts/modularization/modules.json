@@ -59,6 +59,7 @@
         "Sparkle",
         "RepoPromptWorkspaceContext",
         "RepoPromptMCPServer",
+        "RepoPromptMCPToolOutput",
         "RepoPromptDesignSystem",
         "RepoPromptSettingsUI"
       ],
@@ -425,6 +426,7 @@
         "RepoPromptWorkspaceContext",
         "RepoPromptWorkspaceContextTestSupport",
         "RepoPromptMCPServer",
+        "RepoPromptMCPToolOutput",
         "RepoPromptDesignSystem",
         "RepoPromptSettingsUI"
       ]
@@ -560,6 +562,31 @@
     "RepoPromptSettingsUITests": {
       "source_root": "Tests/RepoPromptSettingsUITests",
       "allowed_dependencies": ["RepoPromptSettingsUI", "RepoPromptSecureStorage"]
+    },
+    "RepoPromptMCPToolOutput": {
+      "source_root": "Sources/RepoPromptMCPToolOutput",
+      "allowed_dependencies": [
+        "RepoPromptACPProviders",
+        "RepoPromptAIContracts",
+        "RepoPromptDomainRuntime",
+        "RepoPromptFileSystem",
+        "RepoPromptFoundation",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
+        "RepoPromptWorkspaceContext"
+      ],
+      "test_target": "RepoPromptMCPToolOutputTests",
+      "app_free_tests": true
+    },
+    "RepoPromptMCPToolOutputTests": {
+      "source_root": "Tests/RepoPromptMCPToolOutputTests",
+      "allowed_dependencies": [
+        "RepoPromptMCPToolOutput",
+        "RepoPromptDomainRuntime",
+        "RepoPromptFileSystem",
+        "RepoPromptFoundation",
+        "RepoPromptWorkspaceContext"
+      ]
     }
   },
   "moved_families": {
@@ -1227,6 +1254,23 @@
       "former_app_files": [
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceColor.swift",
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceStoragePreference.swift"
+      ]
+    },
+    "MCPToolOutput": {
+      "owner": "RepoPromptMCPToolOutput",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/AgentMode/Services/SessionAdminToolOutputFormatter.swift",
+        "Sources/RepoPrompt/Features/Chat/Services/OracleLaneMarkdownFormatter.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/AutoSliceSelection.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolOutputFormatter.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolOutputFormatter+AppSettingsAndFiles.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolOutputFormatter+Prompt.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolOutputFormatter+SearchAgentAndHelpers.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolOutputFormatter+SelectionRendering.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolOutputFormatter+WorktreeAndGit.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolResultDTOs.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolResultDTOs+EditsAndPrompt.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/ToolResultDTOs+GitAndWorktree.swift"
       ]
     }
   }

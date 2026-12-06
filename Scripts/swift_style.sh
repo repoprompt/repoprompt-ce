@@ -56,6 +56,8 @@ STYLE_PATHS=(
     "Sources/RepoPromptMCPCore"
     "Sources/RepoPromptMCPServer"
     "Tests/RepoPromptMCPServerTests"
+    "Sources/RepoPromptMCPToolOutput"
+    "Tests/RepoPromptMCPToolOutputTests"
     "Sources/RepoPromptShared"
     "Sources/RepoPromptCodeMapCore/Public"
     "Sources/RepoPromptRegexCore/Public"

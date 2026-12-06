@@ -63,6 +63,7 @@ Sources/
     MCP/                         # shared app/CLI MCP control protocol definitions
   RepoPromptMCP/                 # thin repoprompt-mcp executable; main.swift entry only
   RepoPromptMCPCore/             # MCP CLI implementation library (tested by RepoPromptMCPCoreTests)
+  RepoPromptMCPToolOutput/       # app-free MCP tool result DTOs, auto-slice selection, Oracle export markdown, and wire output formatters (no RepoPromptApp dependency)
   RepoPromptC/                   # C support target
   CSwiftPCRE2/                   # C PCRE2 target
   TreeSitterScannerSupport/      # narrow exact-snapshot JavaScript/Python scanner ABI fallback
@@ -79,6 +80,7 @@ Tests/
   RepoPromptAIContractsTests/    # direct model interpretation and compatibility tests; no app dependency
   RepoPromptACPProvidersTests/   # ACP registry, Devin catalog and Cursor/Grok/OpenCode owner tests; no app dependency
   RepoPromptMCPCoreTests/        # MCP CLI owner tests; no RepoPromptApp dependency
+  RepoPromptMCPToolOutputTests/  # app-free MCP tool output formatter and DTO owner tests
   RepoPromptTests/               # app integration, persistence, workspace, presentation, UI, and MCP tests
 ```
 

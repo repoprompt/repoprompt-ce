@@ -7,19 +7,19 @@ import RepoPromptWorkspaceContext
 /// Namespace for MCP Tool result DTOs.
 /// Using a namespace avoids name collisions with existing private structs
 /// in MCPServerViewModel during the migration phase.
-enum ToolResultDTOs {
+package enum ToolResultDTOs {
     // MARK: - Worktree Scope
 
-    struct WorktreeScopeDTO: Codable, Equatable {
-        struct RootMappingDTO: Codable, Equatable {
-            let logicalRootName: String
-            let logicalRootPath: String
-            let effectiveRootName: String
-            let effectiveRootPath: String
-            let worktreeID: String
-            let worktreeName: String?
-            let branch: String?
-            let label: String?
+    package struct WorktreeScopeDTO: Codable, Equatable {
+        package struct RootMappingDTO: Codable, Equatable {
+            package let logicalRootName: String
+            package let logicalRootPath: String
+            package let effectiveRootName: String
+            package let effectiveRootPath: String
+            package let worktreeID: String
+            package let worktreeName: String?
+            package let branch: String?
+            package let label: String?
 
             private enum CodingKeys: String, CodingKey {
                 case logicalRootName = "logical_root_name"
@@ -31,14 +31,34 @@ enum ToolResultDTOs {
                 case branch
                 case label
             }
+
+            package init(
+                logicalRootName: String,
+                logicalRootPath: String,
+                effectiveRootName: String,
+                effectiveRootPath: String,
+                worktreeID: String,
+                worktreeName: String?,
+                branch: String?,
+                label: String?
+            ) {
+                self.logicalRootName = logicalRootName
+                self.logicalRootPath = logicalRootPath
+                self.effectiveRootName = effectiveRootName
+                self.effectiveRootPath = effectiveRootPath
+                self.worktreeID = worktreeID
+                self.worktreeName = worktreeName
+                self.branch = branch
+                self.label = label
+            }
         }
 
-        let kind: String
-        let displayIdentity: String
-        let effectiveIdentity: String
-        let rootMappings: [RootMappingDTO]
+        package let kind: String
+        package let displayIdentity: String
+        package let effectiveIdentity: String
+        package let rootMappings: [RootMappingDTO]
 
-        static func sessionBound(from projection: WorkspaceRootBindingProjection?) -> WorktreeScopeDTO? {
+        package static func sessionBound(from projection: WorkspaceRootBindingProjection?) -> WorktreeScopeDTO? {
             guard let projection, !projection.isEmpty else { return nil }
             let orderedMetadataBoundRoots = projection.boundRootsForMetadata
             var seenLabelSourcePhysicalRootIDs = Set<UUID>()
@@ -104,32 +124,60 @@ enum ToolResultDTOs {
             case effectiveIdentity = "effective_identity"
             case rootMappings = "root_mappings"
         }
+
+        package init(
+            kind: String,
+            displayIdentity: String,
+            effectiveIdentity: String,
+            rootMappings: [RootMappingDTO]
+        ) {
+            self.kind = kind
+            self.displayIdentity = displayIdentity
+            self.effectiveIdentity = effectiveIdentity
+            self.rootMappings = rootMappings
+        }
     }
 
     // MARK: - Search
 
-    struct PerFileCount: Codable, Equatable {
-        let path: String
-        let count: Int
+    package struct PerFileCount: Codable, Equatable {
+        package let path: String
+        package let count: Int
+
+        package init(
+            path: String,
+            count: Int
+        ) {
+            self.path = path
+            self.count = count
+        }
     }
 
-    struct SearchResultDTO: Codable, Equatable {
-        struct ContentMatchGroup: Codable, Equatable {
-            struct ContextLine: Codable, Equatable, Hashable {
-                let lineNumber: Int
-                let lineText: String
+    package struct SearchResultDTO: Codable, Equatable {
+        package struct ContentMatchGroup: Codable, Equatable {
+            package struct ContextLine: Codable, Equatable, Hashable {
+                package let lineNumber: Int
+                package let lineText: String
 
                 private enum CodingKeys: String, CodingKey {
                     case lineNumber = "line_number"
                     case lineText = "line_text"
                 }
+
+                package init(
+                    lineNumber: Int,
+                    lineText: String
+                ) {
+                    self.lineNumber = lineNumber
+                    self.lineText = lineText
+                }
             }
 
-            struct Line: Codable, Equatable {
-                let lineNumber: Int
-                let lineText: String
-                let contextBefore: [ContextLine]?
-                let contextAfter: [ContextLine]?
+            package struct Line: Codable, Equatable {
+                package let lineNumber: Int
+                package let lineText: String
+                package let contextBefore: [ContextLine]?
+                package let contextAfter: [ContextLine]?
 
                 private enum CodingKeys: String, CodingKey {
                     case lineNumber = "line_number"
@@ -137,44 +185,64 @@ enum ToolResultDTOs {
                     case contextBefore = "context_before"
                     case contextAfter = "context_after"
                 }
+
+                package init(
+                    lineNumber: Int,
+                    lineText: String,
+                    contextBefore: [ContextLine]?,
+                    contextAfter: [ContextLine]?
+                ) {
+                    self.lineNumber = lineNumber
+                    self.lineText = lineText
+                    self.contextBefore = contextBefore
+                    self.contextAfter = contextAfter
+                }
             }
 
-            let path: String
-            let lines: [Line]
+            package let path: String
+            package let lines: [Line]
 
             private enum CodingKeys: String, CodingKey {
                 case path
                 case lines
             }
+
+            package init(
+                path: String,
+                lines: [Line]
+            ) {
+                self.path = path
+                self.lines = lines
+            }
         }
 
-        let totalMatches: Int
-        let totalFiles: Int
-        let matchedFiles: Int?
-        let searchedFiles: Int?
-        let contentMatches: Int
-        let pathMatches: Int
-        let limitHit: Bool
-        let perFileCounts: [PerFileCount]
-        let pathMatchLines: [String]
-        let contentMatchGroups: [ContentMatchGroup]
+        package let totalMatches: Int
+        package let totalFiles: Int
+        package let matchedFiles: Int?
+        package let searchedFiles: Int?
+        package let contentMatches: Int
+        package let pathMatches: Int
+        package let limitHit: Bool
+        package let perFileCounts: [PerFileCount]
+        package let pathMatchLines: [String]
+        package let contentMatchGroups: [ContentMatchGroup]
 
         // NEW (optional, default nil) — indicates size-based trimming
-        let sizeLimitHit: Bool?
-        let omittedTotal: Int?
-        let omittedContentMatches: Int?
-        let omittedPathMatches: Int?
-        let errorMessage: String?
-        let errorCode: String?
-        let retryable: Bool?
-        let retryAfterMilliseconds: Int?
-        let suggestion: String?
-        let warning: String?
-        let perFileTotals: [PerFileCount]?
-        let worktreeScope: WorktreeScopeDTO?
+        package let sizeLimitHit: Bool?
+        package let omittedTotal: Int?
+        package let omittedContentMatches: Int?
+        package let omittedPathMatches: Int?
+        package let errorMessage: String?
+        package let errorCode: String?
+        package let retryable: Bool?
+        package let retryAfterMilliseconds: Int?
+        package let suggestion: String?
+        package let warning: String?
+        package let perFileTotals: [PerFileCount]?
+        package let worktreeScope: WorktreeScopeDTO?
 
         /// Custom initializer to keep existing call sites source-compatible while allowing optional size-cap fields.
-        init(
+        package init(
             totalMatches: Int,
             totalFiles: Int,
             matchedFiles: Int? = nil,
@@ -252,19 +320,19 @@ enum ToolResultDTOs {
 
     // MARK: - File Tree
 
-    struct FileTreeDTO: Codable, Equatable {
-        let rootsCount: Int
-        let usesLegend: Bool
-        let tree: String
-        let note: String?
-        let wasTruncated: Bool?
-        let worktreeScope: WorktreeScopeDTO?
-        let errorMessage: String?
-        let errorCode: String?
-        let retryable: Bool?
-        let retryAfterMilliseconds: Int?
+    package struct FileTreeDTO: Codable, Equatable {
+        package let rootsCount: Int
+        package let usesLegend: Bool
+        package let tree: String
+        package let note: String?
+        package let wasTruncated: Bool?
+        package let worktreeScope: WorktreeScopeDTO?
+        package let errorMessage: String?
+        package let errorCode: String?
+        package let retryable: Bool?
+        package let retryAfterMilliseconds: Int?
 
-        init(
+        package init(
             rootsCount: Int,
             usesLegend: Bool,
             tree: String,
@@ -304,158 +372,306 @@ enum ToolResultDTOs {
 
     // MARK: - Code Structure
 
-    struct CodeStructureReplyDTO: Codable, Equatable {
-        enum Status: String, Codable {
+    package struct CodeStructureReplyDTO: Codable, Equatable {
+        package enum Status: String, Codable {
             case ok
             case partial
             case pending
             case unavailable
         }
 
-        enum SeedState: String, Codable {
+        package enum SeedState: String, Codable {
             case covered
             case pending
             case notIndexed = "not_indexed"
             case excluded
         }
 
-        enum IndexState: String, Codable {
+        package enum IndexState: String, Codable {
             case complete
             case indexing
             case stopped
         }
 
-        enum UnresolvedReason: String, Codable {
+        package enum UnresolvedReason: String, Codable {
             case notIndexedYet = "not_indexed_yet"
             case missing
             case tooCommon = "too_common"
         }
 
-        struct FileDTO: Codable, Equatable {
-            let path: String
-            let role: String
-            let depth: Int
-            let reachedBy: [String]
-            let content: String
-            let tokens: Int
+        package struct FileDTO: Codable, Equatable {
+            package let path: String
+            package let role: String
+            package let depth: Int
+            package let reachedBy: [String]
+            package let content: String
+            package let tokens: Int
 
             private enum CodingKeys: String, CodingKey {
                 case path, role, depth, content, tokens
                 case reachedBy = "reached_by"
             }
+
+            package init(
+                path: String,
+                role: String,
+                depth: Int,
+                reachedBy: [String],
+                content: String,
+                tokens: Int
+            ) {
+                self.path = path
+                self.role = role
+                self.depth = depth
+                self.reachedBy = reachedBy
+                self.content = content
+                self.tokens = tokens
+            }
         }
 
-        struct IndexDTO: Codable, Equatable {
-            let state: IndexState
-            let indexed: UInt64
-            let total: UInt64
-            var reason: String?
-            var attempted: Int?
-            var limit: Int?
+        package struct IndexDTO: Codable, Equatable {
+            package let state: IndexState
+            package let indexed: UInt64
+            package let total: UInt64
+            package var reason: String?
+            package var attempted: Int?
+            package var limit: Int?
+
+            package init(
+                state: IndexState,
+                indexed: UInt64,
+                total: UInt64,
+                reason: String? = nil,
+                attempted: Int? = nil,
+                limit: Int? = nil
+            ) {
+                self.state = state
+                self.indexed = indexed
+                self.total = total
+                self.reason = reason
+                self.attempted = attempted
+                self.limit = limit
+            }
         }
 
-        struct SeedDTO: Codable, Equatable {
-            let path: String
-            let state: SeedState
+        package struct SeedDTO: Codable, Equatable {
+            package let path: String
+            package let state: SeedState
+
+            package init(
+                path: String,
+                state: SeedState
+            ) {
+                self.path = path
+                self.state = state
+            }
         }
 
-        struct NodeDTO: Codable, Equatable {
-            let path: String
-            let depth: Int
-            let seed: Bool?
-            let reachedBy: [String]
+        package struct NodeDTO: Codable, Equatable {
+            package let path: String
+            package let depth: Int
+            package let seed: Bool?
+            package let reachedBy: [String]
 
             private enum CodingKeys: String, CodingKey {
                 case path, depth, seed
                 case reachedBy = "reached_by"
             }
+
+            package init(
+                path: String,
+                depth: Int,
+                seed: Bool?,
+                reachedBy: [String]
+            ) {
+                self.path = path
+                self.depth = depth
+                self.seed = seed
+                self.reachedBy = reachedBy
+            }
         }
 
-        struct EdgeDTO: Codable, Equatable {
-            let from: String
-            let to: String
-            let symbols: [String]
-            let ambiguous: Bool?
+        package struct EdgeDTO: Codable, Equatable {
+            package let from: String
+            package let to: String
+            package let symbols: [String]
+            package let ambiguous: Bool?
+
+            package init(
+                from: String,
+                to: String,
+                symbols: [String],
+                ambiguous: Bool?
+            ) {
+                self.from = from
+                self.to = to
+                self.symbols = symbols
+                self.ambiguous = ambiguous
+            }
         }
 
-        struct UnresolvedDTO: Codable, Equatable {
-            let from: String
-            let name: String
-            let reason: UnresolvedReason
+        package struct UnresolvedDTO: Codable, Equatable {
+            package let from: String
+            package let name: String
+            package let reason: UnresolvedReason
+
+            package init(
+                from: String,
+                name: String,
+                reason: UnresolvedReason
+            ) {
+                self.from = from
+                self.name = name
+                self.reason = reason
+            }
         }
 
-        struct TruncatedDTO: Codable, Equatable {
-            let reason: String
-            let droppedNodes: Int
+        package struct TruncatedDTO: Codable, Equatable {
+            package let reason: String
+            package let droppedNodes: Int
 
             private enum CodingKeys: String, CodingKey {
                 case reason
                 case droppedNodes = "dropped_nodes"
             }
+
+            package init(
+                reason: String,
+                droppedNodes: Int
+            ) {
+                self.reason = reason
+                self.droppedNodes = droppedNodes
+            }
         }
 
-        struct IssueDTO: Codable, Equatable {
-            let code: String
-            let phase: String
-            let path: String?
-            let retryable: Bool
-            let retryAfterMilliseconds: Int?
-            let attempted: Int?
-            let limit: Int?
-            let message: String
+        package struct IssueDTO: Codable, Equatable {
+            package let code: String
+            package let phase: String
+            package let path: String?
+            package let retryable: Bool
+            package let retryAfterMilliseconds: Int?
+            package let attempted: Int?
+            package let limit: Int?
+            package let message: String
 
             private enum CodingKeys: String, CodingKey {
                 case code, phase, path, retryable, attempted, limit, message
                 case retryAfterMilliseconds = "retry_after_ms"
             }
+
+            package init(
+                code: String,
+                phase: String,
+                path: String?,
+                retryable: Bool,
+                retryAfterMilliseconds: Int?,
+                attempted: Int?,
+                limit: Int?,
+                message: String
+            ) {
+                self.code = code
+                self.phase = phase
+                self.path = path
+                self.retryable = retryable
+                self.retryAfterMilliseconds = retryAfterMilliseconds
+                self.attempted = attempted
+                self.limit = limit
+                self.message = message
+            }
         }
 
-        struct RootDTO: Codable, Equatable {
-            let root: String
-            let status: Status
-            let index: IndexDTO
-            let updatesPending: Bool?
-            let seeds: [SeedDTO]
-            let nodes: [NodeDTO]
-            let edges: [EdgeDTO]
-            let unresolved: [UnresolvedDTO]
-            let truncated: TruncatedDTO?
-            let issues: [IssueDTO]
+        package struct RootDTO: Codable, Equatable {
+            package let root: String
+            package let status: Status
+            package let index: IndexDTO
+            package let updatesPending: Bool?
+            package let seeds: [SeedDTO]
+            package let nodes: [NodeDTO]
+            package let edges: [EdgeDTO]
+            package let unresolved: [UnresolvedDTO]
+            package let truncated: TruncatedDTO?
+            package let issues: [IssueDTO]
 
             private enum CodingKeys: String, CodingKey {
                 case root, status, index, seeds, nodes, edges, unresolved, truncated, issues
                 case updatesPending = "updates_pending"
             }
+
+            package init(
+                root: String,
+                status: Status,
+                index: IndexDTO,
+                updatesPending: Bool?,
+                seeds: [SeedDTO],
+                nodes: [NodeDTO],
+                edges: [EdgeDTO],
+                unresolved: [UnresolvedDTO],
+                truncated: TruncatedDTO?,
+                issues: [IssueDTO]
+            ) {
+                self.root = root
+                self.status = status
+                self.index = index
+                self.updatesPending = updatesPending
+                self.seeds = seeds
+                self.nodes = nodes
+                self.edges = edges
+                self.unresolved = unresolved
+                self.truncated = truncated
+                self.issues = issues
+            }
         }
 
-        struct SummaryDTO: Codable, Equatable {
-            let seeds: Int
-            let nodes: Int
-            let edges: Int
-            let files: Int
-            let tokens: Int
+        package struct SummaryDTO: Codable, Equatable {
+            package let seeds: Int
+            package let nodes: Int
+            package let edges: Int
+            package let files: Int
+            package let tokens: Int
+
+            package init(
+                seeds: Int,
+                nodes: Int,
+                edges: Int,
+                files: Int,
+                tokens: Int
+            ) {
+                self.seeds = seeds
+                self.nodes = nodes
+                self.edges = edges
+                self.files = files
+                self.tokens = tokens
+            }
         }
 
-        struct RetryDTO: Codable, Equatable {
-            let retryable: Bool
-            let retryAfterMilliseconds: Int?
+        package struct RetryDTO: Codable, Equatable {
+            package let retryable: Bool
+            package let retryAfterMilliseconds: Int?
 
             private enum CodingKeys: String, CodingKey {
                 case retryable
                 case retryAfterMilliseconds = "retry_after_ms"
             }
+
+            package init(
+                retryable: Bool,
+                retryAfterMilliseconds: Int?
+            ) {
+                self.retryable = retryable
+                self.retryAfterMilliseconds = retryAfterMilliseconds
+            }
         }
 
-        let status: Status
-        let size: WorkspaceCodemapGraphOutputSize
-        let roots: [RootDTO]
-        let files: [FileDTO]
-        let summary: SummaryDTO
-        let issues: [IssueDTO]
-        let retry: RetryDTO?
-        let worktreeScope: WorktreeScopeDTO?
+        package let status: Status
+        package let size: WorkspaceCodemapGraphOutputSize
+        package let roots: [RootDTO]
+        package let files: [FileDTO]
+        package let summary: SummaryDTO
+        package let issues: [IssueDTO]
+        package let retry: RetryDTO?
+        package let worktreeScope: WorktreeScopeDTO?
 
-        init(
+        package init(
             status: Status,
             size: WorkspaceCodemapGraphOutputSize,
             roots: [RootDTO],
@@ -481,24 +697,24 @@ enum ToolResultDTOs {
         }
     }
 
-    struct SelectedCodeStructureDTO: Codable, Equatable {
-        let fileCount: Int
-        let content: String
+    package struct SelectedCodeStructureDTO: Codable, Equatable {
+        package let fileCount: Int
+        package let content: String
         /// Paths (display-form) that are selected but have **no codemap** available
-        let unmappedPaths: [String]?
+        package let unmappedPaths: [String]?
         /// Paths still awaiting a codemap after repair scheduling
-        let pendingPaths: [String]?
+        package let pendingPaths: [String]?
         /// Number of additional files with codemaps omitted due to `max_results` cap
-        let omittedCount: Int?
+        package let omittedCount: Int?
         /// Total number of codemaps omitted due to all limits
-        let omittedTotal: Int?
+        package let omittedTotal: Int?
         /// Number of codemaps omitted due to the response token budget
-        let tokenBudgetOmittedCount: Int?
+        package let tokenBudgetOmittedCount: Int?
         /// Indicates the response token budget prevented more codemaps from being emitted
-        let tokenBudgetHit: Bool?
-        let worktreeScope: WorktreeScopeDTO?
+        package let tokenBudgetHit: Bool?
+        package let worktreeScope: WorktreeScopeDTO?
 
-        init(
+        package init(
             fileCount: Int,
             content: String,
             unmappedPaths: [String]? = nil,
@@ -539,35 +755,45 @@ enum ToolResultDTOs {
 
     // MARK: - Prompt State (legacy)
 
-    struct PromptStateReply: Codable, Equatable {
-        let prompt: String
-        let selectedPaths: [String]
+    package struct PromptStateReply: Codable, Equatable {
+        package let prompt: String
+        package let selectedPaths: [String]
         /// Optional line-range slices for selected files.
         /// Only includes paths with actual slices; full-file selections are represented only in `selectedPaths`.
-        let fileSlices: [FileSliceDTO]?
+        package let fileSlices: [FileSliceDTO]?
 
         private enum CodingKeys: String, CodingKey {
             case prompt
             case selectedPaths = "selected_paths"
             case fileSlices = "file_slices"
         }
+
+        package init(
+            prompt: String,
+            selectedPaths: [String],
+            fileSlices: [FileSliceDTO]?
+        ) {
+            self.prompt = prompt
+            self.selectedPaths = selectedPaths
+            self.fileSlices = fileSlices
+        }
     }
 
     // MARK: - Selection (list and mutations)
 
-    struct LineRangeDTO: Codable, Equatable {
-        let startLine: Int
-        let endLine: Int
+    package struct LineRangeDTO: Codable, Equatable {
+        package let startLine: Int
+        package let endLine: Int
         /// Optional description explaining what this slice contains and why it's relevant
-        let description: String?
+        package let description: String?
 
-        init(startLine: Int, endLine: Int, description: String? = nil) {
+        package init(startLine: Int, endLine: Int, description: String? = nil) {
             self.startLine = startLine
             self.endLine = endLine
             self.description = description
         }
 
-        init(range: LineRange) {
+        package init(range: LineRange) {
             self.init(startLine: range.start, endLine: range.end, description: range.description)
         }
 
@@ -578,15 +804,15 @@ enum ToolResultDTOs {
         }
     }
 
-    struct FileSliceDTO: Codable, Equatable {
-        let path: String
-        let ranges: [LineRangeDTO]
+    package struct FileSliceDTO: Codable, Equatable {
+        package let path: String
+        package let ranges: [LineRangeDTO]
         /// Absolute workspace/root path for markdown grouping. `path` remains the requested display path.
-        let rootPath: String?
+        package let rootPath: String?
         /// File path relative to `rootPath`, used for markdown tree rendering.
-        let pathWithinRoot: String?
+        package let pathWithinRoot: String?
 
-        init(
+        package init(
             path: String,
             ranges: [LineRangeDTO],
             rootPath: String? = nil,
@@ -606,13 +832,13 @@ enum ToolResultDTOs {
         }
     }
 
-    struct SelectedFileInfo: Codable, Equatable {
+    package struct SelectedFileInfo: Codable, Equatable {
         /// How a file would render under the user's copy preset (when different from auto view)
-        struct CopyPresetProjection: Codable, Equatable {
-            let tokens: Int
-            let renderMode: String // "full" | "slice" | "codemap" | "hidden"
-            let ranges: [LineRangeDTO]? // for slice
-            let codemapOrigin: String? // if codemap: "selected_mode", etc.
+        package struct CopyPresetProjection: Codable, Equatable {
+            package let tokens: Int
+            package let renderMode: String // "full" | "slice" | "codemap" | "hidden"
+            package let ranges: [LineRangeDTO]? // for slice
+            package let codemapOrigin: String? // if codemap: "selected_mode", etc.
 
             private enum CodingKeys: String, CodingKey {
                 case tokens
@@ -620,23 +846,35 @@ enum ToolResultDTOs {
                 case ranges
                 case codemapOrigin = "codemap_origin"
             }
+
+            package init(
+                tokens: Int,
+                renderMode: String,
+                ranges: [LineRangeDTO]?,
+                codemapOrigin: String?
+            ) {
+                self.tokens = tokens
+                self.renderMode = renderMode
+                self.ranges = ranges
+                self.codemapOrigin = codemapOrigin
+            }
         }
 
-        let path: String
-        let tokens: Int
-        let renderMode: String
-        let ranges: [LineRangeDTO]?
-        let isAuto: Bool
+        package let path: String
+        package let tokens: Int
+        package let renderMode: String
+        package let ranges: [LineRangeDTO]?
+        package let isAuto: Bool
         /// Why this file is rendered as a codemap: "auto", "manual", or "selected_mode". Nil for non-codemap files.
-        let codemapOrigin: String?
+        package let codemapOrigin: String?
         /// How this file would render under the user's copy preset (only set when it differs from auto view)
-        let copyPreset: CopyPresetProjection?
+        package let copyPreset: CopyPresetProjection?
         /// Absolute workspace/root path for markdown grouping. `path` remains the requested display path.
-        let rootPath: String?
+        package let rootPath: String?
         /// File path relative to `rootPath`, used for markdown tree rendering.
-        let pathWithinRoot: String?
+        package let pathWithinRoot: String?
 
-        init(
+        package init(
             path: String,
             tokens: Int,
             renderMode: String,
@@ -671,13 +909,13 @@ enum ToolResultDTOs {
         }
     }
 
-    struct SelectionSummary: Codable, Equatable {
-        let fullCount: Int
-        let sliceCount: Int
-        let codemapCount: Int
-        let fullTokens: Int
-        let sliceTokens: Int
-        let codemapTokens: Int
+    package struct SelectionSummary: Codable, Equatable {
+        package let fullCount: Int
+        package let sliceCount: Int
+        package let codemapCount: Int
+        package let fullTokens: Int
+        package let sliceTokens: Int
+        package let codemapTokens: Int
 
         private enum CodingKeys: String, CodingKey {
             case fullCount = "full_count"
@@ -687,34 +925,50 @@ enum ToolResultDTOs {
             case sliceTokens = "slice_tokens"
             case codemapTokens = "codemap_tokens"
         }
+
+        package init(
+            fullCount: Int,
+            sliceCount: Int,
+            codemapCount: Int,
+            fullTokens: Int,
+            sliceTokens: Int,
+            codemapTokens: Int
+        ) {
+            self.fullCount = fullCount
+            self.sliceCount = sliceCount
+            self.codemapCount = codemapCount
+            self.fullTokens = fullTokens
+            self.sliceTokens = sliceTokens
+            self.codemapTokens = codemapTokens
+        }
     }
 
-    struct SelectedFilesReply: Codable, Equatable {
-        let files: [SelectedFileInfo]
-        let totalTokens: Int
-        let fileSlices: [FileSliceDTO]?
-        let summary: SelectionSummary?
+    package struct SelectedFilesReply: Codable, Equatable {
+        package let files: [SelectedFileInfo]
+        package let totalTokens: Int
+        package let fileSlices: [FileSliceDTO]?
+        package let summary: SelectionSummary?
         /// The active codemap usage mode: "auto", "complete", "selected", or "none"
-        var codeMapUsage: String? = nil
+        package var codeMapUsage: String? = nil
 
         // MARK: - User Preset State Indicators (for virtual contexts)
 
         /// User's copy preset codemap mode (so builder knows user's actual view)
-        var userCopyCodeMapUsage: String? = nil
+        package var userCopyCodeMapUsage: String? = nil
         /// User's chat preset codemap mode
-        var userChatCodeMapUsage: String? = nil
+        package var userChatCodeMapUsage: String? = nil
         /// Token count under user's copy preset settings
-        var userCopyTokens: Int? = nil
+        package var userCopyTokens: Int? = nil
         /// Token count under user's chat preset settings
-        var userChatTokens: Int? = nil
+        package var userChatTokens: Int? = nil
         /// What this reply uses (e.g. "auto" for virtual contexts, nil if live)
-        var normalizedCodeMapUsage: String? = nil
+        package var normalizedCodeMapUsage: String? = nil
         /// Summary of how selection would render under the effective copy preset (when it differs from auto)
-        var copyPresetProjection: CopyPresetProjectionSummaryDTO? = nil
+        package var copyPresetProjection: CopyPresetProjectionSummaryDTO? = nil
         /// Content tokens (full + slice) under user's copy preset settings
-        var userCopyContentTokens: Int? = nil
+        package var userCopyContentTokens: Int? = nil
         /// Codemap tokens under user's copy preset settings (0 when codemaps disabled)
-        var userCopyCodemapTokens: Int? = nil
+        package var userCopyCodemapTokens: Int? = nil
 
         private enum CodingKeys: String, CodingKey {
             case files
@@ -731,44 +985,74 @@ enum ToolResultDTOs {
             case userCopyContentTokens = "user_copy_content_tokens"
             case userCopyCodemapTokens = "user_copy_codemap_tokens"
         }
+
+        package init(
+            files: [SelectedFileInfo],
+            totalTokens: Int,
+            fileSlices: [FileSliceDTO]?,
+            summary: SelectionSummary?,
+            codeMapUsage: String? = nil,
+            userCopyCodeMapUsage: String? = nil,
+            userChatCodeMapUsage: String? = nil,
+            userCopyTokens: Int? = nil,
+            userChatTokens: Int? = nil,
+            normalizedCodeMapUsage: String? = nil,
+            copyPresetProjection: CopyPresetProjectionSummaryDTO? = nil,
+            userCopyContentTokens: Int? = nil,
+            userCopyCodemapTokens: Int? = nil
+        ) {
+            self.files = files
+            self.totalTokens = totalTokens
+            self.fileSlices = fileSlices
+            self.summary = summary
+            self.codeMapUsage = codeMapUsage
+            self.userCopyCodeMapUsage = userCopyCodeMapUsage
+            self.userChatCodeMapUsage = userChatCodeMapUsage
+            self.userCopyTokens = userCopyTokens
+            self.userChatTokens = userChatTokens
+            self.normalizedCodeMapUsage = normalizedCodeMapUsage
+            self.copyPresetProjection = copyPresetProjection
+            self.userCopyContentTokens = userCopyContentTokens
+            self.userCopyCodemapTokens = userCopyCodemapTokens
+        }
     }
 
-    struct SelectionReply: Codable, Equatable {
-        let files: [SelectedFileInfo]?
-        let totalTokens: Int?
-        let status: String
-        let invalidPaths: [String]?
+    package struct SelectionReply: Codable, Equatable {
+        package let files: [SelectedFileInfo]?
+        package let totalTokens: Int?
+        package let status: String
+        package let invalidPaths: [String]?
         /// When `manage_selection` action=`list` and `include_content=true`
-        let blocks: [String]?
+        package let blocks: [String]?
         /// Compact code-map summary for the current selection (no large content)
-        let codeStructure: SelectedCodeStructureDTO?
-        let fileSlices: [FileSliceDTO]?
-        let codemapAutoEnabled: Bool?
-        let summary: SelectionSummary?
+        package let codeStructure: SelectedCodeStructureDTO?
+        package let fileSlices: [FileSliceDTO]?
+        package let codemapAutoEnabled: Bool?
+        package let summary: SelectionSummary?
         /// The active codemap usage mode: "auto", "complete", "selected", or "none"
-        let codeMapUsage: String?
+        package let codeMapUsage: String?
 
         // MARK: - User Preset State Indicators (for virtual contexts)
 
         /// User's copy preset codemap mode (so builder knows user's actual view)
-        let userCopyCodeMapUsage: String?
+        package let userCopyCodeMapUsage: String?
         /// User's chat preset codemap mode
-        let userChatCodeMapUsage: String?
+        package let userChatCodeMapUsage: String?
         /// Token count under user's copy preset settings
-        let userCopyTokens: Int?
+        package let userCopyTokens: Int?
         /// Token count under user's chat preset settings
-        let userChatTokens: Int?
+        package let userChatTokens: Int?
         /// What this reply uses (e.g. "auto" for virtual contexts, nil if live)
-        let normalizedCodeMapUsage: String?
+        package let normalizedCodeMapUsage: String?
         /// Workspace token breakdown (total includes prompt, file tree, meta, git, etc.)
-        let tokenStats: TokenStats?
+        package let tokenStats: TokenStats?
         /// Cache freshness and pending refresh state for token fields.
-        let tokenAccounting: TokenAccountingDTO?
+        package let tokenAccounting: TokenAccountingDTO?
         /// Summary of how selection would render under the effective copy preset (when it differs from auto)
-        let copyPresetProjection: CopyPresetProjectionSummaryDTO?
+        package let copyPresetProjection: CopyPresetProjectionSummaryDTO?
 
         /// Explicit initializer with tokenStats defaulting to nil for source compatibility
-        init(
+        package init(
             files: [SelectedFileInfo]?,
             totalTokens: Int?,
             status: String,
@@ -833,20 +1117,20 @@ enum ToolResultDTOs {
     // MARK: - Read File
 
     /// Reply structure for read_file tool, carrying slice metadata
-    struct ReadFileReply: Codable, Equatable {
-        let content: String
-        let totalLines: Int
-        let firstLine: Int
-        let lastLine: Int
-        let message: String?
-        let displayPath: String?
-        let worktreeScope: WorktreeScopeDTO?
-        let errorMessage: String?
-        let errorCode: String?
-        let retryable: Bool?
-        let retryAfterMilliseconds: Int?
+    package struct ReadFileReply: Codable, Equatable {
+        package let content: String
+        package let totalLines: Int
+        package let firstLine: Int
+        package let lastLine: Int
+        package let message: String?
+        package let displayPath: String?
+        package let worktreeScope: WorktreeScopeDTO?
+        package let errorMessage: String?
+        package let errorCode: String?
+        package let retryable: Bool?
+        package let retryAfterMilliseconds: Int?
 
-        init(
+        package init(
             content: String,
             totalLines: Int,
             firstLine: Int,
@@ -888,7 +1172,7 @@ enum ToolResultDTOs {
     }
 }
 
-extension ToolResultDTOs.SelectionReply {
+package extension ToolResultDTOs.SelectionReply {
     /// Post-filter a SelectionReply for "codemaps" view.
     func filtered(view: String) -> ToolResultDTOs.SelectionReply {
         guard view == "codemaps", let files else { return self }
@@ -934,7 +1218,7 @@ extension ToolResultDTOs.SelectionReply {
     }
 }
 
-extension ToolResultDTOs.SelectedFileInfo.CopyPresetProjection {
+package extension ToolResultDTOs.SelectedFileInfo.CopyPresetProjection {
     static func copyProjection(renderMode: String, usage: CodeMapUsage, codemapTokens: Int) -> Self? {
         if renderMode == "codemap" {
             return usage == .none || usage == .selected ? .init(tokens: 0, renderMode: "hidden", ranges: nil, codemapOrigin: nil) : nil
@@ -944,7 +1228,7 @@ extension ToolResultDTOs.SelectedFileInfo.CopyPresetProjection {
     }
 }
 
-extension ToolResultDTOs.SelectedFilesReply {
+package extension ToolResultDTOs.SelectedFilesReply {
     static func accounted(files: [ToolResultDTOs.SelectedFileInfo], slices: [ToolResultDTOs.FileSliceDTO], usage: CodeMapUsage, copyUsage: CodeMapUsage?) -> Self {
         var full = (count: 0, tokens: 0), sliced = full, maps = full
         var copyContent = 0, copyMaps = 0

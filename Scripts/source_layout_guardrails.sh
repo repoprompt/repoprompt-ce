@@ -48,6 +48,8 @@ required_dirs=(
   "Tests/RepoPromptDesignSystemTests"
   "Sources/RepoPromptSettingsUI"
   "Tests/RepoPromptSettingsUITests"
+  "Sources/RepoPromptMCPToolOutput"
+  "Tests/RepoPromptMCPToolOutputTests"
   "Tests/RepoPromptWorkspaceContextTests"
   "Tests/RepoPromptWorkspaceContextTestSupport"
   "Tests/RepoPromptTests"
@@ -1060,6 +1062,13 @@ print_matches \
   "RepoPromptSettingsUI imports RepoPromptApp" \
   grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+RepoPromptApp([[:space:]]|$)' \
     Sources/RepoPromptSettingsUI Tests/RepoPromptSettingsUITests --include='*.swift'
+
+# RepoPromptMCPToolOutput owns app-free MCP tool result DTOs and wire output formatters
+# with zero dependency on RepoPromptApp.
+print_matches \
+  "RepoPromptMCPToolOutput imports RepoPromptApp" \
+  grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+RepoPromptApp([[:space:]]|$)' \
+    Sources/RepoPromptMCPToolOutput Tests/RepoPromptMCPToolOutputTests --include='*.swift'
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'Source layout guardrails failed (%s issue%s).\n' "$failures" "$([[ "$failures" == 1 ]] && printf '' || printf 's')" >&2

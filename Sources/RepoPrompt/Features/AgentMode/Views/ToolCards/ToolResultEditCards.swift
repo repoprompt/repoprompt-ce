@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptFileSystem
+import RepoPromptMCPToolOutput
 import SwiftUI
 
 private struct EditCardJSONCacheKey: Equatable {

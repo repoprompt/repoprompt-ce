@@ -1,7 +1,7 @@
 import Foundation
 import MCP
-@testable import RepoPromptApp
 import RepoPromptFileSystem
+import RepoPromptMCPToolOutput
 import XCTest
 
 final class ToolOutputFormatterReadFileTests: XCTestCase {
