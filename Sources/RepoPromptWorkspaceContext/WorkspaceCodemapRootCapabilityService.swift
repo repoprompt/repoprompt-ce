@@ -2264,7 +2264,13 @@ package actor WorkspaceCodemapRootCapabilityService {
             guard fstat(descriptor, &descriptorStat) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            guard sameStableStat(linkStat, descriptorStat) else {
+            // Ancestor directories only require stable descriptor identity (dev/ino/mode), matching
+            // the post-walk recheck below: unrelated sibling creates/deletes in shared ancestors
+            // (e.g. $TMPDIR or $HOME) bump directory mtime/ctime without changing the traversed path.
+            guard isLeaf
+                ? sameStableStat(linkStat, descriptorStat)
+                : sameDescriptorIdentity(linkStat, descriptorStat)
+            else {
                 throw CapabilityCaptureError.layoutChanged
             }
             links.append(DescriptorLink(

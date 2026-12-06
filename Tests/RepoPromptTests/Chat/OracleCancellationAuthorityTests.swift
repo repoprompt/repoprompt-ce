@@ -940,6 +940,66 @@ final class OracleCancellationAuthorityTests: XCTestCase {
         }
     }
 
+    func testCompletedWaiterReturnsFinalizedContentAfterUnpinnedSessionUnloads() async throws {
+        try await withCatalogFixture { composition, workspace, tab in
+            let oracle = composition.oracleViewModel
+            composition.apiSettingsViewModel.openAIApiKey = "test-key"
+            composition.apiSettingsViewModel.isOpenAIKeyValid = true
+
+            await oracle.startNewChatSession(reuseBlankSession: false)
+            XCTAssertNotNil(oracle.currentSessionID)
+
+            var backgroundSession = ChatSession(
+                workspaceID: workspace.id,
+                composeTabID: tab.id,
+                name: "Unpinned Background"
+            )
+            backgroundSession.fileURL = try await oracle.chatData.saveChatSession(backgroundSession, for: workspace)
+            oracle.sessions.append(backgroundSession)
+            XCTAssertNotEqual(oracle.currentSessionID, backgroundSession.id)
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(backgroundSession.id))
+
+            let streamStarted = expectation(description: "Background stream admitted")
+            var capturedContinuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
+                    capturedContinuation = continuation
+                }
+                streamStarted.fulfill()
+                return (UUID(), stream)
+            }
+            try await AsyncScope.withCleanup({}, cleanup: {
+                capturedContinuation?.finish()
+                oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+            }) {
+                let admittedQuery = await oracle.sendMessage("Background turn", sessionID: backgroundSession.id, overrideModel: .gpt54)
+                let query = try XCTUnwrap(admittedQuery)
+                await fulfillment(of: [streamStarted], timeout: 5)
+                let continuation = try XCTUnwrap(capturedContinuation)
+                continuation.yield(
+                    ChatStreamOutput(
+                        text: "completed before unload",
+                        reasoning: nil,
+                        tokens: ChatTokenInfo(),
+                        terminalOutcome: .completed
+                    )
+                )
+                continuation.finish()
+
+                try await oracle.waitForOracleTurnFinalization(query)
+                await oracle.drainTrackedAutosaves(for: workspace.id)
+                oracle.unloadNonCurrentSessions()
+                XCTAssertTrue(
+                    oracle.messagesSnapshot(for: backgroundSession.id).isEmpty,
+                    "Expected unloaded non-current session storage to be purged (streaming=\(oracle.isSessionStreaming(backgroundSession.id)), current=\(String(describing: oracle.currentSessionID)))"
+                )
+
+                let response = try await oracle.waitForContextBuilderCompletion(query)
+                XCTAssertEqual(response, "completed before unload")
+            }
+        }
+    }
+
     func testRetainedCurrentCatalogReloadDoesNotSkipNextSwitchAutosave() async throws {
         try await withCatalogFixture { composition, workspace, tab in
             let oracle = composition.oracleViewModel
