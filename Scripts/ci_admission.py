@@ -132,9 +132,10 @@ def candidate(event_name: str, event: dict, sha: str, ref: str,
         raise ValueError('unsupported admission event/target')
     if not isinstance(base, str) or not SHA.fullmatch(base) or base == '0' * 40:
         raise ValueError('admission requires a real base commit; no unbounded scan fallback')
+    timing_policy = 'pr-incremental-or-clean' if event_name == 'pull_request' else 'clean-enforcing'
     return {'schema': 2, 'profile': PROFILE, 'event': event_name, 'head': sha, 'base': base,
             'ref': ref, 'tree': tree, 'run_id': run_id,
-            'timing_policy': 'clean-enforcing', 'root_architecture': ROOT_ARCHITECTURE,
+            'timing_policy': timing_policy, 'root_architecture': ROOT_ARCHITECTURE,
             'products': 'sentry-privacy', 'fast_path': fast_path}
 
 
@@ -145,7 +146,8 @@ def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
         raise CandidateMismatch('unknown admission profile')
     if context.get('run_id') != run_id or 'attempt' in context:
         raise CandidateMismatch('candidate run identity mismatch')
-    if (context.get('timing_policy') != 'clean-enforcing' or context.get('products') != 'sentry-privacy'
+    expected_timing = 'pr-incremental-or-clean' if context.get('event') == 'pull_request' else 'clean-enforcing'
+    if (context.get('timing_policy') != expected_timing or context.get('products') != 'sentry-privacy'
             or context.get('root_architecture') != ROOT_ARCHITECTURE):
         raise CandidateMismatch('incomplete admission policy or wrong root measurement architecture')
     fast_path = context.get('fast_path', 'none')

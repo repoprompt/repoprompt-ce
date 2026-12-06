@@ -302,12 +302,20 @@ A removed/replaced queue candidate cannot authorize a different candidate.
 
 ## Timing policy
 
-PR, queue, and main use `TYPECHECK_RATCHET_ENFORCE=1`, which cleans before compiling.
-There is no main-only timing blocker, tolerance, baseline increase, or retry on a
-ratchet failure. `typecheck-timing-<run>-<attempt>` retains per-location maxima,
-counts, the unchanged budget, policy, and compiler exit status on both ordinary
-success and failure (14 days). Missing/aborted compilation is not a valid sample;
-clean failure clears prior measurements rather than uploading an old sample.
+Main pushes and merge groups use `TYPECHECK_RATCHET_ENFORCE=1`, which builds
+clean and enforces the full type-check and warning ratchets while seeding the
+toolchain-pinned `root-debug-build-v1-*` incremental cache for PRs. Pull
+requests restore the latest compatible `main` build seed (with SHA-256-verified
+source timestamps via `Scripts/ci_build_cache_mtimes.py`) and run incremental
+builds (`TYPECHECK_RATCHET_ENFORCE=0`, `incremental-report-only`) on cache hit,
+falling back to a clean enforcing build on cache miss. Likewise, `pull_request`
+style lint scopes to `--changed-range` (falling back to full-repo lint whenever
+style config changes), while `push` and `merge_group` run full-repo `make lint`.
+There is no tolerance, baseline increase, or retry on a ratchet failure.
+`typecheck-timing-<run>-<attempt>` retains per-location maxima, counts, the
+unchanged budget, policy, and compiler exit status on both ordinary success and
+failure (14 days). Missing/aborted compilation is not a valid sample; clean
+failure clears prior measurements rather than uploading an old sample.
 Thresholds remain CPU-time-sensitive; the change does not claim to eliminate runner
 variance. Reclassification or a different measurement protocol requires a separate,
 evidence-led policy decision. The 200001-file test contract is unchanged here.

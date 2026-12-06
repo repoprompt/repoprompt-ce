@@ -30,7 +30,7 @@ class WorkerSchedulingTests(unittest.TestCase):
         self.assertIn('timeout-minutes: 40', worker)
         self.assertIn('timeout-minutes: 32', worker)
         self.assertEqual(worker.count('./conductor ci-shard'), 1)
-        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --timeout 1800', worker)
+        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --jobs 2 --timeout 1800', worker)
         self.assertIn('artifact_$SHARD_INDEX=shard-execution-$SHARD_INDEX-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT', worker)
         self.assertIn('path: .build/ci-test-results/shard-${{ matrix.shard }}*', worker)
         self.assertIn("if: ${{ always() && steps.execution.outcome == 'success' }}", worker)
@@ -85,7 +85,8 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual((context['head'], context['base'], context['tree']),
                                  (self.head, self.base, self.tree))
                 self.assertEqual(context['profile'], admission.PROFILE)
-                self.assertEqual(context['timing_policy'], 'clean-enforcing')
+                expected_timing = 'pr-incremental-or-clean' if name == 'pull_request' else 'clean-enforcing'
+                self.assertEqual(context['timing_policy'], expected_timing)
                 self.assertEqual(context['products'], 'sentry-privacy')
 
     def test_reject_wrong_queue_head_ref_action_base_and_zero_base(self):

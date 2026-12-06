@@ -97,10 +97,14 @@ recorded separately as skipped, not passed. CI filtered Sentry runs and module
 XCTest executions apply the same count/identity checks; developer no-match
 semantics remain unchanged.
 
-Each assigned suite runs once in its own process and sandbox. After a suite
-fails, the shard attempts the remaining suites and reports all failures. Any
-failure keeps the shard red and prevents a success receipt; this is diagnostic
-coverage, not a test retry or permission to ignore an assertion.
+Each assigned suite runs once in its own process and isolated sandbox (including
+per-suite `UserDefaults.standard` domain isolation on macOS so parallel workers
+cannot collide in `cfprefsd`), with up to two concurrent suite workers per shard
+(`--jobs 2`, largest-suite-first) merging per-suite logs cleanly without
+interleaving and printing failing suite output inline. After a suite fails, the
+shard attempts the remaining suites and reports all failures. Any failure keeps
+the shard red and prevents a success receipt; this is diagnostic coverage, not a
+test retry or permission to ignore an assertion.
 
 `shard-execution-*` artifacts retain full raw suite logs and schema-v1 JSON
 receipts for seven days. `expected-coverage-*` retains the built listing and

@@ -420,7 +420,12 @@ class CatalogTests(unittest.TestCase):
         worker = ci.split('\n  build-and-test:\n', 1)[1].split('\n  style:\n', 1)[0]
         self.assertIn('shard: [1, 2, 3, 4]', worker)
         self.assertIn('fail-fast: false', worker)
-        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --timeout 1800', worker)
+        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --jobs 2 --timeout 1800', worker)
+        self.assertIn('root-debug-build-v1-', ci)
+        self.assertIn('ci_build_cache_mtimes.py', ci)
+        self.assertIn('--changed-range "$ADMISSION_RANGE"', ci)
+        self.assertIn('sentry-swiftbuild-v1-', products)
+        self.assertIn('ci_build_cache_mtimes.py', products)
         self.assertNotIn('continue-on-error', ci)
         for line in ci.splitlines():
             if line.startswith('    name:') and line != '    name: Test Root Shard (No Build) (${{ matrix.shard }})':
