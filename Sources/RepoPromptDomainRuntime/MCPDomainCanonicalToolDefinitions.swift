@@ -8,6 +8,10 @@ import RepoPromptShared
 /// resource or recorded from a live app window. Both app and standalone compositions bind
 /// these values, and fingerprint tests cover every catalog entry.
 package enum MCPDomainCanonicalToolDefinitions {
+    package static let appSettingsGroupNames = [
+        "ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode", "notifications"
+    ]
+
     private static let baseDefinitions = decodeDefinitions()
     package static let definitions: [MCPDomainToolDefinition] = baseDefinitions.map(advertiseOwnedSubagentCleanup)
     package static let agentManageWithoutOwnedSubagentCleanup = baseDefinitions.first { $0.name == MCPWindowToolName.agentManage }
@@ -1616,6 +1620,11 @@ package enum MCPDomainCanonicalToolDefinitions {
            case var .object(schema) = definition.inputSchema,
            case var .object(properties)? = schema["properties"]
         {
+            let groupDescription = appSettingsGroupNames.map { "`\($0)`" }.joined(separator: " · ")
+            if var group = properties["group"]?.objectValue {
+                group["enum"] = .array(appSettingsGroupNames.map(Value.string))
+                properties["group"] = .object(group)
+            }
             properties["value"] = .object([
                 "anyOf": .array([
                     .object(["type": .string("boolean")]),
@@ -1638,6 +1647,11 @@ package enum MCPDomainCanonicalToolDefinitions {
             return MCPDomainToolDefinition(
                 name: definition.name,
                 description: definition.description
+                    .replacingOccurrences(
+                        of: #"(?m)^\*\*Groups\*\*: .*$"#,
+                        with: "**Groups**: \(groupDescription)",
+                        options: .regularExpression
+                    )
                     .replacingOccurrences(
                         of: "`set` and `options` take one `key`.",
                         with: "`set` and `options` take one `key`. `models.additional_oracle_models` is an ordered string array with at most four entries."

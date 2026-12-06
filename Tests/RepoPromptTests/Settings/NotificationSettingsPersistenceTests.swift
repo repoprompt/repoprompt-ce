@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import XCTest
 
@@ -137,10 +138,18 @@ final class NotificationSettingsPersistenceTests: XCTestCase {
         let store = try makeStore()
         let service = AppSettingsMCPService(store: store)
 
-        let listed = try await service.handleForTesting([
+        let tools = await service.tools
+        let tool = try XCTUnwrap(tools.first)
+        let binding = try tool.domainBinding()
+        let properties = try XCTUnwrap(binding.definition.inputSchema.objectValue?["properties"]?.objectValue)
+        let advertisedGroups = try XCTUnwrap(properties["group"]?.objectValue?["enum"]?.arrayValue)
+        XCTAssertTrue(tool.description.contains("`notifications`"))
+
+        let listed = try await binding([
             "op": .string("list"),
             "group": .string("notifications")
         ])
+        XCTAssertEqual(listed.objectValue?["groups"]?.arrayValue, advertisedGroups)
         let keys = try XCTUnwrap(listed.objectValue?["settings"]?.arrayValue).compactMap { $0.objectValue?["key"]?.stringValue }
         XCTAssertEqual(Set(keys), Set(NotificationSettingDescriptor.all.map(\.appSettingsKey)))
 

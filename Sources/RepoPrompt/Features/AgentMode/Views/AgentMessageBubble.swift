@@ -12,6 +12,7 @@ struct AgentMessageBubble: View {
     let windowID: Int
     let currentWorkspaceID: UUID?
     let currentTabID: UUID?
+    let isReadOnly: Bool
     let suppressAskUserTranscriptUI: Bool
     let contextBuilderContext: ContextBuilderCardContext?
     let promptManager: PromptViewModel?
@@ -51,13 +52,15 @@ struct AgentMessageBubble: View {
         cancelActiveToolsAction: (() -> Void)? = nil,
         codexManagedLoginAction: CodexManagedLoginAction? = nil,
         recentAssistantItemIDs: Set<UUID> = [],
-        runtimeFooter: AgentMessageRuntimeFooter? = nil
+        runtimeFooter: AgentMessageRuntimeFooter? = nil,
+        isReadOnly: Bool = false
     ) {
         self.item = item
         self.isMostRecentEditBubble = isMostRecentEditBubble
         self.windowID = windowID
         self.currentWorkspaceID = currentWorkspaceID
         self.currentTabID = currentTabID
+        self.isReadOnly = isReadOnly
         self.suppressAskUserTranscriptUI = suppressAskUserTranscriptUI
         self.contextBuilderContext = contextBuilderContext
         self.promptManager = promptManager
@@ -109,6 +112,8 @@ struct AgentMessageBubble: View {
                 } else {
                     askUserQuestionPendingView
                 }
+            } else if isReadOnly {
+                toolCallBubble
             } else if normalizedToolName == "context_builder", let contextBuilderContext {
                 ContextBuilderCallCard(item: item, context: contextBuilderContext)
             } else {
@@ -129,6 +134,8 @@ struct AgentMessageBubble: View {
                 EmptyView()
             } else if isAskUserTool(renderItem.toolName) {
                 askUserQuestionExchangeView(for: renderItem)
+            } else if isReadOnly {
+                toolResultBubble
             } else if normalizedToolName == "context_builder", let contextBuilderContext {
                 ContextBuilderResultCard(item: renderItem, context: contextBuilderContext)
                     .id(rawToolResultPayloadRenderRevision)

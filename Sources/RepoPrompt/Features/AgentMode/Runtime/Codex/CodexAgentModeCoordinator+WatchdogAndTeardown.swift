@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -541,149 +542,44 @@ extension CodexAgentModeCoordinator {
     }
 
     private static func resultPayloadIsRunningCommandExecution(_ raw: String?) -> Bool {
-        guard let raw,
-              let data = raw.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let type = object["type"] as? String
-        else {
-            return false
-        }
-        let normalizedType = type
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "_", with: "")
-            .replacingOccurrences(of: "-", with: "")
-        guard normalizedType == "commandexecution" else { return false }
-        return BashToolResultParser.parseLivenessMetadata(raw: raw).isRunning
+        CodexWatchdogPolicy.resultPayloadIsRunningCommandExecution(raw)
     }
 
     static func withCommandExecutionTerminalStatus(raw: String?, status: String) -> String {
-        let trimmedRaw = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var object: [String: Any] = [:]
-        if let raw,
-           let data = raw.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            object = json
-        } else if !trimmedRaw.isEmpty {
-            object["aggregatedOutput"] = trimmedRaw
-        }
-
-        if (object["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-            object["type"] = "commandExecution"
-        }
-        object["status"] = status
-
-        if object["processId"] == nil, let processID = object["process_id"] {
-            object["processId"] = processID
-        }
-        object.removeValue(forKey: "process_id")
-
-        let hasExitCode =
-            object["exitCode"] != nil
-                || object["exit_code"] != nil
-                || object["code"] != nil
-        if !hasExitCode {
-            switch status {
-            case "completed":
-                object["exitCode"] = 0
-            case "failed", "cancelled", "canceled":
-                object["exitCode"] = 1
-            default:
-                break
-            }
-        }
-
-        guard JSONSerialization.isValidJSONObject(object),
-              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
-              let json = String(data: data, encoding: .utf8)
-        else {
-            return #"{"type":"commandExecution","status":"\#(status)"}"#
-        }
-        return json
+        CodexWatchdogPolicy.withCommandExecutionTerminalStatus(raw: raw, status: status)
     }
 
     static func computerUseAllowsDecision(_ decision: AgentApprovalDecision, session: AgentTabSession) -> Bool {
-        guard session.codexControllerFeatureState?.computerUseEnabled == true else { return true }
-        switch decision {
-        case .acceptForSession, .acceptWithExecpolicyAmendment: return false
-        case .accept, .decline, .cancel: return true
-        }
+        CodexApprovalPolicy.computerUseAllowsDecision(
+            decision,
+            computerUseEnabled: session.codexControllerFeatureState?.computerUseEnabled == true
+        )
     }
 
     static func allowsApprovalDecision(_ decision: AgentApprovalDecision, request: AgentApprovalRequest, session: AgentTabSession) -> Bool {
-        guard request.allows(decision) else { return false }
-        guard case .codex = request.requestID else { return true }
-        return computerUseAllowsDecision(decision, session: session)
+        CodexApprovalPolicy.allowsApprovalDecision(
+            decision,
+            request: request,
+            computerUseEnabled: session.codexControllerFeatureState?.computerUseEnabled == true
+        )
     }
 
     // MARK: - MCP Tool Auto-Approval
 
-    /// Returns true when all questions in a `requestUserInput` event are MCP tool-call approval
-    /// prompts. RepoPrompt hosts the MCP server, so it can unconditionally trust its own tools.
     static func shouldAutoApproveCodexMCPToolRequest(_ request: AgentRequestUserInputRequest) -> Bool {
-        guard !request.questions.isEmpty else { return false }
-        return request.questions.allSatisfy { $0.id.hasPrefix("mcp_tool_call_approval") }
+        CodexApprovalPolicy.shouldAutoApproveMCPToolRequest(request)
     }
 
-    /// Builds an auto-approval response that answers each MCP approval question with a
-    /// session-scoped option when available, falling back to the first option label.
     static func buildAutoApprovalResponse(for request: AgentRequestUserInputRequest) -> AgentRequestUserInputResponse {
-        var answers: [String: [String]] = [:]
-        for question in request.questions where question.id.hasPrefix("mcp_tool_call_approval") {
-            let label = question.options.first(where: { $0.label == "Allow for this session" })?.label
-                ?? question.options.first?.label
-                ?? "Allow"
-            answers[question.id] = [label]
-        }
-        return AgentRequestUserInputResponse(answersByQuestionID: answers)
+        CodexApprovalPolicy.buildAutoApprovalResponse(for: request)
     }
 
     static func buildPermissionsResult(decision: AgentApprovalDecision, request: AgentPermissionsRequest) -> [String: Any] {
-        let permissions: [String: Any]
-        let scope: String
-        switch decision {
-        case .accept:
-            permissions = request.permissionsObject
-            scope = "turn"
-        case .acceptForSession:
-            permissions = request.permissionsObject
-            scope = "session"
-        case .decline, .cancel, .acceptWithExecpolicyAmendment:
-            permissions = [:]
-            scope = "turn"
-        }
-        return [
-            "permissions": permissions,
-            "scope": scope,
-            "strictAutoReview": false
-        ]
+        CodexApprovalPolicy.buildPermissionsResult(decision: decision, request: request)
     }
 
     static func buildApprovalResult(decision: AgentApprovalDecision, request: AgentApprovalRequest) -> [String: Any]? {
-        guard request.allows(decision) else { return nil }
-        // The server request id already scopes routing. Keep payload to `{ decision }`.
-        let decisionValue: String
-        switch decision {
-        case .accept:
-            decisionValue = "accept"
-        case .decline:
-            decisionValue = "decline"
-        case .cancel:
-            decisionValue = "cancel"
-        case .acceptForSession:
-            decisionValue = "acceptForSession"
-        case let .acceptWithExecpolicyAmendment(amendment):
-            guard let parsed = AgentApprovalDecision.parseExecpolicyAmendment(amendment) else { return nil }
-            return [
-                "decision": [
-                    "acceptWithExecpolicyAmendment": [
-                        "execpolicy_amendment": parsed
-                    ]
-                ]
-            ]
-        }
-        return ["decision": decisionValue]
+        CodexApprovalPolicy.buildApprovalResult(decision: decision, request: request)
     }
 
     func clearCodexSessionState(_ session: AgentTabSession) {

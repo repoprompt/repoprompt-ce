@@ -1,5 +1,4 @@
 import Foundation
-import JSONSchema
 import MCP
 import Ontology
 import RepoPromptDomainRuntime
@@ -345,52 +344,7 @@ extension WindowRoutingService {
         var newTools: [Tool] = []
 
         newTools.append(
-            Tool(
-                name: MCPGlobalToolName.bindContext,
-                description: """
-                List, inspect, and bind sticky RepoPrompt window/tab context for this MCP connection.
-
-                Operations:
-                • list    – return **all** open windows, their compose tabs, and this connection's current binding
-                • status  – return this connection's current binding only
-                • bind    – bind by working_dirs (preferred), context_id, or window_id
-
-                **Recommended binding flow:**
-                Bind by `working_dirs` using absolute workspace root paths:
-                \t`{"op":"bind","working_dirs":["/path/to/root1","/path/to/root2"]}`
-                RepoPrompt first looks for an exact workspace `repo_paths` set match (order-insensitive). If no exact match exists, RepoPrompt may fall back to a workspace whose `repo_paths` is a strict superset of the requested roots. Both modes match workspace roots only — not descendant paths.
-                If the matching workspace is already open, RepoPrompt prefers that window. If it exists but is not open, RepoPrompt opens a window and switches to it. Add `create_if_missing=true` to create a new workspace after approval when neither exact nor superset workspace matches.
-
-                Parameters:
-                - op: "list" | "status" | "bind" (required)
-                - working_dirs: string | string[]         (for bind: preferred — absolute workspace roots; exact match first, repo_paths superset fallback)
-                - context_id: string                      (for bind: canonical compose-tab context UUID from a previous list)
-                - window_id: integer                      (for list: filter to one window; for bind: capture and explicitly bind that window's current workspace/tab context)
-                - create_if_missing: boolean              (for bind with working_dirs; create a new workspace after approval when no exact or superset workspace matches)
-                - tab_name: string                        (optional workspace name hint when creating via working_dirs + create_if_missing)
-
-                **Binding semantics:**
-                - working_dirs and window_id resolve the presentation target once, then explicitly bind the captured compose-tab context.
-                - context_id binds that exact compose tab directly.
-                - switching the visible tab later never redirects an existing binding.
-
-                **Discovery:**
-                - Use `bind_context list` to see what's currently open (windows, active workspaces, tabs, context_ids)
-                - Use `manage_workspaces list` to see saved visible workspaces, or `include_hidden=true` to include recoverable hidden workspaces
-                """,
-                inputSchema: .object(
-                    properties: [
-                        "op": .string(description: "Operation: 'list', 'status', or 'bind'", enum: ["list", "status", "bind"]),
-                        "window_id": .integer(description: "For list: filter to one window. For bind: capture and explicitly bind that window's current workspace/tab context."),
-                        "context_id": .string(description: "For bind: canonical compose-tab context UUID"),
-                        "working_dirs": .string(description: "For bind: comma-separated absolute workspace root paths; exact match first, then repo_paths superset fallback"),
-                        "create_if_missing": .boolean(description: "For bind with working_dirs: create a new workspace after approval if no exact or superset workspace matches"),
-                        "tab_name": .string(description: "Optional workspace name when creating via working_dirs + create_if_missing")
-                    ],
-                    required: ["op"]
-                ),
-                annotations: .repoPromptLocalEphemeralState
-            ) { [weak self] args -> BindContextResponse in
+            Tool(canonicalName: MCPGlobalToolName.bindContext) { [weak self] args -> BindContextResponse in
                 guard let self else {
                     throw MCPError.internalError("Service unavailable")
                 }
@@ -533,77 +487,7 @@ extension WindowRoutingService {
         // Per-connection policy in ServerNetworkManager may still filter it.
         newTools.append(
             // 3️⃣ manage_workspaces ---------------------------------------------
-            Tool(
-                name: MCPGlobalToolName.manageWorkspaces,
-                description: """
-                Manage workspaces and compose-tab lifecycle across RepoPrompt windows.
-
-                **This is the workspace inventory view.** `bind_context` remains the canonical API for per-window tab routing and context_id discovery. Legacy-compatible `list_tabs` and `select_tab` actions are restored for older clients, but new integrations should prefer `bind_context`.
-
-                Actions:
-                • list         – Return known visible workspaces by default (id, name, repoPaths, showing window IDs, is_hidden)
-                • switch       – Switch a window to a specified workspace
-                • create       – Create a new workspace (optional folder_path)
-                • hide         – Hide a workspace from default workspace lists without deleting it
-                • unhide       – Restore a hidden workspace to default workspace lists
-                • delete       – Delete a workspace permanently (optionally close window)
-                • add_folder   – Add a folder to a workspace (defaults to active workspace)
-                • remove_folder – Remove a folder from a workspace (defaults to active workspace)
-                • list_tabs    – List compose tabs in one window (Legacy compatibility — prefer bind_context op=list)
-                • select_tab   – Bind this connection to a compose tab (Legacy compatibility — prefer bind_context op=bind context_id=<id>)
-                • create_tab   – Create a new compose tab in the background
-                • close_tab    – Close a compose tab safely
-
-                Parameters:
-                - action: "list" | "switch" | "create" | "hide" | "unhide" | "delete" | "add_folder" | "remove_folder" | "list_tabs" | "select_tab" | "create_tab" | "close_tab" (required)
-                - workspace: string                             (required for 'switch', 'hide', 'unhide', 'delete'; optional for 'add_folder', 'remove_folder' - defaults to active workspace; UUID or name)
-                - name: string                                  (required for 'create'; optional for 'create_tab')
-                - folder_path: string                           (required for 'add_folder', 'remove_folder'; optional for 'create' to initialize with a root folder; absolute path)
-                - tab: string                                   (required for 'select_tab'; optional for 'close_tab'; UUID or name)
-                - mode: "blank" | "fork"                      (optional for 'create_tab'; default "blank")
-                - source_tab: string                            (optional for 'create_tab' when mode="fork"; UUID or name)
-                - bind: boolean                                 (optional for 'create_tab'; default true)
-                - focus: boolean                                (optional for 'select_tab' or 'create_tab'; if true, also switches the UI to show the tab)
-                - allow_active: boolean                         (optional for 'close_tab'; default false)
-                - window_id: integer                            (optional; target window, defaults to selected or only window)
-                - open_in_new_window: boolean                   (optional for 'switch' or 'create'; when true, opens workspace in a new window and binds the connection to it)
-                - switch_to_created: boolean                    (optional for 'create'; when true, switches to the newly created workspace)
-                - close_window: boolean                         (optional for 'delete'; when true, switches away without saving, deletes the workspace, then requests window close)
-                - include_hidden: boolean                       (optional; default false. For 'list', includes hidden workspaces. For name-based 'switch'/'delete', allows hidden matches. UUID lookup remains explicit and can resolve hidden workspaces.)
-
-                Hidden workspaces remain persisted/recoverable. Default 'list' and name-based 'switch'/'delete' exclude hidden workspaces unless include_hidden=true; 'hide'/'unhide' are non-destructive. Explicit UUID switch/delete can target hidden workspaces without unhiding them.
-
-                **Relationship with bind_context:**
-                - `manage_workspaces.list` returns workspace inventory: names, folder paths, and which windows show each workspace
-                - `bind_context.list` returns per-window routing state: windows, active tabs, context_ids, and current binding
-                - When the same workspace is open in multiple windows, compose tabs are shared — use `bind_context` to discover per-window context_ids
-
-                create_tab defaults to bind=true and focus=false so automation can create isolated background tabs without stealing UI focus.
-
-                IMPORTANT: The 'focus' parameter switches the visible tab in the UI, which can be disruptive to the user's workflow. Only set focus=true when the user explicitly requests to see or switch to a specific tab. For background operations, omit focus or set it to false. The 'close_tab' action refuses to close the last remaining tab, the active visible tab unless allow_active=true, or any tab with a live bound run.
-                """,
-                inputSchema: .object(
-                    properties: [
-                        "action": .string(description: "Action to perform. Legacy compatibility: prefer bind_context for list_tabs/select_tab when building new integrations.", enum: ["list", "switch", "create", "hide", "unhide", "delete", "add_folder", "remove_folder", "list_tabs", "select_tab", "create_tab", "close_tab"]),
-                        "workspace": .string(description: "Workspace UUID or name (required for 'switch', 'hide', 'unhide', 'delete'; optional for 'add_folder', 'remove_folder' - defaults to active workspace)"),
-                        "name": .string(description: "Name for new workspace (required for 'create'; optional for 'create_tab')"),
-                        "folder_path": .string(description: "Absolute folder path (required for 'add_folder', 'remove_folder'; optional for 'create' to initialize with a root folder)"),
-                        "tab": .string(description: "Compose tab UUID or name (required for 'select_tab'; optional for 'close_tab')"),
-                        "mode": .string(description: "For 'create_tab': creation mode ('blank' or 'fork')"),
-                        "source_tab": .string(description: "For 'create_tab' with mode='fork': source compose tab UUID or name"),
-                        "bind": .boolean(description: "For 'create_tab': if true, bind this MCP connection to the new tab (default true)"),
-                        "window_id": .integer(description: "Optional window ID; defaults to selected or only window"),
-                        "focus": .boolean(description: "For 'select_tab' or 'create_tab': if true, also switches the UI to show the tab"),
-                        "allow_active": .boolean(description: "For 'close_tab': allow closing the currently active visible tab"),
-                        "open_in_new_window": .boolean(description: "For 'switch' or 'create': when true, opens workspace in a new window and binds connection to it. Returns window_id in response."),
-                        "switch_to_created": .boolean(description: "For 'create': when true, switches to the newly created workspace in the target window."),
-                        "close_window": .boolean(description: "For 'delete': when true, switches away without saving, deletes the workspace, then requests window close."),
-                        "include_hidden": .boolean(description: "Default false. For list, includes hidden workspaces. For name-based switch/delete, allows hidden matches; UUID lookup remains explicit.")
-                    ],
-                    required: ["action"]
-                ),
-                annotations: .repoPromptLocalDestructive
-            ) { [weak self] args -> ManageWorkspacesResponse in
+            Tool(canonicalName: MCPGlobalToolName.manageWorkspaces) { [weak self] args -> ManageWorkspacesResponse in
                 guard let self else {
                     throw MCPError.internalError("Service unavailable")
                 }
