@@ -1,16 +1,11 @@
-import Foundation
-
-/// Transport-neutral JSON argument value accepted by ``HistoryMCPToolService``.
-/// Mirrors `MCP.Value` scalar/container semantics so `RepoPromptAgentRuntime` stays
-/// decoupled from the `MCP` transport module.
+/// Transport-neutral values used by the History tool.
+/// An invalid value preserves the presence of a malformed or unused argument.
 package enum HistoryToolArgumentValue: Equatable {
-    case null
+    case invalid
     case bool(Bool)
     case int(Int)
-    case double(Double)
     case string(String)
-    case array([HistoryToolArgumentValue])
-    case object([String: HistoryToolArgumentValue])
+    case strings([String])
 
     package var stringValue: String? {
         guard case let .string(value) = self else { return nil }
@@ -27,8 +22,8 @@ package enum HistoryToolArgumentValue: Equatable {
         return value
     }
 
-    package var arrayValue: [HistoryToolArgumentValue]? {
-        guard case let .array(value) = self else { return nil }
+    package var stringArrayValue: [String]? {
+        guard case let .strings(value) = self else { return nil }
         return value
     }
 }

@@ -246,7 +246,7 @@ package enum HistoryMCPToolService {
 
         let maxChars = clampLimit(args["max_chars"]?.intValue, default: 6000, max: 20000)
         let contextTurns = clampGetSessionContextTurns(args["context_turns"]?.intValue)
-        let roles = normalizedGetSessionRoles(args["roles"]?.arrayValue?.compactMap(\.stringValue))
+        let roles = normalizedGetSessionRoles(args["roles"]?.stringArrayValue)
 
         func resolveSession(in results: [HistoryWorkspaceScanResult]) -> HistoryFilteredSessionRecord? {
             for scan in results {

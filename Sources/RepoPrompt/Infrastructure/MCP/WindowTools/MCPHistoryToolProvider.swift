@@ -3,25 +3,17 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-extension HistoryToolArgumentValue {
-    init(mcpValue: Value) {
-        switch mcpValue {
-        case .null:
-            self = .null
+private extension HistoryToolArgumentValue {
+    init(mcpScalar: Value) {
+        switch mcpScalar {
         case let .bool(value):
             self = .bool(value)
         case let .int(value):
             self = .int(value)
-        case let .double(value):
-            self = .double(value)
         case let .string(value):
             self = .string(value)
-        case let .array(values):
-            self = .array(values.map(Self.init(mcpValue:)))
-        case let .object(values):
-            self = .object(values.mapValues(Self.init(mcpValue:)))
         default:
-            self = .null
+            self = .invalid
         }
     }
 }
@@ -54,10 +46,11 @@ final class MCPHistoryToolProvider {
     }
 
     func execute(args: [String: Value]) async throws -> Value {
-        let reply = try await HistoryMCPToolService.execute(
-            args: args.mapValues(HistoryToolArgumentValue.init(mcpValue:)),
-            scanner: scanner
-        )
+        var historyArgs = args.mapValues(HistoryToolArgumentValue.init(mcpScalar:))
+        if args["op"]?.stringValue == "get_session", let roles = args["roles"]?.arrayValue {
+            historyArgs["roles"] = .strings(roles.compactMap(\.stringValue))
+        }
+        let reply = try await HistoryMCPToolService.execute(args: historyArgs, scanner: scanner)
         return try Self.encode(reply)
     }
 
