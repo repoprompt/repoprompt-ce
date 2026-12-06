@@ -139,6 +139,14 @@ var repoPromptTestSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug))
 ]
 
+var repoPromptSentryTestDependencies: [Target.Dependency] = [
+    "RepoPromptApp"
+]
+
+var repoPromptSentryTestSwiftSettings: [SwiftSetting] = [
+    .define("DEBUG", .when(configuration: .debug))
+]
+
 var repoPromptCodeMapTestSwiftSettings: [SwiftSetting] = [
     .define("DEBUG", .when(configuration: .debug))
 ]
@@ -148,8 +156,8 @@ if sentryEnabled {
     repoPromptAppDependencies.append(sentryDependency)
     repoPromptAppSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
     repoPromptSettingsCoreSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
-    repoPromptTestDependencies.append(sentryDependency)
-    repoPromptTestSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
+    repoPromptSentryTestDependencies.append(sentryDependency)
+    repoPromptSentryTestSwiftSettings.append(.define("REPOPROMPT_SENTRY_ENABLED"))
 }
 
 let swift6LanguageMode: [SwiftSetting] = [
@@ -639,6 +647,12 @@ let package = Package(
             dependencies: ["RepoPromptCodeMapCore"],
             path: "Tests/RepoPromptCodeMapPublicAPITests",
             swiftSettings: swift6LanguageMode
+        ),
+        .testTarget(
+            name: "RepoPromptSentryTests",
+            dependencies: repoPromptSentryTestDependencies,
+            path: "Tests/RepoPromptSentryTests",
+            swiftSettings: repoPromptSentryTestSwiftSettings
         ),
         .testTarget(
             name: "RepoPromptTests",

@@ -356,11 +356,12 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {'include': [{'module': 'CoreTests'}]})
 
-    def test_workflow_uses_full_main_module_coverage_and_supported_cache_inputs(self) -> None:
-        main = (SCRIPT_DIR.parent / '.github/workflows/ci-main.yml').read_text()
-        ci = (SCRIPT_DIR.parent / '.github/workflows/ci.yml').read_text()
-        self.assertIn('modularization_affected_tests.py --all', ci)
-        self.assertNotIn('matrix.module', main)
+    def test_workflow_uses_single_root_build_and_supported_cache_inputs(self) -> None:
+        workflows = SCRIPT_DIR.parent / '.github/workflows'
+        self.assertFalse((workflows / 'ci-main.yml').exists())
+        self.assertFalse((workflows / 'pr-gate.yml').exists())
+        ci = (workflows / 'ci.yml').read_text()
+        self.assertNotIn('modularization_affected_tests.py --all', ci)
         self.assertIn('name: Style', ci)
         cache_save = ci.split('uses: actions/cache/save@v6', 1)[1].split('\n      - name:', 1)[0]
         self.assertNotIn('compression-level:', cache_save)
@@ -370,7 +371,7 @@ class CatalogTests(unittest.TestCase):
         workflows = SCRIPT_DIR.parent / '.github/workflows'
         binary_keys = []
         binary_paths = []
-        for filename in ('ci.yml', 'ci-integration-products.yml', 'ci-main.yml'):
+        for filename in ('ci.yml', 'ci-integration-products.yml'):
             with self.subTest(workflow=filename):
                 workflow = (workflows / filename).read_text()
                 self.assertNotIn('.build/workspace-state.json', workflow)
@@ -397,9 +398,13 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('if: always()', final)
         self.assertIn('ci_test_coverage.py', final)
         self.assertEqual(ci.count('runs-on: macos-26\n'), 2)  # shared root build + four-worker matrix template
+        integration = ci.split('\n  integration-products:\n', 1)[1].split('\n  build-test-bundles:\n', 1)[0]
+        self.assertIn('needs: [candidate, build-test-bundles, secret-scan]', integration)
+        self.assertNotIn('build-and-test', integration)
         products = (SCRIPT_DIR.parent / '.github/workflows/ci-integration-products.yml').read_text()
         self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # Sentry/privacy only
-        self.assertIn('SentryTelemetryPrivacyTests', products)
+        self.assertIn('RepoPromptSentryTests', products)
+        self.assertIn('support-repositories-v1-', products)
         self.assertNotIn('release artifact', products)
         self.assertNotIn('macos-compatibility.yml', products)
         self.assertNotIn('continue-on-error', products)
@@ -486,9 +491,10 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('Scripts/test_modularization_index_graph.py LibraryBindingTests', native)
 
     def test_supplemental_product_workflows_are_manual_only(self) -> None:
-        # Sentry is already blocking; universal qualification belongs to publication
-        # or an explicit diagnostic, not another automatic copy per push.
-        for name in ('ci-main.yml', 'release-candidate.yml'):
+        # Sentry is already blocking (with optional manual dispatch); universal
+        # qualification belongs to publication or an explicit diagnostic, not
+        # another automatic copy per push.
+        for name in ('release-candidate.yml',):
             with self.subTest(workflow=name):
                 workflow = (SCRIPT_DIR.parent / '.github/workflows' / name).read_text()
                 events = workflow.split('\non:\n', 1)[1].split('\n\n', 1)[0]

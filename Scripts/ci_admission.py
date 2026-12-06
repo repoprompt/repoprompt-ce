@@ -20,6 +20,23 @@ METADATA = Path('.build/modularization/admission.json')
 SHA = re.compile(r'^[0-9a-f]{40}$')
 POSITIVE = re.compile(r'^[1-9][0-9]*$')
 RECOVERY = 'Re-run Build and Static Gates (and dependents), or Re-run all jobs; do not bypass Style.'
+DOCS_ONLY_ROOT_FILES = frozenset({'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'LICENSE', 'NOTICE'})
+DOCS_ONLY_EXTENSIONS = frozenset({'.md', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp'})
+DOCS_ONLY_EXCLUDED_PATHS = frozenset({'docs/architecture/xcode-workspace.md'})
+
+
+def is_docs_only_path(path: str) -> bool:
+    """Fail-closed allowlist for non-executable documentation files."""
+    if not path or '\n' in path or path in DOCS_ONLY_EXCLUDED_PATHS:
+        return False
+    if path in DOCS_ONLY_ROOT_FILES:
+        return True
+    return path.startswith('docs/') and Path(path).suffix.lower() in DOCS_ONLY_EXTENSIONS
+
+
+def is_docs_only_change(event_name: str, changed_paths: list[str]) -> bool:
+    """Only pull requests whose changed paths are exclusively non-executable docs qualify."""
+    return event_name == 'pull_request' and bool(changed_paths) and all(is_docs_only_path(p) for p in changed_paths)
 
 
 class CandidateMismatch(ValueError):
@@ -81,9 +98,13 @@ def verify_stacked_merge(pull: dict, trunk: str, root: Path) -> None:
 
 
 def candidate(event_name: str, event: dict, sha: str, ref: str,
-              run_id: str, attempt: str, tree: str) -> dict:
+              run_id: str, attempt: str, tree: str, *, fast_path: str = 'none') -> dict:
     if not all(SHA.fullmatch(value) and value != '0' * 40 for value in (sha, tree)):
         raise ValueError('candidate commit/tree must be full nonzero object IDs')
+    if fast_path not in ('none', 'docs-only'):
+        raise ValueError('unknown admission fast_path')
+    if fast_path == 'docs-only' and event_name != 'pull_request':
+        raise ValueError('docs-only fast path is restricted to pull_request events')
     positive(run_id)
     positive(attempt)
     if event_name == 'pull_request':
@@ -105,7 +126,7 @@ def candidate(event_name: str, event: dict, sha: str, ref: str,
     return {'schema': 2, 'profile': PROFILE, 'event': event_name, 'head': sha, 'base': base,
             'ref': ref, 'tree': tree, 'run_id': run_id,
             'timing_policy': 'clean-enforcing', 'root_architecture': ROOT_ARCHITECTURE,
-            'products': 'sentry-privacy'}
+            'products': 'sentry-privacy', 'fast_path': fast_path}
 
 
 def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
@@ -118,6 +139,9 @@ def verify(context: dict, root: Path, run_id: str, attempt: str) -> None:
     if (context.get('timing_policy') != 'clean-enforcing' or context.get('products') != 'sentry-privacy'
             or context.get('root_architecture') != ROOT_ARCHITECTURE):
         raise CandidateMismatch('incomplete admission policy or wrong root measurement architecture')
+    fast_path = context.get('fast_path', 'none')
+    if fast_path not in ('none', 'docs-only') or (fast_path == 'docs-only' and context.get('event') != 'pull_request'):
+        raise CandidateMismatch('invalid admission fast_path for event')
     if git(root, 'rev-parse', 'HEAD') != context['head'] or git(root, 'rev-parse', 'HEAD^{tree}') != context['tree']:
         raise CandidateMismatch('admission candidate commit/tree does not match checkout')
 
@@ -243,7 +267,20 @@ def main() -> int:
                 # Fail on incomplete history or an unrelated base instead of scanning a different range.
                 subprocess.run(['git', 'merge-base', '--is-ancestor', context['base'], context['head']],
                                cwd=args.root, check=True)
-            write_outputs(args.output, {'context': context, 'range': context['base'] + '..' + context['head']})
+            changed_paths = [
+                line for line in git(args.root, 'diff', '--name-only', f"{context['base']}..{context['head']}").splitlines()
+                if line
+            ]
+            docs_only = is_docs_only_change(args.event_name, changed_paths)
+            if docs_only:
+                context = candidate(args.event_name, event, args.sha, args.ref, args.run_id,
+                                    args.attempt, context['tree'], fast_path='docs-only')
+                verify(context, args.root, args.run_id, args.attempt)
+            write_outputs(args.output, {
+                'context': context,
+                'range': context['base'] + '..' + context['head'],
+                'docs_only': 'true' if docs_only else 'false',
+            })
             print(json.dumps(context, sort_keys=True))
         else:
             context = json.loads(args.context)

@@ -103,6 +103,28 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.prepare('push', {'before': self.base, 'after': self.base, 'ref': 'refs/heads/main'}, 'refs/heads/main')
 
+    def test_docs_only_fast_path_is_strict_and_pr_only(self):
+        self.assertTrue(admission.is_docs_only_change('pull_request', ['README.md', 'docs/guide.md', 'docs/img.png']))
+        for bad_paths in (
+            [],
+            ['Sources/RepoPrompt/App/Foo.swift'],
+            ['docs/guide.md', 'Package.swift'],
+            ['docs/migrations/build-modularization/build-ratchets.json'],
+            ['docs/architecture/xcode-workspace.md'],
+            ['.github/workflows/ci.yml'],
+            ['Scripts/ci_admission.py'],
+        ):
+            with self.subTest(paths=bad_paths):
+                self.assertFalse(admission.is_docs_only_change('pull_request', bad_paths))
+        for event in ('push', 'merge_group'):
+            self.assertFalse(admission.is_docs_only_change(event, ['README.md', 'docs/guide.md']))
+        with self.assertRaises(ValueError):
+            admission.candidate('push', {'before': self.base, 'after': self.head, 'ref': 'refs/heads/main'},
+                                self.head, 'refs/heads/main', '42', '1', self.tree, fast_path='docs-only')
+        with self.assertRaises(ValueError):
+            admission.candidate('pull_request', {'pull_request': {'base': {'sha': self.base, 'ref': 'main'}}},
+                                self.head, 'refs/pull/9/merge', '42', '1', self.tree, fast_path='skip-all')
+
 
 class CheckoutTests(unittest.TestCase):
     def setUp(self):
