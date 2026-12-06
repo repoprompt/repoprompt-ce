@@ -37,7 +37,7 @@ final class UnixSocketMCPTransportCancellationTests: XCTestCase {
             if params.name == "unrelated" {
                 unrelatedEntered.fulfill()
                 await unrelated.wait()
-                return .init(content: [.text("unrelated-result")])
+                return .init(content: [.text(text: "unrelated-result", annotations: nil, _meta: nil)])
             }
             return try await withTaskCancellationHandler {
                 entered.fulfill()
@@ -45,7 +45,7 @@ final class UnixSocketMCPTransportCancellationTests: XCTestCase {
                 if customError {
                     throw CancelledByClient()
                 }
-                return .init(content: [.text("late-cancelled-result")])
+                return .init(content: [.text(text: "late-cancelled-result", annotations: nil, _meta: nil)])
             } onCancel: {
                 cancelled.fulfill()
             }

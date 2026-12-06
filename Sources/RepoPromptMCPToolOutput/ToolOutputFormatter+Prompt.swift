@@ -48,7 +48,7 @@ package extension ToolOutputFormatter {
             out.append("")
             out.append(contentsOf: selectionFolderGroupedLines(files: dto.files))
         }
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func formatPresetsList(_ presets: [ToolResultDTOs.CopyPresetListItemDTO]) -> [MCP.Tool.Content] {
@@ -88,7 +88,7 @@ package extension ToolOutputFormatter {
             out.append("")
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func formatSelectedPreset(_ preset: ToolResultDTOs.CopyPresetDescriptorDTO) -> [MCP.Tool.Content] {
@@ -98,7 +98,7 @@ package extension ToolOutputFormatter {
         let builtInTag = preset.isBuiltIn ? " [built-in]" : ""
         out.append("- **Preset**: \(preset.name)\(kindInfo)\(builtInTag)")
         out.append("- **ID**: `\(preset.id)`")
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func formatPromptReply(_ dto: ToolResultDTOs.PromptReply) -> [MCP.Tool.Content] {
@@ -180,7 +180,7 @@ package extension ToolOutputFormatter {
             out.append("```text\n\(dto.prompt)\n```")
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     static func formatCodeStructure(value: Value) -> [MCP.Tool.Content] {
@@ -212,7 +212,7 @@ package extension ToolOutputFormatter {
             if dto.worktreeScope != nil {
                 out.append("- Scope: session-bound worktree. Displayed paths use logical/canonical roots; codemap scans use the bound checkout.")
             }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
 
         if dto.status == .pending, !hasUsefulResult {
@@ -235,7 +235,7 @@ package extension ToolOutputFormatter {
                     out.append("- Scope: session-bound worktree. Displayed paths use logical/canonical roots; codemap scans use the bound checkout.")
                 }
             }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
 
         let graphTruncated = dto.roots.contains { $0.truncated != nil }
@@ -337,7 +337,7 @@ package extension ToolOutputFormatter {
             out.append("### Diagnostics")
             appendCodeStructureDiagnostics(dto: dto, visibleIssues: visibleIssues, to: &out)
         }
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func codeStructureResultSummary(
@@ -611,11 +611,11 @@ package extension ToolOutputFormatter {
                     out.append("- `\(m.id)`: \(m.name) — modes: \(modesText)\(descText)")
                 }
             }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
         // Fallbacks: legacy plain list string or array
         if let s = value.stringValue {
-            return [.text("## Models \(statusIcon(success: !s.isEmpty))\n\(s)")]
+            return [.text(text: "## Models \(statusIcon(success: !s.isEmpty))\n\(s)", annotations: nil, _meta: nil)]
         }
         if case let .array(arr) = value {
             let entries: [(id: String, name: String, desc: String?)] = arr.compactMap { v in
@@ -630,7 +630,7 @@ package extension ToolOutputFormatter {
             }
             if !entries.isEmpty {
                 let text = models(entries)
-                return [.text(text)]
+                return [.text(text: text, annotations: nil, _meta: nil)]
             }
         }
         return formatGeneric(value: value)
@@ -750,9 +750,6 @@ package extension ToolOutputFormatter {
     }
 
     static func formatManageSelection(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
-        let action = args["action"]?.stringValue?.lowercased()
-            ?? args["op"]?.stringValue?.lowercased()
-            ?? "get"
         if let dto = value.decode(ToolResultDTOs.SelectionReply.self) {
             var out: [String] = []
             let fileCount = dto.files?.count ?? 0
@@ -900,7 +897,7 @@ package extension ToolOutputFormatter {
                 out.append(blocks.joined(separator: "\n\n"))
             }
 
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
         // Fallbacks unchanged…
         if case let .object(obj) = value {
@@ -929,10 +926,10 @@ package extension ToolOutputFormatter {
                     if let p = v.stringValue { out.append("Invalid: \(p)") }
                 }
             }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
         if let s = value.stringValue {
-            return [.text("## Selection\n\(s)")]
+            return [.text(text: "## Selection\n\(s)", annotations: nil, _meta: nil)]
         }
         return formatGeneric(value: value)
     }

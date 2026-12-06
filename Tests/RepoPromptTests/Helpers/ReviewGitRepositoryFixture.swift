@@ -1,6 +1,6 @@
 import Foundation
 
-final class ReviewGitRepositoryFixture {
+final class ReviewGitRepositoryFixture: Sendable {
     let sandbox: URL
 
     init(

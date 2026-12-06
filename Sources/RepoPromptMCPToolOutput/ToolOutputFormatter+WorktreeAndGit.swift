@@ -14,7 +14,7 @@ package extension ToolOutputFormatter {
         }
 
         if let error = dto.error, !error.isEmpty {
-            return [.text("## Manage Worktree \(dto.op.capitalized) ❌\n- **Error**: \(error)")]
+            return [.text(text: "## Manage Worktree \(dto.op.capitalized) ❌\n- **Error**: \(error)", annotations: nil, _meta: nil)]
         }
         if let merge = dto.merge {
             return formatManageWorktreeMerge(op: dto.op, dto: merge)
@@ -99,7 +99,7 @@ package extension ToolOutputFormatter {
                 out.append(index == 0 ? "> ⚠️ \(line)" : "> \(line)")
             }
         }
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func appendManageWorktreeList(
@@ -308,7 +308,7 @@ package extension ToolOutputFormatter {
             }
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func appendWorktreeMergeEndpoint(
@@ -356,7 +356,7 @@ package extension ToolOutputFormatter {
             out.append("## Git \(dto.op.capitalized) ❌")
             out.append("- **Error**: \(error)")
             if let warning = dto.warning { out.append("- **Warning**: \(warning)") }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
 
         let op = dto.op.lowercased()
@@ -368,9 +368,9 @@ package extension ToolOutputFormatter {
         switch op {
         case "status":
             if isMultiRoot {
-                blocks = [.text(formatGitStatusMulti(dto))]
+                blocks = [.text(text: formatGitStatusMulti(dto), annotations: nil, _meta: nil)]
             } else {
-                blocks = [.text(formatGitStatus(dto))]
+                blocks = [.text(text: formatGitStatus(dto), annotations: nil, _meta: nil)]
             }
         case "diff":
             if isMultiRoot {
@@ -379,21 +379,21 @@ package extension ToolOutputFormatter {
                 blocks = formatGitDiff(dto, emitResources: emitResources)
             }
         case "log":
-            blocks = [.text(formatGitLog(dto))]
+            blocks = [.text(text: formatGitLog(dto), annotations: nil, _meta: nil)]
         case "show":
             blocks = formatGitShow(dto, emitResources: emitResources)
         case "blame":
-            blocks = [.text(formatGitBlame(dto))]
+            blocks = [.text(text: formatGitBlame(dto), annotations: nil, _meta: nil)]
         default:
             blocks = formatGeneric(value: value)
         }
 
         // Append common footer if present
         if let warning = dto.warning, !warning.isEmpty {
-            blocks.append(.text("\n> ⚠️ **Warning**: \(warning)"))
+            blocks.append(.text(text: "\n> ⚠️ **Warning**: \(warning)", annotations: nil, _meta: nil))
         }
         if let emptyReason = dto.emptyReason, !emptyReason.isEmpty {
-            blocks.append(.text("\n> ℹ️ **Empty result**: \(emptyReason)"))
+            blocks.append(.text(text: "\n> ℹ️ **Empty result**: \(emptyReason)", annotations: nil, _meta: nil))
         }
 
         return blocks
@@ -407,7 +407,6 @@ package extension ToolOutputFormatter {
         }
 
         var out: [String] = []
-        let hasChanges = !status.staged.isEmpty || !status.modified.isEmpty || !status.untracked.isEmpty
         out.append("## Git Status \(statusIcon(success: true))")
 
         if let worktree = dto.worktree, worktree.isWorktree {
@@ -576,7 +575,7 @@ package extension ToolOutputFormatter {
 
     private static func formatGitDiff(_ dto: ToolResultDTOs.GitToolReplyDTO, emitResources: Bool) -> [MCP.Tool.Content] {
         guard let diff = dto.diff else {
-            return [.text("## Git Diff ⚠️\nNo diff data available.")]
+            return [.text(text: "## Git Diff ⚠️\nNo diff data available.", annotations: nil, _meta: nil)]
         }
 
         var out: [String] = []
@@ -648,7 +647,7 @@ package extension ToolOutputFormatter {
             }
         }
 
-        var blocks: [MCP.Tool.Content] = [.text(out.joined(separator: "\n"))]
+        var blocks: [MCP.Tool.Content] = [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
         // Artifacts section (when artifacts: true was used)
         if let snapshotId = dto.snapshotId {
@@ -694,7 +693,7 @@ package extension ToolOutputFormatter {
                 }
             }
 
-            blocks.append(.text(artifactOut.joined(separator: "\n")))
+            blocks.append(.text(text: artifactOut.joined(separator: "\n"), annotations: nil, _meta: nil))
 
             // Inline map excerpt
             if let inline = dto.inline, !inline.mapExcerpt.isEmpty {
@@ -707,7 +706,7 @@ package extension ToolOutputFormatter {
                 inlineOut.append("```text")
                 inlineOut.append(inline.mapExcerpt)
                 inlineOut.append("```")
-                blocks.append(.text(inlineOut.joined(separator: "\n")))
+                blocks.append(.text(text: inlineOut.joined(separator: "\n"), annotations: nil, _meta: nil))
             }
         }
 
@@ -718,7 +717,7 @@ package extension ToolOutputFormatter {
 
     private static func formatGitDiffMulti(_ dto: ToolResultDTOs.GitToolReplyDTO, emitResources: Bool) -> [MCP.Tool.Content] {
         guard let repos = dto.repos, !repos.isEmpty else {
-            return [.text("## Git Diff \(statusIcon(success: true)) (0 repos)\nNo repo data available.")]
+            return [.text(text: "## Git Diff \(statusIcon(success: true)) (0 repos)\nNo repo data available.", annotations: nil, _meta: nil)]
         }
 
         var out: [String] = []
@@ -843,7 +842,7 @@ package extension ToolOutputFormatter {
             out.append("")
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func appendWorktreeInfo(_ out: inout [String], worktree: ToolResultDTOs.GitToolReplyDTO.WorktreeDTO) {
@@ -896,7 +895,7 @@ package extension ToolOutputFormatter {
 
     private static func formatGitShow(_ dto: ToolResultDTOs.GitToolReplyDTO, emitResources: Bool) -> [MCP.Tool.Content] {
         guard let show = dto.show else {
-            return [.text("## Git Show ⚠️\nNo commit data available.")]
+            return [.text(text: "## Git Show ⚠️\nNo commit data available.", annotations: nil, _meta: nil)]
         }
 
         var out: [String] = []
@@ -954,7 +953,7 @@ package extension ToolOutputFormatter {
             out.append("```")
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     // MARK: Git Blame
