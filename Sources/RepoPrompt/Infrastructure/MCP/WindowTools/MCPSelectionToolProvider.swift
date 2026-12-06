@@ -1,7 +1,5 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
@@ -42,91 +40,11 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [manageSelectionTool()]
-    }
-
-    private func manageSelectionTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.manageSelection,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Manage the file selection used by all tools.
-
-            **Operations**: get | add | remove | set | clear | preview | promote | demote
-
-            **Modes** (how files appear in context):
-            - `full` (default): Complete file content
-            - `slices`: Specific line ranges only
-            - `codemap_only`: API signatures only (function/type definitions)
-
-            **Key behaviors**:
-            - Incremental context changes use `op=add` / `op=remove`
-            - `op=set` with `mode=full`: Complete selection replacement
-            - `op=set` with `mode=codemap_only`: Complete codemap-only replacement
-            - `op=set` with `mode=slices`: File-scoped slice replacement (requires `#L` ranges or `slices` entries; preserves unrelated full files and slices)
-            - Mixed full-file + slice additions use `op=add` with both `paths` and `slices`
-            - Auto-codemap: When adding files with `mode=full/slices`, related files get auto-added as codemaps
-            - Manual mode: Using `mode=codemap_only`, `promote`, or `demote` disables auto-management
-
-            **Path handling**:
-            - Accepts files or directories (directories expand recursively)
-            - Relative or absolute paths accepted
-            - Multi-root: prefix with root name (e.g., "ProjectA/src/main.swift")
-            - Single-root: prefix optional
-            - Fuzzy matching enabled by default
-            - Exact `_git_data/...` aliases advertised by the Git tool may be added, removed, set, or previewed as full files
-            - Git artifact aliases do not support fuzzy matching, folder expansion, codemaps, or slices
-
-            **Options**:
-            - `view`: "summary" | "files" | "content" | "codemaps" (default: "summary")
-            - `path_display`: "relative" | "full" (default: "relative")
-            - `strict`: When true, errors if no paths resolve (default: false)
-
-            **Examples**:
-            - Get selection: `{"op":"get","view":"files"}`
-            - Add files: `{"op":"add","paths":["src/main.swift"]}`
-            - Add slices: `{"op":"add","slices":[{"path":"file.swift","ranges":[{"start_line":45,"end_line":120}]}]}`
-            - Set codemap-only: `{"op":"set","paths":["utils/"],"mode":"codemap_only"}`
-            - Promote codemap→full: `{"op":"promote","paths":["helper.swift"]}`
-
-            Related: get_file_tree, file_search, workspace_context, prompt, apply_edits
-            """,
-            annotations: .repoPromptLocalEphemeralState,
-            inputSchema: .object(
-                properties: [
-                    "op": .string(description: "Operation", enum: ["get", "add", "remove", "set", "clear", "preview", "promote", "demote"]),
-                    "paths": .array(description: "File or folder paths (required for add/remove/set)", items: .string(description: "Relative or absolute file or folder path")),
-                    "mode": .string(description: "How to represent files in selection: 'full' (complete content), 'slices' (line ranges), or 'codemap_only' (signatures only). With op=set, mode changes semantics (see 'op=set semantics' above).", enum: ["full", "slices", "codemap_only"]),
-                    "slices": .array(
-                        description: "Selection slices to apply (path + line ranges)",
-                        items: .object(
-                            properties: [
-                                "path": .string(description: "Relative or absolute file path"),
-                                "ranges": .array(
-                                    description: "Explicit line ranges (inclusive)",
-                                    items: .object(
-                                        properties: [
-                                            "start_line": .integer(description: "1-based start line"),
-                                            "end_line": .integer(description: "1-based end line"),
-                                            "description": .string(description: "Optional slice description (aliases: desc, label)")
-                                        ],
-                                        required: ["start_line"]
-                                    )
-                                ),
-                                "lines": .string(description: "Comma-separated shorthand like '10-20,40'")
-                            ],
-                            required: ["path"]
-                        )
-                    ),
-                    "view": .string(description: "Amount of detail to return", enum: ["summary", "files", "content", "codemaps"]),
-                    "path_display": .string(description: "Path display for blocks", enum: ["full", "relative"]),
-                    "strict": .boolean(description: "Throw when no paths resolve (mutations)")
-                ],
-                required: []
-            )
-        ) { [self] invocation, args in
-            try await Value(executeManageSelection(args: args, invocationContext: invocation.context))
-        }
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.manageSelection, freshnessPolicy: .providerManaged) { [self] invocation, args in
+                try await Value(executeManageSelection(args: args, invocationContext: invocation.context))
+            }
+        ]
     }
 
     private func executeManageSelection(args: [String: Value], invocationContext: ToolInvocationContext) async throws -> ToolResultDTOs.SelectionReply {

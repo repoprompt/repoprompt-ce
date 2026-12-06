@@ -2,6 +2,7 @@ import Foundation
 import JSONSchema
 import MCP
 import Ontology
+import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptWorkspaceContext
 
@@ -50,6 +51,23 @@ final class MCPAppToolBinder {
             returnsValue: { [executeTool] args in
                 try await executeTool(name, freshnessPolicy, args, implementation)
             }
+        )
+    }
+
+    func canonicalTool(
+        name: String,
+        freshnessPolicy: MCPToolFreshnessPolicy,
+        implementation: @escaping ProviderImplementation
+    ) -> Tool {
+        let (definition, schema) = MCPCanonicalToolSchemaCache.canonicalDefinitionAndSchema(named: name)
+        return tool(
+            name: definition.name,
+            freshnessPolicy: freshnessPolicy,
+            description: definition.description,
+            annotations: definition.annotations.mcpAnnotations,
+            inputSchema: schema,
+            isEnabledByDefault: definition.isEnabledByDefault,
+            implementation: implementation
         )
     }
 

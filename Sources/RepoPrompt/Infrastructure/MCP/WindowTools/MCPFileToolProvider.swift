@@ -1,7 +1,5 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
@@ -250,43 +248,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     }
 
     private func fileActionsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.fileActions,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Create, delete, or move files.
-
-            **Always use absolute paths** for every `path` / `new_path` argument.
-
-            **Actions**:
-            - `create`: Create file with `content`. New files are auto-selected.
-              - `if_exists`: "error" (default) | "overwrite"
-            - `delete`: Move file or folder to the macOS Trash. Recoverable from Finder Trash until emptied.
-            - `move`: Rename/move to `new_path`. Fails if destination exists. Selection state transfers with file.
-
-            **Path handling**:
-            - Absolute paths only for `path` and `new_path`.
-            - Missing parent directories are created automatically.
-
-            **Examples**:
-            - Create: `{"action":"create","path":"/Users/me/project/src/new.swift","content":"// code"}`
-            - Overwrite: `{"action":"create","path":"/Users/me/project/src/file.swift","content":"// new","if_exists":"overwrite"}`
-            - Delete: `{"action":"delete","path":"/Users/me/project/old.swift"}` moves the item to Trash.
-            - Move: `{"action":"move","path":"/Users/me/project/old.swift","new_path":"/Users/me/project/renamed.swift"}`
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "action": .string(description: "Operation to perform", enum: ["create", "delete", "move"]),
-                    "operation_id": .string(description: "Optional caller-stable correlation ID echoed in the mutation acknowledgement; not a deduplication or status lookup key"),
-                    "path": .string(description: "File path"),
-                    "content": .string(description: "File content (for create)"),
-                    "new_path": .string(description: "New path (for move)"),
-                    "if_exists": .string(description: "Behavior if the file already exists (for create)", enum: ["error", "overwrite"])
-                ],
-                required: ["action", "path"]
-            )
-        ) { [self] _, args in
+        runtime.canonicalTool(name: MCPWindowToolName.fileActions, freshnessPolicy: .providerManaged) { [self] _, args in
             try await MCPFileActionExecution.reply(args: args, perform: dependencies.files.performFileAction)
         }
     }
