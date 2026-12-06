@@ -132,7 +132,7 @@ final class ContentReadCancellationTests: XCTestCase {
             physicalReadGate.release()
             return XCTFail("Watchdog did not settle within the bounded observation window")
         }
-        let watchdogResult = try observedWatchdogResult.get()
+        let watchdogResult = observedWatchdogResult.get()
         guard case let .failure(error) = watchdogResult,
               error as? MCPToolExecutionWatchdogError == .executionTimedOut(settlement: .cancellation)
         else {
@@ -248,7 +248,7 @@ final class ContentReadCancellationTests: XCTestCase {
             physicalReadGate.release()
             return XCTFail("Outer provider did not settle within the bounded observation window")
         }
-        let watchdogResult = try observedWatchdogResult.get()
+        let watchdogResult = observedWatchdogResult.get()
         guard case let .failure(error) = watchdogResult,
               error as? MCPToolExecutionWatchdogError == .executionTimedOut(settlement: .cancellation)
         else {
@@ -1276,7 +1276,7 @@ final class ContentReadCancellationTests: XCTestCase {
                 physicalReadGate.release()
                 return XCTFail("Timeout attempt \(attempt) did not settle during cancellation grace")
             }
-            let watchdogResult = try observedWatchdogResult.get()
+            let watchdogResult = observedWatchdogResult.get()
             guard case let .failure(error) = watchdogResult,
                   error as? MCPToolExecutionWatchdogError == .executionTimedOut(settlement: .cancellation)
             else {
@@ -1314,7 +1314,7 @@ final class ContentReadCancellationTests: XCTestCase {
                 windowID: 949,
                 probeInterval: 3,
                 checkBlockedLimiter: false,
-                runProvider: { [self] store, record, roots in
+                runProvider: { store, record, roots in
                     try await runDomainReadProviderTask(store: store, record: record, roots: roots)
                 }
             ),
@@ -1323,7 +1323,7 @@ final class ContentReadCancellationTests: XCTestCase {
                 windowID: 950,
                 probeInterval: 2,
                 checkBlockedLimiter: true,
-                runProvider: { [self] store, record, roots in
+                runProvider: { store, record, roots in
                     try await runMainActorProviderTask(store: store, record: record, roots: roots)
                 }
             )
