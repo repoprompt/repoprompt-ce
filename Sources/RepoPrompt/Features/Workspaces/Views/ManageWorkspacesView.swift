@@ -1,3 +1,4 @@
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 struct ManageWorkspacesView: View {

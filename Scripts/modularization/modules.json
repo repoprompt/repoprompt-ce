@@ -1051,6 +1051,13 @@
         "Sources/RepoPrompt/Features/AgentMode/WorkspaceDirectoryName.swift",
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift"
       ]
+    },
+    "WorkspaceCoreValueTypes": {
+      "owner": "RepoPromptWorkspaceCore",
+      "former_app_files": [
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceColor.swift",
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceStoragePreference.swift"
+      ]
     }
   }
 }
