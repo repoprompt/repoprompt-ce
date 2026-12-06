@@ -252,6 +252,7 @@ import XCTest
                     writer.session.installRunID(runID)
                     writer.session.runState = .running
                     defer {
+                        writer.session.pendingApproval = nil
                         _ = writer.session.clearRunID(ifCurrent: runID)
                         writer.session.runState = .completed
                     }
@@ -290,7 +291,15 @@ import XCTest
                         }
                     }
                     flushAssistantText(suffix)
-                    writer.session.runState = .waitingForApproval
+                    writer.session.pendingApproval = AgentApprovalRequest(
+                        requestID: .acp("transcript-approval"),
+                        method: "session/request_permission",
+                        kind: .commandExecution,
+                        threadID: "transcript-thread",
+                        turnID: "transcript-turn",
+                        itemID: "transcript-tool"
+                    )
+                    AgentSessionInteractionRuntime.reconcileInteractiveRunState(writer.session)
                     try await AsyncTestWait.waitUntil("the completed chunk and waiting state reach both readers") {
                         readers.allSatisfy {
                             $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .waitingForApproval
@@ -311,6 +320,7 @@ import XCTest
                     defer { barrierObservation.cancel() }
                     writer.scope.stream.endActiveAssistantSegment(writer.session)
                     XCTAssertEqual(writer.session.items.last?.isStreaming, false)
+                    writer.session.pendingApproval = nil
                     writer.session.runState = .completed
                     writer.session.runLifecycle.completeTerminalCommit()
                     XCTAssertTrue(publishedAfterBarrier, "The reader must get a fresh event when the terminal barrier releases")
