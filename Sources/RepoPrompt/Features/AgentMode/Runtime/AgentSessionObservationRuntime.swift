@@ -123,6 +123,9 @@ final class AgentSessionObservationRuntime {
         session.onQuietDisplayMaskChanged = { [self] session in
             scope?.presentation.requestUIRefresh(for: session, scope: .transcriptRuntime)
         }
+        session.onTerminalCommitSettled = { [self] session in
+            scope?.presentation.transcriptSnapshotChanged(session)
+        }
         session.onOverseerActivationRetired = { [self] session, retired in
             // Notify the existing discovery owner synchronously for the retired identity.
             // Only presentation is deferred past the enclosing binding/provenance mutation.

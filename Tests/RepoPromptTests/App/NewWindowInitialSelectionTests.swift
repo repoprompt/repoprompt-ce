@@ -218,6 +218,168 @@ import XCTest
             }
         }
 
+        func testSidebarAndOverseerReadTheRunningRetainedSessionWithoutTakingItsWriter() async throws {
+            let foreground = ComposeTabState(name: "Foreground")
+            let sessionID = UUID()
+            let lane = ComposeTabState(name: "Running lane", activeAgentSessionID: sessionID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Running lane workspace")
+            workspace.composeTabs = [foreground, lane]
+            workspace.activeComposeTabID = foreground.id
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
+                try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+                    let window = fixture.makeWindow()
+                    let manager = WindowStatesManager.shared
+                    await window.workspaceManager.awaitInitialized()
+                    let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                    let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                    let original = AgentChatItem(kind: .user, text: "Original lane message", sequenceIndex: 0)
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                        id: sessionID, workspaceID: workspace.id, composeTabID: lane.id, name: lane.name,
+                        items: [AgentChatItemPersist(from: original)]
+                    ), for: active)
+
+                    manager.beginPreparedOversightPreparation(sessionID)
+                    defer { manager.endPreparedOversightPreparation(sessionID) }
+                    let writer = try await manager.prepareSavedOversightTarget(sessionID, isStillAuthorized: { true }).get()
+                    let viewModel = window.agentModeViewModel
+                    let store = viewModel.ui.runningSessionTranscript
+                    writer.session.isPreparingInitialWorktree = true
+                    XCTAssertFalse(viewModel.presentRunningSessionTranscript(tabID: lane.id, expectedSessionID: sessionID, in: active))
+                    writer.session.isPreparingInitialWorktree = false
+
+                    let runID = UUID()
+                    writer.session.installRunID(runID)
+                    writer.session.runState = .running
+                    defer {
+                        _ = writer.session.clearRunID(ifCurrent: runID)
+                        writer.session.runState = .completed
+                    }
+                    let route = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: lane.id, sessionID: sessionID)
+                    let routed = await window.routeToAgentSession(route, validatedWorkspace: active, canReadRunningTranscript: true)
+                    XCTAssertEqual(routed, .routed)
+                    let overseerTranscript = try XCTUnwrap(store.transcript)
+                    XCTAssertEqual(overseerTranscript.snapshot?.workingRows.first?.text, original.text)
+                    store.transcript = nil
+
+                    let sidebar = AgentSidebarActiveRowActions()
+                    sidebar.bind(agentModeVM: viewModel, promptManager: window.promptManager)
+                    let row = try XCTUnwrap(viewModel.agentChatsSidebarSessions(for: active.composeTabs).first { $0.tabID == lane.id })
+                    sidebar.select(.init(
+                        session: row, workspaceID: workspace.id, isActive: false, runState: .running,
+                        attentionRunState: nil, oversight: .none, isSelected: false, showsSelectionPresentation: false,
+                        isInteractionEnabled: true, commandProgressKind: nil
+                    ))
+                    try await AsyncTestWait.waitUntil("sidebar opens the retained transcript") { store.transcript != nil }
+                    let sidebarTranscript = try XCTUnwrap(store.transcript)
+                    XCTAssertEqual(sidebarTranscript.snapshot?.workingRows.first?.text, original.text)
+
+                    let readers = [overseerTranscript, sidebarTranscript]
+                    let prefix = "Reply while"
+                    let suffix = " the reader is open"
+                    @MainActor func flushAssistantText(_ text: String) {
+                        writer.scope.stream.enqueueAssistantDelta(text, session: writer.session)
+                        writer.scope.stream.flushPendingAssistantDelta(writer.session)
+                    }
+                    flushAssistantText(prefix)
+                    XCTAssertEqual(writer.session.items.last?.text, prefix)
+                    XCTAssertEqual(writer.session.items.last?.isStreaming, true)
+                    try await AsyncTestWait.waitUntil("partial assistant text reaches both readers without a run state change") {
+                        readers.allSatisfy {
+                            $0.snapshot?.workingRows.last?.text == prefix && $0.snapshot?.runState == .running
+                        }
+                    }
+                    flushAssistantText(suffix)
+                    writer.session.runState = .waitingForApproval
+                    try await AsyncTestWait.waitUntil("the completed chunk and waiting state reach both readers") {
+                        readers.allSatisfy {
+                            $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .waitingForApproval
+                        }
+                    }
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, foreground.id)
+                    XCTAssertNil(viewModel.sessions[lane.id])
+                    XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
+                    XCTAssertFalse(writer.scope.isRetiring)
+                    XCTAssertTrue(writer.isCurrent)
+                    XCTAssertEqual(writer.session.runID, runID)
+
+                    XCTAssertTrue(writer.session.runLifecycle.beginTerminalCommit())
+                    var publishedAfterBarrier = false
+                    let barrierObservation = writer.scope.presentation.transcriptChanges(for: writer.session).sink {
+                        if !writer.session.terminalCommitInProgress { publishedAfterBarrier = true }
+                    }
+                    defer { barrierObservation.cancel() }
+                    writer.scope.stream.endActiveAssistantSegment(writer.session)
+                    XCTAssertEqual(writer.session.items.last?.isStreaming, false)
+                    writer.session.runState = .completed
+                    writer.session.runLifecycle.completeTerminalCommit()
+                    XCTAssertTrue(publishedAfterBarrier, "The reader must get a fresh event when the terminal barrier releases")
+                    try await AsyncTestWait.waitUntil("both readers see the settled reply and completion") {
+                        readers.allSatisfy {
+                            $0.snapshot?.workingRows.last?.text == prefix + suffix && $0.snapshot?.runState == .completed
+                        }
+                    }
+                }
+            }
+        }
+
+        func testOverseerOpensIdleHistoryNormallyAndReadsExactRunningHistory() async throws {
+            let foreground = ComposeTabState(name: "Foreground")
+            let currentID = UUID()
+            let idleID = UUID()
+            let runningID = UUID()
+            let carrier = ComposeTabState(name: "Current chat", activeAgentSessionID: currentID)
+            var workspace = Fixture.model(id: Fixture.requestedID, name: "Historical session workspace")
+            workspace.composeTabs = [foreground, carrier]
+            workspace.activeComposeTabID = foreground.id
+            try await Fixture.run(seeds: [Fixture.model(id: Fixture.defaultID, name: "Default", isSystem: true), workspace]) { fixture in
+                try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
+                    let window = fixture.makeWindow()
+                    let manager = WindowStatesManager.shared
+                    await window.workspaceManager.awaitInitialized()
+                    let switched = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                    XCTAssertTrue(switched.didSwitch)
+                    let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+                    for (sessionID, title) in [(currentID, "Current chat"), (idleID, "Idle history"), (runningID, "Running history")] {
+                        _ = try await AgentSessionDataService.shared.saveAgentSession(AgentSession(
+                            id: sessionID, workspaceID: workspace.id, composeTabID: carrier.id, name: title,
+                            items: [AgentChatItemPersist(from: .user(title, sequenceIndex: 0))]
+                        ), for: active)
+                    }
+
+                    let idleRoute = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: carrier.id, sessionID: idleID)
+                    let idle = await window.routeToAgentSession(idleRoute, validatedWorkspace: active, canReadRunningTranscript: true)
+                    XCTAssertEqual(idle, .routed)
+                    XCTAssertEqual(window.promptManager.activeComposeTabID, carrier.id)
+                    let viewModel = window.agentModeViewModel
+                    let idleSession = try XCTUnwrap(viewModel.sessions[carrier.id])
+                    XCTAssertEqual(idleSession.activeAgentSessionID, idleID)
+                    XCTAssertNil(viewModel.ui.runningSessionTranscript.transcript)
+
+                    manager.beginPreparedOversightPreparation(runningID)
+                    defer { manager.endPreparedOversightPreparation(runningID) }
+                    let writer = try await manager.prepareSavedOversightTarget(runningID, isStillAuthorized: { true }).get()
+                    let runID = UUID()
+                    writer.session.installRunID(runID)
+                    writer.session.runState = .running
+                    defer {
+                        _ = writer.session.clearRunID(ifCurrent: runID)
+                        writer.session.runState = .completed
+                    }
+
+                    let runningRoute = AgentSessionDeepLinkRoute(workspaceID: workspace.id, tabID: carrier.id, sessionID: runningID)
+                    let running = await window.routeToAgentSession(runningRoute, validatedWorkspace: active, canReadRunningTranscript: true)
+                    XCTAssertEqual(running, .routed)
+                    XCTAssertEqual(viewModel.ui.runningSessionTranscript.transcript?.snapshot?.workingRows.first?.text, "Running history")
+                    XCTAssertTrue(viewModel.sessions[carrier.id] === idleSession)
+                    XCTAssertEqual(idleSession.activeAgentSessionID, idleID)
+                    XCTAssertEqual(writer.session.runID, runID)
+                    XCTAssertTrue(writer.isCurrent)
+                    XCTAssertFalse(writer.scope.presentation.hasPresenter(for: writer.session))
+                }
+            }
+        }
+
         func testSavedHostVisitResumesLatestPresenterOnlyAfterExplicitFailedSaveRecovery() async throws {
             let foreground = ComposeTabState(name: "Foreground")
             let targetID = UUID()

@@ -9,6 +9,7 @@ final class AgentModeUIFacades {
     let contextDrawer = AgentContextDrawerUIStore()
     let sessionSidebar = AgentSessionSidebarUIStore()
     let transcript = AgentTranscriptUIStore()
+    let runningSessionTranscript = AgentRunningSessionTranscriptStore()
     let runInteraction = AgentRunInteractionUIStore()
 
     init(perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
