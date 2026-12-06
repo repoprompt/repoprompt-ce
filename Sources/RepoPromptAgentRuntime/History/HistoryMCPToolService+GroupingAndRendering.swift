@@ -1,8 +1,7 @@
 import Foundation
-import MCP
 import RepoPromptSettingsCore
 
-extension HistoryMCPToolService {
+package extension HistoryMCPToolService {
     // MARK: - Scoped Session Resolution
 
     /// Resolve the filtered session set shared by `search` and `time`: apply the
@@ -503,7 +502,7 @@ extension HistoryMCPToolService {
         return max(0, min(value, 5))
     }
 
-    static func getSessionTargetTurnIndex(args: [String: Value], totalTurns: Int) -> Int {
+    static func getSessionTargetTurnIndex(args: [String: HistoryToolArgumentValue], totalTurns: Int) -> Int {
         if let aroundTurn = args["around_turn"]?.intValue, (0 ..< totalTurns).contains(aroundTurn) {
             return aroundTurn
         }
@@ -524,7 +523,7 @@ extension HistoryMCPToolService {
     }
 
     static func resolveGetSessionTurnRange(
-        args: [String: Value],
+        args: [String: HistoryToolArgumentValue],
         totalTurns: Int,
         contextTurns: Int
     ) throws -> Range<Int> {
@@ -1008,7 +1007,7 @@ extension HistoryMCPToolService {
     /// `AgentSessionMetadataRecord.defaultIdleThresholdMinutes`; out-of-range or
     /// non-integer values throw a validation error (no clamping). Callers map the thrown
     /// error to an error reply.
-    static func resolveIdleThreshold(_ value: Value?) throws -> Int {
+    static func resolveIdleThreshold(_ value: HistoryToolArgumentValue?) throws -> Int {
         let rawDefault = (UserDefaults.standard.object(forKey: Self.idleThresholdSettingsKey) as? Int) ?? AgentSessionMetadataRecord.defaultIdleThresholdMinutes
         // Clamp the stored default: explicit args are validated to 0...1440, but a raw
         // `defaults write` (or any future writer) could store an out-of-range value.
@@ -1023,7 +1022,7 @@ extension HistoryMCPToolService {
         return intValue
     }
 
-    static func resolveMaxSessionsScanned(_ value: Value?) throws -> Int {
+    static func resolveMaxSessionsScanned(_ value: HistoryToolArgumentValue?) throws -> Int {
         guard let value else { return defaultMaxSessionsScanned }
         guard let intValue = value.intValue else {
             throw HistoryValidationError(message: "max_sessions_scanned must be an integer")
@@ -1063,8 +1062,8 @@ extension HistoryMCPToolService {
     // MARK: - Validation Error
 
     struct HistoryValidationError: LocalizedError {
-        let message: String
-        var errorDescription: String? {
+        package let message: String
+        package var errorDescription: String? {
             message
         }
     }
@@ -1072,14 +1071,14 @@ extension HistoryMCPToolService {
     // MARK: - Search Match (intermediate)
 
     struct HistorySearchMatch {
-        let sessionID: UUID
-        let sessionName: String
-        let workspaceName: String
-        let turnIndex: Int
-        let role: String
-        let timestamp: Date
-        let snippet: String
-        let source: String
-        let turnRequestText: String?
+        package let sessionID: UUID
+        package let sessionName: String
+        package let workspaceName: String
+        package let turnIndex: Int
+        package let role: String
+        package let timestamp: Date
+        package let snippet: String
+        package let source: String
+        package let turnRequestText: String?
     }
 }

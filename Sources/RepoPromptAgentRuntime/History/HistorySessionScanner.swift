@@ -1,30 +1,29 @@
 import Darwin
 import Foundation
-import RepoPromptFileSystem
 import RepoPromptShared
 
-struct HistoryInventoryScan: Equatable {
-    let workspaces: [HistoryWorkspaceScanResult]
-    let diagnostics: [HistoryScanDiagnostic]
+package struct HistoryInventoryScan: Equatable {
+    package let workspaces: [HistoryWorkspaceScanResult]
+    package let diagnostics: [HistoryScanDiagnostic]
 
-    init(workspaces: [HistoryWorkspaceScanResult], diagnostics: [HistoryScanDiagnostic] = []) {
+    package init(workspaces: [HistoryWorkspaceScanResult], diagnostics: [HistoryScanDiagnostic] = []) {
         self.workspaces = workspaces
         self.diagnostics = diagnostics
     }
 
-    var isTruncated: Bool {
+    package var isTruncated: Bool {
         diagnostics.contains(where: \.makesInventoryIncomplete)
     }
 }
 
-struct HistoryLoadedSession {
-    let name: String?
-    let transcript: AgentTranscript
-    let providerTokenUsageByTurn: [AgentTokenUsagePersist]
-    let codexLastTotalTokens: Int?
-    let codexTotalTotalTokens: Int?
+package struct HistoryLoadedSession {
+    package let name: String?
+    package let transcript: AgentTranscript
+    package let providerTokenUsageByTurn: [AgentTokenUsagePersist]
+    package let codexLastTotalTokens: Int?
+    package let codexTotalTotalTokens: Int?
 
-    init(
+    package init(
         name: String?,
         transcript: AgentTranscript,
         providerTokenUsageByTurn: [AgentTokenUsagePersist] = [],
@@ -39,18 +38,28 @@ struct HistoryLoadedSession {
     }
 }
 
-struct HistoryDirectSessionLocation: Equatable {
-    let record: AgentSessionMetadataRecord?
-    let workspaceName: String
-    let workspaceDir: URL
+package struct HistoryDirectSessionLocation: Equatable {
+    package let record: AgentSessionMetadataRecord?
+    package let workspaceName: String
+    package let workspaceDir: URL
+
+    package init(
+        record: AgentSessionMetadataRecord?,
+        workspaceName: String,
+        workspaceDir: URL
+    ) {
+        self.record = record
+        self.workspaceName = workspaceName
+        self.workspaceDir = workspaceDir
+    }
 }
 
-struct HistoryDirectSessionLookup: Equatable {
-    let location: HistoryDirectSessionLocation?
-    let diagnostics: [HistoryScanDiagnostic]
-    let isComplete: Bool
+package struct HistoryDirectSessionLookup: Equatable {
+    package let location: HistoryDirectSessionLocation?
+    package let diagnostics: [HistoryScanDiagnostic]
+    package let isComplete: Bool
 
-    init(
+    package init(
         location: HistoryDirectSessionLocation?,
         diagnostics: [HistoryScanDiagnostic] = [],
         isComplete: Bool = true
@@ -64,40 +73,72 @@ struct HistoryDirectSessionLookup: Equatable {
 // MARK: - Scan Results
 
 /// Result of scanning a single workspace's session metadata.
-struct HistoryWorkspaceScanResult: Equatable {
+package struct HistoryWorkspaceScanResult: Equatable {
     /// The workspace directory URL (e.g. `.../Workspaces/Workspace-MyProject-UUID/`).
-    let workspaceDir: URL
+    package let workspaceDir: URL
     /// Human-readable workspace name resolved from directory structure or workspace.json.
-    let workspaceName: String
+    package let workspaceName: String
     /// The workspace UUID extracted from the directory name, if parseable.
-    let workspaceID: UUID?
+    package let workspaceID: UUID?
     /// Session metadata records from this workspace's index.
-    let records: [AgentSessionMetadataRecord]
+    package let records: [AgentSessionMetadataRecord]
     /// Whether the index file was missing or unreadable (records will be empty).
-    let indexReadFailed: Bool
+    package let indexReadFailed: Bool
     /// Non-nil when the index decoded successfully but its schema version doesn't match
     /// ``AgentSessionMetadataIndex/currentSchemaVersion``. Records are empty in this case.
-    let indexSchemaVersion: Int?
+    package let indexSchemaVersion: Int?
     /// Owner evidence travels with selected rows, independent of scanner cache eviction.
-    var registeredLocation: HistoryWorkspaceLocation?
-    var quarantinedFileCount: Int = 0
+    package var registeredLocation: HistoryWorkspaceLocation?
+    package var quarantinedFileCount: Int = 0
+
+    package init(
+        workspaceDir: URL,
+        workspaceName: String,
+        workspaceID: UUID?,
+        records: [AgentSessionMetadataRecord],
+        indexReadFailed: Bool,
+        indexSchemaVersion: Int? = nil,
+        registeredLocation: HistoryWorkspaceLocation? = nil,
+        quarantinedFileCount: Int = 0
+    ) {
+        self.workspaceDir = workspaceDir
+        self.workspaceName = workspaceName
+        self.workspaceID = workspaceID
+        self.records = records
+        self.indexReadFailed = indexReadFailed
+        self.indexSchemaVersion = indexSchemaVersion
+        self.registeredLocation = registeredLocation
+        self.quarantinedFileCount = quarantinedFileCount
+    }
 }
 
 /// A metadata record paired with its workspace context, ready for filtering.
-struct HistoryFilteredSessionRecord: Equatable {
-    let record: AgentSessionMetadataRecord
-    let workspaceName: String
-    let workspaceDir: URL
-    var registeredLocation: HistoryWorkspaceLocation?
+package struct HistoryFilteredSessionRecord: Equatable {
+    package let record: AgentSessionMetadataRecord
+    package let workspaceName: String
+    package let workspaceDir: URL
+    package var registeredLocation: HistoryWorkspaceLocation?
 
-    var sessionID: UUID {
+    package init(
+        record: AgentSessionMetadataRecord,
+        workspaceName: String,
+        workspaceDir: URL,
+        registeredLocation: HistoryWorkspaceLocation? = nil
+    ) {
+        self.record = record
+        self.workspaceName = workspaceName
+        self.workspaceDir = workspaceDir
+        self.registeredLocation = registeredLocation
+    }
+
+    package var sessionID: UUID {
         record.id
     }
 }
 
 // MARK: - Scanner Errors
 
-enum HistorySessionScannerError: Error, Equatable, LocalizedError {
+package enum HistorySessionScannerError: Error, Equatable, LocalizedError {
     case sessionFileNotFound(sessionID: UUID, workspaceDir: URL)
     case transcriptDecodingFailed(sessionID: UUID, underlying: String)
     /// The session path or decoded identity is outside history authority (symlinked/non-regular
@@ -105,7 +146,7 @@ enum HistorySessionScannerError: Error, Equatable, LocalizedError {
     case sessionAuthorityViolation(sessionID: UUID, reason: String)
     case workBudgetExceeded(HistoryScanDiagnostic)
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         switch self {
         case let .sessionFileNotFound(sessionID, workspaceDir):
             "Session file not found for \(sessionID) in \(workspaceDir.lastPathComponent)"
@@ -118,13 +159,13 @@ enum HistorySessionScannerError: Error, Equatable, LocalizedError {
         }
     }
 
-    var scanDiagnostic: HistoryScanDiagnostic? {
+    package var scanDiagnostic: HistoryScanDiagnostic? {
         guard case let .workBudgetExceeded(diagnostic) = self else { return nil }
         return diagnostic
     }
 }
 
-actor HistoryInventoryScanGate {
+package actor HistoryInventoryScanGate {
     private struct Waiter {
         let id: UUID
         let continuation: CheckedContinuation<Void, Error>
@@ -133,7 +174,7 @@ actor HistoryInventoryScanGate {
     private var holderID: UUID?
     private var waiters: [Waiter] = []
 
-    func acquire() async throws -> UUID {
+    package func acquire() async throws -> UUID {
         let id = UUID()
         try Task.checkCancellation()
         try await withTaskCancellationHandler {
@@ -159,7 +200,7 @@ actor HistoryInventoryScanGate {
         return id
     }
 
-    func release(_ id: UUID) {
+    package func release(_ id: UUID) {
         guard holderID == id else { return }
         while !waiters.isEmpty {
             let next = waiters.removeFirst()
@@ -178,7 +219,7 @@ actor HistoryInventoryScanGate {
         }
     }
 
-    func snapshotForTesting() -> (hasHolder: Bool, waiterCount: Int) {
+    package func snapshotForTesting() -> (hasHolder: Bool, waiterCount: Int) {
         (holderID != nil, waiters.count)
     }
 }
@@ -192,12 +233,12 @@ actor HistoryInventoryScanGate {
 /// Uses the compiled build-flavor application-state root as the base path and discovers
 /// workspaces under `Workspaces/*/`. Each workspace directory is expected to contain an
 /// `AgentSessions/AgentSessionIndex.json` file.
-actor HistorySessionScanner: HistorySessionScanning {
+package actor HistorySessionScanner: HistorySessionScanning {
     private static let defaultScanCacheTTL: TimeInterval = 90
 
-    struct FileSignature: Equatable {
-        let fileSize: Int64
-        let modificationTime: TimeInterval
+    package struct FileSignature: Equatable {
+        package let fileSize: Int64
+        package let modificationTime: TimeInterval
     }
 
     private enum HistoryPathAuthorization {
@@ -294,21 +335,21 @@ actor HistorySessionScanner: HistorySessionScanning {
     private var transcriptCacheAccessOrdinal: UInt64 = 0
     private let inventoryScanGate = HistoryInventoryScanGate()
     /// Observability counters for focused cache, cold-shape, cancellation, and direct-ID tests.
-    private(set) var transcriptDecodeCountForTesting: Int = 0
-    private(set) var indexDecodeCountForTesting: Int = 0
-    private(set) var indexCacheEvictionVisitsForTesting: Int = 0
-    private(set) var workspaceDirectoryStatCountForTesting: Int = 0
-    private(set) var workspaceInspectionCountForTesting: Int = 0
-    private(set) var directSessionFileStatCountForTesting: Int = 0
-    var indexScanCacheEntryCountForTesting: Int {
+    package private(set) var transcriptDecodeCountForTesting: Int = 0
+    package private(set) var indexDecodeCountForTesting: Int = 0
+    package private(set) var indexCacheEvictionVisitsForTesting: Int = 0
+    package private(set) var workspaceDirectoryStatCountForTesting: Int = 0
+    package private(set) var workspaceInspectionCountForTesting: Int = 0
+    package private(set) var directSessionFileStatCountForTesting: Int = 0
+    package var indexScanCacheEntryCountForTesting: Int {
         indexScanCache?.entries.count ?? 0
     }
 
-    var indexScanCacheBytesForTesting: Int64 {
+    package var indexScanCacheBytesForTesting: Int64 {
         indexScanCache?.estimatedByteCount ?? 0
     }
 
-    init(
+    package init(
         fileManager: FileManager = .default,
         decoder: JSONDecoder = JSONDecoder(),
         applicationSupportRoot: URL? = nil,
@@ -321,7 +362,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         self.decoder = decoder
         self.applicationSupportRoot = applicationSupportRoot
             ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent(MCPFilesystemConstants.identity.applicationStateDirectoryName, isDirectory: true)
+            .appendingPathComponent(MCPFilesystemIdentity.current.applicationStateDirectoryName, isDirectory: true)
         self.scanCacheTTL = scanCacheTTL
         self.inventoryBudget = inventoryBudget
         self.workspaceDirectoryProvider = workspaceDirectoryProvider
@@ -330,23 +371,23 @@ actor HistorySessionScanner: HistorySessionScanning {
 
     // MARK: - Workspace Discovery
 
-    func scanAllWorkspaces() async throws -> [HistoryWorkspaceScanResult] {
+    package func scanAllWorkspaces() async throws -> [HistoryWorkspaceScanResult] {
         try await scanWorkspaces(matching: nil, requestBudget: .standalone()).workspaces
     }
 
-    func scanAllWorkspacesRefreshing() async throws -> [HistoryWorkspaceScanResult] {
+    package func scanAllWorkspacesRefreshing() async throws -> [HistoryWorkspaceScanResult] {
         try await scanWorkspacesRefreshing(matching: nil, requestBudget: .standalone()).workspaces
     }
 
-    func scanWorkspacesRefreshing(matching workspace: String?) async throws -> HistoryInventoryScan {
+    package func scanWorkspacesRefreshing(matching workspace: String?) async throws -> HistoryInventoryScan {
         try await scanWorkspacesRefreshing(matching: workspace, requestBudget: .standalone())
     }
 
-    func scanWorkspaces(matching workspace: String?) async throws -> HistoryInventoryScan {
+    package func scanWorkspaces(matching workspace: String?) async throws -> HistoryInventoryScan {
         try await scanWorkspaces(matching: workspace, requestBudget: .standalone())
     }
 
-    func scanWorkspacesRefreshing(
+    package func scanWorkspacesRefreshing(
         matching workspace: String?,
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryInventoryScan {
@@ -363,7 +404,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         }
     }
 
-    func scanWorkspaces(
+    package func scanWorkspaces(
         matching workspace: String?,
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryInventoryScan {
@@ -692,7 +733,7 @@ actor HistorySessionScanner: HistorySessionScanning {
 
     // MARK: - Filtering
 
-    nonisolated func sessionsMatchingFilters(
+    package nonisolated func sessionsMatchingFilters(
         _ scanResults: [HistoryWorkspaceScanResult],
         workspace: String?,
         agentKind: String?,
@@ -786,11 +827,11 @@ actor HistorySessionScanner: HistorySessionScanning {
 
     // MARK: - Direct Session Resolution
 
-    func locateSession(sessionID: UUID) async throws -> HistoryDirectSessionLookup {
+    package func locateSession(sessionID: UUID) async throws -> HistoryDirectSessionLookup {
         try await locateSession(sessionID: sessionID, requestBudget: .standalone())
     }
 
-    func locateSession(
+    package func locateSession(
         sessionID: UUID,
         requestBudget: HistoryRequestBudget
     ) async throws -> HistoryDirectSessionLookup {
@@ -948,7 +989,7 @@ actor HistorySessionScanner: HistorySessionScanning {
 
     // MARK: - Transcript Loading
 
-    func loadTranscriptForSearch(
+    package func loadTranscriptForSearch(
         sessionID: UUID,
         workspaceDir: URL
     ) async throws -> AgentTranscript {
@@ -959,7 +1000,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         )
     }
 
-    func loadTranscriptForSearch(
+    package func loadTranscriptForSearch(
         sessionID: UUID,
         workspaceDir: URL,
         requestBudget: HistoryRequestBudget
@@ -971,7 +1012,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         ).transcript
     }
 
-    func loadTranscriptForSearch(
+    package func loadTranscriptForSearch(
         sessionID: UUID,
         workspaceDir: URL,
         requestBudget: HistoryRequestBudget,
@@ -983,7 +1024,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         ).transcript
     }
 
-    func loadSessionForHistory(
+    package func loadSessionForHistory(
         sessionID: UUID,
         workspaceDir: URL
     ) async throws -> HistoryLoadedSession {
@@ -994,7 +1035,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         )
     }
 
-    func loadSessionForHistory(
+    package func loadSessionForHistory(
         sessionID: UUID,
         workspaceDir: URL,
         requestBudget: HistoryRequestBudget
@@ -1005,7 +1046,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         )
     }
 
-    func loadSessionForHistory(
+    package func loadSessionForHistory(
         sessionID: UUID, workspaceDir: URL, requestBudget: HistoryRequestBudget,
         workspaceLocation location: HistoryWorkspaceLocation?
     ) async throws -> HistoryLoadedSession {
@@ -1152,7 +1193,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         }
     }
 
-    func transcriptDerivedFieldsAreStale(
+    package func transcriptDerivedFieldsAreStale(
         for record: AgentSessionMetadataRecord,
         sessionID: UUID,
         workspaceDir: URL
@@ -1165,7 +1206,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         )) ?? true
     }
 
-    func transcriptDerivedFieldsAreStale(
+    package func transcriptDerivedFieldsAreStale(
         for record: AgentSessionMetadataRecord,
         sessionID: UUID,
         workspaceDir: URL,
@@ -1177,7 +1218,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         )
     }
 
-    func transcriptDerivedFieldsAreStale(
+    package func transcriptDerivedFieldsAreStale(
         for record: AgentSessionMetadataRecord,
         sessionID: UUID, workspaceDir: URL, requestBudget: HistoryRequestBudget,
         workspaceLocation location: HistoryWorkspaceLocation?
@@ -1571,7 +1612,7 @@ actor HistorySessionScanner: HistorySessionScanning {
         )
     }
 
-    func rememberIndexScan(
+    package func rememberIndexScan(
         _ cacheKey: String,
         indexSignature: FileSignature,
         workspaceSignature: FileSignature?,

@@ -6,7 +6,7 @@ import Foundation
 /// are never decoded. A bounded head read identifies them cheaply so they do not consume the
 /// inventory's index-count/byte budgets or trigger `workspace.json` identity reads, and they are
 /// cached without records at zero estimated bytes.
-extension HistorySessionScanner {
+package extension HistorySessionScanner {
     /// Upper bound for the cheap stale-schema check. The writer emits `schemaVersion` first,
     /// so a few KB answers the question without reading or charging the full index.
     static let schemaVersionHeadSniffBytes = 4096

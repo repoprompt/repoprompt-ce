@@ -241,7 +241,7 @@
         "behavior": "source_declares_typed_error_reply",
         "error_type": "HistoryToolReply.error(HistoryErrorReply)",
         "source_evidence": {
-          "path": "Sources/RepoPrompt/Features/AgentMode/History/HistoryMCPToolService.swift",
+          "path": "Sources/RepoPromptAgentRuntime/History/HistoryMCPToolService.swift",
           "marker": "Missing or empty required parameter 'op'",
           "type_marker": ".error(HistoryErrorReply("
         }

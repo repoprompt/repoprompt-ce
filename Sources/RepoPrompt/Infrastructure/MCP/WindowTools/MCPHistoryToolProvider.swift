@@ -1,6 +1,22 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+
+private extension HistoryToolArgumentValue {
+    init(mcpScalar: Value) {
+        switch mcpScalar {
+        case let .bool(value):
+            self = .bool(value)
+        case let .int(value):
+            self = .int(value)
+        case let .string(value):
+            self = .string(value)
+        default:
+            self = .invalid
+        }
+    }
+}
 
 /// App physical backend for the shared domain-owned `history` provider.
 @MainActor
@@ -30,7 +46,11 @@ final class MCPHistoryToolProvider {
     }
 
     func execute(args: [String: Value]) async throws -> Value {
-        let reply = try await HistoryMCPToolService.execute(args: args, scanner: scanner)
+        var historyArgs = args.mapValues(HistoryToolArgumentValue.init(mcpScalar:))
+        if args["op"]?.stringValue == "get_session", let roles = args["roles"]?.arrayValue {
+            historyArgs["roles"] = .strings(roles.compactMap(\.stringValue))
+        }
+        let reply = try await HistoryMCPToolService.execute(args: historyArgs, scanner: scanner)
         return try Self.encode(reply)
     }
 
