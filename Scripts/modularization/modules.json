@@ -390,6 +390,12 @@
       "source_root": "Tests/RepoPromptTestSupport",
       "allowed_dependencies": []
     },
+    "RepoPromptSentryTests": {
+      "source_root": "Tests/RepoPromptSentryTests",
+      "allowed_dependencies": [
+        "RepoPromptApp"
+      ]
+    },
     "RepoPromptTests": {
       "source_root": "Tests/RepoPromptTests",
       "allowed_dependencies": [

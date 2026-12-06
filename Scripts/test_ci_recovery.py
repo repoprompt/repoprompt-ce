@@ -118,6 +118,28 @@ class PlannerTests(unittest.TestCase):
         for bad in ('Cancelled by user', 'Canceling since a higher priority waiting request for ci-tests-main-2 exists'):
             self.assertEqual(recovery.plan(source(), jobs, {**texts, 21: bad}, [], jobs).action, 'none')
 
+    def test_parallel_sentry_and_shard_evictions_retry_only_failed_jobs(self):
+        texts = {
+            20: 'Canceling since a higher priority waiting request for ci-tests-main-1 exists',
+            30: 'Canceling since a higher priority waiting request for ci-sentry-main exists',
+        }
+        for name in ('integration-products', 'integration-products / Sentry Build and Privacy'):
+            with self.subTest(sentry_job=name):
+                jobs = [job(recovery.ROOT, 10),
+                        job('Test Root Shard (No Build) (1)', 20, 'cancelled', assigned=False),
+                        job(name, 30, 'cancelled', assigned=False), aggregate()]
+                decision = recovery.plan(source(), jobs, texts, [], jobs)
+                self.assertEqual((decision.action, decision.job_id), ('retry_failed', None))
+
+                for bad in ('', texts[20], 'Cancelled by user', STARTUP):
+                    with self.subTest(sentry_annotation=bad):
+                        self.assertEqual(recovery.plan(source(), jobs, {**texts, 30: bad}, [], jobs).action, 'none')
+
+                evicted_root = job(recovery.ROOT, 10, 'cancelled', assigned=False)
+                root_text = 'Canceling since a higher priority waiting request for ci-build-main exists'
+                self.assertEqual(recovery.plan(source(), [evicted_root, *jobs[1:]],
+                                               {**texts, 10: root_text}, [], jobs).action, 'none')
+
     def test_startup_failure_retries_failed_jobs_and_retains_successes(self):
         jobs = [job(recovery.ROOT, 10, 'cancelled', assigned=False), aggregate()]
         self.assertEqual(recovery.plan(source(), jobs, {10: STARTUP}, [], jobs).action, 'retry_failed')
