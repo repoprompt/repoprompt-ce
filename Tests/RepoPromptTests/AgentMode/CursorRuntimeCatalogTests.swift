@@ -1,6 +1,7 @@
 import AppKit
 import RepoPromptACPProviders
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp

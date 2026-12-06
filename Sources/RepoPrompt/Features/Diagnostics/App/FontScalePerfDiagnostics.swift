@@ -1,5 +1,6 @@
 #if DEBUG
     import Foundation
+    import RepoPromptDesignSystem
 
     /// Debug-only, opt-in instrumentation for app-wide font scaling hot paths.
     ///
@@ -19,6 +20,22 @@
         private static var baselineTimestampMS = timestampMS()
         private static var recentMetricLines: [String] = []
         private static var counters: [String: Int] = [:]
+
+        static func installDesignSystemHook() {
+            FontScalePerfDiagnosticsHook.install(
+                FontScalePerfDiagnosticsHook.Sink(
+                    increment: { key, amount in
+                        increment(key, by: amount)
+                    },
+                    recordHelper: { name, preset in
+                        recordHelper(name, preset: preset)
+                    },
+                    event: { name, fields in
+                        event(name, fields: fields)
+                    }
+                )
+            )
+        }
 
         static var isEnabled: Bool {
             bufferLock.lock()

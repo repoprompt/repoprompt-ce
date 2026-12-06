@@ -44,6 +44,8 @@ required_dirs=(
   "Sources/RepoPromptWorkspaceCore"
   "Sources/RepoPromptDomainRuntime"
   "Sources/RepoPromptWorkspaceContext"
+  "Sources/RepoPromptDesignSystem"
+  "Tests/RepoPromptDesignSystemTests"
   "Tests/RepoPromptWorkspaceContextTests"
   "Tests/RepoPromptWorkspaceContextTestSupport"
   "Tests/RepoPromptTests"
@@ -366,6 +368,33 @@ if code_map_core_tests.get("path") != "Tests/RepoPromptCodeMapCoreTests":
     errors.append("RepoPromptCodeMapCoreTests target path drifted")
 if core_test_dependencies != ["RepoPromptCodeMapCore"]:
     errors.append("RepoPromptCodeMapCoreTests must depend only on RepoPromptCodeMapCore")
+
+code_map_library_products = [
+    product
+    for product in package.get("products", [])
+    if product.get("name") == "RepoPromptCodeMap"
+]
+if len(code_map_library_products) != 1:
+    errors.append("Package.swift must expose the standalone RepoPromptCodeMap library product")
+else:
+    code_map_product = code_map_library_products[0]
+    if "library" not in code_map_product.get("type", {}):
+        errors.append("RepoPromptCodeMap product must be a library product")
+    if code_map_product.get("targets") != ["RepoPromptCodeMapCore"]:
+        errors.append("RepoPromptCodeMap library product must expose only RepoPromptCodeMapCore")
+
+code_map_public_api_tests = targets.get("RepoPromptCodeMapPublicAPITests", {})
+public_api_test_dependencies = [
+    dependency["byName"][0]
+    for dependency in code_map_public_api_tests.get("dependencies", [])
+    if dependency.get("byName")
+]
+if code_map_public_api_tests.get("type") != "test":
+    errors.append("RepoPromptCodeMapPublicAPITests must be a test target")
+if code_map_public_api_tests.get("path") != "Tests/RepoPromptCodeMapPublicAPITests":
+    errors.append("RepoPromptCodeMapPublicAPITests target path drifted")
+if public_api_test_dependencies != ["RepoPromptCodeMapCore"] or len(code_map_public_api_tests.get("dependencies", [])) != 1:
+    errors.append("RepoPromptCodeMapPublicAPITests must depend only on RepoPromptCodeMapCore")
 
 core_syntax_source = Path("Sources/RepoPromptCodeMapCore/CodeMapSyntaxEngine.swift").read_text()
 required_core_imports = {
@@ -875,6 +904,7 @@ allowed_tracked_docs=(
   "docs/migrations/build-modularization/m6-workspace-move-manifest.tsv"
   "docs/migrations/build-modularization/ratchets.json"
   "docs/migrations/build-modularization/build-ratchets.json"
+  "docs/migrations/build-modularization/phase4-4a4-subsystem-simplification-audit.md"
   "docs/open-source-readiness.md"
   "docs/plans/agent-mode-reprompter-2026-10-20.md"
   "docs/plans/openai-decisions-contract-2026-10-07.md"
@@ -940,6 +970,7 @@ fi
 # Extracted logic targets are app-free. Process additionally cannot read ambient
 # process-wide defaults; an app adapter must supply such configuration.
 if ! python3 Scripts/swift_imports.py --forbid-ui \
+  Sources/RepoPromptCodeMapCore Tests/RepoPromptCodeMapPublicAPITests \
   Sources/RepoPromptFoundation Sources/RepoPromptInstrumentation \
   Sources/RepoPromptProcess Sources/RepoPromptRegexCore \
   Sources/RepoPromptFileSystem Sources/RepoPromptVCS \
@@ -948,6 +979,11 @@ if ! python3 Scripts/swift_imports.py --forbid-ui \
   Sources/RepoPromptClaudeProvider Sources/RepoPromptCodexProvider \
   Sources/RepoPromptACPProviders Sources/RepoPromptHTTPProviders; then
   fail "UI framework import in app-free target"
+fi
+if [[ -d Tests/RepoPromptCodeMapPublicAPITests ]]; then
+  print_matches \
+    "RepoPromptCodeMapPublicAPITests must consume only the public facade (no @testable import)" \
+    grep -R -n -E '@testable[[:space:]]+import' Tests/RepoPromptCodeMapPublicAPITests --include='*.swift'
 fi
 if [[ -d Sources/RepoPromptProcess ]]; then
   print_matches "ambient Bundle.main or UserDefaults.standard in RepoPromptProcess" \
@@ -975,6 +1011,13 @@ if [[ -n "$runtime_type_name_hits" ]]; then
   fail "module-dependent runtime type-name API in first-party Sources"
   printf '%s\n' "$runtime_type_name_hits" >&2
 fi
+
+# RepoPromptDesignSystem owns reusable SwiftUI/AppKit primitives, typography, markdown,
+# tooltips, and composer components with zero dependency on RepoPromptApp.
+print_matches \
+  "RepoPromptDesignSystem imports RepoPromptApp" \
+  grep -R -n -E '^(@testable[[:space:]]+)?import[[:space:]]+RepoPromptApp([[:space:]]|$)' \
+    Sources/RepoPromptDesignSystem Tests/RepoPromptDesignSystemTests --include='*.swift'
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'Source layout guardrails failed (%s issue%s).\n' "$failures" "$([[ "$failures" == 1 ]] && printf '' || printf 's')" >&2
