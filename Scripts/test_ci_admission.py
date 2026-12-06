@@ -161,6 +161,36 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(lines['range'], f'{self.base}..{self.head}')
         return json.loads(lines['context'])
 
+    def test_code_renamed_into_docs_requires_full_ci(self):
+        source = 'Sources/Example.swift'
+        destination = 'docs/Example source.md'
+        (self.root / source).parent.mkdir()
+        (self.root / source).write_text('let example = 1\n')
+        admission.git(self.root, 'config', 'diff.renames', 'true')
+        admission.git(self.root, 'add', source)
+        admission.git(self.root, 'commit', '-qm', 'add source')
+        base = admission.git(self.root, 'rev-parse', 'HEAD')
+
+        (self.root / destination).parent.mkdir()
+        admission.git(self.root, 'mv', source, destination)
+        admission.git(self.root, 'commit', '-qm', 'move source into docs')
+        topic = admission.git(self.root, 'rev-parse', 'HEAD')
+        synthetic = admission.git(self.root, 'commit-tree', 'HEAD^{tree}', '-p', base, '-p', topic,
+                                  '-m', 'GitHub merge preview')
+        admission.git(self.root, 'checkout', '--detach', synthetic)
+        event = {'pull_request': {'base': {'ref': 'main', 'sha': base}, 'head': {'sha': topic}}}
+        self.event_path.write_text(json.dumps(event))
+        output = self.root / 'outputs'
+
+        result = self.command('prepare', event_path=self.event_path, event_name='pull_request',
+                              sha=synthetic, ref='refs/pull/9/merge', output=output)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(outputs['range'], f'{base}..{synthetic}')
+        self.assertEqual(outputs['docs_only'], 'false')
+        self.assertEqual(json.loads(outputs['context'])['fast_path'], 'none')
+
     def test_native_stack_preview_admits_exact_parents_and_full_trunk_range(self):
         lower_layer = self.head
         (self.root / 'upper').write_text('upper layer')

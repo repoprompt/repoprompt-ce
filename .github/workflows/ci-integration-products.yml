@@ -58,6 +58,8 @@ jobs:
           path: |
             .build/checkouts
             .build/repositories
+            Packages/RepoPromptAgentProviders/.build/checkouts
+            Packages/RepoPromptAgentProviders/.build/repositories
           key: support-repositories-v1-${{ steps.support-toolchain.outputs.key }}
 
       # Never restore compiled products/gate metadata here: this lane must build

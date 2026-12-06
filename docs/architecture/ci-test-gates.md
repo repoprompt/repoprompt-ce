@@ -10,8 +10,8 @@ Universal release packaging and older-runtime artifact smoke instead qualify the
 exact artifacts in Tip, stable, and explicit manual Release Candidate workflows.
 The exact required check **Style** runs last
 on Linux. It depends on the candidate declaration, shared job, all shards,
-Secret Scan, and Sentry/privacy; every prerequisite must succeed
-(failed, skipped, or cancelled is not success).
+Secret Scan, and Sentry/privacy. Code changes require every prerequisite to
+succeed. The verified docs-only path can skip the macOS jobs.
 The final gate prints those prerequisite results in its job summary so an
 upstream test or infrastructure failure is not mistaken for a formatting error.
 All former style/static/provider/import/index gates remain blocking. Compiler

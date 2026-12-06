@@ -407,6 +407,13 @@ class CatalogTests(unittest.TestCase):
         self.assertIn('support-repositories-v1-', products)
         self.assertIn("if: github.event_name != 'workflow_dispatch'", products)
         self.assertNotIn("github.event_name == 'workflow_call'", products)
+        verify_sentry = products.split('id: verify-immutable-candidate', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", verify_sentry)
+        self.assertIn('ci_admission.py verify', verify_sentry)
+        style_script = (SCRIPT_DIR / 'swift_style.sh').read_text()
+        swiftlint_config = (SCRIPT_DIR.parent / '.swiftlint.yml').read_text()
+        self.assertIn('Tests/RepoPromptSentryTests', style_script)
+        self.assertIn('Tests/RepoPromptSentryTests', swiftlint_config)
         self.assertNotIn('release artifact', products)
         self.assertNotIn('macos-compatibility.yml', products)
         self.assertNotIn('continue-on-error', products)

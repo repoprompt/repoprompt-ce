@@ -166,9 +166,10 @@ jobs:
           path: |
             .build/checkouts
             .build/repositories
-            Packages/RepoPromptAgentProviders/.build
+            Packages/RepoPromptAgentProviders/.build/checkouts
+            Packages/RepoPromptAgentProviders/.build/repositories
           # Resolve a fresh root workspace so SwiftPM discovers the artifacts
-          # available on this runner. Keep dependency mirrors and provider output.
+          # available on this runner. Reuse git mirrors and checkouts for both packages.
           key: support-repositories-v1-${{ steps.support-toolchain.outputs.key }}
 
       - name: Invalidate cached admission evidence before any build or selftest
@@ -346,7 +347,8 @@ jobs:
           path: |
             .build/checkouts
             .build/repositories
-            Packages/RepoPromptAgentProviders/.build
+            Packages/RepoPromptAgentProviders/.build/checkouts
+            Packages/RepoPromptAgentProviders/.build/repositories
           key: ${{ steps.rootbundles-cache.outputs.cache-primary-key }}
 
       - name: Broadcast failed steps and recovery

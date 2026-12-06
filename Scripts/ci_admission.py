@@ -53,6 +53,15 @@ def git(root: Path, *args: str) -> str:
     return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
 
 
+def changed_paths(root: Path, base: str, head: str) -> list[str]:
+    # Keep both endpoints of renames and preserve path bytes without Git's quoting.
+    paths = subprocess.check_output(
+        ['git', 'diff', '--no-renames', '--name-only', '-z', f'{base}..{head}', '--'],
+        cwd=root,
+    )
+    return [os.fsdecode(path) for path in paths.split(b'\0') if path]
+
+
 def pull_request_base(pull: dict, ref: str) -> str:
     if not re.fullmatch(r'refs/pull/[0-9]+/merge', ref):
         raise ValueError('PR admission requires a synthetic merge ref')
@@ -267,11 +276,9 @@ def main() -> int:
                 # Fail on incomplete history or an unrelated base instead of scanning a different range.
                 subprocess.run(['git', 'merge-base', '--is-ancestor', context['base'], context['head']],
                                cwd=args.root, check=True)
-            changed_paths = [
-                line for line in git(args.root, 'diff', '--name-only', f"{context['base']}..{context['head']}").splitlines()
-                if line
-            ]
-            docs_only = is_docs_only_change(args.event_name, changed_paths)
+            docs_only = is_docs_only_change(
+                args.event_name, changed_paths(args.root, context['base'], context['head'])
+            )
             if docs_only:
                 context = candidate(args.event_name, event, args.sha, args.ref, args.run_id,
                                     args.attempt, context['tree'], fast_path='docs-only')
