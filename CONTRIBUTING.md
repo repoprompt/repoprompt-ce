@@ -56,3 +56,11 @@ make xcode-validate
 
 Do not change release metadata, signing identities, bundle IDs, Sparkle keys, or
 release channels unless a maintainer has explicitly requested it.
+
+### Modularization PR Review Checklist
+
+Before requesting review on any PR that adds or modifies Swift code, verify:
+
+- [ ] Place reusable non-UI logic in its owning app-free SPM module. Use the App target for app-specific product flow, platform integration, and composition.
+- [ ] Put app-free unit tests in the owning module's `*Tests` target. Use `Tests/RepoPromptTests` for coverage that exercises App behavior.
+- [ ] Check that the change adds zero new wrong-way edges and zero new compatibility bridges.

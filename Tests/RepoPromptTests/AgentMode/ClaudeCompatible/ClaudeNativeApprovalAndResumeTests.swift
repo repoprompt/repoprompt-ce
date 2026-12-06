@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -671,7 +672,7 @@ final class ClaudeNativeApprovalAndResumeTests: XCTestCase {
         controller: ClaudeNativeProcessSessionController,
         replacement: ClaudeNativeProcessSessionController? = nil,
         workspacePath: @escaping (AgentTabSession) throws -> String? = { _ in nil }
-    ) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeAgentModeCoordinator.NativeSessionIntent) {
+    ) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeNativeSessionIntent) {
         var creations = 0
         let coordinator = ClaudeAgentModeCoordinator(
             windowID: 1,
@@ -2576,7 +2577,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     func testSupersededProviderAdoptionDetachesTerminalAdapterAndJoinsBeforeRestart() async throws {
         for action in ["restart", "replacement", "stop"] {
             let runID = UUID(), tabID = UUID()
-            let settings = ClaudeAgentModeCoordinator.ControllerLaunchSettings(
+            let settings = ClaudeControllerLaunchSettings(
                 runtimeVariant: .standard, workspacePath: nil, permissionMode: nil,
                 allowNativeBashTool: nil, mcpStrictMode: nil
             )
@@ -3039,7 +3040,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
     private func assertCapturedOverflowRecovery(keyed: Bool) async throws {
         let runID = UUID(), tabID = UUID()
         let conversation = "application-proof-session"
-        let settings = ClaudeAgentModeCoordinator.ControllerLaunchSettings(
+        let settings = ClaudeControllerLaunchSettings(
             runtimeVariant: .standard, workspacePath: nil, permissionMode: nil,
             allowNativeBashTool: nil, mcpStrictMode: nil
         )
@@ -3832,7 +3833,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
                 // committed read route survives returning the controller to the idle listener.
                 let initial = live.beginRunAttempt(source: "Claude scheduled process connection")
                 let (connection, originalPolicy) = try await connect(runID)
-                try XCTUnwrap(originalListener).routingCleanup = .registered([originalPolicy])
+                try XCTUnwrap(originalListener).routingCleanup = AgentSessionRuntimeHost.RunRoutingCleanup.registered([originalPolicy])
                 XCTAssertTrue(live.endRunAttempt(ifCurrent: initial, source: "Claude process now idle"))
                 var epochs: [AgentRunTurnEpoch] = []
                 for index in 0 ..< 2 {
@@ -3914,7 +3915,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             )
             let original = try XCTUnwrap(installed)
             receipts.append(original)
-            f.listener.routingCleanup = .registered([original])
+            f.listener.routingCleanup = AgentSessionRuntimeHost.RunRoutingCleanup.registered([original])
             try await feed(assistant("original provider turn"), f.controller)
             await until("registered provider turn adopts") { f.session.runState == .running }
             XCTAssertNil(route.runRouteBindings.connectionID(forRunID: runID), "Adopting a provider turn does not turn pending policy into a connection")
@@ -3926,7 +3927,7 @@ final class ClaudeNativeProviderTurnLifecycleTests: XCTestCase {
             )
             let successor = try XCTUnwrap(replaced)
             receipts.append(successor)
-            f.listener.routingCleanup = .registered([successor])
+            f.listener.routingCleanup = AgentSessionRuntimeHost.RunRoutingCleanup.registered([successor])
             // Model the existing synchronous controller-detach boundary. Teardown already captured
             // the original terminal resources, so it must not consult the listener again after this.
             f.session.claudeController = nil

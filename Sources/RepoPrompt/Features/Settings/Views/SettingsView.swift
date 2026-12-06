@@ -295,7 +295,6 @@ struct SettingsView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .licenseUpdates:
             LicenseUpdatesSettingsView(
-                windowState: windowState,
                 closeAction: closeAction
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -321,15 +320,22 @@ struct SettingsView: View {
             AdvancedSettingsView(
                 fileManager: fileManager,
                 promptViewModel: promptViewModel,
-                windowState: windowState
+                windowID: windowState.windowID
             )
             .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .telemetry:
             TelemetrySettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .remote:
-            RemoteSettingsView(gateway: WindowStatesManager.shared.remoteGatewayController)
+            if let runtimeHost = SettingsProviderRuntimeAccess.current {
+                RemoteSettingsView(
+                    gateway: runtimeHost.remoteGatewayController,
+                    onAppearConfigure: {
+                        runtimeHost.configureRemoteGateway()
+                    }
+                )
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+            }
         case .notifications:
             NotificationSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -374,7 +380,6 @@ struct SettingsView: View {
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
                 .environmentObject(windowState.workspaceManager)
-                .environmentObject(WindowStatesManager.shared)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
             if let activeWorkspace = windowState.workspaceManager.activeWorkspace {

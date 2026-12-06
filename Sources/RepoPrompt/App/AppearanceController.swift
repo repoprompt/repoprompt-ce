@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import RepoPromptSettingsCore
+import RepoPromptSettingsUI
 
 @MainActor
 final class AppearanceController: ObservableObject {

@@ -6,6 +6,7 @@
 //
 
 import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct PromptSettingsView: View {

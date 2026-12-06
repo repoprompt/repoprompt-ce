@@ -2,10 +2,38 @@ import Foundation
 import MCP
 import OSLog
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+
+extension ClaudeControllerLaunchPolicy {
+    @MainActor
+    static func resolve(
+        permissionMode: String?,
+        profile: AgentProviderPermissionProfile,
+        defaults: UserDefaults,
+        securePermissions: AgentPermissionSecureStore?
+    ) -> ClaudeControllerLaunchPolicy {
+        resolve(
+            permissionMode: permissionMode,
+            isSafeDefaults: profile == .mcpSafeDefaults,
+            bashToolEnabled: {
+                ClaudeAgentToolPreferences.bashToolEnabled(
+                    defaults: defaults,
+                    secureStore: securePermissions
+                )
+            },
+            mcpStrictModeEnabled: {
+                ClaudeAgentToolPreferences.mcpStrictModeEnabled(
+                    defaults: defaults,
+                    secureStore: securePermissions
+                )
+            }
+        )
+    }
+}
 
 @MainActor
 extension ClaudeAgentModeCoordinator {
@@ -14,7 +42,7 @@ extension ClaudeAgentModeCoordinator {
     struct OverflowInputEvidence {
         let inputID: UUID
         let writer: AgentSessionRuntimeStore.WriterReceipt
-        let intent: NativeSessionIntent
+        let intent: ClaudeNativeSessionIntent
         let installation: UUID
         let controllerID: ObjectIdentifier
         let conversation: String
@@ -42,7 +70,7 @@ extension ClaudeAgentModeCoordinator {
         session: AgentTabSession,
         text: String,
         attachments _: [AgentFileAttachment],
-        intent: NativeSessionIntent,
+        intent: ClaudeNativeSessionIntent,
         allowsCatalogRouteControllerRecovery: Bool,
         autoEffortSelection: AutoEffortTurnSelection? = nil,
         providerControlCommand: AgentProviderControlCommand? = nil,
@@ -54,7 +82,7 @@ extension ClaudeAgentModeCoordinator {
         inputResourcesAreCurrent callerResourcesAreCurrent: @escaping @MainActor () -> Bool = { true },
         validateInputResources: (@MainActor () async -> Bool)? = nil,
         overflowEvidence: (writer: AgentSessionRuntimeStore.WriterReceipt, accept: (OverflowInputEvidence) -> Void)? = nil
-    ) async -> NativeSendOutcome {
+    ) async -> ClaudeNativeSendOutcome {
         let inputResourcesAreCurrent = {
             callerResourcesAreCurrent() && providerLaunchInput?.isCurrent(for: session) != false
         }
@@ -90,7 +118,7 @@ extension ClaudeAgentModeCoordinator {
         func controlCommandRefusal(
             _ command: AgentProviderControlCommand,
             controller: any NativeAgentRuntimeControlling
-        ) async -> NativeSendOutcome? {
+        ) async -> ClaudeNativeSendOutcome? {
             // The only suspension comes first; every identity fact is then checked synchronously, so
             // nothing can rebind between this answer and the caller's next step.
             let turnInFlight = await controller.hasTurnInFlight
@@ -131,10 +159,10 @@ extension ClaudeAgentModeCoordinator {
         /// are indistinguishable in the UI, which cost a full diagnostic cycle. The bracketed code
         /// names the branch; it carries no identifiers or user content.
         func routeVerificationFailure(_ code: String) -> String {
-            "\(session.selectedAgent.displayName) could not verify the exact RepoPrompt MCP route required for active oversight. No provider message was sent. Retry the run. \(Self.routeVerificationFailureMarkerPrefix)\(code)]"
+            "\(session.selectedAgent.displayName) could not verify the exact RepoPrompt MCP route required for active oversight. No provider message was sent. Retry the run. \(ClaudeCoordinatorPolicy.routeVerificationFailureMarkerPrefix)\(code)]"
         }
 
-        @MainActor func prepareClearTurn(_ controller: any NativeAgentRuntimeControlling) async -> NativeSendOutcome? {
+        @MainActor func prepareClearTurn(_ controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome? {
             if let providerControlCommand,
                let refusal = await controlCommandRefusal(providerControlCommand, controller: controller)
             {
@@ -191,7 +219,7 @@ extension ClaudeAgentModeCoordinator {
             return true
         }
 
-        @MainActor func acceptSentTurn(_ turnID: UUID, controller: any NativeAgentRuntimeControlling) async -> NativeSendOutcome {
+        @MainActor func acceptSentTurn(_ turnID: UUID, controller: any NativeAgentRuntimeControlling) async -> ClaudeNativeSendOutcome {
             guard intentIsCurrent(intent, for: session),
                   sessionOwnsClaudeController(controller, for: session)
             else {
@@ -734,7 +762,7 @@ extension ClaudeAgentModeCoordinator {
                 defer { inputInbox?.endInputHandoff() }
                 inputAttemptChanged?(true)
                 let previousVouch = session.contextCountVouchRevision
-                let priorLoad = overflowEvidence == nil ? nil : AgentModeViewModel.observationContextLoad(for: session)
+                let priorLoad = overflowEvidence == nil ? nil : hostCapabilities.observationContextLoad(session)
                 let priorConversation = session.providerSessionID
                 let priorModel = session.selectedModelRaw
                 let priorBoundary = session.claudeCompactBoundaryID
@@ -805,7 +833,7 @@ extension ClaudeAgentModeCoordinator {
                       sessionOwnsClaudeController(controller, for: session)
                 else { return .superseded }
                 return recordSendFailure(
-                    Self.inputNotSentMessage,
+                    ClaudeCoordinatorPolicy.inputNotSentMessage,
                     session: session,
                     intent: intent
                 )
@@ -877,19 +905,11 @@ extension ClaudeAgentModeCoordinator {
         return true
     }
 
-    /// Prefix of the bracketed code every route-verification refusal ends with. Each such refusal
-    /// happens before `sendUserMessage`, so nothing reached the provider.
-    nonisolated static let routeVerificationFailureMarkerPrefix = "[route:"
-
-    nonisolated static func isRouteVerificationFailure(_ message: String) -> Bool {
-        message.contains(routeVerificationFailureMarkerPrefix)
-    }
-
     private func recordSendFailure(
         _ message: String,
         session: AgentTabSession,
-        intent: NativeSessionIntent
-    ) -> NativeSendOutcome {
+        intent: ClaudeNativeSessionIntent
+    ) -> ClaudeNativeSendOutcome {
         guard intentIsCurrent(intent, for: session) else { return .superseded }
         if session.items.last?.kind != .error || session.items.last?.text != message {
             session.appendItem(
@@ -1035,73 +1055,25 @@ extension ClaudeAgentModeCoordinator {
         captureProviderSessionID: Bool = true
     ) -> Task<NativeAgentRuntimeSessionRef, Never>? {
         guard let oldController else { return nil }
-        guard pendingResumeTransferTasksByTabID[session.tabID] == nil else {
-            let task = Task { @MainActor [self, session] in
-                await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
-            }
-            retiredResumeTransferTasksByTabID[session.tabID, default: []].append(task)
-            return task
-        }
-        let generation = UUID()
-        pendingResumeTransferGenerationByTabID[session.tabID] = generation
-        pendingResumeTransferEpochByTabID[session.tabID] = captureProviderSessionID ? oldController.contextEpoch : nil
-        let task = Task { @MainActor [self, session] in
+        return lifecycleState.beginResumeTransfer(
+            for: session.tabID,
+            contextEpoch: oldController.contextEpoch,
+            captureProviderSessionID: captureProviderSessionID
+        ) { [self, session] in
             await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
         }
-        pendingResumeTransferTasksByTabID[session.tabID] = task
-        return task
     }
 
     func awaitPendingClaudeResumeTransferIfNeeded(
         for session: AgentTabSession
     ) async {
-        let retiredTasks = retiredResumeTransferTasksByTabID.removeValue(forKey: session.tabID) ?? []
-        for task in retiredTasks {
-            _ = await task.value
+        await lifecycleState.awaitPendingResumeTransfer(for: session) { [hostCapabilities] in
+            hostCapabilities.scheduleSave(session)
         }
-
-        guard let task = pendingResumeTransferTasksByTabID[session.tabID],
-              let generation = pendingResumeTransferGenerationByTabID[session.tabID]
-        else {
-            return
-        }
-        let sessionRef = await task.value
-        guard pendingResumeTransferGenerationByTabID[session.tabID] == generation else {
-            // Invalidated mid-await (moved to retired by a provider identity
-            // reset or context clear); drain the retired latch so
-            // hasPendingResumeTransfer cannot wedge.
-            retiredResumeTransferTasksByTabID.removeValue(forKey: session.tabID)
-            return
-        }
-        let contextEpoch = pendingResumeTransferEpochByTabID.removeValue(forKey: session.tabID)
-        pendingResumeTransferTasksByTabID.removeValue(forKey: session.tabID)
-        pendingResumeTransferGenerationByTabID.removeValue(forKey: session.tabID)
-        // A transfer that outlives its provider context (forced switch whose
-        // stop outlasted the managed-stop deadline, same-family switch such as
-        // Claude → Claude-compatible, or a switch-back) must not write a Claude
-        // session reference — or a destination-stamped cleanup handle — onto
-        // the new provider context. The latch is already cleared above, so this
-        // cannot wedge hasPendingResumeTransfer.
-        guard session.selectedAgent.usesClaudeNativeRuntime,
-              let contextEpoch,
-              contextEpoch == claudeRuntimeEpochByTabID[session.tabID]
-        else {
-            retiredResumeTransferTasksByTabID.removeValue(forKey: session.tabID)
-            return
-        }
-        updateProviderSessionIDIfNeeded(
-            sessionRef.sessionID,
-            for: session
-        )
     }
 
     func currentClaudeRuntimeEpoch(for session: AgentTabSession) -> UUID {
-        if let epoch = claudeRuntimeEpochByTabID[session.tabID] {
-            return epoch
-        }
-        let epoch = UUID()
-        claudeRuntimeEpochByTabID[session.tabID] = epoch
-        return epoch
+        lifecycleState.currentClaudeRuntimeEpoch(for: session.tabID)
     }
 
     /// Rotates the session's Claude runtime context epoch. Resume transfers
@@ -1109,7 +1081,7 @@ extension ClaudeAgentModeCoordinator {
     /// late detached-controller teardown cannot stamp its old session reference
     /// onto the new provider context. In-memory only; never persisted.
     func rotateClaudeRuntimeEpoch(for session: AgentTabSession) {
-        claudeRuntimeEpochByTabID[session.tabID] = UUID()
+        lifecycleState.rotateClaudeRuntimeEpoch(for: session.tabID)
     }
 
     #if DEBUG
@@ -1130,19 +1102,13 @@ extension ClaudeAgentModeCoordinator {
     func hasPendingResumeTransfer(
         for session: AgentTabSession
     ) -> Bool {
-        pendingResumeTransferTasksByTabID[session.tabID] != nil
-            || retiredResumeTransferTasksByTabID[session.tabID]?.isEmpty == false
+        lifecycleState.hasPendingResumeTransfer(for: session.tabID)
     }
 
     func invalidatePendingClaudeResumeTransfer(
         for session: AgentTabSession
     ) {
-        if let task = pendingResumeTransferTasksByTabID[session.tabID] {
-            retiredResumeTransferTasksByTabID[session.tabID, default: []].append(task)
-        }
-        pendingResumeTransferTasksByTabID.removeValue(forKey: session.tabID)
-        pendingResumeTransferGenerationByTabID.removeValue(forKey: session.tabID)
-        pendingResumeTransferEpochByTabID.removeValue(forKey: session.tabID)
+        lifecycleState.invalidatePendingResumeTransfer(for: session.tabID)
     }
 
     /// Async cleanup for a synchronously detached controller after cancel.
@@ -1421,11 +1387,10 @@ extension ClaudeAgentModeCoordinator {
     }
 
     func effectiveClaudeModel(selectedModelRaw: String) -> String? {
-        let selectedRaw = selectedModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !selectedRaw.isEmpty, selectedRaw != AgentModel.defaultModel.rawValue else {
-            return nil
-        }
-        return selectedRaw
+        ClaudeCoordinatorPolicy.effectiveClaudeModel(
+            selectedModelRaw: selectedModelRaw,
+            defaultModelRaw: AgentModel.defaultModel.rawValue
+        )
     }
 
     func currentClaudeEffortLevel(for session: AgentTabSession) -> ClaudeCodeEffortLevel {
@@ -1482,17 +1447,16 @@ extension ClaudeAgentModeCoordinator {
         isMCPOriginated: Bool,
         stored: ClaudeCodeEffortLevel
     ) -> ClaudeCodeEffortLevel {
-        validatedMCPPinnedEffort(
-            modelRaw: modelRaw,
-            agentKind: agentKind,
+        ClaudeCoordinatorPolicy.resolvedMCPPinnedEffort(
             pinnedEffortRaw: pinnedEffortRaw,
-            isMCPOriginated: isMCPOriginated
-        ) ?? validatedMCPPinnedEffort(
-            modelRaw: modelRaw,
-            agentKind: agentKind,
-            pinnedEffortRaw: ClaudeModelSpecifier(raw: modelRaw).explicitEffortLevel?.rawValue,
-            isMCPOriginated: true
-        ) ?? stored
+            explicitModelEffortRaw: ClaudeModelSpecifier(raw: modelRaw).explicitEffortLevel?.rawValue,
+            isMCPOriginated: isMCPOriginated,
+            supportedEfforts: AgentModelCatalog.supportedClaudeEfforts(
+                forSelectedModelRaw: modelRaw,
+                agentKind: agentKind
+            ),
+            stored: stored
+        )
     }
 
     static func validatedMCPPinnedEffort(
@@ -1501,15 +1465,14 @@ extension ClaudeAgentModeCoordinator {
         pinnedEffortRaw: String?,
         isMCPOriginated: Bool
     ) -> ClaudeCodeEffortLevel? {
-        guard isMCPOriginated,
-              let pinnedEffortRaw,
-              let pinned = ClaudeCodeEffortLevel.parse(pinnedEffortRaw),
-              AgentModelCatalog.supportedClaudeEfforts(
-                  forSelectedModelRaw: modelRaw,
-                  agentKind: agentKind
-              ).contains(pinned)
-        else { return nil }
-        return pinned
+        ClaudeCoordinatorPolicy.validatedMCPPinnedEffort(
+            pinnedEffortRaw: pinnedEffortRaw,
+            isMCPOriginated: isMCPOriginated,
+            supportedEfforts: AgentModelCatalog.supportedClaudeEfforts(
+                forSelectedModelRaw: modelRaw,
+                agentKind: agentKind
+            )
+        )
     }
 
     private func agentModeInstructionInjection(for session: AgentTabSession) -> String {

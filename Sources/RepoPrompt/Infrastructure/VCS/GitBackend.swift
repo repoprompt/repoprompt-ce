@@ -57,14 +57,7 @@ actor GitBackend: VCSBackend {
     }
 
     func getLocalBranches(at repoURL: URL, limit: Int) async throws -> [VCSBranch] {
-        let branches = try await gitService.getLocalBranches(at: repoURL, limit: limit)
-        return branches.map { branch in
-            VCSBranch(
-                name: branch.name,
-                isCurrent: branch.isCurrent,
-                lastCommitDate: branch.lastCommitDate
-            )
-        }
+        try await gitService.getLocalBranches(at: repoURL, limit: limit)
     }
 
     func gitBranchSwitchOptions(at repoURL: URL) async throws -> GitBranchSwitchOptions {
@@ -80,21 +73,11 @@ actor GitBackend: VCSBackend {
     }
 
     func getRemoteBranches(at repoURL: URL, limit: Int) async throws -> [VCSBranch] {
-        let branches = try await gitService.getRemoteBranches(at: repoURL, limit: limit)
-        return branches.map { branch in
-            VCSBranch(
-                name: branch.name,
-                isCurrent: branch.isCurrent,
-                lastCommitDate: branch.lastCommitDate
-            )
-        }
+        try await gitService.getRemoteBranches(at: repoURL, limit: limit)
     }
 
     func getTags(at repoURL: URL, limit: Int) async throws -> [VCSTag] {
-        let tags = try await gitService.getTags(at: repoURL, limit: limit)
-        return tags.map { tag in
-            VCSTag(name: tag.name, commitDate: tag.commitDate)
-        }
+        try await gitService.getTags(at: repoURL, limit: limit)
     }
 
     func getUpstreamRef(at repoURL: URL) async throws -> String? {
@@ -106,28 +89,11 @@ actor GitBackend: VCSBackend {
     }
 
     func getRepositoryStatus(at repoURL: URL) async throws -> VCSRepositoryStatus {
-        let status = try await gitService.getRepositoryStatus(at: repoURL)
-        return VCSRepositoryStatus(
-            branch: status.branch,
-            headID: status.headID,
-            upstream: status.upstream,
-            ahead: status.ahead,
-            behind: status.behind,
-            workingStatus: VCSWorkingStatus(
-                staged: status.workingStatus.staged,
-                modified: status.workingStatus.modified,
-                untracked: status.workingStatus.untracked
-            )
-        )
+        try await gitService.getRepositoryStatus(at: repoURL)
     }
 
     func getWorkingStatus(at repoURL: URL) async throws -> VCSWorkingStatus {
-        let status = try await gitService.getWorkingStatus(at: repoURL)
-        return VCSWorkingStatus(
-            staged: status.staged,
-            modified: status.modified,
-            untracked: status.untracked
-        )
+        try await gitService.getWorkingStatus(at: repoURL)
     }
 
     func hasRemoteTrackingRef(named refName: String, at repoURL: URL) async -> Bool {
@@ -257,21 +223,13 @@ actor GitBackend: VCSBackend {
         paths: [String]?,
         at repoURL: URL
     ) async throws -> [VCSUncommittedFile] {
-        let files = try await gitService.getChangedFilesStats(
+        try await gitService.getChangedFilesStats(
             compare: compare,
             includeUntrackedWhenApplicable: includeUntrackedWhenApplicable,
             detectRenames: detectRenames,
             paths: paths,
             at: repoURL
         )
-        return files.map { file in
-            VCSUncommittedFile(
-                path: file.path,
-                status: file.status,
-                additions: file.additions,
-                deletions: file.deletions
-            )
-        }
     }
 
     func getDiffText(
@@ -351,30 +309,11 @@ actor GitBackend: VCSBackend {
         path: String?,
         at repoURL: URL
     ) async throws -> [VCSCommitSummary] {
-        let summaries = try await gitService.getLogSummaries(count: count, path: path, at: repoURL)
-        return summaries.map { summary in
-            VCSCommitSummary(
-                id: summary.sha,
-                shortID: summary.shortSHA,
-                author: summary.author,
-                dateISO: summary.dateISO,
-                message: summary.message,
-                filesChanged: summary.filesChanged,
-                insertions: summary.insertions,
-                deletions: summary.deletions
-            )
-        }
+        try await gitService.getLogSummaries(count: count, path: path, at: repoURL)
     }
 
     func commitInfo(ref: String, at repoURL: URL) async throws -> VCSCommitInfo {
-        let info = try await gitService.commitInfo(ref: ref, at: repoURL)
-        return VCSCommitInfo(
-            id: info.sha,
-            shortID: info.shortSHA,
-            author: info.author,
-            dateISO: info.dateISO,
-            message: info.message
-        )
+        try await gitService.commitInfo(ref: ref, at: repoURL)
     }
 
     // MARK: - Blame Operations
@@ -384,16 +323,7 @@ actor GitBackend: VCSBackend {
         lineRange: ClosedRange<Int>?,
         at repoURL: URL
     ) async throws -> [VCSBlameLine] {
-        let lines = try await gitService.blame(path: path, lineRange: lineRange, at: repoURL)
-        return lines.map { line in
-            VCSBlameLine(
-                line: line.line,
-                id: line.sha,
-                author: line.author,
-                dateISO: line.dateISO,
-                content: line.content
-            )
-        }
+        try await gitService.blame(path: path, lineRange: lineRange, at: repoURL)
     }
 
     // MARK: - Normalization
