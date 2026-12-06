@@ -2,25 +2,25 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
+import RepoPromptInstrumentation
 import RepoPromptSettingsCore
-import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 /// Dormant value-based orchestration for resolving persisted workspace selections into prompt-entry
 /// snapshots and token-accounting inputs. This service intentionally has no PromptViewModel or
 /// TokenCountingViewModel dependencies so callers can opt in incrementally.
-struct PromptContextAccountingRequest {
-    let selection: StoredSelection
-    let promptText: String
-    let selectedInstructionsText: String
-    let duplicateUserInstructionsAtTop: Bool
-    let fileTree: TokenCalculationFileTreeInput
-    let codeMapUsage: CodeMapUsage
-    let filePathDisplay: FilePathDisplay
-    let rootScope: WorkspaceLookupRootScope
-    let pathLocateProfile: PathLocateProfile
+package struct PromptContextAccountingRequest {
+    package let selection: StoredSelection
+    package let promptText: String
+    package let selectedInstructionsText: String
+    package let duplicateUserInstructionsAtTop: Bool
+    package let fileTree: TokenCalculationFileTreeInput
+    package let codeMapUsage: CodeMapUsage
+    package let filePathDisplay: FilePathDisplay
+    package let rootScope: WorkspaceLookupRootScope
+    package let pathLocateProfile: PathLocateProfile
 
-    init(
+    package init(
         selection: StoredSelection,
         promptText: String = "",
         selectedInstructionsText: String = "",
@@ -42,7 +42,7 @@ struct PromptContextAccountingRequest {
         self.pathLocateProfile = pathLocateProfile
     }
 
-    func withFileTree(_ fileTree: TokenCalculationFileTreeInput) -> PromptContextAccountingRequest {
+    package func withFileTree(_ fileTree: TokenCalculationFileTreeInput) -> PromptContextAccountingRequest {
         PromptContextAccountingRequest(
             selection: selection,
             promptText: promptText,
@@ -57,43 +57,57 @@ struct PromptContextAccountingRequest {
     }
 }
 
-struct PromptContextAccountingResult {
-    let tokenResult: TokenCalculationResult
-    let resolvedEntries: [ResolvedPromptFileEntry]
-    let promptFileEntrySnapshots: [PromptFileEntrySnapshot]
-    let tokenCalculationSnapshot: TokenCalculationSnapshot
-    let entryMetricsSnapshot: PromptContextEntryMetricsSnapshot
-    let missingPaths: [String]
-    let invalidPaths: [String]
-    let codemapPresentation: WorkspaceCodemapOperationPresentation
-    let codemapFileIDsUsed: Set<UUID>
+package struct PromptContextAccountingResult {
+    package let tokenResult: TokenCalculationResult
+    package let resolvedEntries: [ResolvedPromptFileEntry]
+    package let promptFileEntrySnapshots: [PromptFileEntrySnapshot]
+    package let tokenCalculationSnapshot: TokenCalculationSnapshot
+    package let entryMetricsSnapshot: PromptContextEntryMetricsSnapshot
+    package let missingPaths: [String]
+    package let invalidPaths: [String]
+    package let codemapPresentation: WorkspaceCodemapOperationPresentation
+    package let codemapFileIDsUsed: Set<UUID>
 }
 
-struct PromptContextEntryResolution {
-    let entries: [ResolvedPromptFileEntry]
-    let missingPaths: [String]
-    let invalidPaths: [String]
-    let codemapPresentation: WorkspaceCodemapOperationPresentation
+package struct PromptContextEntryResolution {
+    package let entries: [ResolvedPromptFileEntry]
+    package let missingPaths: [String]
+    package let invalidPaths: [String]
+    package let codemapPresentation: WorkspaceCodemapOperationPresentation
 }
 
-enum PromptContextAccountingContentPolicy {
+package enum PromptContextAccountingContentPolicy {
     case loadContent
     case cachedOnly
 }
 
-enum PromptContextResolvedContentAccountingError: Error, Equatable {
+package enum PromptContextResolvedContentAccountingError: Error, Equatable {
     case contentUnavailable(ResolvedFileContentLocation)
 }
 
-struct PromptContextResolvedContentMetricsEntry {
-    let fileID: UUID
-    let rootID: UUID
-    let location: ResolvedFileContentLocation
-    let renderedDisplayPath: String
-    let lineRanges: [LineRange]?
+package struct PromptContextResolvedContentMetricsEntry {
+    package let fileID: UUID
+    package let rootID: UUID
+    package let location: ResolvedFileContentLocation
+    package let renderedDisplayPath: String
+    package let lineRanges: [LineRange]?
+
+    package init(
+        fileID: UUID,
+        rootID: UUID,
+        location: ResolvedFileContentLocation,
+        renderedDisplayPath: String,
+        lineRanges: [LineRange]?
+    ) {
+        self.fileID = fileID
+        self.rootID = rootID
+        self.location = location
+        self.renderedDisplayPath = renderedDisplayPath
+        self.lineRanges = lineRanges
+    }
 }
 
-typealias PromptContextResolvedContentReader = @Sendable (
+package typealias PromptContextResolvedContentReader = @Sendable (
     ResolvedFileContentLocation,
     ContentReadWorkloadClass
 ) async throws -> String?
@@ -120,13 +134,13 @@ private struct ResolvedEntryAccountingReadResult {
     let content: String?
 }
 
-actor PromptContextAccountingService {
+package actor PromptContextAccountingService {
     private static let selectedFileAccountingReadConcurrencyLimit = ContentReadConcurrencyCapacity.maximumConcurrentReads
 
     private let tokenCalculationService: TokenCalculationService
     private let resolvedContentReader: PromptContextResolvedContentReader
 
-    init(
+    package init(
         tokenCalculationService: TokenCalculationService = TokenCalculationService(),
         resolvedContentReader: @escaping PromptContextResolvedContentReader = { location, workloadClass in
             try await FileSystemService.loadEntireFileContentOptimized(
@@ -143,7 +157,7 @@ actor PromptContextAccountingService {
         guard !Task.isCancelled else { throw CancellationError() }
     }
 
-    func calculatePromptStats(
+    package func calculatePromptStats(
         request: PromptContextAccountingRequest,
         store: WorkspaceFileContextStore,
         fileTreePresentationRequest: WorkspaceFileTreePresentationRequest
@@ -158,7 +172,7 @@ actor PromptContextAccountingService {
         )
     }
 
-    func calculatePromptStats(
+    package func calculatePromptStats(
         request: PromptContextAccountingRequest,
         store: WorkspaceFileContextStore,
         codemapPresentation frozenPresentation: WorkspaceCodemapOperationPresentation? = nil,
@@ -175,7 +189,7 @@ actor PromptContextAccountingService {
         )
     }
 
-    func withPromptStats<Value>(
+    package func withPromptStats<Value>(
         request: PromptContextAccountingRequest,
         store: WorkspaceFileContextStore,
         lookupContext: WorkspaceLookupContext,
@@ -213,7 +227,7 @@ actor PromptContextAccountingService {
         }
     }
 
-    func calculateEntryMetricsSnapshot(
+    package func calculateEntryMetricsSnapshot(
         entries: [ResolvedPromptFileEntry],
         store: WorkspaceFileContextStore,
         codemapPresentation: WorkspaceCodemapOperationPresentation,
@@ -241,7 +255,7 @@ actor PromptContextAccountingService {
         return makeEntryMetricsSnapshot(from: loadedEntries, tokenResult: tokenResult)
     }
 
-    func calculateEntryMetricsSnapshot(
+    package func calculateEntryMetricsSnapshot(
         resolvedContentEntries: [PromptContextResolvedContentMetricsEntry]
     ) async throws -> PromptContextEntryMetricsSnapshot {
         try checkResolvedContentCancellation()
@@ -363,7 +377,7 @@ actor PromptContextAccountingService {
         )
     }
 
-    func resolveEntries(
+    package func resolveEntries(
         selection: StoredSelection,
         store: WorkspaceFileContextStore,
         rootScope: WorkspaceLookupRootScope = .allLoaded,
@@ -375,11 +389,12 @@ actor PromptContextAccountingService {
     ) async -> PromptContextEntryResolution {
         var codemapPresentation = frozenPresentation ?? .empty
         #if DEBUG
-            let resolveStartMS = PromptTokenRecountDiagnostics.start()
-            var resolveBeginFields = PromptTokenRecountDiagnostics.selectionFields(selection)
+            let perfRecorder = store.restorePerfRecorder
+            let resolveStartMS = perfRecorder.timestampMSIfEnabled()
+            var resolveBeginFields = WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)
             resolveBeginFields["codemapEntries"] = "\(codemapPresentation.orderedEntries.count)"
             resolveBeginFields["codeMapUsage"] = "\(codeMapUsage)"
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.begin",
                 fields: resolveBeginFields
             )
@@ -392,26 +407,26 @@ actor PromptContextAccountingService {
         let orderedSlicePaths = StoredSelectionPathNormalization.orderedSlicePaths(selection.slices)
 
         #if DEBUG
-            let selectedPathsStartMS = PromptTokenRecountDiagnostics.start()
-            let selectedPathsDebugState = PromptTokenRecountDiagnostics.SelectedPathsState(selectedPathCount: selection.selectedPaths.count)
+            let selectedPathsStartMS = perfRecorder.timestampMSIfEnabled()
+            let selectedPathsDebugState = PromptTokenRecountSelectedPathsState(selectedPathCount: selection.selectedPaths.count)
             let selectedPathsWatchdog = Task {
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
                 let snapshot = selectedPathsDebugState.snapshot()
                 guard snapshot["finished"] != "true" else { return }
-                PromptTokenRecountDiagnostics.event(
+                perfRecorder.event(
                     "tokenRecount.accounting.resolveEntries.selectedPaths.watchdog",
                     fields: snapshot
                 )
             }
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.selectedPaths.begin",
-                fields: PromptTokenRecountDiagnostics.selectionFields(selection)
+                fields: WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)
             )
         #endif
         #if DEBUG
             selectedPathsDebugState.beginLookupBatch()
-            let selectedPathLookupBatchStartMS = PromptTokenRecountDiagnostics.start()
-            PromptTokenRecountDiagnostics.event(
+            let selectedPathLookupBatchStartMS = perfRecorder.timestampMSIfEnabled()
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.selectedPaths.lookupBatch.begin",
                 fields: [
                     "selectedPaths": "\(selection.selectedPaths.count)",
@@ -444,7 +459,7 @@ actor PromptContextAccountingService {
                     count += 1
                 }
             }
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.selectedPaths.lookupBatch.end",
                 fields: selectedPathsDebugState.snapshot().merging([
                     "selectedPaths": "\(selection.selectedPaths.count)",
@@ -453,7 +468,7 @@ actor PromptContextAccountingService {
                     "resolvedFiles": "\(lookupResolvedFiles)",
                     "resolvedFolders": "\(lookupResolvedFolders)",
                     "missingLookupResults": "\(lookupMissingResults)",
-                    "duration": selectedPathLookupBatchStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
+                    "duration": selectedPathLookupBatchStartMS.map { perfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
                 ]) { current, _ in current }
             )
         #endif
@@ -482,7 +497,7 @@ actor PromptContextAccountingService {
         }
         #if DEBUG
             if selectedPathFallbackLookups > 0 {
-                PromptTokenRecountDiagnostics.event(
+                perfRecorder.event(
                     "tokenRecount.accounting.resolveEntries.selectedPaths.lookupBatch.fallback",
                     fields: selectedPathsDebugState.snapshot().merging([
                         "fallbackLookups": "\(selectedPathFallbackLookups)",
@@ -633,7 +648,7 @@ actor PromptContextAccountingService {
             }
             #if DEBUG
                 selectedPathsDebugState.beginPath(index: selectedPathIndex, path: path)
-                PromptTokenRecountDiagnostics.event(
+                perfRecorder.event(
                     "tokenRecount.accounting.resolveEntries.selectedPath.begin",
                     fields: selectedPathsDebugState.snapshot()
                 )
@@ -641,8 +656,8 @@ actor PromptContextAccountingService {
             guard let result = selectedPathResultsByIndex[selectedPathIndex] else {
                 #if DEBUG
                     let issue = await store.exactPathResolutionIssue(for: path, kind: .either, rootScope: rootScope)
-                    selectedPathsDebugState.resolutionEnd(resolvedKind: PromptTokenRecountDiagnostics.SelectedPathsState.resolvedKind(for: issue))
-                    PromptTokenRecountDiagnostics.event(
+                    selectedPathsDebugState.resolutionEnd(resolvedKind: PromptTokenRecountSelectedPathsState.resolvedKind(for: issue))
+                    perfRecorder.event(
                         "tokenRecount.accounting.resolveEntries.selectedPath.resolution.end",
                         fields: selectedPathsDebugState.snapshot()
                     )
@@ -652,7 +667,7 @@ actor PromptContextAccountingService {
             #if DEBUG
                 let resolvedKind = result.file != nil ? "file" : (result.folder != nil ? "folder" : "unresolved")
                 selectedPathsDebugState.resolutionEnd(resolvedKind: resolvedKind)
-                PromptTokenRecountDiagnostics.event(
+                perfRecorder.event(
                     "tokenRecount.accounting.resolveEntries.selectedPath.resolution.end",
                     fields: selectedPathsDebugState.snapshot()
                 )
@@ -674,12 +689,12 @@ actor PromptContextAccountingService {
         }
 
         #if DEBUG
-            let selectedFileReadBatchStartMS = PromptTokenRecountDiagnostics.start()
+            let selectedFileReadBatchStartMS = perfRecorder.timestampMSIfEnabled()
             selectedPathsDebugState.beginReadBatch(
                 scheduled: selectedFileReadRequests.count,
                 limit: Self.selectedFileAccountingReadConcurrencyLimit
             )
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.selectedPaths.readBatch.begin",
                 fields: selectedPathsDebugState.snapshot().merging([
                     "scheduledReads": "\(selectedFileReadRequests.count)",
@@ -739,7 +754,7 @@ actor PromptContextAccountingService {
                     #if DEBUG
                         selectedPathsDebugState.finishBatchRead(errorDescription: errorDescription)
                         if let errorDescription {
-                            PromptTokenRecountDiagnostics.event(
+                            perfRecorder.event(
                                 "tokenRecount.accounting.resolveEntries.selectedPath.read.error",
                                 fields: selectedPathsDebugState.snapshot().merging([
                                     "batch": "true",
@@ -748,7 +763,7 @@ actor PromptContextAccountingService {
                             )
                         }
                         if selectedPathsDebugState.shouldLogReadProgress() {
-                            PromptTokenRecountDiagnostics.event(
+                            perfRecorder.event(
                                 "tokenRecount.accounting.resolveEntries.selectedPaths.read.progress",
                                 fields: selectedPathsDebugState.snapshot().merging(["batch": "true"]) { current, _ in current }
                             )
@@ -787,14 +802,14 @@ actor PromptContextAccountingService {
                     count += 1
                 }
             }
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.selectedPaths.readBatch.end",
                 fields: selectedPathsDebugState.snapshot().merging([
                     "scheduledReads": "\(selectedFileReadRequests.count)",
                     "completedReads": "\(selectedFileReadResults.count)",
                     "errorReads": "\(readBatchErrors)",
                     "concurrencyLimit": "\(Self.selectedFileAccountingReadConcurrencyLimit)",
-                    "duration": selectedFileReadBatchStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
+                    "duration": selectedFileReadBatchStartMS.map { perfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
                 ]) { current, _ in current }
             )
         #endif
@@ -809,7 +824,7 @@ actor PromptContextAccountingService {
                 #endif
                 missingPaths.append(path)
                 #if DEBUG
-                    PromptTokenRecountDiagnostics.event(
+                    perfRecorder.event(
                         "tokenRecount.accounting.resolveEntries.selectedPath.end",
                         fields: selectedPathsDebugState.snapshot().merging(["outcome": "missing"]) { current, _ in current }
                     )
@@ -843,7 +858,7 @@ actor PromptContextAccountingService {
                 )
                 append(entry, to: &entries, seenAccountingIdentities: &seenAccountingIdentities)
                 #if DEBUG
-                    PromptTokenRecountDiagnostics.event(
+                    perfRecorder.event(
                         "tokenRecount.accounting.resolveEntries.selectedPath.end",
                         fields: selectedPathsDebugState.snapshot().merging(["outcome": "file"]) { current, _ in current }
                     )
@@ -862,7 +877,7 @@ actor PromptContextAccountingService {
                         }
                     }
                     selectedPathsDebugState.folderExpansionEnd(descendantCount: descendantCount)
-                    PromptTokenRecountDiagnostics.event(
+                    perfRecorder.event(
                         "tokenRecount.accounting.resolveEntries.selectedPath.folderExpansion.end",
                         fields: selectedPathsDebugState.snapshot().merging(["descendantCount": "\(descendantCount)"]) { current, _ in current }
                     )
@@ -896,7 +911,7 @@ actor PromptContextAccountingService {
                         } catch {
                             content = nil
                             #if DEBUG
-                                PromptTokenRecountDiagnostics.event(
+                                perfRecorder.event(
                                     "tokenRecount.accounting.resolveEntries.selectedPath.read.error",
                                     fields: selectedPathsDebugState.snapshot().merging(["error": String(String(describing: error).prefix(120))]) { current, _ in current }
                                 )
@@ -905,7 +920,7 @@ actor PromptContextAccountingService {
                         #if DEBUG
                             selectedPathsDebugState.finishRead()
                             if selectedPathsDebugState.shouldLogReadProgress() {
-                                PromptTokenRecountDiagnostics.event(
+                                perfRecorder.event(
                                     "tokenRecount.accounting.resolveEntries.selectedPaths.read.progress",
                                     fields: selectedPathsDebugState.snapshot()
                                 )
@@ -932,7 +947,7 @@ actor PromptContextAccountingService {
                     append(entry, to: &entries, seenAccountingIdentities: &seenAccountingIdentities)
                 }
                 #if DEBUG
-                    PromptTokenRecountDiagnostics.event(
+                    perfRecorder.event(
                         "tokenRecount.accounting.resolveEntries.selectedPath.end",
                         fields: selectedPathsDebugState.snapshot().merging(["outcome": "folder"]) { current, _ in current }
                     )
@@ -943,7 +958,7 @@ actor PromptContextAccountingService {
                 #endif
                 invalidPaths.append(path)
                 #if DEBUG
-                    PromptTokenRecountDiagnostics.event(
+                    perfRecorder.event(
                         "tokenRecount.accounting.resolveEntries.selectedPath.end",
                         fields: selectedPathsDebugState.snapshot().merging(["outcome": "invalid"]) { current, _ in current }
                     )
@@ -955,20 +970,20 @@ actor PromptContextAccountingService {
             selectedPathsDebugState.finish()
             selectedPathsWatchdog.cancel()
             var selectedPathsEndFields = selectedPathsDebugState.snapshot()
-            selectedPathsEndFields.merge(PromptTokenRecountDiagnostics.selectionFields(selection)) { current, _ in current }
+            selectedPathsEndFields.merge(WorkspaceSelectionDebugSignature.unprefixedFields(for: selection)) { current, _ in current }
             selectedPathsEndFields.merge([
                 "entries": "\(entries.count)",
                 "selectedFileIDs": "\(selectedFileIDs.count)",
                 "missingPaths": "\(missingPaths.count)",
                 "invalidPaths": "\(invalidPaths.count)",
-                "duration": selectedPathsStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
+                "duration": selectedPathsStartMS.map { perfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
             ]) { current, _ in current }
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.selectedPaths.end",
                 fields: selectedPathsEndFields
             )
-            let slicesStartMS = PromptTokenRecountDiagnostics.start()
-            PromptTokenRecountDiagnostics.event(
+            let slicesStartMS = perfRecorder.timestampMSIfEnabled()
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.slices.begin",
                 fields: ["sliceFiles": "\(selection.slices.count)"]
             )
@@ -1015,14 +1030,14 @@ actor PromptContextAccountingService {
         }
 
         #if DEBUG
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.slices.end",
                 fields: [
                     "entries": "\(entries.count)",
                     "selectedFileIDs": "\(selectedFileIDs.count)",
                     "missingPaths": "\(missingPaths.count)",
                     "invalidPaths": "\(invalidPaths.count)",
-                    "duration": slicesStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
+                    "duration": slicesStartMS.map { perfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
                 ]
             )
         #endif
@@ -1058,14 +1073,14 @@ actor PromptContextAccountingService {
         let uniqueMissingPaths = Array(Set(missingPaths)).sorted()
         let uniqueInvalidPaths = Array(Set(invalidPaths)).sorted()
         #if DEBUG
-            PromptTokenRecountDiagnostics.event(
+            perfRecorder.event(
                 "tokenRecount.accounting.resolveEntries.finish",
                 fields: [
                     "entries": "\(entries.count)",
                     "selectedFileIDs": "\(selectedFileIDs.count)",
                     "missingPaths": "\(uniqueMissingPaths.count)",
                     "invalidPaths": "\(uniqueInvalidPaths.count)",
-                    "duration": resolveStartMS.map { PromptTokenRecountDiagnostics.formatElapsedMS(since: $0) } ?? "notMeasured"
+                    "duration": resolveStartMS.map { perfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
                 ]
             )
         #endif
@@ -1165,7 +1180,7 @@ actor PromptContextAccountingService {
         return PromptContextEntryMetricsSnapshot(totalSelectedDisplayTokens: denominator, metrics: metrics)
     }
 
-    func makePromptFileEntrySnapshots(
+    package func makePromptFileEntrySnapshots(
         from entries: [ResolvedPromptFileEntry],
         codemapPresentation: WorkspaceCodemapOperationPresentation,
         filePathDisplay: FilePathDisplay = .relative,
