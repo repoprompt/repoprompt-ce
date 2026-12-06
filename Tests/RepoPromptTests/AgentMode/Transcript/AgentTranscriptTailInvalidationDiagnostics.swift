@@ -207,38 +207,42 @@
             recorder.bodies = [:]
             recorder.counts = [:]
             fixture.window.contentView = fixture.host
-            var previousWork = (built: 0, measured: 0)
             var lastProgressAt = ProcessInfo.processInfo.systemUptime
             var tailWasAttached = false
             var tailWasVisible = false
-            try await wait(
-                fixture,
-                seconds: 8,
-                gate: "revealed tail and settled realization",
-                diagnostics: {
-                    [
-                        "turns=\(turns)",
-                        "tailBodyObserved=\(recorder.bodies[last] != nil)",
-                        "tailWasAttached=\(tailWasAttached)",
-                        "tailWasVisible=\(tailWasVisible)",
-                        "built=\(previousWork.built)",
-                        "measured=\(previousWork.measured)"
-                    ].joined(separator: " ")
-                }
-            ) {
-                let now = ProcessInfo.processInfo.systemUptime
+            let tailIsVisible = {
                 let tailViews = recorder.attached(last, window: fixture.window)
-                let tailIsVisible = recorder.bodies[last] != nil && tailViews.contains { !$0.visibleRect.isEmpty }
+                tailWasAttached = tailWasAttached || !tailViews.isEmpty
+                return recorder.bodies[last] != nil && tailViews.contains { !$0.visibleRect.isEmpty }
+            }
+            let diagnostics = {
+                let visibleNow = tailIsVisible()
+                let quietAgeMS = Int((ProcessInfo.processInfo.systemUptime - lastProgressAt) * 1000)
+                return [
+                    "turns=\(turns)",
+                    "tailBodyObserved=\(recorder.bodies[last] != nil)",
+                    "tailWasAttached=\(tailWasAttached)",
+                    "tailWasVisible=\(tailWasVisible)",
+                    "tailVisibleNow=\(visibleNow)",
+                    "built=\(recorder.bodies.count)",
+                    "measured=\(recorder.measuredRowCount)",
+                    "quietAgeMS=\(tailWasVisible ? String(quietAgeMS) : "n/a")"
+                ].joined(separator: " ")
+            }
+            try await wait(fixture, seconds: 8, gate: "revealed tail", diagnostics: diagnostics, until: tailIsVisible)
+            tailWasVisible = true
+
+            var previousWork = (built: recorder.bodies.count, measured: recorder.measuredRowCount)
+            lastProgressAt = ProcessInfo.processInfo.systemUptime
+            try await wait(fixture, seconds: 8, gate: "settled reveal work", diagnostics: diagnostics) {
+                let now = ProcessInfo.processInfo.systemUptime
                 let work = (built: recorder.bodies.count, measured: recorder.measuredRowCount)
-                // The measured row sets only grow after mount. Repeated events for an existing
-                // row do not extend the observation window for discovering new rows.
-                if work != previousWork || (tailIsVisible && !tailWasVisible) {
+                // Count all distinct work since mount and start a new observation window on growth.
+                if work != previousWork {
                     previousWork = work
                     lastProgressAt = now
                 }
-                tailWasAttached = tailWasAttached || !tailViews.isEmpty
-                tailWasVisible = tailWasVisible || tailIsVisible
-                return tailIsVisible && now - lastProgressAt >= 0.25
+                return now - lastProgressAt >= 0.25
             }
             let rows = fixture.store.snapshot.presentation.visibleRows.count
             let built = recorder.bodies.count
