@@ -51,6 +51,10 @@
                 serial += 1
             }
 
+            var measuredRowCount: Int {
+                counts.count(where: { ($0.value["size"] ?? 0) > 0 })
+            }
+
             func attached(_ id: UUID, window: NSWindow) -> [CodeBlockTextView] {
                 natives.values.compactMap { $0.rowID == id && $0.view?.window === window ? $0.view : nil }
             }
@@ -199,22 +203,50 @@
             )
             fixture.store.update(snapshot)
             let hiddenBodies = recorder.bodies.count
-            let hiddenMeasurements = recorder.counts.count(where: { ($0.value["size"] ?? 0) > 0 })
+            let hiddenMeasurements = recorder.measuredRowCount
             recorder.bodies = [:]
             recorder.counts = [:]
             fixture.window.contentView = fixture.host
-            var serial = recorder.serial
-            var changedAt = ProcessInfo.processInfo.systemUptime
-            try await wait(fixture, seconds: 8, gate: "revealed tail and settled realization") {
-                if serial != recorder.serial {
-                    serial = recorder.serial
-                    changedAt = ProcessInfo.processInfo.systemUptime
+            var lastProgressAt = ProcessInfo.processInfo.systemUptime
+            var tailWasAttached = false
+            var tailWasVisible = false
+            let tailIsVisible = {
+                let tailViews = recorder.attached(last, window: fixture.window)
+                tailWasAttached = tailWasAttached || !tailViews.isEmpty
+                return recorder.bodies[last] != nil && tailViews.contains { !$0.visibleRect.isEmpty }
+            }
+            let diagnostics = {
+                let visibleNow = tailIsVisible()
+                let quietAgeMS = Int((ProcessInfo.processInfo.systemUptime - lastProgressAt) * 1000)
+                return [
+                    "turns=\(turns)",
+                    "tailBodyObserved=\(recorder.bodies[last] != nil)",
+                    "tailWasAttached=\(tailWasAttached)",
+                    "tailWasVisible=\(tailWasVisible)",
+                    "tailVisibleNow=\(visibleNow)",
+                    "built=\(recorder.bodies.count)",
+                    "measured=\(recorder.measuredRowCount)",
+                    "quietAgeMS=\(tailWasVisible ? String(quietAgeMS) : "n/a")"
+                ].joined(separator: " ")
+            }
+            try await wait(fixture, seconds: 8, gate: "revealed tail", diagnostics: diagnostics, until: tailIsVisible)
+            tailWasVisible = true
+
+            var previousWork = (built: recorder.bodies.count, measured: recorder.measuredRowCount)
+            lastProgressAt = ProcessInfo.processInfo.systemUptime
+            try await wait(fixture, seconds: 8, gate: "settled reveal work", diagnostics: diagnostics) {
+                let now = ProcessInfo.processInfo.systemUptime
+                let work = (built: recorder.bodies.count, measured: recorder.measuredRowCount)
+                // Count all distinct work since mount and start a new observation window on growth.
+                if work != previousWork {
+                    previousWork = work
+                    lastProgressAt = now
                 }
-                return recorder.bodies[last] != nil && ProcessInfo.processInfo.systemUptime - changedAt >= 0.25
+                return now - lastProgressAt >= 0.25
             }
             let rows = fixture.store.snapshot.presentation.visibleRows.count
             let built = recorder.bodies.count
-            let measured = recorder.counts.count(where: { ($0.value["size"] ?? 0) > 0 })
+            let measured = recorder.measuredRowCount
             let sizes = recorder.counts.values.reduce(0) { $0 + ($1["size"] ?? 0) }
             let bodyCalls = recorder.bodies.values.reduce(0, +)
             print("TRANSCRIPT_REVEAL turns=\(turns) rows=\(rows) hiddenBuilt=\(hiddenBodies) hiddenMeasured=\(hiddenMeasurements) built=\(built) measured=\(measured) bodyCalls=\(bodyCalls) sizeCalls=\(sizes)")
@@ -548,7 +580,13 @@
             return found
         }
 
-        private func wait(_ fixture: Fixture, seconds: Double, gate: String, until ready: () -> Bool) async throws {
+        private func wait(
+            _ fixture: Fixture,
+            seconds: Double,
+            gate: String,
+            diagnostics: (() -> String)? = nil,
+            until ready: () -> Bool
+        ) async throws {
             let deadline = ProcessInfo.processInfo.systemUptime + seconds
             while ProcessInfo.processInfo.systemUptime < deadline {
                 fixture.host.layoutSubtreeIfNeeded()
@@ -556,8 +594,9 @@
                 // A scheduler/coalescer servicing interval, never a substitute for the readiness oracle.
                 try await Task.sleep(for: .milliseconds(20))
             }
-            XCTFail("Transcript fixture did not reach: \(gate)")
-            throw GateFailure(description: gate)
+            let failure = diagnostics.map { "\(gate) (\($0()))" } ?? gate
+            XCTFail("Transcript fixture did not reach: \(failure)")
+            throw GateFailure(description: failure)
         }
 
         private func makeFixture(

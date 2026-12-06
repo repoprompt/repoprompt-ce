@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -124,6 +125,49 @@ final class AgentSessionPersistenceRuntimeTests: XCTestCase {
                 XCTAssertFalse(f.session.isDirty, "A transition follow-up must not be lost")
             }
         }
+    }
+
+    func testDetachedSaveNotifiesTranscriptReadersAfterFoldingPendingRefresh() async throws {
+        let fixture = try Fixture(canonicalOnly: true)
+        defer { fixture.cleanUp() }
+        let session = fixture.session
+        let workspace = fixture.placement.workspace
+        let persistence = fixture.scope.persistence
+        session.hasLoadedPersistedState = true
+        session.runState = .running
+        AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
+        fixture.scope.observation.install(on: session)
+        persistence.debounce = { throw CancellationError() }
+        XCTAssertNil(persistence.presentation)
+
+        let originalText = try XCTUnwrap(session.workingTranscriptProjection.workingRows.last?.text)
+        let updatedText = originalText + " while detached"
+        var readWorkspace = false
+        var pendingRefresh: Task<Void, Never>?
+        persistence.composition?.canonicalStorage = .init(workspaceID: workspace.id) { _ in
+            readWorkspace = true
+            return workspace
+        }
+        persistence.composition?.saveAdmission = { session in
+            // Queue a source refresh after the canonical read, with no suspension before save folds it.
+            if readWorkspace, pendingRefresh == nil {
+                session.updateLastItem { $0.text = updatedText }
+                pendingRefresh = session.derivedTranscriptRefreshTask
+            }
+            return nil
+        }
+
+        var publishedText: String?
+        let observation = fixture.scope.presentation.transcriptChanges(for: session).sink {
+            publishedText = session.workingTranscriptProjection.workingRows.last?.text
+        }
+        defer { observation.cancel() }
+
+        try await persistence.flushSaveRequired(for: session.tabID, workspaceID: workspace.id).get()
+
+        XCTAssertTrue(try XCTUnwrap(pendingRefresh).isCancelled)
+        XCTAssertEqual(session.workingTranscriptProjection.workingRows.last?.text, updatedText)
+        XCTAssertEqual(publishedText, updatedText)
     }
 
     func testObservedSourceMutationPersistsAndRefreshesWithoutPresentation() async throws {

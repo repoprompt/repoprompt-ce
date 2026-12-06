@@ -459,7 +459,10 @@ final class AgentSessionPersistenceRuntime {
         let preparation = AgentSessionTranscriptRefreshRuntime.prepareSave(
             for: session, isActiveOwnedForSave: isActiveOwnedForSave,
             perfRecorder: perfRecorder, diagnosticPresentationID: perfRecorder.shortID(presentation?.currentTabID()),
-            didRefreshDerivedState: { [weak self] session in self?.presentation?.didRefreshDerivedState(session) }
+            didRefreshDerivedState: { [self] session in
+                presentation?.didRefreshDerivedState(session)
+                scope?.presentation.transcriptSnapshotChanged(session)
+            }
         )
         let persistableSnapshot = preparation.snapshot
         let shouldRefreshAfterPreparation = preparation.shouldRefreshPresentation
