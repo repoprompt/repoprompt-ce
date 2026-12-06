@@ -4,6 +4,7 @@ import Foundation
 import Logging
 import RepoPromptFileSystem
 import RepoPromptProcess
+import RepoPromptProviderQuota
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptShared

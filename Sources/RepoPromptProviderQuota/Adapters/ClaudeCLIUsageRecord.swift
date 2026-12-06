@@ -1,19 +1,29 @@
 import CoreFoundation
 import Foundation
-import RepoPromptProviderQuota
 
 /// Statistics-only wire/cache shape. Never carries a token, transcript, or account identity.
-struct ClaudeCLIUsageRecord: Codable, Equatable {
-    struct Window: Codable, Equatable {
-        let used: Double
-        let resetsAt: Double?
+package struct ClaudeCLIUsageRecord: Codable, Equatable {
+    package struct Window: Codable, Equatable {
+        package let used: Double
+        package let resetsAt: Double?
+
+        package init(used: Double, resetsAt: Double?) {
+            self.used = used
+            self.resetsAt = resetsAt
+        }
     }
 
-    let version: Int
-    let receivedAt: Date
-    let windows: [String: Window]
+    package let version: Int
+    package let receivedAt: Date
+    package let windows: [String: Window]
 
-    static func extract(_ data: Data, now: Date = Date()) -> Self? {
+    package init(version: Int, receivedAt: Date, windows: [String: Window]) {
+        self.version = version
+        self.receivedAt = receivedAt
+        self.windows = windows
+    }
+
+    package static func extract(_ data: Data, now: Date = Date()) -> Self? {
         guard data.count <= 65536,
               let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
@@ -31,7 +41,7 @@ struct ClaudeCLIUsageRecord: Codable, Equatable {
         return Self(version: 1, receivedAt: now, windows: windows)
     }
 
-    var isValid: Bool {
+    package var isValid: Bool {
         version == 1 && receivedAt.timeIntervalSince1970.isFinite && windows.count <= 2
             && windows.allSatisfy { role, value in
                 ["five_hour", "seven_day"].contains(role) && value.used.isFinite && (0 ... 100).contains(value.used)
@@ -39,7 +49,7 @@ struct ClaudeCLIUsageRecord: Codable, Equatable {
             }
     }
 
-    func snapshot(profileID: String) -> ProviderQuotaSnapshot {
+    package func snapshot(profileID: String) -> ProviderQuotaSnapshot {
         let id = ProviderQuotaBucketID.synthesizedDefault
         let rows = ["five_hour", "seven_day"].compactMap { role -> ProviderQuotaWindow? in
             guard let value = windows[role] else { return nil }
@@ -75,9 +85,9 @@ struct ClaudeCLIUsageRecord: Codable, Equatable {
 }
 
 /// Invoked as a child, before app bootstrap. Outputs nothing and has a hard input timeout.
-enum ClaudeCLIUsageCollector {
-    static let flag = "--rpce-claude-usage-collector"
-    static func runIfInvoked(arguments: [String]) -> Int32? {
+package enum ClaudeCLIUsageCollector {
+    package static let flag = "--rpce-claude-usage-collector"
+    package static func runIfInvoked(arguments: [String]) -> Int32? {
         guard arguments.contains(flag) else { return nil }
         guard arguments.count == 3, arguments[1] == flag, arguments[2].hasPrefix("/") else { return 1 }
         let root = URL(fileURLWithPath: arguments[2], isDirectory: true)
@@ -89,13 +99,18 @@ enum ClaudeCLIUsageCollector {
     }
 }
 
-struct ClaudeCLIUsageCache {
+package struct ClaudeCLIUsageCache {
     private struct Envelope: Codable { let profileID: String
         let record: ClaudeCLIUsageRecord
     }
 
-    let root: URL
-    func load(profileID: String) -> ClaudeCLIUsageRecord? {
+    package let root: URL
+
+    package init(root: URL) {
+        self.root = root
+    }
+
+    package func load(profileID: String) -> ClaudeCLIUsageRecord? {
         guard let data = CLIUsagePrivateFiles.read(root.appendingPathComponent("cache.json")),
               let value = try? JSONDecoder().decode(Envelope.self, from: data), value.profileID == profileID,
               value.record.isValid, !value.record.windows.isEmpty, value.record.receivedAt <= Date().addingTimeInterval(60)
@@ -103,13 +118,13 @@ struct ClaudeCLIUsageCache {
         return value.record
     }
 
-    func save(_ record: ClaudeCLIUsageRecord, profileID: String) throws {
+    package func save(_ record: ClaudeCLIUsageRecord, profileID: String) throws {
         guard record.isValid, !record.windows.isEmpty else { throw ProviderQuotaReadError.invalidResponse }
         try CLIUsagePrivateFiles.createDirectory(root)
         try CLIUsagePrivateFiles.write(JSONEncoder().encode(Envelope(profileID: profileID, record: record)), to: root.appendingPathComponent("cache.json"))
     }
 
-    func clear() {
+    package func clear() {
         try? FileManager.default.removeItem(at: root.appendingPathComponent("cache.json"))
     }
 }
