@@ -732,6 +732,30 @@ class ModuleExecutionTests(unittest.TestCase):
                                        "/b/RepoPromptMCPCoreTests.xctest"))
         self.assertIn("rpce-module-tests-", calls[1][1])
 
+    def test_module_runtime_environment_exposes_swiftbuild_and_xcframework_dirs(self) -> None:
+        products = self.root / ".build/swiftbuild/out/Products/Debug"
+        pkg_frameworks = products / "PackageFrameworks"
+        pkg_frameworks.mkdir(parents=True)
+        sparkle = self.root / "Vendor/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+        sparkle.mkdir(parents=True)
+        sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry-Dynamic.xcframework/macos-arm64_x86_64/Sentry.framework"
+        sentry.mkdir(parents=True)
+        static_sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry.xcframework/macos-arm64_x86_64/Sentry.framework"
+        static_sentry.mkdir(parents=True)
+        (static_sentry / "Sentry").write_bytes(b"!<arch>\nstatic")
+        ios_sentry = self.root / ".build/swiftbuild/artifacts/sentry-cocoa/Sentry-Dynamic.xcframework/ios-arm64/Sentry.framework"
+        ios_sentry.mkdir(parents=True)
+        bundle = products / "RepoPromptSentryTests.xctest"
+        bundle.mkdir()
+
+        env = runner.module_runtime_environment(bundle, {"DYLD_FRAMEWORK_PATH": "/existing"}, self.root)
+        fw_paths = env["DYLD_FRAMEWORK_PATH"].split(":")
+        self.assertEqual(fw_paths[:4], [str(products), str(pkg_frameworks), str(sparkle.parent), str(sentry.parent)])
+        self.assertEqual(fw_paths[-1], "/existing")
+        self.assertNotIn(str(static_sentry.parent), fw_paths)
+        self.assertNotIn(str(ios_sentry.parent), fw_paths)
+        self.assertEqual(env["DYLD_LIBRARY_PATH"].split(":")[:4], fw_paths[:4])
+
     def test_module_run_rejects_non_test_targets_and_missing_bundles(self) -> None:
         executor = mock.Mock(return_value=0)
         with mock.patch("sys.stdout", new_callable=io.StringIO):
@@ -1223,6 +1247,183 @@ class TestExecutionTests(unittest.TestCase):
         ])
         self.assertIn('2 of 3 suites failed', output.getvalue())
         self.assertEqual(output.getvalue().count('::endgroup::'), 3)
+
+    def test_parallel_shard_jobs_emit_verified_receipt_and_isolated_sandboxes(self) -> None:
+        import json
+        import threading
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_xctest = root / "fake-xctest"
+            fake_xctest.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, time\n"
+                "suite = sys.argv[2]\n"
+                "target, cls = suite.split('.', 1)\n"
+                "time.sleep(0.05)\n"
+                "print(f\"Test Suite 'Selected tests' started at 2026-12-06 00:00:00.000.\")\n"
+                "print(f\"Test Suite '{cls}' started at 2026-12-06 00:00:00.000.\")\n"
+                "print(f\"Test Case '-[{target}.{cls} testOne]' started.\")\n"
+                "print(f\"Test Case '-[{target}.{cls} testOne]' passed (0.010 seconds).\")\n"
+                "print(f\"Test Suite '{cls}' passed at 2026-12-06 00:00:00.010.\")\n"
+                "print(f\"\t Executed 1 test, with 0 failures (0 unexpected) in 0.010 (0.010) seconds\")\n"
+                "print(f\"Test Suite 'Selected tests' passed at 2026-12-06 00:00:00.010.\")\n"
+                "print(f\"\t Executed 1 test, with 0 failures (0 unexpected) in 0.010 (0.010) seconds\")\n",
+                encoding="utf-8",
+            )
+            fake_xctest.chmod(0o755)
+            bundle = root / "RepoPromptCEPackageTests.xctest"
+            bundle.mkdir()
+            selection = runner.BundleSelection(package_bundle=bundle, target_bundles={}, xctest_binary=(str(fake_xctest),))
+            suite_methods = {
+                "CoreTests.AlphaTests": ("CoreTests.AlphaTests/testOne",),
+                "CoreTests.BetaTests": ("CoreTests.BetaTests/testOne",),
+                "CoreTests.GammaTests": ("CoreTests.GammaTests/testOne",),
+            }
+            receipt = root / "results" / "shard-1.json"
+            output = io.StringIO()
+            status = runner.run_selected_suites(
+                tuple(suite_methods),
+                swift_binary="swift",
+                cwd=root,
+                bundle_selection=selection,
+                sandbox_root=root / "sandboxes",
+                output=output,
+                suite_methods=suite_methods,
+                receipt_path=receipt,
+                shard_count=1,
+                shard_index=1,
+                jobs=3,
+            )
+            self.assertEqual(status, 0, output.getvalue())
+            data = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(data["assigned"], sorted(m for ms in suite_methods.values() for m in ms))
+            self.assertEqual(data["executed"], data["assigned"])
+            self.assertEqual(data["skipped"], [])
+            combined_log = receipt.with_suffix(".log").read_text(encoding="utf-8")
+            for suite in suite_methods:
+                self.assertIn(suite, combined_log)
+            self.assertEqual(runner.parse_args(["--skip-build", "--jobs", "3"]).jobs, 3)
+            with self.assertRaises(SystemExit):
+                runner.parse_args(["--skip-build", "--jobs", "0"])
+            with self.assertRaises(SystemExit):
+                runner.parse_args(["--local", "--jobs", "2"])
+
+    def test_parallel_shard_prints_failing_suite_transcript_inline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_xctest = root / "fake-xctest-fail"
+            fake_xctest.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "suite = sys.argv[2]\n"
+                "target, cls = suite.split('.', 1)\n"
+                "print(f\"Test Suite 'Selected tests' started at 2026-12-06 00:00:00.000.\")\n"
+                "print(f\"Test Suite '{cls}' started at 2026-12-06 00:00:00.000.\")\n"
+                "print(f\"Test Case '-[{target}.{cls} testOne]' started.\")\n"
+                "if cls == 'FailTests':\n"
+                "    print(f\"/repo/FailTests.swift:42: error: -[{target}.{cls} testOne] : XCTAssertEqual failed\")\n"
+                "    print(f\"Test Case '-[{target}.{cls} testOne]' failed (0.010 seconds).\")\n"
+                "    sys.exit(1)\n"
+                "print(f\"Test Case '-[{target}.{cls} testOne]' passed (0.010 seconds).\")\n"
+                "print(f\"Test Suite '{cls}' passed at 2026-12-06 00:00:00.010.\")\n"
+                "print(f\"\\t Executed 1 test, with 0 failures (0 unexpected) in 0.010 (0.010) seconds\")\n"
+                "print(f\"Test Suite 'Selected tests' passed at 2026-12-06 00:00:00.010.\")\n"
+                "print(f\"\\t Executed 1 test, with 0 failures (0 unexpected) in 0.010 (0.010) seconds\")\n",
+                encoding="utf-8",
+            )
+            fake_xctest.chmod(0o755)
+            bundle = root / "RepoPromptCEPackageTests.xctest"
+            bundle.mkdir()
+            selection = runner.BundleSelection(package_bundle=bundle, target_bundles={}, xctest_binary=(str(fake_xctest),))
+            suite_methods = {
+                "CoreTests.PassTests": ("CoreTests.PassTests/testOne",),
+                "CoreTests.FailTests": ("CoreTests.FailTests/testOne",),
+            }
+            receipt = root / "results" / "shard-1.json"
+            output = io.StringIO()
+            status = runner.run_selected_suites(
+                tuple(suite_methods),
+                swift_binary="swift",
+                cwd=root,
+                bundle_selection=selection,
+                sandbox_root=root / "sandboxes",
+                output=output,
+                suite_methods=suite_methods,
+                receipt_path=receipt,
+                shard_count=1,
+                shard_index=1,
+                jobs=2,
+            )
+            self.assertEqual(status, 1)
+            rendered = output.getvalue()
+            self.assertIn("FailTests.swift:42: error:", rendered)
+            self.assertIn("XCTAssertEqual failed", rendered)
+            self.assertNotIn("CoreTests.PassTests testOne] passed", rendered)
+            self.assertFalse(receipt.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS cfprefsd isolation shim test")
+    def test_userdefaults_sandbox_dylib_isolates_concurrent_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dylib = runner.compile_userdefaults_sandbox_dylib(root)
+            self.assertIsNotNone(dylib)
+            assert dylib is not None and dylib.is_file()
+
+            probe_m = root / "probe.m"
+            probe_bin = root / "probe"
+            probe_m.write_text(
+                "#import <Foundation/Foundation.h>\n"
+                "#include <stdlib.h>\n"
+                "#include <unistd.h>\n"
+                "int main(int argc, const char *argv[]) {\n"
+                "  @autoreleasepool {\n"
+                "    const char *mine = getenv(\"PROBE_VALUE\");\n"
+                "    NSString *expected = [NSString stringWithUTF8String:mine];\n"
+                "    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];\n"
+                "    [ud setObject:expected forKey:@\"GlobalCustomStorageURL\"];\n"
+                "    usleep(150000);\n"
+                "    NSString *actual = [ud stringForKey:@\"GlobalCustomStorageURL\"];\n"
+                "    NSString *xctestArg = [ud stringForKey:@\"XCTest\"];\n"
+                "    const char *dyld = getenv(\"DYLD_INSERT_LIBRARIES\");\n"
+                "    if (![actual isEqualToString:expected]) return 10;\n"
+                "    if (![xctestArg isEqualToString:expected]) return 11;\n"
+                "    if (dyld != NULL && *dyld != '\\0') return 12;\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["xcrun", "clang", "-fobjc-arc", "-framework", "Foundation", "-o", str(probe_bin), str(probe_m)],
+                check=True,
+                capture_output=True,
+            )
+            self.assertTrue(runner._is_macho_binary(str(probe_bin)))
+            self.assertFalse(runner._is_macho_binary(str(probe_m)))
+            xctest_cmd = runner.xctest_binary_path()
+            if xctest_cmd and xctest_cmd[0] != "xcrun":
+                self.assertTrue(runner._is_macho_binary(xctest_cmd[0]))
+            env_a = runner.isolated_suite_environment(
+                root / "sb", "CoreTests.SuiteA", base_environment=os.environ,
+                inherited_storage_preference=lambda: None,
+                userdefaults_dylib=dylib,
+            )
+            env_b = runner.isolated_suite_environment(
+                root / "sb", "CoreTests.SuiteB", base_environment=os.environ,
+                inherited_storage_preference=lambda: None,
+                userdefaults_dylib=dylib,
+            )
+            env_a["PROBE_VALUE"] = "SuiteA-Value"
+            env_b["PROBE_VALUE"] = "SuiteB-Value"
+            p_a = subprocess.Popen([str(probe_bin), "-XCTest", "SuiteA-Value"], env=env_a)
+            p_b = subprocess.Popen([str(probe_bin), "-XCTest", "SuiteB-Value"], env=env_b)
+            try:
+                self.assertEqual(p_a.wait(timeout=15), 0)
+                self.assertEqual(p_b.wait(timeout=15), 0)
+            finally:
+                runner.cleanup_userdefaults_suite(env_a.get(runner.USERDEFAULTS_SUITE_ENV))
+                runner.cleanup_userdefaults_suite(env_b.get(runner.USERDEFAULTS_SUITE_ENV))
 
 if __name__ == "__main__":
     unittest.main()

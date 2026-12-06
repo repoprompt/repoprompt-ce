@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptSettingsCore
 
 /// CC owns presentation/drafts only. The selected canonical runtime remains the sole writer.

@@ -623,7 +623,7 @@ extension WorkspaceFileContextStore {
         let rootID = detached.authority.rootEpoch.rootID
         let predecessor = codemapCleanupFlightsByRootID[rootID]
         let cleanupID = UUID()
-        let task = Task { [weak self] in
+        let task = Task(priority: .utility) { [weak self] in
             if let predecessor {
                 await predecessor.task.value
             }
