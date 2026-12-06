@@ -13,7 +13,7 @@ import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension GitService {
-    func getUncommittedFiles(at repoURL: URL) async throws -> [UncommittedFile] {
+    func getUncommittedFiles(at repoURL: URL) async throws -> [VCSUncommittedFile] {
         try await requireCompleteWorkingTreeInspection(at: repoURL)
         let (stdout, stderr, exitCode) = try await runGit(
             ["status", "--porcelain", "--untracked-files=all"],
@@ -24,7 +24,7 @@ extension GitService {
             throw GitError(message: "git status failed: \(stderr)")
         }
 
-        return parseStatusOutput(stdout)
+        return GitOutputParsers.parseStatusOutput(stdout)
     }
 
     /// Get the current HEAD SHA for the repository.
@@ -86,7 +86,7 @@ extension GitService {
 
         // Include per-path size/mtime to invalidate cache when modified file content changes.
         let paths = MCPToolWorkCountDiagnostics.measureGitParse {
-            changedPathsFromPorcelainZ(statusData)
+            GitOutputParsers.changedPathsFromPorcelainZ(statusData)
         }
         let fm = FileManager.default
         for path in Set(paths).sorted() {
@@ -111,47 +111,6 @@ extension GitService {
             statusHash: statusHash,
             generatedAt: Date()
         )
-    }
-
-    func changedPathsFromPorcelainZ(_ data: Data) -> [String] {
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else {
-            return []
-        }
-
-        let entries = text.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-        var paths: [String] = []
-        var i = 0
-        while i < entries.count {
-            let entry = entries[i]
-            guard entry.count >= 3 else {
-                i += 1
-                continue
-            }
-
-            let indexStatus = entry[entry.startIndex]
-            let pathStart = entry.index(entry.startIndex, offsetBy: 3)
-            let path1 = String(entry[pathStart...])
-            guard !path1.isEmpty else {
-                i += 1
-                continue
-            }
-
-            // Renames/copies include a second path after NUL; prefer destination.
-            if indexStatus == "R" || indexStatus == "C" {
-                if i + 1 < entries.count, !entries[i + 1].isEmpty {
-                    paths.append(entries[i + 1])
-                } else {
-                    paths.append(path1)
-                }
-                i += 2
-                continue
-            }
-
-            paths.append(path1)
-            i += 1
-        }
-
-        return paths
     }
 
     /// Get diff between specified branch and working tree
@@ -181,7 +140,7 @@ extension GitService {
 
         if !files.isEmpty, pathspecBytes >= pathspecByteLimit {
             do {
-                let stdin = makePathspecStdinData(files)
+                let stdin = GitOutputParsers.makePathspecStdinData(files)
                 let args = ["diff", "--pathspec-from-file=-", "--pathspec-file-nul", branch]
                 let (stdout, stderr, exitCode) = try await runGit(args, at: repoURL, stdin: stdin)
                 guard exitCode == 0 || exitCode == 1 else {
@@ -189,7 +148,7 @@ extension GitService {
                 }
                 return stdout
             } catch {
-                if !shouldFallbackFromPathspecError(error) {
+                if !GitOutputParsers.shouldFallbackFromPathspecError(error) {
                     throw error
                 }
             }
@@ -358,14 +317,14 @@ extension GitService {
                 if let refArg {
                     args.append(refArg)
                 }
-                let stdin = makePathspecStdinData(cleanedPaths)
+                let stdin = GitOutputParsers.makePathspecStdinData(cleanedPaths)
                 let (stdout, stderr, exitCode) = try await runGitData(args, at: repoURL, stdin: stdin)
                 guard exitCode == 0 || exitCode == 1 else {
                     throw GitError(message: "git diff failed: \(String(decoding: stderr, as: UTF8.self))")
                 }
-                return legacyTextOutput ? Self.diffTextChunkBytes(stdout) : stdout
+                return legacyTextOutput ? GitOutputParsers.diffTextChunkBytes(stdout) : stdout
             } catch {
-                if !shouldFallbackFromPathspecError(error) {
+                if !GitOutputParsers.shouldFallbackFromPathspecError(error) {
                     throw error
                 }
             }
@@ -381,7 +340,7 @@ extension GitService {
             guard exitCode == 0 || exitCode == 1 else {
                 throw GitError(message: "git diff failed: \(String(decoding: stderr, as: UTF8.self))")
             }
-            return legacyTextOutput ? Self.diffTextChunkBytes(stdout) : stdout
+            return legacyTextOutput ? GitOutputParsers.diffTextChunkBytes(stdout) : stdout
         }
 
         if cleanedPaths.count <= maxChunk {
@@ -395,7 +354,7 @@ extension GitService {
             guard exitCode == 0 || exitCode == 1 else {
                 throw GitError(message: "git diff failed: \(String(decoding: stderr, as: UTF8.self))")
             }
-            return legacyTextOutput ? Self.diffTextChunkBytes(stdout) : stdout
+            return legacyTextOutput ? GitOutputParsers.diffTextChunkBytes(stdout) : stdout
         }
 
         var combined = Data()
@@ -410,25 +369,9 @@ extension GitService {
             guard exitCode == 0 || exitCode == 1 else {
                 throw GitError(message: "git diff failed: \(String(decoding: stderr, as: UTF8.self))")
             }
-            Self.appendDiffChunk(stdout, to: &combined, legacyTextOutput: legacyTextOutput)
+            GitOutputParsers.appendDiffChunk(stdout, to: &combined, legacyTextOutput: legacyTextOutput)
         }
         return combined
-    }
-
-    nonisolated static func diffTextChunkBytes(_ output: Data) -> Data {
-        // Preserve the existing text API's per-invocation UTF-8 export behavior.
-        Data((String(data: output, encoding: .utf8) ?? "").utf8)
-    }
-
-    nonisolated static func appendDiffChunk(
-        _ output: Data,
-        to combined: inout Data,
-        legacyTextOutput: Bool
-    ) {
-        let chunk = legacyTextOutput ? diffTextChunkBytes(output) : output
-        guard !chunk.isEmpty else { return }
-        combined.append(chunk)
-        if legacyTextOutput, combined.last != 10 { combined.append(10) }
     }
 
     func getDiffUncommitted(
@@ -563,7 +506,7 @@ extension GitService {
     }
 
     /// Get list of local branches with last commit dates
-    func getLocalBranches(at repoURL: URL, limit: Int? = nil) async throws -> [Branch] {
+    func getLocalBranches(at repoURL: URL, limit: Int? = nil) async throws -> [VCSBranch] {
         var arguments = [
             "for-each-ref",
             "--sort=-committerdate",
@@ -583,7 +526,7 @@ extension GitService {
             throw GitError(message: "git for-each-ref failed: \(stderr)")
         }
 
-        return parseBranchOutputWithDates(stdout)
+        return GitOutputParsers.parseBranchOutputWithDates(stdout)
     }
 
     func gitBranchSwitchOptions(at repoURL: URL) async throws -> GitBranchSwitchOptions {
@@ -609,7 +552,7 @@ extension GitService {
     }
 
     func preflightGitBranchSwitch(branchName: String, at repoURL: URL) async throws -> GitBranchSwitchPreflight {
-        try Self.validateLocalBranchName(branchName)
+        try GitBranchSwitchValidation.validateLocalBranchName(branchName)
         try await requireLocalBranch(branchName, at: repoURL)
         try await requireBranchNotCheckedOutInAnotherWorktree(branchName, at: repoURL)
         let currentBranch = try await currentBranchOrNil(at: repoURL)
@@ -647,12 +590,12 @@ extension GitService {
             guard let self else {
                 throw GitBranchSwitchError.unavailable("git service was released before branch switching")
             }
-            try Self.validateLocalBranchName(request.branchName)
+            try GitBranchSwitchValidation.validateLocalBranchName(request.branchName)
             try await requireLocalBranch(request.branchName, at: repoURL)
 
             let previousBranch = try await currentBranchOrNil(at: repoURL)
             let previousHead = try await getHeadSHA(at: repoURL)
-            try Self.validateExpectedCheckout(
+            try GitBranchSwitchValidation.validateExpectedCheckout(
                 expectedBranch: request.expectedCurrentBranch,
                 expectedHead: request.expectedCurrentHead,
                 actualBranch: previousBranch,
@@ -675,7 +618,7 @@ extension GitService {
             return try await withWorkspaceAuthorityMutation(at: repoURL, kind: .branchSwitch) {
                 let switchResult = try await self.runGit(["switch", "--no-guess", request.branchName], at: repoURL)
                 if switchResult.2 != 0 {
-                    if Self.shouldFallbackFromGitSwitchError(switchResult.1) {
+                    if GitBranchSwitchValidation.shouldFallbackFromGitSwitchError(switchResult.1) {
                         let checkoutResult = try await self.runGit(["checkout", request.branchName], at: repoURL)
                         guard checkoutResult.2 == 0 else {
                             throw GitBranchSwitchError.gitRefused("git checkout failed: \(checkoutResult.1)")
@@ -706,17 +649,6 @@ extension GitService {
     func currentBranchOrNil(at repoURL: URL) async throws -> String? {
         let branch = try await getCurrentBranch(at: repoURL).trimmingCharacters(in: .whitespacesAndNewlines)
         return branch.isEmpty || branch == "HEAD" ? nil : branch
-    }
-
-    static func validateLocalBranchName(_ branchName: String) throws {
-        let trimmed = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed == branchName,
-              !branchName.isEmpty,
-              !branchName.hasPrefix("-"),
-              !branchName.unicodeScalars.contains(where: { CharacterSet.newlines.contains($0) || CharacterSet.controlCharacters.contains($0) })
-        else {
-            throw GitBranchSwitchError.invalidBranchName(branchName)
-        }
     }
 
     func requireLocalBranch(_ branchName: String, at repoURL: URL) async throws {
@@ -762,40 +694,9 @@ extension GitService {
         )
     }
 
-    static func validateExpectedCheckout(
-        expectedBranch: String?,
-        expectedHead: String?,
-        actualBranch: String?,
-        actualHead: String
-    ) throws {
-        if let expectedBranch, expectedBranch != actualBranch {
-            throw GitBranchSwitchError.staleCheckout(
-                expectedBranch: expectedBranch,
-                actualBranch: actualBranch,
-                expectedHead: expectedHead,
-                actualHead: actualHead
-            )
-        }
-        if let expectedHead, expectedHead != actualHead {
-            throw GitBranchSwitchError.staleCheckout(
-                expectedBranch: expectedBranch,
-                actualBranch: actualBranch,
-                expectedHead: expectedHead,
-                actualHead: actualHead
-            )
-        }
-    }
-
-    static func shouldFallbackFromGitSwitchError(_ stderr: String) -> Bool {
-        let lowercased = stderr.lowercased()
-        return lowercased.contains("'switch' is not a git command")
-            || lowercased.contains("unknown command 'switch'")
-            || lowercased.contains("unknown subcommand: switch")
-    }
-
     /// Get list of remote branches with last commit dates, sorted by most recent
     /// Filters out symbolic HEAD refs (e.g., origin/HEAD)
-    func getRemoteBranches(at repoURL: URL, limit: Int = 10) async throws -> [Branch] {
+    func getRemoteBranches(at repoURL: URL, limit: Int = 10) async throws -> [VCSBranch] {
         let (stdout, stderr, exitCode) = try await runGit(
             ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(committerdate:iso8601)", "refs/remotes", "--count=\(limit + 5)"],
             at: repoURL
@@ -807,7 +708,7 @@ extension GitService {
 
         // Parse and filter out HEAD symbolic refs (e.g., origin/HEAD)
         // Reuse parseBranchOutputWithDates since it handles 2-field format (name + date)
-        let branches = parseBranchOutputWithDates(stdout)
+        let branches = GitOutputParsers.parseBranchOutputWithDates(stdout)
             .filter { !$0.name.hasSuffix("/HEAD") }
 
         // Return only up to limit after filtering
@@ -844,7 +745,7 @@ extension GitService {
     }
 
     /// Get recent tags sorted by commit date
-    func getTags(at repoURL: URL, limit: Int = 10) async throws -> [Tag] {
+    func getTags(at repoURL: URL, limit: Int = 10) async throws -> [VCSTag] {
         // Get tags with their commit dates using for-each-ref
         let (stdout, stderr, exitCode) = try await runGit(
             ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(committerdate:iso8601)", "refs/tags", "--count=\(limit)"],
@@ -855,7 +756,7 @@ extension GitService {
             throw GitError(message: "git for-each-ref failed: \(stderr)")
         }
 
-        return parseTagOutputWithDates(stdout)
+        return GitOutputParsers.parseTagOutputWithDates(stdout)
     }
 
     /// Get current branch name
@@ -898,11 +799,11 @@ extension GitService {
     /// - Parameters:
     ///   - base: Comparison baseline (`.head` or `.branch("main")`)
     ///   - repoURL: URL of the repository root
-    /// - Returns: Array of `UncommittedFile` including tracked changes and untracked files
+    /// - Returns: Array of `VCSUncommittedFile` including tracked changes and untracked files
     func getChangedFilesStats(
         relativeTo base: CompareBase,
         at repoURL: URL
-    ) async throws -> [UncommittedFile] {
+    ) async throws -> [VCSUncommittedFile] {
         // Build argument lists ---------------------------------------------------
         let reference: [String] = switch base {
         case .head: ["HEAD"]
@@ -938,11 +839,14 @@ extension GitService {
 
         // Parse outputs ----------------------------------------------------------
         let (statsMap, statusMap) = try MCPToolWorkCountDiagnostics.measureGitParse {
-            try (parseNumstatOutput(numOut), parseNameStatusOutput(nameOut))
+            try (
+                GitOutputParsers.parseNumstatOutput(numOut),
+                GitOutputParsers.parseNameStatusOutput(nameOut)
+            )
         }
 
         // Merge into unified results --------------------------------------------
-        var results: [UncommittedFile] = []
+        var results: [VCSUncommittedFile] = []
         let allPaths = Set(statsMap.keys).union(statusMap.keys)
 
         for path in allPaths {
@@ -951,7 +855,7 @@ extension GitService {
             let additions = tuple?.0
             let deletions = tuple?.1
             try results.append(
-                UncommittedFile(
+                VCSUncommittedFile(
                     path: path.utf8String(),
                     status: status,
                     additions: additions,
@@ -969,7 +873,7 @@ extension GitService {
             if try !allPaths.contains(GitDiffPath(bytes: Data(path.utf8))) {
                 let stats = untrackedLineStats(for: path, repoURL: repoURL)
                 results.append(
-                    UncommittedFile(
+                    VCSUncommittedFile(
                         path: path,
                         status: "??",
                         additions: stats.additions,
@@ -991,58 +895,13 @@ extension GitService {
         }.map(\.file)
     }
 
-    enum DiffStatKind {
-        case numstat
-        case nameStatus
-    }
-
-    func diffArgs(
-        for compare: GitDiffCompareSpec,
-        kind: DiffStatKind
-    ) -> (argsPrefix: [String], refArg: String?) {
-        var argsPrefix = ["diff"]
-        switch compare {
-        case .staged:
-            argsPrefix.append("--cached")
-        case .stagedMergeBase:
-            argsPrefix.append("--cached")
-            argsPrefix.append("--merge-base")
-        case .uncommittedMergeBase:
-            argsPrefix.append("--merge-base")
-        default:
-            break
-        }
-        switch kind {
-        case .numstat:
-            argsPrefix.append(contentsOf: ["--numstat", "-z"])
-        case .nameStatus:
-            argsPrefix.append(contentsOf: ["--name-status", "-z"])
-        }
-
-        let refArg: String? = switch compare {
-        case let .uncommitted(base):
-            base
-        case let .uncommittedMergeBase(base):
-            base
-        case let .staged(base):
-            base
-        case let .stagedMergeBase(base):
-            base
-        case .unstaged:
-            nil
-        case let .revspec(revspec):
-            revspec
-        }
-        return (argsPrefix, refArg)
-    }
-
     func getDiffNumstat(
         compare: GitDiffCompareSpec,
         detectRenames: Bool = false,
         paths: [String]? = nil,
         at repoURL: URL
     ) async throws -> Data {
-        let (argsPrefix, refArg) = diffArgs(for: compare, kind: .numstat)
+        let (argsPrefix, refArg) = GitOutputParsers.diffStatArguments(for: compare, kind: .numstat)
         return try await runDiffData(
             argsPrefix: argsPrefix,
             contextLines: nil,
@@ -1059,7 +918,7 @@ extension GitService {
         paths: [String]? = nil,
         at repoURL: URL
     ) async throws -> Data {
-        let (argsPrefix, refArg) = diffArgs(for: compare, kind: .nameStatus)
+        let (argsPrefix, refArg) = GitOutputParsers.diffStatArguments(for: compare, kind: .nameStatus)
         return try await runDiffData(
             argsPrefix: argsPrefix,
             contextLines: nil,
@@ -1076,7 +935,7 @@ extension GitService {
         detectRenames: Bool = false,
         paths: [String]? = nil,
         at repoURL: URL
-    ) async throws -> [UncommittedFile] {
+    ) async throws -> [VCSUncommittedFile] {
         try compare.validateRevisionArgument()
         if let paths, paths.isEmpty { return [] }
         switch compare {
@@ -1099,10 +958,13 @@ extension GitService {
         async let untrackedFilesTask = includeUntracked ? getUntrackedPaths(paths: paths, at: repoURL) : []
         let (numOut, nameOut, untrackedFiles) = try await (numOutTask, nameOutTask, untrackedFilesTask)
         let (statsMap, statusMap) = try MCPToolWorkCountDiagnostics.measureGitParse {
-            try (parseNumstatOutput(numOut), parseNameStatusOutput(nameOut))
+            try (
+                GitOutputParsers.parseNumstatOutput(numOut),
+                GitOutputParsers.parseNameStatusOutput(nameOut)
+            )
         }
 
-        var results: [UncommittedFile] = []
+        var results: [VCSUncommittedFile] = []
         let allPaths = Set(statsMap.keys).union(statusMap.keys)
 
         for path in allPaths {
@@ -1111,7 +973,7 @@ extension GitService {
             let additions = tuple?.0
             let deletions = tuple?.1
             try results.append(
-                UncommittedFile(
+                VCSUncommittedFile(
                     path: path.utf8String(),
                     status: status,
                     additions: additions,
@@ -1127,7 +989,7 @@ extension GitService {
                 if try !allPaths.contains(GitDiffPath(bytes: Data(path.utf8))) {
                     let stats = untrackedLineStats(for: path, repoURL: repoURL)
                     results.append(
-                        UncommittedFile(
+                        VCSUncommittedFile(
                             path: path,
                             status: "??",
                             additions: stats.additions,
@@ -1187,17 +1049,7 @@ extension GitService {
         guard exit == 0 else {
             throw GitError(message: "git rev-list failed: \(stderr)")
         }
-        let parts = stdout
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: "\t")
-            .map(String.init)
-        guard parts.count == 2,
-              let behind = Int(parts[0]),
-              let ahead = Int(parts[1])
-        else {
-            throw GitError(message: "Unexpected rev-list output: \(stdout)")
-        }
-        return (ahead: ahead, behind: behind)
+        return try GitOutputParsers.parseAheadBehind(stdout)
     }
 
     // MARK: - Unified Git Tool Support
@@ -1214,22 +1066,6 @@ extension GitService {
         return result.isEmpty ? nil : result
     }
 
-    /// Structured working directory status.
-    struct WorkingStatus: Equatable {
-        let staged: [String]
-        let modified: [String]
-        let untracked: [String]
-    }
-
-    struct RepositoryStatus: Equatable {
-        let branch: String?
-        let headID: String?
-        let upstream: String?
-        let ahead: Int?
-        let behind: Int?
-        let workingStatus: WorkingStatus
-    }
-
     func requireCompleteWorkingTreeInspection(at repoURL: URL) async throws {
         // The passive status fence suppresses Git's recursive submodule status:
         // children have independent executable configuration that has not been
@@ -1243,7 +1079,7 @@ extension GitService {
     }
 
     /// Read branch metadata and working-tree state from one porcelain-v2 snapshot.
-    func getRepositoryStatus(at repoURL: URL) async throws -> RepositoryStatus {
+    func getRepositoryStatus(at repoURL: URL) async throws -> VCSRepositoryStatus {
         try await requireCompleteWorkingTreeInspection(at: repoURL)
         let args = ["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"]
         let (stdout, stderr, exitCode) = try await runGit(args, at: repoURL)
@@ -1253,13 +1089,13 @@ extension GitService {
         let parsed = try MCPToolWorkCountDiagnostics.measureGitParse {
             try GitStatusPorcelainV2Parser.parse(stdout)
         }
-        return RepositoryStatus(
+        return VCSRepositoryStatus(
             branch: parsed.branch,
             headID: parsed.headID,
             upstream: parsed.upstream,
             ahead: parsed.ahead,
             behind: parsed.behind,
-            workingStatus: WorkingStatus(
+            workingStatus: VCSWorkingStatus(
                 staged: parsed.staged,
                 modified: parsed.modified,
                 untracked: parsed.untracked
@@ -1268,7 +1104,7 @@ extension GitService {
     }
 
     /// Compatibility wrapper for callers that only need working-tree paths.
-    func getWorkingStatus(at repoURL: URL) async throws -> WorkingStatus {
+    func getWorkingStatus(at repoURL: URL) async throws -> VCSWorkingStatus {
         try await getRepositoryStatus(at: repoURL).workingStatus
     }
 

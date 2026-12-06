@@ -356,7 +356,7 @@ final class GitRevisionArgumentTests: XCTestCase {
         let backend = GitBackend(gitService: service)
         for ref in ["annotated", "lightweight"] {
             let metadata = try await service.commitInfo(ref: ref, at: root)
-            XCTAssertEqual(metadata.sha, taggedCommit, ref)
+            XCTAssertEqual(metadata.id, taggedCommit, ref)
             XCTAssertEqual(metadata.message, "Tagged commit", ref)
             // Exercise the app show flow: backend metadata ID becomes the diff revision.
             let info = try await backend.commitInfo(ref: ref, at: root)

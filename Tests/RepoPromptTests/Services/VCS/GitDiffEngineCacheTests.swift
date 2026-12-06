@@ -133,6 +133,42 @@ import XCTest
             XCTAssertEqual(snapshot.replacementCount, 1)
         }
 
+        func testEditAfterStagedRenameRefreshesCachedDiff() async throws {
+            let fixture = try ReviewGitRepositoryFixture(name: #function)
+            let repo = try fixture.makeRepository(named: "repo", files: ["Original.swift": "let value = 1\n"])
+            try fixture.runGit(["config", "status.renames", "true"], at: repo)
+            try fixture.runGit(["mv", "Original.swift", "Renamed.swift"], at: repo)
+            try fixture.write("let value = 2\n", to: "Renamed.swift", at: repo)
+
+            let git = GitService()
+            let statusBefore = try await git.getStatusPorcelainZ(at: repo)
+            XCTAssertEqual(statusBefore, Data("RM Renamed.swift\0Original.swift\0".utf8))
+
+            let engine = GitDiffEngine(vcsService: VCSService(), gitService: git)
+            let initial = try await engine.diffText(
+                target: .uncommitted(base: "HEAD"),
+                scope: .all,
+                selectedAbsolutePaths: [],
+                repoURL: repo
+            )
+            XCTAssertTrue(initial.text.contains("+let value = 2"))
+
+            // The status records stay the same while the destination's file metadata changes.
+            try fixture.write("let value = 30\n", to: "Renamed.swift", at: repo)
+            let statusAfter = try await git.getStatusPorcelainZ(at: repo)
+            XCTAssertEqual(statusAfter, statusBefore)
+
+            let fresh = try await engine.diffText(
+                target: .uncommitted(base: "HEAD"),
+                scope: .all,
+                selectedAbsolutePaths: [],
+                repoURL: repo
+            )
+            XCTAssertNotEqual(fresh.fingerprint.statusHash, initial.fingerprint.statusHash)
+            XCTAssertTrue(fresh.text.contains("+let value = 30"))
+            XCTAssertFalse(fresh.text.contains("+let value = 2"))
+        }
+
         func testForcedRefreshReplacesStaleSameKeyEntryForLaterCachedReads() {
             // Simulates force-refresh (allowCachedResult:false) when fingerprint/statusHash is
             // unchanged across content edits: recompute must admit/replace so the next

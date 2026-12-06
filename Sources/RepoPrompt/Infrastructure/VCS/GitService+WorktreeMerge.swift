@@ -73,7 +73,7 @@ extension GitService {
         if exitCode == 1 {
             return GitWorktreeMergeConflictPrediction(
                 status: .conflicts,
-                files: parseMergeTreeConflictFiles(stdout),
+                files: GitOutputParsers.parseMergeTreeConflictFiles(stdout),
                 message: stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "git merge-tree predicted conflicts" : nil
             )
         }
@@ -483,31 +483,7 @@ extension GitService {
             .sorted()
     }
 
-    func parseMergeTreeConflictFiles(_ stdout: String) -> [String] {
-        stdout.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !isHexObjectID($0) }
-            .sorted()
-    }
-
-    func isHexObjectID(_ text: String) -> Bool {
-        guard text.count >= 40 else { return false }
-        return text.allSatisfy { character in
-            character.isNumber || ("a" ... "f").contains(character.lowercased())
-        }
-    }
-
     // Get uncommitted modified files in the repository
-}
-
-private extension GitService.WorkingStatus {
-    var isClean: Bool {
-        staged.isEmpty && modified.isEmpty && untracked.isEmpty
-    }
-
-    var changedPaths: [String] {
-        Array(Set(staged + modified + untracked)).sorted()
-    }
 }
 
 // MARK: - Worktree Merge Advisory Lock
