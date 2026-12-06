@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDesignSystem
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
@@ -417,38 +418,4 @@ final class AgentFileTagSuggestionService {
         let rootLabel = fallbackRootLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return rootLabel.isEmpty ? nil : rootLabel
     }
-
-    #if DEBUG
-
-        // MARK: - Testing support
-
-        func seedCandidateCacheForTesting(tokenPaths: [String]) {
-            cachedCandidates = tokenPaths.map { tokenPath in
-                let basename = (tokenPath as NSString).lastPathComponent
-                return FileCandidate(
-                    displayName: basename,
-                    disambiguationLabel: nil,
-                    commitDisplayText: tokenPath,
-                    matchName: basename,
-                    tokenRelativePath: tokenPath,
-                    scoreRelativePath: tokenPath,
-                    nameLower: basename.lowercased(),
-                    scorePathLower: tokenPath.lowercased(),
-                    standardizedFullPath: tokenPath,
-                    expandedSubtitle: Self.expandedSubtitleLabel(
-                        for: tokenPath,
-                        fallbackRootLabel: nil
-                    )
-                )
-            }
-        }
-
-        var cachedCandidateCountForTesting: Int {
-            cachedCandidates.count
-        }
-
-        var pathSearchIndexIsBuiltForTesting: Bool {
-            false
-        }
-    #endif
 }

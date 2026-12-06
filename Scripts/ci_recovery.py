@@ -172,8 +172,12 @@ def plan(run: dict, jobs: list[dict], diagnostics: dict[int, str], artifacts: li
                         positive(roots[0]['id']))
     if any(cause == 'evicted' for _, cause in causes):
         if len(causes) != 1:
-            if all(cause == 'evicted' and job.get('name') in SHARD_WORKERS for job, cause in causes):
-                return Decision('retry_failed', 'Only positively identified current-main shard evictions remain; retain successful siblings.')
+            if all(
+                cause == 'evicted' and (job.get('name') in SHARD_WORKERS
+                                        or STAGE_GROUPS.get(job.get('name')) == 'ci-sentry-main')
+                for job, cause in causes
+            ):
+                return Decision('retry_failed', 'Only positively identified current-main shard or Sentry evictions remain; retain successful jobs.')
             return Decision('none', 'More than one independent failure prevents an isolated concurrency recovery.')
         return Decision('retry_job', 'The current main candidate was evicted from a pending CI stage; retry uses its own run group.',
                         positive(causes[0][0]['id']))

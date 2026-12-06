@@ -1,5 +1,6 @@
 // ResizableTextField.swift
 import AppKit
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptWorkspaceContext
 import SwiftUI

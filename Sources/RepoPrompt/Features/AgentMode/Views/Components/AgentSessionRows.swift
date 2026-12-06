@@ -1,5 +1,6 @@
 import AppKit
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import SwiftUI
 

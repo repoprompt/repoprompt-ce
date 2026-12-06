@@ -1,4 +1,5 @@
 import Combine
+import RepoPromptDesignSystem
 import SwiftUI
 
 private enum UpdateAvailableToolbarSnapshot: Equatable {
