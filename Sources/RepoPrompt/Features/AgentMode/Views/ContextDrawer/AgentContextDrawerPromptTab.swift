@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptVCS

@@ -1,133 +1,89 @@
-import RepoPromptFileSystem
-
 //
 //  Changelog.swift
 import Foundation
 import MarkdownUI
+import OSLog
+import RepoPromptDesignSystem
+import RepoPromptFoundation
 import SwiftUI
 
-struct Version: Identifiable {
-    let id: String
-    let buildNumber: Int
-    let date: Date
-    let changes: String
-}
+typealias Version = ChangelogVersion
 
 class Changelog {
-    static let initialAgentReleaseNotes = """
-    ### New: Repo Prompt Agent
-    A completely new way to use Repo Prompt. Repo Prompt Agent is a fully integrated agent harness that brings interactive, agentic coding sessions directly into the app.
-
-    - **Full native support for Codex** - Rich integration with the Codex app server for the best agent experience
-    - **Beta support for Claude Code and Gemini** - Interactive agentic sessions via headless CLIs (long chats may have limitations)
-    - **First-class Context Builder integration** - Agents can leverage Repo Prompt's context building workflows for deeper codebase understanding
-    - **Optional edit review** - Review and approve each edit the agent makes before it's applied
-    - **Image support** - Paste or drag-and-drop images into agent conversations
-    - **Session management** - Resume sessions, track token usage, and manage multiple agent conversations
-    - **Configurable tool preferences (Codex)** - Control which tools agents can use, including approval policies and sandbox modes
-    - **Selectable reasoning effort (Codex)** - Fine-tune agent behavior with adjustable reasoning effort levels
-
-    ### New: Agent Onboarding
-    - Guided onboarding wizard for setting up Agent Mode, including license activation, provider testing, and MCP server configuration
-    """
-
-    static let planStreamingReleaseNotes = """
-    ### New Features
-    - Added reasoning/thinking display for plan generation - see the model's thought process in a collapsible section
-    - Plan preset locking ensures consistent settings during context builder operations
-
-    ### Improvements
-    - Better cancellation support for async operations - more responsive UI when stopping queries
-    - Improved streaming with proper cleanup to prevent hangs
-    - Enhanced tab busy state indicators for plan generation
-    - Better text sync behavior on tab changes
-
-    ### Fixes
-    - Fixed potential resource leaks during streaming cancellation
-    """
-
-    static let current = Version(
-        id: "2.1.24",
-        buildNumber: 326,
-        date: ISO8601DateFormatter().date(from: "2026-05-09T00:00:00Z") ?? Date(),
-        changes: """
-        ## [2.1.24] - 2026-05-09
-
-        ### Improvements
-        - Codex /goal now works alongside selected app workflows, and typed goal objectives appear immediately as user bubbles in Agent Mode
-        - Staged /goal drafts are now visible in the Agent Mode status row
-        - ask_user prompts no longer expire while you're typing your answer
-        - Faster file tree updates during heavy filesystem activity
-        - Updated Z.ai GLM defaults to GLM-5.2 with 1M-context Claude Code routing support
-
-        ### Fixes
-        - MCP `read_file` now returns exact paths reusable by `apply_edits`, and rejects fuzzy basename or suffix matches
-        - Fixed file tree churn when folders changed on disk
-        - Fixed Oracle preview transcripts showing in the wrong chat
-        - Fixed the prompt export copy button disappearing in long Agent Mode sessions
-        - Fixed Codex goal tracking when using /goal control actions
-        - Deep Plan now waits for you instead of silently defaulting when an involvement checkpoint times out
-
-        ### Notes
-        - The agent_run MCP/CLI surface no longer accepts the native_workflow parameter — Codex /goal and /computer-use remain available as in-app slash commands
-        """
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.repoprompt.ce",
+        category: "Changelog"
     )
 
-    static let _210 = Version(
-        id: "2.1.0",
-        buildNumber: 302,
-        date: ISO8601DateFormatter().date(from: "2026-04-02T00:00:00Z") ?? Date(),
-        changes: """
-        ## [2.1.0] - 2026-04-02
+    private static let catalog: ChangelogCatalog = loadBundledCatalog()
 
-        ### New Features
-        - MCP-controlled agents and sub-agents — start and steer Agent Mode sessions from external MCP clients or the CLI, with cross-family sub-agent support (Claude can steer Codex, Codex can steer Claude)
-        - Agent role defaults — configure default models per agent role (explore, engineer, pair, design) with per-role override controls
+    static var current: Version {
+        catalog.current
+    }
 
-        ### Improvements
-        - Faster window restore — consolidated session data loading for less main-thread blocking
-        - Cleaner MCP API — dedicated manage_selection and prompt tools replace context_state; chat tools renamed to oracle for consistency
-        - New context_bind tool — easier workspace binding via working directories
-        - Cmd+W now stashes compose tabs instead of closing them
-
-        ### Fixes
-        - Improved app stability — fixed crashes on deeply nested directory trees
-        - Fixed memory retention issues for large repositories
-        - Fixed file_search hanging on regex patterns with .* or .+ quantifiers
-        - Fixed detached transcript jump-to-top restore
-        """
-    )
-
-    static let history: [Version] =
-        recentHistory + archive16To15History + earlyHistory
+    static var history: [Version] {
+        catalog.entries
+    }
 
     static var currentVersionString: String {
-        current.buildNumber == 1 ? current.id : "\(current.id) (\(current.buildNumber))"
+        catalog.currentVersionString
     }
 
     static var currentVersionStringLabel: String {
-        "\(current.id)"
+        catalog.currentVersionStringLabel
     }
 
     static func formattedChangelog(for version: Version) -> String {
-        // Don't show build number for current version since it's in the title
-        if version.buildNumber == current.buildNumber {
-            "\n\(version.changes)"
-        } else {
-            """
-            ---
-            ## Version \(version.id)
-            \(version.changes)
-            """
-        }
+        catalog.formattedChangelog(for: version)
     }
 
     static var fullChangelog: String {
-        history.map { formattedChangelog(for: $0) }.joined(separator: "\n\n")
+        catalog.fullChangelog
+    }
+
+    private static func loadBundledCatalog() -> ChangelogCatalog {
+        if let url = resolvedResourceURL() {
+            do {
+                return try ChangelogResourceLoader.load(from: url)
+            } catch {
+                logger.error("Failed to load bundled changelog resource at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                assertionFailure("Failed to load bundled changelog resource at \(url.path): \(error.localizedDescription)")
+            }
+        } else {
+            logger.error("Missing bundled changelog resource (\(ChangelogResourceLoader.resourceName).\(ChangelogResourceLoader.resourceExtension))")
+            assertionFailure("Missing bundled changelog resource (\(ChangelogResourceLoader.resourceName).\(ChangelogResourceLoader.resourceExtension))")
+        }
+
+        let fallbackID = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+        let fallbackBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init) ?? 0
+        return .fallback(id: fallbackID, buildNumber: fallbackBuild)
+    }
+
+    private static func resolvedResourceURL() -> URL? {
+        if let bundledURL = Bundle.main.url(
+            forResource: ChangelogResourceLoader.resourceName,
+            withExtension: ChangelogResourceLoader.resourceExtension
+        ) {
+            return bundledURL
+        }
+
+        #if DEBUG
+            // Unpackaged swift test / swift run processes do not have RepoPrompt.app's Contents/Resources.
+            let repoRelativeURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // App
+                .deletingLastPathComponent() // RepoPrompt
+                .deletingLastPathComponent() // Sources
+                .deletingLastPathComponent() // repo root
+                .appendingPathComponent("AppResources", isDirectory: true)
+                .appendingPathComponent("\(ChangelogResourceLoader.resourceName).\(ChangelogResourceLoader.resourceExtension)")
+            if FileManager.default.fileExists(atPath: repoRelativeURL.path) {
+                return repoRelativeURL
+            }
+        #endif
+
+        return nil
     }
 }
-
-import MarkdownUI
 
 class VersionManager: ObservableObject {
     @Published var shouldShowVersionPopup = false

@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Quick-access popover for sub-agent permission policy in Agent Mode.

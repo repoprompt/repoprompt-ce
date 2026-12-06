@@ -297,6 +297,13 @@ def render_project(repository_relative_path: str) -> str:
     folder_section = "\n".join(
         f"\t\t{folder_ids[name]} /* {name} */ = {{isa = PBXFileSystemSynchronizedRootGroup; path = {repository_relative_path}/{name}; sourceTree = \"<group>\"; }};"
         for name in folder_names
+        if name != "Packages"
+    )
+    # A synchronized group registers nested Swift packages as workspace members.
+    # Browse Packages as a folder so the root package alone supplies the native products.
+    packages_reference = (
+        f"\t\t{folder_ids['Packages']} /* Packages */ = {{isa = PBXFileReference; lastKnownFileType = folder; "
+        f'path = {repository_relative_path}/Packages; sourceTree = "<group>"; }};'
     )
     file_section = "\n".join(
         f"\t\t{file_ids[name]} /* {name} */ = {{isa = PBXFileReference; lastKnownFileType = {file_type}; path = {repository_relative_path}/{name}; sourceTree = \"<group>\"; }};"
@@ -320,6 +327,7 @@ def render_project(repository_relative_path: str) -> str:
 \tobjects = {{
 
 /* Begin PBXFileReference section */
+{packages_reference}
 {file_section}
 /* End PBXFileReference section */
 
@@ -927,7 +935,7 @@ def validate_xcodebuild_list(destination: Path) -> None:
     except json.JSONDecodeError as error:
         raise GeneratorError(f"xcodebuild -list returned invalid JSON: {error}") from error
     schemes = set(payload.get("workspace", {}).get("schemes", []))
-    required = {APP_SCHEME, MCP_SCHEME, TEST_SCHEME, "RepoPrompt"}
+    required = {APP_SCHEME, MCP_SCHEME, TEST_SCHEME, "RepoPrompt", "repoprompt-mcp"}
     missing = sorted(required - schemes)
     if missing:
         available = ", ".join(sorted(schemes)) or "none"

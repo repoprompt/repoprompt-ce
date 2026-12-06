@@ -68,18 +68,4 @@ actor MCPAskUserPresentationCoordinator {
             values.removeValue(forKey: key)
         }
     }
-
-    #if DEBUG
-        func test_hasPresentation(requestID: UUID) -> Bool {
-            cancellations[requestID] != nil
-        }
-
-        func test_wasCancelledBeforeRegistration(requestID: UUID) -> Bool {
-            cancelledBeforeRegistration[requestID] != nil
-        }
-
-        func test_tombstoneCounts() -> (early: Int, completed: Int) {
-            (cancelledBeforeRegistration.count, completed.count)
-        }
-    #endif
 }

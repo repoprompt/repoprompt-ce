@@ -7,6 +7,7 @@
 //
 
 import Cocoa
+import RepoPromptDesignSystem
 import SwiftUI
 
 // MARK: - SwiftUI Views for Titlebar Buttons
