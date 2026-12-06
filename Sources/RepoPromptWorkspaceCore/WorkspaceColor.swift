@@ -1,5 +1,4 @@
-import AppKit
-import SwiftUI
+import Foundation
 
 /// The fixed palette a user can assign to a workspace (`workspace.json` key `color`).
 ///
@@ -7,7 +6,7 @@ import SwiftUI
 /// `docs/architecture/workspace-colors.md`): never rename or reuse one. Declaration order is the
 /// menu order. Each colour renders its exact light/dark hex value through an appearance-resolving
 /// `NSColor`, so external readers that copy the table match pixel for pixel.
-enum WorkspaceColor: String, CaseIterable, Identifiable {
+public enum WorkspaceColor: String, CaseIterable, Identifiable, Sendable {
     case red
     case orange
     case yellow
@@ -23,11 +22,11 @@ enum WorkspaceColor: String, CaseIterable, Identifiable {
     case brown
     case grey
 
-    var id: String {
+    public var id: String {
         rawValue
     }
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .red: "Red"
         case .orange: "Orange"
@@ -49,12 +48,12 @@ enum WorkspaceColor: String, CaseIterable, Identifiable {
 
     /// VoiceOver label shared by every dot that shows this colour; the workspace stickers also use
     /// it as their accessibility value.
-    var accessibilityLabel: String {
+    public var accessibilityLabel: String {
         "Workspace color: \(displayName)"
     }
 
     /// sRGB value for light appearances (darker, for contrast on light chrome).
-    var lightHex: UInt32 {
+    public var lightHex: UInt32 {
         switch self {
         case .red: 0xB83A3A
         case .orange: 0xC8612C
@@ -74,7 +73,7 @@ enum WorkspaceColor: String, CaseIterable, Identifiable {
     }
 
     /// sRGB value for dark appearances (brighter, for contrast on dark chrome).
-    var darkHex: UInt32 {
+    public var darkHex: UInt32 {
         switch self {
         case .red: 0xE06C6C
         case .orange: 0xE38C5A
@@ -93,78 +92,43 @@ enum WorkspaceColor: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Appearance-aware colour: the dark value for dark appearances, else the light value.
-    var nsColor: NSColor {
-        let light = Self.srgb(lightHex)
-        let dark = Self.srgb(darkHex)
-        return NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-        }
-    }
-
-    var color: Color {
-        Color(nsColor: nsColor)
-    }
-
-    /// A small filled circle for menu items. Not a template image, so menus keep its colour; it
-    /// draws lazily, so it follows the menu's appearance.
-    var menuSwatchImage: NSImage {
-        let fill = nsColor
-        let image = NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
-            let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 1, dy: 1))
-            fill.setFill()
-            circle.fill()
-            NSColor.labelColor.withAlphaComponent(0.15).setStroke()
-            circle.lineWidth = 0.5
-            circle.stroke()
-            return true
-        }
-        image.isTemplate = false
-        image.accessibilityDescription = displayName
-        return image
-    }
-
     /// Maps a persisted id to a colour. Trims and lowercases; empty or unknown ids mean None.
-    static func resolve(_ id: String?) -> WorkspaceColor? {
+    public static func resolve(_ id: String?) -> WorkspaceColor? {
         guard let id = normalizedID(id) else { return nil }
         return WorkspaceColor(rawValue: id)
     }
 
     /// The canonical stored form of an id: trimmed and lowercased, nil when empty. Unknown ids are
     /// kept, so an id written by a newer build survives a re-save.
-    static func normalizedID(_ id: String?) -> String? {
+    public static func normalizedID(_ id: String?) -> String? {
         guard let trimmed = id?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !trimmed.isEmpty
         else { return nil }
         return trimmed
     }
-
-    private static func srgb(_ hex: UInt32) -> NSColor {
-        NSColor(
-            srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-            green: CGFloat((hex >> 8) & 0xFF) / 255,
-            blue: CGFloat(hex & 0xFF) / 255,
-            alpha: 1
-        )
-    }
 }
 
 /// One swatch in the workspace colour picker: None (`color == nil`) or a palette colour.
-struct WorkspaceColorPickerOption: Equatable, Identifiable {
-    let color: WorkspaceColor?
-    let isSelected: Bool
+public struct WorkspaceColorPickerOption: Equatable, Identifiable, Sendable {
+    public let color: WorkspaceColor?
+    public let isSelected: Bool
 
-    var id: String {
+    public init(color: WorkspaceColor?, isSelected: Bool) {
+        self.color = color
+        self.isSelected = isSelected
+    }
+
+    public var id: String {
         color?.rawValue ?? ""
     }
 
     /// Tooltip and VoiceOver label for the swatch.
-    var label: String {
+    public var label: String {
         color?.displayName ?? "None"
     }
 
     /// None first, then the palette in declaration order; exactly one option matches `selection`.
-    static func options(selection: WorkspaceColor?) -> [WorkspaceColorPickerOption] {
+    public static func options(selection: WorkspaceColor?) -> [WorkspaceColorPickerOption] {
         ([nil] + WorkspaceColor.allCases.map(Optional.some)).map { color in
             WorkspaceColorPickerOption(color: color, isSelected: color == selection)
         }

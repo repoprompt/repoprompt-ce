@@ -7,6 +7,7 @@ import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 extension PromptViewModel {

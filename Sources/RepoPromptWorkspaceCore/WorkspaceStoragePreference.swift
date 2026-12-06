@@ -9,12 +9,12 @@ import Foundation
 /// exactly that inherited value process-locally (unless it lies inside this run's sandbox). Values a
 /// test's own fixtures set are always honored. Nothing is written or deleted. Without the runner's
 /// variables (every product launch) the stored value is used as is.
-enum WorkspaceStoragePreference {
-    static let key = "GlobalCustomStorageURL"
-    static let testSandboxEnvironmentKey = "REPOPROMPT_TEST_SANDBOX_ROOT"
-    static let inheritedPreferenceEnvironmentKey = "REPOPROMPT_TEST_INHERITED_STORAGE_PREFERENCE"
+public enum WorkspaceStoragePreference {
+    public static let key = "GlobalCustomStorageURL"
+    public static let testSandboxEnvironmentKey = "REPOPROMPT_TEST_SANDBOX_ROOT"
+    public static let inheritedPreferenceEnvironmentKey = "REPOPROMPT_TEST_INHERITED_STORAGE_PREFERENCE"
 
-    static func customStoragePath(
+    public static func customStoragePath(
         defaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
