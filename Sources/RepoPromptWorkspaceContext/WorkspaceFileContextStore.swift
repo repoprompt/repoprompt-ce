@@ -390,12 +390,7 @@ package actor WorkspaceFileContextStore {
         )
     ] = [:]
     var appliedIndexGenerationsByRootID: [UUID: UInt64] = [:]
-    var sliceRebaseSourceEntries: [SliceRebaseSourceCacheKey: SliceRebaseSourceCacheEntry] = [:]
-    var sliceRebaseSourceEstimatedBytes = 0
-    var sliceRebaseSourceAccessOrdinal: UInt64 = 0
-    static let maxSliceRebaseSourceEntryCount = 64
-    static let maxSliceRebaseSourceTotalBytes = 32 * 1024 * 1024
-    static let maxSliceRebaseSourceEntryBytes = 8 * 1024 * 1024
+    var sliceRebaseSourceCache = WorkspaceSliceRebaseSourceCache()
     var watcherPublisherAttachmentsByKey: [WatcherInfrastructureKey: WatcherPublisherAttachment] = [:]
     var watcherInfrastructureFlightsByKey: [WatcherInfrastructureKey: WatcherInfrastructureFlight] = [:]
     var explicitWatcherDemandRootIDs = Set<UUID>()

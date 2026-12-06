@@ -1,18 +1,17 @@
 import CryptoKit
 import Foundation
 import RepoPromptFoundation
-import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 #if DEBUG
-    enum WorkspaceSelectionDebugSignature {
-        static func fields(for selection: StoredSelection, prefix: String = "selection") -> [String: String] {
+    package enum WorkspaceSelectionDebugSignature {
+        package static func fields(for selection: StoredSelection, prefix: String = "selection") -> [String: String] {
             var result = counts(for: selection, prefix: prefix)
             result["\(prefix)Signature"] = signature(for: selection)
             return result
         }
 
-        static func counts(for selection: StoredSelection, prefix: String = "selection") -> [String: String] {
+        package static func counts(for selection: StoredSelection, prefix: String = "selection") -> [String: String] {
             [
                 "\(prefix)SelectedPaths": "\(selection.selectedPaths.count)",
                 "\(prefix)ManualCodemapPaths": "\(selection.manualCodemapPaths.count)",
@@ -22,7 +21,7 @@ import RepoPromptWorkspaceCore
             ]
         }
 
-        static func unprefixedFields(for selection: StoredSelection) -> [String: String] {
+        package static func unprefixedFields(for selection: StoredSelection) -> [String: String] {
             [
                 "selectionSignature": signature(for: selection),
                 "selectedPaths": "\(selection.selectedPaths.count)",
@@ -33,7 +32,7 @@ import RepoPromptWorkspaceCore
             ]
         }
 
-        static func signature(for selection: StoredSelection) -> String {
+        package static func signature(for selection: StoredSelection) -> String {
             let payload = canonicalLines(for: selection).joined(separator: "\n")
             let digest = SHA256.hash(data: Data(payload.utf8))
             let hex = digest.map { String(format: "%02x", $0) }.joined()

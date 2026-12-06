@@ -160,29 +160,7 @@ extension WorkspaceFileContextStore {
     }
 
     func scopeDiscriminator(_ scope: WorkspaceLookupRootScope) -> UInt64 {
-        switch scope {
-        case .visibleWorkspace:
-            return 0
-        case .visibleWorkspacePlusGitData:
-            return 1
-        case .allLoaded:
-            return 2
-        case .allLoadedExcludingGitData:
-            return 3
-        case let .sessionBoundWorkspace(canonicalRootPaths, physicalRootPaths):
-            var hasher = Hasher()
-            hasher.combine("sessionBoundWorkspace")
-            hasher.combine(normalizedSessionSelectorPaths(canonicalRootPaths).sorted())
-            hasher.combine(normalizedSessionSelectorPaths(physicalRootPaths).sorted())
-            return UInt64(bitPattern: Int64(hasher.finalize()))
-        case let .validatedSessionBoundWorkspace(canonicalRoots, physicalRoots, includesGitData):
-            var hasher = Hasher()
-            hasher.combine(includesGitData)
-            hasher.combine("validatedSessionBoundWorkspace")
-            hasher.combine(canonicalRoots.sorted { $0.id.uuidString < $1.id.uuidString })
-            hasher.combine(physicalRoots.sorted { $0.id.uuidString < $1.id.uuidString })
-            return UInt64(bitPattern: Int64(hasher.finalize()))
-        }
+        WorkspaceCatalogScopePolicy.scopeDiscriminator(scope)
     }
 
     func withCodemapPathLocalCatalogMutation<T>(
@@ -243,33 +221,14 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    static let catalogGenerationScopes: [WorkspaceLookupRootScope] = [
-        .visibleWorkspace,
-        .visibleWorkspacePlusGitData,
-        .allLoaded,
-        .allLoadedExcludingGitData
-    ]
+    static let catalogGenerationScopes = WorkspaceCatalogScopePolicy.catalogGenerationScopes
 
     func scopeIncludesAnyRootKind(_ scope: WorkspaceLookupRootScope, _ kinds: Set<WorkspaceRootKind>) -> Bool {
-        switch scope {
-        case .visibleWorkspace:
-            kinds.contains(.primaryWorkspace)
-        case .visibleWorkspacePlusGitData:
-            kinds.contains(.primaryWorkspace) || kinds.contains(.workspaceGitData)
-        case .allLoaded:
-            true
-        case .allLoadedExcludingGitData:
-            kinds.contains { $0 != .workspaceGitData }
-        case .sessionBoundWorkspace:
-            kinds.contains(.primaryWorkspace) || kinds.contains(.sessionWorktree)
-        case let .validatedSessionBoundWorkspace(_, _, includesGitData):
-            kinds.contains(.primaryWorkspace) || kinds.contains(.sessionWorktree)
-                || (includesGitData && kinds.contains(.workspaceGitData))
-        }
+        WorkspaceCatalogScopePolicy.scopeIncludesAnyRootKind(scope, kinds)
     }
 
     func normalizedSessionSelectorPaths(_ paths: Set<String>) -> Set<String> {
-        Set(paths.map { StandardizedPath.absolute(($0 as NSString).expandingTildeInPath) })
+        WorkspaceCatalogScopePolicy.normalizedSessionSelectorPaths(paths)
     }
 
     func rootsForPathLookup(scope: WorkspaceLookupRootScope) -> [WorkspaceRootRecord] {
@@ -281,54 +240,15 @@ extension WorkspaceFileContextStore {
     func rootsForPathLookupIgnoringPublishedAuthority(
         scope: WorkspaceLookupRootScope
     ) -> [WorkspaceRootRecord] {
-        let allRoots = roots()
-        switch scope {
-        case .visibleWorkspace:
-            return allRoots.filter { $0.kind == .primaryWorkspace && !isDetachedRetainedRoot($0.id) }
-        case .visibleWorkspacePlusGitData:
-            return allRoots.filter { ($0.kind == .primaryWorkspace || $0.kind == .workspaceGitData) && !isDetachedRetainedRoot($0.id) }
-        case .allLoaded:
-            return allRoots
-        case .allLoadedExcludingGitData:
-            return allRoots.filter { $0.kind != .workspaceGitData }
-        case let .sessionBoundWorkspace(canonicalRootPaths, physicalRootPaths):
-            let normalizedCanonicalRootPaths = normalizedSessionSelectorPaths(canonicalRootPaths)
-            let normalizedPhysicalRootPaths = normalizedSessionSelectorPaths(physicalRootPaths)
-            return allRoots.filter { root in
-                switch root.kind {
-                case .primaryWorkspace:
-                    normalizedCanonicalRootPaths.contains(root.standardizedFullPath)
-                case .sessionWorktree:
-                    normalizedPhysicalRootPaths.contains(root.standardizedFullPath)
-                case .workspaceGitData, .supplementalSystem:
-                    false
-                }
-            }
-        case let .validatedSessionBoundWorkspace(canonicalRoots, physicalRoots, includesGitData):
-            guard case let .valid(selector) = WorkspaceLookupRootSelectorValidator.validate(
-                canonicalRoots: canonicalRoots,
-                physicalRoots: physicalRoots
-            ) else { return [] }
-            return allRoots.filter { root in
-                switch root.kind {
-                case .primaryWorkspace:
-                    selector.canonicalRootPathsByID[root.id] == root.standardizedFullPath
-                case .sessionWorktree:
-                    selector.physicalRootPathsByID[root.id] == root.standardizedFullPath
-                case .workspaceGitData:
-                    includesGitData && !canonicalRoots.isEmpty && physicalRoots.isEmpty
-                case .supplementalSystem:
-                    false
-                }
-            }
-        }
+        WorkspaceCatalogScopePolicy.rootsMatchingScope(
+            scope,
+            allRoots: roots(),
+            isDetachedRetainedRoot: isDetachedRetainedRoot
+        )
     }
 
     func normalizeUserInputPath(_ path: String) -> String {
-        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return trimmed }
-        let expanded = (trimmed as NSString).expandingTildeInPath
-        return (expanded as NSString).standardizingPath
+        WorkspaceCatalogScopePolicy.normalizeUserInputPath(path)
     }
 
     @discardableResult
@@ -407,39 +327,17 @@ extension WorkspaceFileContextStore {
         file: WorkspaceFileRecord,
         rootLifetimeID: UUID
     ) {
-        guard let content else { return }
-        let byteCost = content.utf8.count
-        guard byteCost <= Self.maxSliceRebaseSourceEntryBytes,
+        guard let content,
               let state = rootStatesByID[file.rootID],
               state.lifetimeID == rootLifetimeID,
               self.file(rootID: file.rootID, relativePath: file.standardizedRelativePath)?.id == file.id
         else { return }
-        let key = SliceRebaseSourceCacheKey(
-            rootID: file.rootID,
-            rootLifetimeID: rootLifetimeID,
-            fileID: file.id,
-            relativePath: file.standardizedRelativePath
+        sliceRebaseSourceCache.retain(
+            content: content,
+            modificationDate: modificationDate,
+            file: file,
+            rootLifetimeID: rootLifetimeID
         )
-        if let previous = sliceRebaseSourceEntries.removeValue(forKey: key) {
-            sliceRebaseSourceEstimatedBytes -= previous.byteCost
-        }
-        sliceRebaseSourceAccessOrdinal &+= 1
-        let snapshot = WorkspaceSliceRebaseSourceSnapshot(
-            rootID: file.rootID,
-            rootLifetimeID: rootLifetimeID,
-            fileID: file.id,
-            relativePath: file.standardizedRelativePath,
-            fullPath: file.standardizedFullPath,
-            text: content,
-            modificationTime: modificationDate.timeIntervalSince1970
-        )
-        sliceRebaseSourceEntries[key] = SliceRebaseSourceCacheEntry(
-            snapshot: snapshot,
-            byteCost: byteCost,
-            accessOrdinal: sliceRebaseSourceAccessOrdinal
-        )
-        sliceRebaseSourceEstimatedBytes += byteCost
-        trimSliceRebaseSourcesIfNeeded()
     }
 
     func takeSliceRebaseSource(
@@ -447,38 +345,15 @@ extension WorkspaceFileContextStore {
         rootLifetimeID: UUID,
         file: WorkspaceFileRecord
     ) -> WorkspaceSliceRebaseSourceSnapshot? {
-        let key = SliceRebaseSourceCacheKey(
+        sliceRebaseSourceCache.take(
             rootID: rootID,
             rootLifetimeID: rootLifetimeID,
-            fileID: file.id,
-            relativePath: file.standardizedRelativePath
+            file: file
         )
-        guard let entry = sliceRebaseSourceEntries.removeValue(forKey: key) else { return nil }
-        sliceRebaseSourceEstimatedBytes -= entry.byteCost
-        guard entry.snapshot.fullPath == file.standardizedFullPath else { return nil }
-        if let recordTime = file.modificationDate?.timeIntervalSince1970,
-           abs(recordTime - entry.snapshot.modificationTime) > 0.001
-        {
-            return nil
-        }
-        return entry.snapshot
-    }
-
-    func trimSliceRebaseSourcesIfNeeded() {
-        while sliceRebaseSourceEntries.count > Self.maxSliceRebaseSourceEntryCount
-            || sliceRebaseSourceEstimatedBytes > Self.maxSliceRebaseSourceTotalBytes
-        {
-            guard let oldest = sliceRebaseSourceEntries.min(by: { $0.value.accessOrdinal < $1.value.accessOrdinal }) else {
-                break
-            }
-            sliceRebaseSourceEstimatedBytes -= oldest.value.byteCost
-            sliceRebaseSourceEntries.removeValue(forKey: oldest.key)
-        }
     }
 
     func clearSliceRebaseSources() {
-        sliceRebaseSourceEntries.removeAll(keepingCapacity: true)
-        sliceRebaseSourceEstimatedBytes = 0
+        sliceRebaseSourceCache.clear()
     }
 
     func removeSliceRebaseSources(
@@ -486,17 +361,11 @@ extension WorkspaceFileContextStore {
         rootLifetimeID: UUID? = nil,
         fileID: UUID? = nil
     ) {
-        let keys = sliceRebaseSourceEntries.keys.filter { key in
-            guard key.rootID == rootID else { return false }
-            if let rootLifetimeID, key.rootLifetimeID != rootLifetimeID { return false }
-            if let fileID, key.fileID != fileID { return false }
-            return true
-        }
-        for key in keys {
-            if let removed = sliceRebaseSourceEntries.removeValue(forKey: key) {
-                sliceRebaseSourceEstimatedBytes -= removed.byteCost
-            }
-        }
+        sliceRebaseSourceCache.remove(
+            rootID: rootID,
+            rootLifetimeID: rootLifetimeID,
+            fileID: fileID
+        )
     }
 
     package func sliceRebasePathState(fullPath rawFullPath: String) -> WorkspaceSliceRebasePathState? {
