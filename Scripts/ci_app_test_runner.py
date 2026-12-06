@@ -13,6 +13,7 @@ import math
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -397,6 +398,33 @@ static void rpce_install_isolated_user_defaults(void) {
     }
 }
 """.lstrip()
+
+
+_MACHO_MAGICS = frozenset(
+    (
+        b"\xfe\xed\xfa\xce",  # MH_MAGIC
+        b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64
+        b"\xce\xfa\xed\xfe",  # MH_CIGAM
+        b"\xcf\xfa\xed\xfe",  # MH_CIGAM_64
+        b"\xca\xfe\xba\xbe",  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca",  # FAT_CIGAM
+    )
+)
+
+
+def _is_macho_binary(executable: str) -> bool:
+    """Whether `executable` resolves directly to a Mach-O binary rather than a `#!` script."""
+    resolved = Path(executable)
+    if not resolved.is_file():
+        found = shutil.which(executable)
+        if not found:
+            return False
+        resolved = Path(found)
+    try:
+        with resolved.open("rb") as handle:
+            return handle.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
 
 
 def compile_userdefaults_sandbox_dylib(
@@ -1297,12 +1325,13 @@ def run_selected_suites(
                 swift_binary=swift_binary,
                 bundle_selection=bundle_selection,
             )
+            inject_dylib = userdefaults_dylib if (userdefaults_dylib is not None and _is_macho_binary(command[0])) else None
             digest = hashlib.sha256(suite.encode("utf-8")).hexdigest()[:16]
-            suite_domain = f"com.repoprompt.ce.test-sandbox.{run_token}.{digest}" if userdefaults_dylib is not None else None
+            suite_domain = f"com.repoprompt.ce.test-sandbox.{run_token}.{digest}" if inject_dylib is not None else None
             environment = isolated_suite_environment(
                 sandbox_root,
                 suite,
-                userdefaults_dylib=userdefaults_dylib,
+                userdefaults_dylib=inject_dylib,
                 userdefaults_suite=suite_domain,
             )
             sandbox_dir = environment['REPOPROMPT_TEST_SANDBOX_ROOT']

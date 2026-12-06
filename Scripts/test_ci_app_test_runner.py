@@ -1399,6 +1399,11 @@ class TestExecutionTests(unittest.TestCase):
                 check=True,
                 capture_output=True,
             )
+            self.assertTrue(runner._is_macho_binary(str(probe_bin)))
+            self.assertFalse(runner._is_macho_binary(str(probe_m)))
+            xctest_cmd = runner.xctest_binary_path()
+            if xctest_cmd and xctest_cmd[0] != "xcrun":
+                self.assertTrue(runner._is_macho_binary(xctest_cmd[0]))
             env_a = runner.isolated_suite_environment(
                 root / "sb", "CoreTests.SuiteA", base_environment=os.environ,
                 inherited_storage_preference=lambda: None,
