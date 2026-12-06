@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 
 /// Single storage owner for a session's Codex turn routing and fallback work.
@@ -30,99 +31,12 @@ final class CodexTurnRuntimeState {
         var monitoringClaim: AgentSessionLinkOutboundPromptClaim?
     }
 
-    enum TurnKind: String {
-        case user
-        case compact
-        case review
-        case unknown
-    }
-
-    struct HookGateBindingIdentity: Equatable {
-        let controllerInstanceID: ObjectIdentifier
-        let controllerGeneration: UUID
-    }
-
-    struct AuthoritativeTurnIdentity: Equatable {
-        let threadID: String
-        let turnID: String
-        let turnKind: TurnKind
-        let controllerInstanceID: ObjectIdentifier
-        let controllerGeneration: UUID
-        let runID: UUID?
-        let runAttemptID: UUID
-    }
-
-    struct AnonymousTurnLiveness: Equatable {
-        let threadID: String
-        let turnKind: TurnKind
-        let controllerInstanceID: ObjectIdentifier
-        let controllerGeneration: UUID
-        let runID: UUID?
-        let runAttemptID: UUID
-    }
-
-    enum FallbackOrigin: Equatable {
-        case manual
-        case mcp(attemptID: UUID)
-
-        var isMCP: Bool {
-            switch self {
-            case .mcp:
-                true
-            case .manual:
-                false
-            }
-        }
-    }
-
-    @MainActor
-    final class DispatchSerialGate {
-        private var nextTicket: UInt64 = 0
-        private var servingTicket: UInt64 = 0
-        private var cancelledTickets: Set<UInt64> = []
-        private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
-
-        func issueTicket() -> UInt64 {
-            defer { nextTicket &+= 1 }
-            return nextTicket
-        }
-
-        func awaitTurn(_ ticket: UInt64) async -> Bool {
-            if cancelledTickets.remove(ticket) != nil {
-                advancePastCancelledTickets()
-                return false
-            }
-            if ticket == servingTicket {
-                return true
-            }
-            return await withCheckedContinuation { continuation in
-                waiters[ticket] = continuation
-            }
-        }
-
-        func finish(_ ticket: UInt64) {
-            guard ticket == servingTicket else { return }
-            servingTicket &+= 1
-            advancePastCancelledTickets()
-            waiters.removeValue(forKey: servingTicket)?.resume(returning: true)
-        }
-
-        func cancel(_ ticket: UInt64) {
-            if let waiter = waiters.removeValue(forKey: ticket) {
-                waiter.resume(returning: false)
-            }
-            cancelledTickets.insert(ticket)
-            guard ticket == servingTicket else { return }
-            advancePastCancelledTickets()
-            waiters.removeValue(forKey: servingTicket)?.resume(returning: true)
-        }
-
-        private func advancePastCancelledTickets() {
-            while cancelledTickets.remove(servingTicket) != nil {
-                servingTicket &+= 1
-            }
-        }
-    }
+    typealias TurnKind = CodexTurnKind
+    typealias HookGateBindingIdentity = CodexHookGateBindingIdentity
+    typealias AuthoritativeTurnIdentity = CodexAuthoritativeTurnIdentity
+    typealias AnonymousTurnLiveness = CodexAnonymousTurnLiveness
+    typealias FallbackOrigin = CodexFallbackOrigin
+    typealias DispatchSerialGate = CodexDispatchSerialGate
 
     enum FallbackReason: Equatable {
         case activeWithoutAuthoritativeIdentity
@@ -154,27 +68,9 @@ final class CodexTurnRuntimeState {
         var isLocalUserInput: Bool = false
     }
 
-    struct FallbackBlockingTurn: Equatable {
-        let threadID: String
-        let turnID: String
-        let controllerInstanceID: ObjectIdentifier
-        let controllerGeneration: UUID
-        let runID: UUID?
-        let runAttemptID: UUID
-    }
-
-    struct PendingSteerLifecycleReconciliation: Equatable {
-        let priorIdentity: AuthoritativeTurnIdentity
-        let acceptedDispatchTurnID: String
-    }
-
-    enum FallbackQueueState: Equatable {
-        case queued
-        case eligibleForSuccessor(completedTurnID: String)
-        case dispatching
-        case awaitingLifecycleStart
-        case lifecycleStarted
-    }
+    typealias FallbackBlockingTurn = CodexFallbackBlockingTurn
+    typealias PendingSteerLifecycleReconciliation = CodexPendingSteerLifecycleReconciliation
+    typealias FallbackQueueState = CodexFallbackQueueState
 
     struct FallbackQueueEntry: Equatable, Identifiable {
         let id: UUID
