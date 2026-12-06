@@ -647,8 +647,8 @@ class WindowState: ObservableObject {
         }
         promptManager.resolveClosedTabMCPContextPurge = { [weak self] in
             guard let self, WindowStatesManager.shared.hasWindow(id: windowID) else { return nil }
-            return { [self] tabID in
-                mcpServer.purgeClosedTabContext(route: mcpServer.routeResources, tabID: tabID)
+            return { [window = self] tabID in
+                window.mcpServer.purgeClosedTabContext(route: window.mcpServer.routeResources, tabID: tabID)
             }
         }
 
