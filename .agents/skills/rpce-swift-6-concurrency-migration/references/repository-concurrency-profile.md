@@ -6,8 +6,8 @@ Reverify manifest settings and target lists against `Package.swift` and `Scripts
 
 - Root `Package.swift` and `Packages/RepoPromptAgentProviders/Package.swift` both declare `swift-tools-version: 6.2` with package-level default `swiftLanguageModes: [.v5]`.
 - Target-level `.swiftLanguageMode(.v6)` (`swift6LanguageMode`) is already active on leaf and core targets:
-  - Production: `RepoPromptShared`, `RepoPromptRegexCore`, `RepoPromptCodeMapCore`, `RepoPromptDomainRuntime`, `RepoPromptProviderQuota`, `CSwiftPCRE2`
-  - Tests: `RepoPromptProviderQuotaTests`, `RepoPromptRegexCoreTests`, `RepoPromptCodeMapCoreTests`, `RepoPromptCodeMapPublicAPITests`
+  - Production: `RepoPromptShared`, `RepoPromptRegexCore`, `RepoPromptCodeMapCore`, `RepoPromptDomainRuntime`, `RepoPromptProviderQuota`
+  - Tests: `RepoPromptProviderQuotaTests`, `RepoPromptDomainRuntimeTests`, `RepoPromptRegexCoreTests`, `RepoPromptRegexPublicAPITests`, `RepoPromptCodeMapCoreTests`, `RepoPromptCodeMapPublicAPITests`
 - Remaining targets (including `RepoPromptApp`, `RepoPromptWorkspaceCore`, `RepoPromptWorkspaceContext`, `RepoPromptMCPCore`, `RepoPromptMCPServer`, `RepoPromptDesignSystem`, provider adapters, and `Packages/RepoPromptAgentProviders`) remain on `.v5` until migrated.
 - No manifest enables package-wide default `MainActor` isolation, `NonisolatedNonsendingByDefault`, or `InferIsolatedConformances`.
 

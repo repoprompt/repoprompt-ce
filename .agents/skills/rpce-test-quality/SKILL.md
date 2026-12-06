@@ -18,9 +18,10 @@ Protect meaningful contracts at the lowest faithful layer—optimize for regress
 
 | Layer | Best for | Fast coordinated command |
 | --- | --- | --- |
-| **App-free modularized target** (`Tests/RepoPrompt*Tests`, `app_free_tests: true` in `Scripts/modularization/modules.json`) | Deterministic core logic, parsers, CodeMap, DesignSystem, settings, VCS, domain runtime, MCP core, provider adapters, Sentry privacy | `make dev-test MODULE=<Target>Tests` |
+| **App-free modularized target** (`Tests/RepoPrompt*Tests`, `app_free_tests: true` in `Scripts/modularization/modules.json`) | Deterministic core logic, parsers, CodeMap, DesignSystem, settings, VCS, domain runtime, MCP core, and provider adapters | `make dev-test MODULE=<Target>Tests` |
 | **Provider package** (`Packages/RepoPromptAgentProviders/Tests`) | Provider protocol, codec, translation, launch args, model mapping | `make dev-provider-test FILTER=<Suite>` |
 | **Root app tests** (`Tests/RepoPromptTests`) | App-coupled view models, actors, persistence, fixtures, subprocess adapters, in-process MCP, deterministic concurrency | `make dev-test FILTER=RepoPromptTests.<Suite>/testMethod` |
+| **App-backed Sentry privacy** (`Tests/RepoPromptSentryTests`) | Sentry-enabled integration privacy | `REPOPROMPT_ENABLE_SENTRY=1 ./conductor test --module RepoPromptSentryTests --full-log` |
 | **Runtime diagnostics** (`Sources/RepoPrompt/Features/Diagnostics`) | Assembled-app-only rendering, routing churn, or performance probes lacking a hard pass/fail threshold (require bounded scenario, redacted machine-readable output, entry point, and cleanup) | Explicit diagnostic entry point |
 | **Live / packaged smoke** | Real app/MCP wiring, bundle layout, embedded helpers, signing, provenance | `make dev-smoke` (non-disruptive; approval required to launch/stop visible app) |
 | **Structural guardrail** | Narrow invariants unenforceable by compiler/lint/tests | `make guardrails` |

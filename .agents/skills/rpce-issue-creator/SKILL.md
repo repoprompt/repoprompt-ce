@@ -40,7 +40,7 @@ Produce concise, reproducible, privacy-clean issues for `repoprompt/repoprompt-c
 ## CE-specific evidence rules
 
 - Distinguish the RepoPrompt CE app and `rpce-cli-debug` from production/non-CE `rp-cli` / `rp-cli-debug`. State which build reproduced the issue.
-- Cite narrow, conductor-coordinated evidence when available: `make dev-test MODULE=<Target>Tests`, `make dev-test FILTER=<Suite>`, `make dev-provider-test`, `make dev-swift-build PRODUCT=RepoPrompt|repoprompt-mcp`, or non-disruptive `make dev-smoke` (only if a CE debug app is already running).
+- Cite narrow, conductor-coordinated evidence when available: `make dev-test MODULE=<Target>Tests`, `make dev-test FILTER=<Suite>`, `make dev-provider-test`, `make dev-swift-build PRODUCT=RepoPrompt`, `make dev-swift-build PRODUCT=repoprompt-mcp`, or non-disruptive `make dev-smoke` (only if a CE debug app is already running).
 - Include only bounded evidence (command + outcome, short redacted excerpt, counts, timings, hashes). Never paste full daemon logs, crash dumps, or raw provider traces.
 - Treat DEBUG-only MCP diagnostics (`__repoprompt_debug_diagnostics`, diagnostic `app_settings`) as sensitive; never assume built-in redaction makes raw output publishable.
 - Do not enable raw provider logging or launch/relaunch/stop a visible app merely to draft an issue.
