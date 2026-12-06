@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional, Sequence, TextIO
@@ -318,6 +319,137 @@ def command_for_suite(
 
 
 INHERITED_STORAGE_PREFERENCE_ENV = "REPOPROMPT_TEST_INHERITED_STORAGE_PREFERENCE"
+USERDEFAULTS_SUITE_ENV = "REPOPROMPT_TEST_USERDEFAULTS_SUITE"
+USERDEFAULTS_DYLIB_ENV = "REPOPROMPT_TEST_USERDEFAULTS_DYLIB"
+MAX_FAILED_TRANSCRIPT_LINES = 200
+
+_USERDEFAULTS_SANDBOX_SHIM_SOURCE = r"""
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <stdlib.h>
+#import <string.h>
+
+static NSUserDefaults *gIsolatedDefaults = nil;
+static NSString *gIsolatedSuiteName = nil;
+
+static NSUserDefaults *rpce_isolatedStandardUserDefaults(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return gIsolatedDefaults;
+}
+
+static void rpce_strip_self_from_dyld_insert(const char *self_path) {
+    const char *current = getenv("DYLD_INSERT_LIBRARIES");
+    if (!current || !*current) {
+        return;
+    }
+    if (!self_path || strcmp(current, self_path) == 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+        return;
+    }
+    NSString *target = [NSString stringWithUTF8String:self_path];
+    NSArray<NSString *> *parts = [[NSString stringWithUTF8String:current] componentsSeparatedByString:@":"];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *part in parts) {
+        if (part.length > 0 && ![part isEqualToString:target]) {
+            [kept addObject:part];
+        }
+    }
+    if (kept.count == 0) {
+        unsetenv("DYLD_INSERT_LIBRARIES");
+    } else {
+        setenv("DYLD_INSERT_LIBRARIES", [[kept componentsJoinedByString:@":"] UTF8String], 1);
+    }
+}
+
+__attribute__((destructor))
+static void rpce_cleanup_isolated_user_defaults(void) {
+    @autoreleasepool {
+        if (gIsolatedDefaults && gIsolatedSuiteName) {
+            [gIsolatedDefaults removePersistentDomainForName:gIsolatedSuiteName];
+        }
+    }
+}
+
+__attribute__((constructor))
+static void rpce_install_isolated_user_defaults(void) {
+    @autoreleasepool {
+        const char *suite = getenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        const char *self_path = getenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
+        rpce_strip_self_from_dyld_insert(self_path);
+        unsetenv("REPOPROMPT_TEST_USERDEFAULTS_SUITE");
+        unsetenv("REPOPROMPT_TEST_USERDEFAULTS_DYLIB");
+        if (!suite || !*suite) {
+            return;
+        }
+        NSString *suiteName = [NSString stringWithUTF8String:suite];
+        NSUserDefaults *isolated = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+        if (!isolated) {
+            return;
+        }
+        Method original = class_getClassMethod([NSUserDefaults class], @selector(standardUserDefaults));
+        if (!original) {
+            return;
+        }
+        gIsolatedSuiteName = suiteName;
+        gIsolatedDefaults = isolated;
+        method_setImplementation(original, (IMP)rpce_isolatedStandardUserDefaults);
+    }
+}
+""".lstrip()
+
+
+def compile_userdefaults_sandbox_dylib(
+    sandbox_root: Path,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> Path | None:
+    """Compile a test-only macOS DYLD_INSERT_LIBRARIES shim isolating UserDefaults.standard per suite.
+
+    macOS cfprefsd shares the xctest tool's domain (`com.apple.dt.xctest.tool`) across all
+    concurrent xctest processes regardless of HOME/CFFIXED_USER_HOME. Injecting this shim redirects
+    `+[NSUserDefaults standardUserDefaults]` to a private per-suite domain while preserving
+    NSArgumentDomain (`-XCTest`) and immediately strips itself from DYLD_INSERT_LIBRARIES so child
+    processes never inherit it.
+    """
+    if sys.platform != "darwin":
+        return None
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    source = sandbox_root / "rpce_userdefaults_sandbox.m"
+    dylib = sandbox_root / "rpce_userdefaults_sandbox.dylib"
+    source.write_text(_USERDEFAULTS_SANDBOX_SHIM_SOURCE, encoding="utf-8")
+    try:
+        run(
+            [
+                "xcrun", "clang", "-dynamiclib", "-fobjc-arc",
+                "-framework", "Foundation",
+                "-o", str(dylib), str(source),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        details = getattr(error, "stderr", "") or str(error)
+        raise RuntimeError(f"failed to compile UserDefaults isolation shim: {details.strip()}") from error
+    return dylib
+
+
+def cleanup_userdefaults_suite(
+    suite_name: str | None,
+    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> None:
+    """Best-effort cleanup for an isolated macOS defaults domain after a crashed/killed suite."""
+    if sys.platform != "darwin" or not suite_name:
+        return
+    try:
+        run(
+            ["defaults", "delete", suite_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pass
 
 
 def read_inherited_storage_preference(
@@ -347,6 +479,8 @@ def isolated_suite_environment(
     suite: str,
     base_environment: Mapping[str, str] | None = None,
     inherited_storage_preference: Callable[[], str | None] | None = None,
+    userdefaults_dylib: Path | None = None,
+    userdefaults_suite: str | None = None,
 ) -> dict[str, str]:
     digest = hashlib.sha256(suite.encode("utf-8")).hexdigest()[:16]
     suite_root = sandbox_root / digest
@@ -374,6 +508,13 @@ def isolated_suite_environment(
             "NSUnbufferedIO": "YES",
         }
     )
+    if userdefaults_dylib is not None:
+        suite_domain = userdefaults_suite or f"com.repoprompt.ce.test-sandbox.{uuid.uuid4().hex[:12]}.{digest}"
+        existing_insert = environment.get("DYLD_INSERT_LIBRARIES", "")
+        dylib_str = str(userdefaults_dylib)
+        environment["DYLD_INSERT_LIBRARIES"] = f"{dylib_str}:{existing_insert}" if existing_insert else dylib_str
+        environment[USERDEFAULTS_DYLIB_ENV] = dylib_str
+        environment[USERDEFAULTS_SUITE_ENV] = suite_domain
     # Looked up at call time so the runner's own unit tests can stub the defaults read.
     inherited = (inherited_storage_preference or read_inherited_storage_preference)()
     environment.pop(INHERITED_STORAGE_PREFERENCE_ENV, None)
@@ -1060,15 +1201,25 @@ def run_selected_suites(
     def record_suite_result(suite: str, sandbox_dir: str, return_code: int, transcript: str | None) -> None:
         print(f"::group::{suite}", file=output, flush=True)
         print(f"sandbox={sandbox_dir}", file=output)
+        verification_error: str | None = None
         if suite_methods is not None and transcript is not None:
             try:
                 result = verify_execution(list(suite_methods[suite]), transcript, return_code)
             except ValueError as error:
-                print(f'::error::{suite}: {error}', file=output, flush=True)
+                verification_error = str(error)
                 return_code = return_code or 1
             else:
                 executed.extend(result['executed'])
                 skipped.extend(result['skipped'])
+        if return_code != 0 and transcript:
+            lines = transcript.splitlines()
+            if len(lines) > MAX_FAILED_TRANSCRIPT_LINES:
+                omitted = len(lines) - MAX_FAILED_TRANSCRIPT_LINES
+                print(f"... ({omitted} earlier lines omitted; see full shard log artifact) ...", file=output)
+                lines = lines[-MAX_FAILED_TRANSCRIPT_LINES:]
+            print("\n".join(lines), file=output, flush=True)
+        if verification_error is not None:
+            print(f'::error::{suite}: {verification_error}', file=output, flush=True)
         print("::endgroup::", file=output, flush=True)
         if return_code != 0:
             print(
@@ -1112,6 +1263,14 @@ def run_selected_suites(
                     print(f"::error::{suite} failed with exit status {return_code}", file=output, flush=True)
                     failures.append((suite, return_code))
     else:
+        userdefaults_dylib: Path | None = None
+        if sys.platform == "darwin":
+            try:
+                userdefaults_dylib = compile_userdefaults_sandbox_dylib(sandbox_root)
+            except RuntimeError as error:
+                print(f"::error::{error}", file=output, flush=True)
+                return 2
+        run_token = uuid.uuid4().hex[:12]
         # Schedule largest suites first (LPT) so slow integration suites start at t=0.
         ordered = (
             sorted(suites, key=lambda s: (-len(suite_methods[s]), s))
@@ -1138,18 +1297,34 @@ def run_selected_suites(
                 swift_binary=swift_binary,
                 bundle_selection=bundle_selection,
             )
-            environment = isolated_suite_environment(sandbox_root, suite)
+            digest = hashlib.sha256(suite.encode("utf-8")).hexdigest()[:16]
+            suite_domain = f"com.repoprompt.ce.test-sandbox.{run_token}.{digest}" if userdefaults_dylib is not None else None
+            environment = isolated_suite_environment(
+                sandbox_root,
+                suite,
+                userdefaults_dylib=userdefaults_dylib,
+                userdefaults_suite=suite_domain,
+            )
             sandbox_dir = environment['REPOPROMPT_TEST_SANDBOX_ROOT']
             if suite_methods is None:
-                return suite, sandbox_dir, executor(command, cwd, environment), None, None
+                try:
+                    return_code = executor(command, cwd, environment)
+                finally:
+                    cleanup_userdefaults_suite(suite_domain)
+                return suite, sandbox_dir, return_code, None, None
             environment['SWIFT_TESTING_ENABLED'] = '0'
             per_suite_log = Path(sandbox_dir) / 'suite.log'
-            return_code, transcript = execute_logged(
-                command, cwd, environment, per_suite_log,
-                stream_output=False, install_sigterm=False,
-                cancel_event=cancel_event,
-                active_processes=active_processes, active_lock=active_lock,
-            )
+            return_code = 1
+            try:
+                return_code, transcript = execute_logged(
+                    command, cwd, environment, per_suite_log,
+                    stream_output=False, install_sigterm=False,
+                    cancel_event=cancel_event,
+                    active_processes=active_processes, active_lock=active_lock,
+                )
+            finally:
+                if return_code != 0:
+                    cleanup_userdefaults_suite(suite_domain)
             return suite, sandbox_dir, return_code, transcript, per_suite_log
 
         if in_main_thread:

@@ -30,7 +30,7 @@ class WorkerSchedulingTests(unittest.TestCase):
         self.assertIn('timeout-minutes: 40', worker)
         self.assertIn('timeout-minutes: 32', worker)
         self.assertEqual(worker.count('./conductor ci-shard'), 1)
-        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --jobs 3 --timeout 1800', worker)
+        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --jobs 2 --timeout 1800', worker)
         self.assertIn('artifact_$SHARD_INDEX=shard-execution-$SHARD_INDEX-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT', worker)
         self.assertIn('path: .build/ci-test-results/shard-${{ matrix.shard }}*', worker)
         self.assertIn("if: ${{ always() && steps.execution.outcome == 'success' }}", worker)
