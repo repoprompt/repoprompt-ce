@@ -2,7 +2,7 @@ import SwiftUI
 
 struct ManageWorkspacesView: View {
     @EnvironmentObject var workspaceManager: WorkspaceManagerViewModel
-    @EnvironmentObject var windowStatesManager: WindowStatesManager
+    @StateObject private var windowRegistry = WorkspaceWindowRegistryState()
 
     /// Whether this sheet/view is currently visible
     @Binding var isPresented: Bool
@@ -50,7 +50,7 @@ struct ManageWorkspacesView: View {
     }
 
     private var duplicateGroups: [WorkspaceDuplicateGroupSummary] {
-        workspaceManager.duplicateWorkspaceGroups(windowStates: windowStatesManager)
+        workspaceManager.duplicateWorkspaceGroups(windowStates: windowRegistry.registry)
     }
 
     var body: some View {
@@ -200,7 +200,7 @@ struct ManageWorkspacesView: View {
     }
 
     private var autoRestoreToggle: some View {
-        Toggle("Restore workspaces on launch", isOn: $windowStatesManager.autoRestoreWorkspacesEnabled)
+        Toggle("Restore workspaces on launch", isOn: $windowRegistry.autoRestoreWorkspacesEnabled)
             .toggleStyle(.checkbox)
             .padding(.horizontal, 16)
             .padding(.vertical, 6)
@@ -381,7 +381,7 @@ struct ManageWorkspacesView: View {
         isRunningDuplicateCleanup = true
 
         Task {
-            let result = await workspaceManager.consolidateDuplicateWorkspaces(windowStates: windowStatesManager)
+            let result = await workspaceManager.consolidateDuplicateWorkspaces(windowStates: windowRegistry.registry)
             isRunningDuplicateCleanup = false
             showDuplicateCleanupConfirmation = false
             duplicateCleanupResultMessage = makeDuplicateCleanupResultMessage(for: result)
@@ -656,7 +656,7 @@ struct ManageWorkspacesView: View {
     }
 
     private var activeWorkspaceIDs: Set<UUID> {
-        Set(windowStatesManager.allWindows.compactMap { $0.workspaceManager.activeWorkspace?.id })
+        windowRegistry.activeWorkspaceIDs
     }
 
     private func selectionActionBar(allItems: [WorkspaceManagementItem], filteredItems: [WorkspaceManagementItem]) -> some View {

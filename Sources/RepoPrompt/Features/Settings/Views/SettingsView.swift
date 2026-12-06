@@ -326,8 +326,15 @@ struct SettingsView: View {
             TelemetrySettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .remote:
-            RemoteSettingsView(gateway: WindowStatesManager.shared.remoteGatewayController)
+            if let runtimeHost = SettingsProviderRuntimeAccess.current {
+                RemoteSettingsView(
+                    gateway: runtimeHost.remoteGatewayController,
+                    onAppearConfigure: {
+                        runtimeHost.configureRemoteGateway()
+                    }
+                )
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
+            }
         case .notifications:
             NotificationSettingsView()
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
@@ -372,7 +379,6 @@ struct SettingsView: View {
         case .manageWorkspaces:
             ManageWorkspacesView(isPresented: .constant(true), showCloseButton: false)
                 .environmentObject(windowState.workspaceManager)
-                .environmentObject(WindowStatesManager.shared)
                 .transition(.opacity.animation(.easeInOut(duration: 0.15)))
         case .managePresets:
             if let activeWorkspace = windowState.workspaceManager.activeWorkspace {
