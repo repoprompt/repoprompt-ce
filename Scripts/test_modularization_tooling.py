@@ -405,6 +405,8 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # Sentry/privacy only
         self.assertIn('RepoPromptSentryTests', products)
         self.assertIn('support-repositories-v1-', products)
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", products)
+        self.assertNotIn("github.event_name == 'workflow_call'", products)
         self.assertNotIn('release artifact', products)
         self.assertNotIn('macos-compatibility.yml', products)
         self.assertNotIn('continue-on-error', products)

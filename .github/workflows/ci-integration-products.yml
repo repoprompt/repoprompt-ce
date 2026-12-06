@@ -37,7 +37,7 @@ jobs:
 
       - name: Verify immutable candidate
         id: verify-immutable-candidate
-        if: github.event_name == 'workflow_call'
+        if: github.event_name != 'workflow_dispatch'
         run: python3 Scripts/ci_admission.py verify --context "$ADMISSION_CONTEXT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
 
       - name: Identify SwiftPM support cache compatibility
