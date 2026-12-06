@@ -5,6 +5,7 @@ import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation

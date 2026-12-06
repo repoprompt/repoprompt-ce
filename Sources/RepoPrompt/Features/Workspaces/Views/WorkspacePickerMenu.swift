@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 /// Compact, font‑scale aware workspace picker.

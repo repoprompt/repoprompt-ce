@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import Combine
 import Foundation
 import KeyboardShortcuts
+import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 
@@ -394,12 +395,6 @@ final class GlobalKeyboardShortcutsCoordinator {
     private func toggleContextComposer(in win: WindowState) {
         win.agentModeViewModel.toggleContextComposerIfActive()
     }
-
-    #if DEBUG
-        func test_toggleContextComposer(in win: WindowState) {
-            toggleContextComposer(in: win)
-        }
-    #endif
 
     private func focusAdjacentParentAgentSession(forward: Bool) {
         guard let win = guardedFocusedWindowState() else { return }
