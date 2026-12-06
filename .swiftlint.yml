@@ -5,6 +5,8 @@
 included:
   - Package.swift
   - Sources/RepoPrompt
+  - Sources/RepoPromptDesignSystem
+  - Tests/RepoPromptDesignSystemTests
   - Sources/RepoPromptExecutable
   - Sources/RepoPromptMCP
   - Sources/RepoPromptMCPCore
@@ -29,6 +31,7 @@ included:
   - Tests/RepoPromptPersistenceTests
   - Tests/RepoPromptSettingsCoreTests
   - Tests/RepoPromptProviderQuotaTests
+  - Tests/RepoPromptSentryTests
   - Tests/RepoPromptAIContractsTests
   - Tests/RepoPromptACPProvidersTests
   - Tests/RepoPromptAgentProviderContractsTests
@@ -111,6 +114,7 @@ custom_rules:
     name: "SwiftUI .help Modifier"
     included:
       - 'Sources/RepoPrompt/.*\.swift$'
+      - 'Sources/RepoPromptDesignSystem/.*\.swift$'
     regex: '\.help\s*\('
     match_kinds:
       - identifier

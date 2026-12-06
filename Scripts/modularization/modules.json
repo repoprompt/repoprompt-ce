@@ -10,6 +10,16 @@
       "source_root": "Sources/CSwiftPCRE2",
       "allowed_dependencies": []
     },
+    "Cuchardet": {
+      "source_root": "Vendor/UniversalCharsetDetection/Sources/Cuchardet",
+      "allowed_dependencies": []
+    },
+    "UniversalCharsetDetection": {
+      "source_root": "Vendor/UniversalCharsetDetection/Sources/UniversalCharsetDetection",
+      "allowed_dependencies": [
+        "Cuchardet"
+      ]
+    },
     "RepoPrompt": {
       "source_root": "Sources/RepoPromptExecutable",
       "allowed_dependencies": [
@@ -20,6 +30,7 @@
       "source_root": "Sources/RepoPrompt",
       "allowed_dependencies": [
         "RepoPromptClaudeProvider",
+        "RepoPromptClaudeCompatibleProvider",
         "RepoPromptAgentProviderContracts",
         "RepoPromptHTTPProviders",
         "RepoPromptACPProviders",
@@ -27,6 +38,8 @@
         "RepoPromptAIContracts",
         "CCodexZstdDecoder",
         "CSwiftPCRE2",
+        "Cuchardet",
+        "UniversalCharsetDetection",
         "RepoPromptC",
         "RepoPromptCodeMapCore",
         "RepoPromptDomainRuntime",
@@ -45,7 +58,8 @@
         "RepoPromptWorkspaceCore",
         "Sparkle",
         "RepoPromptWorkspaceContext",
-        "RepoPromptMCPServer"
+        "RepoPromptMCPServer",
+        "RepoPromptDesignSystem"
       ],
       "test_target": "RepoPromptTests"
     },
@@ -74,9 +88,13 @@
         "RepoPromptCodeMapCore"
       ]
     },
+    "RepoPromptClaudeCompatibleProvider": {
+      "source_root": "Packages/RepoPromptAgentProviders/Sources/RepoPromptClaudeCompatibleProvider",
+      "allowed_dependencies": []
+    },
     "RepoPromptClaudeProvider": {
       "source_root": "Sources/RepoPromptClaudeProvider",
-      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota"],
+      "allowed_dependencies": ["RepoPromptAgentProviderContracts", "RepoPromptAIContracts", "RepoPromptDomainRuntime", "RepoPromptFoundation", "RepoPromptProcess", "RepoPromptProviderQuota", "RepoPromptClaudeCompatibleProvider"],
       "test_target": "RepoPromptClaudeProviderTests",
       "app_free_tests": true
     },
@@ -294,7 +312,9 @@
         "RepoPromptFoundation",
         "RepoPromptDomainRuntime",
         "RepoPromptWorkspaceCore",
-        "RepoPromptC"
+        "RepoPromptC",
+        "UniversalCharsetDetection",
+        "Cuchardet"
       ],
       "test_target": "RepoPromptFileSystemTests",
       "app_free_tests": true
@@ -367,6 +387,12 @@
       "source_root": "Tests/RepoPromptTestSupport",
       "allowed_dependencies": []
     },
+    "RepoPromptSentryTests": {
+      "source_root": "Tests/RepoPromptSentryTests",
+      "allowed_dependencies": [
+        "RepoPromptApp"
+      ]
+    },
     "RepoPromptTests": {
       "source_root": "Tests/RepoPromptTests",
       "allowed_dependencies": [
@@ -394,7 +420,8 @@
         "RepoPromptWorkspaceCore",
         "RepoPromptWorkspaceContext",
         "RepoPromptWorkspaceContextTestSupport",
-        "RepoPromptMCPServer"
+        "RepoPromptMCPServer",
+        "RepoPromptDesignSystem"
       ]
     },
     "RepoPromptWorkspaceCore": {
@@ -504,6 +531,16 @@
     "RepoPromptIrohSpikeMac": {
       "source_root": "Spikes/IrohTransportSpikeMac",
       "allowed_dependencies": []
+    },
+    "RepoPromptDesignSystem": {
+      "source_root": "Sources/RepoPromptDesignSystem",
+      "allowed_dependencies": ["RepoPromptC", "RepoPromptInstrumentation", "RepoPromptSettingsCore"],
+      "test_target": "RepoPromptDesignSystemTests",
+      "app_free_tests": true
+    },
+    "RepoPromptDesignSystemTests": {
+      "source_root": "Tests/RepoPromptDesignSystemTests",
+      "allowed_dependencies": ["RepoPromptDesignSystem"]
     }
   },
   "moved_families": {
@@ -1062,6 +1099,86 @@
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceSessionSidecarMigration.swift",
         "Sources/RepoPrompt/Features/AgentMode/WorkspaceDirectoryName.swift",
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift"
+      ]
+    },
+    "DesignSystemUI": {
+      "owner": "RepoPromptDesignSystem",
+      "former_app_roots": [
+        "Sources/RepoPrompt/Infrastructure/UI/Composer",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown",
+        "Sources/RepoPrompt/Infrastructure/UI/Services",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip",
+        "Sources/RepoPrompt/Infrastructure/UI/Typography"
+      ],
+      "former_app_files": [
+        "Sources/RepoPrompt/Infrastructure/UI/Agent/TimeoutCountdownView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/AgentModePerfRecorderEnvironment.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/AppSidebarSizing.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/BubbleColors.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ButtonStyles.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CGColorExtensions.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CheckboxView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CodeBlockView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CodeViewMetrics.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CollapsibleUserMessage.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/CompactDualActionButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ContinuousMouseTrackingView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/DebouncedHoverModifier.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/Debouncer.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/DebugBuildIdentity.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/DualClickPopoverButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ExpandableBottomPanel.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/FileButtonStyle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/IconBadgeButtonStyle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/MessageTimestampEnvironment.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/MessageTimestampFormatter.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/NSColorExtensions.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/NotificationsButtonView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/PlainProseTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ResizeHandle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/RoundedCornerRect.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ScrollOffsetPreferenceKey.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ScrollOffsetReader.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/ScrollableCodeTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/SettingsButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/StableMenuButton.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Components/TooltipBubble.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Composer/ComposerChrome.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/AgentTranscriptTailRenderProbe.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/BareURLLinkifier.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/CodeHighlightCache.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/CodeHighlighter.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/EnhancedMarkdownCompiler.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/EnhancedMarkdownView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/MarkdownFileLinkInteraction.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/MarkdownStructureDirection.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/MarkdownTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/PreHighlightedCodeBlock.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Markdown/TextViewRangeSafety.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Mentions/FileMentionPickerStyle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Mentions/MentionAssets.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Mentions/MentionModels.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/ScreenVisibleFrameResolver.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/AsyncUserWaiter.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/InputMonitor.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/OpenPanelService.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Services/PromptClipboardIntentCoordinator.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextDirectionPolicy.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/ConstrainedTextKitVIew.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionDrawingLayoutManager.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionOverlayController.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionSuggestionView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/MentionTextView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/TextFieldResizeHandle.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/TextKitView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/TextField/TextViewUndoSafeReplacement.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/AnchorGeometryView.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/TooltipHoverRuntime.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/TooltipOverlayController.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Tooltip/TooltipPendingPresentation.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Typography/FontPreset.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/Typography/FontScaleManager.swift",
+        "Sources/RepoPrompt/Infrastructure/UI/WindowPresentationEnvironment.swift"
       ]
     }
   }

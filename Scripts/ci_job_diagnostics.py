@@ -44,7 +44,11 @@ def job_report(steps: dict) -> tuple[str, str]:
     return text, failure
 
 
-def prerequisite_report(needs: dict, event: str) -> tuple[str, bool]:
+MACOS_JOBS = frozenset({'build-test-bundles', 'build-and-test', 'integration-products'})
+
+
+def prerequisite_report(needs: dict, event: str, *, docs_only: bool = False) -> tuple[str, bool]:
+    docs_fast_path = docs_only and event == 'pull_request'
     text = '## CI prerequisite results\n\n| Gate | Result | Failed step IDs |\n|---|---|---|\n'
     passed = set(needs) == set(JOBS)
     if not passed:
@@ -54,7 +58,10 @@ def prerequisite_report(needs: dict, event: str) -> tuple[str, bool]:
         result = job.get('result', 'missing')
         if result not in ('success', 'failure', 'cancelled', 'skipped'):
             result = 'missing'
-        passed &= result == 'success'
+        if docs_fast_path and key in MACOS_JOBS:
+            passed &= result in ('success', 'skipped')
+        else:
+            passed &= result == 'success'
         outputs = job.get('outputs', {})
         if key == 'build-and-test' and result == 'failure':
             failure = '; '.join(f'shard {shard}: {safe_ids(outputs[f"failure_{shard}"])}'
@@ -63,7 +70,10 @@ def prerequisite_report(needs: dict, event: str) -> tuple[str, bool]:
         else:
             failure = safe_ids(outputs.get('failure', '')) if result == 'failure' else '—'
         text += f'| {label} | {result} | {failure} |\n'
-    text += '\n**Prerequisites are not the final verdict:** exact build identity and complete test receipts must also pass below.\n'
+    if docs_fast_path:
+        text += '\n**Docs-only PR fast path:** macOS build, root shards, and Sentry checks were skipped because every changed file is non-executable documentation; candidate declaration, portable checks, and secret scan all ran and must pass.\n'
+    else:
+        text += '\n**Prerequisites are not the final verdict:** exact build identity and complete test receipts must also pass below.\n'
     if event == 'push':
         text += '\n**Automatic Tip release is blocked unless main CI succeeds.** Tip selects the newest successful main-push CI source still on protected main, so a newer untested commit cannot strand an already qualified source. It then runs signed-artifact qualification. Stable/manual releases have separate gates.\n'
     else:
@@ -125,7 +135,17 @@ def run(mode: str, timing_report: Path | None = None) -> int:
                 stream.write(key + '=' + failure + '\n')
         passed = True  # Do not mask the original failed step with the reporter.
     else:
-        text, passed = prerequisite_report(json.loads(os.environ['NEEDS_CONTEXT']), os.environ.get('GITHUB_EVENT_NAME', ''))
+        raw_candidate = os.environ.get('CANDIDATE_CONTEXT', '')
+        docs_only = False
+        if raw_candidate:
+            candidate_context = json.loads(raw_candidate)
+            if isinstance(candidate_context, dict) and candidate_context.get('fast_path') == 'docs-only':
+                docs_only = candidate_context.get('event') == 'pull_request'
+        text, passed = prerequisite_report(
+            json.loads(os.environ['NEEDS_CONTEXT']),
+            os.environ.get('GITHUB_EVENT_NAME', ''),
+            docs_only=docs_only,
+        )
     run = (os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY']
            + '/actions/runs/' + os.environ['GITHUB_RUN_ID'] + '/attempts/' + os.environ['GITHUB_RUN_ATTEMPT'])
     text += f'\n[Run attempt and job logs]({run})\n'

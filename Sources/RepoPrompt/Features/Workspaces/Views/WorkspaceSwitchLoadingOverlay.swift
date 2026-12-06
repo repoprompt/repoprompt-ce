@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import SwiftUI
 
 // MARK: - Workspace Switch Loading Overlay

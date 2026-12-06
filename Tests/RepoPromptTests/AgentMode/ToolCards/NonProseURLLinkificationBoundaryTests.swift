@@ -77,4 +77,16 @@ final class NonProseURLLinkificationBoundaryTests: XCTestCase {
 
         XCTAssertTrue(linkedSubstrings(in: attributed).isEmpty)
     }
+
+    private func linkedSubstrings(in attributed: NSAttributedString) -> [String] {
+        var substrings: [String] = []
+        let fullRange = NSRange(location: 0, length: attributed.length)
+        let string = attributed.string as NSString
+        attributed.enumerateAttribute(.link, in: fullRange) { value, range, _ in
+            if value != nil {
+                substrings.append(string.substring(with: range))
+            }
+        }
+        return substrings
+    }
 }

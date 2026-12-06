@@ -989,6 +989,20 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertEqual(satisfied["changed_count"] as? Int, 0)
             let cleared = try await call(MCPWindowToolName.sessionAdmin, ["op": "set_group", "targets": laneIDs, "group": ""])
             XCTAssertEqual(cleared["changed_count"] as? Int, 2)
+            // The organizer changes the window's rows and schedules their canonical write.
+            // Settle that write before exercising the retirement fence for unpublished lane edits.
+            let workspaceManager = window.workspaceManager
+            let groupSave = await workspaceManager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+            guard groupSave.acceptedForLifecycleAdmission else {
+                return XCTFail("The lane group clears must publish before retirement: \(groupSave)")
+            }
+            let publishedWorkspace = await workspaceManager.durableWorkspaceForMutationReadback(workspaceID: workspaceID)
+            let saved = try XCTUnwrap(publishedWorkspace)
+            for tabID in laneTabs {
+                let lane = try XCTUnwrap(saved.composeTabs.first { $0.id == tabID })
+                XCTAssertNil(lane.sidebarGroup)
+                XCTAssertNil(lane.sidebarGroupOrder)
+            }
             // Idle is a presentation state. Retirement also requires the originating lane owner to settle.
             let laneEndpoints = try laneTabs.map { tabID in
                 try XCTUnwrap(vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))

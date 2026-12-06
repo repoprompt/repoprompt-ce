@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import SwiftUI

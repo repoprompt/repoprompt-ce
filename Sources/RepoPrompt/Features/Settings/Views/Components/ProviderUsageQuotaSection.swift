@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import RepoPromptAIContracts
+import RepoPromptDesignSystem
 import RepoPromptProviderQuota
 import RepoPromptSettingsCore
 import SwiftUI

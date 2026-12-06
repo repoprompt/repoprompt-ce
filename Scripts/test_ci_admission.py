@@ -30,7 +30,7 @@ class WorkerSchedulingTests(unittest.TestCase):
         self.assertIn('timeout-minutes: 40', worker)
         self.assertIn('timeout-minutes: 32', worker)
         self.assertEqual(worker.count('./conductor ci-shard'), 1)
-        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --timeout 1800', worker)
+        self.assertIn('--shard-count 4 --shard-index ${{ matrix.shard }} --jobs 2 --timeout 1800', worker)
         self.assertIn('artifact_$SHARD_INDEX=shard-execution-$SHARD_INDEX-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT', worker)
         self.assertIn('path: .build/ci-test-results/shard-${{ matrix.shard }}*', worker)
         self.assertIn("if: ${{ always() && steps.execution.outcome == 'success' }}", worker)
@@ -85,7 +85,8 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual((context['head'], context['base'], context['tree']),
                                  (self.head, self.base, self.tree))
                 self.assertEqual(context['profile'], admission.PROFILE)
-                self.assertEqual(context['timing_policy'], 'clean-enforcing')
+                expected_timing = 'pr-incremental-or-clean' if name == 'pull_request' else 'clean-enforcing'
+                self.assertEqual(context['timing_policy'], expected_timing)
                 self.assertEqual(context['products'], 'sentry-privacy')
 
     def test_reject_wrong_queue_head_ref_action_base_and_zero_base(self):
@@ -102,6 +103,28 @@ class CandidateTests(unittest.TestCase):
             self.prepare('pull_request', {'pull_request': {'base': {'sha': self.base, 'ref': 'main'}}}, 'refs/heads/topic')
         with self.assertRaises(ValueError):
             self.prepare('push', {'before': self.base, 'after': self.base, 'ref': 'refs/heads/main'}, 'refs/heads/main')
+
+    def test_docs_only_fast_path_is_strict_and_pr_only(self):
+        self.assertTrue(admission.is_docs_only_change('pull_request', ['README.md', 'docs/guide.md', 'docs/img.png']))
+        for bad_paths in (
+            [],
+            ['Sources/RepoPrompt/App/Foo.swift'],
+            ['docs/guide.md', 'Package.swift'],
+            ['docs/migrations/build-modularization/build-ratchets.json'],
+            ['docs/architecture/xcode-workspace.md'],
+            ['.github/workflows/ci.yml'],
+            ['Scripts/ci_admission.py'],
+        ):
+            with self.subTest(paths=bad_paths):
+                self.assertFalse(admission.is_docs_only_change('pull_request', bad_paths))
+        for event in ('push', 'merge_group'):
+            self.assertFalse(admission.is_docs_only_change(event, ['README.md', 'docs/guide.md']))
+        with self.assertRaises(ValueError):
+            admission.candidate('push', {'before': self.base, 'after': self.head, 'ref': 'refs/heads/main'},
+                                self.head, 'refs/heads/main', '42', '1', self.tree, fast_path='docs-only')
+        with self.assertRaises(ValueError):
+            admission.candidate('pull_request', {'pull_request': {'base': {'sha': self.base, 'ref': 'main'}}},
+                                self.head, 'refs/pull/9/merge', '42', '1', self.tree, fast_path='skip-all')
 
 
 class CheckoutTests(unittest.TestCase):
@@ -138,6 +161,36 @@ class CheckoutTests(unittest.TestCase):
         lines = dict(line.split('=', 1) for line in output.read_text().splitlines())
         self.assertEqual(lines['range'], f'{self.base}..{self.head}')
         return json.loads(lines['context'])
+
+    def test_code_renamed_into_docs_requires_full_ci(self):
+        source = 'Sources/Example.swift'
+        destination = 'docs/Example source.md'
+        (self.root / source).parent.mkdir()
+        (self.root / source).write_text('let example = 1\n')
+        admission.git(self.root, 'config', 'diff.renames', 'true')
+        admission.git(self.root, 'add', source)
+        admission.git(self.root, 'commit', '-qm', 'add source')
+        base = admission.git(self.root, 'rev-parse', 'HEAD')
+
+        (self.root / destination).parent.mkdir()
+        admission.git(self.root, 'mv', source, destination)
+        admission.git(self.root, 'commit', '-qm', 'move source into docs')
+        topic = admission.git(self.root, 'rev-parse', 'HEAD')
+        synthetic = admission.git(self.root, 'commit-tree', 'HEAD^{tree}', '-p', base, '-p', topic,
+                                  '-m', 'GitHub merge preview')
+        admission.git(self.root, 'checkout', '--detach', synthetic)
+        event = {'pull_request': {'base': {'ref': 'main', 'sha': base}, 'head': {'sha': topic}}}
+        self.event_path.write_text(json.dumps(event))
+        output = self.root / 'outputs'
+
+        result = self.command('prepare', event_path=self.event_path, event_name='pull_request',
+                              sha=synthetic, ref='refs/pull/9/merge', output=output)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(outputs['range'], f'{base}..{synthetic}')
+        self.assertEqual(outputs['docs_only'], 'false')
+        self.assertEqual(json.loads(outputs['context'])['fast_path'], 'none')
 
     def test_native_stack_preview_admits_exact_parents_and_full_trunk_range(self):
         lower_layer = self.head

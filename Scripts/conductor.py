@@ -4093,8 +4093,12 @@ class OperationRegistry:
         if operation == "ci-build-tests":
             return [sys.executable, script("modularization_ci_build.py")], ["build"], cwd, env, effective_timeout
         if operation == "ci-shard":
-            return [sys.executable, script("ci_app_test_runner.py"), "--skip-build",
-                    "--shard-count", str(args["shardCount"]), "--shard-index", str(args["shardIndex"])], ["build"], cwd, env, effective_timeout
+            argv = [sys.executable, script("ci_app_test_runner.py"), "--skip-build",
+                    "--shard-count", str(args["shardCount"]), "--shard-index", str(args["shardIndex"])]
+            jobs = int(args.get("jobs", 1))
+            if jobs > 1:
+                argv.extend(["--jobs", str(jobs)])
+            return argv, ["build"], cwd, env, effective_timeout
         if operation == "test":
             argv = [sys.executable, script("ci_app_test_runner.py"), "--local"]
             measurement = measurement_build_args(self.repo_root, args)
@@ -9325,11 +9329,16 @@ def handle_real_operation(paths: Paths, operation: str, argv: List[str]) -> int:
         parser = argparse.ArgumentParser(prog="conductor ci-shard")
         parser.add_argument("--shard-count", type=int, required=True)
         parser.add_argument("--shard-index", type=int, required=True)
+        parser.add_argument("--jobs", type=int, default=1)
         ns = parser.parse_args(rest)
         if ns.shard_count < 1 or not 1 <= ns.shard_index <= ns.shard_count:
             raise ConductorError("ci-shard requires 1 <= --shard-index <= --shard-count")
+        if ns.jobs < 1:
+            raise ConductorError("ci-shard requires --jobs >= 1")
         args["shardCount"] = ns.shard_count
         args["shardIndex"] = ns.shard_index
+        if ns.jobs > 1:
+            args["jobs"] = ns.jobs
     elif operation == "swift-build":
         parser = argparse.ArgumentParser(prog="conductor swift-build")
         parser.add_argument("--product", required=True, choices=["RepoPrompt", "repoprompt-mcp", "all"])
