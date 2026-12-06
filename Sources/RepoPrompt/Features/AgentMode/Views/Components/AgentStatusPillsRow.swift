@@ -1,3 +1,4 @@
+import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
