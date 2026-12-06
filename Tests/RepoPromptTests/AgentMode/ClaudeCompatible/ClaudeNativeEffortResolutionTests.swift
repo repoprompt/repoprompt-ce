@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -562,7 +563,7 @@ final class ClaudeNativeAutoFallbackTests: XCTestCase {
     }
 
     @MainActor
-    private func fixture(_ controller: ClaudeNativeProcessSessionController) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeAgentModeCoordinator.NativeSessionIntent) {
+    private func fixture(_ controller: ClaudeNativeProcessSessionController) throws -> (ClaudeAgentModeCoordinator, AgentTabSession, ClaudeNativeSessionIntent) {
         let coordinator = ClaudeAgentModeCoordinator(
             windowID: 1, workspacePathProvider: { _ in nil },
             claudeControllerFactory: { _, _, _, _ in controller }, autoEffortConfigurationProvider: { .init(enabled: true, selectedBackendRawValue: nil, revision: 0) }

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Required terminal effects belong to the link executor, independently of presentation.

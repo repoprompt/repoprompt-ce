@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 @testable import RepoPromptMCPServer
@@ -2750,7 +2751,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
     private func claudeRunIntent(
         for session: AgentModeViewModel.TabSession,
         source: String
-    ) throws -> ClaudeAgentModeCoordinator.NativeSessionIntent {
+    ) throws -> ClaudeNativeSessionIntent {
         let runID = try XCTUnwrap(session.runID)
         session.runState = .running
         let ownership = session.beginRunAttempt(source: source)
@@ -3577,7 +3578,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.installRunID(runID)
         session.runState = .running
         let ownership = session.beginRunAttempt(source: "test.claude.active-steering-route-loss")
-        let intent = ClaudeAgentModeCoordinator.NativeSessionIntent.runAttempt(
+        let intent = ClaudeNativeSessionIntent.runAttempt(
             ownership: ownership,
             runID: runID
         )

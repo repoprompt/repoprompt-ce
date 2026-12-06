@@ -127,6 +127,7 @@ var repoPromptTestDependencies: [Target.Dependency] = [
     "RepoPromptSettingsCore",
     "RepoPromptProviderQuota",
     "RepoPromptDomainRuntime",
+    "RepoPromptAgentRuntime",
     "RepoPromptCodeMapCore",
     "RepoPromptMCPCore",
     "RepoPromptShared",
@@ -264,6 +265,7 @@ let package = Package(
         .target(
             name: "RepoPromptAgentRuntime",
             dependencies: [
+                "RepoPromptAgentProviderContracts",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",
                 "RepoPromptInstrumentation",
@@ -278,6 +280,7 @@ let package = Package(
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
             dependencies: [
+                "RepoPromptAgentProviderContracts",
                 "RepoPromptAgentRuntime",
                 "RepoPromptAIContracts",
                 "RepoPromptDomainRuntime",

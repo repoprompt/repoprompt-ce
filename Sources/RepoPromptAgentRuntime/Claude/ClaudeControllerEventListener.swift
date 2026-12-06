@@ -1,9 +1,15 @@
 import Foundation
 import RepoPromptAgentProviderContracts
 
-typealias ClaudeAttemptEventReservation = (listener: ClaudeControllerEventListener, subscription: ClaudeAttemptEventSubscription)
+/// Opaque host-owned routing cleanup handle carried on a Claude controller event listener.
+package protocol ClaudeControllerRoutingCleanupToken {}
 
-enum ClaudeAttemptEvent {
+package typealias ClaudeAttemptEventReservation = (
+    listener: ClaudeControllerEventListener,
+    subscription: ClaudeAttemptEventSubscription
+)
+
+package enum ClaudeAttemptEvent {
     case native(NativeAgentRuntimeEvent)
     case steeringReleased(protectedIDs: Set<UUID>, inputWasAttempted: Bool)
     case settlementRecheck
@@ -11,18 +17,20 @@ enum ClaudeAttemptEvent {
 
 /// One recoverable inbox per attempt. Cancelling its waiter never cancels the controller iterator.
 @MainActor
-final class ClaudeAttemptEventSubscription {
+package final class ClaudeAttemptEventSubscription {
     private var events: [ClaudeAttemptEvent] = []
     private var head = 0
     private var waiter: CheckedContinuation<ClaudeAttemptEvent?, Never>?
-    private(set) var isClosed = false
+    package private(set) var isClosed = false
     private var isFinished = false
     private var inputHandoffs = 0
     #if DEBUG
-        var test_onDelivery: ((NativeAgentRuntimeEvent) -> Void)?
+        package var test_onDelivery: ((NativeAgentRuntimeEvent) -> Void)?
     #endif
 
-    func append(_ event: ClaudeAttemptEvent) {
+    package init() {}
+
+    package func append(_ event: ClaudeAttemptEvent) {
         guard !isClosed else { return }
         if let waiter, inputHandoffs == 0 {
             self.waiter = nil
@@ -35,7 +43,7 @@ final class ClaudeAttemptEventSubscription {
         }
     }
 
-    func next() async -> ClaudeAttemptEvent? {
+    package func next() async -> ClaudeAttemptEvent? {
         guard !Task.isCancelled, !isClosed else { return nil }
         if inputHandoffs == 0, head < events.count {
             let event = events[head]
@@ -60,7 +68,7 @@ final class ClaudeAttemptEventSubscription {
         }
     }
 
-    var pendingApprovalIDs: [String] {
+    package var pendingApprovalIDs: [String] {
         events[head...].compactMap { event in
             guard case let .native(.approvalRequest(request)) = event,
                   case let .claudeControl(id) = request.requestID else { return nil }
@@ -68,7 +76,7 @@ final class ClaudeAttemptEventSubscription {
         }
     }
 
-    func cancelPendingApproval(_ id: String) {
+    package func cancelPendingApproval(_ id: String) {
         for index in head ..< events.count {
             guard case let .native(.approvalRequest(request)) = events[index],
                   request.requestID == .claudeControl(id) else { continue }
@@ -76,11 +84,11 @@ final class ClaudeAttemptEventSubscription {
         }
     }
 
-    func beginInputHandoff() {
+    package func beginInputHandoff() {
         inputHandoffs += 1
     }
 
-    func endInputHandoff() {
+    package func endInputHandoff() {
         inputHandoffs -= 1
         guard inputHandoffs == 0, !isClosed, let waiter else { return }
         self.waiter = nil
@@ -98,25 +106,25 @@ final class ClaudeAttemptEventSubscription {
         }
     }
 
-    func finish() {
+    package func finish() {
         isFinished = true
         guard inputHandoffs == 0 else { return }
         waiter?.resume(returning: nil)
         waiter = nil
     }
 
-    func attachTransport() {
+    package func attachTransport() {
         guard !isClosed else { return }
         isFinished = false
     }
 
-    func discardPending() {
+    package func discardPending() {
         events.removeAll()
         head = 0
     }
 
     @discardableResult
-    func close() -> [ClaudeAttemptEvent] {
+    package func close() -> [ClaudeAttemptEvent] {
         guard !isClosed else { return [] }
         isClosed = true
         let tail = Array(events[head...])
@@ -131,58 +139,58 @@ final class ClaudeAttemptEventSubscription {
 /// The only controller-stream iterator. Ownership changes return unread live events here,
 /// before terminal publication suspends; idle history is never retained.
 @MainActor
-final class ClaudeControllerEventListener {
+package final class ClaudeControllerEventListener {
     /// Original controller registration, copied into a turn's terminal resources before suspension.
-    var routingCleanup: AgentSessionRuntimeHost.RunRoutingCleanup?
-    var adoptionTask: Task<Void, Never>?
+    package var routingCleanup: (any ClaudeControllerRoutingCleanupToken)?
+    package var adoptionTask: Task<Void, Never>?
     private var task: Task<Void, Never>?
     private var installationID = UUID()
     private var controllerID: ObjectIdentifier?
     private var generation: UInt64?
-    private(set) var subscription: ClaudeAttemptEventSubscription?
-    private(set) var pendingProviderTurnID: UUID?
+    package private(set) var subscription: ClaudeAttemptEventSubscription?
+    package private(set) var pendingProviderTurnID: UUID?
     private var handoff: [NativeAgentRuntimeEvent] = []
-    private(set) var providerTurnIDs: Set<UUID> = []
-    var runtimeFailure: String?
-    var installationWitness: UUID {
+    package private(set) var providerTurnIDs: Set<UUID> = []
+    package var runtimeFailure: String?
+    package var installationWitness: UUID {
         installationID
     }
 
-    var onProviderTurn: ((UUID) -> Void)?
-    var onIdleEvent: ((NativeAgentRuntimeEvent) -> Void)?
-    var onStreamEnd: ((UUID) async -> Void)?
-    var onBusyChanged: (() -> Void)?
+    package var onProviderTurn: ((UUID) -> Void)?
+    package var onIdleEvent: ((NativeAgentRuntimeEvent) -> Void)?
+    package var onStreamEnd: ((UUID) async -> Void)?
+    package var onBusyChanged: (() -> Void)?
     private var publishedBusy = false
     private var publishingSubscription: ObjectIdentifier?
     private var publicationWaiters: [CheckedContinuation<Void, Never>] = []
-    var isCurrent: () -> Bool
+    package var isCurrent: () -> Bool
 
-    init(isCurrent: @escaping () -> Bool) {
+    package init(isCurrent: @escaping () -> Bool) {
         self.isCurrent = isCurrent
     }
 
-    var isBusy: Bool {
+    package var isBusy: Bool {
         pendingProviderTurnID != nil || !providerTurnIDs.isEmpty
     }
 
     #if DEBUG
-        var test_onDelivery: ((NativeAgentRuntimeEvent) -> Void)?
-        var test_onReceive: ((NativeAgentRuntimeEvent) -> Void)?
-        var test_handoffCount: Int {
+        package var test_onDelivery: ((NativeAgentRuntimeEvent) -> Void)?
+        package var test_onReceive: ((NativeAgentRuntimeEvent) -> Void)?
+        package var test_handoffCount: Int {
             handoff.count
         }
     #endif
 
-    func hasInstallation(_ id: UUID) -> Bool {
+    package func hasInstallation(_ id: UUID) -> Bool {
         installationID == id
     }
 
-    func awaitTerminalPublication() async {
+    package func awaitTerminalPublication() async {
         guard publishingSubscription != nil else { return }
         await withCheckedContinuation { publicationWaiters.append($0) }
     }
 
-    func terminalPublished(for inbox: ClaudeAttemptEventSubscription) {
+    package func terminalPublished(for inbox: ClaudeAttemptEventSubscription) {
         guard publishingSubscription == ObjectIdentifier(inbox) else { return }
         publishingSubscription = nil
         let waiters = publicationWaiters
@@ -192,11 +200,11 @@ final class ClaudeControllerEventListener {
         }
     }
 
-    func matches(controller: any NativeAgentRuntimeControlling, handle: NativeAgentRuntimeEventStreamHandle) -> Bool {
+    package func matches(controller: any NativeAgentRuntimeControlling, handle: NativeAgentRuntimeEventStreamHandle) -> Bool {
         controllerID == ObjectIdentifier(controller) && generation == handle.generation
     }
 
-    func install(controller: any NativeAgentRuntimeControlling, handle: NativeAgentRuntimeEventStreamHandle) {
+    package func install(controller: any NativeAgentRuntimeControlling, handle: NativeAgentRuntimeEventStreamHandle) {
         let identity = ObjectIdentifier(controller)
         guard controllerID != identity || generation != handle.generation else { return }
         task?.cancel()
@@ -216,7 +224,7 @@ final class ClaudeControllerEventListener {
         }
     }
 
-    func reserve() -> ClaudeAttemptEventSubscription? {
+    package func reserve() -> ClaudeAttemptEventSubscription? {
         guard subscription == nil else { return nil }
         let inbox = ClaudeAttemptEventSubscription()
         #if DEBUG
@@ -235,8 +243,9 @@ final class ClaudeControllerEventListener {
         return inbox
     }
 
-    func close(_ inbox: ClaudeAttemptEventSubscription, returningTail: Bool) {
-        guard subscription === inbox else { inbox.close()
+    package func close(_ inbox: ClaudeAttemptEventSubscription, returningTail: Bool) {
+        guard subscription === inbox else {
+            inbox.close()
             return
         }
         subscription = nil
@@ -249,7 +258,7 @@ final class ClaudeControllerEventListener {
         }
     }
 
-    func detachTransport() {
+    package func detachTransport() {
         subscription?.discardPending()
         handoff.removeAll()
         pendingProviderTurnID = nil
@@ -262,7 +271,7 @@ final class ClaudeControllerEventListener {
         generation = nil
     }
 
-    func retire() {
+    package func retire() {
         adoptionTask?.cancel()
         adoptionTask = nil
         installationID = UUID()
@@ -282,7 +291,7 @@ final class ClaudeControllerEventListener {
         publishBusyIfChanged()
     }
 
-    func receive(_ event: NativeAgentRuntimeEvent) {
+    package func receive(_ event: NativeAgentRuntimeEvent) {
         guard isCurrent() else { return }
         #if DEBUG
             test_onReceive?(event)
@@ -303,7 +312,7 @@ final class ClaudeControllerEventListener {
         onBusyChanged?()
     }
 
-    var pendingApprovalIDs: [String] {
+    package var pendingApprovalIDs: [String] {
         (subscription?.pendingApprovalIDs ?? []) + handoff.compactMap { event in
             guard case let .approvalRequest(request) = event,
                   case let .claudeControl(id) = request.requestID else { return nil }

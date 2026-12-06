@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptAgentProviderContracts
 import RepoPromptDomainRuntime
 
-extension ClaudeTurnSizeFailure {
+package extension ClaudeTurnSizeFailure {
     var failureReason: DomainAgentRunSnapshot.FailureReason {
         switch kind {
         case .inputContextRejected, .generationContextLimit: .contextExhausted
@@ -11,18 +11,21 @@ extension ClaudeTurnSizeFailure {
         }
     }
 
-    @MainActor
-    func terminalMessage(session: AgentTabSession, pausesAutoWake: Bool) -> String {
+    func terminalMessage(
+        vouchedContextCount: Int?,
+        vouchedContextWindow: Int?,
+        pausesAutoWake: Bool
+    ) -> String {
         var message: String
         switch kind {
         case .inputContextRejected:
             message = "Claude rejected the input because it exceeded the context limit."
             if let inputTokens, let limitTokens {
                 message += " Claude reported \(inputTokens.formatted()) input tokens (limit \(limitTokens.formatted()))."
-            } else if let count = session.vouchedContextCount?.tokens,
-                      let window = session.vouchedContextWindow?.tokens
+            } else if let vouchedContextCount,
+                      let vouchedContextWindow
             {
-                message += " Last known context usage: \(count.formatted()) of \(window.formatted()) tokens."
+                message += " Last known context usage: \(vouchedContextCount.formatted()) of \(vouchedContextWindow.formatted()) tokens."
             }
             message += " Try a smaller input, compact the conversation, or start a fresh one."
         case .generationContextLimit:

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 /// Owns startup orchestration and its exact-object lifetime. Composition supplies the existing
@@ -154,7 +155,7 @@ final class AgentSessionRunStartRuntime {
             }
         }
         func recordClaudeStartRefusal() {
-            let message = ClaudeAgentModeCoordinator.inputNotSentMessage
+            let message = ClaudeCoordinatorPolicy.inputNotSentMessage
             startOutcome?.recordStartFailure(message: message)
             if directStartOptions.localComposerCandidate != nil {
                 session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
