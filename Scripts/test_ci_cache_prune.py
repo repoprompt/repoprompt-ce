@@ -15,49 +15,53 @@ def _entry(
     created_at: str,
     *,
     ref: str = "refs/heads/main",
+    version: str = "f" * 64,
     size: int = 1024 * 1024 * 100,
 ) -> dict:
     return {
         "id": cache_id,
         "key": key,
         "ref": ref,
+        "version": version,
         "created_at": created_at,
         "size_in_bytes": size,
     }
 
 
+def _build_key(family: str, fingerprint: str, commit: str) -> str:
+    return f"{family}-v1-swiftpm-release-v2-{fingerprint * 64}-{commit * 40}"
+
+
 class CICachePruneTests(unittest.TestCase):
-    def test_keeps_newest_seed_per_family_and_prunes_older_main_duplicates(self) -> None:
+    def test_keeps_the_newest_seed_for_each_restore_prefix_and_cache_version(self) -> None:
+        root = "root-debug-build"
+        sentry = "sentry-swiftbuild"
         caches = [
-            _entry(1, "root-debug-build-v1-k-sha1", "2026-12-07T00:01:00Z"),
-            _entry(2, "root-debug-build-v1-k-sha2", "2026-12-07T02:00:00Z"),
-            _entry(3, "root-debug-build-v1-k-sha3", "2026-12-07T03:00:00Z"),
-            _entry(4, "sentry-swiftbuild-v1-k-sha2", "2026-12-07T02:30:00Z"),
-            _entry(5, "sentry-swiftbuild-v1-k-sha3", "2026-12-07T03:20:00Z"),
-            # Non-main ref and unknown/release caches must never be deleted.
-            _entry(6, "root-debug-build-v1-k-pr", "2026-12-07T01:00:00Z", ref="refs/pull/2017/merge"),
-            _entry(7, "release-candidate-swiftpm-v2-abc", "2026-12-06T00:00:00Z"),
+            _entry(1, _build_key(root, "a", "1"), "2026-12-07T00:01:00Z"),
+            _entry(2, _build_key(root, "a", "2"), "2026-12-07T02:00:00Z"),
+            _entry(3, _build_key(root, "b", "3"), "2026-12-07T03:00:00Z"),
+            _entry(4, _build_key(sentry, "c", "2"), "2026-12-07T02:30:00Z"),
+            _entry(5, _build_key(sentry, "c", "3"), "2026-12-07T03:20:00Z"),
+            _entry(6, _build_key(root, "a", "2"), "2026-12-07T02:10:00Z", version="e" * 64),
+            # A paginated listing can surface the same cache after page boundaries shift.
+            _entry(2, _build_key(root, "a", "2"), "2026-12-07T02:00:00Z"),
+            # A different ref never supersedes a main seed, regardless of cache age.
+            _entry(7, _build_key(root, "a", "4"), "2026-12-07T04:00:00Z", ref="refs/pull/2017/merge"),
         ]
         kept, to_delete = prune.plan_pruning(caches)
-        self.assertEqual([c["id"] for c in kept], [3, 5])
-        self.assertEqual([c["id"] for c in to_delete], [2, 1, 4])
+        self.assertEqual([c["id"] for c in kept], [5, 3, 6, 2])
+        self.assertEqual([c["id"] for c in to_delete], [4, 1])
 
-    def test_legacy_caches_only_pruned_once_replacement_version_exists(self) -> None:
-        before_migration = [
-            _entry(10, "support-repositories-v1-swiftpm-release-v2-aaa", "2026-12-07T00:00:00Z"),
-            _entry(11, "macOS-ARM64-swiftpm-binaries-v2-bbb", "2026-12-07T00:00:00Z"),
+    def test_never_deletes_dependencies_legacy_or_unrecognized_keys(self) -> None:
+        caches = [
+            _entry(10, "support-repositories-v1-swiftpm-release-v2-" + "a" * 64, "2026-12-07T00:01:00Z"),
+            _entry(11, "macOS-ARM64-swiftpm-binaries-v2-" + "b" * 64, "2026-12-07T00:01:00Z"),
+            _entry(12, "macOS-ARM64-support-repositories-v2-" + "d" * 64, "2026-12-07T01:00:00Z"),
+            _entry(13, "macOS-ARM64-swiftpm-binaries-v3-" + "d" * 64, "2026-12-07T01:00:00Z"),
+            _entry(14, "release-candidate-swiftpm-v2-" + "d" * 64, "2026-12-07T01:00:00Z"),
+            _entry(15, "root-debug-build-v1-unrecognized", "2026-12-07T01:00:00Z"),
         ]
-        kept, to_delete = prune.plan_pruning(before_migration)
-        self.assertEqual([c["id"] for c in kept], [10, 11])
-        self.assertEqual(to_delete, [])
-
-        after_migration = before_migration + [
-            _entry(12, "macOS-ARM64-support-repositories-v2-ccc", "2026-12-07T04:00:00Z"),
-            _entry(13, "macOS-ARM64-swiftpm-binaries-v3-ddd", "2026-12-07T04:00:00Z"),
-        ]
-        kept, to_delete = prune.plan_pruning(after_migration)
-        self.assertEqual([c["id"] for c in kept], [12, 13])
-        self.assertEqual([c["id"] for c in to_delete], [10, 11])
+        self.assertEqual(prune.plan_pruning(caches), ([], []))
 
     def test_delete_treats_404_as_already_evicted(self) -> None:
         calls: list[tuple[str, str]] = []

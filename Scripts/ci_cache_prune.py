@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Prune superseded main-branch GitHub Actions CI build/dependency caches.
+"""Prune superseded main-branch GitHub Actions CI compiled build caches.
 
-Only manages explicitly allowlisted CI acceleration cache families on
-`refs/heads/main`, keeping the newest seed in each family and deleting strictly
-older duplicates (plus legacy-version entries only once a replacement version
-is already present). Never touches release, PR, or unknown caches.
+Keep the newest seed for each build compatibility key and GitHub cache version.
+Dependency, legacy, release, pull request, and unknown caches follow GitHub's
+normal eviction policy.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -18,84 +16,46 @@ import re
 import sys
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
-@dataclass(frozen=True)
-class CacheFamily:
-    name: str
-    current_pattern: re.Pattern[str]
-    legacy_patterns: tuple[re.Pattern[str], ...] = ()
-    keep_newest: int = 1
-
-
-MANAGED_FAMILIES: tuple[CacheFamily, ...] = (
-    CacheFamily(
-        name="root-debug-build",
-        current_pattern=re.compile(r"^root-debug-build-v1-"),
-    ),
-    CacheFamily(
-        name="sentry-swiftbuild",
-        current_pattern=re.compile(r"^sentry-swiftbuild-v1-"),
-    ),
-    CacheFamily(
-        name="support-repositories",
-        current_pattern=re.compile(r"^[^-]+-[^-]+-support-repositories-v2-"),
-        legacy_patterns=(re.compile(r"^support-repositories-v1-"),),
-    ),
-    CacheFamily(
-        name="swiftpm-binaries",
-        current_pattern=re.compile(r"^[^-]+-[^-]+-swiftpm-binaries-v3-"),
-        legacy_patterns=(re.compile(r"^[^-]+-[^-]+-swiftpm-binaries-v2-"),),
-    ),
+MAIN_REF = "refs/heads/main"
+COMPILED_CACHE_KEY = re.compile(
+    r"((?:root-debug-build|sentry-swiftbuild)-v1-swiftpm-release-v2-[0-9a-f]{64})-[0-9a-f]{40}"
 )
-
-
-def _sort_newest_first(entries: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return sorted(
-        entries,
-        key=lambda item: (str(item.get("created_at", "")), int(item.get("id", 0))),
-        reverse=True,
-    )
 
 
 def plan_pruning(
     caches: Sequence[Mapping[str, Any]],
-    *,
-    ref: str = "refs/heads/main",
-    families: Sequence[CacheFamily] = MANAGED_FAMILIES,
 ) -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
-    """Return `(to_keep, to_delete)` among managed cache families on `ref`."""
-    scoped = [entry for entry in caches if entry.get("ref") == ref]
+    """Return the newest seed and strictly older duplicates for each restore prefix/version."""
+    scoped = [entry for entry in caches if entry.get("ref") == MAIN_REF]
+    newest_first = sorted(
+        scoped,
+        key=lambda entry: (str(entry.get("created_at", "")), int(entry.get("id", 0))),
+        reverse=True,
+    )
     kept: list[Mapping[str, Any]] = []
     deletions: list[Mapping[str, Any]] = []
-    seen_delete_ids: set[int] = set()
-
-    for family in families:
-        current = _sort_newest_first(
-            [e for e in scoped if family.current_pattern.match(str(e.get("key", "")))]
-        )
-        legacy = _sort_newest_first(
-            [
-                e for e in scoped
-                if any(pattern.match(str(e.get("key", ""))) for pattern in family.legacy_patterns)
-            ]
-        )
-        kept.extend(current[: family.keep_newest])
-        for candidate in current[family.keep_newest :]:
-            cid = int(candidate["id"])
-            if cid not in seen_delete_ids:
-                seen_delete_ids.add(cid)
-                deletions.append(candidate)
-        if len(current) >= family.keep_newest:
-            for candidate in legacy:
-                cid = int(candidate["id"])
-                if cid not in seen_delete_ids:
-                    seen_delete_ids.add(cid)
-                    deletions.append(candidate)
+    seen_cache_ids: set[int] = set()
+    seen_compatibility_keys: set[tuple[str, str]] = set()
+    for entry in newest_first:
+        match = COMPILED_CACHE_KEY.fullmatch(str(entry.get("key", "")))
+        version = entry.get("version")
+        if not match or not isinstance(version, str) or not version:
+            continue
+        cache_id = int(entry["id"])
+        # Concurrent saves or restores can reorder pages and expose one cache twice.
+        if cache_id in seen_cache_ids:
+            continue
+        seen_cache_ids.add(cache_id)
+        compatibility_key = (match[1], version)
+        if compatibility_key in seen_compatibility_keys:
+            deletions.append(entry)
         else:
-            kept.extend(legacy)
-
+            seen_compatibility_keys.add(compatibility_key)
+            kept.append(entry)
     return kept, deletions
 
 
@@ -136,7 +96,8 @@ def list_caches(
     all_caches: list[dict[str, Any]] = []
     page = 1
     while True:
-        url = f"{api_base}/repos/{repository}/actions/caches?per_page=100&page={page}"
+        query = urllib.parse.urlencode({"ref": MAIN_REF, "per_page": 100, "page": page})
+        url = f"{api_base}/repos/{repository}/actions/caches?{query}"
         _, payload = requester("GET", url, token)
         batch = list((payload or {}).get("actions_caches", []))
         all_caches.extend(batch)
@@ -189,7 +150,6 @@ def render_summary(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", required=True, help="owner/repo")
-    parser.add_argument("--ref", default="refs/heads/main", help="Git ref to prune")
     parser.add_argument("--summary", type=Path, help="Optional GITHUB_STEP_SUMMARY path")
     parser.add_argument("--execute", action="store_true", help="Delete superseded caches (otherwise dry-run)")
     args = parser.parse_args(argv)
@@ -200,7 +160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     caches = list_caches(args.repository, token)
-    kept, to_delete = plan_pruning(caches, ref=args.ref)
+    kept, to_delete = plan_pruning(caches)
     actually_deleted: list[Mapping[str, Any]] = []
     if args.execute:
         for entry in to_delete:
