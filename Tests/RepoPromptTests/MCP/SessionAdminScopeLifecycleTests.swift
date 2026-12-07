@@ -8,6 +8,7 @@ import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptVCS
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor

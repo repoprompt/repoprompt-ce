@@ -3,16 +3,34 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Explicit opt-in belongs to one session object and exact binding, never to a run/controller or UUID.
-struct AgentSessionOverseerActivation: Hashable {
-    let endpoint: DomainAgentSessionLinkEndpointIdentity
-    let token: UUID
+package struct AgentSessionOverseerActivation: Hashable {
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let token: UUID
+
+    package init(
+        endpoint: DomainAgentSessionLinkEndpointIdentity,
+        token: UUID
+    ) {
+        self.endpoint = endpoint
+        self.token = token
+    }
 }
 
 /// An eligible, memory-only incarnation read. The object identity fences activation across awaits.
-struct AgentSessionOverseerBootstrapState: Equatable {
-    let sessionIdentity: ObjectIdentifier
-    let provider: AgentProviderKind
-    let activation: AgentSessionOverseerActivation?
+package struct AgentSessionOverseerBootstrapState: Equatable {
+    package let sessionIdentity: ObjectIdentifier
+    package let provider: AgentProviderKind
+    package let activation: AgentSessionOverseerActivation?
+
+    package init(
+        sessionIdentity: ObjectIdentifier,
+        provider: AgentProviderKind,
+        activation: AgentSessionOverseerActivation?
+    ) {
+        self.sessionIdentity = sessionIdentity
+        self.provider = provider
+        self.activation = activation
+    }
 }
 
 /// Why `become_overseer` cannot activate this session right now.
@@ -21,21 +39,26 @@ struct AgentSessionOverseerBootstrapState: Equatable {
 /// MCP-controlled sessions, explore role, closing) from transient states (thread still loading,
 /// binding settling). Only permanent refusals hide the bootstrap tool; a transient refusal keeps
 /// it listed so the agent can call it and relay an actionable reason instead of silently lacking it.
-struct AgentSessionOverseerBootstrapRefusal: Equatable {
-    let reason: String
-    let isPermanent: Bool
+package struct AgentSessionOverseerBootstrapRefusal: Equatable {
+    package let reason: String
+    package let isPermanent: Bool
 
-    static let notLoaded = Self(
+    package init(reason: String, isPermanent: Bool) {
+        self.reason = reason
+        self.isPermanent = isPermanent
+    }
+
+    package static let notLoaded = Self(
         reason: "This session isn't routed to a loaded Agent Mode tab right now, or its binding is still settling. Retry become_overseer once after this turn; if it still fails, ask the user to start oversight from the session's own tab.",
         isPermanent: false
     )
-    static let overseerLane = Self(
+    package static let overseerLane = Self(
         reason: "This session is a lane created by an overseer, and lanes can't become overseers. Ask the user to start oversight from a top-level session they opened.",
         isPermanent: true
     )
-    static let terminating = Self(reason: "The app is quitting, so oversight can't start.", isPermanent: true)
+    package static let terminating = Self(reason: "The app is quitting, so oversight can't start.", isPermanent: true)
 
-    static func classify(
+    package static func classify(
         candidate: AgentSessionLinkEndpointCandidate?,
         isOverseerLane: Bool
     ) -> Self {
@@ -71,50 +94,5 @@ struct AgentSessionOverseerBootstrapRefusal: Equatable {
             reason: "This session's oversight state changed during the call. Retry become_overseer once.",
             isPermanent: false
         )
-    }
-}
-
-extension AgentSessionLinkExecutionRuntime {
-    /// nil when `agentSessionLinkBootstrapState(for:)` would admit this endpoint now.
-    func agentSessionLinkBootstrapRefusal(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentSessionOverseerBootstrapRefusal? {
-        guard agentSessionLinkBootstrapState(for: endpoint) == nil else { return nil }
-        let isLane = sessions[endpoint.tabID]?.createdByOverseerSessionID != nil
-        return .classify(candidate: agentSessionLinkModelCandidate(for: endpoint), isOverseerLane: isLane)
-    }
-
-    func agentSessionLinkBootstrapState(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentSessionOverseerBootstrapState? {
-        guard let candidate = agentSessionLinkModelCandidate(for: endpoint),
-              let session = sessions[endpoint.tabID],
-              session.createdByOverseerSessionID == nil,
-              AgentSessionLinkEndpointEligibility.addDisabledReason(
-                  candidate.eligibilityInput,
-                  roleAllowsOutboundMonitoring: candidate.roleAllowsOutboundMonitoring
-              ) == nil
-        else { return nil }
-        let activation = session.oversight.overseerActivation
-        if let activation, activation.endpoint != endpoint {
-            return nil // Reads fail closed; binding/provenance write owners retire stale activation.
-        }
-        return AgentSessionOverseerBootstrapState(
-            sessionIdentity: ObjectIdentifier(session), provider: session.selectedAgent,
-            activation: activation
-        )
-    }
-
-    /// Synchronous final commit; no authority, persistence, prompt inventory or wake state changes.
-    func agentSessionLinkActivateOverseer(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity,
-        expected: AgentSessionOverseerBootstrapState
-    ) -> Bool {
-        guard expected.activation == nil,
-              agentSessionLinkBootstrapState(for: endpoint) == expected,
-              let session = sessions[endpoint.tabID]
-        else { return false }
-        session.oversight.overseerActivation = AgentSessionOverseerActivation(endpoint: endpoint, token: UUID())
-        return true
     }
 }

@@ -576,6 +576,11 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     /// changing. Snooze task/token churn and the durable selection pair publish nothing here — the
     /// selection surfaces republish through their own authoritative refresh.
     var oversight = AgentSessionOversightState() {
+        willSet {
+            if oversight.overseerActivation != newValue.overseerActivation {
+                ServerNetworkManager.catalogAdvertisementDidChange()
+            }
+        }
         didSet {
             if let retired = oldValue.overseerActivation, retired != oversight.overseerActivation {
                 onOverseerActivationRetired?(self, retired)
@@ -955,6 +960,11 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var codexFallbackSuccessorRetryTask: Task<Void, Never>? {
         get { codexTurnState.fallbackSuccessorRetryTask }
         set { codexTurnState.fallbackSuccessorRetryTask = newValue }
+    }
+
+    var codexFallbackSuccessorDispatchTask: Task<Void, Never>? {
+        get { codexTurnState.fallbackSuccessorDispatchTask }
+        set { codexTurnState.fallbackSuccessorDispatchTask = newValue }
     }
 
     var codexDispatchSerialGate: CodexDispatchSerialGate {

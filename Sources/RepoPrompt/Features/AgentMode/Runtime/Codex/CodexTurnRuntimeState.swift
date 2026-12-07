@@ -122,6 +122,7 @@ final class CodexTurnRuntimeState {
     }
 
     var fallbackSuccessorRetryTask: Task<Void, Never>?
+    var fallbackSuccessorDispatchTask: Task<Void, Never>?
     let dispatchSerialGate = DispatchSerialGate()
 
     /// Weakly bridged by the session to its existing oversight observation channel.

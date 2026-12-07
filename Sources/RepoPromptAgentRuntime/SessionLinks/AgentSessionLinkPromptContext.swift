@@ -1,5 +1,4 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -24,18 +23,18 @@ import RepoPromptDomainRuntime
 /// Deliberately narrower than `DomainAgentSessionLinkInventoryItem`: link IDs, generations, and the
 /// observer's own session ID are authority bookkeeping the model never needs, and workspace,
 /// worktree, path, provider, and status data are forbidden in agent-facing prompt text entirely.
-struct AgentSessionLinkPromptInventoryItem: Hashable {
-    let targetSessionID: UUID
-    let displayName: String?
-    let capabilityNames: [String]
-    let createdByYou: Bool
+package struct AgentSessionLinkPromptInventoryItem: Hashable {
+    package let targetSessionID: UUID
+    package let displayName: String?
+    package let capabilityNames: [String]
+    package let createdByYou: Bool
     /// Hidden exact-grant identity used only to fence passive attention delivery.
     ///
     /// It is never rendered. Fixtures may omit it, but an attention request then fails closed rather
     /// than falling back to the target UUID and accidentally surviving unlink/relink.
-    let reference: DomainAgentSessionLinkReference?
+    package let reference: DomainAgentSessionLinkReference?
 
-    init(
+    package init(
         targetSessionID: UUID,
         displayName: String?,
         capabilityNames: [String],
@@ -60,13 +59,13 @@ struct AgentSessionLinkPromptInventoryItem: Hashable {
 /// `linkSetRevision` advances **only** when this observer's grant membership changes. Target status
 /// transitions and display-name refreshes advance the authority revision instead, so they can never
 /// re-inject a supplement.
-struct AgentSessionLinkPromptInventory: Hashable {
-    let observerSessionID: UUID
-    let linkSetRevision: UInt64
+package struct AgentSessionLinkPromptInventory: Hashable {
+    package let observerSessionID: UUID
+    package let linkSetRevision: UInt64
     /// Sorted by target UUID so two renders of the same membership are byte-identical.
-    let items: [AgentSessionLinkPromptInventoryItem]
+    package let items: [AgentSessionLinkPromptInventoryItem]
 
-    init(
+    package init(
         observerSessionID: UUID,
         linkSetRevision: UInt64,
         items: [AgentSessionLinkPromptInventoryItem]
@@ -76,7 +75,7 @@ struct AgentSessionLinkPromptInventory: Hashable {
         self.items = items.sorted { $0.targetSessionID.uuidString < $1.targetSessionID.uuidString }
     }
 
-    init(
+    package init(
         _ inventory: DomainAgentSessionLinkInventory,
         createdByYou: (UUID) -> Bool = { _ in false }
     ) {
@@ -100,7 +99,7 @@ struct AgentSessionLinkPromptInventory: Hashable {
 
     /// An observer that has never held a link. Rendering never happens from this value; it exists so
     /// a session with no published inventory has a well-defined revision to compare against.
-    static func empty(observerSessionID: UUID) -> AgentSessionLinkPromptInventory {
+    package static func empty(observerSessionID: UUID) -> AgentSessionLinkPromptInventory {
         AgentSessionLinkPromptInventory(
             observerSessionID: observerSessionID,
             linkSetRevision: 0,
@@ -108,7 +107,7 @@ struct AgentSessionLinkPromptInventory: Hashable {
         )
     }
 
-    var isEmpty: Bool {
+    package var isEmpty: Bool {
         items.isEmpty
     }
 }
@@ -121,10 +120,10 @@ struct AgentSessionLinkPromptInventory: Hashable {
 /// after the store forgets an observer — a counter restarts, and an identity repeats whenever the
 /// same incarnation is republished to. Only a fresh value per epoch makes a stale claim from a
 /// forgotten incarnation unmatchable by construction.
-struct AgentSessionLinkPromptEpochToken: Hashable {
+package struct AgentSessionLinkPromptEpochToken: Hashable {
     private let rawValue: UUID
 
-    init() {
+    package init() {
         rawValue = UUID()
     }
 }
@@ -137,7 +136,7 @@ struct AgentSessionLinkPromptEpochToken: Hashable {
 /// rebuilds the conversation the fragment was rendered into. Both are cheaper to over-report — one
 /// redundant supplement — than to miss, and the exhaustive switch below forces a new provider kind
 /// to state its own answer instead of inheriting one.
-enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
+package enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
     /// No provider has been selected for this session yet.
     case unselected
     case codexExec
@@ -151,7 +150,7 @@ enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
     case antigravity
     case devin
 
-    init(agentKind: AgentProviderKind?) {
+    package init(agentKind: AgentProviderKind?) {
         guard let agentKind else {
             self = .unselected
             return
@@ -179,22 +178,22 @@ enum AgentSessionLinkPromptProviderContext: String, Hashable, CaseIterable {
 /// reconstructed context; and an eligibility flip changes what the observer is allowed to be told at
 /// an unchanged membership revision. Every one of those transitions mints a new epoch, and a claim
 /// rendered in a prior epoch can never be acknowledged.
-struct AgentSessionLinkPromptEpoch: Hashable {
+package struct AgentSessionLinkPromptEpoch: Hashable {
     /// The exact live incarnation this claim state belongs to.
-    let endpoint: DomainAgentSessionLinkEndpointIdentity
+    package let endpoint: DomainAgentSessionLinkEndpointIdentity
     /// Whether this incarnation may currently be told about its links at all.
-    let allowsSupplement: Bool
+    package let allowsSupplement: Bool
     /// Which provider runtime this incarnation is currently bound to.
-    let providerContext: AgentSessionLinkPromptProviderContext
+    package let providerContext: AgentSessionLinkPromptProviderContext
     /// The model-visible oversight tool name for `providerContext`.
     ///
     /// Carried on the epoch rather than recomputed at render time so the reference a fragment names
     /// and the reference its cache is keyed by cannot disagree.
-    let toolReference: String
+    package let toolReference: String
 
     /// The defaults are the exact pair `agentKind: nil` produces, so an epoch built without provider
     /// context is self-consistent rather than a mismatched discriminator/reference combination.
-    init(
+    package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         allowsSupplement: Bool,
         providerContext: AgentSessionLinkPromptProviderContext = .unselected,
@@ -208,7 +207,7 @@ struct AgentSessionLinkPromptEpoch: Hashable {
 
     /// Derives both provider-context fields from one agent kind, which is the only supported way to
     /// build them in production.
-    init(
+    package init(
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         allowsSupplement: Bool,
         agentKind: AgentProviderKind?
@@ -226,7 +225,7 @@ struct AgentSessionLinkPromptEpoch: Hashable {
     ///
     /// This is the line between a reset that clears acknowledgement bookkeeping and one that only
     /// retires rendered fragments: eligibility flips back, an incarnation or provider change does not.
-    func hasSameProviderIncarnation(as other: AgentSessionLinkPromptEpoch) -> Bool {
+    package func hasSameProviderIncarnation(as other: AgentSessionLinkPromptEpoch) -> Bool {
         endpoint == other.endpoint
             && providerContext == other.providerContext
             && toolReference == other.toolReference
@@ -240,7 +239,7 @@ struct AgentSessionLinkPromptEpoch: Hashable {
 /// Deliberately not extended with a passive-status case. Membership context and a coalesced status
 /// batch can both be owed on one dispatch, so they are separate optional components of a single
 /// claim rather than mutually exclusive kinds.
-enum AgentSessionLinkPromptSupplementKind: String, Hashable {
+package enum AgentSessionLinkPromptSupplementKind: String, Hashable {
     /// The current overseen-session inventory and its usage guidance.
     case inventory
     /// The closing notice for an observer that is allowed to see its inventory and has none left:
@@ -262,7 +261,7 @@ enum AgentSessionLinkPromptSupplementKind: String, Hashable {
 /// empty from the shape of the other arguments: the one time it did, it inferred a terminal
 /// revocation from revision movement and announced the end of oversight to an observer whose
 /// remaining links were live.
-enum AgentSessionLinkPromptSupplementDecision {
+package enum AgentSessionLinkPromptSupplementDecision {
     /// - Parameters:
     ///   - currentRevision: this observer's live link-set membership revision.
     ///   - hasLinks: whether the **effective** inventory — what this observer may be told about — is
@@ -279,7 +278,7 @@ enum AgentSessionLinkPromptSupplementDecision {
     ///     to a dispatch and never acknowledged, or `nil` when no such ambiguity exists. Defaults to
     ///     `nil` so a caller reasoning purely about acknowledged state reads the same truth table it
     ///     always did.
-    static func decide(
+    package static func decide(
         currentRevision: UInt64,
         hasLinks: Bool,
         isEligibilitySuppressed: Bool,
@@ -407,7 +406,7 @@ enum AgentSessionLinkPromptSupplementDecision {
     /// identical values. That distinction is the epoch's job:
     /// `AgentSessionLinkOutboundPromptClaimStore.accept(_:)` refuses any claim minted in a prior
     /// incarnation/eligibility epoch before it ever reaches this rule.
-    static func isForwardAcknowledgement(
+    package static func isForwardAcknowledgement(
         lastAcceptedRevision: UInt64?,
         lastAcceptedHadLinks: Bool,
         claimRevision: UInt64,
@@ -427,27 +426,27 @@ enum AgentSessionLinkPromptSupplementDecision {
 /// Membership context and a passive status batch can both be owed on one dispatch, so this is a pair
 /// of optionals rather than a single mutually exclusive kind. At least one is always present: the
 /// store never calls a renderer for a dispatch that owes nothing.
-struct AgentSessionLinkPromptRenderRequest {
+package struct AgentSessionLinkPromptRenderRequest {
     /// The membership supplement owed, or `nil` when only passive status is owed.
-    let membershipKind: AgentSessionLinkPromptSupplementKind?
+    package let membershipKind: AgentSessionLinkPromptSupplementKind?
     /// The membership this render may name. Always the *effective* inventory.
-    let inventory: AgentSessionLinkPromptInventory
+    package let inventory: AgentSessionLinkPromptInventory
     /// The deliverable passive batch offered to this render, or `nil` when none is owed. Already
     /// fenced by the store against endpoint, eligibility, revision, and grant membership.
-    let passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?
+    package let passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?
     /// The model-visible tool name this fragment must use, taken from the epoch that keys its cache.
     ///
     /// Handed to the renderer rather than resolved by it, so the reference a fragment names and the
     /// provider context that decides when that fragment goes stale are the same value by construction.
-    let toolReference: String
+    package let toolReference: String
     /// How much lane-update trust guidance this render owes, decided by the store from the last
     /// revision this observer physically accepted in this provider context.
-    let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode
+    package let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode
     /// Initial idle-follow-up routine qualification, never a copy-emission switch on its own.
-    let routineQuietCheckIn: Bool
-    let providerContext: AgentSessionLinkPromptProviderContext
+    package let routineQuietCheckIn: Bool
+    package let providerContext: AgentSessionLinkPromptProviderContext
 
-    init(
+    package init(
         membershipKind: AgentSessionLinkPromptSupplementKind?,
         inventory: AgentSessionLinkPromptInventory,
         passiveNotices: AgentSessionLinkPassiveStatusNotices.Snapshot?,
@@ -471,28 +470,28 @@ struct AgentSessionLinkPromptRenderRequest {
 /// The renderer, not the store, owns the shared byte budget, so only the renderer can identify the
 /// deterministic passive subset the fragment actually contains. A receipt is minted from exactly
 /// that subset; any offered rows absent from it remain queued for a later accepted delivery.
-struct AgentSessionLinkPromptRenderResult {
+package struct AgentSessionLinkPromptRenderResult {
     /// What one render actually put in front of the model for the batch it was offered.
     ///
     /// Empty `entries` with a non-`nil` value is a real, deliverable state — the overflow-only
     /// envelope — which is why presence is modelled by the optional rather than by the entry count.
-    struct RenderedPassiveBatch: Equatable {
+    package struct RenderedPassiveBatch: Equatable {
         /// Entries actually rendered into `fragment`, in the order they appear.
-        let entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry]
+        package let entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry]
         /// Attention requests actually rendered into `fragment`, including immutable occurrences.
-        let attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest]
+        package let attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest]
         /// The absolute producer-side overflow watermark the rendered envelope accounted for. Never
         /// the displayed omitted delta, which cannot be acknowledged without under-counting.
-        let overflowProducedThrough: UInt64
+        package let overflowProducedThrough: UInt64
         /// Whether the rendered envelope actually disclosed dropped, unattributed changes.
         ///
         /// Separate from `overflowProducedThrough`, and not derivable from it: the watermark is an
         /// absolute producer position that stays nonzero forever once any overflow has been
         /// acknowledged, while this says whether *this* envelope showed a nonzero omitted count.
         /// Only the renderer knows that, and only the local display sentence consumes it.
-        let includesUnattributedOverflow: Bool
+        package let includesUnattributedOverflow: Bool
 
-        init(
+        package init(
             entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
             attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest] = [],
             overflowProducedThrough: UInt64,
@@ -505,11 +504,11 @@ struct AgentSessionLinkPromptRenderResult {
         }
     }
 
-    let fragment: String
+    package let fragment: String
     /// The passive component of `fragment`, or `nil` when the render carried none at all.
-    let passiveBatch: RenderedPassiveBatch?
+    package let passiveBatch: RenderedPassiveBatch?
 
-    init(
+    package init(
         fragment: String,
         passiveBatch: RenderedPassiveBatch? = nil
     ) {
@@ -526,12 +525,22 @@ struct AgentSessionLinkPromptRenderResult {
 /// One claim can carry a membership component, a passive status component, or both, because both can
 /// be owed on the same dispatch. They are acknowledged independently and by different owners: the
 /// claim store settles membership, while the bridge-owned queue settles the passive receipt.
-struct AgentSessionLinkOutboundPromptClaim: Hashable {
+package struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// The membership half: what this fragment told the model about its overseen-session list.
-    struct MembershipComponent: Hashable {
-        let linkSetRevision: UInt64
-        let kind: AgentSessionLinkPromptSupplementKind
-        let hasLinks: Bool
+    package struct MembershipComponent: Hashable {
+        package let linkSetRevision: UInt64
+        package let kind: AgentSessionLinkPromptSupplementKind
+        package let hasLinks: Bool
+
+        package init(
+            linkSetRevision: UInt64,
+            kind: AgentSessionLinkPromptSupplementKind,
+            hasLinks: Bool
+        ) {
+            self.linkSetRevision = linkSetRevision
+            self.kind = kind
+            self.hasLinks = hasLinks
+        }
     }
 
     /// Identity of the passive queue state one fragment was rendered *against*.
@@ -539,31 +548,36 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// Recorded even when the batch did not fit the byte budget, because it is what decides whether a
     /// retry of the same dispatch may reuse this fragment: the fragment is only current while the
     /// queue it was rendered against still is.
-    struct PassiveQueueFingerprint: Hashable {
-        let queueEpoch: UUID
-        let queueRevision: UInt64
+    package struct PassiveQueueFingerprint: Hashable {
+        package let queueEpoch: UUID
+        package let queueRevision: UInt64
+
+        package init(queueEpoch: UUID, queueRevision: UInt64) {
+            self.queueEpoch = queueEpoch
+            self.queueRevision = queueRevision
+        }
     }
 
     /// The acknowledgement owed to the passive queue once the provider accepts this dispatch.
     ///
     /// Present only when the batch was actually rendered into `fragment`. It names the exact observer
     /// incarnation whose queue produced it, so a receipt can never be applied to a replacement.
-    struct PassiveStatusComponent: Hashable {
-        let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-        let receipt: AgentSessionLinkPassiveStatusNotices.Receipt
+    package struct PassiveStatusComponent: Hashable {
+        package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        package let receipt: AgentSessionLinkPassiveStatusNotices.Receipt
         /// Whether this immutable rendered batch actually disclosed unattributed overflow.
         ///
         /// Kept beside the receipt because the absolute overflow watermark alone cannot distinguish
         /// an overflow-bearing envelope from a later batch rendered after that watermark was already
         /// acknowledged. Auto-wake acquisition consumes this authority bit; display attribution does
         /// not become load-bearing.
-        let includesUnattributedOverflow: Bool
+        package let includesUnattributedOverflow: Bool
         /// The lane-guidance revision this fragment actually rendered.
         ///
         /// Travels in the lane component rather than in its own store so it advances at exactly the
         /// same physical-acceptance boundary as the queue receipt: a batch that failed, was
         /// abandoned, or was omitted by the byte budget acknowledges neither.
-        let guidanceRevision: UInt64
+        package let guidanceRevision: UInt64
         /// Bounded local-display provenance for the transcript row an acceptance will append.
         ///
         /// Beside the receipt rather than inside it, and read-only: `Receipt` is queue authority and
@@ -571,17 +585,41 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
         /// construction, because this is the last point where the exact delivered batch is still
         /// immutable — by acceptance time a rename, unlink, or rebind could rewrite what any live
         /// lookup would say the turn had delivered.
-        let displayAttribution: AgentLaneUpdateDisplayAttribution?
-        var deliveredAttentionLinks: [DeliveredAttentionLink] = []
+        package let displayAttribution: AgentLaneUpdateDisplayAttribution?
+        package var deliveredAttentionLinks: [DeliveredAttentionLink] = []
+
+        package init(
+            observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+            receipt: AgentSessionLinkPassiveStatusNotices.Receipt,
+            includesUnattributedOverflow: Bool,
+            guidanceRevision: UInt64,
+            displayAttribution: AgentLaneUpdateDisplayAttribution?,
+            deliveredAttentionLinks: [DeliveredAttentionLink] = []
+        ) {
+            self.observerEndpoint = observerEndpoint
+            self.receipt = receipt
+            self.includesUnattributedOverflow = includesUnattributedOverflow
+            self.guidanceRevision = guidanceRevision
+            self.displayAttribution = displayAttribution
+            self.deliveredAttentionLinks = deliveredAttentionLinks
+        }
     }
 
-    struct DeliveredAttentionLink: Hashable {
-        let reference: DomainAgentSessionLinkReference
-        let targetSessionID: UUID
+    package struct DeliveredAttentionLink: Hashable {
+        package let reference: DomainAgentSessionLinkReference
+        package let targetSessionID: UUID
+
+        package init(
+            reference: DomainAgentSessionLinkReference,
+            targetSessionID: UUID
+        ) {
+            self.reference = reference
+            self.targetSessionID = targetSessionID
+        }
     }
 
-    let observerSessionID: UUID
-    let dispatchID: AgentSessionLinkPromptDispatchID
+    package let observerSessionID: UUID
+    package let dispatchID: AgentSessionLinkPromptDispatchID
     /// Store-minted, never-reused token for the incarnation/provider/eligibility epoch this fragment
     /// was rendered in. Any membership acknowledgement or abandonment carrying a superseded token is
     /// refused.
@@ -589,29 +627,29 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     /// A freshly minted `UUID` rather than a counter: `forget`/`retainOnly` delete an observer's whole
     /// state, so a counter would restart at the same value for the next incarnation of that session
     /// UUID and a late claim from the previous one would compare equal again.
-    let epochToken: AgentSessionLinkPromptEpochToken
+    package let epochToken: AgentSessionLinkPromptEpochToken
     /// `nil` for a passive-only claim: nothing about membership was said, so nothing about membership
     /// may be acknowledged.
-    let membership: MembershipComponent?
+    package let membership: MembershipComponent?
     /// Present whenever a deliverable batch was offered to the renderer, even if the budget omitted
     /// it.
-    let passiveQueue: PassiveQueueFingerprint?
+    package let passiveQueue: PassiveQueueFingerprint?
     /// Present only when the batch was actually rendered into `fragment`.
-    let passive: PassiveStatusComponent?
+    package let passive: PassiveStatusComponent?
     /// The guidance mode this fragment was rendered with, or `nil` when it carried no lane batch.
     ///
     /// Recorded even when the byte budget dropped the batch, for the same reason `passiveQueue` is:
     /// it is part of what decides whether a retry of the same dispatch may reuse this fragment.
-    let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
+    package let laneGuidanceMode: AgentSessionLinkPrompts.LaneGuidanceMode?
     /// Inventory wording actually rendered; nil for closing notices and passive-only claims.
-    let inventoryGuidanceRevision: UInt64?
-    let fragment: String
-    var localInput: AgentSessionLinkLocalInputDecoration?
+    package let inventoryGuidanceRevision: UInt64?
+    package let fragment: String
+    package var localInput: AgentSessionLinkLocalInputDecoration?
     /// Exact rendered subset only; deferred rows impose no disclosure requirement.
-    var managedMetadataRequirements: [DomainAgentSessionManagedObservationRequirement] = []
+    package var managedMetadataRequirements: [DomainAgentSessionManagedObservationRequirement] = []
 
     /// Internal recovery is baseline-only even when the original handoff disclosed optional data.
-    var baselineOnly: Self {
+    package var baselineOnly: Self {
         var copy = self
         copy.localInput = nil
         return copy
@@ -619,11 +657,11 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
 
     /// The exact observer incarnation this claim was rendered for. Acceptance never transfers its
     /// inventory or passive receipt to a successor incarnation.
-    var observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
+    package var observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
     /// Upgraded only before acquisition from current-route proof; removable until release.
-    let routineQuietCheckIn: Bool
+    package let routineQuietCheckIn: Bool
 
-    init(
+    package init(
         observerSessionID: UUID,
         dispatchID: AgentSessionLinkPromptDispatchID,
         epochToken: AgentSessionLinkPromptEpochToken,
@@ -652,12 +690,12 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     // MARK: Membership readers
 
     /// The membership supplement this claim carries, or `nil` for a passive-only claim.
-    var kind: AgentSessionLinkPromptSupplementKind? {
+    package var kind: AgentSessionLinkPromptSupplementKind? {
         membership?.kind
     }
 
     /// The membership revision this claim was rendered against, or `nil` for a passive-only claim.
-    var linkSetRevision: UInt64? {
+    package var linkSetRevision: UInt64? {
         membership?.linkSetRevision
     }
 
@@ -665,7 +703,7 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
     ///
     /// `false` for a passive-only claim: it names sessions, but it does not hand the model an
     /// inventory, so it is not what a closing notice would be closing out.
-    var hasLinks: Bool {
+    package var hasLinks: Bool {
         membership?.hasLinks ?? false
     }
 }
@@ -678,7 +716,7 @@ struct AgentSessionLinkOutboundPromptClaim: Hashable {
 /// behaviour: `nothingOwed` says "send the text you already had", `requiredLaneBatchUnavailable`
 /// says "make no provider call at all". A dispatch whose entire justification is the lane batch has
 /// nothing to say without it, and an optional cannot express that difference.
-enum AgentSessionLinkPromptClaimOutcome: Equatable {
+package enum AgentSessionLinkPromptClaimOutcome: Equatable {
     case claimed(AgentSessionLinkOutboundPromptClaim)
     /// Neither component is owed. The caller dispatches its own undecorated text.
     case nothingOwed
@@ -689,13 +727,13 @@ enum AgentSessionLinkPromptClaimOutcome: Equatable {
     /// The batch stays owed to a later dispatch.
     case requiredLaneBatchUnavailable
 
-    var claim: AgentSessionLinkOutboundPromptClaim? {
+    package var claim: AgentSessionLinkOutboundPromptClaim? {
         guard case let .claimed(claim) = self else { return nil }
         return claim
     }
 
     /// Whether the caller must not make a physical provider call.
-    var mustAbortDispatch: Bool {
+    package var mustAbortDispatch: Bool {
         self == .requiredLaneBatchUnavailable
     }
 }
@@ -706,40 +744,39 @@ enum AgentSessionLinkPromptClaimOutcome: Equatable {
 /// destructures the two fields it already knew about: adding a third tuple element would compile
 /// everywhere it was ignored, which is exactly the failure this exists to prevent.
 /// Captured before transport; a late callback must never infer origin from a successor slot.
-struct AgentSessionLinkDispatchContext: Equatable {
-    let dispatchID: AgentSessionLinkPromptDispatchID
-    let isPeriodic: Bool
-    var markerPlacement: AgentSessionLinkHostMarkerPlacement?
+package struct AgentSessionLinkDispatchContext: Equatable {
+    package let dispatchID: AgentSessionLinkPromptDispatchID
+    package let isPeriodic: Bool
+    package var markerPlacement: AgentSessionLinkHostMarkerPlacement?
 
-    @MainActor
-    init(session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID) {
-        if var attempt = session.oversight.pendingAutoWake,
-           attempt.phase.ownsTransportBoundary,
-           !dispatchID.isAutoWakeFamily || dispatchID.autoWakeID == attempt.wakeID
-        {
-            self.dispatchID = .autoWake(wakeID: attempt.wakeID)
-            isPeriodic = attempt.isPeriodic
-            if attempt.isPeriodic, attempt.phase == .preparingDispatch,
-               attempt.periodicProducerDispatchID == nil, !dispatchID.isAutoWakeFamily
-            {
-                attempt.periodicProducerDispatchID = dispatchID
-                session.oversight.pendingAutoWake = attempt
-            }
-        } else {
-            self.dispatchID = dispatchID
-            isPeriodic = false
-        }
+    package init(dispatchID: AgentSessionLinkPromptDispatchID, isPeriodic: Bool) {
+        self.dispatchID = dispatchID
+        self.isPeriodic = isPeriodic
     }
 }
 
-struct AgentSessionLinkDecoratedProviderText {
-    var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
-    var dispatchContext: AgentSessionLinkDispatchContext?
-    let text: String
+package struct AgentSessionLinkDecoratedProviderText {
+    package var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
+    package var dispatchContext: AgentSessionLinkDispatchContext?
+    package let text: String
     /// Acknowledge at this dispatch's own physical-acceptance signal, and only then.
-    let claim: AgentSessionLinkOutboundPromptClaim?
+    package let claim: AgentSessionLinkOutboundPromptClaim?
     /// The dispatch required a lane batch it could not be given. Make no physical provider call.
-    let mustAbortDispatch: Bool
+    package let mustAbortDispatch: Bool
+
+    package init(
+        quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime? = nil,
+        dispatchContext: AgentSessionLinkDispatchContext? = nil,
+        text: String,
+        claim: AgentSessionLinkOutboundPromptClaim?,
+        mustAbortDispatch: Bool
+    ) {
+        self.quietMarkerProducerLifetime = quietMarkerProducerLifetime
+        self.dispatchContext = dispatchContext
+        self.text = text
+        self.claim = claim
+        self.mustAbortDispatch = mustAbortDispatch
+    }
 }
 
 // MARK: - Claim store
@@ -764,11 +801,11 @@ struct AgentSessionLinkDecoratedProviderText {
 ///
 /// Nothing here is persisted: links do not survive a restart, so neither may an owed supplement.
 @MainActor
-final class AgentSessionLinkOutboundPromptClaimStore {
+package final class AgentSessionLinkOutboundPromptClaimStore {
     /// Hard per-observer ceiling on unaccepted claims. Eviction is oldest-first: a claim that has sat
     /// unaccepted through this many later dispatches is not coming back, and the current dispatch's
     /// claim is always the one worth keeping.
-    static let pendingClaimsPerObserverLimit = 16
+    package static let pendingClaimsPerObserverLimit = 16
 
     private struct ObserverState {
         var pending: [AgentSessionLinkPromptDispatchID: AgentSessionLinkOutboundPromptClaim] = [:]
@@ -996,7 +1033,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
 
     private var states: [UUID: ObserverState] = [:]
 
-    init() {}
+    package init() {}
 
     /// Reserves (or reuses) the supplement owed to `epoch.endpoint` for one logical dispatch.
     ///
@@ -1028,7 +1065,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// opposite behaviour from the caller: one means "send the text you already had", the other means
     /// "send nothing at all". Collapsing them is what let a budget omission or a queue race start an
     /// empty system-only turn.
-    func claimOutcome(
+    package func claimOutcome(
         dispatchID: AgentSessionLinkPromptDispatchID,
         epoch: AgentSessionLinkPromptEpoch,
         inventory: AgentSessionLinkPromptInventory,
@@ -1238,7 +1275,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
         return .claimed(claim)
     }
 
-    func isPending(_ claim: AgentSessionLinkOutboundPromptClaim) -> Bool {
+    package func isPending(_ claim: AgentSessionLinkOutboundPromptClaim) -> Bool {
         states[claim.observerSessionID]?.pending[claim.dispatchID] == claim
     }
 
@@ -1247,7 +1284,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// Every ordinary provider dispatch treats "nothing owed" and "could not render" identically, so
     /// keeping this wrapper stops the typed outcome from leaking into call sites that have no
     /// decision to make with it. A wake never uses it: its refusal is exactly the case this erases.
-    func claim(
+    package func claim(
         dispatchID: AgentSessionLinkPromptDispatchID,
         epoch: AgentSessionLinkPromptEpoch,
         inventory: AgentSessionLinkPromptInventory,
@@ -1275,7 +1312,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// accepted membership is unchanged, but must not resurrect a fragment after the live prompt
     /// context was withheld or moved. This is a predicate over existing authority only — it neither
     /// reserves a claim nor advances acknowledgement state.
-    func canReuseAcceptedClaim(
+    package func canReuseAcceptedClaim(
         _ claim: AgentSessionLinkOutboundPromptClaim,
         dispatchID: AgentSessionLinkPromptDispatchID,
         epoch: AgentSessionLinkPromptEpoch,
@@ -1371,7 +1408,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// epoch, so a late abandonment from a superseded incarnation would otherwise delete the *current*
     /// incarnation's pending claim under the same ID — silently re-rendering a fragment that was
     /// already reserved, or dropping one that a retry was about to reuse.
-    func abandon(_ claim: AgentSessionLinkOutboundPromptClaim) {
+    package func abandon(_ claim: AgentSessionLinkOutboundPromptClaim) {
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
         state.removePending(claim.dispatchID)
@@ -1393,7 +1430,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// Acceptance also retires every other pending claim at or below the acknowledged revision. That
     /// is what bounds the table: a dispatch that failed, was superseded, or was requeued under a
     /// different logical ID leaves a claim behind, and nothing else would ever collect it.
-    func accept(_ claim: AgentSessionLinkOutboundPromptClaim) {
+    package func accept(_ claim: AgentSessionLinkOutboundPromptClaim) {
         guard var state = states[claim.observerSessionID] else { return }
         guard state.epochToken == claim.epochToken else { return }
         state.removePending(claim.dispatchID)
@@ -1484,7 +1521,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     ///
     /// Pending claims are deliberately left alone. They belong to dispatches that are still live and
     /// will be acknowledged or abandoned on their own terms.
-    func invalidateAcknowledgedContext(observerSessionID: UUID) {
+    package func invalidateAcknowledgedContext(observerSessionID: UUID) {
         guard var state = states[observerSessionID] else { return }
         guard state.lastAcceptedRevision != nil
             || state.possiblyDeliveredLinkRevision != nil
@@ -1507,11 +1544,11 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// Dropping the whole state is safe precisely because the epoch token is never reused: claims
     /// still in flight for the forgotten incarnation can never match the state a later incarnation
     /// of the same session UUID creates.
-    func forget(observerSessionID: UUID) {
+    package func forget(observerSessionID: UUID) {
         states.removeValue(forKey: observerSessionID)
     }
 
-    func retainOnly(observerSessionIDs: Set<UUID>) {
+    package func retainOnly(observerSessionIDs: Set<UUID>) {
         for sessionID in states.keys where !observerSessionIDs.contains(sessionID) {
             states.removeValue(forKey: sessionID)
         }
@@ -1522,7 +1559,7 @@ final class AgentSessionLinkOutboundPromptClaimStore {
     /// Read-only and side-effect free. Auto-wake's shared physical-acquisition fence uses this to
     /// bind its attempted attention component to what was actually rendered, rather than to mutable
     /// queue state absorbed after composition.
-    func pendingClaim(
+    package func pendingClaim(
         dispatchID: AgentSessionLinkPromptDispatchID,
         observerSessionID: UUID
     ) -> AgentSessionLinkOutboundPromptClaim? {
@@ -1531,42 +1568,42 @@ final class AgentSessionLinkOutboundPromptClaimStore {
 
     // MARK: Test support
 
-    func test_pendingClaim(
+    package func test_pendingClaim(
         dispatchID: AgentSessionLinkPromptDispatchID,
         observerSessionID: UUID
     ) -> AgentSessionLinkOutboundPromptClaim? {
         pendingClaim(dispatchID: dispatchID, observerSessionID: observerSessionID)
     }
 
-    func test_lastAcceptedLaneGuidanceRevision(observerSessionID: UUID) -> UInt64? {
+    package func test_lastAcceptedLaneGuidanceRevision(observerSessionID: UUID) -> UInt64? {
         states[observerSessionID]?.lastAcceptedLaneGuidanceRevision
     }
 
-    func test_lastAcceptedRevision(observerSessionID: UUID) -> UInt64? {
+    package func test_lastAcceptedRevision(observerSessionID: UUID) -> UInt64? {
         states[observerSessionID]?.lastAcceptedRevision
     }
 
-    func test_lastAcceptedInventoryGuidanceRevision(observerSessionID: UUID) -> UInt64? {
+    package func test_lastAcceptedInventoryGuidanceRevision(observerSessionID: UUID) -> UInt64? {
         states[observerSessionID]?.lastAcceptedInventoryGuidanceRevision
     }
 
-    func test_lastAcceptedHadLinks(observerSessionID: UUID) -> Bool? {
+    package func test_lastAcceptedHadLinks(observerSessionID: UUID) -> Bool? {
         states[observerSessionID]?.lastAcceptedHadLinks
     }
 
-    func test_possiblyDeliveredLinkRevision(observerSessionID: UUID) -> UInt64? {
+    package func test_possiblyDeliveredLinkRevision(observerSessionID: UUID) -> UInt64? {
         states[observerSessionID]?.possiblyDeliveredLinkRevision
     }
 
-    func test_pendingClaimCount(observerSessionID: UUID) -> Int {
+    package func test_pendingClaimCount(observerSessionID: UUID) -> Int {
         states[observerSessionID]?.pending.count ?? 0
     }
 
-    func test_epochToken(observerSessionID: UUID) -> AgentSessionLinkPromptEpochToken? {
+    package func test_epochToken(observerSessionID: UUID) -> AgentSessionLinkPromptEpochToken? {
         states[observerSessionID]?.epochToken
     }
 
-    func test_hasState(observerSessionID: UUID) -> Bool {
+    package func test_hasState(observerSessionID: UUID) -> Bool {
         states[observerSessionID] != nil
     }
 }
@@ -1579,14 +1616,14 @@ final class AgentSessionLinkOutboundPromptClaimStore {
 /// operations is never handed an outbound inventory supplement. Catalog visibility is independently
 /// retained by an inbound link. Pure and value-based so the whole matrix is testable without a view
 /// model.
-enum AgentSessionLinkPromptEligibility {
-    struct Input: Equatable {
-        var isChildSession: Bool
-        var isMCPControlled: Bool
-        var isMCPOriginated: Bool
-        var roleAllowsOutboundMonitoring: Bool
+package enum AgentSessionLinkPromptEligibility {
+    package struct Input: Equatable {
+        package var isChildSession: Bool
+        package var isMCPControlled: Bool
+        package var isMCPOriginated: Bool
+        package var roleAllowsOutboundMonitoring: Bool
 
-        init(
+        package init(
             isChildSession: Bool,
             isMCPControlled: Bool,
             isMCPOriginated: Bool,
@@ -1599,7 +1636,7 @@ enum AgentSessionLinkPromptEligibility {
         }
     }
 
-    static func allowsSupplement(_ input: Input) -> Bool {
+    package static func allowsSupplement(_ input: Input) -> Bool {
         !input.isChildSession
             && !input.isMCPControlled
             && !input.isMCPOriginated
@@ -1617,7 +1654,7 @@ enum AgentSessionLinkPromptEligibility {
     /// notice settles after exactly one. It deliberately does **not** tell `decide` whether this
     /// emptiness is reversible — the eligibility bit carried on the epoch does, because a partial
     /// membership change during a suppressed window moves the revision without ending oversight.
-    static func effectiveInventory(
+    package static func effectiveInventory(
         _ inventory: AgentSessionLinkPromptInventory,
         input: Input
     ) -> AgentSessionLinkPromptInventory {
@@ -1637,8 +1674,8 @@ enum AgentSessionLinkPromptEligibility {
 /// It is applied **after** user-controlled attachments, workflow, skill, and file-map composition and
 /// never mutates an `AgentChatItem`, the local user-authored text, or persisted pending-instruction
 /// text. The provider sees it; the transcript never does.
-enum AgentSessionLinkPromptComposer {
-    static func decorated(_ providerText: String, with claim: AgentSessionLinkOutboundPromptClaim?) -> String {
+package enum AgentSessionLinkPromptComposer {
+    package static func decorated(_ providerText: String, with claim: AgentSessionLinkOutboundPromptClaim?) -> String {
         guard let claim else { return providerText }
         return decorated(providerText, fragment: claim.fragment)
     }
@@ -1647,7 +1684,7 @@ enum AgentSessionLinkPromptComposer {
     ///
     /// `systemPrompt` is deliberately untouched: resumed ACP and headless providers omit it entirely,
     /// so the base instructions are not a valid channel for a changing inventory.
-    static func decorated(
+    package static func decorated(
         _ message: AgentMessage,
         with claim: AgentSessionLinkOutboundPromptClaim?
     ) -> AgentMessage {
@@ -1657,7 +1694,7 @@ enum AgentSessionLinkPromptComposer {
         return decorated
     }
 
-    static func decorated(_ providerText: String, fragment: String) -> String {
+    package static func decorated(_ providerText: String, fragment: String) -> String {
         let trimmedFragment = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFragment.isEmpty else { return providerText }
         guard !providerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

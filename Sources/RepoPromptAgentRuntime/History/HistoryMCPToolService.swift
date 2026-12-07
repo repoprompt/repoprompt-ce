@@ -650,7 +650,7 @@ package enum HistoryMCPToolService {
                         (conclusionText ?? "", "conclusion"),
                         (summary.middleSummaryText ?? "", "middleSummaryText"),
                         (summary.requestText ?? "", "requestText"),
-                        (diagnosticsText ?? "", "recoveryDiagnostic")
+                        (diagnosticsText, "recoveryDiagnostic")
                     ]
 
                     for (text, field) in summaryTexts where !text.isEmpty {

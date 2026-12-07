@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptFileSystem
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest
 

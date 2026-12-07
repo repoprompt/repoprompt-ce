@@ -733,6 +733,7 @@ extension AgentModeViewModel {
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
+            let producerBindingGeneration = session.bindingTransitionGeneration
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(),
                 providerText: wrappedText,
@@ -844,8 +845,12 @@ extension AgentModeViewModel {
                         itemID: userItem.id,
                         reason: "manual send was rejected before provider dispatch"
                     )
-                    self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
-                    if let authoritativeSession = self.sessions[tabID] {
+                    if let authoritativeSession = self.sessions[tabID],
+                       authoritativeSession === session,
+                       authoritativeSession.persistentSessionBindingIdentity == producerStopFence.binding,
+                       authoritativeSession.bindingTransitionGeneration == producerBindingGeneration
+                    {
+                        self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: authoritativeSession)
                         self.restoreRejectedManualSubmissionComposerState(
                             repromptedText: repromptedText,
                             tabID: tabID,
@@ -1011,9 +1016,13 @@ extension AgentModeViewModel {
         } else {
             usageRuntime.enqueueUserTurnEstimate(message: wrappedText, attachments: attachmentsToSend, for: session)
             // Shared follow-up queue for providers that consume queued instructions at the next turn boundary.
+            let followUpStopFence = stopFence
+                ?? session.composerStartCancellation?.pendingStartFence(for: session)
+                ?? AgentRunStartStopFence(session: session)
             session.pendingInstructions.append(.init(
                 providerText: wrappedText,
                 localDraftText: managedTurn == nil ? (preparedTaggedInput == nil && repromptedText == nil ? wrappedText : restorationDraftText) : nil,
+                stopFence: followUpStopFence,
                 skipsSlashExpansion: providerSkipsSlashExpansion
             ))
             // Accepted retained follow-up ownership: later Stop/provider failure restores drafts,

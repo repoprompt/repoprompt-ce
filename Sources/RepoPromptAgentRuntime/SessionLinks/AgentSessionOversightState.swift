@@ -4,14 +4,28 @@ import RepoPromptAgentProviderContracts
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-struct ClaudeContextAutoWakeHold: Equatable {
-    let id = UUID()
-    let provider: AgentProviderKind
-    let failure: ClaudeTurnSizeFailure
-    let conversationID: String?
-    var recoveryOriginAttemptID: UUID?
+package struct ClaudeContextAutoWakeHold: Equatable {
+    package let id: UUID
+    package let provider: AgentProviderKind
+    package let failure: ClaudeTurnSizeFailure
+    package let conversationID: String?
+    package var recoveryOriginAttemptID: UUID?
 
-    func blocks(provider: AgentProviderKind, conversationID: String?) -> Bool {
+    package init(
+        id: UUID = UUID(),
+        provider: AgentProviderKind,
+        failure: ClaudeTurnSizeFailure,
+        conversationID: String?,
+        recoveryOriginAttemptID: UUID? = nil
+    ) {
+        self.id = id
+        self.provider = provider
+        self.failure = failure
+        self.conversationID = conversationID
+        self.recoveryOriginAttemptID = recoveryOriginAttemptID
+    }
+
+    package func blocks(provider: AgentProviderKind, conversationID: String?) -> Bool {
         guard self.provider == provider else { return false }
         // Unknown identity is not proof of a new conversation (e.g. during reconnect).
         guard let held = self.conversationID, let conversationID else { return true }
@@ -38,49 +52,45 @@ struct ClaudeContextAutoWakeHold: Equatable {
 /// `.cancelledBeforeDispatch` tombstone that fences an in-flight provider call lives in that same
 /// slot (see `pendingAutoWakeOwnsTransportBoundary`), so nothing may clear it except a path that can
 /// prove no transport call happened.
-struct AgentSessionOversightState {
+package struct AgentSessionOversightState {
     /// Live admission policy only. A process/controller recycle does not clear the hold.
-    var claudeContextAutoWakeHold: ClaudeContextAutoWakeHold?
+    package var claudeContextAutoWakeHold: ClaudeContextAutoWakeHold?
     /// Session-incarnation opt-in only. Never saved, restored, or cleared by ordinary unlink.
-    var overseerActivation: AgentSessionOverseerActivation? {
-        willSet {
-            if overseerActivation != newValue {
-                ServerNetworkManager.catalogAdvertisementDidChange()
-            }
-        }
-    }
+    package var overseerActivation: AgentSessionOverseerActivation?
 
     // MARK: Durable Auto-wake selection
 
     /// Master Auto-wake preference, persisted with the session. New sessions default on and remain
     /// inert while overseeing nothing; restoration replaces this creation default with the durable
     /// saved value.
-    var autoWakeOnUpdates: Bool = true
+    package var autoWakeOnUpdates: Bool = true
     /// Granular target UUIDs; preserved while the master setting is enabled.
-    var autoWakeTargetSessionIDs: Set<UUID> = []
+    package var autoWakeTargetSessionIDs: Set<UUID> = []
 
     // MARK: Durable routine wake interval
 
     /// Minimum spacing between *routine* automatic wakes. On for new sessions; exact purposeful attention
     /// and the user's own `Wake now` bypass it without changing it.
-    var routineWakeIntervalEnabled: Bool = true
+    package var routineWakeIntervalEnabled: Bool = true
     /// The chosen interval, retained while limiting is off. Read through
     /// `normalizedRoutineWakeIntervalSeconds`: a decoded value is never trusted raw.
-    var routineWakeIntervalSeconds: Int = AgentSessionLinkRoutineWakeInterval.defaultSeconds
+    package var routineWakeIntervalSeconds: Int = AgentSessionLinkRoutineWakeInterval.defaultSeconds
 
     /// Durable periodic-idle policy only; storing or restoring it does not arm a wake.
-    var periodicIdleWakeEnabled: Bool = false
-    var periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds
+    package var periodicIdleWakeEnabled: Bool = false
+    package var periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds
 
     /// Scheduling only: execution is owned by the existing pendingAutoWake slot.
-    var periodicEndpoint: DomainAgentSessionLinkEndpointIdentity?
-    var periodicObservation: AnyCancellable?
-    var periodicIdleSince: ContinuousClock.Instant?
-    var periodicDeadline: ContinuousClock.Instant?
-    var periodicDeadlineToken: UUID?
-    var periodicDeadlineTask: Task<Void, Never>?
+    package var periodicEndpoint: DomainAgentSessionLinkEndpointIdentity?
+    package var periodicObservation: AnyCancellable?
+    package var periodicIdleSince: ContinuousClock.Instant?
+    package var periodicDeadline: ContinuousClock.Instant?
+    package var periodicDeadlineToken: UUID?
+    package var periodicDeadlineTask: Task<Void, Never>?
 
-    mutating func invalidatePeriodicIdleSpan() {
+    package init() {}
+
+    package mutating func invalidatePeriodicIdleSpan() {
         periodicDeadlineTask?.cancel()
         periodicDeadlineTask = nil
         periodicDeadlineToken = nil
@@ -88,7 +98,7 @@ struct AgentSessionOversightState {
         periodicIdleSince = nil
     }
 
-    mutating func retirePeriodicScheduling() {
+    package mutating func retirePeriodicScheduling() {
         invalidatePeriodicIdleSpan()
         periodicObservation = nil
         periodicEndpoint = nil
@@ -102,7 +112,7 @@ struct AgentSessionOversightState {
     /// persisted, and dies with the incarnation. Appearing or clearing feeds the owning session's
     /// observation signal, because another observer must not `send` into a session that has already
     /// reserved a turn.
-    var pendingAutoWake: AgentSessionLinkAutoWakeAttempt?
+    package var pendingAutoWake: AgentSessionLinkAutoWakeAttempt?
 
     /// Whether one queue publication was absorbed while the current Auto-wake could not schedule a
     /// reevaluation of its own.
@@ -110,7 +120,7 @@ struct AgentSessionOversightState {
     /// Ephemeral and one-shot. A safe attempt release drains it through the ordinary gated
     /// publication entry point; an accepted attempt discards it because applying that claim's
     /// receipt immediately republishes whatever remains owed.
-    var autoWakeReevaluationOwed = false
+    package var autoWakeReevaluationOwed = false
 
     /// The one structural wake shape this incarnation already failed to deliver, if any.
     ///
@@ -129,20 +139,20 @@ struct AgentSessionOversightState {
     }
 
     private var wakeSuppression: WakeSuppression?
-    var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
+    package var suppressedWakeFingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint? {
         wakeSuppression?.fingerprint
     }
 
-    mutating func suppressWake(_ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?, producerWakeID: UUID) {
+    package mutating func suppressWake(_ fingerprint: AgentSessionLinkPassiveStatusNotices.WakeEligibilityFingerprint?, producerWakeID: UUID) {
         guard let fingerprint else { return } // Missing failure proof never clears another producer.
         wakeSuppression = WakeSuppression(fingerprint: fingerprint, producerWakeID: producerWakeID)
     }
 
-    mutating func clearWakeSuppression() {
+    package mutating func clearWakeSuppression() {
         wakeSuppression = nil
     }
 
-    mutating func clearWakeSuppression(ifProducedBy wakeID: UUID) {
+    package mutating func clearWakeSuppression(ifProducedBy wakeID: UUID) {
         guard wakeSuppression?.producerWakeID == wakeID else { return }
         wakeSuppression = nil
     }
@@ -159,7 +169,7 @@ struct AgentSessionOversightState {
     /// Content changes feed the owning session's observation signal, because the monitor renders
     /// the active subrow from it. Task/token changes deliberately do not: they publish no
     /// user-visible state.
-    var autoWakeSnoozes: [AgentSessionLinkAutoWakeSnoozeKey: AgentSessionLinkAutoWakeSnoozeRecord] = [:]
+    package var autoWakeSnoozes: [AgentSessionLinkAutoWakeSnoozeKey: AgentSessionLinkAutoWakeSnoozeRecord] = [:]
 
     /// The single nearest-deadline task for this session, plus the never-reused token that fences it.
     ///
@@ -169,22 +179,22 @@ struct AgentSessionOversightState {
     ///
     /// Shared with the routine wake interval, which arms the same slot; `nextAutoWakeDeadline` picks
     /// whichever comes first.
-    var snoozeDeadlineTask: Task<Void, Never>?
-    var snoozeTaskToken: UUID?
+    package var snoozeDeadlineTask: Task<Void, Never>?
+    package var snoozeTaskToken: UUID?
     /// Injected monotonic seam. Production is `ContinuousClock`; tests advance it explicitly.
-    var snoozeClock: AgentSessionLinkAutoWakeSnoozeClock = .continuous
+    package var snoozeClock: AgentSessionLinkAutoWakeSnoozeClock = .continuous
 
     // MARK: Ephemeral wake timing
 
     /// The last physical oversight dispatch this incarnation acquired — routine, attention, or
     /// manual alike, and recorded even while limiting is off so enabling it measures from the wake
     /// that actually happened. Monotonic, so a clock change moves the display and never admission.
-    var lastOversightWakeDispatch: AgentSessionLinkOversightWakeDispatch?
+    package var lastOversightWakeDispatch: AgentSessionLinkOversightWakeDispatch?
 
     // MARK: Target-declared context
 
     /// Ephemeral, agent-declared dependency metadata shared with current inbound observers.
-    var waitingOn: DomainAgentSessionWaitingOn?
+    package var waitingOn: DomainAgentSessionWaitingOn?
 
     // MARK: Derived
 
@@ -194,7 +204,7 @@ struct AgentSessionOversightState {
     /// This is the one rule the wake coordinator admits lanes by and the dashboard overlays
     /// `isEffectivelySelected` from. It says nothing about snooze or purposeful attention; those are
     /// layered on top in `AgentModeViewModel+SessionLinkAutoWake`.
-    func isLaneEffectivelySelected(targetSessionID: UUID) -> Bool {
+    package func isLaneEffectivelySelected(targetSessionID: UUID) -> Bool {
         autoWakeOnUpdates || autoWakeTargetSessionIDs.contains(targetSessionID)
     }
 
@@ -203,7 +213,7 @@ struct AgentSessionOversightState {
     ///
     /// An elapsed record is inactive here whether or not the deadline task has removed it yet, so a
     /// delayed task can never keep a lane suppressed past its own deadline.
-    func activeSnoozedReferences(
+    package func activeSnoozedReferences(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Set<DomainAgentSessionLinkReference> {
         guard !autoWakeSnoozes.isEmpty else { return [] }
@@ -219,7 +229,7 @@ struct AgentSessionOversightState {
     ///
     /// Strictly-future only, which is what guarantees the deadline handler makes progress: after its
     /// cleanup, every remaining record is still ahead of `now`.
-    func nextActiveSnoozeDeadline(
+    package func nextActiveSnoozeDeadline(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         now: ContinuousClock.Instant
     ) -> ContinuousClock.Instant? {
@@ -230,14 +240,14 @@ struct AgentSessionOversightState {
     }
 
     /// The chosen interval, clamped to the approved options.
-    var normalizedRoutineWakeIntervalSeconds: Int {
+    package var normalizedRoutineWakeIntervalSeconds: Int {
         AgentSessionLinkRoutineWakeInterval.normalized(routineWakeIntervalSeconds)
     }
 
     /// When routine status and overflow may next admit a wake, or `nil` when nothing delays them.
     ///
     /// Endpoint-qualified, so a retired incarnation's stamp fails open exactly like a missing one.
-    func routineWakeIntervalDeadline(
+    package func routineWakeIntervalDeadline(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> ContinuousClock.Instant? {
         guard routineWakeIntervalEnabled,
@@ -253,7 +263,7 @@ struct AgentSessionOversightState {
     ///
     /// An elapsed interval is inactive whether or not the deadline task has fired, exactly like an
     /// elapsed snooze record.
-    func routineWakeIntervalDeferral(
+    package func routineWakeIntervalDeferral(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         now: ContinuousClock.Instant
     ) -> ContinuousClock.Instant? {
@@ -266,7 +276,7 @@ struct AgentSessionOversightState {
     }
 
     /// The earliest observer-policy deadline that owes one reevaluation, snooze or interval.
-    func nextAutoWakeDeadline(
+    package func nextAutoWakeDeadline(
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
         now: ContinuousClock.Instant,
         includeRoutineInterval: Bool
@@ -285,7 +295,7 @@ struct AgentSessionOversightState {
     ///
     /// The nil/non-nil transition is the only part of the attempt an outside observer can act on;
     /// attempt-internal churn does not change what an overseeing caller may do.
-    var hasPendingAutoWake: Bool {
+    package var hasPendingAutoWake: Bool {
         pendingAutoWake != nil
     }
 
@@ -296,7 +306,7 @@ struct AgentSessionOversightState {
     /// (`agentSessionLinkEffectiveDispatchID`, `dispatchRequiresLaneBatch`) and behind the
     /// Codex catalog-repair quiescence gate: a wake that may already own a physical call must not
     /// have its provider retired underneath it, and must not lose the rewrite that fences it.
-    var pendingAutoWakeOwnsTransportBoundary: Bool {
+    package var pendingAutoWakeOwnsTransportBoundary: Bool {
         pendingAutoWake?.phase.ownsTransportBoundary ?? false
     }
 
@@ -307,7 +317,7 @@ struct AgentSessionOversightState {
     ///
     /// Retirement, never transfer: an endpoint that is going away must not leave a task that could
     /// resume against the incarnation replacing it.
-    mutating func retireSnoozeState() {
+    package mutating func retireSnoozeState() {
         snoozeDeadlineTask?.cancel()
         snoozeDeadlineTask = nil
         snoozeTaskToken = nil
@@ -318,12 +328,20 @@ struct AgentSessionOversightState {
 
 /// One physical oversight dispatch, qualified by the exact incarnation that acquired it, so a rebind
 /// cannot inherit its predecessor's timing.
-struct AgentSessionLinkOversightWakeDispatch: Equatable {
-    let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
-    let instant: ContinuousClock.Instant
+package struct AgentSessionLinkOversightWakeDispatch: Equatable {
+    package let observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+    package let instant: ContinuousClock.Instant
+
+    package init(
+        observerEndpoint: DomainAgentSessionLinkEndpointIdentity,
+        instant: ContinuousClock.Instant
+    ) {
+        self.observerEndpoint = observerEndpoint
+        self.instant = instant
+    }
 }
 
-extension AgentSessionLinkAutoWakeAttempt.Phase {
+package extension AgentSessionLinkAutoWakeAttempt.Phase {
     /// Whether an attempt in this phase may already have crossed, or be about to cross, the provider
     /// transport boundary.
     ///

@@ -20,7 +20,7 @@ package extension ToolOutputFormatter {
             || status.map { ["error", "failed", "failure"].contains($0) } == true
             || trimmedAppSettingsString(object["error"]?.stringValue) != nil
         if isFailure {
-            return [.text(formatAppSettingsFailure(args: args, object: object, op: op))]
+            return [.text(text: formatAppSettingsFailure(args: args, object: object, op: op), annotations: nil, _meta: nil)]
         }
 
         guard let op, ["list", "get", "set", "options"].contains(op) else {
@@ -29,13 +29,13 @@ package extension ToolOutputFormatter {
 
         switch op {
         case "list":
-            return [.text(formatAppSettingsList(args: args, object: object))]
+            return [.text(text: formatAppSettingsList(args: args, object: object), annotations: nil, _meta: nil)]
         case "get":
-            return [.text(formatAppSettingsGet(object: object))]
+            return [.text(text: formatAppSettingsGet(object: object), annotations: nil, _meta: nil)]
         case "set":
-            return [.text(formatAppSettingsSet(args: args, object: object))]
+            return [.text(text: formatAppSettingsSet(args: args, object: object), annotations: nil, _meta: nil)]
         case "options":
-            return [.text(formatAppSettingsOptions(args: args, object: object))]
+            return [.text(text: formatAppSettingsOptions(args: args, object: object), annotations: nil, _meta: nil)]
         default:
             return formatGeneric(value: value)
         }
@@ -766,7 +766,7 @@ package extension ToolOutputFormatter {
             }
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     static func formatReadFile(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
@@ -776,7 +776,7 @@ package extension ToolOutputFormatter {
         if case let .object(obj) = value,
            let failureText = readFileFailureText(from: obj, requestedPath: path)
         {
-            return [.text(failureText)]
+            return [.text(text: failureText, annotations: nil, _meta: nil)]
         }
         // Preferred DTO decoding
         if let dto = value.decode(ToolResultDTOs.ReadFileReply.self) {
@@ -787,13 +787,13 @@ package extension ToolOutputFormatter {
             if let projected = projectedReadFileReply(from: obj, requestedPath: path) {
                 return formatDecodedReadFileReply(projected, requestedPath: path, language: lang)
             }
-            return [.text(readFileUnreadableResult(
+            return [.text(text: readFileUnreadableResult(
                 path: obj["display_path"]?.stringValue ?? path,
                 message: obj["error"]?.stringValue
                     ?? obj["message"]?.stringValue
                     ?? "The read_file result had missing file content or invalid line metadata.",
                 worktreeScope: obj["worktree_scope"].flatMap { $0.decode(ToolResultDTOs.WorktreeScopeDTO.self) }
-            ))]
+            ), annotations: nil, _meta: nil)]
         }
         // Fallback: legacy string response (assume whole content)
         if let s = value.stringValue {
@@ -807,7 +807,7 @@ package extension ToolOutputFormatter {
                 message: "Legacy format (no slice metadata)",
                 content: s
             )
-            return [.text(text)]
+            return [.text(text: text, annotations: nil, _meta: nil)]
         }
         // Final fallback: present JSON
         return formatGeneric(value: value)
@@ -820,11 +820,11 @@ package extension ToolOutputFormatter {
     ) -> [MCP.Tool.Content] {
         let displayPath = dto.displayPath ?? requestedPath
         guard validReadFileRange(dto) else {
-            return [.text(readFileUnreadableResult(
+            return [.text(text: readFileUnreadableResult(
                 path: displayPath,
                 message: "The read_file result had invalid line metadata.",
                 worktreeScope: dto.worktreeScope
-            ))]
+            ), annotations: nil, _meta: nil)]
         }
         let text = readFile(
             path: displayPath,
@@ -836,7 +836,7 @@ package extension ToolOutputFormatter {
             content: dto.content,
             worktreeScope: dto.worktreeScope
         )
-        return [.text(text)]
+        return [.text(text: text, annotations: nil, _meta: nil)]
     }
 
     /// Rebuilds a reply when JSON decode into `ReadFileReply` fails, for example because
@@ -1022,14 +1022,14 @@ package extension ToolOutputFormatter {
                 }
             }
         }
-        var blocks: [MCP.Tool.Content] = [.text(out.joined(separator: "\n"))]
+        var blocks: [MCP.Tool.Content] = [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         if emitResources {
             for (i, e) in entries.enumerated() where !e.diffs.isEmpty {
                 var combined = "Message #\(i + 1) patches:\n"
                 for d in e.diffs {
                     combined += "\n--- \(d.path) ---\n```diff\n\(d.patch)\n```"
                 }
-                blocks.append(.text(combined))
+                blocks.append(.text(text: combined, annotations: nil, _meta: nil))
             }
         }
         return blocks
@@ -1075,7 +1075,7 @@ package extension ToolOutputFormatter {
             }
         }
 
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     static func formatChatList(value: Value) -> [MCP.Tool.Content] {
@@ -1124,7 +1124,7 @@ package extension ToolOutputFormatter {
                 out.append("• [\(id)] \(name)\(markerText) — \(msgs) msgs — \(filesPreviewText)\(contextPreview) — \(last)")
             }
         }
-        return [.text(out.joined(separator: "\n"))]
+        return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     // (formatRequestPlan removed)
@@ -1235,14 +1235,14 @@ package extension ToolOutputFormatter {
                     outBlocks.append(errorLines.joined(separator: "\n"))
                 }
             }
-            var blocks: [MCP.Tool.Content] = [.text(outBlocks.joined(separator: "\n\n"))]
+            var blocks: [MCP.Tool.Content] = [.text(text: outBlocks.joined(separator: "\n\n"), annotations: nil, _meta: nil)]
             // Optionally emit an extra diff block as a separate text content (safe textual "resource")
             if emitResources, let diff = dto.unifiedDiff, !diff.isEmpty {
                 let diffBlock = EditFlowPerf.measure(
                     EditFlowPerf.Stage.ApplyEdits.formatResource,
                     EditFlowPerf.Dimensions(fileBytes: diff.utf8.count)
                 ) {
-                    MCP.Tool.Content.text("```diff\n\(diff)\n```")
+                    MCP.Tool.Content.text(text: "```diff\n\(diff)\n```", annotations: nil, _meta: nil)
                 }
                 blocks.append(diffBlock)
             }
@@ -1309,13 +1309,13 @@ package extension ToolOutputFormatter {
                 reviewLines.append("- User approval was required.")
                 outBlocks.append(reviewLines.joined(separator: "\n"))
             }
-            var blocks: [MCP.Tool.Content] = [.text(outBlocks.joined(separator: "\n\n"))]
+            var blocks: [MCP.Tool.Content] = [.text(text: outBlocks.joined(separator: "\n\n"), annotations: nil, _meta: nil)]
             if emitResources, let d = diff, !d.isEmpty {
                 let diffBlock = EditFlowPerf.measure(
                     EditFlowPerf.Stage.ApplyEdits.formatResource,
                     EditFlowPerf.Dimensions(fileBytes: d.utf8.count)
                 ) {
-                    MCP.Tool.Content.text("```diff\n\(d)\n```")
+                    MCP.Tool.Content.text(text: "```diff\n\(d)\n```", annotations: nil, _meta: nil)
                 }
                 blocks.append(diffBlock)
             }
@@ -1324,7 +1324,7 @@ package extension ToolOutputFormatter {
         if let s = value.stringValue {
             // Legacy: return as-is under Apply Edits heading
             let text = applyEdits(editsRequested: nil, editsApplied: nil, linesChanged: nil, chunks: nil, diff: s)
-            return [.text(text)]
+            return [.text(text: text, annotations: nil, _meta: nil)]
         }
         return formatGeneric(value: value)
     }
@@ -1332,11 +1332,11 @@ package extension ToolOutputFormatter {
     static func formatFileTree(value: Value) -> [MCP.Tool.Content] {
         if let dto = value.decode(ToolResultDTOs.FileTreeDTO.self) {
             let text = fileTreeSummary(rootsCount: dto.rootsCount, usesLegend: dto.usesLegend, tree: dto.tree, note: dto.note, worktreeScope: dto.worktreeScope)
-            return [.text(text)]
+            return [.text(text: text, annotations: nil, _meta: nil)]
         }
         if let s = value.stringValue {
             // Legacy fallback: do not infer legends here; return raw tree text
-            return [.text(s)]
+            return [.text(text: s, annotations: nil, _meta: nil)]
         }
         return formatGeneric(value: value)
     }
@@ -1384,9 +1384,9 @@ package extension ToolOutputFormatter {
 
         let text = formatOracleGroup(value: value, heading: "## Chat Send ✅", oracleModelID: oracleModelID)
             ?? chatSend(chatId: shortId, mode: mode, response: response, diffs: diffs)
-        var blocks: [MCP.Tool.Content] = [.text(text)]
+        var blocks: [MCP.Tool.Content] = [.text(text: text, annotations: nil, _meta: nil)]
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {
-            blocks.append(.text(handoffBlock))
+            blocks.append(.text(text: handoffBlock, annotations: nil, _meta: nil))
         }
         // Append errors section if any
         if !errors.isEmpty {
@@ -1397,12 +1397,12 @@ package extension ToolOutputFormatter {
             for e in errors {
                 lines.append("- \(e)")
             }
-            blocks.append(.text(lines.joined(separator: "\n")))
+            blocks.append(.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil))
         }
         if emitResources, !diffs.isEmpty {
             // Add each diff as its own fenced block to aid client rendering
             for d in diffs {
-                blocks.append(.text("Patch for `\(d.path)`:\n```diff\n\(d.patch)\n```"))
+                blocks.append(.text(text: "Patch for `\(d.path)`:\n```diff\n\(d.patch)\n```", annotations: nil, _meta: nil))
             }
         }
         return blocks
@@ -1477,9 +1477,9 @@ package extension ToolOutputFormatter {
 
         let text = formatOracleGroup(value: value, heading: "## Ask Oracle ✅", oracleModelID: oracleModelID)
             ?? askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
-        var blocks: [MCP.Tool.Content] = [.text(text)]
+        var blocks: [MCP.Tool.Content] = [.text(text: text, annotations: nil, _meta: nil)]
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {
-            blocks.append(.text(handoffBlock))
+            blocks.append(.text(text: handoffBlock, annotations: nil, _meta: nil))
         }
         if !errors.isEmpty {
             var lines: [String] = []
@@ -1489,11 +1489,11 @@ package extension ToolOutputFormatter {
             for e in errors {
                 lines.append("- \(e)")
             }
-            blocks.append(.text(lines.joined(separator: "\n")))
+            blocks.append(.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil))
         }
         if emitResources, !diffs.isEmpty {
             for d in diffs {
-                blocks.append(.text("Patch for `\(d.path)`:\n```diff\n\(d.patch)\n```"))
+                blocks.append(.text(text: "Patch for `\(d.path)`:\n```diff\n\(d.patch)\n```", annotations: nil, _meta: nil))
             }
         }
         return blocks
@@ -1683,13 +1683,13 @@ package extension ToolOutputFormatter {
                 out.append(blocks.joined(separator: "\n\n"))
             }
 
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
 
         // Legacy fallback
         if let dto = value.decode(ToolResultDTOs.PromptStateReply.self) {
             let text = promptState(prompt: dto.prompt, selectedPaths: dto.selectedPaths, fileSlices: dto.fileSlices)
-            return [.text(text)]
+            return [.text(text: text, annotations: nil, _meta: nil)]
         }
         if case let .object(obj) = value,
            obj["prompt"] != nil || obj["selected_paths"] != nil || obj["file_slices"] != nil
@@ -1697,10 +1697,10 @@ package extension ToolOutputFormatter {
             let prompt = obj["prompt"]?.stringValue ?? ""
             let paths = obj["selected_paths"]?.arrayValue?.compactMap(\.stringValue) ?? []
             let text = promptState(prompt: prompt, selectedPaths: paths)
-            return [.text(text)]
+            return [.text(text: text, annotations: nil, _meta: nil)]
         }
         if let s = value.stringValue {
-            return [.text("## Prompt State \(statusIcon(success: true))\n\(s)")]
+            return [.text(text: "## Prompt State \(statusIcon(success: true))\n\(s)", annotations: nil, _meta: nil)]
         }
         return formatGeneric(value: value)
     }
