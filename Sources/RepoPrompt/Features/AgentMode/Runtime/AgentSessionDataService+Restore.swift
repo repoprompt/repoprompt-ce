@@ -718,6 +718,7 @@ extension AgentSessionDataService {
                 canonicalLiveItems: canonicalLiveItems,
                 transcript: compactedTranscript,
                 builtPresentation: builtPresentation,
+                preparedWithPendingQuestionUI: request.hasPendingQuestionUI,
                 normalizedRunState: normalizedRunState,
                 normalizedSelection: normalizedSelection,
                 lastUserMessageAt: lastUserMessageAt,
