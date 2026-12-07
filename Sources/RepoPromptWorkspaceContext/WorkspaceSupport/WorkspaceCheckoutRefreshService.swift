@@ -1,25 +1,40 @@
 import Foundation
-import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-enum WorkspaceCheckoutSearchIndexRefreshBehavior: Equatable {
+package enum WorkspaceCheckoutSearchIndexRefreshBehavior: Equatable {
     case noLoadedRoot
     case rebuiltSharedVisibleWorkspace
     case skippedSharedVisibleWorkspaceForSessionWorktree
 }
 
-struct WorkspaceCheckoutRefreshResult: Equatable {
-    let requestedRootPath: String
-    let refreshedRootIDs: [UUID]
-    let refreshedRootPaths: [String]
+package struct WorkspaceCheckoutRefreshResult: Equatable {
+    package let requestedRootPath: String
+    package let refreshedRootIDs: [UUID]
+    package let refreshedRootPaths: [String]
     /// Generation from rebuilding the shared visible search index. Nil is expected for
     /// session-worktree-only refreshes; scoped session search reads the fresh store catalog directly.
-    let searchIndexedGeneration: UInt64?
-    let searchIndexRefreshBehavior: WorkspaceCheckoutSearchIndexRefreshBehavior
-    let pathLookupGeneration: UInt64?
+    package let searchIndexedGeneration: UInt64?
+    package let searchIndexRefreshBehavior: WorkspaceCheckoutSearchIndexRefreshBehavior
+    package let pathLookupGeneration: UInt64?
 
-    var didRefreshLoadedRoot: Bool {
+    package var didRefreshLoadedRoot: Bool {
         !refreshedRootIDs.isEmpty
+    }
+
+    package init(
+        requestedRootPath: String,
+        refreshedRootIDs: [UUID],
+        refreshedRootPaths: [String],
+        searchIndexedGeneration: UInt64?,
+        searchIndexRefreshBehavior: WorkspaceCheckoutSearchIndexRefreshBehavior,
+        pathLookupGeneration: UInt64?
+    ) {
+        self.requestedRootPath = requestedRootPath
+        self.refreshedRootIDs = refreshedRootIDs
+        self.refreshedRootPaths = refreshedRootPaths
+        self.searchIndexedGeneration = searchIndexedGeneration
+        self.searchIndexRefreshBehavior = searchIndexRefreshBehavior
+        self.pathLookupGeneration = pathLookupGeneration
     }
 }
 
@@ -27,11 +42,11 @@ struct WorkspaceCheckoutRefreshResult: Equatable {
 ///
 /// This intentionally lives in the workspace layer. Git status code mutates Git and refreshes branch
 /// summaries; Agent Mode only asks for this seam after a successful in-app checkout switch.
-struct WorkspaceCheckoutRefreshService {
-    let store: WorkspaceFileContextStore
-    let searchService: WorkspaceSearchService
+package struct WorkspaceCheckoutRefreshService {
+    package let store: WorkspaceFileContextStore
+    package let searchService: WorkspaceSearchService
 
-    func refreshAfterCheckoutMutation(rootPath rawRootPath: String) async -> WorkspaceCheckoutRefreshResult {
+    package func refreshAfterCheckoutMutation(rootPath rawRootPath: String) async -> WorkspaceCheckoutRefreshResult {
         let standardizedRootPath = StandardizedPath.absolute(rawRootPath)
         let loadedRoots = await store.rootRecords(forRootFolderPaths: [standardizedRootPath], includeSystemRoots: true)
         guard !loadedRoots.isEmpty else {
@@ -101,5 +116,13 @@ struct WorkspaceCheckoutRefreshService {
             canonicalRootPaths: targetPrimaryRootPaths,
             physicalRootPaths: targetSessionWorktreePaths
         )
+    }
+
+    package init(
+        store: WorkspaceFileContextStore,
+        searchService: WorkspaceSearchService
+    ) {
+        self.store = store
+        self.searchService = searchService
     }
 }

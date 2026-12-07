@@ -1,11 +1,19 @@
 import Foundation
 
-struct StoredPromptImportResult: Equatable {
-    let mergedPrompts: [StoredPromptRecord]
-    let addedCount: Int
+package struct StoredPromptImportResult: Equatable {
+    package let mergedPrompts: [StoredPromptRecord]
+    package let addedCount: Int
+
+    package init(
+        mergedPrompts: [StoredPromptRecord],
+        addedCount: Int
+    ) {
+        self.mergedPrompts = mergedPrompts
+        self.addedCount = addedCount
+    }
 }
 
-enum StoredPromptPersistenceMutationStatus: Equatable {
+package enum StoredPromptPersistenceMutationStatus: Equatable {
     case created
     case updated
     case deleted
@@ -15,13 +23,21 @@ enum StoredPromptPersistenceMutationStatus: Equatable {
     case targetProtected
 }
 
-struct StoredPromptPersistenceMutationResult: Equatable {
-    let status: StoredPromptPersistenceMutationStatus
-    let prompts: [StoredPromptRecord]
+package struct StoredPromptPersistenceMutationResult: Equatable {
+    package let status: StoredPromptPersistenceMutationStatus
+    package let prompts: [StoredPromptRecord]
+
+    package init(
+        status: StoredPromptPersistenceMutationStatus,
+        prompts: [StoredPromptRecord]
+    ) {
+        self.status = status
+        self.prompts = prompts
+    }
 }
 
 @MainActor
-protocol StoredPromptPersistenceServing {
+package protocol StoredPromptPersistenceServing {
     func loadPrompts() -> Result<[StoredPromptRecord], Error>
     func savePrompts(_ prompts: [StoredPromptRecord])
     func createPrompt(_ prompt: StoredPromptRecord) -> Result<StoredPromptPersistenceMutationResult, Error>
@@ -39,22 +55,22 @@ protocol StoredPromptPersistenceServing {
 }
 
 @MainActor
-struct StoredPromptPersistenceService: StoredPromptPersistenceServing {
+package struct StoredPromptPersistenceService: StoredPromptPersistenceServing {
     private let storage: PromptStorage
 
-    init(storage: PromptStorage = .shared) {
+    package init(storage: PromptStorage = .shared) {
         self.storage = storage
     }
 
-    func loadPrompts() -> Result<[StoredPromptRecord], Error> {
+    package func loadPrompts() -> Result<[StoredPromptRecord], Error> {
         storage.loadPrompts()
     }
 
-    func savePrompts(_ prompts: [StoredPromptRecord]) {
+    package func savePrompts(_ prompts: [StoredPromptRecord]) {
         storage.savePrompts(prompts)
     }
 
-    func createPrompt(_ prompt: StoredPromptRecord) -> Result<StoredPromptPersistenceMutationResult, Error> {
+    package func createPrompt(_ prompt: StoredPromptRecord) -> Result<StoredPromptPersistenceMutationResult, Error> {
         storage.mutatePrompts { prompts in
             prompts.append(prompt)
             return (.created, true)
@@ -62,7 +78,7 @@ struct StoredPromptPersistenceService: StoredPromptPersistenceServing {
         .map { StoredPromptPersistenceMutationResult(status: $0.value, prompts: $0.prompts) }
     }
 
-    func updatePrompt(
+    package func updatePrompt(
         matching expected: StoredPromptRecord,
         replacement: StoredPromptRecord,
         protectedIDs: Set<UUID>
@@ -87,7 +103,7 @@ struct StoredPromptPersistenceService: StoredPromptPersistenceServing {
         .map { StoredPromptPersistenceMutationResult(status: $0.value, prompts: $0.prompts) }
     }
 
-    func deletePrompt(
+    package func deletePrompt(
         matching expected: StoredPromptRecord,
         protectedIDs: Set<UUID>
     ) -> Result<StoredPromptPersistenceMutationResult, Error> {
@@ -108,11 +124,11 @@ struct StoredPromptPersistenceService: StoredPromptPersistenceServing {
         .map { StoredPromptPersistenceMutationResult(status: $0.value, prompts: $0.prompts) }
     }
 
-    func exportPrompts(to url: URL, prompts: [StoredPromptRecord]) throws {
+    package func exportPrompts(to url: URL, prompts: [StoredPromptRecord]) throws {
         try storage.exportPrompts(to: url, prompts: prompts)
     }
 
-    func importPrompts(from url: URL) throws -> StoredPromptImportResult {
+    package func importPrompts(from url: URL) throws -> StoredPromptImportResult {
         let external = try storage.loadExternalPrompts(from: url)
         let result = try storage.mutatePrompts { prompts in
             let mergeResult = storage.mergeExternalPrompts(current: prompts, external: external)

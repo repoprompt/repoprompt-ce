@@ -1,18 +1,26 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptFoundation
-import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct MetaInstruction {
-    let title: String
-    let content: String
+package struct MetaInstruction {
+    package let title: String
+    package let content: String
+
+    package init(
+        title: String,
+        content: String
+    ) {
+        self.title = title
+        self.content = content
+    }
 }
 
-enum PromptPackagingService {
+package enum PromptPackagingService {
     /// Returns the opening ``` fence, suffixed with the file extension (\"swift\", \"js\", …).
     @inline(__always)
-    static func codeFenceStart(for fileName: String) -> String {
+    package static func codeFenceStart(for fileName: String) -> String {
         let ext = URL(fileURLWithPath: fileName).pathExtension // "swift", "m", ""
         return ext.isEmpty ? "```" : "```\(ext)"
     }
@@ -51,7 +59,7 @@ enum PromptPackagingService {
     /// - meta prompts
     /// - file tree & blocks
     /// - an entire conversation array in chronological order
-    static func buildAIMessage(
+    package static func buildAIMessage(
         systemPrompt: String,
         metaInstructions: [MetaInstruction],
         fileTree: String,
@@ -108,7 +116,7 @@ enum PromptPackagingService {
     }
 
     /// Produce file contents as an array of strings, each with the file path + raw content
-    static func partitionPromptEntriesForGitDiff(
+    package static func partitionPromptEntriesForGitDiff(
         _ entries: [ResolvedPromptFileEntry]
     ) -> (diffEntries: [ResolvedPromptFileEntry], codeEntries: [ResolvedPromptFileEntry]) {
         guard !entries.isEmpty else { return ([], []) }
@@ -127,7 +135,7 @@ enum PromptPackagingService {
         return (diffEntries, codeEntries)
     }
 
-    static func selectedGitDiffText(
+    package static func selectedGitDiffText(
         fromDiffEntries diffEntries: [ResolvedPromptFileEntry]
     ) -> String? {
         let rawParts = generateRawFileTexts(diffEntries)
@@ -135,14 +143,14 @@ enum PromptPackagingService {
         return rawParts.isEmpty ? nil : rawParts.joined(separator: "\n\n")
     }
 
-    static func selectedGitDiffText(
+    package static func selectedGitDiffText(
         from entries: [ResolvedPromptFileEntry]
     ) -> String? {
         let (diffEntries, _) = partitionPromptEntriesForGitDiff(entries)
         return selectedGitDiffText(fromDiffEntries: diffEntries)
     }
 
-    static func resolveGitDiff(
+    package static func resolveGitDiff(
         fromDiffEntries diffEntries: [ResolvedPromptFileEntry],
         fallback: @Sendable () async -> String?
     ) async -> String? {
@@ -152,20 +160,7 @@ enum PromptPackagingService {
         return await fallback()
     }
 
-    /// Preserves the selected-artifact-first lazy boundary while retaining structured fallback
-    /// details for diagnostics and tests. The fallback is never evaluated when a readable selected
-    /// patch is present.
-    static func resolveGitDiffResolution(
-        fromDiffEntries diffEntries: [ResolvedPromptFileEntry],
-        fallback: @Sendable () async -> PromptGitDiffResolution
-    ) async -> PromptGitDiffResolution {
-        if let selected = selectedGitDiffText(fromDiffEntries: diffEntries) {
-            return .selectedArtifact(selected)
-        }
-        return await fallback()
-    }
-
-    static func resolveGitDiff(
+    package static func resolveGitDiff(
         from entries: [ResolvedPromptFileEntry],
         fallback: @Sendable () async -> String?
     ) async -> String? {
@@ -175,7 +170,7 @@ enum PromptPackagingService {
         return await fallback()
     }
 
-    static func generateRawFileTexts(
+    package static func generateRawFileTexts(
         _ entries: [ResolvedPromptFileEntry]
     ) -> [String] {
         guard !entries.isEmpty else { return [] }
@@ -202,7 +197,7 @@ enum PromptPackagingService {
         return blocks
     }
 
-    static func generateFileContents(
+    package static func generateFileContents(
         _ files: [ResolvedPromptFileEntry],
         filePathDisplay: FilePathDisplay = .full,
         codemapPresentation: WorkspaceCodemapOperationPresentation,
@@ -212,7 +207,7 @@ enum PromptPackagingService {
         return contentBlocks
     }
 
-    static func combinedFileMapContent(
+    package static func combinedFileMapContent(
         fileTreeContent: String?,
         codemapBlocks: [String]
     ) -> String? {
@@ -223,7 +218,7 @@ enum PromptPackagingService {
         return combined.isEmpty ? nil : combined
     }
 
-    static func generatePartitionedFileBlocks(
+    package static func generatePartitionedFileBlocks(
         _ files: [ResolvedPromptFileEntry],
         filePathDisplay: FilePathDisplay,
         codemapPresentation: WorkspaceCodemapOperationPresentation,
@@ -246,7 +241,7 @@ enum PromptPackagingService {
         return (codemapBlocks, contentBlocks)
     }
 
-    static func generateFileBlocksDetailed(
+    package static func generateFileBlocksDetailed(
         files: [ResolvedPromptFileEntry],
         filePathDisplay: FilePathDisplay,
         codemapPresentation: WorkspaceCodemapOperationPresentation,
@@ -284,7 +279,7 @@ enum PromptPackagingService {
         return blocks
     }
 
-    static func generateClipboardContent(
+    package static func generateClipboardContent(
         metaInstructions: [MetaInstruction],
         userInstructions: String,
         files: [ResolvedPromptFileEntry],

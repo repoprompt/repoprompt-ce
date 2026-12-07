@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
+import RepoPromptWorkspaceContext
 
 /// A fresh lane has already published its durable tab binding. The idempotency key must be spent
 /// even if subsequent hydration or lifecycle validation cannot complete.

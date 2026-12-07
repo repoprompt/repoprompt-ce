@@ -482,7 +482,7 @@ let package = Package(
             name: "RepoPromptWorkspaceContextTests",
             dependencies: [
                 "RepoPromptWorkspaceContext", "RepoPromptWorkspaceContextTestSupport",
-                "RepoPromptCodeMapCore", "RepoPromptFileSystem", "RepoPromptFoundation",
+                "RepoPromptCodeMapCore", "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptFoundation",
                 "RepoPromptPersistence", "RepoPromptWorkspaceCore"
             ],
             path: "Tests/RepoPromptWorkspaceContextTests",
