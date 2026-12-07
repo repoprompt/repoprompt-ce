@@ -4,16 +4,6 @@ import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 @MainActor
-final class AgentTabSessionRestorationState {
-    fileprivate(set) var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
-    fileprivate(set) var bindingTransitionGeneration: UInt64 = 0
-    fileprivate(set) var bindingTransitionInProgress = false
-    fileprivate(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
-    fileprivate(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
-    fileprivate(set) var restorationReadiness: AgentSessionRestorationReadiness = .unbound
-}
-
-@MainActor
 extension AgentTabSession {
     var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? {
         bindingRestoration.persistentSessionBindingIdentity
@@ -98,34 +88,26 @@ extension AgentTabSession {
     }
 
     var currentRestorationBindingToken: AgentSessionRestorationBindingToken? {
-        guard let persistentSessionBindingIdentity else { return nil }
-        return AgentSessionRestorationBindingToken(
-            bindingIdentity: persistentSessionBindingIdentity,
-            bindingTransitionGeneration: bindingTransitionGeneration
-        )
+        bindingRestoration.currentBindingToken
     }
 
     var qualifiedRestorationReadiness: AgentSessionRestorationReadiness {
-        guard let current = currentRestorationBindingToken else { return .unbound }
-        guard restorationReadiness.bindingToken == current else { return .pending(current) }
-        return restorationReadiness
+        bindingRestoration.qualifiedReadiness
     }
 
     var isAwaitingWorkspaceAdoption: Bool {
         workspaceAdoptionPending()
     }
 
-    static let loadingAdmissionFailureMessage = "Wait for this session to finish loading."
+    static let loadingAdmissionFailureMessage = AgentTabSessionRestorationState.loadingAdmissionFailureMessage
 
     /// Only a fully restored or configured-and-saved binding admits ordinary operations and saves.
     var permitsBoundOperationAndSave: Bool {
-        !bindingTransitionInProgress && !isAwaitingWorkspaceAdoption
-            && qualifiedRestorationReadiness.permitsBoundOperationAndSave
+        bindingRestoration.permitsBoundOperationAndSave(isAwaitingWorkspaceAdoption: isAwaitingWorkspaceAdoption)
     }
 
     var restorationAdmissionFailureMessage: String? {
-        guard !bindingTransitionInProgress else { return Self.loadingAdmissionFailureMessage }
-        return qualifiedRestorationReadiness.operationAdmissionFailureMessage
+        bindingRestoration.restorationAdmissionFailureMessage
     }
 
     /// Persisted handoff recovery remains its own blocker after payload restoration succeeds.
@@ -270,15 +252,10 @@ extension AgentTabSession {
         _ previousReadiness: AgentSessionRestorationReadiness,
         expectedTransition: AgentPersistentBindingTransitionToken
     ) {
-        guard !bindingTransitionInProgress,
-              persistentBindingTransitionToken() == expectedTransition,
-              restorationReadiness == .unbound,
-              case let .authoritative(previous, source) = previousReadiness,
-              let current = currentRestorationBindingToken,
-              previous.bindingIdentity == current.bindingIdentity,
-              previous.bindingTransitionGeneration &+ 1 == current.bindingTransitionGeneration
+        guard persistentBindingTransitionToken() == expectedTransition,
+              let remapped = bindingRestoration.remappedReadinessAfterRefusedTransition(previousReadiness)
         else { return }
-        restorationReadiness = .authoritative(current, source)
+        restorationReadiness = remapped
         markCurrentBindingHydrated()
     }
 
@@ -313,14 +290,11 @@ extension AgentTabSession {
     }
 
     func markCurrentBindingHydrated() {
-        guard hasLoadedPersistedState, !bindingTransitionInProgress else { return }
-        bindingRestoration.authoritativeHydratedBinding = persistentSessionBindingIdentity
-        bindingRestoration.authoritativeHydratedBindingTransitionGeneration = bindingTransitionGeneration
+        bindingRestoration.markHydrated(hasLoadedPersistedState: hasLoadedPersistedState)
     }
 
     func clearCurrentBindingHydration() {
-        bindingRestoration.authoritativeHydratedBinding = nil
-        bindingRestoration.authoritativeHydratedBindingTransitionGeneration = nil
+        bindingRestoration.clearHydration()
     }
 
     var hasBindingBlockingInteraction: Bool {

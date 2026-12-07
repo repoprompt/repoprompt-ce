@@ -4,18 +4,8 @@ import RepoPromptDomainRuntime
 
 @MainActor
 extension AgentTabSession {
-    /// A transient rollback value, not another occupancy owner or persisted record. Callers restore
-    /// only under their exact mutation claim and only with definite pre-write evidence.
-    struct ProviderSwitchContextSnapshot {
-        let usage: ContextUsageSnapshot?
-        let codexUsage: AgentContextUsage?
-        let compactedAt: Date?
-        let count: ContextUsageVouch?
-        let window: ContextUsageVouch?
-        let confidence: ContextUsageSnapshotConfidence?
-        let pendingTokens: [Int]
-        let accumulator: AgentNonCodexTurnTokenAccumulator?
-    }
+    typealias ProviderSwitchContextSnapshot = AgentProviderSwitchContextSnapshot
+    typealias WithdrawnContextCountVouch = AgentWithdrawnContextCountVouch
 
     func captureProviderSwitchContext() -> ProviderSwitchContextSnapshot {
         .init(
@@ -45,48 +35,35 @@ extension AgentTabSession {
 
     /// The stored capacity, only while the provider and base model it was reported for stay selected.
     var identityValidContextWindowCapacity: Int? {
-        guard let contextWindowCapacity,
-              contextWindowCapacity.tokens > 0,
-              contextWindowCapacity.agentRaw == selectedAgent.rawValue,
-              contextWindowCapacity.modelRaw == AgentContextWindowCapacity.modelKey(forRaw: selectedModelRaw)
-        else { return nil }
-        return contextWindowCapacity.tokens
+        contextUsageState.identityValidContextWindowCapacity(
+            selectedAgent: selectedAgent,
+            modelKey: AgentContextWindowCapacity.modelKey(forRaw: selectedModelRaw)
+        )
     }
 
     func recordContextWindowCapacity(_ tokens: Int) {
-        guard tokens > 0 else { return }
-        let next = AgentContextWindowCapacity(
-            tokens: tokens,
-            agentRaw: selectedAgent.rawValue,
-            modelRaw: AgentContextWindowCapacity.modelKey(forRaw: selectedModelRaw)
-        )
-        guard contextWindowCapacity != next else { return }
-        contextWindowCapacity = next
-        isDirty = true
+        if contextUsageState.recordContextWindowCapacity(
+            tokens,
+            selectedAgent: selectedAgent,
+            modelKey: AgentContextWindowCapacity.modelKey(forRaw: selectedModelRaw)
+        ) {
+            isDirty = true
+        }
     }
 
     /// The auto-compact window, only while a Claude-native provider is selected.
     var activeClaudeAutoCompactWindowTokens: Int? {
-        selectedAgent.usesClaudeNativeRuntime ? claudeAutoCompactWindowTokens : nil
+        contextUsageState.activeClaudeAutoCompactWindowTokens(selectedAgent: selectedAgent)
     }
 
-    /// A vouch appearing or disappearing changes what oversight exports even when no other
-    /// observation input moved (a model switch or compaction on an idle target withdraws one; a report
-    /// that re-confirms an unchanged stored figure establishes one), so it republishes the snapshot.
-    /// A vouch moving from one figure to another rides the report that wrote the figure.
-    ///
-    /// Invariant: every path that moves a vouch between figures does so while applying the report that
-    /// wrote the new figure into `contextUsageSnapshot`, so presence changes (and label changes, see
-    /// `noteLiveContextUsageReport`) are the only vouch-only changes to the export.
     func noteContextVouchTransition(from oldValue: ContextUsageVouch?, to newValue: ContextUsageVouch?) {
-        guard (oldValue == nil) != (newValue == nil) else { return }
-        noteContextExportChangedWithoutSnapshotWrite()
+        if contextUsageState.noteVouchTransition(from: oldValue, to: newValue) {
+            noteMonitorObservationInputsChanged()
+        }
     }
 
     func noteContextExportChangedWithoutSnapshotWrite() {
-        if contextVouchSignalBatchDepth > 0 {
-            contextVouchSignalPending = true
-        } else {
+        if contextUsageState.noteExportChangedWithoutSnapshotWrite() {
             noteMonitorObservationInputsChanged()
         }
     }
@@ -112,19 +89,11 @@ extension AgentTabSession {
 
     /// Applies several vouch changes and republishes at most once, after all of them.
     func batchingContextVouchSignals(_ changes: () -> Void) {
-        contextVouchSignalBatchDepth += 1
+        _ = contextUsageState.beginVouchSignalBatch()
         changes()
-        contextVouchSignalBatchDepth -= 1
-        guard contextVouchSignalBatchDepth == 0, contextVouchSignalPending else { return }
-        contextVouchSignalPending = false
-        noteMonitorObservationInputsChanged()
-    }
-
-    /// A count vouch withdrawn at a compaction dispatch, with the revision the withdrawal produced.
-    struct WithdrawnContextCountVouch {
-        let vouch: ContextUsageVouch?
-        fileprivate let confidence: ContextUsageSnapshotConfidence?
-        fileprivate let revision: UInt64
+        if contextUsageState.endVouchSignalBatch() {
+            noteMonitorObservationInputsChanged()
+        }
     }
 
     /// Dispatching a compaction invalidates the count (the window is unchanged) and holds off
@@ -132,19 +101,16 @@ extension AgentTabSession {
     /// that is refused before anything is sent can put it back.
     @discardableResult
     func beginCompactionContextCountSuspension() -> WithdrawnContextCountVouch {
-        let withdrawn = vouchedContextCount
-        let withdrawnConfidence = vouchedContextCountConfidence
-        vouchedContextCount = nil
-        contextCountVouchAwaitsOccupancyReport = true
-        return WithdrawnContextCountVouch(
-            vouch: withdrawn,
-            confidence: withdrawnConfidence,
-            revision: contextCountVouchRevision
-        )
+        let (withdrawn, shouldNotify) = contextUsageState.beginCompactionContextCountSuspension()
+        selfCompactNativeCompletion?.noteVouchedContextCount(nil)
+        if shouldNotify {
+            noteMonitorObservationInputsChanged()
+        }
+        return withdrawn
     }
 
     func endCompactionContextCountSuspension() {
-        contextCountVouchAwaitsOccupancyReport = false
+        contextUsageState.endCompactionContextCountSuspension()
     }
 
     /// True while a fire-and-forget ACP compaction may still be running in the provider's background.
@@ -183,44 +149,32 @@ extension AgentTabSession {
     /// usage report has vouched for or withdrawn the count since, and it still describes the stored
     /// count for the same provider.
     func restoreContextCountVouchAfterUnsentCompaction(_ withdrawn: WithdrawnContextCountVouch) {
-        guard let vouch = withdrawn.vouch,
-              contextCountVouchRevision == withdrawn.revision,
-              vouchedContextCount == nil,
-              vouch.agent == selectedAgent,
-              contextUsageSnapshot?.used == vouch.tokens
-        else { return }
-        vouchedContextCount = vouch
-        vouchedContextCountConfidence = withdrawn.confidence
+        let (restored, shouldNotify) = contextUsageState.restoreContextCountVouchAfterUnsentCompaction(
+            withdrawn,
+            selectedAgent: selectedAgent,
+            snapshotUsedTokens: contextUsageSnapshot?.used
+        )
+        guard restored else { return }
+        selfCompactNativeCompletion?.noteVouchedContextCount(vouchedContextCount?.tokens)
+        if shouldNotify {
+            noteMonitorObservationInputsChanged()
+        }
     }
 
-    /// Records which figures a live usage report from the selected provider vouches for. The report's
-    /// context count (or, only when it carried none, its prompt count) vouches for the stored count
-    /// only if they match; a conflicting count (for example one the estimator rejected and replaced
-    /// with a carried-forward or smaller fallback value) withdraws the vouch. The window works the
-    /// same way. Reports without a positive count or window (output-only usage) change nothing, so a
-    /// reported zero stays unvouched, matching the estimators' "zero means absent" convention.
+    /// Records which figures a live usage report from the selected provider vouches for.
     func noteLiveContextUsageReport(contextUsedTokens: Int?, promptTokens: Int?, modelContextWindow: Int?) {
-        let reportsOccupancy = (contextUsedTokens ?? 0) > 0
-        let reportedCount = reportsOccupancy ? contextUsedTokens : promptTokens
-        batchingContextVouchSignals {
-            if let reportedCount, reportedCount > 0 {
-                if contextUsageSnapshot?.used == reportedCount {
-                    let previousLabel = vouchedContextCount == nil ? nil : vouchedContextCountConfidence
-                    vouchedContextCount = ContextUsageVouch(agent: selectedAgent, tokens: reportedCount)
-                    vouchedContextCountConfidence = reportsOccupancy ? .exact : .bestEffort
-                    // The same figure re-vouched by a different kind of report changes only its label.
-                    if let previousLabel, previousLabel != vouchedContextCountConfidence {
-                        noteContextExportChangedWithoutSnapshotWrite()
-                    }
-                } else {
-                    vouchedContextCount = nil
-                }
-            }
-            if let window = modelContextWindow, window > 0 {
-                vouchedContextWindow = contextUsageSnapshot?.window == window
-                    ? ContextUsageVouch(agent: selectedAgent, tokens: window)
-                    : nil
-            }
+        let (shouldNotifyExport, didWriteCountVouch) = contextUsageState.noteLiveContextUsageReport(
+            contextUsedTokens: contextUsedTokens,
+            promptTokens: promptTokens,
+            modelContextWindow: modelContextWindow,
+            selectedAgent: selectedAgent,
+            snapshot: contextUsageSnapshot
+        )
+        if didWriteCountVouch {
+            selfCompactNativeCompletion?.noteVouchedContextCount(vouchedContextCount?.tokens)
+        }
+        if shouldNotifyExport {
+            noteMonitorObservationInputsChanged()
         }
     }
 }
