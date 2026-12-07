@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptMCPToolOutput
 import RepoPromptVCS
 
 /// Pure, Sendable projection for the unified Git MCP provider.

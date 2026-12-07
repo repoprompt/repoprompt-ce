@@ -83,7 +83,7 @@ _IDENTIFIER = re.compile(r"\b[A-Za-z_]\w{3,}\b")
 _STATIC_SHARED = re.compile(r"\bstatic\s+(?:let|var)\s+shared\b")
 _SHARED_USE = re.compile(r"\b[A-Z]\w+\.shared\b")
 _USER_DEFAULTS = re.compile(r"\bUserDefaults\.standard\b")
-_TESTABLE_APP = re.compile(r"^@testable\s+import\s+RepoPromptApp\b", re.M)
+_TESTABLE_APP = re.compile(r"^[ \t]*(?:@[\w.]+(?:\([^)\n]*\))?\s+)*@testable\s+import\s+RepoPromptApp\b", re.M)
 _SLEEP = re.compile(r"\bTask\.sleep\b|\busleep\(|\bThread\.sleep\b|(?<![\w.])sleep\(")
 
 # Triage layering (lower rank = more foundational). Mirrors Appendix A of the plan;
@@ -311,7 +311,7 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
         "app_userdefaults_standard_uses": total(_USER_DEFAULTS, app.stripped.values()),
         "tests_app_target_swift_files": len(tests_lines),
         "tests_app_target_swift_lines": sum(tests_lines.values()),
-        "tests_testable_import_app_files": sum(1 for text in tests.raw.values() if _TESTABLE_APP.search(text)),
+        "tests_testable_import_app_files": sum(1 for text in tests.stripped.values() if _TESTABLE_APP.search(text)),
         "tests_sleep_calls": total(_SLEEP, tests.stripped.values()),
     }
     graph, details = graph_metrics(app)

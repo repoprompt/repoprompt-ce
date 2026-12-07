@@ -5,6 +5,7 @@ import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptMCPServer
+import RepoPromptMCPToolOutput
 import RepoPromptShared
 import RepoPromptVCS
 import RepoPromptWorkspaceContext

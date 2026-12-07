@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptDesignSystem
+import RepoPromptMCPToolOutput
 import SwiftUI
 
 struct PromptResultCard: View {

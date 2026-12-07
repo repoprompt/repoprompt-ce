@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // Presentation models for the oversight dashboard and its toolbar pill.
