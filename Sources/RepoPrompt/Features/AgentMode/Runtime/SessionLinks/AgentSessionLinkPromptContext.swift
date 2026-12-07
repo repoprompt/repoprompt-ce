@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
@@ -708,7 +709,7 @@ enum AgentSessionLinkPromptClaimOutcome: Equatable {
 struct AgentSessionLinkDispatchContext: Equatable {
     let dispatchID: AgentSessionLinkPromptDispatchID
     let isPeriodic: Bool
-    var markerSequenceIndex: Int?
+    var markerPlacement: AgentSessionLinkHostMarkerPlacement?
 
     @MainActor
     init(session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID) {

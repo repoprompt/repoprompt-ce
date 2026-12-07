@@ -217,7 +217,9 @@ extension AgentTabSession {
         items = repairedItems
         suppressSourceItemsChanged = false
         rebuildSourceItemDerivedState(payloadUpdate: payloadUpdate)
-        if !preservesQuietRange { reconcileQuietSourceIDs(previousLiveIDs: previousIDs) }
+        if !preservesQuietRange || !previousIDs.isSubset(of: liveItemIDs) {
+            reconcileQuietSourceIDs(previousLiveIDs: previousIDs)
+        }
         if let previousItemsByID {
             // Unchanged summary rows cannot reconstruct their retained raw result. Re-inspect
             // only changed/new rows, after ID repair and live-ID pruning, before notifying.
@@ -680,6 +682,7 @@ extension AgentTabSession {
         payloadUpdate: SourceItemPayloadUpdate
     ) {
         if reason == .persistedSessionHydration || reason == .routeActivation || reason == .clearedChat || reason == .stressHarnessReset {
+            hostMarkerSequenceGeneration &+= 1
             discardMaterializedQuietSourceProof()
         }
         #if DEBUG
@@ -892,36 +895,39 @@ extension AgentTabSession {
         isDirty = true
     }
 
-    func reserveHostMarkerSequence() -> Int {
+    func reserveHostMarkerPlacement() -> AgentSessionLinkHostMarkerPlacement {
         defer { nextSequenceIndex += 1 }
-        return nextSequenceIndex
+        return .init(sequenceIndex: nextSequenceIndex, generation: hostMarkerSequenceGeneration)
     }
 
     @discardableResult
-    func appendAcceptedHostMarker(_ marker: AgentChatItem, fillsReservedSequence: Bool = false) -> Bool {
-        guard !liveItemIDs.contains(marker.id) else { return false }
-        if fillsReservedSequence {
-            let index = quietSourceSuffix(in: items, startKey: marker.sequenceIndex).startIndex
-            guard marker.sequenceIndex < nextSequenceIndex,
-                  index == items.endIndex || items[index].sequenceIndex != marker.sequenceIndex,
-                  quietLedger.registerHostMarker(marker)
-            else { return false }
-            var placed = marker
-            placed.quietCheckInWakeID = quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil
-            var ordered = items
-            ordered.insert(placed, at: index)
-            // A confirmed marker fills its original key without rekeying any already published row.
-            commitSourceItems(
-                ordered, dispatch: .notify(.structural), payloadUpdate: .preserveUnchangedRows,
-                localInputIdentity: .positionsOnly, diagnosticContext: "acceptedACPHostMarker",
-                preservesQuietRange: true, preservesQuietCertificates: true
-            )
-            lastActivityAt = Date()
-            isDirty = true
-            return true
+    func appendAcceptedHostMarker(_ marker: AgentChatItem, placement: AgentSessionLinkHostMarkerPlacement? = nil) -> Bool {
+        guard !liveItemIDs.contains(marker.id), quietLedger.registerHostMarker(marker) else { return false }
+        let certifiedWakeID = quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil
+        if let placement,
+           placement.generation == hostMarkerSequenceGeneration,
+           placement.sequenceIndex < nextSequenceIndex
+        {
+            let index = quietSourceSuffix(in: items, startKey: placement.sequenceIndex).startIndex
+            if index == items.endIndex || items[index].sequenceIndex != placement.sequenceIndex {
+                var placed = marker
+                placed.sequenceIndex = placement.sequenceIndex
+                placed.quietCheckInWakeID = certifiedWakeID
+                var ordered = items
+                ordered.insert(placed, at: index)
+                // A confirmed marker fills its original key without rekeying any already published row.
+                commitSourceItems(
+                    ordered, dispatch: .notify(.structural), payloadUpdate: .preserveUnchangedRows,
+                    localInputIdentity: .positionsOnly, diagnosticContext: "acceptedACPHostMarker",
+                    preservesQuietRange: true, preservesQuietCertificates: true
+                )
+                lastActivityAt = Date()
+                isDirty = true
+                return true
+            }
         }
-        guard quietLedger.registerHostMarker(marker) else { return false }
-        appendItem(marker, certifiedWakeID: quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil)
+        // An accepted marker still belongs to this transcript after its reserved key is lost.
+        appendItem(marker, certifiedWakeID: certifiedWakeID)
         return true
     }
 

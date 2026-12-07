@@ -1108,7 +1108,7 @@ extension AgentSessionLinkExecutionRuntime {
     func agentSessionLinkRecordAcceptedAutoWake(
         _ claim: AgentSessionLinkOutboundPromptClaim,
         acceptedAt: Date = Date(),
-        markerSequenceIndex: Int? = nil
+        markerPlacement: AgentSessionLinkHostMarkerPlacement? = nil
     ) {
         guard let wakeID = claim.dispatchID.autoWakeID,
               let endpoint = claim.passive?.observerEndpoint,
@@ -1142,11 +1142,11 @@ extension AgentSessionLinkExecutionRuntime {
         let marker = AgentChatItem.laneUpdateAutoWake(
             wakeID: wakeID,
             acceptedAt: acceptedAt,
-            sequenceIndex: markerSequenceIndex ?? session.nextSequenceIndex,
+            sequenceIndex: session.nextSequenceIndex,
             displayAttribution: claim.passive?.displayAttribution
         )
         guard marker.id == wakeID,
-              session.appendAcceptedHostMarker(marker, fillsReservedSequence: markerSequenceIndex != nil)
+              session.appendAcceptedHostMarker(marker, placement: markerPlacement)
         else { return }
         AgentSessionLinkRuntimeBridge.shared.recordAcceptedWake(claim, at: acceptedAt)
         session.isDirty = true

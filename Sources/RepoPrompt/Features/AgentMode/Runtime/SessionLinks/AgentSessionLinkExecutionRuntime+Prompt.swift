@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -1143,7 +1144,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable() else { return }
         providerSwitchRecordPhysicalAcceptance(session: session, context: context)
         guard context?.isPeriodic == true else {
-            acceptAgentSessionLinkPromptClaim(claim, markerSequenceIndex: context?.markerSequenceIndex)
+            acceptAgentSessionLinkPromptClaim(claim, markerPlacement: context?.markerPlacement)
             return
         }
         if let attempt = session.oversight.pendingAutoWake,
@@ -1169,12 +1170,12 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
     }
 
-    func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?, markerSequenceIndex: Int? = nil) {
+    func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?, markerPlacement: AgentSessionLinkHostMarkerPlacement? = nil) {
         guard commands.isAvailable() else { return }
         guard let claim else { return }
         agentSessionLinkPromptClaimStore.accept(claim)
         guard let passive = claim.passive else { return }
-        agentSessionLinkRecordAcceptedAutoWake(claim, markerSequenceIndex: markerSequenceIndex)
+        agentSessionLinkRecordAcceptedAutoWake(claim, markerPlacement: markerPlacement)
         AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
             passive.receipt,
             observerEndpoint: passive.observerEndpoint

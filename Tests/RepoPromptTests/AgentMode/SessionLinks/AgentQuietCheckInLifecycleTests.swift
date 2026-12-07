@@ -182,15 +182,16 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         let (h, s, _, _) = fixture(.antigravity)
         let stream = h.host.streamRuntime
         let revision = s.sourceItemsRevision
-        let key = s.reserveHostMarkerSequence()
+        let placement = s.reserveHostMarkerPlacement()
+        let key = placement.sequenceIndex
         XCTAssertEqual(s.sourceItemsRevision, revision)
         stream.enqueueAssistantDelta("Open http://127.0.0.1", session: s)
         stream.flushPendingAssistantDelta(s)
         let assistantID = try XCTUnwrap(s.items.last?.id)
         stream.enqueueAssistantDelta(":47613/", session: s)
         let marker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: key)
-        XCTAssertTrue(s.appendAcceptedHostMarker(marker, fillsReservedSequence: true))
-        XCTAssertFalse(s.appendAcceptedHostMarker(marker, fillsReservedSequence: true))
+        XCTAssertTrue(s.appendAcceptedHostMarker(marker, placement: placement))
+        XCTAssertFalse(s.appendAcceptedHostMarker(marker, placement: placement))
         stream.flushPendingAssistantDelta(s)
         let rows = s.items.filter { $0.sequenceIndex >= key }
         XCTAssertEqual(rows.map(\.kind), [.system, .assistant])
@@ -198,16 +199,48 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
         XCTAssertEqual(rows.last?.text, "Open http://127.0.0.1:47613/")
     }
 
+    func testAcceptedMarkerFromClearedChatDoesNotFillReusedSequence() {
+        let (_, session, _, _) = fixture(.antigravity)
+        session.appendItem(.assistant("Before clear"))
+        let stalePlacement = session.reserveHostMarkerPlacement()
+
+        session.setItemsSilently([], reason: .clearedChat)
+        session.nextSequenceIndex = 0
+        let newPrefix = AgentChatItem.assistant("New prefix")
+        session.appendItem(newPrefix)
+        let currentPlacement = session.reserveHostMarkerPlacement()
+        XCTAssertEqual(currentPlacement.sequenceIndex, stalePlacement.sequenceIndex)
+        let newResponse = AgentChatItem.assistant("New response")
+        session.appendItem(newResponse)
+
+        let appendSequence = session.nextSequenceIndex
+        let lateMarker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: stalePlacement.sequenceIndex)
+        XCTAssertTrue(session.appendAcceptedHostMarker(lateMarker, placement: stalePlacement))
+        XCTAssertEqual(session.items.map(\.id), [newPrefix.id, newResponse.id, lateMarker.id])
+        XCTAssertEqual(session.items.last?.sequenceIndex, appendSequence)
+
+        let currentMarker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: currentPlacement.sequenceIndex)
+        XCTAssertTrue(session.appendAcceptedHostMarker(currentMarker, placement: currentPlacement))
+        XCTAssertEqual(session.items.map(\.id), [newPrefix.id, currentMarker.id, newResponse.id, lateMarker.id])
+    }
+
     func testReservedMarkerAndExactDeclarationRetentionPreserveQuietProof() async throws {
-        for variant in ["exact", "changed-invocation", "changed-outcome", "changed-text", "removed-row", "unchanged", "other-reason"] {
-            let f = try AgentSelfNoopTests.Fixture()
-            let key = f.session.reserveHostMarkerSequence()
+        let variants = ["exact", "retired-prefix-marker", "changed-invocation", "changed-outcome", "changed-text", "removed-row", "unchanged", "other-reason"]
+        for variant in variants {
+            let oldMarker = variant == "retired-prefix-marker"
+                ? AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: 1)
+                : nil
+            let f = try AgentSelfNoopTests.Fixture(ordinaryRows: oldMarker.map {
+                [.user("Existing ordinary request"), $0, .assistant("Existing ordinary conclusion")]
+            })
+            let placement = f.session.reserveHostMarkerPlacement()
+            let key = placement.sequenceIndex
             _ = try await f.body()
             f.appendDeclaration()
             f.session.noteAcceptedStream(.init(type: "content", text: "."), owner: f.owner)
             f.session.appendItem(.assistant("."))
             XCTAssertTrue(f.session.appendAcceptedHostMarker(
-                .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: key), fillsReservedSequence: true
+                .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: key), placement: placement
             ))
             XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: f.owner), key)
             var replacement = f.session.items
@@ -227,12 +260,24 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             case "removed-row": replacement.removeLast()
             default: break
             }
+            if let oldMarker {
+                XCTAssertTrue(f.session.liveItemIDs.contains(oldMarker.id))
+                XCTAssertTrue(f.session.quietLedger.registerHostMarker(oldMarker))
+                let anchor = try XCTUnwrap(f.session.fullTranscriptProjection.rowAnchorIndex.removeValue(forKey: oldMarker.id))
+                f.session.reconcileQuietSourceIDs(previousAnchors: [oldMarker.id: anchor])
+                XCTAssertTrue(f.session.quietLedger.hostMarkerIDs.contains(oldMarker.id))
+                replacement.removeAll { $0.id == oldMarker.id }
+            }
             if variant == "other-reason" {
                 f.session.setItemsSilently(replacement, reason: .pendingToolFinalizationRepair)
             } else {
                 f.session.setItemsSilentlyForRetentionCompaction(replacement)
             }
-            let quiet = variant == "exact"
+            if let oldMarker {
+                XCTAssertFalse(f.session.liveItemIDs.contains(oldMarker.id))
+                XCTAssertFalse(f.session.quietLedger.hostMarkerIDs.contains(oldMarker.id))
+            }
+            let quiet = variant == "exact" || variant == "retired-prefix-marker"
             XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: f.owner), quiet ? key : nil, variant)
             XCTAssertEqual(f.seal()?.ordinaryThrough, quiet ? 0 : 1, variant)
             let rows = f.session.items.filter { $0.sequenceIndex >= key }

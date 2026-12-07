@@ -1369,7 +1369,7 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         try await AsyncTestWait.waitUntil("First wake prompt reaches provider", timeout: 15) {
             FileManager.default.fileExists(atPath: promptLog.path)
         }
-        let key = try XCTUnwrap(session.oversight.pendingAutoWake?.acpMarkerPlacement?.sequence)
+        let key = try XCTUnwrap(session.oversight.pendingAutoWake?.acpMarkerPlacement?.placement.sequenceIndex)
         XCTAssertFalse(session.liveItemIDs.contains(wakeID))
         // Retire the pending slot so the user steer is ordinary, not another producer for the wake.
         session.oversight.pendingAutoWake = nil

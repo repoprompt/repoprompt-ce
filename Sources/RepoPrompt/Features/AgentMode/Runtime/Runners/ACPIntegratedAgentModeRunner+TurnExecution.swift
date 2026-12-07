@@ -637,12 +637,14 @@ extension ACPIntegratedAgentModeRunner {
               let owner = session.activeRunOwnership,
               var wake = session.oversight.pendingAutoWake, wake.wakeID == wakeID,
               !session.liveItemIDs.contains(wakeID) else { return nil }
-        if wake.acpMarkerPlacement?.owner != owner {
+        if wake.acpMarkerPlacement?.owner != owner
+            || wake.acpMarkerPlacement?.placement.generation != session.hostMarkerSequenceGeneration
+        {
             // Reserve only ordering. Refused overlapping prompts must not end the current text segment.
-            wake.acpMarkerPlacement = (owner, session.reserveHostMarkerSequence())
+            wake.acpMarkerPlacement = (owner, session.reserveHostMarkerPlacement())
             session.oversight.pendingAutoWake = wake
         }
-        context.markerSequenceIndex = wake.acpMarkerPlacement?.sequence
+        context.markerPlacement = wake.acpMarkerPlacement?.placement
         let placement = context
         return { [hooks] in
             hooks.providerInput.acceptAgentSessionLinkPrompt(session, placement, claim)
