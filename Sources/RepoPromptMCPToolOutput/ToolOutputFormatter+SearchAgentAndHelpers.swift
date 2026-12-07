@@ -10,14 +10,14 @@ package extension ToolOutputFormatter {
     static func formatSearch(value: Value) -> [MCP.Tool.Content] {
         if let dto = value.decode(ToolResultDTOs.SearchResultDTO.self) {
             if let error = dto.errorMessage, !error.isEmpty {
-                return [.text(searchErrorResults(dto: dto, error: error))]
+                return [.text(text: searchErrorResults(dto: dto, error: error), annotations: nil, _meta: nil)]
             }
             let text = searchResults(dto: dto)
-            return [.text(text)]
+            return [.text(text: text, annotations: nil, _meta: nil)]
         }
         if let s = value.stringValue {
             // Legacy plain text
-            return [.text("## Search Results \(statusIcon(success: !s.isEmpty))\n\(s)")]
+            return [.text(text: "## Search Results \(statusIcon(success: !s.isEmpty))\n\(s)", annotations: nil, _meta: nil)]
         }
         return formatGeneric(value: value)
     }
@@ -139,7 +139,7 @@ package extension ToolOutputFormatter {
     /// Fallback: present Value as a single fenced JSON block.
     static func formatGeneric(value: Value) -> [MCP.Tool.Content] {
         let json = prettyJSON(value)
-        return [.text("```json\n\(json)\n```")]
+        return [.text(text: "```json\n\(json)\n```", annotations: nil, _meta: nil)]
     }
 
     static func formatAgentRun(args: [String: Value], value: Value) -> [MCP.Tool.Content] {
@@ -386,7 +386,7 @@ package extension ToolOutputFormatter {
                 lines.append("\n_assistant_text truncated\(total); use `agent_manage get_log` for the full transcript._")
             }
         }
-        return [.text(lines.joined(separator: "\n"))]
+        return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func agentRunWorktreeObjects(from object: [String: Value]) -> [[String: Value]] {
@@ -473,7 +473,7 @@ package extension ToolOutputFormatter {
             }
             lines.append(line)
         }
-        return [.text(lines.joined(separator: "\n"))]
+        return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func formatMultiPoll(object: [String: Value], pollMeta: [String: Value], title: String) -> [MCP.Tool.Content] {
@@ -504,7 +504,7 @@ package extension ToolOutputFormatter {
             }
             lines.append(line)
         }
-        return [.text(lines.joined(separator: "\n"))]
+        return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func agentListGroupingEffort(
@@ -618,7 +618,7 @@ package extension ToolOutputFormatter {
             let outputPath = object["output_path"]?.stringValue
             let handoffXML = object["handoff_xml"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             if outputPath == nil, let handoffXML, !handoffXML.isEmpty {
-                return [.text(handoffXML)]
+                return [.text(text: handoffXML, annotations: nil, _meta: nil)]
             }
 
             var handoffLines = ["**Agent manage · Extract Handoff**"]
@@ -644,7 +644,7 @@ package extension ToolOutputFormatter {
             if let handoffXML, !handoffXML.isEmpty {
                 handoffLines.append("\n**Handoff XML**\n\n```xml\n\(handoffXML)\n```")
             }
-            return [.text(handoffLines.joined(separator: "\n"))]
+            return [.text(text: handoffLines.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
 
         let op = prettifiedAgentControlOperation(args["op"]?.stringValue, fallback: "manage")
@@ -721,7 +721,6 @@ package extension ToolOutputFormatter {
                 let available = agent["available"]?.boolValue == true
 
                 lines.append("**\(name)**\(available ? "" : " *(unavailable)*")")
-                let defaultModelID = agent["default_model_id"]?.stringValue
                 guard let models = agent["models"]?.arrayValue, !models.isEmpty else { continue }
 
                 // Group models by base ID (strip effort suffix) to collapse Codex families.
@@ -901,7 +900,7 @@ package extension ToolOutputFormatter {
         if lines.count == 1 {
             return formatGeneric(value: value)
         }
-        return [.text(lines.joined(separator: "\n"))]
+        return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
     }
 
     private static func humanizedAgentDelivery(_ raw: String?) -> String? {

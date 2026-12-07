@@ -889,7 +889,7 @@ package extension ToolOutputFormatter {
     ) -> [MCP.Tool.Content] {
         // Raw JSON mode: bypass all markdown/text formatting.
         if wantsRawJSON(args: args) {
-            return [.text(rawJSONString(result))]
+            return [.text(text: rawJSONString(result), annotations: nil, _meta: nil)]
         }
 
         switch toolName {
@@ -989,7 +989,7 @@ package extension ToolOutputFormatter {
             if let suggestion = nonEmpty(object["suggestion"]?.stringValue) {
                 lines.append("- **Next step**: \(suggestion)")
             }
-            return [.text(lines.joined(separator: "\n"))]
+            return [.text(text: lines.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
 
         let op = args["op"]?.stringValue ?? "history"
@@ -1176,7 +1176,7 @@ package extension ToolOutputFormatter {
                 formatted = String(formatted.prefix(contentBudget)) + hint
             }
         }
-        return [.text(formatted)]
+        return [.text(text: formatted, annotations: nil, _meta: nil)]
     }
 
     private static func clampedHistoryFormatterMaxChars(_ value: Int?) -> Int {

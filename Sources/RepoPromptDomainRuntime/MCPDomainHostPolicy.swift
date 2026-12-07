@@ -114,14 +114,14 @@ package extension MCPDomainHost {
     }
 
     /// Capabilities whose role advertisement policy is also enforced at `tools/call` admission.
-    package static let executionRoleGatedCapabilities: Set<MCPToolCapability> = [
+    static let executionRoleGatedCapabilities: Set<MCPToolCapability> = [
         .agentExploreControl,
         .agentExternalControl,
         .agentSessionLinkControl,
         .agentSessionAdmin,
     ]
 
-    package func advertisedCatalog(
+    func advertisedCatalog(
         _ request: MCPDomainCatalogAdvertisementRequest
     ) async -> MCPDomainCatalogAdvertisementResult {
         guard request.isGloballyEnabled else {
@@ -153,7 +153,7 @@ package extension MCPDomainHost {
     }
 
     /// Reprove an already returned definition at an exact registration without rebuilding the catalog.
-    package func advertisedTool(
+    func advertisedTool(
         named toolName: String, scope: MCPDomainToolRegistrationScope, request: MCPDomainCatalogAdvertisementRequest
     ) async -> MCPDomainToolDefinition? {
         let routeSupport = Self.catalogRouteSupport(toolName: toolName, request: request)
@@ -232,7 +232,7 @@ package extension MCPDomainHost {
         }
     }
 
-    package func evaluatePreAdmissionCallPolicy(
+    func evaluatePreAdmissionCallPolicy(
         toolName: String,
         policy: MCPDomainClientPolicySnapshot
     ) throws -> MCPDomainPreAdmissionDecision {

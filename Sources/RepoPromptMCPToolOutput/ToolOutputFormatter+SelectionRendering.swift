@@ -373,7 +373,6 @@ package extension ToolOutputFormatter {
         // Try to decode using the ManageWorkspacesResponse structure
         if case let .object(obj) = value {
             let responseAction = obj["action"]?.stringValue?.lowercased() ?? action
-            let status = obj["status"]?.stringValue ?? "ok"
 
             switch responseAction {
             case "list":
@@ -409,7 +408,7 @@ package extension ToolOutputFormatter {
                         out.append("_Hidden workspaces are omitted by default. Use `workspace list --include-hidden` or `include_hidden=true` to show recoverable hidden workspaces._")
                     }
                     out.append("_Workspace inventory only. Use `bind_context` `op=list` for per-window tabs, context_ids, and current binding._")
-                    return [.text(out.joined(separator: "\n"))]
+                    return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
                 }
 
             case "switch":
@@ -447,7 +446,7 @@ package extension ToolOutputFormatter {
                     out.append("- Your tools now operate in the switched workspace context.")
                     out.append("- Use `bind_context` with `op=list` to see compose tabs and context_id values.")
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             case "create":
                 var out: [String] = []
@@ -478,7 +477,7 @@ package extension ToolOutputFormatter {
                         out.append("- **Switched**: active workspace is now the new workspace")
                     }
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             case "hide", "unhide":
                 let isHide = responseAction == "hide"
@@ -490,7 +489,7 @@ package extension ToolOutputFormatter {
                 if isHide {
                     out.append("- **Recoverability**: workspace data was not deleted; use `workspace list --include-hidden` and `workspace unhide <workspace>` to recover it.")
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             case "delete":
                 var out: [String] = []
@@ -501,7 +500,7 @@ package extension ToolOutputFormatter {
                 if let closedID = obj["closed_window_id"]?.intValue {
                     out.append("- **Closed Window**: `\(closedID)`")
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             case "add_folder":
                 var out: [String] = []
@@ -512,7 +511,7 @@ package extension ToolOutputFormatter {
                 if let wsName = args["workspace"]?.stringValue {
                     out.append("- **Workspace**: \(wsName)")
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             case "remove_folder":
                 var out: [String] = []
@@ -523,7 +522,7 @@ package extension ToolOutputFormatter {
                 if let wsName = args["workspace"]?.stringValue {
                     out.append("- **Workspace**: \(wsName)")
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             case "create_tab", "close_tab":
                 guard let tabsArr = obj["tabs"]?.arrayValue,
@@ -552,7 +551,7 @@ package extension ToolOutputFormatter {
                     out.append("- **Bound to connection**: \((args["bind"]?.boolValue ?? true) ? "yes" : "no")")
                     out.append("- **Focused in UI**: \((args["focus"]?.boolValue ?? false) ? "yes" : "no")")
                 }
-                return [.text(out.joined(separator: "\n"))]
+                return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             default:
                 break
@@ -591,7 +590,7 @@ package extension ToolOutputFormatter {
                 out.append(selection)
             }
 
-            var blocks: [MCP.Tool.Content] = out.isEmpty ? [] : [.text(out.joined(separator: "\n"))]
+            var blocks: [MCP.Tool.Content] = out.isEmpty ? [] : [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
 
             // If plan/question was generated, format it using oracle_send formatter
             if let planObj = obj["plan"], case .object = planObj {
@@ -607,9 +606,9 @@ package extension ToolOutputFormatter {
                 }
                 let separator = blocks.isEmpty ? "" : "\n\n---\n\n"
                 if let groupBlock = formatOracleGroup(value: planObj, heading: heading, oracleModelID: oracleModelID) {
-                    blocks.append(.text(separator + groupBlock))
+                    blocks.append(.text(text: separator + groupBlock, annotations: nil, _meta: nil))
                 } else {
-                    blocks.append(.text("\(separator)\(heading)\n"))
+                    blocks.append(.text(text: "\(separator)\(heading)\n", annotations: nil, _meta: nil))
                     let planBlocks = formatChatSend(args: [:], value: planObj, emitResources: false, oracleModelID: oracleModelID)
                     blocks.append(contentsOf: planBlocks)
                 }
@@ -619,9 +618,9 @@ package extension ToolOutputFormatter {
             if let reviewObj = obj["review"], case .object = reviewObj {
                 let separator = blocks.isEmpty ? "" : "\n\n---\n\n"
                 if let groupBlock = formatOracleGroup(value: reviewObj, heading: "## Code Review", oracleModelID: oracleModelID) {
-                    blocks.append(.text(separator + groupBlock))
+                    blocks.append(.text(text: separator + groupBlock, annotations: nil, _meta: nil))
                 } else {
-                    blocks.append(.text("\(separator)## Code Review\n"))
+                    blocks.append(.text(text: "\(separator)## Code Review\n", annotations: nil, _meta: nil))
                     let reviewBlocks = formatChatSend(args: [:], value: reviewObj, emitResources: false, oracleModelID: oracleModelID)
                     blocks.append(contentsOf: reviewBlocks)
                 }
@@ -630,7 +629,7 @@ package extension ToolOutputFormatter {
             // Follow-up hint
             if let hint = obj["follow_up_hint"]?.stringValue {
                 let prefix = blocks.isEmpty ? "" : "\n\n"
-                blocks.append(.text("\(prefix)> 💡 \(hint)"))
+                blocks.append(.text(text: "\(prefix)> 💡 \(hint)", annotations: nil, _meta: nil))
             }
 
             if let exportPath = obj["oracle_export_path"]?.stringValue,
@@ -640,7 +639,7 @@ package extension ToolOutputFormatter {
                )
             {
                 let prefix = blocks.isEmpty ? "" : "\n\n"
-                blocks.append(.text("\(prefix)\(handoffBlock)"))
+                blocks.append(.text(text: "\(prefix)\(handoffBlock)", annotations: nil, _meta: nil))
             }
 
             return blocks
@@ -747,7 +746,7 @@ package extension ToolOutputFormatter {
             if dto.retryable == true { out.append("- Retryable: yes") }
             if let retryAfter = dto.retryAfterMilliseconds { out.append("- Retry after: \(retryAfter) ms") }
             if let suggestion = dto.suggestion, !suggestion.isEmpty { out.append("- Suggestion: \(suggestion)") }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
         if case let .object(obj) = value {
             var out: [String] = []
@@ -758,10 +757,10 @@ package extension ToolOutputFormatter {
             if let np = obj["new_path"]?.stringValue { out.append("- New path: `\(np)`") }
             if action?.lowercased() == "delete" { out.append("- Result: Moved to macOS Trash") }
             if let st = obj["status"]?.stringValue { out.append("- Status: \(st)") }
-            return [.text(out.joined(separator: "\n"))]
+            return [.text(text: out.joined(separator: "\n"), annotations: nil, _meta: nil)]
         }
         if let s = value.stringValue {
-            return [.text("## File Action \(statusIcon(success: !s.isEmpty))\n\(s)")]
+            return [.text(text: "## File Action \(statusIcon(success: !s.isEmpty))\n\(s)", annotations: nil, _meta: nil)]
         }
         return formatGeneric(value: value)
     }

@@ -4,11 +4,11 @@ import MCP
 extension CallTool.Result {
     /// Builds an error result with the supplied message.
     static func err(_ message: String) -> Self {
-        .init(content: [MCP.Tool.Content.text(message)], isError: true)
+        .init(content: [MCP.Tool.Content.text(text: message, annotations: nil, _meta: nil)], isError: true)
     }
 
     /// Builds a plain-text success result.  Default text is "ok".
     static func ok(text: String = "ok") -> Self {
-        .init(content: [MCP.Tool.Content.text(text)], isError: false)
+        .init(content: [MCP.Tool.Content.text(text: text, annotations: nil, _meta: nil)], isError: false)
     }
 }
