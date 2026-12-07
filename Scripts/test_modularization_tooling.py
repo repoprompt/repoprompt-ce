@@ -380,6 +380,7 @@ class CatalogTests(unittest.TestCase):
                             if 'swiftpm-binaries-' in step)
                 paths, key = restore.split('          path: |\n', 1)[1].split('          key: ', 1)
                 self.assertIn("'Package.resolved'", key)
+                self.assertNotIn("'Package.swift'", key)
                 binary_paths.append(paths)
                 binary_keys.append(key.splitlines()[0])
                 if filename == 'ci.yml':
@@ -404,7 +405,7 @@ class CatalogTests(unittest.TestCase):
         products = (SCRIPT_DIR.parent / '.github/workflows/ci-integration-products.yml').read_text()
         self.assertEqual(products.count('runs-on: macos-26\n'), 1)  # Sentry/privacy only
         self.assertIn('RepoPromptSentryTests', products)
-        self.assertIn('support-repositories-v1-', products)
+        self.assertIn('support-repositories-v2-', products)
         self.assertIn("if: github.event_name != 'workflow_dispatch'", products)
         self.assertNotIn("github.event_name == 'workflow_call'", products)
         verify_sentry = products.split('id: verify-immutable-candidate', 1)[1].split('      - name:', 1)[0]

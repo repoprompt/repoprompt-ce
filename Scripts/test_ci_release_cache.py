@@ -18,10 +18,11 @@ class ReleaseCacheTests(unittest.TestCase):
             'Packages/RepoPromptAgentProviders/.build/checkouts',
             'Packages/RepoPromptAgentProviders/.build/repositories',
         )
-        for workflow, marker in (
-            (ci, 'Restore SwiftPM dependencies and provider support cache'),
-            (ci, 'Save SwiftPM dependencies and provider support cache (main only)'),
-            (sentry, 'Restore SwiftPM dependency repositories'),
+        restore_keys = []
+        for workflow, marker, is_save in (
+            (ci, 'Restore SwiftPM dependencies and provider support cache', False),
+            (ci, 'Save SwiftPM dependencies and provider support cache (main only)', True),
+            (sentry, 'Restore SwiftPM dependency repositories', False),
         ):
             with self.subTest(step=marker):
                 step = workflow.split('      - name: ' + marker, 1)[1].split('\n      - name:', 1)[0]
@@ -29,7 +30,17 @@ class ReleaseCacheTests(unittest.TestCase):
                 paths = tuple(line.strip() for line in path_block.splitlines() if line.startswith('            '))
                 self.assertEqual(paths, git_paths)
                 self.assertNotIn('github.sha', step)
-                self.assertNotIn('restore-keys:', step)
+                if is_save:
+                    self.assertNotIn('restore-keys:', step)
+                    self.assertIn('steps.rootbundles-cache.outputs.cache-primary-key', step)
+                else:
+                    key_line = step.split('          key: ', 1)[1].splitlines()[0]
+                    self.assertIn('support-repositories-v2-', key_line)
+                    self.assertIn("'Package.resolved'", key_line)
+                    self.assertNotIn("'Package.swift'", key_line)
+                    self.assertIn('restore-keys:', step)
+                    restore_keys.append(key_line)
+        self.assertEqual(len(set(restore_keys)), 1)
 
     def test_cache_key_failures_are_not_masked_and_signed_releases_stay_clean(self):
         workflows = Path(__file__).resolve().parent.parent / '.github/workflows'

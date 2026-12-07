@@ -168,9 +168,11 @@ jobs:
             .build/repositories
             Packages/RepoPromptAgentProviders/.build/checkouts
             Packages/RepoPromptAgentProviders/.build/repositories
-          # Resolve a fresh root workspace so SwiftPM discovers the artifacts
-          # available on this runner. Reuse git mirrors and checkouts for both packages.
-          key: support-repositories-v1-${{ steps.support-toolchain.outputs.key }}
+          # Git mirrors/checkouts depend only on Package.resolved pins, never
+          # compiled products or local Package.swift target layout.
+          key: ${{ runner.os }}-${{ runner.arch }}-support-repositories-v2-${{ hashFiles('Package.resolved', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-support-repositories-v2-
 
       - name: Invalidate cached admission evidence before any build or selftest
         id: invalidate-cached-admission-evidence-before-any-build-or-selftest
@@ -186,7 +188,9 @@ jobs:
             .build/swiftbuild/artifacts
             Packages/RepoPromptAgentProviders/.build/artifacts
             ~/Library/Caches/org.swift.swiftpm/artifacts
-          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v2-${{ hashFiles('Package.swift', 'Package.resolved', 'Packages/RepoPromptAgentProviders/Package.swift', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v3-${{ hashFiles('Package.resolved', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v3-
 
       - name: Resolve dependency downloads with bounded retries
         id: resolve-dependency-downloads-with-bounded-retries
