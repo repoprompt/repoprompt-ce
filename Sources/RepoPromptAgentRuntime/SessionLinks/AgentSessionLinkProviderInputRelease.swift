@@ -4,13 +4,13 @@ import RepoPromptDomainRuntime
 /// Proof is not release: callers must complete their existing stop/route fences after the await,
 /// then synchronously obtain this typed handoff and invoke the provider without an app-owned hop.
 @MainActor
-enum AgentSessionLinkProviderInputRelease {
-    struct Proof {
-        let claim: AgentSessionLinkOutboundPromptClaim?
+package enum AgentSessionLinkProviderInputRelease {
+    package struct Proof {
+        package let claim: AgentSessionLinkOutboundPromptClaim?
         fileprivate let authorized: Bool
         fileprivate let managedAuthorizations: [DomainAgentSessionManagedObservationRequirement: DomainAgentSessionLinkCommitAuthorization]?
 
-        func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
+        package func replacingClaim(_ replacement: AgentSessionLinkOutboundPromptClaim?) -> Proof {
             Proof(
                 claim: replacement, authorized: authorized && replacement?.localInput == claim?.localInput,
                 managedAuthorizations: managedAuthorizations
@@ -32,30 +32,36 @@ enum AgentSessionLinkProviderInputRelease {
         }
     }
 
-    struct ReleasedDispatchContext {
-        let claim: AgentSessionLinkOutboundPromptClaim?
-        let fragment: String?
-        let mustAbortDispatch: Bool
-        let disclosedLocalInputs: Bool
-        fileprivate init(claim: AgentSessionLinkOutboundPromptClaim?, fragment: String?, mustAbortDispatch: Bool, disclosedLocalInputs: Bool) {
+    package struct ReleasedDispatchContext {
+        package let claim: AgentSessionLinkOutboundPromptClaim?
+        package let fragment: String?
+        package let mustAbortDispatch: Bool
+        package let disclosedLocalInputs: Bool
+
+        fileprivate init(
+            claim: AgentSessionLinkOutboundPromptClaim?,
+            fragment: String?,
+            mustAbortDispatch: Bool,
+            disclosedLocalInputs: Bool
+        ) {
             self.claim = claim
             self.fragment = fragment
             self.mustAbortDispatch = mustAbortDispatch
             self.disclosedLocalInputs = disclosedLocalInputs
         }
 
-        func text(_ undecorated: String) -> String {
+        package func text(_ undecorated: String) -> String {
             fragment.map { AgentSessionLinkPromptComposer.decorated(undecorated, fragment: $0) } ?? undecorated
         }
 
-        func message(_ undecorated: AgentMessage) -> AgentMessage {
+        package func message(_ undecorated: AgentMessage) -> AgentMessage {
             var result = undecorated
             result.userMessage = text(result.userMessage)
             return result
         }
     }
 
-    static func prove(
+    package static func prove(
         _ claim: AgentSessionLinkOutboundPromptClaim?,
         managedProof: (DomainAgentSessionLinkEndpointIdentity, [DomainAgentSessionManagedObservationRequirement]) async -> [DomainAgentSessionLinkCommitAuthorization]? = { _, _ in nil },
         readProof: (AgentSessionLinkLocalInputDecoration) async -> Bool
@@ -79,7 +85,7 @@ enum AgentSessionLinkProviderInputRelease {
     /// Recovery reuses already accepted bytes, not whatever content remains owed. Callers pass
     /// the existing epoch/inventory reuse decision after their final suspension; live Manage
     /// fences are checked here even when no passive row or pending claim remains.
-    static func handoffAcceptedReplay(
+    package static func handoffAcceptedReplay(
         _ claim: AgentSessionLinkOutboundPromptClaim?, proof: Proof?, isCurrent: Bool,
         requiresLaneBatch: Bool
     ) -> ReleasedDispatchContext {
@@ -93,7 +99,7 @@ enum AgentSessionLinkProviderInputRelease {
 
     /// All synchronous checks and consumption happen in this same MainActor turn. Failed optional
     /// authorization is baseline fallback, never an exception or a new dispatch refusal.
-    static func handoff(
+    package static func handoff(
         original: AgentSessionLinkOutboundPromptClaim?,
         proof: Proof,
         current: () -> AgentSessionLinkPromptClaimOutcome,
