@@ -356,7 +356,8 @@ final class AgentComposerStartCancellation {
     private var releaseRequested = false
     private var producerCount = 0
     private(set) var isWithdrawn = false
-    private(set) var didLaunch: Bool
+    private let originatedOnActiveRun: Bool
+    private(set) var didLaunch = false
     private(set) var hasAdmittedProducer = false
     private(set) var didRestoreDraft = false
     fileprivate(set) var ownedDraftClearGeneration: UInt64?
@@ -380,7 +381,11 @@ final class AgentComposerStartCancellation {
         }
         executorEntered = !awaitsExecutor
         stopFence = AgentRunStartStopFence(session: source)
-        didLaunch = source.runState.isActive || source.activeRunOwnership != nil
+        originatedOnActiveRun = source.runState.isActive || source.activeRunOwnership != nil
+    }
+
+    var allowsActiveRunStopClassification: Bool {
+        didLaunch || originatedOnActiveRun
     }
 
     var runTarget: AgentTabSession? {

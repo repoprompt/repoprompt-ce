@@ -389,13 +389,13 @@ extension AgentSessionComposerSubmitRuntime {
             defer { claim.cancellation.releaseProducer() }
             defer { session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained) }
             defer { finished?() }
-            guard command.isCurrent, stop.permitsStart(of: session) else {
+            guard command.isCurrent, !claim.cancellation.isWithdrawn, stop.permitsStart(of: session) else {
                 receipt.settle(.notDispatched(cancelled))
                 return
             }
             await service.cancelRun(tabID: session.tabID, session: session)
             await afterStop?()
-            guard command.isCurrent, session.persistentSessionBindingIdentity == stop.binding,
+            guard command.isCurrent, !claim.cancellation.isWithdrawn, session.persistentSessionBindingIdentity == stop.binding,
                   session.stopState.cancellationCount == stop.cancellationCount + 1, !Task.isCancelled
             else {
                 receipt.settle(.notDispatched(cancelled))

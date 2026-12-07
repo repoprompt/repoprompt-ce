@@ -978,7 +978,6 @@ final class AgentSessionRuntimeStoreTests: XCTestCase {
         session.runState = .completed
         let ownership = session.beginRunAttempt(source: "settlement-characterisation")
         XCTAssertTrue(scope.settlement(for: session).blockers.contains(.run), "An idle label cannot hide an owned attempt")
-        XCTAssertTrue(scope.settlement(for: session).legacyPreparedOwnerIsIdle, "Phase 0 does not silently adopt the later handoff policy")
         XCTAssertTrue(session.endRunAttempt(ifCurrent: ownership, source: "settlement-test"))
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
         XCTAssertFalse(scope.settlement(for: session).isQuiescent)

@@ -392,12 +392,6 @@ extension ContextBuilderAgentViewModel {
         return session.pendingAskUser
     }
 
-    /// Legacy single-question snapshot shim retained for tests and old call sites during migration.
-    @MainActor
-    func pendingQuestion(for tabID: UUID?) -> DiscoveryQuestion? {
-        pendingAskUser(for: tabID)?.legacyDiscoveryQuestion
-    }
-
     /// Cancel any pending question for a session (internal helper).
     func cancelPendingQuestion(for session: TabSession, expectedRunID: UUID? = nil) {
         if let expectedRunID, session.pendingAskUserRunID != expectedRunID { return }

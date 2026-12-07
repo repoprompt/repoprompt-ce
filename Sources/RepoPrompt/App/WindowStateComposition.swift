@@ -477,14 +477,18 @@ enum WindowStateCompositionFactory {
             {
                 return writer.session === session && writer.isCurrent && activation.owns(scope: writer.scope, route: host.route)
             }
-            guard domainRuntime == nil || agentModeViewModelFactory != nil else { return false }
-            let census = AgentSessionCarrierResolver.capture(
-                windows: WindowStatesManager.shared.allWindows,
-                sessionIDs: [id],
-                includeRuntimeOwners: true
-            )
-            return census.isCurrent() && !census.ambiguousSessionIDs.contains(id)
-                && !census.placementConflictSessionIDs.contains(id) && census.uniqueRuntimeOwners[id]?.session === session
+            #if DEBUG
+                guard domainRuntime == nil || agentModeViewModelFactory != nil else { return false }
+                let census = AgentSessionCarrierResolver.capture(
+                    windows: WindowStatesManager.shared.allWindows,
+                    sessionIDs: [id],
+                    includeRuntimeOwners: true
+                )
+                return census.isCurrent() && !census.ambiguousSessionIDs.contains(id)
+                    && !census.placementConflictSessionIDs.contains(id) && census.uniqueRuntimeOwners[id]?.session === session
+            #else
+                return false
+            #endif
         }
         workspaceFilesViewModel.setSessionWorktreeBindingStatesProvider { [weak agentModeViewModel] sessionIDs in
             agentModeViewModel?.worktreeBindingStates(forAgentSessionIDs: sessionIDs) ?? [:]

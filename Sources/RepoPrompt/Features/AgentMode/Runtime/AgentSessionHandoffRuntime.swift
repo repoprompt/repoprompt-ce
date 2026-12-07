@@ -276,7 +276,17 @@ final class AgentSessionHandoffRuntime {
 
     /// Terminal events settle the original generation even when the session has no presentation.
     func settleProviderSwitchSummary(_ session: AgentTabSession) {
-        guard let generation = currentSummaryGeneration(for: session), generation.outcome == nil else { return }
+        guard let generation = currentSummaryGeneration(for: session) else {
+            if let id = session.activeAgentSessionID,
+               let stale = summaryBySessionID[id],
+               stale.outcome == nil
+            {
+                summaryBySessionID.removeValue(forKey: id)
+                scope?.presentation.providerSwitchSummaryChanged(session)
+            }
+            return
+        }
+        guard generation.outcome == nil else { return }
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
         guard let turn = session.transcript.turns.first(where: { $0.request?.id == generation.rowID }),
               turn.completedAt != nil, !(turn.terminalState?.isActive ?? false) else { return }

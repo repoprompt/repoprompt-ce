@@ -203,6 +203,55 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
         session.runState = .cancelled
     }
 
+    func testActiveRunAdmittedProducerRetainsClaimUntilLaunchOrRelease() throws {
+        let (scope, session, command) = boundFixture()
+        let attemptID = session.beginRunAttempt(source: "active-run-producer-test")
+        session.installRunID(UUID())
+        session.runState = .running
+
+        let target = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(claim) = scope.submissions.claim(attempt(target), command: command) else {
+            return XCTFail("Expected claim on active session")
+        }
+        defer { scope.submissions.release(claim) }
+        claim.cancellation.retainProducer()
+        XCTAssertTrue(scope.submissions.release(claim))
+
+        // Admitting a producer on an already-active run must keep the claim alive (not finalize
+        // on release) while still classifying Stop as .activeRun.
+        XCTAssertFalse(claim.cancellation.didLaunch)
+        XCTAssertTrue(claim.cancellation.allowsActiveRunStopClassification)
+        XCTAssertFalse(claim.cancellation.isFinalized)
+        XCTAssertTrue(session.composerStartCancellation === claim.cancellation)
+        XCTAssertTrue(session.isComposerSubmissionInFlight)
+        XCTAssertEqual(AgentSessionLinkStopAdmission.classify(AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            session: session, endpointMatchesGrant: true, isClosing: false
+        )), .activeRun)
+
+        // When an async restart path (e.g. .restartClaudeForImages) stops the old run before
+        // relaunching, the retained producer must continue blocking competing claims until it
+        // either launches or releases.
+        session.endRunAttempt(ifCurrent: attemptID, source: "active-run-producer-test")
+        session.runState = .cancelled
+        XCTAssertFalse(claim.cancellation.isFinalized)
+        XCTAssertTrue(session.composerStartCancellation === claim.cancellation)
+        XCTAssertTrue(session.isComposerSubmissionInFlight)
+        XCTAssertNil(scope.submissions.programmaticTarget(command), "New programmatic target must be refused while active-run producer is still held")
+        if case .claimed = scope.submissions.claim(attempt(target), command: command) {
+            return XCTFail("Competing claim must not enter while active-run producer is still held")
+        }
+
+        claim.cancellation.releaseProducer()
+        XCTAssertTrue(claim.cancellation.isFinalized)
+        XCTAssertNil(session.composerStartCancellation)
+        XCTAssertFalse(session.isComposerSubmissionInFlight)
+        let nextTarget = try XCTUnwrap(scope.submissions.programmaticTarget(command))
+        guard case let .claimed(next) = scope.submissions.claim(attempt(nextTarget), command: command) else {
+            return XCTFail("Releasing the retained producer must allow a successor claim")
+        }
+        XCTAssertTrue(scope.submissions.release(next))
+    }
+
     func testDestinationAliasWithdrawsSourceAndRebindingFailsClosed() throws {
         let scope = AgentSessionRuntimeStore().makeScope()
         let source = AgentTabSession(tabID: UUID())
