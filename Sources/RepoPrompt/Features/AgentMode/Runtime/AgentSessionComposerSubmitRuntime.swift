@@ -357,6 +357,7 @@ final class AgentComposerStartCancellation {
     private var producerCount = 0
     private(set) var isWithdrawn = false
     private let originatedOnActiveRun: Bool
+    private var transferredToActiveRunQueue = false
     private(set) var didLaunch = false
     private(set) var hasAdmittedProducer = false
     private(set) var didRestoreDraft = false
@@ -386,6 +387,10 @@ final class AgentComposerStartCancellation {
 
     var allowsActiveRunStopClassification: Bool {
         didLaunch || originatedOnActiveRun
+    }
+
+    private var hasHandedOffInput: Bool {
+        didLaunch || transferredToActiveRunQueue
     }
 
     var runTarget: AgentTabSession? {
@@ -492,7 +497,7 @@ final class AgentComposerStartCancellation {
     }
 
     func canWithdraw(on session: AgentTabSession) -> Bool {
-        guard allowsPendingStartWithdrawal, !isWithdrawn, !didLaunch, !isFinalized, let target = runTarget,
+        guard allowsPendingStartWithdrawal, !isWithdrawn, !hasHandedOffInput, !isFinalized, let target = runTarget,
               !target.runState.isActive, target.activeRunOwnership == nil,
               !session.isChangingExecutionLocation, !session.selfCompactState.blocksManagedStop,
               !session.isPreparingInitialWorktree || preparationOwners.contains(ObjectIdentifier(session)),
@@ -530,8 +535,11 @@ final class AgentComposerStartCancellation {
         producerCount += 1
     }
 
-    func admitProducer() {
+    func admitProducer(transferringToActiveRunQueue: Bool = false) {
         hasAdmittedProducer = true
+        if transferringToActiveRunQueue, originatedOnActiveRun {
+            transferredToActiveRunQueue = true
+        }
         retainProducer()
     }
 
@@ -547,7 +555,7 @@ final class AgentComposerStartCancellation {
     }
 
     private func finalizeIfReleased() {
-        guard releaseRequested, producerCount == 0 || (didLaunch && !isWithdrawn), !isFinalized else { return }
+        guard releaseRequested, producerCount == 0 || (hasHandedOffInput && !isWithdrawn), !isFinalized else { return }
         isFinalized = true
         runtime?.finalize(self)
         finalized.finish(())

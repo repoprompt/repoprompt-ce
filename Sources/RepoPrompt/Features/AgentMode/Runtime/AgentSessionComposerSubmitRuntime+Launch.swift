@@ -344,7 +344,9 @@ extension AgentSessionComposerSubmitRuntime {
                 stopFence: stop, isLocalUserInput: true
             )
         }
-        claim.cancellation.admitProducer()
+        // Active Codex input can release the composer after its immutable payload enters
+        // the serial queue. An idle start still owns its pending-start claim until launch.
+        claim.cancellation.admitProducer(transferringToActiveRunQueue: ticket != nil)
         return command.writer.scope.retainMessageEffect(for: session) { [self, host] in
             defer { claim.cancellation.releaseProducer() }
             var runnerOwnsComposerOrigin = false
