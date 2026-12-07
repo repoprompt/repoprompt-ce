@@ -1,27 +1,58 @@
 import Foundation
-import RepoPromptWorkspaceContext
 
-struct AgentContextFileMetadataSnapshot: Equatable {
-    let byteCount: Int64?
-    let modificationDate: Date?
-    let isRegularFile: Bool
+package struct AgentContextFileMetadataSnapshot: Equatable {
+    package let byteCount: Int64?
+    package let modificationDate: Date?
+    package let isRegularFile: Bool
+
+    package init(
+        byteCount: Int64?,
+        modificationDate: Date?,
+        isRegularFile: Bool
+    ) {
+        self.byteCount = byteCount
+        self.modificationDate = modificationDate
+        self.isRegularFile = isRegularFile
+    }
 }
 
-struct AgentContextFileSizeEstimateRequest: Equatable {
-    let file: AgentContextFileBrowseFile
-    let rootGeneration: UInt64
+package struct AgentContextFileSizeEstimateRequest: Equatable {
+    package let file: AgentContextFileBrowseFile
+    package let rootGeneration: UInt64
+
+    package init(
+        file: AgentContextFileBrowseFile,
+        rootGeneration: UInt64
+    ) {
+        self.file = file
+        self.rootGeneration = rootGeneration
+    }
 }
 
-struct AgentContextFileSizeEstimateResult: Equatable {
-    let fileID: UUID
-    let rootID: UUID
-    let rootGeneration: UInt64
-    let estimate: AgentContextFileBrowseTokenEstimate
-    let modificationDate: Date?
+package struct AgentContextFileSizeEstimateResult: Equatable {
+    package let fileID: UUID
+    package let rootID: UUID
+    package let rootGeneration: UInt64
+    package let estimate: AgentContextFileBrowseTokenEstimate
+    package let modificationDate: Date?
+
+    package init(
+        fileID: UUID,
+        rootID: UUID,
+        rootGeneration: UInt64,
+        estimate: AgentContextFileBrowseTokenEstimate,
+        modificationDate: Date?
+    ) {
+        self.fileID = fileID
+        self.rootID = rootID
+        self.rootGeneration = rootGeneration
+        self.estimate = estimate
+        self.modificationDate = modificationDate
+    }
 }
 
-actor AgentContextFileSizeEstimator {
-    typealias MetadataReader = @Sendable (String) async throws -> AgentContextFileMetadataSnapshot
+package actor AgentContextFileSizeEstimator {
+    package typealias MetadataReader = @Sendable (String) async throws -> AgentContextFileMetadataSnapshot
 
     private struct CacheKey: Equatable, Hashable {
         let rootID: UUID
@@ -48,7 +79,7 @@ actor AgentContextFileSizeEstimator {
     private var activeReadPermitIDs: Set<UUID> = []
     private var queuedReadPermits: [QueuedReadPermit] = []
 
-    init(
+    package init(
         maximumConcurrentReads: Int = 16,
         metadataReader: MetadataReader? = nil
     ) {
@@ -63,7 +94,7 @@ actor AgentContextFileSizeEstimator {
         }
     }
 
-    func estimate(
+    package func estimate(
         for file: AgentContextFileBrowseFile,
         rootGeneration: UInt64
     ) async -> AgentContextFileSizeEstimateResult {
@@ -71,7 +102,7 @@ actor AgentContextFileSizeEstimator {
         return await estimates(for: [request])[0]
     }
 
-    func estimates(
+    package func estimates(
         for requests: [AgentContextFileSizeEstimateRequest]
     ) async -> [AgentContextFileSizeEstimateResult] {
         guard !requests.isEmpty else { return [] }
@@ -109,11 +140,11 @@ actor AgentContextFileSizeEstimator {
         }
     }
 
-    func readPermitStateCountForTesting() -> Int {
+    package func readPermitStateCountForTesting() -> Int {
         activeReadPermitIDs.count + queuedReadPermits.count
     }
 
-    func pruneCaches(retainingRootIDs: Set<UUID>) {
+    package func pruneCaches(retainingRootIDs: Set<UUID>) {
         cache = cache.filter { retainingRootIDs.contains($0.key.rootID) }
         currentGenerationByRootID = currentGenerationByRootID.filter { retainingRootIDs.contains($0.key) }
         for (key, task) in pendingReadTasks where !retainingRootIDs.contains(key.rootID) {

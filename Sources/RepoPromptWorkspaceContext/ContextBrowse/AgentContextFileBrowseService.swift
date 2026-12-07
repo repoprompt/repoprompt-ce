@@ -1,40 +1,99 @@
 import Foundation
 import OSLog
-import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
-struct AgentContextFileBrowseRoot: Equatable, Hashable {
-    let id: UUID
-    let physicalPath: String
-    let displayName: String
-    let scopeLabel: String
+package func agentContextFileBrowseTreeRootTitle(_ root: AgentContextFileBrowseRoot) -> String {
+    root.scopeLabel
 }
 
-struct AgentContextFileBrowseFolder: Equatable, Hashable {
-    let id: UUID
-    let rootID: UUID
-    let parentFolderID: UUID?
-    let name: String
-    let standardizedRelativePath: String
-    let standardizedFullPath: String
-    let modificationDate: Date?
+package struct AgentContextFileBrowseRoot: Equatable, Hashable {
+    package let id: UUID
+    package let physicalPath: String
+    package let displayName: String
+    package let scopeLabel: String
+
+    package init(
+        id: UUID,
+        physicalPath: String,
+        displayName: String,
+        scopeLabel: String
+    ) {
+        self.id = id
+        self.physicalPath = physicalPath
+        self.displayName = displayName
+        self.scopeLabel = scopeLabel
+    }
 }
 
-struct AgentContextFileBrowseFile: Equatable, Hashable {
-    let id: UUID
-    let rootID: UUID
-    let rootGeneration: UInt64
-    let parentFolderID: UUID?
-    let name: String
-    let standardizedRelativePath: String
-    let standardizedFullPath: String
-    let projectedDisplayPath: String
-    let projectedDirectoryPath: String
-    let modificationDate: Date?
-    let supportsCodemap: Bool
+package struct AgentContextFileBrowseFolder: Equatable, Hashable {
+    package let id: UUID
+    package let rootID: UUID
+    package let parentFolderID: UUID?
+    package let name: String
+    package let standardizedRelativePath: String
+    package let standardizedFullPath: String
+    package let modificationDate: Date?
+
+    package init(
+        id: UUID,
+        rootID: UUID,
+        parentFolderID: UUID?,
+        name: String,
+        standardizedRelativePath: String,
+        standardizedFullPath: String,
+        modificationDate: Date?
+    ) {
+        self.id = id
+        self.rootID = rootID
+        self.parentFolderID = parentFolderID
+        self.name = name
+        self.standardizedRelativePath = standardizedRelativePath
+        self.standardizedFullPath = standardizedFullPath
+        self.modificationDate = modificationDate
+    }
 }
 
-enum AgentContextFileBrowseNodeID: Equatable, Hashable {
+package struct AgentContextFileBrowseFile: Equatable, Hashable {
+    package let id: UUID
+    package let rootID: UUID
+    package let rootGeneration: UInt64
+    package let parentFolderID: UUID?
+    package let name: String
+    package let standardizedRelativePath: String
+    package let standardizedFullPath: String
+    package let projectedDisplayPath: String
+    package let projectedDirectoryPath: String
+    package let modificationDate: Date?
+    package let supportsCodemap: Bool
+
+    package init(
+        id: UUID,
+        rootID: UUID,
+        rootGeneration: UInt64,
+        parentFolderID: UUID?,
+        name: String,
+        standardizedRelativePath: String,
+        standardizedFullPath: String,
+        projectedDisplayPath: String,
+        projectedDirectoryPath: String,
+        modificationDate: Date?,
+        supportsCodemap: Bool
+    ) {
+        self.id = id
+        self.rootID = rootID
+        self.rootGeneration = rootGeneration
+        self.parentFolderID = parentFolderID
+        self.name = name
+        self.standardizedRelativePath = standardizedRelativePath
+        self.standardizedFullPath = standardizedFullPath
+        self.projectedDisplayPath = projectedDisplayPath
+        self.projectedDirectoryPath = projectedDirectoryPath
+        self.modificationDate = modificationDate
+        self.supportsCodemap = supportsCodemap
+    }
+}
+
+package enum AgentContextFileBrowseNodeID: Equatable, Hashable {
     case root(UUID)
     case folder(UUID)
     case file(UUID)
@@ -42,46 +101,54 @@ enum AgentContextFileBrowseNodeID: Equatable, Hashable {
     case searchDirectoryHeader(rootID: UUID, directoryPath: String)
 }
 
-enum AgentContextFileBrowseAddMode: Equatable, Hashable {
+package enum AgentContextFileBrowseAddMode: Equatable, Hashable {
     case full
     case codemapOnly
 }
 
-enum AgentContextFileBrowseHeldMode: Equatable, Hashable {
+package enum AgentContextFileBrowseHeldMode: Equatable, Hashable {
     case full
     case slice
     case codemap
 }
 
-enum AgentContextFileBrowseContainerMembership: Equatable, Hashable {
+package enum AgentContextFileBrowseContainerMembership: Equatable, Hashable {
     case none
     case mixed
     case all
 }
 
-enum AgentContextFileBrowseTokenEstimate: Equatable, Hashable {
+package enum AgentContextFileBrowseTokenEstimate: Equatable, Hashable {
     case notRequested
     case loading
     case known(Int)
     case unavailable
 }
 
-enum AgentContextFileBrowseRootScope: Equatable, Hashable {
+package enum AgentContextFileBrowseRootScope: Equatable, Hashable {
     case allRoots
     case root(UUID)
 }
 
-struct AgentContextFileBrowseRootsSnapshot: Equatable {
-    let catalogGeneration: UInt64
-    let roots: [AgentContextFileBrowseRoot]
+package struct AgentContextFileBrowseRootsSnapshot: Equatable {
+    package let catalogGeneration: UInt64
+    package let roots: [AgentContextFileBrowseRoot]
+
+    package init(
+        catalogGeneration: UInt64,
+        roots: [AgentContextFileBrowseRoot]
+    ) {
+        self.catalogGeneration = catalogGeneration
+        self.roots = roots
+    }
 }
 
-enum AgentContextFileBrowseRootsResult: Equatable {
+package enum AgentContextFileBrowseRootsResult: Equatable {
     case available(AgentContextFileBrowseRootsSnapshot)
     case unavailable(missingPhysicalRootPaths: [String])
 }
 
-enum AgentContextFileBrowseSessionScopedResult<Value> {
+package enum AgentContextFileBrowseSessionScopedResult<Value> {
     case available(Value)
     case missing(catalogGeneration: UInt64)
     case sessionRootsUnavailable
@@ -89,56 +156,122 @@ enum AgentContextFileBrowseSessionScopedResult<Value> {
 
 extension AgentContextFileBrowseSessionScopedResult: Equatable where Value: Equatable {}
 
-struct AgentContextFileBrowseHierarchy: Equatable {
-    let catalogGeneration: UInt64
-    let rootGeneration: UInt64
-    let folders: [AgentContextFileBrowseFolder]
-    let files: [AgentContextFileBrowseFile]
-    let descendantFiles: [AgentContextFileBrowseFile]
+package struct AgentContextFileBrowseHierarchy: Equatable {
+    package let catalogGeneration: UInt64
+    package let rootGeneration: UInt64
+    package let folders: [AgentContextFileBrowseFolder]
+    package let files: [AgentContextFileBrowseFile]
+    package let descendantFiles: [AgentContextFileBrowseFile]
+
+    package init(
+        catalogGeneration: UInt64,
+        rootGeneration: UInt64,
+        folders: [AgentContextFileBrowseFolder],
+        files: [AgentContextFileBrowseFile],
+        descendantFiles: [AgentContextFileBrowseFile]
+    ) {
+        self.catalogGeneration = catalogGeneration
+        self.rootGeneration = rootGeneration
+        self.folders = folders
+        self.files = files
+        self.descendantFiles = descendantFiles
+    }
 }
 
-struct AgentContextFileBrowseSearchMatch: Equatable {
-    let file: AgentContextFileBrowseFile
-    let score: Int32
+package struct AgentContextFileBrowseSearchMatch: Equatable {
+    package let file: AgentContextFileBrowseFile
+    package let score: Int32
+
+    package init(
+        file: AgentContextFileBrowseFile,
+        score: Int32
+    ) {
+        self.file = file
+        self.score = score
+    }
 }
 
-struct AgentContextFileBrowseSearchDirectoryGroup: Equatable {
-    let id: AgentContextFileBrowseNodeID
-    let directoryPath: String
-    let matches: [AgentContextFileBrowseSearchMatch]
+package struct AgentContextFileBrowseSearchDirectoryGroup: Equatable {
+    package let id: AgentContextFileBrowseNodeID
+    package let directoryPath: String
+    package let matches: [AgentContextFileBrowseSearchMatch]
+
+    package init(
+        id: AgentContextFileBrowseNodeID,
+        directoryPath: String,
+        matches: [AgentContextFileBrowseSearchMatch]
+    ) {
+        self.id = id
+        self.directoryPath = directoryPath
+        self.matches = matches
+    }
 }
 
-struct AgentContextFileBrowseSearchRootGroup: Equatable {
-    let id: AgentContextFileBrowseNodeID
-    let root: AgentContextFileBrowseRoot
-    let matchCount: Int
-    let rootMatches: [AgentContextFileBrowseSearchMatch]
-    let directories: [AgentContextFileBrowseSearchDirectoryGroup]
+package struct AgentContextFileBrowseSearchRootGroup: Equatable {
+    package let id: AgentContextFileBrowseNodeID
+    package let root: AgentContextFileBrowseRoot
+    package let matchCount: Int
+    package let rootMatches: [AgentContextFileBrowseSearchMatch]
+    package let directories: [AgentContextFileBrowseSearchDirectoryGroup]
+
+    package init(
+        id: AgentContextFileBrowseNodeID,
+        root: AgentContextFileBrowseRoot,
+        matchCount: Int,
+        rootMatches: [AgentContextFileBrowseSearchMatch],
+        directories: [AgentContextFileBrowseSearchDirectoryGroup]
+    ) {
+        self.id = id
+        self.root = root
+        self.matchCount = matchCount
+        self.rootMatches = rootMatches
+        self.directories = directories
+    }
 }
 
-enum AgentContextFileBrowseSearchSource: Equatable {
+package enum AgentContextFileBrowseSearchSource: Equatable {
     case indexedVisibleWorkspace
     case storeCatalog
 }
 
-struct AgentContextFileBrowseSearchResult: Equatable {
-    let catalogGeneration: UInt64
-    let source: AgentContextFileBrowseSearchSource
-    let groups: [AgentContextFileBrowseSearchRootGroup]
+package struct AgentContextFileBrowseSearchResult: Equatable {
+    package let catalogGeneration: UInt64
+    package let source: AgentContextFileBrowseSearchSource
+    package let groups: [AgentContextFileBrowseSearchRootGroup]
 
-    var matches: [AgentContextFileBrowseSearchMatch] {
+    package var matches: [AgentContextFileBrowseSearchMatch] {
         groups.flatMap { $0.rootMatches + $0.directories.flatMap(\.matches) }
+    }
+
+    package init(
+        catalogGeneration: UInt64,
+        source: AgentContextFileBrowseSearchSource,
+        groups: [AgentContextFileBrowseSearchRootGroup]
+    ) {
+        self.catalogGeneration = catalogGeneration
+        self.source = source
+        self.groups = groups
     }
 }
 
-struct AgentContextFileBrowseRevalidationResult: Equatable {
-    let catalogGeneration: UInt64
-    let files: [AgentContextFileBrowseFile]
-    let rejectedCount: Int
+package struct AgentContextFileBrowseRevalidationResult: Equatable {
+    package let catalogGeneration: UInt64
+    package let files: [AgentContextFileBrowseFile]
+    package let rejectedCount: Int
+
+    package init(
+        catalogGeneration: UInt64,
+        files: [AgentContextFileBrowseFile],
+        rejectedCount: Int
+    ) {
+        self.catalogGeneration = catalogGeneration
+        self.files = files
+        self.rejectedCount = rejectedCount
+    }
 }
 
-actor AgentContextFileBrowseService {
-    typealias IndexedSearch = @Sendable (String, Int) async -> WorkspaceSearchQueryResult
+package actor AgentContextFileBrowseService {
+    package typealias IndexedSearch = @Sendable (String, Int) async -> WorkspaceSearchQueryResult
 
     private struct RootTreeIndex {
         let root: WorkspaceRootRecord
@@ -185,7 +318,7 @@ actor AgentContextFileBrowseService {
     private var treeIndexesByRootID: [UUID: RootTreeIndex] = [:]
     private var searchIndexesByKey: [SearchIndexKey: StoreSearchIndex] = [:]
 
-    init(store: WorkspaceFileContextStore, searchService: WorkspaceSearchService?) {
+    package init(store: WorkspaceFileContextStore, searchService: WorkspaceSearchService?) {
         self.store = store
         if let searchService {
             indexedSearch = { @Sendable query, limit in
@@ -196,12 +329,12 @@ actor AgentContextFileBrowseService {
         }
     }
 
-    init(store: WorkspaceFileContextStore, indexedSearch: IndexedSearch? = nil) {
+    package init(store: WorkspaceFileContextStore, indexedSearch: IndexedSearch? = nil) {
         self.store = store
         self.indexedSearch = indexedSearch
     }
 
-    func pruneCaches(
+    package func pruneCaches(
         retainingRootIDs: Set<UUID>,
         lookupContext: WorkspaceLookupContext
     ) {
@@ -214,7 +347,7 @@ actor AgentContextFileBrowseService {
         }
     }
 
-    func roots(lookupContext: WorkspaceLookupContext) async -> AgentContextFileBrowseRootsResult {
+    package func roots(lookupContext: WorkspaceLookupContext) async -> AgentContextFileBrowseRootsResult {
         guard lookupContext.bindingProjection?.isFullyMaterialized != false else {
             return .unavailable(missingPhysicalRootPaths: [])
         }
@@ -238,7 +371,7 @@ actor AgentContextFileBrowseService {
         ))
     }
 
-    func hierarchy(
+    package func hierarchy(
         rootID: UUID,
         folderID: UUID?,
         lookupContext: WorkspaceLookupContext
@@ -296,7 +429,7 @@ actor AgentContextFileBrowseService {
         ))
     }
 
-    func search(
+    package func search(
         query rawQuery: String,
         scope: AgentContextFileBrowseRootScope,
         lookupContext: WorkspaceLookupContext,
@@ -389,7 +522,7 @@ actor AgentContextFileBrowseService {
         ))
     }
 
-    func revalidate(
+    package func revalidate(
         files: [AgentContextFileBrowseFile],
         lookupContext: WorkspaceLookupContext
     ) async throws -> AgentContextFileBrowseSessionScopedResult<AgentContextFileBrowseRevalidationResult> {

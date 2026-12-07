@@ -1,10 +1,7 @@
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
+import RepoPromptWorkspaceContext
 import SwiftUI
-
-func agentContextFileBrowseTreeRootTitle(_ root: AgentContextFileBrowseRoot) -> String {
-    root.scopeLabel
-}
 
 /// Inline workspace browser for the Context Composer Selections tab.
 /// Renders the browse-mode metarow, search field, scope chips, and tree/search rows

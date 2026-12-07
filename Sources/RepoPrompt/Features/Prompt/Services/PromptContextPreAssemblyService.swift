@@ -687,3 +687,18 @@ extension WorkspaceLookupRootScope {
         }
     }
 }
+
+extension PromptPackagingService {
+    /// Preserves the selected-artifact-first lazy boundary while retaining structured fallback
+    /// details for diagnostics and tests. The fallback is never evaluated when a readable selected
+    /// patch is present.
+    static func resolveGitDiffResolution(
+        fromDiffEntries diffEntries: [ResolvedPromptFileEntry],
+        fallback: @Sendable () async -> PromptGitDiffResolution
+    ) async -> PromptGitDiffResolution {
+        if let selected = selectedGitDiffText(fromDiffEntries: diffEntries) {
+            return .selectedArtifact(selected)
+        }
+        return await fallback()
+    }
+}

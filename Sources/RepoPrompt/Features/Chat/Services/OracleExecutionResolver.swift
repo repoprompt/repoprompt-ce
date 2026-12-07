@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 
 enum AppOracleGroupRouting {
     static func usesGroup(additionalModelRaws: [String]) -> Bool {

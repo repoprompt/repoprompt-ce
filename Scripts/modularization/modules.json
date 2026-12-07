@@ -506,6 +506,7 @@
         "RepoPromptWorkspaceContext",
         "RepoPromptWorkspaceContextTestSupport",
         "RepoPromptCodeMapCore",
+        "RepoPromptDomainRuntime",
         "RepoPromptFileSystem",
         "RepoPromptFoundation",
         "RepoPromptPersistence",

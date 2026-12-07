@@ -10,22 +10,22 @@ import RepoPromptShared
 
 import Foundation
 
-struct StoredPromptRecord: Identifiable, Codable, Equatable {
-    let id: UUID
-    var title: String
-    var content: String
+package struct StoredPromptRecord: Identifiable, Codable, Equatable {
+    package let id: UUID
+    package var title: String
+    package var content: String
     /// Tracks whether the user has manually edited a built-in prompt.
     /// When true, auto-upgrades of built-in content are skipped.
-    var isUserEdited: Bool
+    package var isUserEdited: Bool
 
-    init(id: UUID, title: String, content: String, isUserEdited: Bool = false) {
+    package init(id: UUID, title: String, content: String, isUserEdited: Bool = false) {
         self.id = id
         self.title = title
         self.content = content
         self.isUserEdited = isUserEdited
     }
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         title = try container.decode(String.self, forKey: .title)
@@ -33,7 +33,7 @@ struct StoredPromptRecord: Identifiable, Codable, Equatable {
         isUserEdited = try container.decodeIfPresent(Bool.self, forKey: .isUserEdited) ?? false
     }
 
-    static func == (lhs: StoredPromptRecord, rhs: StoredPromptRecord) -> Bool {
+    package static func == (lhs: StoredPromptRecord, rhs: StoredPromptRecord) -> Bool {
         lhs.id == rhs.id &&
             lhs.title == rhs.title &&
             lhs.content == rhs.content
@@ -44,9 +44,17 @@ struct StoredPromptRecord: Identifiable, Codable, Equatable {
 /// Represents the external structure used for importing and exporting prompts,
 /// without relying on our internal UUID.
 /// </summary>
-struct PromptExport: Codable, Equatable {
-    let title: String
-    let content: String
+package struct PromptExport: Codable, Equatable {
+    package let title: String
+    package let content: String
+
+    package init(
+        title: String,
+        content: String
+    ) {
+        self.title = title
+        self.content = content
+    }
 }
 
 /// <summary>
@@ -54,8 +62,8 @@ struct PromptExport: Codable, Equatable {
 /// in the app's Application Support/com.pvncher.repoprompt directory,
 /// using a static dispatch queue for safe, atomic operations.
 /// </summary>
-class PromptStorage {
-    static let shared = PromptStorage()
+package class PromptStorage {
+    package static let shared = PromptStorage()
 
     private let filename = "SavedPrompts.json"
     private let configuredFileURL: URL?
@@ -63,7 +71,7 @@ class PromptStorage {
     /// This serial queue ensures file reads/writes are never interleaved.
     private static let queue = DispatchQueue(label: "com.pvncher.repoprompt.PromptStorageQueue")
 
-    init(fileURL: URL? = nil) {
+    package init(fileURL: URL? = nil) {
         configuredFileURL = fileURL
     }
 
@@ -78,7 +86,7 @@ class PromptStorage {
     /// Returns .success([]) if the file doesn't exist (first run scenario).
     /// Returns .failure(error) if the file exists but can't be read/decoded.
     /// </summary>
-    func loadPrompts() -> Result<[StoredPromptRecord], Error> {
+    package func loadPrompts() -> Result<[StoredPromptRecord], Error> {
         var result: Result<[StoredPromptRecord], Error> = .success([])
 
         // Use a synchronous block so we can return the result directly
@@ -110,7 +118,7 @@ class PromptStorage {
     /// Writes (overwrites) the user's prompts to the JSON file atomically.
     /// This version supports an optional callback that fires after success/failure.
     /// </summary>
-    func savePrompts(
+    package func savePrompts(
         _ prompts: [StoredPromptRecord],
         completion: ((Result<Void, Error>) -> Void)? = nil
     ) {
@@ -125,7 +133,7 @@ class PromptStorage {
         }
     }
 
-    func mutatePrompts<Value>(
+    package func mutatePrompts<Value>(
         _ mutation: (inout [StoredPromptRecord]) -> (value: Value, shouldSave: Bool)
     ) -> Result<(value: Value, prompts: [StoredPromptRecord]), Error> {
         Self.queue.sync {
@@ -154,7 +162,7 @@ class PromptStorage {
     }
 }
 
-extension PromptStorage {
+package extension PromptStorage {
     /// <summary>
     /// Export our internal `StoredPromptRecord` array into an array of `PromptExport` for writing to disk.
     /// </summary>
