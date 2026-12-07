@@ -261,13 +261,14 @@ See `docs/architecture/source-layout.md` for the full ownership map and document
 - The shipped `RepoPrompt` executable target lives under `Sources/RepoPromptExecutable` and must remain a one-file entry shell over the internal `RepoPromptApp` target; do not add implementation code there.
 - Product-flow code goes under `Sources/RepoPrompt/Features/<FeatureName>`.
 - App lifecycle, launch/configuration, command, and composition-root wiring stays under `Sources/RepoPrompt/App` in the `RepoPromptApp` target.
-- Cross-cutting service/platform substrate stays under `Sources/RepoPrompt/Infrastructure/<Area>` in the `RepoPromptApp` target.
+- App-owned cross-cutting service/platform substrate stays under `Sources/RepoPrompt/Infrastructure/<Area>` in the `RepoPromptApp` target.
 - App-wide notification names and root app views/view models belong under `Sources/RepoPrompt/App`.
 - No first-party target uses an Objective-C bridging header. C declarations live in a C target (for example `Sources/RepoPromptC/include`) and Swift files `import` that module explicitly.
-- Reusable UI, diffing, regex, networking, process, security, and utility substrate should use the narrowest `Sources/RepoPrompt/Infrastructure/<Area>` owner.
+- Reusable SwiftUI and AppKit components, typography, tooltips, text and Markdown helpers, and UI services belong under `Sources/RepoPromptDesignSystem` with owner tests in `Tests/RepoPromptDesignSystemTests`. Keep app-coupled UI with its owning feature or under `Sources/RepoPrompt/Infrastructure/UI/<Area>`.
+- App-owned diffing, regex, networking, process, security, and utility substrate should use the narrowest `Sources/RepoPrompt/Infrastructure/<Area>` owner.
 - App-integrated diagnostics belong under `Sources/RepoPrompt/Features/Diagnostics` and need a documented entry point/purpose.
 - App/CLI protocol code shared by both products belongs under `Sources/RepoPromptShared`.
-- Test doubles, fixtures, parser inputs, sample projects, and XCTest-only helpers belong under `Tests/RepoPromptTests`, not `Sources/RepoPrompt`.
+- Test doubles, fixtures, parser inputs, sample projects, and XCTest-only helpers belong under the owning test target, such as `Tests/RepoPromptTests` for app-owned tests.
 - Do not recreate legacy top-level `Views`, `ViewModels`, `Services`, `Models`, `Utils`, or `Shared` buckets.
 - Do not put directories named `Tests`, `TestSupport`, or `Fixtures` under `Sources/RepoPrompt`.
 - Keep `MCPControlMessages.swift` single-sourced in `Sources/RepoPromptShared/MCP`.

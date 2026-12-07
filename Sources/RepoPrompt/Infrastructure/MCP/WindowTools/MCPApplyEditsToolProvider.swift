@@ -1,7 +1,5 @@
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptShared
@@ -72,62 +70,11 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [applyEditsTool()]
-    }
-
-    private func applyEditsTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.applyEdits,
-            freshnessPolicy: .providerManaged,
-            description: """
-            Apply direct file edits. Provide exactly ONE of these three modes:
-
-            **Mode 1: Rewrite** - Replace entire file content
-            `{"path": "file.swift", "rewrite": "new content...", "on_missing": "create"}`
-
-            **Mode 2: Single replacement** - Find and replace text
-            `{"path": "file.swift", "search": "oldCode", "replace": "newCode", "all": true}`
-
-            **Mode 3: Multiple edits** - Apply several replacements
-            `{"path": "file.swift", "edits": [{"search": "old1", "replace": "new1"}, {"search": "old2", "replace": "new2"}]}`
-
-            Note: Modes are mutually exclusive. Providing more than one will result in an error.
-            Existing workspace files use exact, literal-first paths. Reuse the path returned by `read_file`; `<root-alias>//<relative-path>` explicitly selects a root when needed. Approved external read paths are not editable. Missing-file creation accepts contained absolute paths and unqualified relative destinations; explicit `//` paths and resolved display aliases identify existing files only.
-
-            Options: `verbose` (show diff), `on_missing` (for rewrite only: "error" | "create", default: "error")
-            Edits are literal. Use real JSON newlines for multi-line search/replace (not `\\n`). If a match fails, the tool may retry internally with escape decoding.
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "path": .string(description: "File path"),
-                    "operation_id": .string(description: "Optional caller-stable correlation ID echoed in applied mutation replies; this does not provide deduplication or replay safety"),
-                    "rewrite": .string(description: "Replace the entire file content with this string"),
-                    "search": .string(description: "Text to find"),
-                    "replace": .string(description: "Replacement text"),
-                    "all": .boolean(description: "Replace all occurrences (default: false)"),
-                    "edits": .array(
-                        description: "Multiple edits",
-                        items: .object(
-                            properties: [
-                                "search": .string(description: "Text to find"),
-                                "replace": .string(description: "Replacement text"),
-                                "all": .boolean(description: "Replace all occurrences (default: false)")
-                            ],
-                            required: ["search", "replace"]
-                        )
-                    ),
-                    "verbose": .boolean(description: "Include diff preview"),
-                    "on_missing": .string(
-                        description: "Behavior when the file is missing (only for `rewrite`)",
-                        enum: ["error", "create"]
-                    )
-                ],
-                required: ["path"]
-            )
-        ) { [self] _, args in
-            try await Value(executeApplyEdits(args: args))
-        }
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.applyEdits, freshnessPolicy: .providerManaged) { [self] _, args in
+                try await Value(executeApplyEdits(args: args))
+            }
+        ]
     }
 
     static func resolveMutationTargetAfterFreshness(

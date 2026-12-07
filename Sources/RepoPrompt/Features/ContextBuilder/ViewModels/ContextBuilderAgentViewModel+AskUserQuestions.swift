@@ -412,16 +412,12 @@ extension ContextBuilderAgentViewModel {
 
     /// Focus the window and reveal the appropriate question surface when a clarifying question is pending.
     func focusWindowForQuestion(tabID: UUID) async -> Bool {
-        let windowID = mcpServer.windowID
-        guard let windowState = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == windowID }) else {
-            debugLog("focusWindowForQuestion: no window found for windowID=\(windowID)")
+        guard let onRevealPendingQuestion else {
+            debugLog("focusWindowForQuestion: no window reveal handler for windowID=\(mcpServer.windowID)")
             return false
         }
 
-        let didReveal = await windowState.revealPendingInteraction(
-            tabID: tabID,
-            surface: .contextualQuestion
-        )
+        let didReveal = await onRevealPendingQuestion(tabID)
         guard didReveal else { return false }
 
         if let session = sessions[tabID] {

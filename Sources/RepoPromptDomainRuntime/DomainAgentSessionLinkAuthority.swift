@@ -861,8 +861,8 @@ package actor DomainAgentSessionLinkAuthority {
         }
     }
 
-    /// Captured at actual catalog ingress only. Consent expiry can change advertisement without
-    /// changing membership revisions; visit only this exact endpoint's existing link indexes.
+    /// Captured at actual catalog ingress and rechecked for a retained offer. Consent expiry can
+    /// change advertisement without membership revisions; visit only this endpoint's link indexes.
     package func catalogConsentExpiresAt(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Date? {
         let outbound = outboundLinksByEndpoint[endpoint] ?? []
         let inbound = targets[endpoint.sessionID].flatMap { $0.endpoint == endpoint ? $0.inboundLinkIDs : nil } ?? []
@@ -901,6 +901,24 @@ package actor DomainAgentSessionLinkAuthority {
             }
         }
         return nil
+    }
+
+    /// Presentation-only sample of this exact target's stored Manage grants. The existing
+    /// commit fences keep revocation and source consent live across the actor hop.
+    package func inboundManagePresentationProofs(
+        targetEndpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> [DomainAgentSessionLinkCommitAuthorization] {
+        guard !isDraining, !isShutDown,
+              let target = targets[targetEndpoint.sessionID], target.endpoint == targetEndpoint else { return [] }
+        return target.inboundLinkIDs.compactMap { id in
+            guard let grant = links[id]?.grant, grant.target == targetEndpoint,
+                  grant.capabilities.contains(.manage),
+                  case let .success(lease) = authorize(
+                      operation: .monitorRespond, observerEndpoint: grant.observer,
+                      targetSessionID: targetEndpoint.sessionID
+                  ), lease.linkID == grant.id, lease.linkGeneration == grant.generation else { return nil }
+            return commitAuthorization(for: lease)
+        }
     }
 
     package func hasActiveLink(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {

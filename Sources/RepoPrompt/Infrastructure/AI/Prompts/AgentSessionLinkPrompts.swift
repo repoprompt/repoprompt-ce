@@ -258,8 +258,13 @@ enum AgentSessionLinkPrompts {
             return AgentSessionLinkPromptRenderResult(fragment: fragment)
         }
 
-        let offersQuietReply = request.routineQuietCheckIn
-            && AgentSessionLinkPrompts.supportsQuietCheckIn(request.providerContext)
+        let quietReplyGuidance: String? = if request.routineQuietCheckIn, supportsQuietCheckIn(request.providerContext) {
+            request.providerContext == .claudeCode
+                ? "Nothing needed? Call self_noop, then reply briefly."
+                : "Nothing needed? Call self_noop."
+        } else {
+            nil
+        }
         let omitsDuplicateAutonomy = request.membershipKind == .inventory
             && request.laneGuidanceMode == .full
         var fragments: [String] = []
@@ -279,7 +284,7 @@ enum AgentSessionLinkPrompts {
                    maximumBytes: reservationBudget,
                    guidanceMode: request.laneGuidanceMode,
                    includesAutonomyContract: !omitsDuplicateAutonomy,
-                   offersQuietReply: offersQuietReply
+                   quietReplyGuidance: quietReplyGuidance
                )
             {
                 let inventoryBudget = maximumRenderedBytes
@@ -307,7 +312,7 @@ enum AgentSessionLinkPrompts {
             maximumBytes: passiveBudget,
             guidanceMode: request.laneGuidanceMode,
             includesAutonomyContract: !omitsDuplicateAutonomy,
-            offersQuietReply: offersQuietReply
+            quietReplyGuidance: quietReplyGuidance
         ) else {
             return AgentSessionLinkPromptRenderResult(fragment: joined(fragments))
         }
@@ -343,7 +348,7 @@ enum AgentSessionLinkPrompts {
         attentionRequests: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest],
         guidanceMode: LaneGuidanceMode,
         includesAutonomyContract: Bool,
-        offersQuietReply: Bool
+        quietReplyGuidance: String?
     ) -> String {
         let offeredCount = passive.entries.count + passive.attentionRequests.count
         return statusChangeSupplement(
@@ -354,7 +359,7 @@ enum AgentSessionLinkPrompts {
             deferredCount: offeredCount - entries.count - attentionRequests.count,
             guidanceMode: guidanceMode,
             includesAutonomyContract: includesAutonomyContract,
-            offersQuietReply: offersQuietReply
+            quietReplyGuidance: quietReplyGuidance
         )
     }
 
@@ -365,7 +370,7 @@ enum AgentSessionLinkPrompts {
         maximumBytes: Int,
         guidanceMode: LaneGuidanceMode,
         includesAutonomyContract: Bool,
-        offersQuietReply: Bool
+        quietReplyGuidance: String?
     ) -> String? {
         let fragment = { (
             entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
@@ -377,7 +382,7 @@ enum AgentSessionLinkPrompts {
                 attentionRequests: attentionRequests,
                 guidanceMode: guidanceMode,
                 includesAutonomyContract: includesAutonomyContract,
-                offersQuietReply: offersQuietReply
+                quietReplyGuidance: quietReplyGuidance
             )
         }
         if passive.entries.isEmpty, passive.attentionRequests.isEmpty {
@@ -404,7 +409,7 @@ enum AgentSessionLinkPrompts {
         maximumBytes: Int,
         guidanceMode: LaneGuidanceMode,
         includesAutonomyContract: Bool,
-        offersQuietReply: Bool
+        quietReplyGuidance: String?
     ) -> RenderedPassiveSubset? {
         let fragment = { (
             entries: [AgentSessionLinkPassiveStatusNotices.PendingEntry],
@@ -416,7 +421,7 @@ enum AgentSessionLinkPrompts {
                 attentionRequests: attentionRequests,
                 guidanceMode: guidanceMode,
                 includesAutonomyContract: includesAutonomyContract,
-                offersQuietReply: offersQuietReply
+                quietReplyGuidance: quietReplyGuidance
             )
         }
         var renderedAttention: [AgentSessionLinkPassiveStatusNotices.PendingAttentionRequest] = []
@@ -481,7 +486,7 @@ enum AgentSessionLinkPrompts {
         deferredCount: Int,
         guidanceMode: LaneGuidanceMode,
         includesAutonomyContract: Bool,
-        offersQuietReply: Bool
+        quietReplyGuidance: String?
     ) -> String {
         var guidance = laneGuidance(
             mode: guidanceMode,
@@ -499,8 +504,8 @@ enum AgentSessionLinkPrompts {
                 "`deferred` counts pending offered rows not shown here; they remain queued for a later accepted delivery."
             )
         }
-        if offersQuietReply, attentionRequests.isEmpty {
-            guidance.append("Nothing needed? Call self_noop.")
+        if let quietReplyGuidance, attentionRequests.isEmpty {
+            guidance.append(quietReplyGuidance)
         }
         var body = """
         <\(statusChangeEnvelopeTag) revision="\(revision)" \

@@ -88,6 +88,10 @@ struct ContentRootShellView: View {
                 .zIndex(1001)
             }
         }
+        .modifier(AgentRunningSessionTranscriptSheet(
+            store: viewModel.state.agentModeViewModel.ui.runningSessionTranscript,
+            windowID: viewModel.state.windowID
+        ))
         .animation(hudAnimation, value: agentNavigationHUD.isPresented)
         .onReceive(NotificationCenter.default.publisher(for: .showAgentNavigationHUD)) { note in
             guard noteTargetsCurrentWindow(note) else { return }
@@ -179,7 +183,7 @@ struct ContentRootShellView: View {
         if viewModel.rootRoute == .workspaceEntry {
             WorkspaceEntryRootView(
                 workspaceManager: viewModel.workspaceManager,
-                windowState: viewModel.state,
+                windowID: viewModel.state.windowID,
                 tab: $viewModel.workspaceEntryTab,
                 onboardingViewModel: viewModel.onboardingViewModel,
                 onCreateOnboardingViewModelIfNeeded: { viewModel.ensureOnboardingViewModel() },

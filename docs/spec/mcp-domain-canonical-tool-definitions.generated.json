@@ -13,7 +13,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Read/update allowlisted RepoPrompt app-wide preferences. Settings outside the allowlist are not exposed.\n\n**Operations**: `list` (catalog), `get` (read), `set` (write one key), `options` (candidate values for keys with `options_available: true`).\n\n**Selectors**: `get` accepts exactly one of `key`, `keys`, or `group`. `set` and `options` take one `key`. `models.additional_oracle_models` is an ordered string array with at most four entries.\n\n**Groups**: `ui` · `prompt_packaging` · `models` · `context_builder` · `mcp` · `code_maps` · `file_system` · `agent_mode`\n\n**Examples**:\n- `{\"op\":\"list\",\"group\":\"ui\"}`\n- `{\"op\":\"get\",\"keys\":[\"ui.appearance_mode\",\"ui.show_tooltips\"]}`\n- `{\"op\":\"get\",\"group\":\"file_system\"}`\n- `{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":null}`\n- `{\"op\":\"set\",\"key\":\"models.additional_oracle_models\",\"value\":[\"openai/gpt-5.2\",\"anthropic/claude-opus-4-6\"]}`\n- `{\"op\":\"set\",\"key\":\"file_system.global_ignore_defaults\",\"value\":\"**/node_modules/\\n\"}`\n- `{\"op\":\"options\",\"key\":\"models.planning_model\",\"agent\":\"codexExec\"}`\n\nInvalid or out-of-range values are rejected with no partial apply. Model-raw settings accept custom identifiers beyond what `options` returns.",
+      "description" : "Read/update allowlisted RepoPrompt app-wide preferences. Settings outside the allowlist are not exposed.\n\n**Operations**: `list` (catalog), `get` (read), `set` (write one key), `options` (candidate values for keys with `options_available: true`).\n\n**Selectors**: `get` accepts exactly one of `key`, `keys`, or `group`. `set` and `options` take one `key`. `models.additional_oracle_models` is an ordered string array with at most four entries.\n\n**Groups**: `ui` · `prompt_packaging` · `models` · `context_builder` · `mcp` · `code_maps` · `file_system` · `agent_mode` · `notifications`\n\n**Examples**:\n- `{\"op\":\"list\",\"group\":\"ui\"}`\n- `{\"op\":\"get\",\"keys\":[\"ui.appearance_mode\",\"ui.show_tooltips\"]}`\n- `{\"op\":\"get\",\"group\":\"file_system\"}`\n- `{\"op\":\"set\",\"key\":\"models.planning_model\",\"value\":null}`\n- `{\"op\":\"set\",\"key\":\"models.additional_oracle_models\",\"value\":[\"openai/gpt-5.2\",\"anthropic/claude-opus-4-6\"]}`\n- `{\"op\":\"set\",\"key\":\"file_system.global_ignore_defaults\",\"value\":\"**/node_modules/\\n\"}`\n- `{\"op\":\"options\",\"key\":\"models.planning_model\",\"agent\":\"codexExec\"}`\n\nInvalid or out-of-range values are rejected with no partial apply. Model-raw settings accept custom identifiers beyond what `options` returns.",
       "inputSchema" : {
         "properties" : {
           "agent" : {
@@ -34,7 +34,8 @@
               "mcp",
               "code_maps",
               "file_system",
-              "agent_mode"
+              "agent_mode",
+              "notifications"
             ],
             "type" : "string"
           },

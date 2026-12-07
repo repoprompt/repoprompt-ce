@@ -6,6 +6,7 @@ import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+import RepoPromptWorkspaceCore
 import XCTest
 
 final class WorkspaceComposeTabSelectionTests: XCTestCase {

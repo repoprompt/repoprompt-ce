@@ -1284,6 +1284,42 @@ final class AgentSessionLinkToolCatalogPolicyTests: XCTestCase {
         XCTAssertEqual(visible.definitions.map(\.name), [toolName])
     }
 
+    func testScopedSelfNoopAdvertisementSharesCatalogPolicyAndRequiresExactRegistration() async throws {
+        let runtime = try await makeRuntime()
+        let name = MCPWindowToolName.selfNoop
+        let scope = MCPDomainToolRegistrationScope.window(id: 1)
+        let handle = try await runtime.toolRegistry.register(
+            registrationID: MCPDomainToolRegistrationID(), scope: scope, bindings: [binding(toolName: name)]
+        )
+        for (label, enabled, disabled, restricted, additional, support, expected) in [
+            ("allowed", true, Set<String>(), Set<String>(), Set([name]), MCPRouteToolSupport.unrestricted, true),
+            ("global off", false, [], [], [name], .unrestricted, false),
+            ("disabled", true, [name], [], [name], .unrestricted, false),
+            ("restricted", true, [], [name], [name], .unrestricted, false),
+            ("missing grant", true, [], [], [], .unrestricted, false),
+            ("unsupported route", true, [], [], [name], .none, false)
+        ] {
+            let request = MCPDomainCatalogAdvertisementRequest(
+                isGloballyEnabled: enabled, disabledToolNames: disabled,
+                policy: .init(restrictedToolNames: restricted, additionalToolNames: additional, role: .direct, allowsAgentExternalControlTools: false),
+                routeToolSupport: support
+            )
+            let catalog = await runtime.domainHost.advertisedCatalog(request)
+            let scoped = await runtime.domainHost.advertisedTool(named: name, scope: scope, request: request)
+            XCTAssertEqual(scoped, catalog.definitions.first { $0.name == name }, label)
+            XCTAssertEqual(scoped != nil, expected, label)
+            let foreign = await runtime.domainHost.advertisedTool(named: name, scope: .window(id: 2), request: request)
+            XCTAssertNil(foreign, "A canonical definition elsewhere is not an exact route offer: \(label)")
+        }
+        _ = await runtime.toolRegistry.unregister(handle)
+        let request = MCPDomainCatalogAdvertisementRequest(
+            isGloballyEnabled: true, disabledToolNames: [],
+            policy: .init(restrictedToolNames: [], additionalToolNames: [name], role: .direct, allowsAgentExternalControlTools: false)
+        )
+        let removed = await runtime.domainHost.advertisedTool(named: name, scope: scope, request: request)
+        XCTAssertNil(removed)
+    }
+
     func testUngrantedCallerIsDeniedAtCallTimeAndGrantedCallerReachesAdmission() async throws {
         let runtime = try await makeRuntime()
         let ungranted = MCPDomainClientPolicySnapshot(

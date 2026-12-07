@@ -12,199 +12,6 @@ import XCTest
 /// management / auto-approval delegation across a relaunch.
 @MainActor
 final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
-    // MARK: - Fake host
-
-    /// Endpoint host with a full window topology: descriptors, discovery levels, and a restore
-    /// topology reason. The focused bridge tests elsewhere rely on the protocol defaults instead.
-    private final class FakeHost: AgentSessionLinkEndpointHost {
-        var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)?
-        var candidates: [AgentSessionLinkEndpointCandidate] = [] {
-            didSet {
-                byEndpoint = Dictionary(candidates.map { ($0.domainEndpoint, $0) }, uniquingKeysWith: { first, _ in first })
-                bySession = Dictionary(grouping: candidates, by: \.sessionID)
-            }
-        }
-
-        private var byEndpoint: [DomainAgentSessionLinkEndpointIdentity: AgentSessionLinkEndpointCandidate] = [:]
-        private var bySession: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
-        private(set) var projectionCount = 0
-        var beforeUUIDCensus: (() -> Void)?
-        private(set) var boundedCandidateVisits = 0
-        private(set) var fullCandidateVisits = 0
-        private(set) var candidateCallCount = 0
-        var descriptors: [AgentSessionLinkComposeTabDescriptor] = []
-        var discovery: [AgentSessionLinkDiscoveryState] = []
-        var topology: AgentSessionOversightRestoreTopologyState = .completeAllEntriesConsumed
-        private(set) var publishedPresentations: [AgentSessionOversightPersistencePresentation] = []
-        var laneCreatorByEndpoint: [DomainAgentSessionLinkEndpointIdentity: UUID] = [:]
-        private(set) var providerTaskRequests = 0
-
-        func agentSessionLinkLaneProvenance(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
-            laneCreatorByEndpoint[endpoint]
-        }
-
-        private(set) var hydrationRequests: [Set<UUID>] = []
-        var hydrationHandler: ((Set<UUID>) -> Void)?
-
-        func agentSessionLinkRequestRestorationHydration(sessionIDs: Set<UUID>) {
-            hydrationRequests.append(sessionIDs)
-            hydrationHandler?(sessionIDs)
-        }
-
-        func agentSessionLinkCandidate(
-            for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation _: Bool
-        ) -> AgentSessionLinkEndpointCandidate? {
-            let candidate = byEndpoint[endpoint]
-            boundedCandidateVisits += candidate == nil ? 0 : 1
-            return candidate
-        }
-
-        func agentSessionLinkCandidates(
-            forSessionIDs sessionIDs: Set<UUID>, includeLocation _: Bool
-        ) -> [UUID: [AgentSessionLinkEndpointCandidate]] {
-            beforeUUIDCensus?()
-            return Dictionary(uniqueKeysWithValues: sessionIDs.map { id in
-                let matches = bySession[id] ?? []
-                boundedCandidateVisits += matches.count
-                return (id, matches)
-            })
-        }
-
-        func agentSessionLinkCandidates(includeLocation _: Bool) -> [AgentSessionLinkEndpointCandidate] {
-            candidateCallCount += 1
-            fullCandidateVisits += candidates.count
-            return candidates
-        }
-
-        func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor] {
-            descriptors
-        }
-
-        func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState] {
-            discovery
-        }
-
-        func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState {
-            topology
-        }
-
-        func agentSessionLinkPublishPersistencePresentation(
-            _ presentation: AgentSessionOversightPersistencePresentation
-        ) {
-            publishedPresentations.append(presentation)
-        }
-
-        func agentSessionLinkObservationSnapshot(
-            for candidate: AgentSessionLinkEndpointCandidate
-        ) -> DomainAgentSessionObservationSnapshot {
-            DomainAgentSessionObservationSnapshot(
-                sessionID: candidate.sessionID,
-                displayName: candidate.displayName,
-                providerDisplayName: candidate.providerDisplayName,
-                status: .idle,
-                board: .empty,
-                idleForSend: true,
-                pendingInteractionKind: nil,
-                latestVisibleAssistantPreview: nil,
-                visibleRowCount: 0,
-                lastActivityAt: Date(timeIntervalSince1970: 100)
-            )
-        }
-
-        func agentSessionLinkStatusProjection(
-            for _: AgentSessionLinkEndpointCandidate
-        ) -> AgentSessionLinkStatusProjection? {
-            AgentSessionLinkStatusProjection(status: .idle, pendingInteractionKind: nil)
-        }
-
-        func agentSessionLinkInstallObservation(
-            for _: AgentSessionLinkEndpointCandidate,
-            onChange _: @escaping @MainActor () -> Void
-        ) -> AgentSessionLinkObservationToken? {
-            AgentSessionLinkObservationToken {}
-        }
-
-        func agentSessionLinkPublishProjection(
-            _: AgentMonitorPillProps,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {
-            projectionCount += 1
-        }
-
-        func agentSessionLinkPublishPromptInventory(
-            _: AgentSessionLinkPromptInventory,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkPublishPassiveStatusNotices(
-            _: AgentSessionLinkPassiveStatusNotices.Snapshot,
-            to _: DomainAgentSessionLinkEndpointIdentity
-        ) {}
-
-        func agentSessionLinkWithholdPromptInventory(
-            for _: DomainAgentSessionLinkEndpointIdentity
-        ) -> UInt64? {
-            nil
-        }
-
-        func agentSessionLinkReleasePromptInventoryHold(
-            _: UInt64?,
-            for _: DomainAgentSessionLinkEndpointIdentity,
-            publishing _: AgentSessionLinkPromptInventory?
-        ) {}
-
-        func agentSessionLinkTranscriptPage(
-            for _: AgentSessionLinkEndpointCandidate,
-            anchor _: AgentSessionLinkTranscriptAnchor?,
-            direction _: AgentSessionLinkReadDirectionInput,
-            maxItems _: Int,
-            maxOutputBytes _: Int,
-            readerSessionID _: UUID?
-        ) async -> Result<AgentSessionLinkTranscriptPage, AgentSessionLinkReadUnavailableReason> {
-            .failure(.endpointInvalidated)
-        }
-
-        func agentSessionLinkSendLiveness(
-            observer _: DomainAgentSessionLinkEndpointIdentity,
-            target _: DomainAgentSessionLinkEndpointIdentity
-        ) -> AgentSessionLinkSendLiveness {
-            .unavailable
-        }
-
-        func agentSessionLinkPerformSend(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkSendRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            providerTaskRequests += 1
-            return .blocked(.shuttingDown)
-        }
-
-        func agentSessionLinkPerformCompact(
-            to _: AgentSessionLinkEndpointCandidate,
-            request _: AgentSessionLinkCompactRequest,
-            liveness _: @escaping AgentSessionLinkSendLivenessProbe,
-            commitAuthorization _: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-        ) async -> AgentSessionLinkSendTransactionOutcome {
-            .blocked(.endpointInvalidated)
-        }
-    }
-
-    private final class WriteGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var shouldFail = false
-
-        var failsNextWrites: Bool {
-            get { lock.withLock { shouldFail } }
-            set { lock.withLock { shouldFail = newValue } }
-        }
-
-        func check() throws {
-            if failsNextWrites { throw CocoaError(.fileWriteOutOfSpace) }
-        }
-    }
-
     // MARK: - Fixture
 
     private var directory: URL!
@@ -305,9 +112,9 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
     private struct Fixture {
         let bridge: AgentSessionLinkRuntimeBridge
         let authority: DomainAgentSessionLinkAuthority
-        let host: FakeHost
+        let host: TestAgentSessionLinkEndpointHost
         let store: AgentSessionOversightIntentStore
-        let gate: WriteGate
+        let gate: TestOversightWriteGate
     }
 
     private func makeFixture(mode: AgentSessionOversightPersistenceMode = .enabled) -> Fixture {
@@ -321,14 +128,14 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             ),
             now: { Date(timeIntervalSince1970: 1000) }
         )
-        let host = FakeHost()
+        let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
         host.discovery = [
             AgentSessionLinkDiscoveryState(
                 epoch: AgentSessionLinkDiscoveryEpoch(windowID: 1, workspaceID: UUID(), generation: 1),
                 isComplete: true
             )
         ]
-        let gate = WriteGate()
+        let gate = TestOversightWriteGate()
         let store = AgentSessionOversightIntentStore(
             fileURL: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
             backupsDirectoryURL: directory.appendingPathComponent("Backups", isDirectory: true),
@@ -497,7 +304,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             }
         }
         for interrupted in [false, true] {
-            let host = FakeHost()
+            let host = TestAgentSessionLinkEndpointHost(topology: .completeAllEntriesConsumed)
             let observer = makeReadyCandidate(windowID: 1, sessionID: observerSessionID)
             let target = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
             host.candidates = [observer, target]
@@ -615,7 +422,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         let duplicate = makeReadyCandidate(windowID: 3, sessionID: targetSessionID)
         fixture.host.candidates = [observer, target]
         fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
-        fixture.host.beforeUUIDCensus = { fixture.host.candidates = [observer, target, duplicate] }
+        fixture.host.beforeUUIDCensus = { _ in fixture.host.candidates = [observer, target, duplicate] }
         await fixture.bridge.bootstrapIntentStore(fixture.store)
         await fixture.bridge.test_settleLaunchReconciliation()
         let snapshot = await fixture.authority.snapshot()
@@ -1643,7 +1450,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         )
         fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
         fixture.host.candidates = [observer, target]
-        fixture.host.beforeUUIDCensus = {
+        fixture.host.beforeUUIDCensus = { _ in
             fixture.host.candidates = [observer, rehydrating]
         }
 
@@ -1692,7 +1499,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
         fixture.host.candidates = [observer, target]
         // Every establishment observes drift, then the endpoint reports ready again.
-        fixture.host.beforeUUIDCensus = {
+        fixture.host.beforeUUIDCensus = { _ in
             fixture.host.candidates = [observer, rehydrating]
         }
 
@@ -1750,7 +1557,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             fixture.host.descriptors = [descriptor(for: observer), descriptor(for: target)]
             // Classification sees completed payloads; the shared path sees their supersession.
             fixture.host.candidates = [observer, target]
-            fixture.host.beforeUUIDCensus = {
+            fixture.host.beforeUUIDCensus = { _ in
                 fixture.host.candidates = [currentObserver, currentTarget]
             }
 

@@ -1,7 +1,9 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptFoundation
 import RepoPromptInstrumentation
@@ -61,60 +63,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         selectedWorkflow: AgentWorkflowDefinition?,
         housekeeping: RepoPromptWorkflowPrompts.Housekeeping
     ) -> GoalObjectiveCompositionResult {
-        let rawObjective = rawObjective.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let message = goalObjectiveValidationMessage(rawObjective) {
-            return .failure(message)
-        }
-        guard let selectedWorkflow else {
-            return .success(GoalObjectiveComposition(objective: rawObjective))
-        }
-
-        let description = selectedWorkflow.descriptionText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tooltip = selectedWorkflow.tooltipText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        var contextLines = [
-            "User goal:",
-            rawObjective,
-            "",
-            "RepoPrompt workflow context:",
-            "Workflow: \(selectedWorkflow.displayName)"
-        ]
-        if let description, !description.isEmpty {
-            contextLines.append("Description: \(description)")
-        } else if let tooltip, !tooltip.isEmpty {
-            contextLines.append("Description: \(tooltip)")
-        }
-        contextLines.append("Apply this workflow's intent while pursuing the Codex goal. This is goal context, not a separate user turn.")
-        let contextBlock = contextLines.joined(separator: "\n")
-
-        let instructionSourceCandidates = [
-            selectedWorkflow.wrapUserText(
-                rawObjective,
-                housekeeping: housekeeping
-            ),
-            description,
-            tooltip,
-            selectedWorkflow.displayName
-        ]
-        let instructionSource = instructionSourceCandidates
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty }) ?? selectedWorkflow.displayName
-        let instructionsPrefix = "\n\nWorkflow instructions:\n"
-        let fixedCount = contextBlock.count + instructionsPrefix.count
-        guard fixedCount < maxThreadGoalObjectiveCharacters else {
-            return .failure("Goal objective is too long to include the selected workflow context. Shorten the objective or clear the selected workflow before using /goal.")
-        }
-        let budget = maxThreadGoalObjectiveCharacters - fixedCount
-        let instructionExcerpt: String
-        if instructionSource.count <= budget {
-            instructionExcerpt = instructionSource
-        } else {
-            let prefixLength = max(0, budget - 1)
-            let prefix = instructionSource.prefix(prefixLength)
-            instructionExcerpt = "\(prefix)…"
-        }
-        return .success(GoalObjectiveComposition(
-            objective: contextBlock + instructionsPrefix + instructionExcerpt
-        ))
+        CodexGoalSlashPolicy.composeGoalObjective(
+            rawObjective: rawObjective,
+            selectedWorkflow: selectedWorkflow,
+            housekeeping: housekeeping
+        )
     }
 
     typealias CodexTurnFallbackDecision = AgentTabSession.CodexFallbackReason
@@ -143,16 +96,14 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             || session.codexAnonymousActiveTurn?.turnKind == .compact
     }
 
-    struct CodexRecoveryAttemptKey: Hashable {
-        let runID: UUID
-        let runAttemptID: UUID
-    }
-
-    enum CodexStallRecoveryReason: Equatable {
-        case activeReattach
-        case idle
-        case probeFailure
-    }
+    typealias CodexRecoveryAttemptKey = RepoPromptAgentRuntime.CodexRecoveryAttemptKey
+    typealias CodexStallRecoveryReason = RepoPromptAgentRuntime.CodexStallRecoveryReason
+    typealias CodexRecoveryTrigger = RepoPromptAgentRuntime.CodexRecoveryTrigger
+    typealias CodexRecoveryOutcome = RepoPromptAgentRuntime.CodexRecoveryOutcome
+    typealias CodexNativeSessionFallbackReason = RepoPromptAgentRuntime.CodexNativeSessionFallbackReason
+    typealias LiveBashRunningApplyResult = RepoPromptAgentRuntime.CodexLiveBashRunningApplyResult
+    typealias RunningBashProcessScanEntry = RepoPromptAgentRuntime.CodexRunningBashProcessScanEntry
+    typealias RunningBashProcessScan = RepoPromptAgentRuntime.CodexRunningBashProcessScan
 
     struct BufferedCodexTurnCompletion {
         let turnID: String
@@ -273,58 +224,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     var pendingCodexStartsByTabID: [UUID: PendingCodexStart] = [:]
     var codexStartupClaimsByTabID: [UUID: (sessionID: ObjectIdentifier, token: UUID)] = [:]
 
-    enum CodexRecoveryTrigger: Equatable {
-        case unexpectedStreamEnd
-        case stallWatchdog
-
-        var reconnectSource: String {
-            switch self {
-            case .unexpectedStreamEnd:
-                "unexpected-stream-end-recovery"
-            case .stallWatchdog:
-                "stall-watchdog-recovery"
-            }
-        }
-    }
-
-    enum CodexRecoveryOutcome {
-        case recovered
-        case skipped
-        case unrecoverable(String?)
-    }
-
-    /// Raw values are persisted in `AgentTranscriptRecoveryDiagnostic.reason`; a case
-    /// rename would change stored tokens, so treat case names as a stable wire contract.
-    enum CodexNativeSessionFallbackReason: String {
-        case missingRollout
-    }
-
-    enum LiveBashRunningApplyResult {
-        case noChange
-        case liveStateOnly
-        case materializedTranscript
-
-        var didChange: Bool {
-            switch self {
-            case .noChange:
-                false
-            case .liveStateOnly, .materializedTranscript:
-                true
-            }
-        }
-
-        mutating func merge(_ other: LiveBashRunningApplyResult) {
-            switch (self, other) {
-            case (.materializedTranscript, _), (_, .materializedTranscript):
-                self = .materializedTranscript
-            case (.liveStateOnly, _), (_, .liveStateOnly):
-                self = .liveStateOnly
-            case (.noChange, .noChange):
-                self = .noChange
-            }
-        }
-    }
-
     struct CodexNativeSessionStartResult {
         let sessionRef: CodexNativeSessionController.SessionRef?
         let fallbackReason: CodexNativeSessionFallbackReason?
@@ -349,16 +248,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         let explicitThreadID: String?
         let source: String
         let controller: any CodexSessionControlling
-    }
-
-    struct RunningBashProcessScanEntry {
-        let index: Int
-        let processID: String
-    }
-
-    struct RunningBashProcessScan {
-        let entries: [RunningBashProcessScanEntry]
-        let processIDs: Set<String>
     }
 
     let preferenceDefaults: UserDefaults
@@ -427,20 +316,22 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         self.activeToolQuery = activeToolQuery
         self.activeAgentRunWaitQuery = activeAgentRunWaitQuery
         self.activeAgentRunWaitDrain = activeAgentRunWaitDrain
-        codexLeaseRoutingTimeoutMs = max(500, leaseRoutingTimeoutMs)
-        codexIdleShutdownDelayNanos = max(1_000_000, idleShutdownDelayNanos)
-        codexStallWatchdogPollIntervalNanos = max(10_000_000, stallWatchdogPollIntervalNanos)
-        let normalizedProbeThreshold = max(0, stallWatchdogProbeThreshold)
-        let normalizedRecoveryThreshold = max(0, stallWatchdogRecoveryThreshold)
-        if normalizedProbeThreshold == 0 || normalizedRecoveryThreshold == 0 {
-            codexStallWatchdogProbeThreshold = 0
-            codexStallWatchdogRecoveryThreshold = 0
-        } else {
-            codexStallWatchdogProbeThreshold = normalizedProbeThreshold
-            codexStallWatchdogRecoveryThreshold = max(normalizedProbeThreshold, normalizedRecoveryThreshold)
-        }
-        codexTransportClosedRecoveryGraceInterval = max(0.1, transportClosedRecoveryGraceInterval)
-        codexRecoveryProbeTimeout = max(0.1, recoveryProbeTimeout)
+        let watchdogConfiguration = CodexWatchdogConfiguration(
+            leaseRoutingTimeoutMs: leaseRoutingTimeoutMs,
+            idleShutdownDelayNanos: idleShutdownDelayNanos,
+            stallWatchdogPollIntervalNanos: stallWatchdogPollIntervalNanos,
+            stallWatchdogProbeThreshold: stallWatchdogProbeThreshold,
+            stallWatchdogRecoveryThreshold: stallWatchdogRecoveryThreshold,
+            transportClosedRecoveryGraceInterval: transportClosedRecoveryGraceInterval,
+            recoveryProbeTimeout: recoveryProbeTimeout
+        )
+        codexLeaseRoutingTimeoutMs = watchdogConfiguration.leaseRoutingTimeoutMs
+        codexIdleShutdownDelayNanos = watchdogConfiguration.idleShutdownDelayNanos
+        codexStallWatchdogPollIntervalNanos = watchdogConfiguration.stallWatchdogPollIntervalNanos
+        codexStallWatchdogProbeThreshold = watchdogConfiguration.stallWatchdogProbeThreshold
+        codexStallWatchdogRecoveryThreshold = watchdogConfiguration.stallWatchdogRecoveryThreshold
+        codexTransportClosedRecoveryGraceInterval = watchdogConfiguration.transportClosedRecoveryGraceInterval
+        codexRecoveryProbeTimeout = watchdogConfiguration.recoveryProbeTimeout
         self.preferenceDefaults = preferenceDefaults
         self.catalogDiagnosticsSink = catalogDiagnosticsSink
         self.perfRecorder = perfRecorder

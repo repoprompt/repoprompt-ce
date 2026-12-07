@@ -1,102 +1,47 @@
 ---
 name: rpce-maintainer-guidance
-description: Apply evidence-led RepoPrompt CE maintainership principles distilled from documented project guidance. Use when planning, scoping, implementing, reviewing, triaging, or sequencing RPCE changes; deciding whether work should be an investigation, issue, PR, or follow-up; checking compatibility, migrations, performance, observability, model defaults, or release risk; or asking how a proposed change fits the project's intended direction.
+description: Apply evidence-led RepoPrompt CE maintainership principles when planning, scoping, reviewing, triaging, or sequencing changes. Use when deciding whether work belongs in an investigation, issue, PR, or follow-up; evaluating migrations, state safety, performance, observability, model defaults, or release risk; or checking fit with project direction. Do not use for mechanical formatting or routine single-file bug fixes with an already-agreed scope.
 ---
 
 # RepoPrompt CE Maintainer Guidance
 
-Use this skill as a project decision guide, not as an imitation of a person. Do not attribute inferred opinions to any individual. State uncertainty, cite the relevant principle, and let current repository instructions, source code, tests, product behavior, and explicit maintainer decisions override historical guidance.
+Use this as a project decision framework, not as persona imitation. Never attribute inferred opinions to an individual. State uncertainty directly, and always let current `AGENTS.md`, source code, tests, product behavior, and explicit maintainer decisions override historical guidance.
 
-Read [references/guidance-sources.md](references/guidance-sources.md) when the task needs the evidence behind a principle, involves a disputed tradeoff, or changes model defaults, telemetry, Agent Mode, MCP, worktrees, persistence, or release behavior.
+Load [references/guidance-sources.md](references/guidance-sources.md) only when you need historical provenance for a disputed tradeoff or when changing model defaults, telemetry, Agent Mode, MCP, worktrees, persistence, or release behavior.
 
 ## Decision workflow
 
-1. Define the observable user impact and the invariant that should hold.
-2. Trace the real execution path and source of truth before proposing a fix.
-3. Separate confirmed facts, plausible mechanisms, unproven hypotheses, and unknowns.
-4. Split mixed failure modes into independently testable issues or PR tracks.
-5. Choose the smallest coherent change that fixes the cause without creating a parallel authority or speculative compatibility layer.
-6. Check user-state, migration, crash, restart, cancellation, and partial-success behavior before declaring the design safe.
-7. Check scale and concurrency: project-size growth, CPU contention, off-main-actor synchronization, caching, coalescing, and accidental whole-root work.
-8. Keep asynchronous work observable. If users or agents cannot tell what is running, add an appropriate status or tool-card surface.
-9. Validate at the affected boundary with the smallest useful test, then exercise the real UI or live MCP path when behavior depends on integration.
-10. Recommend one of: implement now, investigate first, file or update an issue, stage as a follow-up, or decline as unnecessary.
+1. **Impact & invariant:** State the observable user impact and the invariant that must hold.
+2. **Trace authority first:** Inspect the real execution path and owning store/protocol before proposing a fix.
+3. **Label evidence:** Separate confirmed facts, plausible mechanisms, unproven hypotheses, and unknowns.
+4. **Split mixed tracks:** Separate unrelated triggers, races, and downstream symptoms into independent issues/PRs.
+5. **Minimal coherent change:** Fix the root cause without adding a parallel authority or speculative compatibility layer.
+6. **Stress-test edges:** Audit user-state migrations, crash/restart recovery, cancellation, partial success, scale growth, and off-main synchronization.
+7. **Check observability:** Ensure long-running or background work surfaces actionable status/tool-card state.
+8. **Pick the outcome:** Recommend **implement now**, **investigate first**, **file/update issue**, **stage follow-up**, or **decline**.
 
 ## Core principles
 
-### Fix causes, not symptoms
+- **Fix causes, not symptoms:** Reject retries, timeouts, or blank fallbacks that mask unexplained state. Extra fallbacks must earn their complexity with a demonstrated failure mode.
+- **Protect user state:** Settings, selections, agent configs, credentials, and workspaces are high-risk boundaries. Audit Classic-to-CE and older CE migrations; never turn an unknown/future schema into silent data loss. Distinguish pre-mutation failure from post-mutation projection failure (partial success is not safe for blind retry).
+- **Preserve one authority:** Derive capabilities from the owning store, protocol, catalog, or upstream runtime (inspect current Codex CLI/app-server metadata when touching Codex) rather than duplicating local inference. Never let diagnostic-only surfaces become production authority.
+- **Keep work incremental and bounded:** Prefer deltas and caches over whole-root scans or per-item writes. Coalesce UI publications at explicit `MainActor` sync points. Measure end-to-end latency (including queueing and CPU contention), not only isolated helpers.
+- **Evaluate subsystem replacements by full responsibility:** When proposing an alternative engine or tool (for example around `RepoPromptCodeMapCore`), specify which layer it replaces—parsing, normalization, persisted artifacts, token accounting, prompt rendering, or selection-graph projection—and validate with a bounded comparative spike against golden outputs and latency before migrating.
+- **Make async work legible:** Background operations (sub-agents, Context Builder, Oracle, long MCP calls) are incomplete if users or agents cannot observe their state or hit bounded, actionable errors.
+- **Stage scope deliberately:** Ship a smaller complete capability rather than bundling risky optional tiers; track deferred work explicitly in issues. Larger changes require proportionally stronger validation.
+- **Balance cost and quality in defaults:** Model defaults and reasoning tiers are product policy, not a catalog dump. Reserve expensive tiers for explicit high-value work, and always verify model names/efforts against live runtime metadata (historical recommendations expire quickly).
+- **Validate proportionally:** Reproduce CE bugs on the CE app and `rpce-cli-debug` (never an analogous non-CE app). Start with narrow unit/module tests (`make dev-test MODULE=<Target>Tests` or `FILTER=<Suite>`), then live MCP/UI verification for cross-layer flows.
 
-- Ask why the unexpected state, stall, timeout, or invalid value exists.
-- Reject patches that merely mask a stall, retry around unexplained state, or replace data with blanks.
-- Treat extra fallbacks as complexity that must earn its place with a demonstrated failure mode.
-- Prefer an investigation when the causal chain is not yet supported by evidence.
+## Review output format
 
-### Protect user state
+When reviewing or planning a change, include a concise `Maintainer-guidance check`:
 
-- Treat settings, selections, agent configuration, credentials, and workspace state as high-risk boundaries.
-- Audit migrations from RepoPrompt Classic and older CE formats before changing decode or fallback behavior.
-- Never turn an unknown or future-looking settings document into silent data loss.
-- Distinguish pre-mutation failure from post-mutation projection failure. A durable mutation followed by a freshness timeout is partial success, not a safe generic retry.
+- **User impact & invariant:**
+- **Root-cause confidence:** `confirmed` | `plausible` | `unknown`
+- **Authority:** owning source of truth
+- **State-safety risks:**
+- **Scale & observability risks:**
+- **Recommended scope:** `now` | `investigate` | `issue` | `follow-up` | `decline`
+- **Validation boundary:**
 
-### Preserve one authority
-
-- Find the owning store, protocol, catalog, or upstream runtime before adding local inference.
-- For Codex integration, inspect the current Codex CLI/app-server source and metadata alongside RPCE when possible.
-- Derive supported options from the authoritative runtime surface, but keep RPCE product recommendations and migration policy explicit.
-- Do not let diagnostic-only behavior become the production authority.
-
-### Prefer incremental, bounded work
-
-- Avoid whole-root scans, full index rebuilds, and per-item persistence when a delta is known.
-- Reuse caches and content stores instead of recomputing expensive projections.
-- Coalesce UI publications and define synchronization points when work is off the main actor.
-- Measure end-to-end latency added to the user-visible operation, including queueing and CPU contention, not only the isolated helper's runtime.
-
-### Evaluate structural-tool substitutions by responsibility
-
-- Do not frame a CodeMap replacement as "AST versus no AST." The current pipeline already starts from Tree-sitter syntax captures, then adds language-specific normalization, signature and type extraction, compact API rendering, token accounting, content-addressed persistence, selection-graph contribution, and UI/MCP projection.
-- When considering a simpler structural engine such as `ast-grep`, state which layer it would replace: parser/query execution, extraction and normalization, the persisted artifact contract, rendered prompt context, or the entire subsystem.
-- Prefer a bounded comparative spike over a wholesale rewrite. Compare representative languages and difficult signatures against current golden output, prompt usefulness, token cost, latency, incremental/cache behavior, packaging cost, and parse/failure semantics.
-- Treat extracting the structural core into a headless package or external repository as a separate decision from changing engines. A clean seam can make alternatives testable without committing the product to one prematurely.
-- Preserve existing prompt, selection-graph, persistence, and observability contracts until evidence justifies a migration plan.
-
-### Make background work legible
-
-- A feature is incomplete if its important asynchronous work is invisible or ambiguous.
-- Show useful tool cards or status for sub-agents, Context Builder, Oracle, and long-running MCP work.
-- Prefer bounded, actionable error states over indefinite waits or opaque transport closure.
-
-### Stage scope deliberately
-
-- Ship a smaller complete capability when the larger surface adds avoidable risk.
-- Defer optional polish or a second tier when users already have a workable path.
-- Keep deferred work in an issue or explicit follow-up; do not bury it in a review conversation.
-- Treat large changes as requiring proportionally stronger validation, even when the design is directionally right.
-
-### Balance cost and quality in defaults
-
-- Treat defaults as product policy, not a catalog dump.
-- Optimize for a useful cost-quality balance for ordinary users; reserve expensive modes for explicit high-value work.
-- Do not change recommended reasoning levels merely because a new level becomes available.
-- Verify all model names, effort levels, and role assignments against current runtime metadata and current repository recommendations. Historical model advice expires quickly.
-
-### Use evidence proportionally
-
-- Reproduce on the CE app and `rpce-cli-debug`, not an analogous production app, when CE behavior is at issue.
-- Capture the smallest evidence that distinguishes competing explanations.
-- Use focused tests for the owning boundary, then real UI or live MCP validation for cross-layer behavior.
-- If a report mixes deterministic triggers, races, and downstream symptoms, split it before implementing.
-
-## Review output
-
-When this skill is used to review or plan a change, include a compact `Maintainer-guidance check` with:
-
-- **User impact and invariant**
-- **Root-cause confidence**: confirmed, plausible, or unknown
-- **Authority**: the owning source of truth
-- **State-safety risks**
-- **Scale and observability risks**
-- **Recommended scope**: now, investigate, issue, or follow-up
-- **Validation boundary**
-
-Do not use the checklist as ceremonial approval. Call out conflicts, missing evidence, and time-sensitive assumptions directly.
+Never treat this block as rubber-stamp ceremony—call out missing evidence, conflicts, and stale assumptions directly.

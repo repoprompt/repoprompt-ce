@@ -1,15 +1,10 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
 
-struct AgentPersistentBindingTransitionToken: Equatable {
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier
-    let binding: AgentPersistentSessionBindingIdentity?
-    let transitionGeneration: UInt64
-    let sourceItemsRevision: Int
-
+extension AgentPersistentBindingTransitionToken {
     @MainActor
     func matches(_ session: AgentTabSession) -> Bool {
         session.tabID == tabID && ObjectIdentifier(session) == sessionIdentity

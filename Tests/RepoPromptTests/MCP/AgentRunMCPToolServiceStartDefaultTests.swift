@@ -71,7 +71,7 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
         defaults.removePersistentDomain(forName: suiteName)
         let secureStore = AgentPermissionSecureStore(
-            secureStrings: AgentRunFailingSecurePlainStringStore(),
+            secureStrings: FakeSecurePlainStringStore.failing(),
             notificationCenter: NotificationCenter()
         )
         let service = makeBindingService(defaults: defaults, secureStore: secureStore)
@@ -180,22 +180,6 @@ final class AgentRunMCPToolServiceStartDefaultTests: XCTestCase {
                 }
             )
         )
-    }
-}
-
-private final class AgentRunFailingSecurePlainStringStore: SecurePlainStringStoring {
-    let persistsValuesAcrossLaunches = true
-
-    func getPlainValue(for account: SecureStorageAccount, accessMode: KeychainAccessMode) throws -> String? {
-        throw KeychainService.KeychainError.interactionNotAllowed
-    }
-
-    func savePlainValue(_ value: String, for account: SecureStorageAccount, accessMode: KeychainAccessMode) throws {
-        throw KeychainService.KeychainError.interactionNotAllowed
-    }
-
-    func deletePlainValue(for account: SecureStorageAccount, accessMode: KeychainAccessMode) throws {
-        throw KeychainService.KeychainError.interactionNotAllowed
     }
 }
 

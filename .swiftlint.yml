@@ -5,12 +5,20 @@
 included:
   - Package.swift
   - Sources/RepoPrompt
+  - Sources/RepoPromptDesignSystem
+  - Tests/RepoPromptDesignSystemTests
+  - Sources/RepoPromptSettingsUI
+  - Tests/RepoPromptSettingsUITests
   - Sources/RepoPromptExecutable
   - Sources/RepoPromptMCP
   - Sources/RepoPromptMCPCore
   - Sources/RepoPromptMCPServer
   - Tests/RepoPromptMCPServerTests
+  - Sources/RepoPromptMCPToolOutput
+  - Tests/RepoPromptMCPToolOutputTests
   - Sources/RepoPromptShared
+  - Sources/RepoPromptCodeMapCore/Public
+  - Sources/RepoPromptRegexCore/Public
   - Sources/RepoPromptFileSystem
   - Sources/RepoPromptVCS
   - Sources/RepoPromptPersistence
@@ -27,6 +35,7 @@ included:
   - Tests/RepoPromptPersistenceTests
   - Tests/RepoPromptSettingsCoreTests
   - Tests/RepoPromptProviderQuotaTests
+  - Tests/RepoPromptSentryTests
   - Tests/RepoPromptAIContractsTests
   - Tests/RepoPromptACPProvidersTests
   - Tests/RepoPromptAgentProviderContractsTests
@@ -34,6 +43,8 @@ included:
   - Tests/RepoPromptHTTPProvidersTests
   - Tests/RepoPromptCodexProviderTests
   - Tests/RepoPromptTests
+  - Tests/RepoPromptCodeMapPublicAPITests
+  - Tests/RepoPromptRegexPublicAPITests
   - Tests/RepoPromptMCPCoreTests
   - Tests/RepoPromptTestSupport
   - Packages/RepoPromptAgentProviders/Package.swift
@@ -107,6 +118,8 @@ custom_rules:
     name: "SwiftUI .help Modifier"
     included:
       - 'Sources/RepoPrompt/.*\.swift$'
+      - 'Sources/RepoPromptDesignSystem/.*\.swift$'
+      - 'Sources/RepoPromptSettingsUI/.*\.swift$'
     regex: '\.help\s*\('
     match_kinds:
       - identifier

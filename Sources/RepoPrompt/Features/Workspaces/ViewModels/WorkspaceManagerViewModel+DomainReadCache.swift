@@ -206,7 +206,7 @@ extension WorkspaceManagerViewModel {
         let key = WorkspaceTabSelectionKey(workspaceID: identity.workspaceID, tabID: identity.tabID)
         latestMCPSelectionRevisionByWorkspaceTab[key] = revision
 
-        let peerHostIDs = Set(WindowStatesManager.shared.allWindows.compactMap { window -> UUID? in
+        let peerHostIDs = Set((resolvedWindowRegistry?.workspaceWindowHosts ?? []).compactMap { window -> UUID? in
             guard !window.isClosing else { return nil }
             let peer = window.workspaceManager
             guard peer !== self,
@@ -229,7 +229,7 @@ extension WorkspaceManagerViewModel {
 
     func canCommitMCPSelectionPeerMutation(_ fence: MCPSelectionPeerMutationFence) -> Bool {
         guard fence.hostID == mcpSelectionPropagationHostID else { return false }
-        return WindowStatesManager.shared.allWindows.contains { window in
+        return (resolvedWindowRegistry?.workspaceWindowHosts ?? []).contains { window in
             !window.isClosing && window.workspaceManager === self
         }
     }

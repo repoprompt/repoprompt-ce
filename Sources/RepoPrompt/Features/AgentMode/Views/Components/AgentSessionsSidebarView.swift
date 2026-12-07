@@ -1,6 +1,8 @@
 import Combine
+import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptVCS
 import SwiftUI
 
 // MARK: - Sessions Sidebar
@@ -34,7 +36,7 @@ enum AgentSidebarCreatorNavigation {
                     }
             }
         guard let route = uniqueRoute(for: creatorSessionID, candidates: candidates) else { return }
-        _ = await AppDeepLinkRouter.shared.route(agentSession: route)
+        _ = await AppDeepLinkRouter.shared.route(agentSession: route, canReadRunningTranscript: true)
     }
 }
 
@@ -1466,6 +1468,11 @@ struct ArchivedSessionsList: View {
                             guard let workspaceID,
                                   agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
                             else { return }
+                            if let workspace = agentModeVM.workspaceManager?.activeWorkspace, workspace.id == workspaceID,
+                               agentModeVM.presentRunningSessionTranscript(
+                                   tabID: stashed.tab.id, expectedSessionID: stashedSessionID, in: workspace
+                               )
+                            { return }
                             await promptManager.unstashTab(stashed.id)
                         }
                     },

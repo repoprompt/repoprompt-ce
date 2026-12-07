@@ -134,10 +134,15 @@ final class OverseerAuthorizationEngine {
     /// full-access elevation never outlives the setting at any later link fence.
     let linkCapabilityElevation = DomainAgentSessionLinkCapabilityElevation()
 
+    /// Presentation reads do not reconcile capability elevation or mutate scope state.
+    func waivesReadOnly(_ gate: OverseerAuthorizationGate) -> Bool {
+        gate.classification == .permission && isFullAccess
+    }
+
     /// Whether full access waives `gate`. Integrity gates are never waived.
     func waives(_ gate: OverseerAuthorizationGate) -> Bool {
         guard gate.classification == .permission else { return false }
-        guard isFullAccess else {
+        guard waivesReadOnly(gate) else {
             linkCapabilityElevation.revokeAll()
             return false
         }

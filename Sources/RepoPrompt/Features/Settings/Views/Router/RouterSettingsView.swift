@@ -1,4 +1,6 @@
 import AppKit
+import RepoPromptDesignSystem
+import RepoPromptSettingsUI
 import SwiftUI
 
 struct RouterSettingsView: View {

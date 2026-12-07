@@ -415,7 +415,9 @@ extension WindowState {
     }
 
     @MainActor
-    func routeToAgentSession(_ route: AgentSessionDeepLinkRoute, validatedWorkspace: WorkspaceModel) async -> AgentSessionRouteResult {
+    func routeToAgentSession(
+        _ route: AgentSessionDeepLinkRoute, validatedWorkspace: WorkspaceModel, canReadRunningTranscript: Bool = false
+    ) async -> AgentSessionRouteResult {
         let departure = workspaceManager.activeWorkspaceID
         func canNavigate() -> Bool {
             !Task.isCancelled && !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
@@ -426,6 +428,13 @@ extension WindowState {
         guard let workspace, workspace.id == route.workspaceID,
               !workspace.composeTabsDecodeWasLossy else { return .workspaceUnavailable }
         guard AppDeepLinkRouter.containsAgentDeepLinkTab(route.tabID, in: workspace) else { return .tabUnavailable }
+
+        if canReadRunningTranscript, route.interactionID == nil,
+           agentModeViewModel.presentRunningSessionTranscript(tabID: route.tabID, expectedSessionID: route.sessionID, in: workspace)
+        {
+            focusWindowIfPossible()
+            return .routed
+        }
 
         focusWindowIfPossible()
         guard canNavigate(), workspaceManager.activeWorkspaceID == departure else { return .workspaceUnavailable }

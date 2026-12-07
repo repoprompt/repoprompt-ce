@@ -147,6 +147,21 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertFalse(published)
     }
 
+    func testElevatedObserveLinkDoesNotSuppressQuestionPresentation() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let target = makeEndpoint()
+        let elevation = DomainAgentSessionLinkCapabilityElevation()
+        await authority.installCapabilityElevation(elevation)
+        elevation.elevate(observer: observer.sessionID)
+        _ = try await activateLink(authority, observer: observer, target: target, capabilities: [.poll])
+        _ = try await authority.authorize(
+            operation: .monitorRespond, observerEndpoint: observer, targetSessionID: target.sessionID
+        ).get()
+        let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertTrue(proofs.isEmpty)
+    }
+
     func testCommitAuthorizationIsInvalidatedByRuntimeShutdown() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
@@ -1850,6 +1865,33 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
             observerEndpoint: observer, cursors: [state.waitCursor]
         )
         XCTAssertEqual(revoked.failureError, .cursorExpired)
+    }
+
+    func testInboundManagePresentationProofExpiresBeforeLinkCleanup() async throws {
+        let clock = LinkTestClock(Date(timeIntervalSince1970: 1000))
+        let authority = makeAuthority(now: { clock.now })
+        let observer = makeEndpoint()
+        let target = makeEndpoint(windowID: 2)
+        var scopes = DomainDelegationScopeAuthority()
+        let scope = try scopes.grant(.init(
+            granteeSessionID: observer.sessionID, kind: .session(targetSessionID: target.sessionID),
+            capabilities: [.observe, .control, .restructure], guardrails: .init(expiresAt: Date(timeIntervalSince1970: 1100))
+        ), scopeID: UUID(), now: clock.now).get()
+        let consent = DomainDelegationScopeLinkConsent()
+        consent.replace([scope.grant])
+        let installed = await authority.installScopeConsent(consent)
+        XCTAssertTrue(installed)
+        try await activateLink(authority, observer: observer, target: target, sourceScopeID: scope.id)
+        let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertEqual(proofs.count, 1)
+        let proof = try XCTUnwrap(proofs.first)
+        XCTAssertTrue(try proof.withAuthorization { true })
+        clock.now = Date(timeIntervalSince1970: 1200)
+        XCTAssertThrowsError(try proof.withAuthorization { XCTFail("Expired consent must not suppress reveal") })
+        let expired = await authority.inboundManagePresentationProofs(targetEndpoint: target)
+        XCTAssertTrue(expired.isEmpty)
+        let activeCount = await authority.snapshot().activeLinkCount
+        XCTAssertEqual(activeCount, 1, "Presentation does not clean up expired links")
     }
 
     func testWaitCursorResolutionLosesScopeConsentBeforeLinkCleanup() async throws {

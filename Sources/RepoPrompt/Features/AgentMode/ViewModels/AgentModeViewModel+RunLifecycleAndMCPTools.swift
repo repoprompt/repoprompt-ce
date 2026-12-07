@@ -802,19 +802,22 @@ extension AgentModeViewModel {
 
     func askUserInteraction(
         target: AgentSessionLifecycleAuthority.MutationTarget,
-        interaction: AgentAskUserInteraction
+        interaction: AgentAskUserInteraction,
+        preparePresentation: (@MainActor (AgentSessionRuntimeStore.Command) async throws -> Void)? = nil
     ) async throws -> AgentAskUserResponse {
         try await askUser(
             tabID: target.tabID,
             interaction: interaction,
-            lifecycleTarget: target
+            lifecycleTarget: target,
+            preparePresentation: preparePresentation
         )
     }
 
     func askUser(
         tabID: UUID,
         interaction: AgentAskUserInteraction,
-        lifecycleTarget: AgentSessionLifecycleAuthority.MutationTarget? = nil
+        lifecycleTarget: AgentSessionLifecycleAuthority.MutationTarget? = nil,
+        preparePresentation: (@MainActor (AgentSessionRuntimeStore.Command) async throws -> Void)? = nil
     ) async throws -> AgentAskUserResponse {
         try Task.checkCancellation()
         let original = session(for: tabID)
@@ -840,6 +843,14 @@ extension AgentModeViewModel {
         }
         guard case let .success(command) = writer.admitCommand() else {
             throw MCPError.invalidParams("The Agent session changed while preparing its question.")
+        }
+        if let preparePresentation {
+            // Sample management after hydration. The reveal can suspend while switching tabs.
+            try await preparePresentation(command)
+            try Task.checkCancellation()
+            if let lifecycleTarget {
+                _ = try requireCurrentAgentSessionLifecycleTarget(lifecycleTarget, intent: .askUser)
+            }
         }
         return try await interactionRuntime.askUser(command: command, interaction: interaction)
     }

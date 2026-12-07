@@ -1,5 +1,4 @@
 import Foundation
-import JSONSchema
 import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
@@ -102,99 +101,11 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     func buildTools() -> [Tool] {
-        [manageWorktreeTool()]
-    }
-
-    private func manageWorktreeTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.manageWorktree,
-            freshnessPolicy: .providerManaged,
-            description: """
-            \(MCPWorktreeCreationCopy.manageWorktreeSummary)
-
-            \(MCPWorktreeCreationCopy.manageWorktreeUsage)
-
-            **Management ops**: list | show | create | bind | select | unbind
-            **Merge ops**: preview | apply | status | continue | abort
-
-            **Selectors**:
-            - `repo_root`: Optional loaded root path/name, git-style specifier such as `@main`, or merge source-binding disambiguator.
-            - `worktree`: Worktree selector (`@current`, `@main`, `@branch:<name>`, name, branch, path, or `@id:<worktree_id>`).
-            - `worktree_id`: Durable worktree ID alternative to `worktree`.
-            - `target`: Merge preview target selector; defaults to `@main`.
-            - `target_worktree_id`: Durable merge target ID alternative to `target`.\(MCPDefaultRepositoryElectionCopy.manageWorktreeSection)
-
-            **Session binding and merge source**:
-            - `bind` and `select` persist a binding for one Agent session. Destination changes require an idle provider with no queued work or pending interactions; they restart/handoff the runtime, never reroute an active turn.
-            - A session may switch its own worktree from its running turn (`create` with `bind=true`, `bind`, `select`, or `unbind` targeting itself). The reply carries `pending_application`: the current turn keeps its existing location, the switch applies when the turn completes, and the session then continues automatically in the new location. End the turn after requesting it. Only one switch is allowed per turn: while it is pending, further self-targeted `bind`/`select`/`unbind`/`create bind=true` calls in the same turn are rejected and the pending switch is kept; request further changes in the continuation turn. Stop, failure, or queued input cancels it.
-            - If settlement is indeterminate, inspect the current binding and session transcript before retrying; recovery details may be recorded in the transcript rather than the tool error.
-            - Selecting the logical checkout itself (normally `@main`) removes only its binding and preserves secondary-root bindings; omit visual arguments for this unbind. Other folders already loaded with workspace ownership must be removed before session binding.
-            - Merge ops use the Agent session's bound source worktree; `repo_root` disambiguates when multiple bindings exist.
-            - `session_id` is optional only when MCP routing resolves an active Agent session; otherwise provide it explicitly.
-            - `create` can also bind with `bind=true`; `unbind` removes the selected root binding, or all bindings with `all=true`.
-            - App-managed creation automatically attempts APFS CoW cloning for a clean, same-tree tracked checkout. `clone_tracked_checkout=false` opts out when checkout speed matters more than disk space.
-            - `copy_worktree_include_untracked_files=true` also admits non-ignored untracked matches from `.worktreeinclude`. Ignored matches remain enabled by default.
-
-            **Merge safety**:
-            - `preview` is non-mutating and publishes bounded artifacts by default.
-            - `apply` requires `operation_id`; plain MCP callers must pass `confirm_preview=true`.
-            - Routed Agent Mode apply calls without confirmation request user approval before mutation.
-            - `continue` and `abort` require `confirm=true` outside routed UI flows.
-
-            **Visual identity**:
-            - `label`, `color`, `icon_name`, and `marker_style` are serialized with worktree identity on create/bind.
-            - `color` must be `#RRGGBB`; `marker_style` is `dot`, `ring`, or `capsule`.
-
-            **Output**:
-            - Management op JSON includes repository/worktree IDs, visual identity, bindings, previous_binding on replacement, and graph placeholders.
-            \(MCPWorktreeListPagination.outputDescriptionLine)
-            - Merge op JSON keeps merge details under the nested `merge` block.
-            - Formatted output is compact and stable for humans.
-            """,
-            annotations: .repoPromptLocalDestructive,
-            inputSchema: .object(
-                properties: [
-                    "op": .string(description: "Operation", enum: ["list", "show", "create", "bind", "select", "unbind", "preview", "apply", "status", "continue", "abort"]),
-                    "repo_root": .string(description: MCPDefaultRepositoryElectionCopy.manageWorktreeRepoRootProperty),
-                    "repo_key": .string(description: "Optional repository key alternative to repo_root."),
-                    "worktree": .string(description: "Worktree selector: @current, @main, @branch:<name>, branch/name/path, or @id:<worktree_id>."),
-                    "worktree_id": .string(description: "Durable worktree ID alternative to worktree. Mutually exclusive with worktree."),
-                    "session_id": .string(description: "Target Agent session for bind/select/unbind, or create with bind=true."),
-                    "include_status": .boolean(description: "Include a compact dirty summary for each returned worktree. Default false."),
-                    "persist_visuals": .boolean(description: "For list/show, persist fallback visual identities instead of returning deterministic fallbacks only."),
-                    "limit": .integer(description: MCPWorktreeListPagination.limitPropertyDescription),
-                    "offset": .integer(description: MCPWorktreeListPagination.offsetPropertyDescription),
-                    "branch": .string(description: "Create: branch name to create/check out."),
-                    "base_ref": .string(description: "Create: optional base ref/commit for the new worktree."),
-                    "path": .string(description: MCPWorktreeCreationCopy.manageWorktreePathProperty),
-                    "detach": .boolean(description: "Create: create a detached worktree."),
-                    "force": .boolean(description: "Create: pass --force to git worktree add."),
-                    "allow_external_path": .boolean(description: MCPWorktreeCreationCopy.allowExternalPathProperty),
-                    "clone_tracked_checkout": .boolean(description: "Create: attempt APFS CoW tracked checkout when safe. Default true for app-managed destinations; false opts out for faster Git checkout."),
-                    "copy_worktree_include_untracked_files": .boolean(description: "Create: also copy non-ignored untracked files selected by .worktreeinclude; default false."),
-                    "bind": .boolean(description: "Create: bind the created worktree to a target Agent session."),
-                    "label": .string(description: "Create/bind: visual label to persist for this worktree."),
-                    "color": .string(description: "Create/bind: visual color as #RRGGBB."),
-                    "icon_name": .string(description: "Create/bind: SF Symbol name for future UI display."),
-                    "marker_style": .string(description: "Create/bind: visual marker style", enum: ["dot", "ring", "capsule"]),
-                    "all": .boolean(description: "Unbind: remove all worktree bindings for the session."),
-                    "operation_id": .string(description: "Merge apply/status/continue/abort: operation ID returned by preview."),
-                    "target": .string(description: "Merge preview: target worktree selector. Defaults to @main."),
-                    "target_worktree_id": .string(description: "Merge preview: target worktree ID alternative to target."),
-                    "commit_message": .string(description: "Merge apply/continue: optional merge commit message."),
-                    "include_graph": .boolean(description: "Include bounded graph/visualization metadata. Merge ops default true; list/show default false."),
-                    "graph_limit": .integer(description: "Graph/visualization line cap. Default 24; clamped to 1...200."),
-                    "context_lines": .integer(description: "Merge preview: diff artifact context lines. Default 3; clamped to 0...20."),
-                    "detect_renames": .boolean(description: "Merge preview: detect renames in preview artifacts. Default false."),
-                    "publish_artifacts": .boolean(description: "Merge preview: publish preview artifacts. Default true."),
-                    "confirm_preview": .boolean(description: "Merge apply: plain MCP confirmation. Required true outside routed Agent Mode approval flows."),
-                    "confirm": .boolean(description: "Merge continue/abort: plain MCP confirmation. Required true outside routed UI flows.")
-                ],
-                required: ["op"]
-            )
-        ) { [self] invocation, args in
-            try await Value(executeManageWorktree(args: args, invocationContext: invocation.context))
-        }
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.manageWorktree, freshnessPolicy: .providerManaged) { [self] invocation, args in
+                try await Value(executeManageWorktree(args: args, invocationContext: invocation.context))
+            }
+        ]
     }
 
     // MARK: - Execution
@@ -402,7 +313,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                     }
                 }
             )
-        } catch let error as GitService.GitError where error.worktreeCreateFailure != nil {
+        } catch let error as GitError where error.worktreeCreateFailure != nil {
             // Keep the logical root legible beside the checkout Git ran in; every other failure passes through.
             let checkout = context.repo.rootURL.standardizedFileURL.path
             guard GitRepoRootAuthorization.canonicalPath(logicalRootPath) != GitRepoRootAuthorization.canonicalPath(checkout) else {

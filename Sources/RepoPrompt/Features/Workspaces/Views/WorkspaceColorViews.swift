@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptWorkspaceCore
 import SwiftUI
 
 /// The 8 pt workspace-colour dot shown before a workspace name (workspace picker rows, Manage

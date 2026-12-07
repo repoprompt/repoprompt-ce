@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptShared
+import RepoPromptWorkspaceCore
 #if DEBUG
     import os
 #endif

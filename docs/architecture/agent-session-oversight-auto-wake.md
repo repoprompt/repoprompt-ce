@@ -53,8 +53,12 @@ runtime. Switching another chat, unstashing or closing the source window does no
 run or discard a live-consent link. A closing window transfers the exact witness to the already-bound
 private owner. Its live API-settings subscriptions are process-leased until the final managed owner
 settles; window close cannot tear down that shared source prematurely. An idle user visit settles
-its payload before handing off to the visible binding. A visit during a run queues that handoff and
-hydrates automatically when the run settles, without a second click or a duplicate writer.
+its payload before handing off to the visible binding. When the sidebar or Overseer opens a lane
+whose run belongs to another runtime, the window displays a read-only transcript from that exact
+writer. The Overseer can open a running historical session even when its carrier displays a
+different chat. The reader observes streaming and settled transcript values without attaching a
+command presenter, switching carriers, or requesting retirement. Routes that require the
+interactive binding can still defer a handoff until the current runtime settles.
 Scoped exact-target saved intents restore through targeted preparation before missing-target
 classification; ordinary unscoped links do not eagerly construct background window compositions.
 The reconciliation pass holds temporary ownership through establishment's actor hops and releases
@@ -1015,17 +1019,17 @@ The owed batch is reserved early; the existing attempt retains its original idle
 not frozen quiet qualification. After provider preparation, the prompt owner finalizes the claim/render
 `routineQuietCheckIn` Boolean from an actual returned definition for the same run, observer incarnation,
 connection and lifecycle, plus the ordinary-occurrence veto, before physical input. Current route
-authorization remains required. The returned offer keeps its original routing-generation token. It may
-survive a generation renewal only while the advertisement inputs are unchanged: the manager checks
-producer revisions, registry and membership revisions, semantic policy identities, and captured consent
-expiry. An absent or invalidated observation cannot be restored from expected definitions. A material
-change followed by reversal still needs a fresh actual list.
-Qualification may upgrade only before acquisition and may still be removed until release. Missing,
-withdrawn, ambiguous, stale or after-send evidence cannot qualify; there is no added wait or relist.
-Actual rendered attention makes it false. Qualified Claude Code and Codex get
-`Nothing needed? Call self_noop.` in that dispatch's lane guidance only with that proof,
-inside the existing 24 KiB budget and deterministic subset selection; adding the hint cannot replace
-the reserved receipt.
+authorization remains required. The returned offer keeps its original routing-generation token. It can
+survive a generation renewal or unrelated registry and link revisions when `self_noop` retains its
+original scoped registration, identical client-shaped definition, and live outbound consent. The manager
+checks the exact client and endpoint, the advertisement and connection policy revisions, and the
+captured and current consent expiries. Invalidated evidence requires a fresh returned list.
+
+Qualification may upgrade only before acquisition and may still be removed until release. The proof
+requires one matching returned definition before dispatch. Rendered attention prevents qualification.
+With that proof, Claude Code receives `Nothing needed? Call self_noop, then reply briefly.` and Codex
+receives `Nothing needed? Call self_noop.` in the dispatch's lane guidance within the existing 24 KiB
+budget and deterministic subset selection. The reserved receipt still governs delivery.
 Devin's classification and copy
 remain disabled together until its raw negative-evidence qualification closes. No standing guidance
 revision, autonomy rule, public field, provider protocol, or saved state changes.

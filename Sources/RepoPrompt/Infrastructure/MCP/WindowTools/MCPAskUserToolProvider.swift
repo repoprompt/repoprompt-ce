@@ -1,8 +1,6 @@
 import AppKit
 import Foundation
-import JSONSchema
 import MCP
-import Ontology
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptSettingsCore
@@ -81,86 +79,15 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
         )
     }
 
-    func buildTools() -> [Tool] {
-        [askUserTool()]
-    }
-
     /// Unified ask_user tool for both discovery and agent mode runs.
     /// Routes to the appropriate UI based on the connection's run purpose.
     /// Only visible to connections that have been granted it via additionalTools.
-    private func askUserTool() -> Tool {
-        runtime.tool(
-            name: MCPWindowToolName.askUser,
-            freshnessPolicy: .none,
-            description: """
-            Ask the user a clarifying question and wait for their response.
-
-            Use this tool to gather additional context or clarification from the user.
-            The tool will block until the user responds.
-
-            **When to use:**
-            - Task requirements are ambiguous
-            - Multiple valid approaches exist and you need user preference
-            - Critical context is missing
-            - Confirming before making significant changes
-
-            **Best practices:**
-            - Ask early, not at the end
-            - Be specific - explain what you're trying to determine
-            - Provide options when the choices are clear
-            - Limit questions to avoid disrupting the user
-
-            **Input:**
-            - `questions`: Required array of structured questions. Each question requires stable `id` and `question` fields. Use `allows_multiple` and `allows_custom` for selection/custom-answer behavior.
-            - `title`: Optional title for the wizard card.
-            - `context`: Optional overall context shown above the questions.
-            - `timeout_seconds`: Optional timeout in seconds for the whole interaction. Defaults to the global Question Timeout preference.
-
-            **Response:**
-            - `answers`: Object keyed by question ID. Each value contains `answers`, `selected_options`, `custom_response`, and `skipped`.
-            - `timed_out`: True if the interaction timed out.
-            - `skipped`: True if user explicitly skipped the interaction.
-            - `elapsed_seconds`: How long the user took to respond.
-            """,
-            annotations: .repoPromptLocalEphemeralState,
-            inputSchema: .object(
-                properties: [
-                    "title": .string(description: "Optional title shown above the question wizard."),
-                    "context": .string(description: "Optional overall context shown above the wizard."),
-                    "timeout_seconds": .integer(description: "Timeout in seconds for the whole interaction. Defaults to the global Question Timeout preference."),
-                    "questions": .array(
-                        description: "One or more structured questions to ask as a single wizard.",
-                        items: .object(
-                            properties: [
-                                "id": .string(description: "Stable unique question ID used as the response key."),
-                                "header": .string(description: "Optional short heading for this question."),
-                                "question": .string(description: "Question text to show the user."),
-                                "context": .string(description: "Optional per-question context."),
-                                "options": .array(
-                                    description: "Optional suggested answers. Each entry may be a string label or an object with label/description.",
-                                    items: .anyOf([
-                                        .string(description: "Option label returned when selected."),
-                                        .object(
-                                            properties: [
-                                                "label": .string(description: "Option label returned when selected."),
-                                                "description": .string(description: "Optional option description shown to the user.")
-                                            ],
-                                            required: ["label"]
-                                        )
-                                    ])
-                                ),
-                                "allows_multiple": .boolean(description: "When true, the user can select multiple options. Default is false."),
-                                "allows_custom": .boolean(description: "When true, the user can type one custom response. Default is true.")
-                            ],
-                            required: ["id", "question"]
-                        )
-                    )
-                ],
-                required: ["questions"]
-            )
-        ) { [dependencies] invocation, args in
-            try await Self.executeAskUser(args: args, invocationContext: invocation.context, dependencies: dependencies)
-        }
+    func buildTools() -> [Tool] {
+        [
+            runtime.canonicalTool(name: MCPWindowToolName.askUser, freshnessPolicy: .none) { [dependencies] invocation, args in
+                try await Self.executeAskUser(args: args, invocationContext: invocation.context, dependencies: dependencies)
+            }
+        ]
     }
 
     /// Execute the ask_user tool - routes to appropriate UI based on run purpose.
@@ -223,27 +150,35 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
             // Route to agent mode UI.
             let target = try await dependencies.resolveAgentModeTabID(args, connectionID, .askUser)
             let tabID = target.tabID
-            // For non-MCP-controlled sessions, surface the tab so the user can
-            // see and answer the question. MCP-controlled runs handle interactions
-            // programmatically via `respond`, so pulling focus would be disruptive.
-            if !targetWindow.agentModeViewModel.isMCPControlled(tabID: tabID),
-               !Self.prefersNotificationOverActivation(
-                   isAppActive: NSApp?.isActive == true,
-                   preferences: GlobalSettingsStore.shared.notificationPreferences()
-               )
-            {
-                _ = await targetWindow.revealPendingInteraction(
-                    tabID: tabID,
-                    surface: .agentQuestion
-                )
-            }
             response = try await withAgentQuestionPresentation(
                 requestID: DomainInteractionPresentationContext.requestID
             ) {
-                try await targetWindow.agentModeViewModel.askUserInteraction(
-                    target: target,
-                    interaction: parsed.interaction
-                )
+                let viewModel = targetWindow.agentModeViewModel
+                return try await viewModel.askUserInteraction(target: target, interaction: parsed.interaction) { command in
+                    try await revealAgentQuestionIfNeeded(
+                        interaction: parsed.interaction,
+                        shouldRevealLocally: {
+                            guard command.isCurrent, !targetWindow.isClosing else { return false }
+                            if let identity = target.identity, let sessionID = identity.sessionID {
+                                guard viewModel.agentSessionLinkModelIdentity(
+                                    workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID
+                                ) == identity else { return false }
+                            }
+                            return !viewModel.isMCPControlled(tabID: tabID)
+                                && !Self.prefersNotificationOverActivation(
+                                    isAppActive: NSApp?.isActive == true,
+                                    preferences: GlobalSettingsStore.shared.notificationPreferences()
+                                )
+                        },
+                        hasIncomingManager: {
+                            guard let endpoint = target.identity?.monitorEndpoint(windowID: targetWindow.windowID) else { return false }
+                            return await AgentSessionLinkRuntimeBridge.shared.hasIncomingManagerForQuestion(targetEndpoint: endpoint)
+                        },
+                        reveal: {
+                            _ = await targetWindow.revealPendingInteraction(tabID: tabID, surface: .agentQuestion)
+                        }
+                    )
+                }
             }
 
         case .unknown:
@@ -279,6 +214,22 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
         case .unknown:
             throw MCPError.invalidParams("ask_user is only available during Context Builder or agent mode runs")
         }
+    }
+
+    /// An MCP controller or live inbound manager can answer questions without activating the UI.
+    /// Only the reveal is optional; the pending interaction and its response remain independent.
+    static func revealAgentQuestionIfNeeded(
+        interaction: AgentAskUserInteraction,
+        shouldRevealLocally: () -> Bool,
+        hasIncomingManager: () async -> Bool,
+        reveal: () async -> Void
+    ) async throws {
+        guard shouldRevealLocally() else { return }
+        let managed = await hasIncomingManager()
+        try Task.checkCancellation()
+        guard shouldRevealLocally() else { return }
+        if managed, AgentSessionInteractionRuntime.overseerCanAnswerQuestion(interaction) { return }
+        await reveal()
     }
 
     /// Own the exact Agent question invocation, including its preparation awaits. Cancellation

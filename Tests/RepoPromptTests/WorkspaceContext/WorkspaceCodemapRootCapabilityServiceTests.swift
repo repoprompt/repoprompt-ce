@@ -249,4 +249,95 @@ final class WorkspaceCodemapRootCapabilityServiceTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: sourceURL, encoding: .utf8), "struct AfterCapture {}\n")
         XCTAssertNil(authority)
     }
+
+    func testSourceAuthorityToleratesConcurrentSiblingChurnInSharedAncestorDirectory() async throws {
+        let repository = try ReviewGitRepositoryFixture(name: #function)
+        addTeardownBlock { repository.cleanup() }
+        let candidateCount = 64
+        var files: [String: String] = [:]
+        for index in 0 ..< candidateCount {
+            files["Live/File\(index).swift"] = "struct AncestorChurn\(index) {}\n"
+        }
+        let rootURL = try repository.makeRepository(named: "root", files: files)
+        let siblingURL = rootURL.deletingLastPathComponent().appendingPathComponent("sibling.tmp")
+        let captureStarted = AsyncStream<Void>.makeStream()
+        let firstChurnFinished = AsyncStream<Void>.makeStream()
+        let authorityRejections = CodemapLockedValues<String>()
+        let service = WorkspaceCodemapRootCapabilityService(
+            namespaceSalt: Data(repeating: 0x6C, count: GitBlobRepositoryNamespace.saltByteCount),
+            hooks: WorkspaceCodemapRootCapabilityServiceHooks(
+                afterFirstAuthorityCapture: {
+                    // Require one sibling mutation during issuance before letting the walk resume.
+                    captureStarted.continuation.finish()
+                    var firstChurn = firstChurnFinished.stream.makeAsyncIterator()
+                    _ = await firstChurn.next()
+                },
+                sourceAuthorityRejected: {
+                    authorityRejections.append(String(describing: $0))
+                }
+            )
+        )
+        let request = WorkspaceCodemapRootCapabilityRequest(
+            rootID: UUID(),
+            rootLifetimeID: UUID(),
+            loadedRootURL: rootURL
+        )
+        let churnTask = Task.detached(priority: .userInitiated) {
+            defer { firstChurnFinished.continuation.finish() }
+            var capture = captureStarted.stream.makeAsyncIterator()
+            _ = await capture.next()
+
+            let bytes = Data("x".utf8)
+            var completedCount = 0
+            while !Task.isCancelled {
+                try bytes.write(to: siblingURL)
+                try FileManager.default.removeItem(at: siblingURL)
+                completedCount += 1
+                if completedCount == 1 {
+                    firstChurnFinished.continuation.finish()
+                }
+                await Task.yield()
+            }
+            return completedCount
+        }
+        addTeardownBlock {
+            churnTask.cancel()
+            captureStarted.continuation.finish()
+            _ = await churnTask.result
+            await service.release(rootEpoch: request.rootEpoch)
+        }
+        guard case let .eligible(capability) = await service.resolve(root: request),
+              case let .git(gitCapability) = capability
+        else {
+            return XCTFail("Expected an eligible Git Code Map capability")
+        }
+
+        let candidates = (0 ..< candidateCount).map { index in
+            WorkspaceCodemapSourceAuthorityRequest(
+                candidateRootRelativePath: "Live/File\(index).swift",
+                observedPathGeneration: 1,
+                currentPathGeneration: 1,
+                observedIngressGeneration: 1,
+                currentIngressGeneration: 1
+            )
+        }
+        for iteration in 0 ..< 4 {
+            let authorities = await service.makeSourceAuthorities(
+                capability: capability,
+                observedRootEpoch: gitCapability.rootEpoch,
+                observedRootAuthority: capability.rootAuthority,
+                candidates: candidates
+            )
+            XCTAssertEqual(
+                authorities.compactMap(\.self).count,
+                candidateCount,
+                "Iteration \(iteration) rejected source authority under ancestor sibling churn: \(authorityRejections.values)"
+            )
+        }
+        churnTask.cancel()
+        captureStarted.continuation.finish()
+        let completedChurnCount = try await churnTask.value
+        XCTAssertGreaterThan(completedChurnCount, 0, "Expected a sibling mutation during source authority issuance")
+        XCTAssertTrue(authorityRejections.values.isEmpty)
+    }
 }

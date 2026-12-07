@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptDesignSystem
 import SwiftUI
 import XCTest
 

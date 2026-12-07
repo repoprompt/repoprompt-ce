@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -9,52 +10,9 @@ import RepoPromptSettingsCore
 final class ACPIntegratedAgentModeRunner {
     let antigravityPermission: (AgentProviderPermissionProfile) -> AgentProviderRuntimePermissionBinding
 
-    enum PromptPhase { case setup, entered, providerDispatch }
-
-    enum TransientOperationResult {
-        case completed
-        case cancelled
-        /// Reused setup was interrupted before sending; retain the warm controller.
-        case cancelledBeforeSend
-        case failed(errorText: String?)
-        /// A provider control command refused before anything reached the provider. It fails the run
-        /// like `.failed`, but the live controller it was addressed to is left in place: nothing about
-        /// that session changed, so tearing it down would only discard the target's warm session.
-        case refusedBeforeSend(errorText: String)
-        case unwrittenProviderSwitch(errorText: String)
-        /// The provider failed a dispatched turn but attests its session stayed open. The run fails,
-        /// and the warm controller is kept so the next user message reuses it; the turn is not resent.
-        case failedRetainingController(errorText: String?)
-        case superseded
-
-        var debugDescription: String {
-            switch self {
-            case .completed:
-                "state=completed error=nil"
-            case .cancelled:
-                "state=cancelled error=nil"
-            case .cancelledBeforeSend:
-                "state=cancelledBeforeSend error=nil"
-            case let .failed(errorText):
-                "state=failed error=\(errorText ?? "nil")"
-            case let .refusedBeforeSend(errorText):
-                "state=refusedBeforeSend error=\(errorText)"
-            case let .unwrittenProviderSwitch(errorText):
-                "state=unwrittenProviderSwitch error=\(errorText)"
-            case let .failedRetainingController(errorText):
-                "state=failedRetainingController error=\(errorText ?? "nil")"
-            case .superseded:
-                "state=superseded error=nil"
-            }
-        }
-    }
-
-    struct TransientExecutionClassification {
-        let report: DomainAgentRunExecutionReport
-        let errorText: String?
-        var retainsController = false
-        var attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
-    }
+    typealias PromptPhase = ACPPromptPhase
+    typealias TransientOperationResult = ACPTransientOperationResult
+    typealias TransientExecutionClassification = ACPTransientExecutionClassification
 
     /// Set when a provider control command's run ends without anything reaching the provider and
     /// its controller is retained, so the deferred lease is cleaned up as after a completed turn
@@ -63,20 +21,8 @@ final class ACPIntegratedAgentModeRunner {
         var controllerRetained = false
     }
 
-    private struct ExplicitTerminalFailure: Error {
-        let errorText: String?
-    }
-
-    /// A provider control command that completes in under this span with no transcript output is
-    /// treated as fire-and-forget: the provider may still be working in the background. The bound
-    /// exists to exclude a hypothetical in-turn compaction (real model work, many seconds), and is
-    /// deliberately forgiving of main-actor stalls — a missed note only loses the hint, never
-    /// misreports the outcome.
-    static let acpFireAndForgetCommandWindow: TimeInterval = 5
-
-    /// How long a fire-and-forget ACP compaction is protected from a cancelling next prompt: the top
-    /// of the provider's observed ~60–90 s background span.
-    static let acpBackgroundCompactionSettleDuration: TimeInterval = 90
+    static let acpFireAndForgetCommandWindow: TimeInterval = ACPExecutionPolicy.fireAndForgetCommandWindow
+    static let acpBackgroundCompactionSettleDuration: TimeInterval = ACPExecutionPolicy.backgroundCompactionSettleDuration
 
     let hooks: AgentModeRunService.Hooks
     let terminalCommitBarrier: AgentRunTerminalCommitBarrier
@@ -89,106 +35,17 @@ final class ACPIntegratedAgentModeRunner {
     }
 
     func displayText(for error: Error) -> String {
-        Self.displayText(for: error)
+        ACPExecutionPolicy.displayText(for: error)
     }
 
     static func displayText(for error: Error) -> String {
-        if let providerError = error as? AIProviderError {
-            switch providerError {
-            case .missingOllamaURL:
-                return "Missing Ollama URL."
-            case .missingAzureConfiguration:
-                return "Missing Azure OpenAI configuration."
-            case .missingAPIKey:
-                return "Missing API key."
-            case .missingURL:
-                return "Missing provider URL."
-            case .providerNotConfigured:
-                return "Provider is not configured."
-            case .invalidModel:
-                return "Invalid model."
-            case .invalidSystemPrompt:
-                return "Invalid system prompt."
-            case .messageCreationFailed:
-                return "Failed to create provider message."
-            case let .invalidResponse(detail), let .invalidConfiguration(detail):
-                return detail
-            case let .apiError(source), let .unknown(source):
-                return source.map(displayText) ?? String(describing: providerError)
-            }
-        }
-        if let localized = error as? LocalizedError,
-           let description = localized.errorDescription?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !description.isEmpty
-        {
-            return description
-        }
-        let nsError = error as NSError
-        if nsError.domain != NSCocoaErrorDomain || nsError.code != 0 {
-            let description = nsError.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !description.isEmpty, description != "The operation couldn’t be completed." {
-                return description
-            }
-        }
-        return String(describing: error)
+        ACPExecutionPolicy.displayText(for: error)
     }
 
     static func executeTransientOperation(
         _ operation: () async throws -> TransientOperationResult
     ) async -> TransientExecutionClassification {
-        var explicitFailureText: String??
-        var attachmentDisposition: DomainAgentRunAttachmentTurnDisposition = .deleteFiles
-        var retainsController = false
-        let report = await DomainAgentRunExecutionCore.execute(
-            failureText: { error in
-                if let failure = error as? ExplicitTerminalFailure {
-                    return failure.errorText ?? ""
-                }
-                return displayText(for: error)
-            }
-        ) {
-            switch try await operation() {
-            case .completed:
-                return .completed(assistantText: nil)
-            case .cancelled:
-                throw CancellationError()
-            case .cancelledBeforeSend:
-                retainsController = true
-                throw CancellationError()
-            case let .failed(errorText):
-                explicitFailureText = .some(errorText)
-                throw ExplicitTerminalFailure(errorText: errorText)
-            case let .refusedBeforeSend(errorText):
-                retainsController = true
-                explicitFailureText = .some(errorText)
-                throw ExplicitTerminalFailure(errorText: errorText)
-            case let .failedRetainingController(errorText):
-                retainsController = true
-                explicitFailureText = .some(errorText)
-                throw ExplicitTerminalFailure(errorText: errorText)
-            case let .unwrittenProviderSwitch(errorText):
-                retainsController = true
-                attachmentDisposition = .keepFiles
-                explicitFailureText = .some(errorText)
-                throw ExplicitTerminalFailure(errorText: errorText)
-            case .superseded:
-                return .superseded
-            }
-        }
-
-        let errorText: String? = if case let .some(explicitText) = explicitFailureText {
-            explicitText
-        } else if case let .terminal(outcome) = report.result, outcome.kind == .failed {
-            outcome.assistantText
-        } else {
-            nil
-        }
-        return TransientExecutionClassification(
-            report: report,
-            errorText: errorText,
-            retainsController: retainsController,
-            attachmentDisposition: attachmentDisposition
-        )
+        await ACPExecutionPolicy.executeTransientOperation(operation)
     }
 
     init(
@@ -206,16 +63,8 @@ final class ACPIntegratedAgentModeRunner {
         self.toolTrackingHooks = toolTrackingHooks
     }
 
-    enum ExistingControllerProbe {
-        case compatibility, reusability, replacementShutdown, controlCommand
-    }
-
-    enum StartupBoundary {
-        case taskEntry, toolTrackingCompleted, leaseAcquired, acquireFailureOutcome
-        case bootstrapStarting, bootstrapCompleted, resumeRecoveryStaged, configuration, routingReleased, prePromptFailure
-        case reusabilityProbed, deferredLeaseAcquired, controlPromptAdmission, controlPromptPrepared
-        case promptPrepared, promptStreamAcquired, providerInputPreparing, providerInputProved
-    }
+    typealias ExistingControllerProbe = ACPExistingControllerProbe
+    typealias StartupBoundary = ACPStartupBoundary
 
     #if DEBUG
         var testAtStartupBoundary: ((StartupBoundary) -> Void)?

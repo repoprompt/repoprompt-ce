@@ -959,19 +959,6 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    struct SliceRebaseSourceCacheKey: Hashable {
-        let rootID: UUID
-        let rootLifetimeID: UUID
-        let fileID: UUID
-        let relativePath: String
-    }
-
-    struct SliceRebaseSourceCacheEntry {
-        let snapshot: WorkspaceSliceRebaseSourceSnapshot
-        let byteCost: Int
-        var accessOrdinal: UInt64
-    }
-
     enum CatalogInvalidationReason: String, Hashable {
         case fileSystemPublication = "file_system_publication"
         case rootLoad = "root_load"

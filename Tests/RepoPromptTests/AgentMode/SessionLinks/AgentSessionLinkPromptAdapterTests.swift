@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 @testable import RepoPromptMCPServer
@@ -2750,7 +2751,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
     private func claudeRunIntent(
         for session: AgentModeViewModel.TabSession,
         source: String
-    ) throws -> ClaudeAgentModeCoordinator.NativeSessionIntent {
+    ) throws -> ClaudeNativeSessionIntent {
         let runID = try XCTUnwrap(session.runID)
         session.runState = .running
         let ownership = session.beginRunAttempt(source: source)
@@ -3298,9 +3299,22 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
                 XCTAssertEqual(restored, transportBaseline, "Fixture must restore its shared transport ownership")
             }
             let removalGate = CatalogAuthorityGate()
+            let connection = TestMCPServerConnection(
+                onTerminate: {
+                    if pauseTermination {
+                        _ = await removalGate.requirement()
+                    }
+                },
+                onResponseDeliverySnapshot: {
+                    if !pauseTermination {
+                        _ = await removalGate.requirement()
+                    }
+                    return nil
+                }
+            )
             await manager.debugInstallDirectAdmissionConnectionForTesting(
                 connectionID: connectionID,
-                connection: MonitorRemovalConnection(gate: removalGate, pauseTermination: pauseTermination)
+                connection: connection
             )
             let state = await manager.debugDirectAdmissionStateForTesting(connectionID: connectionID)
             let token = try AgentSessionLinkRunCatalogRouteToken(
@@ -3577,7 +3591,7 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
         session.installRunID(runID)
         session.runState = .running
         let ownership = session.beginRunAttempt(source: "test.claude.active-steering-route-loss")
-        let intent = ClaudeAgentModeCoordinator.NativeSessionIntent.runAttempt(
+        let intent = ClaudeNativeSessionIntent.runAttempt(
             ownership: ownership,
             runID: runID
         )
@@ -4520,63 +4534,6 @@ final class AgentSessionLinkNativeAndHeadlessPromptAdapterTests: XCTestCase {
 
 // MARK: - Non-Codex fakes
 
-private actor MonitorRemovalConnection: MCPServerConnection {
-    let gate: CatalogAuthorityGate
-    let pauseTermination: Bool
-
-    init(gate: CatalogAuthorityGate, pauseTermination: Bool) {
-        self.gate = gate
-        self.pauseTermination = pauseTermination
-    }
-
-    nonisolated var isFilesystemBacked: Bool {
-        false
-    }
-
-    nonisolated var connectionFolderURL: URL? {
-        nil
-    }
-
-    nonisolated var capabilityToken: String? {
-        nil
-    }
-
-    func start(approvalHandler _: @escaping (MCP.Client.Info) async -> Bool) async throws {}
-    func stop() async {}
-    func abortForExecutionWatchdog(context _: MCPExecutionWatchdogTerminalContext) async {}
-    func notifyToolListChanged() async {}
-    func connectionState() -> ConnectionStateSnapshot {
-        .ready
-    }
-
-    func isViableForRetention() -> Bool {
-        true
-    }
-
-    func secondsSinceLastActivity() async -> TimeInterval {
-        0
-    }
-
-    func transportIngressSnapshot() async -> MCPTransportIngressSnapshot? {
-        nil
-    }
-
-    func responseDeliverySnapshot() async -> MCPResponseDeliverySnapshot? {
-        if !pauseTermination {
-            _ = await gate.requirement()
-        }
-        return nil
-    }
-
-    func terminate(reason _: TerminationReason, message _: String?) async {
-        if pauseTermination {
-            _ = await gate.requirement()
-        }
-    }
-
-    func sendProgress(tool _: String, kind _: RepoPromptProgressKind, stage _: String, message _: String) async {}
-}
-
 actor MonitorFakeNativeController: NativeAgentRuntimeControlling, MCPRunRoutingCleanupRetaining {
     private var ownedRouting: MCPRunRoutingCleanupReceipt?
     private var routeInstallation: Task<Void, Error>?
@@ -5191,7 +5148,7 @@ extension AgentSessionLinkCodexPromptAdapterTests {
         XCTAssertNil(fixture.session.activeRunOwnership)
         let claim = try XCTUnwrap(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPromptClaim(for: fixture.session, dispatchID: .autoWake(wakeID: wakeID)))
         XCTAssertFalse(claim.routineQuietCheckIn, "The existing fake publisher does not establish returned self_noop evidence")
-        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop."))
+        XCTAssertFalse(claim.fragment.contains("Nothing needed? Call self_noop"))
         // Isolate routine origin at the typed owner. Acquire before begin so the missing-proof
         // transport claim cannot be mistaken for a newly qualified production quiet dispatch.
         XCTAssertTrue(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: claim.dispatchID))

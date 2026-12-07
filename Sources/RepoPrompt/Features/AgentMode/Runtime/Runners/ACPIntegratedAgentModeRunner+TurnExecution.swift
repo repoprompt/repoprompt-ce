@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -263,10 +264,10 @@ extension ACPIntegratedAgentModeRunner {
         isRetired: Bool,
         runRequest: ACPRunRequest
     ) -> TransientOperationResult {
-        let displayName = runRequest.agentKind.displayName
-        return isRetired
-            ? .failed(errorText: "\(displayName) ACP session is no longer reusable, so the requested command was not run.")
-            : .refusedBeforeSend(errorText: "\(displayName) ACP session was busy, so the requested command was not run.")
+        ACPExecutionPolicy.controlCommandUnreusableOutcome(
+            isRetired: isRetired,
+            agentDisplayName: runRequest.agentKind.displayName
+        )
     }
 
     /// Preserve the existing orphan cleanup when a control admission gate refuses identity.
@@ -531,24 +532,16 @@ extension ACPIntegratedAgentModeRunner {
         )
     }
 
-    private struct ConfigurationInterrupted: Error {}
+    private typealias ConfigurationInterrupted = ACPConfigurationInterruptedError
 
-    /// Configuration calls can suspend on provider RPCs. Re-check ownership before and after
-    /// every step so an attempt superseded during one response cannot continue with later writes.
     static func performConfigurationSequenceIfCurrent(
         isCurrent: () -> Bool,
         operations: [() async throws -> Void]
     ) async throws -> Bool {
-        for operation in operations {
-            guard isCurrent() else { return false }
-            do {
-                try await operation()
-            } catch is ConfigurationInterrupted {
-                return false
-            }
-            guard isCurrent() else { return false }
-        }
-        return true
+        try await ACPExecutionPolicy.performConfigurationSequenceIfCurrent(
+            isCurrent: isCurrent,
+            operations: operations
+        )
     }
 
     private func applyRequestedSessionModeIfNeeded(
@@ -611,20 +604,7 @@ extension ACPIntegratedAgentModeRunner {
         outcome: TransientOperationResult,
         fallback: String
     ) -> String {
-        let unexpectedStreamEnd = "ACP events stream ended unexpectedly."
-        let trimmedFallback = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
-        let outcomeError: String? = if case let .failed(errorText) = outcome {
-            errorText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-            nil
-        }
-        guard let outcomeError,
-              !outcomeError.isEmpty,
-              outcomeError != unexpectedStreamEnd
-        else {
-            return trimmedFallback.isEmpty ? unexpectedStreamEnd : trimmedFallback
-        }
-        return outcomeError
+        ACPExecutionPolicy.promptFailureErrorText(outcome: outcome, fallback: fallback)
     }
 
     func retainPhysicalDispatchAfterProof(
