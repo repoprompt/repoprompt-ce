@@ -25,4 +25,13 @@ package struct AgentSessionWorkspaceDescriptor: AgentSessionWorkspaceTarget, Equ
         self.isEphemeral = isEphemeral
         self.customStoragePath = customStoragePath
     }
+
+    package init(_ target: some AgentSessionWorkspaceTarget) {
+        self.init(
+            id: target.id,
+            name: target.name,
+            isEphemeral: target.isEphemeral,
+            customStoragePath: target.customStoragePath
+        )
+    }
 }

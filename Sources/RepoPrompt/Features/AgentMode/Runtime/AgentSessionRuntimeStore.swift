@@ -12,6 +12,10 @@ import RepoPromptInstrumentation
 final class AgentSessionRuntimeStore {
     static let shared = AgentSessionRuntimeStore()
 
+    init() {
+        AgentSessionDataServiceAppIntegration.installHooks()
+    }
+
     enum Unavailable: Equatable {
         case absent, unscopedBinding, bindingTransition
     }

@@ -3,28 +3,6 @@ import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptShared
 
-/// Provenance follows the admitted deletion attempt, including dependency-injected callers.
-struct AgentSessionDeletionOrigin: Equatable {
-    let kind: OverseerScopeEnding.DeletionOrigin
-    let actorSessionID: UUID?
-    static let unknown = Self(kind: .unknown, actorSessionID: nil)
-    static func mcpClient(_ caller: UUID? = nil) -> Self {
-        .init(kind: .mcpClient, actorSessionID: caller)
-    }
-
-    static let userUI = Self(kind: .userUI, actorSessionID: nil)
-    static let automaticDiscard = Self(kind: .automaticDiscard, actorSessionID: nil)
-    static let composeTabBatch = Self(kind: .composeTabBatch, actorSessionID: nil)
-    static func agentCleanup(_ caller: UUID) -> Self {
-        .init(kind: .agentCleanup, actorSessionID: caller)
-    }
-
-    static let currentTaskLocal = BoxedTaskLocal<Self>(.unknown)
-    static var current: Self {
-        currentTaskLocal.get()
-    }
-}
-
 /// Process-owned record of which agent sessions are being, or have been, durably deleted.
 ///
 /// Oversight needs this because deletion is not atomic with respect to the rest of the app: the
@@ -102,6 +80,7 @@ final class AgentSessionDeletionRegistry {
 
     private init(scopePersistenceMode: DelegationScopeRuntime.PersistenceMode) {
         self.scopePersistenceMode = scopePersistenceMode
+        AgentSessionDataServiceAppIntegration.installHooks()
     }
 
     /// The existing scope owner decides readiness live; a missing owner never permits deletion.
@@ -353,14 +332,4 @@ enum AgentSessionDurableDeletionReporter {
     static func didCommitDurableDeletion(_ token: AgentSessionDeletionRegistry.AttemptToken, fileRemoved: Bool? = nil) async {
         await AgentSessionDeletionRegistry.shared.didCommitDurableDeletion(token, fileRemoved: fileRemoved)
     }
-}
-
-/// Refused at the destructive commit point: the caller's authority no longer holds.
-struct AgentSessionDestructiveCommitRefused: Error, Equatable {}
-
-extension AgentSessionDataService {
-    /// Caller-supplied authority fence evaluated at the destructive commit point, after admission
-    /// and writer draining and immediately before the file is removed. A delete authorized earlier
-    /// (for example under Overseer full access) must not proceed if that authority ended meanwhile.
-    nonisolated static let destructiveCommitFence = BoxedTaskLocal<(@Sendable () async -> Bool)?>(nil)
 }

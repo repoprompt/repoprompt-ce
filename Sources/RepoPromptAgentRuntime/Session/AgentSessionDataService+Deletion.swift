@@ -1,13 +1,11 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
-import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptShared
 
-extension AgentSessionDataService {
+package extension AgentSessionDataService {
     func deleteAgentSessionFile(_ fileURL: URL) async throws {
         let fileURL = fileURL.standardizedFileURL
         let folder = fileURL.deletingLastPathComponent()
@@ -25,7 +23,7 @@ extension AgentSessionDataService {
     }
 
     /// Delete an agent session by ID.
-    func deleteAgentSession(id: UUID, for workspace: WorkspaceModel) async throws {
+    func deleteAgentSession(id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws {
         // An absent file still needs the durable deletion fence against a concurrent first save.
         // Resolve its identity without creating a folder merely to admit that tombstone.
         let agentSessionsFolder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
@@ -36,7 +34,7 @@ extension AgentSessionDataService {
         await removeMetadataRecords(matching: { $0.id == id || $0.filename == filename }, folder: agentSessionsFolder)
     }
 
-    func deleteAgentSessions(forComposeTabID tabID: UUID, for workspace: WorkspaceModel) async throws {
+    func deleteAgentSessions(forComposeTabID tabID: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws {
         let failures = await deleteAgentSessions(forComposeTabIDs: [tabID], for: workspace)
         if let failure = failures[tabID] {
             throw failure
@@ -45,7 +43,7 @@ extension AgentSessionDataService {
 
     func deleteAgentSessions(
         forComposeTabIDs tabIDs: Set<UUID>,
-        for workspace: WorkspaceModel
+        for workspace: some AgentSessionWorkspaceTarget
     ) async -> [UUID: Error] {
         guard !tabIDs.isEmpty else { return [:] }
         let agentSessionsFolder: URL
@@ -126,20 +124,36 @@ extension AgentSessionDataService {
         return failures
     }
 
-    struct OwnedSubagentBecameActive: Error {}
+    struct OwnedSubagentBecameActive: Error {
+        package init() {}
+    }
 
     struct OwnedSubagentDeletionResult {
-        var deleted: [UUID] = []
-        var skippedActive = 0
-        var failedSessionID: UUID?
-        var indexWriteFailed = false
-        var stoppedEarly = false
+        package var deleted: [UUID] = []
+        package var skippedActive = 0
+        package var failedSessionID: UUID?
+        package var indexWriteFailed = false
+        package var stoppedEarly = false
+
+        package init(
+            deleted: [UUID] = [],
+            skippedActive: Int = 0,
+            failedSessionID: UUID? = nil,
+            indexWriteFailed: Bool = false,
+            stoppedEarly: Bool = false
+        ) {
+            self.deleted = deleted
+            self.skippedActive = skippedActive
+            self.failedSessionID = failedSessionID
+            self.indexWriteFailed = indexWriteFailed
+            self.stoppedEarly = stoppedEarly
+        }
     }
 
     /// The caller supplies the frozen admission order and rechecks its runtime/carrier proof
     /// at the destructive fence. Only confirmed unlinks are published to the index.
     func deleteOwnedSubagents(
-        _ sessionIDs: [UUID], ownerID: UUID, workspace: WorkspaceModel,
+        _ sessionIDs: [UUID], ownerID: UUID, workspace: some AgentSessionWorkspaceTarget,
         deadline: ContinuousClock.Instant,
         commitIsCurrent: @escaping @MainActor @Sendable (UUID) throws -> Bool = { _ in true },
         canUnlink: @escaping @Sendable (UUID) async throws -> Bool
@@ -214,11 +228,10 @@ extension AgentSessionDataService {
         #endif
         // Admission must precede the local save fence. Already-admitted writes are drained, but
         // must remain durable while the destructive fence can still refuse this deletion.
+        let hooks = resolvedRuntimeHooks
         try AppProfileLocations.current.validateMetadataFile(fileURL)
         if let idleOnly, try await !idleOnly() { throw AgentSessionDestructiveCommitRefused() }
-        let attempt = try await AgentSessionDurableDeletionReporter.beginDurableDeletion(
-            sessionID: sessionID, origin: origin, admissionIsCurrent: commitIsCurrent
-        )
+        let attempt = try await hooks.beginDurableDeletion(sessionID, origin, commitIsCurrent)
         deletedSessionFileURLs.insert(fileURL)
         deletionAttemptsByFileURL[fileURL, default: DeletionAttempts()].activeCount += 1
         #if DEBUG
@@ -234,7 +247,7 @@ extension AgentSessionDataService {
                       await !diskWriter.hasPendingWrite(for: fileURL),
                       attachmentFileTasksByFileURL[fileURL]?.isEmpty != false
                 else { throw AgentSessionDestructiveCommitRefused() }
-                guard await MainActor.run(body: { OracleBackgroundInvocationRegistry.shared.isIdleForDeletion(sessionID) }) else {
+                guard await MainActor.run(body: { hooks.isOracleIdleForDeletion(sessionID) }) else {
                     throw OwnedSubagentBecameActive()
                 }
             } else {
@@ -245,7 +258,7 @@ extension AgentSessionDataService {
                     await operation.value
                 }
                 let oracleDrain = await MainActor.run {
-                    OracleBackgroundInvocationRegistry.shared.closeAll(sessionID: sessionID)
+                    hooks.closeAllOracleInvocations(sessionID)
                 }
                 await oracleDrain.value
             }
@@ -278,20 +291,20 @@ extension AgentSessionDataService {
             }
         } catch {
             finishDeletionAttempt(for: fileURL, committed: false)
-            await AgentSessionDurableDeletionReporter.didFailDurableDeletion(attempt)
+            await hooks.didFailDurableDeletion(attempt)
             throw error
         }
         // Publish the irreversible fact before the reporter hop: a late admitted write must be
         // withdrawn even while committed cleanup is suspended. A refused attempt never sets this.
         committedSessionDeletionFileURLs.insert(fileURL)
         if exactOwner != nil { pendingOwnedSubagentIndexPrunes.insert(fileURL) }
-        await AgentSessionDurableDeletionReporter.didCommitDurableDeletion(attempt, fileRemoved: fileRemoved)
+        await hooks.didCommitDurableDeletion(attempt, fileRemoved)
         let idleOnlyDeletion = exactOwner != nil
         await MainActor.run {
             if idleOnlyDeletion {
-                OracleBackgroundInvocationRegistry.shared.removeIdleDeletedSession(sessionID)
+                hooks.removeIdleDeletedOracleSession(sessionID)
             } else {
-                OracleBackgroundInvocationRegistry.shared.removeSettledSession(sessionID)
+                hooks.removeSettledOracleSession(sessionID)
             }
         }
         // Retained images belong to the committed session; a refused attempt never reaches here.

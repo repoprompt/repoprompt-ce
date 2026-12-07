@@ -1,8 +1,6 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
-import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptShared
@@ -14,7 +12,7 @@ import RepoPromptShared
 
 // MARK: - Agent Session Data Error
 
-enum AgentSessionDataError: Error {
+package enum AgentSessionDataError: Error {
     case invalidFilename(String)
     case decodingFailed(Error)
     case loadFailed(Error)
@@ -26,17 +24,27 @@ enum AgentSessionDataError: Error {
 // MARK: - Agent Session Data Service
 
 /// An actor that reads/writes AgentSessions from each workspace's "AgentSessions" folder.
-actor AgentSessionDataService {
+package actor AgentSessionDataService {
     /// The session file is the durable authority. Existing index rows may lag by one
     /// fixed window; new membership and removals remain immediately discoverable.
-    static let shared = AgentSessionDataService(metadataIndexUpdateDelay: {
+    package static let shared = AgentSessionDataService(metadataIndexUpdateDelay: {
         try await Task.sleep(nanoseconds: 5_000_000_000)
     })
 
+    /// Caller-supplied authority fence evaluated at the destructive commit point, after admission
+    /// and writer draining and immediately before the file is removed. A delete authorized earlier
+    /// (for example under Overseer full access) must not proceed if that authority ended meanwhile.
+    package nonisolated static let destructiveCommitFence = BoxedTaskLocal<(@Sendable () async -> Bool)?>(nil)
+
     private nonisolated let restorePerfRecorderSlot = WorkspaceRestorePerfRecorderBox()
     private nonisolated let perfRecorderSlot = AgentModePerfRecorderBox()
+    private let runtimeHooksOverride: AgentSessionDataServiceRuntimeHooks?
 
-    nonisolated func installPerfRecorder(_ recorder: any AgentModePerfRecording) {
+    var resolvedRuntimeHooks: AgentSessionDataServiceRuntimeHooks {
+        runtimeHooksOverride ?? AgentSessionDataServiceRuntimeHooks.current
+    }
+
+    package nonisolated func installPerfRecorder(_ recorder: any AgentModePerfRecording) {
         perfRecorderSlot.install(recorder)
     }
 
@@ -44,7 +52,7 @@ actor AgentSessionDataService {
         perfRecorderSlot.snapshot()
     }
 
-    nonisolated func installRestorePerfRecorder(_ recorder: any WorkspaceRestorePerfRecording) {
+    package nonisolated func installRestorePerfRecorder(_ recorder: any WorkspaceRestorePerfRecording) {
         restorePerfRecorderSlot.install(recorder)
     }
 
@@ -52,7 +60,7 @@ actor AgentSessionDataService {
         restorePerfRecorderSlot.snapshot()
     }
 
-    static func defaultWorkspaceRootURL() -> URL {
+    package static func defaultWorkspaceRootURL() -> URL {
         AppProfileLocations.current.workspaceRoot
     }
 
@@ -78,8 +86,12 @@ actor AgentSessionDataService {
 
     /// A nil delay retains synchronous index publication for standalone service consumers.
     /// App composition supplies the bounded coalescing window; tests can gate that same path.
-    init(metadataIndexUpdateDelay: (@Sendable () async throws -> Void)? = nil) {
+    package init(
+        metadataIndexUpdateDelay: (@Sendable () async throws -> Void)? = nil,
+        runtimeHooks: AgentSessionDataServiceRuntimeHooks? = nil
+    ) {
         self.metadataIndexUpdateDelay = metadataIndexUpdateDelay
+        runtimeHooksOverride = runtimeHooks
     }
 
     struct MetadataPublication {
@@ -91,7 +103,7 @@ actor AgentSessionDataService {
     var metadataPublicationsByURL: [URL: MetadataPublication] = [:]
     /// Blocks new writes and attachment moves/copies during reversible admission as well as after
     /// committed deletion. Internal: shared with the attachment-retention extension.
-    var deletedSessionFileURLs: Set<URL> = []
+    package internal(set) var deletedSessionFileURLs: Set<URL> = []
     /// Admitted moves/copies share the save/deletion tombstone. Deletion drains their I/O before
     /// removing images; workers wait only on handles captured before their own registration.
     var attachmentFileTasksByFileURL: [URL: [UUID: Task<Void, Never>]] = [:]
@@ -117,30 +129,35 @@ actor AgentSessionDataService {
     var metadataIndexReconciliationTasksByFolder: [URL: MetadataIndexReconciliationTaskState] = [:]
     var metadataIndexReconciledThisProcess: Set<URL> = []
 
-    enum AgentSessionMetadataIndexLoadMode {
+    package enum AgentSessionMetadataIndexLoadMode {
         case fast
         case backfillIfMissing
         case forceReconcile
     }
 
-    enum FastMetadataRecordsSource: String {
+    package enum FastMetadataRecordsSource: String {
         case memoryIndex
         case diskIndex
     }
 
-    struct FastMetadataRecordsResult {
-        let records: [AgentSessionMetadataRecord]
-        let source: FastMetadataRecordsSource
+    package struct FastMetadataRecordsResult {
+        package let records: [AgentSessionMetadataRecord]
+        package let source: FastMetadataRecordsSource
+
+        package init(records: [AgentSessionMetadataRecord], source: FastMetadataRecordsSource) {
+            self.records = records
+            self.source = source
+        }
     }
 
     // MARK: - Public API
 
-    enum SaveDurability {
+    package enum SaveDurability {
         case allowCoalescing
         case requireOwnCommit
     }
 
-    enum StrictSaveError: Error {
+    package enum StrictSaveError: Error {
         case superseded
         case accountBindingNotWritable
     }
@@ -148,9 +165,9 @@ actor AgentSessionDataService {
     /// Strict success proves this submission received a writer receipt, not that its data
     /// remains current. The caller must still revalidate admission before use.
     /// Save an AgentSession for a given workspace, returning the file URL on success.
-    func saveAgentSession(
+    package func saveAgentSession(
         _ session: AgentSession,
-        for workspace: WorkspaceModel,
+        for workspace: some AgentSessionWorkspaceTarget,
         preparation: SavePreparation = .canonicalize,
         trustedCanonicalItemCount: Int? = nil,
         durability: SaveDurability = .allowCoalescing
@@ -188,10 +205,10 @@ actor AgentSessionDataService {
         return fileURL
     }
 
-    func renameAgentSession(
+    package func renameAgentSession(
         id: UUID,
         to newName: String,
-        for workspace: WorkspaceModel
+        for workspace: some AgentSessionWorkspaceTarget
     ) async throws {
         let validatedName = AgentSession.validatedName(newName)
         guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -202,7 +219,7 @@ actor AgentSessionDataService {
     }
 
     /// Filename refusal stays outside the load-failure wrapper; physical reads retain it.
-    func validatedSessionData(from fileURL: URL) throws -> Data {
+    package func validatedSessionData(from fileURL: URL) throws -> Data {
         let filename = fileURL.lastPathComponent
         guard filename.starts(with: "AgentSession-"), filename.hasSuffix(".json") else {
             throw AgentSessionDataError.invalidFilename(filename)
@@ -216,7 +233,7 @@ actor AgentSessionDataService {
 
     /// Read-only history presentation. Unlike runtime restoration this must not repair the
     /// payload/index, reconcile worktrees, allocate a writer, or create missing storage.
-    func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {
+    package func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {
         try Task.checkCancellation()
         let folder = directory.appendingPathComponent("AgentSessions")
         let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id)).standardizedFileURL
@@ -235,7 +252,7 @@ actor AgentSessionDataService {
     }
 
     /// Load an AgentSession from disk.
-    func loadAgentSession(from fileURL: URL) async throws -> AgentSession {
+    package func loadAgentSession(from fileURL: URL) async throws -> AgentSession {
         let data = try validatedSessionData(from: fileURL)
         do {
             let session = try decoder.decode(AgentSession.self, from: data)
@@ -281,7 +298,7 @@ actor AgentSessionDataService {
     }
 
     /// Load a lightweight AgentSession suitable for session lists without decoding full items.
-    func loadAgentSessionStub(
+    package func loadAgentSessionStub(
         from fileURL: URL,
         recoverMissingMetadata: Bool = false,
         persistRecoveredMetadata: Bool = false
@@ -399,7 +416,7 @@ actor AgentSessionDataService {
     }
 
     /// Returns a list of AgentSession files in the workspace's AgentSessions folder, sorted by mod date desc.
-    func listAgentSessions(for workspace: WorkspaceModel) async throws -> [URL] {
+    package func listAgentSessions(for workspace: some AgentSessionWorkspaceTarget) async throws -> [URL] {
         guard let agentSessionsFolder = try existingAgentSessionsFolder(for: workspace) else { return [] }
 
         let contents = try FileManager.default.contentsOfDirectory(
@@ -422,8 +439,8 @@ actor AgentSessionDataService {
     }
 
     /// Get lightweight metadata for agent sessions without loading full transcript content.
-    func listAgentSessionsMeta(
-        for workspace: WorkspaceModel,
+    package func listAgentSessionsMeta(
+        for workspace: some AgentSessionWorkspaceTarget,
         limit: Int? = nil
     ) async throws -> [AgentSessionMeta] {
         do {
@@ -478,9 +495,9 @@ actor AgentSessionDataService {
     }
 
     /// Resolves a session reference (UUID string only) to a session ID.
-    func resolveAgentSessionID(
+    package func resolveAgentSessionID(
         reference: String,
-        for workspace: WorkspaceModel
+        for workspace: some AgentSessionWorkspaceTarget
     ) async throws -> UUID? {
         let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -488,9 +505,9 @@ actor AgentSessionDataService {
         return try await loadAgentSession(id: uuid, for: workspace) != nil ? uuid : nil
     }
 
-    func loadAgentSession(
+    package func loadAgentSession(
         reference: String,
-        for workspace: WorkspaceModel
+        for workspace: some AgentSessionWorkspaceTarget
     ) async throws -> AgentSession? {
         guard let sessionID = try await resolveAgentSessionID(reference: reference, for: workspace) else {
             return nil
@@ -499,7 +516,7 @@ actor AgentSessionDataService {
     }
 
     /// Load an agent session by ID without scanning the session directory.
-    func loadAgentSession(id: UUID, for workspace: WorkspaceModel) async throws -> AgentSession? {
+    package func loadAgentSession(id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws -> AgentSession? {
         guard let agentSessionsFolder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         let filename = "AgentSession-\(id.uuidString).json"
         let fileURL = agentSessionsFolder.appendingPathComponent(filename)
@@ -517,56 +534,56 @@ actor AgentSessionDataService {
     // deletion fence is keyed by session, and deleting a transcript we cannot name would leave
     // oversight unable to revoke grants or clear saved intent for it.
     #if DEBUG
-        func test_setWorkspaceRootOverride(_ root: URL?) {
+        package func test_setWorkspaceRootOverride(_ root: URL?) {
             workspaceRootOverrideForTesting = root?.standardizedFileURL
         }
 
-        func test_workspaceRootURL() -> URL {
+        package func test_workspaceRootURL() -> URL {
             workspaceRootURL()
         }
 
-        func test_setBeforeSessionWriteHook(_ hook: (@Sendable (URL) async -> Void)?) async {
+        package func test_setBeforeSessionWriteHook(_ hook: (@Sendable (URL) async -> Void)?) async {
             await diskWriter.test_setBeforeWriteHook(hook)
         }
 
         /// Holds a completed real write before its deletion/metadata completion checks.
-        func test_setAfterSessionWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
+        package func test_setAfterSessionWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
             testAfterSessionWriteHook = hook
         }
 
-        func test_pendingSessionWriteCount(for fileURL: URL) async -> Int {
+        package func test_pendingSessionWriteCount(for fileURL: URL) async -> Int {
             await diskWriter.test_pendingWriteCount(for: fileURL)
         }
 
-        func test_pendingMetadataPublicationCount() -> Int {
+        package func test_pendingMetadataPublicationCount() -> Int {
             metadataPublicationsByURL.count
         }
 
-        func test_setBeforeDeletionAdmissionHook(_ hook: (@Sendable (URL) async -> Void)?) {
+        package func test_setBeforeDeletionAdmissionHook(_ hook: (@Sendable (URL) async -> Void)?) {
             testBeforeDeletionAdmissionHook = hook
         }
 
-        func test_setWorktreeMergeReconciliationHooks(
+        package func test_setWorktreeMergeReconciliationHooks(
             _ hooks: AgentSessionWorktreeMergeReconciliationHooks?
         ) {
             testWorktreeMergeReconciliationHooks = hooks
         }
 
-        func test_setBeforeLoadRepairWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
+        package func test_setBeforeLoadRepairWriteHook(_ hook: (@Sendable (URL) async -> Void)?) {
             testBeforeLoadRepairWriteHook = hook
         }
 
         /// Holds or fails real hydration preparation after its disk result is known (nil or payload);
         /// it never alters the prepared result. Fixtures must reset it to nil.
-        func test_setAfterHydrationPrepareHook(_ hook: (@Sendable (UUID) async throws -> Void)?) {
+        package func test_setAfterHydrationPrepareHook(_ hook: (@Sendable (UUID) async throws -> Void)?) {
             testAfterHydrationPrepareHook = hook
         }
 
-        func runAfterHydrationPrepareHookForTesting(sessionID: UUID) async throws {
+        package func runAfterHydrationPrepareHookForTesting(sessionID: UUID) async throws {
             try await testAfterHydrationPrepareHook?(sessionID)
         }
 
-        func test_waitUntilDeletionTombstone(for fileURL: URL) async {
+        package func test_waitUntilDeletionTombstone(for fileURL: URL) async {
             let fileURL = fileURL.standardizedFileURL
             guard !deletedSessionFileURLs.contains(fileURL) else { return }
             await withCheckedContinuation { continuation in
@@ -576,7 +593,7 @@ actor AgentSessionDataService {
 
         /// Fixture producers must be retired first. Join complete session+metadata publications,
         /// attachment retention and any already-running reconciliation before removing sidecars.
-        func test_drainWorkspaceSidecarIO(forAgentSessionsFolder folder: URL) async {
+        package func test_drainWorkspaceSidecarIO(forAgentSessionsFolder folder: URL) async {
             let key = canonicalMetadataFolderKey(folder)
             if let reconciliation = metadataIndexReconciliationTasksByFolder.removeValue(forKey: key) {
                 reconciliation.task.cancel()
@@ -599,7 +616,7 @@ actor AgentSessionDataService {
             test_clearMetadataIndexCache(forAgentSessionsFolder: folder)
         }
 
-        func test_clearMetadataIndexCache(forAgentSessionsFolder folder: URL) {
+        package func test_clearMetadataIndexCache(forAgentSessionsFolder folder: URL) {
             let key = canonicalMetadataFolderKey(folder)
             invalidateMetadataIndexCache(forFolderKey: key)
             metadataIndexReconciliationTasksByFolder[key]?.task.cancel()
@@ -607,28 +624,28 @@ actor AgentSessionDataService {
             metadataIndexReconciledThisProcess.remove(key)
         }
 
-        func test_metadataIndexWriteCount(forAgentSessionsFolder folder: URL) -> Int {
+        package func test_metadataIndexWriteCount(forAgentSessionsFolder folder: URL) -> Int {
             metadataIndexWriteCountsByFolder[canonicalMetadataFolderKey(folder), default: 0]
         }
 
-        func test_waitForMetadataIndexReconciliation(forAgentSessionsFolder folder: URL) async {
+        package func test_waitForMetadataIndexReconciliation(forAgentSessionsFolder folder: URL) async {
             let task = metadataIndexReconciliationTasksByFolder[canonicalMetadataFolderKey(folder)]?.task
             await task?.value
         }
 
-        func test_pendingMetadataIndexUpdate(forAgentSessionsFolder folder: URL) -> Task<Void, Never>? {
+        package func test_pendingMetadataIndexUpdate(forAgentSessionsFolder folder: URL) -> Task<Void, Never>? {
             metadataIndexUpdateTasksByFolder[canonicalMetadataFolderKey(folder)]?.task
         }
 
-        func test_markMetadataIndexReconciledThisProcess(forAgentSessionsFolder folder: URL) {
+        package func test_markMetadataIndexReconciledThisProcess(forAgentSessionsFolder folder: URL) {
             metadataIndexReconciledThisProcess.insert(canonicalMetadataFolderKey(folder))
         }
 
-        func test_cachedMetadataIndexEntryCount(forAgentSessionsFolder folder: URL) -> Int? {
+        package func test_cachedMetadataIndexEntryCount(forAgentSessionsFolder folder: URL) -> Int? {
             metadataIndexCacheByFolder[canonicalMetadataFolderKey(folder)]?.entries.count
         }
 
-        func test_isMetadataIndexReconciliationScheduled(forAgentSessionsFolder folder: URL) -> Bool {
+        package func test_isMetadataIndexReconciliationScheduled(forAgentSessionsFolder folder: URL) -> Bool {
             metadataIndexReconciliationTasksByFolder[canonicalMetadataFolderKey(folder)] != nil
         }
     #endif
@@ -636,14 +653,14 @@ actor AgentSessionDataService {
     // MARK: - Folder Helpers
 
     /// Reads and deletion of an absent history must not create folders or an empty index.
-    func existingAgentSessionsFolder(for workspace: WorkspaceModel) throws -> URL? {
+    package func existingAgentSessionsFolder(for workspace: some AgentSessionWorkspaceTarget) throws -> URL? {
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
         try AppProfileLocations.current.validateMetadataFile(folder)
         return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
     }
 
     /// Creates (if needed) and returns the "AgentSessions" subfolder for an actual save.
-    func ensureAgentSessionsFolder(for workspace: WorkspaceModel) throws -> URL {
+    package func ensureAgentSessionsFolder(for workspace: some AgentSessionWorkspaceTarget) throws -> URL {
         let baseFolder = try workspaceFolderURL(for: workspace)
         let agentSessionsFolder = baseFolder.appendingPathComponent("AgentSessions")
         try AppProfileLocations.current.validateMetadataFile(agentSessionsFolder)
@@ -654,7 +671,7 @@ actor AgentSessionDataService {
         return agentSessionsFolder
     }
 
-    func workspaceRootURL() -> URL {
+    package func workspaceRootURL() -> URL {
         #if DEBUG
             if let workspaceRootOverrideForTesting {
                 return workspaceRootOverrideForTesting
@@ -663,7 +680,7 @@ actor AgentSessionDataService {
         return Self.defaultWorkspaceRootURL()
     }
 
-    func resolvedWorkspaceFolderURL(for workspace: WorkspaceModel) -> URL {
+    package func resolvedWorkspaceFolderURL(for workspace: some AgentSessionWorkspaceTarget) -> URL {
         WorkspaceSessionSidecarMigration.workspaceDirectory(
             for: workspace,
             root: workspaceRootURL()
@@ -671,7 +688,7 @@ actor AgentSessionDataService {
     }
 
     /// Return the main folder for the workspace.
-    func workspaceFolderURL(for workspace: WorkspaceModel) throws -> URL {
+    package func workspaceFolderURL(for workspace: some AgentSessionWorkspaceTarget) throws -> URL {
         let workspaceDir = resolvedWorkspaceFolderURL(for: workspace)
         try AppProfileLocations.current.validateMetadataFile(workspaceDir)
         if !FileManager.default.fileExists(atPath: workspaceDir.path) {

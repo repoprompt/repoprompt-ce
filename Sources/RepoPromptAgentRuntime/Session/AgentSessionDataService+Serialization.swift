@@ -1,16 +1,14 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
-import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptShared
 
-extension AgentSessionDataService {
+package extension AgentSessionDataService {
     // MARK: - Lightweight decode helpers
 
-    struct LenientContextWindowCapacity: Decodable {
+    internal struct LenientContextWindowCapacity: Decodable {
         let value: AgentContextWindowCapacity?
 
         init(from decoder: Decoder) throws {
@@ -19,7 +17,7 @@ extension AgentSessionDataService {
     }
 
     /// Unknown or malformed modes decode as nil so one bad value cannot fail the header.
-    struct LenientCodexInstructionMode: Decodable {
+    internal struct LenientCodexInstructionMode: Decodable {
         let value: CodexThreadInstructionMode?
 
         init(from decoder: Decoder) throws {
@@ -27,7 +25,7 @@ extension AgentSessionDataService {
         }
     }
 
-    struct AgentSessionHeader: Decodable {
+    internal struct AgentSessionHeader: Decodable {
         let id: UUID
         let serializationVersion: Int?
         let workspaceID: UUID?
@@ -98,8 +96,13 @@ extension AgentSessionDataService {
     }
 
     struct NormalizedLoadedSession {
-        let runtimeSession: AgentSession
-        let persistedSessionToRewrite: AgentSession?
+        package let runtimeSession: AgentSession
+        package let persistedSessionToRewrite: AgentSession?
+
+        package init(runtimeSession: AgentSession, persistedSessionToRewrite: AgentSession?) {
+            self.runtimeSession = runtimeSession
+            self.persistedSessionToRewrite = persistedSessionToRewrite
+        }
     }
 
     enum SavePreparation {
@@ -357,9 +360,9 @@ extension AgentSessionDataService {
         _ operations: [AgentSessionWorktreeMergeOperation]
     ) async -> [AgentSessionWorktreeMergeOperation] {
         #if DEBUG
-            let hooks = testWorktreeMergeReconciliationHooks ?? .live()
+            let hooks = testWorktreeMergeReconciliationHooks ?? resolvedRuntimeHooks.defaultWorktreeMergeReconciliationHooks()
         #else
-            let hooks = AgentSessionWorktreeMergeReconciliationHooks.live()
+            let hooks = resolvedRuntimeHooks.defaultWorktreeMergeReconciliationHooks()
         #endif
         return await AgentSessionWorktreeMergeReconciler.reconcile(operations, hooks: hooks)
     }

@@ -1,11 +1,12 @@
 import Foundation
+import RepoPromptDomainRuntime
 
-extension AgentSessionDataService {
+package extension AgentSessionDataService {
     func agentSessionFilename(for id: UUID) -> String {
         "AgentSession-\(id.uuidString).json"
     }
 
-    struct DeletionAttempts {
+    internal struct DeletionAttempts {
         var activeCount = 0
         var committed = false
         var waiters: [CheckedContinuation<Void, Never>] = []

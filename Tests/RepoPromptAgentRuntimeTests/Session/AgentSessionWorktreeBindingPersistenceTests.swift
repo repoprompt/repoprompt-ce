@@ -1,5 +1,6 @@
+import Foundation
+@testable import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-@testable import RepoPromptApp
 import XCTest
 
 final class AgentSessionWorktreeBindingPersistenceTests: XCTestCase {
@@ -179,13 +180,13 @@ final class AgentSessionWorktreeBindingPersistenceTests: XCTestCase {
         )
     }
 
-    private func makeTemporaryWorkspace() -> WorkspaceModel {
+    private func makeTemporaryWorkspace() -> AgentSessionWorkspaceDescriptor {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionWorktreeBindingPersistenceTests", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        return WorkspaceModel(
+        return AgentSessionWorkspaceDescriptor(
+            id: UUID(),
             name: "Worktree Binding Persistence",
-            repoPaths: ["/tmp/repo"],
             customStoragePath: directory
         )
     }
