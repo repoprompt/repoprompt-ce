@@ -37,24 +37,23 @@ package extension GitService {
             baseEnvironment: processEnvironment(),
             layout: layout
         )
-        let rawOutput = try await runSpoolingAuthorityGit(
-            arguments,
-            layout: layout,
-            environment: environment,
-            resourcePolicy: resourcePolicy,
-            priority: priority,
-            family: .treeInventory
-        )
         do {
+            let rawOutput = try await runSpoolingAuthorityGit(
+                arguments,
+                layout: layout,
+                environment: environment,
+                resourcePolicy: resourcePolicy,
+                priority: priority,
+                family: .treeInventory
+            )
             return try GitLoadedRootTreeInventorySpool(
                 rawOutput: rawOutput,
                 stdoutSHA256: rawOutput.sha256Digest(),
                 treeOID: treeOID,
                 rootPrefix: prefix
             )
-        } catch {
-            // Dropping the only lease unlinks the spool directory.
-            throw error
+        } catch let error as GitSpoolingCommandError {
+            throw Self.targetEvidenceCollectionError(error)
         }
     }
 
