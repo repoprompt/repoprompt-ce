@@ -1,13 +1,11 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
-import RepoPromptFileSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptShared
 
-extension AgentSessionDataService {
+package extension AgentSessionDataService {
     // MARK: - Metadata Index Helpers
 
     func canonicalMetadataFolderKey(_ folder: URL) -> URL {
@@ -356,7 +354,7 @@ extension AgentSessionDataService {
 
     /// Complete disk lineage for retirement. Read raw run state: list stubs normalize active
     /// states to idle on restore and cannot prove that a descendant's work has settled.
-    func persistedChildRetirementRecords(workspace: WorkspaceModel) throws -> [AgentSessionLaneChildRetirementRecord] {
+    func persistedChildRetirementRecords(workspace: some AgentSessionWorkspaceTarget) throws -> [AgentSessionLaneChildRetirementRecord] {
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
         let files: [URL]
         do {
@@ -565,7 +563,7 @@ extension AgentSessionDataService {
     }
 
     private func metadataIndex(
-        for workspace: WorkspaceModel,
+        for workspace: some AgentSessionWorkspaceTarget,
         mode: AgentSessionMetadataIndexLoadMode
     ) async throws -> AgentSessionMetadataIndex? {
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return nil }
@@ -583,7 +581,7 @@ extension AgentSessionDataService {
         }
     }
 
-    func fastMetadataRecordsIfAvailable(for workspace: WorkspaceModel) async throws -> FastMetadataRecordsResult? {
+    func fastMetadataRecordsIfAvailable(for workspace: some AgentSessionWorkspaceTarget) async throws -> FastMetadataRecordsResult? {
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return nil }
         let key = canonicalMetadataFolderKey(folder)
         if let cached = metadataIndexCacheByFolder[key] {
@@ -606,7 +604,7 @@ extension AgentSessionDataService {
     /// Freezes a read-only candidate set. Index membership does not authorize a mutation;
     /// an actionable candidate must still pass `ownedSubagentHeader` at admission.
     func ownedSubagentCensus(
-        ownerID: UUID, workspace: WorkspaceModel, checkBudget: @Sendable () throws -> Void
+        ownerID: UUID, workspace: some AgentSessionWorkspaceTarget, checkBudget: @Sendable () throws -> Void
     ) async throws -> [UUID] {
         try checkBudget()
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return [] }
@@ -642,7 +640,7 @@ extension AgentSessionDataService {
     }
 
     func ownedSubagentHeader(
-        sessionID: UUID, ownerID: UUID, workspace: WorkspaceModel
+        sessionID: UUID, ownerID: UUID, workspace: some AgentSessionWorkspaceTarget
     ) async throws -> AgentSession? {
         guard sessionID != ownerID, let folder = try existingAgentSessionsFolder(for: workspace),
               let candidate = canonicalAgentSessionFile(agentSessionFileURL(id: sessionID, in: folder), in: folder)
@@ -652,7 +650,7 @@ extension AgentSessionDataService {
         return header
     }
 
-    func metadataRecordForSessionID(_ id: UUID, for workspace: WorkspaceModel) async throws -> AgentSessionMetadataRecord? {
+    func metadataRecordForSessionID(_ id: UUID, for workspace: some AgentSessionWorkspaceTarget) async throws -> AgentSessionMetadataRecord? {
         // Exact metadata lookup is a read, including for a workspace with no sessions directory.
         // Oversight uses it before consent; it must not create folders or normalize saved state.
         let folder = resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("AgentSessions")
@@ -669,7 +667,7 @@ extension AgentSessionDataService {
     }
 
     func metadataRecords(
-        for workspace: WorkspaceModel,
+        for workspace: some AgentSessionWorkspaceTarget,
         limit: Int? = nil,
         verifyInventory: Bool = false
     ) async throws -> [AgentSessionMetadataRecord] {
@@ -685,13 +683,13 @@ extension AgentSessionDataService {
     }
 
     func indexedAgentSessionMetadataRecords(
-        for workspace: WorkspaceModel,
+        for workspace: some AgentSessionWorkspaceTarget,
         verifyInventory: Bool = false
     ) async throws -> [AgentSessionMetadataRecord] {
         try await metadataRecords(for: workspace, verifyInventory: verifyInventory)
     }
 
-    func sidebarStreamMetadataRecords(for workspace: WorkspaceModel) async throws -> [AgentSessionMetadataRecord] {
+    func sidebarStreamMetadataRecords(for workspace: some AgentSessionWorkspaceTarget) async throws -> [AgentSessionMetadataRecord] {
         guard let folder = try existingAgentSessionsFolder(for: workspace) else { return [] }
         if let index = await readMetadataIndexIfAvailable(folder: folder) {
             scheduleMetadataIndexReconciliationIfNeeded(
@@ -709,8 +707,8 @@ extension AgentSessionDataService {
     /// Prepares a retired workspace's session copies without changing either storage tree.
     /// The coordinator prepares Chat sidecars too before allowing either family to write.
     func prepareWorkspaceSessionRehome(
-        from sourceWorkspace: WorkspaceModel,
-        to destinationWorkspace: WorkspaceModel
+        from sourceWorkspace: some AgentSessionWorkspaceTarget,
+        to destinationWorkspace: some AgentSessionWorkspaceTarget
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
         let sourceWorkspaceDirectory = resolvedWorkspaceFolderURL(for: sourceWorkspace)
         let destinationWorkspaceDirectory = resolvedWorkspaceFolderURL(for: destinationWorkspace)

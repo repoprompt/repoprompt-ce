@@ -168,10 +168,7 @@ enum AgentModelCatalog {
         }
     }
 
-    struct NormalizedAgentSelection: Equatable {
-        let agent: AgentProviderKind
-        let modelRaw: String
-    }
+    typealias NormalizedAgentSelection = AgentNormalizedSelection
 
     struct CodexMenuGroup: Identifiable, Hashable {
         let baseModelID: String

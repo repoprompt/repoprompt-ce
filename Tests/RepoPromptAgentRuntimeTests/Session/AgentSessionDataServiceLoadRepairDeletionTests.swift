@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import RepoPromptVCS
 import XCTest
 
@@ -246,7 +246,7 @@ final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
 
     private func seedLegacySession(
         service: AgentSessionDataService,
-        workspace: WorkspaceModel,
+        workspace: AgentSessionWorkspaceDescriptor,
         sessionID: UUID
     ) async throws -> URL {
         let seeded = AgentSession(
@@ -364,13 +364,13 @@ final class AgentSessionDataServiceLoadRepairDeletionTests: XCTestCase {
         )
     }
 
-    private func makeTemporaryWorkspace() -> WorkspaceModel {
+    private func makeTemporaryWorkspace() -> AgentSessionWorkspaceDescriptor {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionDataServiceLoadRepairDeletionTests", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        return WorkspaceModel(
+        return AgentSessionWorkspaceDescriptor(
+            id: UUID(),
             name: "Agent Session Load Repair",
-            repoPaths: ["/tmp/repo"],
             customStoragePath: directory
         )
     }
@@ -570,7 +570,7 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
     func testFoldersHaveIndependentCoalescingWindows() async throws {
         let fixture = Fixture()
         defer { fixture.cleanUp() }
-        let other = WorkspaceModel(name: "Other folder", repoPaths: [], customStoragePath: fixture.root.appendingPathComponent("Other"))
+        let other = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Other folder", customStoragePath: fixture.root.appendingPathComponent("Other"))
         var pending: [Task<Void, Never>] = []
         var expected: [(URL, UUID, String)] = []
         for workspace in [fixture.workspace, other] {
@@ -644,12 +644,12 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
 
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("IndexCoalescing-\(UUID())")
-        let gate = TestReleaseFence(name: "fixed metadata index window")
-        let workspace: WorkspaceModel
+        let gate = MetadataIndexCoalescingGate()
+        let workspace: AgentSessionWorkspaceDescriptor
         let service: AgentSessionDataService
 
         init() {
-            workspace = WorkspaceModel(name: "Index coalescing", repoPaths: [], customStoragePath: root)
+            workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Index coalescing", customStoragePath: root)
             let gate = gate
             service = AgentSessionDataService(metadataIndexUpdateDelay: { await gate.enterAndWait() })
         }
@@ -665,6 +665,62 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
         func cleanUp() {
             gate.release()
             try? FileManager.default.removeItem(at: root)
+        }
+    }
+}
+
+private final class MetadataIndexCoalescingGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private let entry = XCTestExpectation(description: "Metadata index coalescing window opened")
+    private var entered = false
+    private var released = false
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var cancelledWaiters = Set<UUID>()
+
+    func enterAndWait() async {
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                let notifyEntered = !entered
+                entered = true
+                let shouldResume = released || Task.isCancelled || cancelledWaiters.remove(waiterID) != nil
+                if !shouldResume {
+                    waiters[waiterID] = continuation
+                }
+                lock.unlock()
+                if notifyEntered {
+                    entry.fulfill()
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            lock.lock()
+            let continuation = waiters.removeValue(forKey: waiterID)
+            if continuation == nil {
+                cancelledWaiters.insert(waiterID)
+            }
+            lock.unlock()
+            continuation?.resume()
+        }
+    }
+
+    func waitUntilEntered() async -> Bool {
+        let result = await XCTWaiter.fulfillment(of: [entry], timeout: 10)
+        XCTAssertEqual(result, .completed, "The metadata index producer did not open its coalescing window")
+        return result == .completed
+    }
+
+    func release() {
+        lock.lock()
+        released = true
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        lock.unlock()
+        for continuation in pending {
+            continuation.resume()
         }
     }
 }

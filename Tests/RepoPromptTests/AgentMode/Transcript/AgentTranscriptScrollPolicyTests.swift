@@ -1102,18 +1102,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
     ) async throws {
         _ = NSApplication.shared
         let feed = Feed(restoredEntries: restoredEntries)
-        let host = NSHostingView(rootView: Pane(feed: feed))
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: Self.viewport), styleMask: [.borderless], backing: .buffered, defer: true)
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        defer {
-            window.contentView = nil
-            window.close()
-        }
+        let pane = MountedPane(feed: feed)
+        defer { pane.close() }
 
         func layout() async throws {
             for _ in 0 ..< 6 {
-                host.layoutSubtreeIfNeeded()
+                pane.host.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(12))
             }
         }
@@ -1121,7 +1115,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         try await layout()
         feed.count = initialCount
         try await layout()
-        let scroll = try XCTUnwrap(Self.scrollView(in: host))
+        let scroll = try XCTUnwrap(Self.scrollView(in: pane.host))
+
+        func bottomGap() -> CGFloat? {
+            scroll.documentView.map { $0.frame.height - scroll.documentVisibleRect.maxY }
+        }
+
         for step in 0 ..< 3 {
             if step > 0 {
                 feed.command = .top
@@ -1130,17 +1129,18 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             }
             feed.revision = step + 1
             feed.command = .bottom(UUID())
-            for _ in 0 ..< 4 {
-                try await layout()
-                if feed.completed == step + 1 { break }
+            // The scroll driver returns before the lazy stack has finished laying out its tail.
+            try await waitForLayout([pane]) {
+                guard feed.settled >= step + 1, !feed.gate.isInFlight, let gap = bottomGap() else { return false }
+                return abs(gap - 16) <= 2
             }
-            XCTAssertEqual(feed.completed, step + 1, "Final row did not get a frame: \(initialCount), step \(step)")
-            let document = try XCTUnwrap(scroll.documentView)
-            XCTAssertEqual(document.frame.height - scroll.documentVisibleRect.maxY, 16, accuracy: 2)
+            XCTAssertEqual(feed.completed, step + 1, "Unexpected scroll count at \(initialCount) rows, step \(step)")
+            XCTAssertEqual(feed.settled, step + 1)
+            XCTAssertEqual(try XCTUnwrap(bottomGap()), 16, accuracy: 2)
             XCTAssertGreaterThan(feed.visibleFrameCount, 0)
         }
 
-        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(pane.window.isVisible)
         guard checkDetached else { return }
         let clip = scroll.contentView
         clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY - 700))
@@ -1156,7 +1156,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             XCTAssertEqual(current.minY, anchor.value.minY, accuracy: 1)
         }
         XCTAssertEqual(feed.completed, 3)
-        XCTAssertFalse(window.isVisible)
+        XCTAssertFalse(pane.window.isVisible)
     }
 
     @MainActor
@@ -1233,6 +1233,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         }
 
         let gate = ProgrammaticScrollGate()
+        var admittedBottomCommandID: UUID?
         var finish: (() -> Void)?
         var holdWitness = false
         var heldWitness: (() -> Void)?
@@ -1241,8 +1242,8 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
 
         func cancelReveal() {
             gate.cancel()
-            pending = nil
             finish = nil
+            pending = nil
         }
 
         var frames: [Int: CGRect] = [:]
@@ -1317,12 +1318,16 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                     apply(.deadline(id), proxy: proxy)
                 }
                 .onChange(of: feed.command) { _, command in
+                    guard feed.command == command else { return }
                     switch command {
                     case .idle: feed.cancelReveal()
                     case .top:
                         feed.cancelReveal()
                         proxy.scrollTo("top", anchor: .top)
                     case let .bottom(id):
+                        // A published command can remain visible after the request settles.
+                        guard feed.admittedBottomCommandID != id else { return }
+                        feed.admittedBottomCommandID = id
                         feed.cancelReveal()
                         feed.gate.schedule(after: 0, settleAfter: 0, onSettled: { feed.settled += 1 }, deferredAction: { finish in
                             feed.finish = finish
@@ -1345,12 +1350,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             case .cancel: feed.cancelReveal()
             case .reveal: driver.revealBottomEntry(id: feed.mountedID(at: pending.entryID))
             case .finish:
+                guard let finish = feed.finish else { return }
+                feed.finish = nil
                 feed.pending = nil
                 driver.scrollToBottom(animated: false)
                 feed.completed += 1
-                let finish = feed.finish
-                feed.finish = nil
-                finish?()
+                finish()
             }
         }
     }

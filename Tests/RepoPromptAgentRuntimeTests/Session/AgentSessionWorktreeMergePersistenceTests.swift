@@ -1,4 +1,5 @@
-@testable import RepoPromptApp
+import Foundation
+@testable import RepoPromptAgentRuntime
 import RepoPromptVCS
 import XCTest
 
@@ -149,13 +150,13 @@ final class AgentSessionWorktreeMergePersistenceTests: XCTestCase {
         )
     }
 
-    private func makeTemporaryWorkspace() -> WorkspaceModel {
+    private func makeTemporaryWorkspace() -> AgentSessionWorkspaceDescriptor {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("AgentSessionWorktreeMergePersistenceTests", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        return WorkspaceModel(
+        return AgentSessionWorkspaceDescriptor(
+            id: UUID(),
             name: "Worktree Merge Persistence",
-            repoPaths: ["/tmp/repo"],
             customStoragePath: directory
         )
     }

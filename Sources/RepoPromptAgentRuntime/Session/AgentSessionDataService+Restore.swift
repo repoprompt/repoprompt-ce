@@ -1,9 +1,8 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-extension AgentSessionDataService {
+package extension AgentSessionDataService {
     func buildSidebarIndexStream(
         _ request: AgentSessionSidebarBuildRequest,
         batchSize: Int = 8
@@ -620,9 +619,9 @@ extension AgentSessionDataService {
 
             let persistedRunState = agentSession.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))
             let normalizedRunState = AgentSessionRestoreSupport.normalizeColdRestoredRunState(persistedRunState)
-            let normalizedSelection = AgentModelCatalog.normalizePersistedSelection(
-                agentRaw: agentSession.agentKind,
-                modelRaw: agentSession.agentModel
+            let normalizedSelection = resolvedRuntimeHooks.normalizePersistedSelection(
+                agentSession.agentKind,
+                agentSession.agentModel
             )
             let transcriptPolicy = AgentTranscriptImportPolicy.liveSession(
                 hidePendingQuestionToolCall: request.hasPendingQuestionUI
