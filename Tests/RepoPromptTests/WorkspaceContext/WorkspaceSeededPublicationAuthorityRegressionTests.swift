@@ -4,6 +4,7 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptShared
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
@@ -429,7 +430,7 @@ import XCTest
             else {
                 throw seededAuthorityFixtureFailure("The source repository disappeared before real worktree creation: \(source.path).")
             }
-            let creation: GitWorktreeCreateResult
+            let creation: WorkspaceGitWorktreeCreateResult
             do {
                 creation = try await git.createWorktreeWithResult(
                     request: plan.createRequest,

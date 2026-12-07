@@ -1,15 +1,14 @@
 import Foundation
 import RepoPromptFoundation
 import RepoPromptSettingsCore
-import RepoPromptVCS
 import RepoPromptWorkspaceCore
 
 /// Background actor that handles all VCS (git/jj) operations off the main thread.
 /// Communicates with `GitViewModel` via `AsyncStream<GitStatusSnapshot>`.
-actor GitStatusActor {
+package actor GitStatusActor {
     // MARK: - Types
 
-    enum Trigger {
+    package enum Trigger {
         case initial
         case rootChanged
         case modeChanged
@@ -19,33 +18,81 @@ actor GitStatusActor {
         case branchChanged
     }
 
-    struct RepoDetection {
-        let rootPath: String
-        let isGitRepo: Bool // Kept for compatibility; true for any VCS (git or jj)
-        let backendKind: VCSBackendKind?
-        let gitWorktreeContext: GitWorktreeContextSummary?
+    package struct RepoDetection {
+        package let rootPath: String
+        package let isGitRepo: Bool // Kept for compatibility; true for any VCS (git or jj)
+        package let backendKind: VCSBackendKind?
+        package let gitWorktreeContext: GitWorktreeContextSummary?
+
+        package init(
+            rootPath: String,
+            isGitRepo: Bool,
+            backendKind: VCSBackendKind?,
+            gitWorktreeContext: GitWorktreeContextSummary?
+        ) {
+            self.rootPath = rootPath
+            self.isGitRepo = isGitRepo
+            self.backendKind = backendKind
+            self.gitWorktreeContext = gitWorktreeContext
+        }
     }
 
-    struct GitStatusSnapshot {
-        let rootPath: String
-        let gitRootPath: String? // VCS root path (git or jj)
-        let isGitRepo: Bool // Kept for compatibility; true for any VCS
-        let backendKind: VCSBackendKind?
+    package struct GitStatusSnapshot {
+        package let rootPath: String
+        package let gitRootPath: String? // VCS root path (git or jj)
+        package let isGitRepo: Bool // Kept for compatibility; true for any VCS
+        package let backendKind: VCSBackendKind?
 
-        let unstagedFiles: [VCSUncommittedFile]
-        let currentBranch: String?
-        let availableBranches: [VCSBranch]
-        let availableRemoteBranches: [VCSBranch]
-        let availableTags: [VCSTag]
-        let gitWorktreeContext: GitWorktreeContextSummary?
+        package let unstagedFiles: [VCSUncommittedFile]
+        package let currentBranch: String?
+        package let availableBranches: [VCSBranch]
+        package let availableRemoteBranches: [VCSBranch]
+        package let availableTags: [VCSTag]
+        package let gitWorktreeContext: GitWorktreeContextSummary?
 
-        let totalAdditions: Int
-        let totalDeletions: Int
-        let commitDelta: (ahead: Int, behind: Int)?
-        let errorMessage: String?
+        package let totalAdditions: Int
+        package let totalDeletions: Int
+        package let commitDelta: (ahead: Int, behind: Int)?
+        package let errorMessage: String?
 
-        let trigger: Trigger
-        let generation: Int
+        package let trigger: Trigger
+        package let generation: Int
+
+        package init(
+            rootPath: String,
+            gitRootPath: String?,
+            isGitRepo: Bool,
+            backendKind: VCSBackendKind?,
+            unstagedFiles: [VCSUncommittedFile],
+            currentBranch: String?,
+            availableBranches: [VCSBranch],
+            availableRemoteBranches: [VCSBranch],
+            availableTags: [VCSTag],
+            gitWorktreeContext: GitWorktreeContextSummary?,
+            totalAdditions: Int,
+            totalDeletions: Int,
+            commitDelta: (ahead: Int, behind: Int)?,
+            errorMessage: String?,
+            trigger: Trigger,
+            generation: Int
+        ) {
+            self.rootPath = rootPath
+            self.gitRootPath = gitRootPath
+            self.isGitRepo = isGitRepo
+            self.backendKind = backendKind
+            self.unstagedFiles = unstagedFiles
+            self.currentBranch = currentBranch
+            self.availableBranches = availableBranches
+            self.availableRemoteBranches = availableRemoteBranches
+            self.availableTags = availableTags
+            self.gitWorktreeContext = gitWorktreeContext
+            self.totalAdditions = totalAdditions
+            self.totalDeletions = totalDeletions
+            self.commitDelta = commitDelta
+            self.errorMessage = errorMessage
+            self.trigger = trigger
+            self.generation = generation
+        }
     }
 
     // MARK: - Private State
@@ -101,7 +148,7 @@ actor GitStatusActor {
 
     // MARK: - Public Stream
 
-    nonisolated var statusStream: AsyncStream<GitStatusSnapshot> {
+    package nonisolated var statusStream: AsyncStream<GitStatusSnapshot> {
         AsyncStream { continuation in
             Task {
                 await self.setStatusContinuation(continuation)
@@ -122,7 +169,7 @@ actor GitStatusActor {
 
     // MARK: - Init
 
-    init(vcsService: VCSService = .shared, diffEngine: GitDiffEngine = .shared) {
+    package init(vcsService: VCSService = .shared, diffEngine: GitDiffEngine = .shared) {
         self.vcsService = vcsService
         self.diffEngine = diffEngine
     }
@@ -134,7 +181,7 @@ actor GitStatusActor {
     // MARK: - Root Management
 
     /// Update the list of workspace roots and return detection results
-    func updateRoots(_ roots: [String]) async -> [RepoDetection] {
+    package func updateRoots(_ roots: [String]) async -> [RepoDetection] {
         guard !isShutDown else { return [] }
         let previousRoots = Set(workspaceRoots)
         let currentRoots = Set(roots)
@@ -200,7 +247,7 @@ actor GitStatusActor {
 
     /// Best-effort cache release on window close; an in-flight refresh can repopulate it.
     /// Poller teardown policy is unchanged.
-    func invalidateUntrackedStats() async {
+    package func invalidateUntrackedStats() async {
         let backend = await vcsService.gitBackend()
         for root in Set(rootInfos.values.compactMap(\.repoRootPath)) {
             await backend.invalidateUntrackedStats(at: URL(fileURLWithPath: root))
@@ -255,11 +302,11 @@ actor GitStatusActor {
         }
     }
 
-    func gitEnabledRootPaths() -> [String] {
+    package func gitEnabledRootPaths() -> [String] {
         workspaceRoots.filter { rootInfos[$0]?.isRepo ?? false }
     }
 
-    func setSelectedRoot(_ rootPath: String?) async {
+    package func setSelectedRoot(_ rootPath: String?) async {
         guard !isShutDown, selectedRootPath != rootPath else { return }
         selectedRootPath = rootPath
         await refresh(trigger: .rootChanged)
@@ -267,7 +314,7 @@ actor GitStatusActor {
 
     // MARK: - Mode & Branch Management
 
-    func setInclusionMode(_ mode: GitDiffInclusionMode) async {
+    package func setInclusionMode(_ mode: GitDiffInclusionMode) async {
         guard !isShutDown, inclusionMode != mode else { return }
         inclusionMode = mode
 
@@ -279,21 +326,21 @@ actor GitStatusActor {
         }
     }
 
-    func setSelectedDiffBranch(_ branch: String) async {
+    package func setSelectedDiffBranch(_ branch: String) async {
         guard !isShutDown, selectedDiffBranch != branch else { return }
         selectedDiffBranch = branch
         await refresh(trigger: .branchChanged)
     }
 
-    func getSelectedDiffBranch() -> String {
+    package func getSelectedDiffBranch() -> String {
         selectedDiffBranch
     }
 
-    func loadGitBranchSwitchOptions(forRootPath rootPath: String) async throws -> GitBranchSwitchOptions {
+    package func loadGitBranchSwitchOptions(forRootPath rootPath: String) async throws -> GitBranchSwitchOptions {
         try await vcsService.gitBranchSwitchOptions(at: URL(fileURLWithPath: rootPath))
     }
 
-    func preflightGitBranchSwitch(
+    package func preflightGitBranchSwitch(
         branchName: String,
         forRootPath rootPath: String
     ) async throws -> GitBranchSwitchPreflight {
@@ -303,7 +350,7 @@ actor GitStatusActor {
         )
     }
 
-    func switchGitBranch(
+    package func switchGitBranch(
         _ request: GitBranchSwitchRequest,
         forRootPath rootPath: String
     ) async throws -> (GitBranchSwitchResult, GitWorktreeContextSummary?) {
@@ -394,7 +441,7 @@ actor GitStatusActor {
     // MARK: - Status Refresh
 
     @discardableResult
-    func refresh(trigger: Trigger) async -> GitStatusSnapshot? {
+    package func refresh(trigger: Trigger) async -> GitStatusSnapshot? {
         guard !isShutDown else { return nil }
         activeRefreshes += 1
         defer {
@@ -611,14 +658,14 @@ actor GitStatusActor {
         pollingTask = nil
     }
 
-    func restartPollingIfNeeded() {
+    package func restartPollingIfNeeded() {
         guard !isShutDown else { return }
         stopPolling()
         startPollingIfNeeded()
     }
 
     /// Terminal window teardown: late mode/root updates must not restart this actor's poller.
-    func shutdown() async {
+    package func shutdown() async {
         isShutDown = true
         pollingTask?.cancel()
         statusContinuation?.finish()
@@ -638,20 +685,20 @@ actor GitStatusActor {
     }
 
     #if DEBUG
-        func test_setRefreshDrainStarted(_ callback: (@Sendable () -> Void)?) {
+        package func test_setRefreshDrainStarted(_ callback: (@Sendable () -> Void)?) {
             test_refreshDrainStarted = callback
         }
 
-        func test_setPollingWait(_ wait: @escaping @Sendable () async throws -> Void) {
+        package func test_setPollingWait(_ wait: @escaping @Sendable () async throws -> Void) {
             precondition(pollingTask == nil && !isShutDown)
             waitForNextPoll = wait
         }
 
-        var test_hasPollingTask: Bool {
+        package var test_hasPollingTask: Bool {
             pollingTask != nil
         }
 
-        var test_latestSnapshot: GitStatusSnapshot? {
+        package var test_latestSnapshot: GitStatusSnapshot? {
             latestSnapshot
         }
     #endif
@@ -665,7 +712,7 @@ actor GitStatusActor {
         return await refresh(trigger: .explicitRefresh)
     }
 
-    func generateDiff(
+    package func generateDiff(
         rootPath: String,
         inclusionMode: GitDiffInclusionMode,
         selectedAbsolutePaths: [String],
@@ -704,7 +751,7 @@ actor GitStatusActor {
     }
 
     /// Get the latest snapshot synchronously (useful for checking current state)
-    func getLatestSnapshot() -> GitStatusSnapshot? {
+    package func getLatestSnapshot() -> GitStatusSnapshot? {
         latestSnapshot
     }
 }

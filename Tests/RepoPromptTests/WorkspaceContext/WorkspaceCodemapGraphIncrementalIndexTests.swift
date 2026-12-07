@@ -4,6 +4,7 @@ import RepoPromptCodeMapCore
 import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptPersistence
+import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 @testable import RepoPromptWorkspaceContextTestSupport
 import XCTest

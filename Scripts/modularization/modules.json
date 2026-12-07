@@ -331,6 +331,8 @@
         "RepoPromptInstrumentation",
         "RepoPromptDomainRuntime",
         "RepoPromptFileSystem",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
         "RepoPromptWorkspaceCore"
       ],
       "test_target": "RepoPromptVCSTests",
@@ -460,7 +462,13 @@
     "RepoPromptVCSTests": {
       "source_root": "Tests/RepoPromptVCSTests",
       "allowed_dependencies": [
-        "RepoPromptVCS"
+        "RepoPromptVCS",
+        "RepoPromptDomainRuntime",
+        "RepoPromptFileSystem",
+        "RepoPromptSettingsCore",
+        "RepoPromptShared",
+        "RepoPromptTestSupport",
+        "RepoPromptWorkspaceCore"
       ]
     },
     "RepoPromptSettingsCoreTests": {
@@ -510,6 +518,8 @@
         "RepoPromptFileSystem",
         "RepoPromptFoundation",
         "RepoPromptPersistence",
+        "RepoPromptTestSupport",
+        "RepoPromptVCS",
         "RepoPromptWorkspaceCore"
       ]
     },
@@ -987,7 +997,19 @@
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeDefaultPathPlanner.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeIncludeCopier.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeMergePreviewPublisher.swift",
-        "Sources/RepoPrompt/Infrastructure/VCS/JujutsuBackend.swift"
+        "Sources/RepoPrompt/Infrastructure/VCS/JujutsuBackend.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitBackend.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+BlobsLogAndParsers.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+DiffsAndBranches.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+ProcessExecution.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+WorktreeMerge.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitStatusActor.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/VCSLibraryAdapters.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/VCSService.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/VCSService+SharedWorktreeListing.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/WorkspaceRootCreationReceiptCoordinator.swift"
       ]
     },
     "Persistence": {
@@ -1037,7 +1059,10 @@
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorkspaceMetadataMonitor.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorkspacePolicyCanonicalizationDiagnostics.swift",
         "Sources/RepoPrompt/Infrastructure/VCS/GitWorkspaceStateAuthority.swift",
-        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeInitializationModels.swift"
+        "Sources/RepoPrompt/Infrastructure/VCS/GitWorktreeInitializationModels.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+PrefixControlEvidence.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+TargetEvidenceAndAuthority.swift",
+        "Sources/RepoPrompt/Infrastructure/VCS/GitService+WorktreeAuthorityAndClone.swift"
       ]
     },
     "MCPServerTransport": {

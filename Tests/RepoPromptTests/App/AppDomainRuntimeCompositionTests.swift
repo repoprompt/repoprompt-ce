@@ -10,6 +10,7 @@ import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared
+import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import SQLite3

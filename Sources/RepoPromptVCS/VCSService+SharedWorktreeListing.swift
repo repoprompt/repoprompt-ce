@@ -1,54 +1,71 @@
 import Foundation
-import RepoPromptVCS
 import RepoPromptWorkspaceCore
 
 // MARK: - Shared Worktree Listing
 
 /// Configuration for the process-wide worktree listing shared by periodic Git context refreshes.
-struct SharedWorktreeListingConfiguration {
+package struct SharedWorktreeListingConfiguration {
     /// Retains a completed listing for one `GitViewModel` context-refresh interval (2.5 s).
     /// Enumeration duration does not consume this freshness interval.
-    static let defaultTimeToLive: TimeInterval = 2.5
+    package static let defaultTimeToLive: TimeInterval = 2.5
 
-    var timeToLive: TimeInterval = Self.defaultTimeToLive
+    package var timeToLive: TimeInterval = Self.defaultTimeToLive
     /// Separate from completed-result freshness: cancel a slow shared enumeration, then retain
     /// its flight until the worker drains so a stalled worker cannot create overlapping retries.
-    var maximumFlightDuration: Duration = .seconds(120)
+    package var maximumFlightDuration: Duration = .seconds(120)
     /// Test seam for the cancellation deadline; production uses the monotonic task clock.
-    var waitForFlightDeadline: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    package var waitForFlightDeadline: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     /// Monotonic clock in seconds.
-    var now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    package var now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Test seam replacing `git worktree list` plus per-worktree layout resolution.
-    var lister: (@Sendable (URL) async throws -> [GitWorktreeDescriptor])?
+    package var lister: (@Sendable (URL) async throws -> [GitWorktreeDescriptor])?
     /// Test seam for the Git subprocess environment. By default the sharing decision reads the
     /// exact environment prepared by the same `GitService` that runs the enumeration.
-    var gitProcessEnvironment: (@Sendable () async -> [String: String])?
+    package var gitProcessEnvironment: (@Sendable () async -> [String: String])?
+
+    package init(
+        timeToLive: TimeInterval = Self.defaultTimeToLive,
+        maximumFlightDuration: Duration = .seconds(120),
+        waitForFlightDeadline: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        lister: (@Sendable (URL) async throws -> [GitWorktreeDescriptor])? = nil,
+        gitProcessEnvironment: (@Sendable () async -> [String: String])? = nil
+    ) {
+        self.timeToLive = timeToLive
+        self.maximumFlightDuration = maximumFlightDuration
+        self.waitForFlightDeadline = waitForFlightDeadline
+        self.now = now
+        self.lister = lister
+        self.gitProcessEnvironment = gitProcessEnvironment
+    }
 }
 
 /// Cache entries, in-flight enumerations, and the invalidation generation.
-struct SharedWorktreeListingState {
-    struct Entry {
+package struct SharedWorktreeListingState {
+    package struct Entry {
         let descriptors: [GitWorktreeDescriptor]
         let completedAt: TimeInterval
     }
 
-    struct Flight {
+    package struct Flight {
         let id: UInt64
         let generation: UInt64
         let task: Task<[GitWorktreeDescriptor], Error>
         let deadlineTask: Task<Void, Never>
     }
 
-    var entries: [String: Entry] = [:]
-    var flights: [String: Flight] = [:]
-    var generation: UInt64 = 0
-    var nextFlightID: UInt64 = 0
+    package var entries: [String: Entry] = [:]
+    package var flights: [String: Flight] = [:]
+    package var generation: UInt64 = 0
+    package var nextFlightID: UInt64 = 0
     /// Number of requests that joined an in-flight enumeration (diagnostics and tests).
-    var joinedFlightCount: UInt64 = 0
+    package var joinedFlightCount: UInt64 = 0
     /// Standardized repo-root path -> cache key; a `nil` value marks a root that must bypass the cache.
-    var keyByRootPath: [String: SharedWorktreeListingKey?] = [:]
+    package var keyByRootPath: [String: SharedWorktreeListingKey?] = [:]
     /// Memoized: sharing is disabled when Git subprocesses inherit a repository location.
-    var environmentAllowsSharing: Bool?
+    package var environmentAllowsSharing: Bool?
+
+    package init() {}
 }
 
 private enum SharedWorktreeListingError: Error {
@@ -58,7 +75,7 @@ private enum SharedWorktreeListingError: Error {
 /// Identifies one repository's listing. Enumeration always runs from `mainRoot`, so neither the
 /// working directory nor the Git environment depends on which caller started it (a caller whose
 /// own worktree was removed cannot fail the shared enumeration for healthy callers).
-struct SharedWorktreeListingKey: Hashable {
+package struct SharedWorktreeListingKey: Hashable {
     let commonDirPath: String
     let mainRoot: URL
 
@@ -67,7 +84,7 @@ struct SharedWorktreeListingKey: Hashable {
     }
 }
 
-extension VCSService {
+package extension VCSService {
     /// Worktree listing for periodic, read-only Git context refreshes, shared across windows.
     ///
     /// Every window refreshes its Git worktree context every ~2.5 s. Each refresh runs

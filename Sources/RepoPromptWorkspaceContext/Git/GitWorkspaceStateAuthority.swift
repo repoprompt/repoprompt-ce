@@ -129,7 +129,13 @@ private final class GitWorkspaceAuthoritySynchronousState: @unchecked Sendable {
 /// is always bracketed by a scope-bound capture token and conditional install;
 /// reusable snapshot storage/eviction is bounded and remains observation-only.
 package actor GitWorkspaceStateAuthority {
-    package static let shared = GitWorkspaceStateAuthority()
+    package static let shared: GitWorkspaceStateAuthority = {
+        let authority = GitWorkspaceStateAuthority()
+        GitMutationLifecycleHooks.installDefaultObserverProvider {
+            GitWorkspaceAuthorityMutationObserver(authority: authority)
+        }
+        return authority
+    }()
 
     #if DEBUG
         struct Snapshot: Equatable {

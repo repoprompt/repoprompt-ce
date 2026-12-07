@@ -1,18 +1,7 @@
-import CryptoKit
-import Darwin
 import Foundation
-import OSLog
-import RepoPromptDomainRuntime
-import RepoPromptFileSystem
-import RepoPromptInstrumentation
-import RepoPromptPersistence
-import RepoPromptProcess
 import RepoPromptShared
-import RepoPromptVCS
-import RepoPromptWorkspaceContext
-import RepoPromptWorkspaceCore
 
-extension GitService {
+package extension GitService {
     // MARK: - Worktree Merge Primitives
 
     func getMergeBase(sourceHead: String, targetHead: String, at repoURL: URL) async throws -> String {
@@ -248,7 +237,7 @@ extension GitService {
         sourceHead: String,
         at targetRepoURL: URL
     ) async throws -> GitWorktreeMergeState {
-        try await withWorkspaceAuthorityMutation(at: targetRepoURL, kind: .mergeApply) {
+        try await withMutationLifecycle(at: targetRepoURL, kind: .mergeApply) {
             try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge apply")
@@ -270,7 +259,7 @@ extension GitService {
         message: String,
         at targetRepoURL: URL
     ) async throws -> (state: GitWorktreeMergeState, commit: String?) {
-        try await withWorkspaceAuthorityMutation(at: targetRepoURL, kind: .mergeApply) {
+        try await withMutationLifecycle(at: targetRepoURL, kind: .mergeApply) {
             try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge apply")
@@ -299,7 +288,7 @@ extension GitService {
         message: String,
         beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> (state: GitWorktreeMergeState, commit: String?) {
-        try await withWorkspaceAuthorityMutation(at: targetEndpoint.url, kind: .mergeApply) {
+        try await withMutationLifecycle(at: targetEndpoint.url, kind: .mergeApply) {
             try await withWorktreeMergeAdvisoryLock(at: targetEndpoint.url) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge apply")
@@ -329,7 +318,7 @@ extension GitService {
     }
 
     func commitWorktreeMerge(message: String, at targetRepoURL: URL) async throws -> String {
-        try await withWorkspaceAuthorityMutation(at: targetRepoURL, kind: .mergeCommit) {
+        try await withMutationLifecycle(at: targetRepoURL, kind: .mergeCommit) {
             try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge commit")
@@ -340,7 +329,7 @@ extension GitService {
     }
 
     func continueWorktreeMerge(message: String, at targetRepoURL: URL) async throws -> String {
-        try await withWorkspaceAuthorityMutation(at: targetRepoURL, kind: .mergeContinue) {
+        try await withMutationLifecycle(at: targetRepoURL, kind: .mergeContinue) {
             try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge continue")
@@ -353,7 +342,7 @@ extension GitService {
     func abortWorktreeMerge(at targetRepoURL: URL) async throws -> Bool {
         let state = try await inspectMergeState(at: targetRepoURL)
         guard state.inProgress else { return false }
-        return try await withWorkspaceAuthorityMutation(at: targetRepoURL, kind: .mergeAbort) {
+        return try await withMutationLifecycle(at: targetRepoURL, kind: .mergeAbort) {
             try await withWorktreeMergeAdvisoryLock(at: targetRepoURL) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge abort")
@@ -373,7 +362,7 @@ extension GitService {
         message: String,
         beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> String {
-        try await withWorkspaceAuthorityMutation(at: targetEndpoint.url, kind: .mergeContinue) {
+        try await withMutationLifecycle(at: targetEndpoint.url, kind: .mergeContinue) {
             try await withWorktreeMergeAdvisoryLock(at: targetEndpoint.url) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge continue")
@@ -395,7 +384,7 @@ extension GitService {
         targetEndpoint: GitWorktreeMergeEndpoint,
         beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> Bool {
-        try await withWorkspaceAuthorityMutation(at: targetEndpoint.url, kind: .mergeAbort) {
+        try await withMutationLifecycle(at: targetEndpoint.url, kind: .mergeAbort) {
             try await withWorktreeMergeAdvisoryLock(at: targetEndpoint.url) { [weak self] in
                 guard let self else {
                     throw GitError(message: "git service was released before merge abort")

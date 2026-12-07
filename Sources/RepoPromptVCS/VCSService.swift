@@ -1,6 +1,4 @@
 import Foundation
-import RepoPromptVCS
-import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 // MARK: - VCS Resolved Repo
@@ -64,10 +62,10 @@ public actor VCSService {
 
     /// Configuration for the process-wide shared worktree listing used by periodic
     /// Git context refreshes. See `VCSService+SharedWorktreeListing.swift`.
-    let sharedWorktreeListingConfiguration: SharedWorktreeListingConfiguration
+    package let sharedWorktreeListingConfiguration: SharedWorktreeListingConfiguration
 
     /// Entries, in-flight enumerations, and invalidation generation for the shared listing.
-    var sharedWorktreeListing = SharedWorktreeListingState()
+    package var sharedWorktreeListing = SharedWorktreeListingState()
 
     // MARK: - Initialization
 
@@ -75,7 +73,7 @@ public actor VCSService {
         self.init(jjRunner: jjRunner, sharedWorktreeListingConfiguration: SharedWorktreeListingConfiguration())
     }
 
-    init(
+    package init(
         jjRunner: JJCommandRunner,
         sharedWorktreeListingConfiguration: SharedWorktreeListingConfiguration
     ) {
@@ -86,7 +84,7 @@ public actor VCSService {
     // MARK: - Backend Access
 
     /// Get the Git backend instance.
-    func gitBackend() -> GitBackend {
+    package func gitBackend() -> GitBackend {
         if let existing = _gitBackend {
             return existing
         }
@@ -162,7 +160,7 @@ public actor VCSService {
 
     /// Resolve a repository for an MCP read at an explicitly authorized workspace root.
     /// Do not reuse unrestricted discovery caches or run parent-searching command fallbacks.
-    func resolveRepoForRead(at root: URL, authorizedRoots: [URL]) async -> VCSResolvedRepo? {
+    package func resolveRepoForRead(at root: URL, authorizedRoots: [URL]) async -> VCSResolvedRepo? {
         let rootPaths = authorizedRoots.map(\.path)
         guard GitRepoRootAuthorization.isPathWithinAuthorizedRoots(root.path, roots: rootPaths) else { return nil }
         let jjDirectory = root.appendingPathComponent(".jj")
@@ -287,7 +285,7 @@ public actor VCSService {
 
     /// Drop the cached resolution of one repository root only (no shared-listing invalidation),
     /// e.g. when its worktree listing shows the root now belongs to a different repository.
-    func dropCachedResolution(forRepoRoot url: URL) {
+    package func dropCachedResolution(forRepoRoot url: URL) {
         let path = url.standardizedFileURL.path
         resolvedRepoCache.removeValue(forKey: path)
         backendKindCache.removeValue(forKey: path)
@@ -361,7 +359,6 @@ public actor VCSService {
     /// Detect the VCS type and find the repository root.
     private func detectAndResolve(from url: URL) async -> VCSResolvedRepo? {
         let fm = FileManager.default
-        let startPath = url.standardizedFileURL.path
 
         // Walk up the directory tree looking for .jj or .git
         var currentURL = url.standardizedFileURL
@@ -461,7 +458,7 @@ public actor VCSService {
 
 // MARK: - VCS Service Extensions for Common Operations
 
-public extension VCSService {
+package extension VCSService {
     /// Get the current HEAD ID for a repository.
     func getHeadID(at repoURL: URL) async throws -> String {
         let backend = await backend(forRepoRoot: repoURL)
@@ -523,7 +520,7 @@ public extension VCSService {
     }
 }
 
-extension VCSService {
+package extension VCSService {
     func gitBranchSwitchOptions(at repoURL: URL) async throws -> GitBranchSwitchOptions {
         let resolved = try await requireGitBranchSwitchRepo(repoURL, operation: "branch_switch_options")
         return try await gitBackend().gitBranchSwitchOptions(at: resolved.rootURL)
@@ -559,7 +556,7 @@ extension VCSService {
     }
 }
 
-public extension VCSService {
+package extension VCSService {
     /// Get the working status.
     func getWorkingStatus(at repoURL: URL) async throws -> VCSWorkingStatus {
         let backend = await backend(forRepoRoot: repoURL)
@@ -732,10 +729,9 @@ public extension VCSService {
     }
 
     /// Create a Git worktree and keep best-effort `.worktreeinclude` copy details.
-    internal func createGitWorktreeWithResult(
+    func createGitWorktreeWithResult(
         request: GitWorktreeCreateRequest,
         at repoURL: URL,
-        initializationContext: GitWorktreeInitializationContext? = nil,
         beforeCommit: (@Sendable () async throws -> Void)? = nil
     ) async throws -> GitWorktreeCreateResult {
         let resolved = await resolveRepo(from: repoURL)
@@ -751,7 +747,6 @@ public extension VCSService {
             result = try await gitBackend().createWorktreeWithResult(
                 request: request,
                 at: resolved.rootURL,
-                initializationContext: initializationContext,
                 beforeCommit: beforeCommit
             )
         } catch {
@@ -921,12 +916,12 @@ public extension VCSService {
         }
     }
 
-    internal struct WorktreeMergeAbortCompletionFailure: LocalizedError {
-        let target: GitWorktreeMergeEndpoint
-        let aborted: Bool
-        let detail: String
+    struct WorktreeMergeAbortCompletionFailure: LocalizedError {
+        package let target: GitWorktreeMergeEndpoint
+        package let aborted: Bool
+        package let detail: String
 
-        var errorDescription: String? {
+        package var errorDescription: String? {
             "Git abort completed at \(target.path) (aborted=\(aborted)), but its final HEAD could not be read. \(detail)"
         }
     }

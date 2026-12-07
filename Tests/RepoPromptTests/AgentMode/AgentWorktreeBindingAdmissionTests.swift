@@ -8,6 +8,7 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore

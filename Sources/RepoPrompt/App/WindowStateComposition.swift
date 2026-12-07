@@ -256,6 +256,7 @@ enum WindowStateCompositionFactory {
     ) -> WindowStateComposition {
         WorkspaceContextStartupInstrumentation.install(AppWorkspaceStartupEventRecorder())
         WorkspaceExternalReadWorkHooks.install(AppWorkspaceExternalReadWorkRecorder())
+        VCSAppIntegration.installHooks()
         #if DEBUG
             WorkspacePreparationInstrumentation.install(AppWorkspacePreparationRecorderProvider())
             WorkspaceRootLoadFieldHooks.install(AppWorkspaceRootLoadFieldProvider())

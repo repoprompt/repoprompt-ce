@@ -7,6 +7,7 @@ import RepoPromptDomainRuntime
 @testable import RepoPromptMCPServer
 import RepoPromptPersistence
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
 import RepoPromptVCS
 import RepoPromptWorkspaceContext
 import XCTest

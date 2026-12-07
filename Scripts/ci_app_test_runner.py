@@ -117,7 +117,7 @@ SLOW_SUITE_ESTIMATES = (
     ('RepoPromptTests.MCPExportWatchdogIntegrationTests', 59961, 44),
     ('RepoPromptTests.SessionAdminInventoryReadTests', 271613, 76),
     ('RepoPromptTests.SessionAdminWorktreeRecoveryTests', 265402, 36),
-    ('RepoPromptTests.VCSServiceSharedWorktreeListingTests', 34639, 22),
+    ('RepoPromptVCSTests.VCSServiceSharedWorktreeListingTests', 34639, 22),
     ('RepoPromptTests.WorkspaceRootCatalogDeltaTests', 262369, 6),
     ('RepoPromptTests.WorktreeBindingProviderRegressionTests', 132446, 33),
     ('RepoPromptWorkspaceContextTests.WorkspaceCodemapGraphIncrementalIndexOwningTests', 32280, 8),

@@ -1,18 +1,8 @@
-import CryptoKit
-import Darwin
 import Foundation
-import OSLog
-import RepoPromptDomainRuntime
 import RepoPromptFileSystem
-import RepoPromptInstrumentation
-import RepoPromptPersistence
-import RepoPromptProcess
 import RepoPromptShared
-import RepoPromptVCS
-import RepoPromptWorkspaceContext
-import RepoPromptWorkspaceCore
 
-extension GitService {
+package extension GitService {
     func gitBlobObjectFormat(at repositoryRoot: URL) async throws -> GitObjectFormat {
         let (stdout, stderr, exitCode) = try await runGit(
             ["rev-parse", "--show-object-format"],

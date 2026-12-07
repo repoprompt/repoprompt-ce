@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptPersistence
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 
 final class CodemapRuntimeTracker: @unchecked Sendable {

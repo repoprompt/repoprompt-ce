@@ -212,6 +212,7 @@ enum MCPToolWorkCountDiagnostics {
         operation: String,
         _ body: () async throws -> T
     ) async rethrows -> T {
+        VCSAppIntegration.installHooks()
         #if DEBUG
             let capture = GitInvocationCapture(
                 operation: operation,
@@ -258,6 +259,12 @@ enum MCPToolWorkCountDiagnostics {
             }
         #else
             return { _, _, _, _, _ in }
+        #endif
+    }
+
+    static func recordGitParse(microseconds: Int) {
+        #if DEBUG
+            currentGitCapture?.recordParse(microseconds: microseconds)
         #endif
     }
 

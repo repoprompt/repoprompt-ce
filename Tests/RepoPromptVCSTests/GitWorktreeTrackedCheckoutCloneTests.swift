@@ -1,7 +1,7 @@
 import Darwin
-@testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
-import RepoPromptVCS
+import RepoPromptTestSupport
+@testable import RepoPromptVCS
 import XCTest
 
 final class GitWorktreeTrackedCheckoutCloneTests: XCTestCase {

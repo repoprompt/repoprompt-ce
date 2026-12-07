@@ -1,9 +1,9 @@
 import Foundation
 
-final class ReviewGitRepositoryFixture: Sendable {
-    let sandbox: URL
+public final class ReviewGitRepositoryFixture: Sendable {
+    public let sandbox: URL
 
-    init(
+    public init(
         name: String = "ReviewGitRepositoryFixture",
         parentDirectory: URL? = nil
     ) throws {
@@ -18,12 +18,12 @@ final class ReviewGitRepositoryFixture: Sendable {
         cleanup()
     }
 
-    func cleanup() {
+    public func cleanup() {
         guard FileManager.default.fileExists(atPath: sandbox.path) else { return }
         try? FileManager.default.removeItem(at: sandbox)
     }
 
-    func makeRepository(named name: String, files: [String: String]) throws -> URL {
+    public func makeRepository(named name: String, files: [String: String]) throws -> URL {
         let root = sandbox.appendingPathComponent(name, isDirectory: true).standardizedFileURL
         try initializeRepository(at: root)
         for (path, contents) in files {
@@ -34,7 +34,7 @@ final class ReviewGitRepositoryFixture: Sendable {
         return root
     }
 
-    func initializeRepository(at root: URL, separateGitDirectory: URL? = nil) throws {
+    public func initializeRepository(at root: URL, separateGitDirectory: URL? = nil) throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         var arguments = ["init"]
         if let separateGitDirectory {
@@ -49,7 +49,7 @@ final class ReviewGitRepositoryFixture: Sendable {
         _ = try runGit(["checkout", "-b", "main"], at: root)
     }
 
-    func write(_ contents: String, to relativePath: String, at root: URL) throws {
+    public func write(_ contents: String, to relativePath: String, at root: URL) throws {
         let file = root.appendingPathComponent(relativePath)
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(),
@@ -58,22 +58,22 @@ final class ReviewGitRepositoryFixture: Sendable {
         try contents.write(to: file, atomically: true, encoding: .utf8)
     }
 
-    func stage(_ relativePath: String, at root: URL) throws {
+    public func stage(_ relativePath: String, at root: URL) throws {
         _ = try runGit(["add", "--", relativePath], at: root)
     }
 
-    func commit(_ message: String, at root: URL) throws {
+    public func commit(_ message: String, at root: URL) throws {
         _ = try runGit(["commit", "-m", message], at: root)
     }
 
-    func headBlobOID(for relativePath: String, at root: URL) throws -> String {
+    public func headBlobOID(for relativePath: String, at root: URL) throws -> String {
         try runGit(["rev-parse", "--verify", "HEAD:\(relativePath)"], at: root)
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
 
     @discardableResult
-    func runGit(_ arguments: [String], at root: URL) throws -> String {
+    public func runGit(_ arguments: [String], at root: URL) throws -> String {
         let process = Process()
         let standardOutput = Pipe()
         let standardError = Pipe()

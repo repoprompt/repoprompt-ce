@@ -2,27 +2,31 @@ import CoreServices
 import Darwin
 import Foundation
 import RepoPromptFileSystem
-import RepoPromptVCS
-import RepoPromptWorkspaceContext
 
-struct WorkspaceRootCreationFSEvent: Equatable {
-    let path: String
-    let flags: FSEventStreamEventFlags
-    let eventID: FSEventStreamEventId
+package struct WorkspaceRootCreationFSEvent: Equatable {
+    package let path: String
+    package let flags: FSEventStreamEventFlags
+    package let eventID: FSEventStreamEventId
+
+    package init(path: String, flags: FSEventStreamEventFlags, eventID: FSEventStreamEventId) {
+        self.path = path
+        self.flags = flags
+        self.eventID = eventID
+    }
 }
 
-enum WorkspaceRootCreationWitnessFlushPhase: Hashable {
+package enum WorkspaceRootCreationWitnessFlushPhase: Hashable {
     case activation
     case ending
 }
 
-enum WorkspaceRootCreationWitnessBarrierPhase: Hashable {
+package enum WorkspaceRootCreationWitnessBarrierPhase: Hashable {
     case activation
     case endCut
     case ending
 }
 
-protocol WorkspaceRootCreationWitnessEventStream: AnyObject, Sendable {
+package protocol WorkspaceRootCreationWitnessEventStream: AnyObject, Sendable {
     func start() -> Bool
     func flush(phase: WorkspaceRootCreationWitnessFlushPhase) async -> Bool
     func synchronizeCallbacks(
@@ -34,7 +38,7 @@ protocol WorkspaceRootCreationWitnessEventStream: AnyObject, Sendable {
     func release()
 }
 
-protocol WorkspaceRootCreationWitnessFSEventsBackend: Sendable {
+package protocol WorkspaceRootCreationWitnessFSEventsBackend: Sendable {
     func currentEventID() -> FSEventStreamEventId
     func makeStream(
         watchRootURL: URL,
@@ -43,14 +47,16 @@ protocol WorkspaceRootCreationWitnessFSEventsBackend: Sendable {
     ) -> (any WorkspaceRootCreationWitnessEventStream)?
 }
 
-private struct ProductionWorkspaceRootCreationWitnessFSEventsBackend:
+package struct ProductionWorkspaceRootCreationWitnessFSEventsBackend:
     WorkspaceRootCreationWitnessFSEventsBackend
 {
-    func currentEventID() -> FSEventStreamEventId {
+    package init() {}
+
+    package func currentEventID() -> FSEventStreamEventId {
         FSEventsGetCurrentEventId()
     }
 
-    func makeStream(
+    package func makeStream(
         watchRootURL: URL,
         sinceWhen: FSEventStreamEventId,
         onEvents: @escaping @Sendable ([WorkspaceRootCreationFSEvent]) -> Void
@@ -228,7 +234,7 @@ private final class ProductionWorkspaceRootCreationWitnessEventStream: @unchecke
     }
 
     #if DEBUG
-        static func wrappedCallbackCutForTesting() async -> (
+        package static func wrappedCallbackCutForTesting() async -> (
             cutDelivered: Bool,
             generationInvalidated: Bool
         ) {
@@ -257,8 +263,8 @@ private final class ProductionWorkspaceRootCreationWitnessEventStream: @unchecke
     #endif
 }
 
-final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
-    final class Session: @unchecked Sendable {
+package final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
+    package final class Session: @unchecked Sendable {
         fileprivate let recorder: Recorder
         fileprivate let backend: any WorkspaceRootCreationWitnessFSEventsBackend
         fileprivate let stream: (any WorkspaceRootCreationWitnessEventStream)?
@@ -312,7 +318,7 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
             self.startAcceptedCallbackWatermark = startAcceptedCallbackWatermark
         }
 
-        var streamStartedBeforeMutation: Bool {
+        package var streamStartedBeforeMutation: Bool {
             streamDidStart && activationFlushCompleted && activationCallbackBarrierCompleted
         }
 
@@ -329,19 +335,19 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
         }
     }
 
-    final class Recorder: @unchecked Sendable {
-        struct Snapshot {
-            let acceptedCallbackWatermark: UInt64
-            let acceptedCallbackCount: Int
-            let acceptedEventCount: Int
-            let acceptedDestinationEventCount: Int
-            let acceptedNonDestinationEventCount: Int
-            let mustScanSubDirs: Bool
-            let rootChanged: Bool
-            let userDropped: Bool
-            let kernelDropped: Bool
-            let eventIDsWrapped: Bool
-            let eventIDRegressed: Bool
+    package final class Recorder: @unchecked Sendable {
+        package struct Snapshot {
+            package let acceptedCallbackWatermark: UInt64
+            package let acceptedCallbackCount: Int
+            package let acceptedEventCount: Int
+            package let acceptedDestinationEventCount: Int
+            package let acceptedNonDestinationEventCount: Int
+            package let mustScanSubDirs: Bool
+            package let rootChanged: Bool
+            package let userDropped: Bool
+            package let kernelDropped: Bool
+            package let eventIDsWrapped: Bool
+            package let eventIDRegressed: Bool
         }
 
         private let lock = NSLock()
@@ -363,14 +369,14 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
         private var eventIDsWrapped = false
         private var eventIDRegressed = false
 
-        init(destinationPath: String, watchRootPath: String, startEventID: UInt64) {
+        package init(destinationPath: String, watchRootPath: String, startEventID: UInt64) {
             standardizedDestinationPath = Self.canonicalPath(destinationPath)
             standardizedWatchRootPath = Self.canonicalPath(watchRootPath)
             self.startEventID = startEventID
             latestMaterialEventID = startEventID
         }
 
-        func accept(_ events: [WorkspaceRootCreationFSEvent]) {
+        package func accept(_ events: [WorkspaceRootCreationFSEvent]) {
             lock.lock()
             defer { lock.unlock() }
             acceptedCallbackWatermark = Self.incremented(acceptedCallbackWatermark)
@@ -435,11 +441,11 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
             }
         }
 
-        func currentAcceptedCallbackWatermark() -> UInt64 {
+        package func currentAcceptedCallbackWatermark() -> UInt64 {
             lock.withLock { acceptedCallbackWatermark }
         }
 
-        func snapshot() -> Snapshot {
+        package func snapshot() -> Snapshot {
             lock.withLock {
                 Snapshot(
                     acceptedCallbackWatermark: acceptedCallbackWatermark,
@@ -515,7 +521,7 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
     private let backend: any WorkspaceRootCreationWitnessFSEventsBackend
 
     #if DEBUG
-        static func wrappedCallbackCutForTesting() async -> (
+        package static func wrappedCallbackCutForTesting() async -> (
             cutDelivered: Bool,
             generationInvalidated: Bool
         ) {
@@ -523,14 +529,14 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
         }
     #endif
 
-    init(
+    package init(
         backend: any WorkspaceRootCreationWitnessFSEventsBackend =
             ProductionWorkspaceRootCreationWitnessFSEventsBackend()
     ) {
         self.backend = backend
     }
 
-    func start(destinationURL: URL, stableWatchRootURL: URL) async -> Session {
+    package func start(destinationURL: URL, stableWatchRootURL: URL) async -> Session {
         let startedAt = DispatchTime.now().uptimeNanoseconds
         let canonicalWatchRoot = Self.canonicalURL(stableWatchRootURL)
         let canonicalDestination = Self.canonicalURL(destinationURL)
@@ -638,7 +644,7 @@ final class WorkspaceRootCreationReceiptCoordinator: @unchecked Sendable {
         )
     }
 
-    func finish(_ session: Session) async -> GitWorktreeCreationWitnessCoverage {
+    package func finish(_ session: Session) async -> GitWorktreeCreationWitnessCoverage {
         await session.performFinishOnce { [self] in
             await finishUncached(session)
         }
