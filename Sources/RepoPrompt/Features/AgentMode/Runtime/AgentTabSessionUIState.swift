@@ -127,6 +127,7 @@ extension AgentTabSession {
     var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] {
         get { uiState.turnProjectionCaches }
         set { uiState.turnProjectionCaches = newValue }
+        _modify { yield &uiState.turnProjectionCaches }
     }
 
     var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot {
@@ -177,6 +178,7 @@ extension AgentTabSession {
     var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] {
         get { uiState.agentMessageRuntimeFootersByItemID }
         set { uiState.agentMessageRuntimeFootersByItemID = newValue }
+        _modify { yield &uiState.agentMessageRuntimeFootersByItemID }
     }
 
     var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary? {
@@ -227,6 +229,7 @@ extension AgentTabSession {
     var claudeReasoningStatusBuffer: String {
         get { uiState.claudeReasoningStatusBuffer }
         set { uiState.claudeReasoningStatusBuffer = newValue }
+        _modify { yield &uiState.claudeReasoningStatusBuffer }
     }
 
     var claudeReasoningStatusPendingText: String? {
@@ -242,6 +245,7 @@ extension AgentTabSession {
     var codexReasoningSegmentsByKey: [String: CodexReasoningSegmentState] {
         get { uiState.codexReasoningSegmentsByKey }
         set { uiState.codexReasoningSegmentsByKey = newValue }
+        _modify { yield &uiState.codexReasoningSegmentsByKey }
     }
 
     var activeReasoningItemID: UUID? {
@@ -252,11 +256,13 @@ extension AgentTabSession {
     var reasoningItemIDsByGroupID: [String: UUID] {
         get { uiState.reasoningItemIDsByGroupID }
         set { uiState.reasoningItemIDsByGroupID = newValue }
+        _modify { yield &uiState.reasoningItemIDsByGroupID }
     }
 
     var pendingAssistantDelta: String {
         get { uiState.pendingAssistantDelta }
         set { uiState.pendingAssistantDelta = newValue }
+        _modify { yield &uiState.pendingAssistantDelta }
     }
 
     var pendingCodexAssistantScope: CodexNativeSessionController.ItemScope? {
@@ -267,6 +273,7 @@ extension AgentTabSession {
     var codexAssistantRowIDByScope: [CodexNativeSessionController.ItemScope: UUID] {
         get { uiState.codexAssistantRowIDByScope }
         set { uiState.codexAssistantRowIDByScope = newValue }
+        _modify { yield &uiState.codexAssistantRowIDByScope }
     }
 
     var assistantDeltaFlushTask: Task<Void, Never>? {
@@ -287,6 +294,7 @@ extension AgentTabSession {
     var pendingCommandRunningByKey: [String: CodexNativeSessionController.CommandExecutionRunningUpdate] {
         get { uiState.pendingCommandRunningByKey }
         set { uiState.pendingCommandRunningByKey = newValue }
+        _modify { yield &uiState.pendingCommandRunningByKey }
     }
 
     var pendingCommandRunningFlushTask: Task<Void, Never>? {
