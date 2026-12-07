@@ -1,4 +1,5 @@
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptInstrumentation

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptShared
 

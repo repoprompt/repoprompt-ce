@@ -360,7 +360,7 @@ final class AgentSessionRuntimeHost {
                 links.acceptAgentSessionLinkDispatch(session: session, context: context, claim: claim)
             },
             observationContextLoad: { session in
-                AgentModeViewModel.observationContextLoad(for: session)
+                session.observationContextLoad
             }
         )
         capabilities.sessionRuntime = scope

@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+import RepoPromptAgentRuntime
 import XCTest
 
 /// Cross-session attribution is additive metadata on a user row, and the badge is only as good as
@@ -126,7 +126,7 @@ final class AgentSessionLinkAttributionPersistenceTests: XCTestCase {
             AgentChatItem.assistant("Rerunning now.", sequenceIndex: 8)
         ]
         let transcript = AgentTranscriptIO.buildTranscript(from: items)
-        let canonical = AgentSessionLinkExecutionRuntime.canonicalTranscript(
+        let canonical = AgentSessionLinkCanonicalTranscript.make(
             from: transcript,
             sourceItemsRevision: 1
         )

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 
@@ -122,4 +123,24 @@ enum AgentSessionLinkRunCatalogWaitOutcome: Equatable {
     case superseded
     case timedOut
     case cancelled
+}
+
+extension AgentSessionLinkCodexCatalogRepair {
+    static func isStuckProjection(_ projection: AgentSessionLinkRunCatalogProjection) -> Bool {
+        isStuckProjection(
+            expectedSurface: projection.expectedSurface,
+            returnedSurface: projection.returnedSurface,
+            hasAgentSessionLink: projection.hasAgentSessionLink,
+            hasAnyActiveLink: projection.hasAnyActiveLink
+        )
+    }
+
+    static func projectionResolvesCycle(_ projection: AgentSessionLinkRunCatalogProjection) -> Bool {
+        projectionResolvesCycle(
+            expectedSurface: projection.expectedSurface,
+            returnedSurface: projection.returnedSurface,
+            hasAgentSessionLink: projection.hasAgentSessionLink,
+            hasAnyActiveLink: projection.hasAnyActiveLink
+        )
+    }
 }

@@ -985,7 +985,6 @@ final class AgentSessionManagedInputRuntimeTests: XCTestCase {
             start: { _, _, _, _, _, _ in XCTFail("Active managed input must not call the legacy start adapter")
                 return nil
             },
-            settleSelfCompact: { _ in }, selfCompactBlocksWake: { _ in false }, selfCompactHoldsWakeAcquisition: { _ in false },
             managedInputEnvironment: { _ in
                 .init(
                     workspaceID: workspaceID,

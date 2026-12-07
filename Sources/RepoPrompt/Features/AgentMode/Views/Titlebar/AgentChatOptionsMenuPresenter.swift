@@ -1,5 +1,6 @@
 import AppKit
 import KeyboardShortcuts
+import RepoPromptAgentRuntime
 
 struct AgentChatOptionsMenuTarget: Equatable {
     let windowID: Int

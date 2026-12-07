@@ -1,5 +1,5 @@
 import Foundation
-@_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptAgentRuntime
 import XCTest
 
 final class AgentSessionLinkRetainedLocalInputIndexTests: XCTestCase {

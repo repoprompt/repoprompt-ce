@@ -383,13 +383,6 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
             modelDisplayName: { $0.selectedModelRaw },
             start: { _, _, _, _, _, _ in XCTFail("A refused terminal must not start a provider")
                 return nil
-            },
-            settleSelfCompact: { _ in XCTFail("Runtime settlement must not call the legacy adapter") },
-            selfCompactBlocksWake: { _ in XCTFail("Runtime wake state must not call the legacy adapter")
-                return true
-            },
-            selfCompactHoldsWakeAcquisition: { _ in XCTFail("Runtime wake state must not call the legacy adapter")
-                return true
             }
         ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))

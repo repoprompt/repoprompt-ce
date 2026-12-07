@@ -931,13 +931,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var modelRouterRuntime: AgentTaskRouterRuntime?
     typealias StagedTaskRoutingResult = AgentTaskRoutingPolicy.StagedTaskRoutingResult
 
-    struct FreshTaskRoutingOwnership {
-        let requestID: UUID
-        let sourceTabID: UUID
-        let destinationTabID: UUID
-        let task: Task<StagedTaskRoutingResult, Never>
-        var cancellationRequestID: UUID?
-    }
+    typealias FreshTaskRoutingOwnership = AgentFreshTaskRoutingOwnership<StagedTaskRoutingResult>
 
     var composerSubmitRuntime: AgentSessionComposerSubmitRuntime {
         runtimeSessionStore.submissions

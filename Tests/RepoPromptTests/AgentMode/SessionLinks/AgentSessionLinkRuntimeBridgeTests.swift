@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 @_spi(TestSupport) @testable import RepoPromptApp

@@ -24,13 +24,13 @@ struct AgentTabSessionComposerState {
     var pendingFileAttachments: [AgentFileAttachment] = []
     var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
     var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
-    var attachmentTurnState: AgentModeViewModel.AttachmentTurnState = .idle
+    var attachmentTurnState: AgentAttachmentTurnState = .idle
     /// `AgentSessions/attachments` of the workspace this turn was sent from, captured when its
     /// images are reserved so a mid-turn workspace switch cannot retain them elsewhere.
     var attachmentRetentionPlacement: AgentSessionAttachmentPlacement?
 
     /// Ephemeral location intent for a new manual thread. Consumed on first send and never persisted.
-    var pendingInitialStartLocation: AgentModeViewModel.InitialStartLocation = .local
+    var pendingInitialStartLocation: AgentInitialStartLocation = .local
     var composerSubmissionToken = UUID()
 }
 
@@ -82,7 +82,7 @@ extension AgentTabSession {
         set { composerState.attachmentsPendingProviderConsumptionCleanup = newValue }
     }
 
-    var attachmentTurnState: AgentModeViewModel.AttachmentTurnState {
+    var attachmentTurnState: AgentAttachmentTurnState {
         get { composerState.attachmentTurnState }
         set { composerState.attachmentTurnState = newValue }
     }
@@ -96,7 +96,7 @@ extension AgentTabSession {
         composerState.attachmentRetentionPlacement?.location.retainedRoot
     }
 
-    var pendingInitialStartLocation: AgentModeViewModel.InitialStartLocation {
+    var pendingInitialStartLocation: AgentInitialStartLocation {
         get { composerState.pendingInitialStartLocation }
         set { composerState.pendingInitialStartLocation = newValue }
     }

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import RepoPromptAgentRuntime
 
 struct AgentTranscriptScrollRuntimeState {
     let armingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState

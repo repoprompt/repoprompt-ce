@@ -1047,7 +1047,7 @@ final class ClaudeIntegratedAgentModeRunner {
     ) async -> AgentRunTerminalCommitRevision? {
         let hold = sizeFailure.flatMap { failure -> ClaudeContextAutoWakeHold? in
             guard failure.kind != .outputLimit else { return nil }
-            let load = AgentModeViewModel.observationContextLoad(for: session)
+            let load = session.observationContextLoad
             let historyIsNearLimit: Bool = if let used = load?.usedTokens {
                 ClaudeOverflowRecoveryPolicy.historyIsNearLimit(used: used, window: load?.windowTokens)
             } else if let overflowInput, overflowInput.inputID == overflowTerminalInputID {

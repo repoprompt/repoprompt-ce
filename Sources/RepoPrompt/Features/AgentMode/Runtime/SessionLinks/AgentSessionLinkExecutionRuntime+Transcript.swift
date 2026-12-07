@@ -1,41 +1,14 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // The canonical transcript an observer may `read` from a live target endpoint.
 //
-// Owns `AgentSessionLinkCanonicalTranscript` — the exact user-visible conversation plus the cursor
-// metadata — the runtime accessor that snapshots it for one generation-bearing endpoint, and the
-// `read` accessor that hands that snapshot to `AgentSessionLinkTranscriptSanitizer` for the coarse,
-// budgeted, redacted page the tool returns. It authors no sanitization rule of its own. Invariant:
-// the snapshot names the exact incarnation it was taken from, so a rebind cannot serve a
-// predecessor's transcript.
-
-// MARK: - Canonical transcript snapshot
-
-/// The canonical user-visible conversation for one live endpoint, plus the metadata the sanitizer
-/// and read cursors need.
-///
-/// This is deliberately **not** the target window's presentation state: `visibleRows`, reveal
-/// toggles, collapse degradation, and the window-local presentation revision all change for
-/// display-only reasons and would make an observer's history depend on what the target's user
-/// happened to have expanded.
-struct AgentSessionLinkCanonicalTranscript: Equatable {
-    /// Archived + working projection rows in stable `(sequenceIndex, timestamp)` order.
-    let rows: [AgentChatItem]
-    /// Rows whose owning render block is a compacted-summary block.
-    let summaryRowIDs: Set<UUID>
-    /// Non-authoritative diagnostic hint only. It never determines cursor validity: anchor existence
-    /// does.
-    let sourceItemsRevision: UInt64?
-}
-
-/// Why an overseen transcript could not be read right now.
-enum AgentSessionLinkReadUnavailableReason: String, Error, Equatable {
-    /// Retryable: the target has not finished hydrating its persisted state.
-    case targetLoading = "target_loading"
-    /// The exact endpoint incarnation is gone.
-    case endpointInvalidated = "endpoint_invalidated"
-}
+// `AgentSessionLinkCanonicalTranscript` and `AgentSessionLinkReadUnavailableReason` live in
+// `RepoPromptAgentRuntime`. This file owns the runtime accessor that snapshots a live endpoint's
+// transcript and hands it to `AgentSessionLinkTranscriptSanitizer` for the coarse, budgeted,
+// redacted page the tool returns. Invariant: the snapshot names the exact incarnation it was taken
+// from, so a rebind cannot serve a predecessor's transcript.
 
 extension AgentSessionLinkExecutionRuntime {
     /// Read admission carries exact session and scope incarnation without admitting a mutation.
@@ -92,26 +65,8 @@ extension AgentSessionLinkExecutionRuntime {
         from transcript: AgentTranscript,
         sourceItemsRevision: UInt64?
     ) -> AgentSessionLinkCanonicalTranscript {
-        // `runtimeTranscript` applies the shared tool-result policy and returns the projection it
-        // stabilized against, so the rows below match the policy-sanitized transcript exactly. The
-        // oversight-only sanitizer then applies its stricter final layer on top of every row.
-        let materialized = AgentTranscriptPolicyPipeline.runtimeTranscript(transcript)
-        let projection = materialized.projection
-        let rows = (projection.archivedRows + projection.workingRows).sorted { lhs, rhs in
-            if lhs.sequenceIndex == rhs.sequenceIndex {
-                return lhs.timestamp < rhs.timestamp
-            }
-            return lhs.sequenceIndex < rhs.sequenceIndex
-        }
-        var summaryRowIDs: Set<UUID> = []
-        for block in projection.archivedBlocks + projection.workingBlocks
-            where AgentSessionLinkTranscriptSanitizer.summaryBlockKinds.contains(block.kind)
-        {
-            summaryRowIDs.formUnion(block.rows.map(\.id))
-        }
-        return AgentSessionLinkCanonicalTranscript(
-            rows: rows,
-            summaryRowIDs: summaryRowIDs,
+        AgentSessionLinkCanonicalTranscript.make(
+            from: transcript,
             sourceItemsRevision: sourceItemsRevision
         )
     }
