@@ -10,13 +10,15 @@ import XCTest
 
 private func collectACPEvents(
     _ stream: AsyncStream<NormalizedAgentRuntimeEvent>,
-    firstEvent: XCTestExpectation
+    firstEvent: XCTestExpectation,
+    terminal: XCTestExpectation? = nil
 ) -> Task<[NormalizedAgentRuntimeEvent], Never> {
     Task {
         var events: [NormalizedAgentRuntimeEvent] = []
         for await event in stream {
             events.append(event)
             if events.count == 1 { firstEvent.fulfill() }
+            if case .terminal = event { terminal?.fulfill() }
         }
         return events
     }
@@ -111,14 +113,77 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         try await exerciseAntigravitySteering(stop: false, omitEarlierResponse: true)
     }
 
-    private func exerciseAntigravitySteering(stop: Bool, omitEarlierResponse: Bool = false) async throws {
+    func testAntigravityTransportExitDuringAcknowledgmentDoesNotEmitSuccess() async throws {
+        try await exerciseAntigravitySteering(stop: false, exitDuringAcknowledgment: true)
+    }
+
+    func testOpenCodeTransportExitDuringAcknowledgmentLeavesControllerFailed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ACPResponseExit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = directory.appendingPathComponent("provider.py")
+        let signal = directory.appendingPathComponent("exit")
+        try #"""
+        import json, sys, time
+        from pathlib import Path
+        for line in sys.stdin:
+            request = json.loads(line)
+            if "id" not in request:
+                continue
+            method = request.get("method")
+            result = {"sessionId": "fixture"} if method == "session/new" else {}
+            if method == "session/prompt":
+                result = {"stopReason": "end_turn"}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+            if method == "session/prompt":
+                deadline = time.monotonic() + 15
+                while not Path(__file__).with_name("exit").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                sys.exit(3)
+        """#.write(to: script, atomically: true, encoding: .utf8)
+        let provider = FixtureProvider(providerID: .openCode, script: script.path, observations: signal.path)
+        let request = ACPRunRequest(agentKind: .openCode, modelString: nil, workspacePath: directory.path, resumeSessionID: nil, attachments: [], taskLabelKind: nil)
+        let controller = try ACPAgentSessionController(provider: provider, runRequest: request, host: RecordingHost(), allowsProviderProcessLaunchForTesting: true)
+        do {
+            _ = try await controller.bootstrap()
+            let terminal = XCTestExpectation(description: "Transport failed during acknowledgment")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: XCTestExpectation(description: "First event"), terminal: terminal)
+            let message = AgentMessage(systemPrompt: "", userMessage: "Reply once")
+            try await controller.prompt(message, acknowledgeBeforeTerminal: {
+                do { try Data().write(to: signal) } catch { XCTFail("Could not request fixture exit: \(error)") }
+                let outcome = await XCTWaiter.fulfillment(of: [terminal], timeout: 10)
+                XCTAssertEqual(outcome, .completed)
+            })
+            do {
+                try await controller.prompt(message)
+                XCTFail("A dead provider must not admit a successor prompt")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("was failed"), error.localizedDescription)
+            }
+            await controller.shutdown()
+            let terminalStates = await events.value.compactMap { event -> AgentSessionRunState? in
+                if case let .terminal(state, _) = event { return state }
+                return nil
+            }
+            XCTAssertEqual(terminalStates, [.failed])
+        } catch {
+            await controller.shutdown()
+            throw error
+        }
+    }
+
+    private func exerciseAntigravitySteering(stop: Bool, omitEarlierResponse: Bool = false, exitDuringAcknowledgment: Bool = false) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AntigravitySteering-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let script = directory.appendingPathComponent("agy-acp-fixture")
+        let exitSignal = directory.appendingPathComponent("exit-after-response")
         try #"""
         #!/usr/bin/python3
-        import json, sys
+        import json, sys, time
+        from pathlib import Path
+        exit_during_ack = \#(exitDuringAcknowledgment ? "True" : "False")
+        exit_signal = Path(__file__).with_name("exit-after-response")
         stop = \#(stop ? "True" : "False")
         omit_earlier_response = \#(omitEarlierResponse ? "True" : "False")
         first = second = None
@@ -146,6 +211,11 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 if not stop:
                     update("agent_message_chunk", content={"type": "text", "text": "TIMER"})
                     settle(second, "end_turn")
+                    if exit_during_ack:
+                        deadline = time.monotonic() + 15
+                        while not exit_signal.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        sys.exit(3)
             elif method == "session/cancel":
                 assert stop and second is not None, "steering must send prompt before any cancel"
                 settle(second, "cancelled")
@@ -166,11 +236,15 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
         do {
             _ = try await controller.bootstrap()
             let firstEvent = XCTestExpectation(description: "Earlier prompt started streaming")
-            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent)
+            let terminal = XCTestExpectation(description: "Owning prompt terminal")
+            let acknowledgment = XCTestExpectation(description: "Owning prompt acknowledged before terminal")
+            let events = await collectACPEvents(controller.currentEventsStream(), firstEvent: firstEvent, terminal: terminal)
             let firstReturned = XCTestExpectation(description: "Earlier prompt returned")
             let first = Task {
                 defer { firstReturned.fulfill() }
-                try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Start timer"))
+                try await controller.prompt(AgentMessage(systemPrompt: "", userMessage: "Start timer"), acknowledgeBeforeTerminal: {
+                    if omitEarlierResponse { XCTFail("A retired request must not acknowledge a missing response") }
+                })
             }
             guard await XCTWaiter.fulfillment(of: [firstEvent], timeout: 15) == .completed else {
                 XCTFail("Fixture did not start a tool")
@@ -183,7 +257,14 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                 defer { secondReturned.fulfill() }
                 try await controller.prompt(
                     AgentMessage(systemPrompt: "", userMessage: "Reply ACK"),
-                    writeReceipt: receipt, steeringActivePrompt: true
+                    writeReceipt: receipt, steeringActivePrompt: true, acknowledgeBeforeTerminal: {
+                        acknowledgment.fulfill()
+                        if exitDuringAcknowledgment {
+                            do { try Data().write(to: exitSignal) } catch { XCTFail("Could not signal fixture exit: \(error)") }
+                            let failedDuringAck = await XCTWaiter.fulfillment(of: [terminal], timeout: 10)
+                            XCTAssertEqual(failedDuringAck, .completed)
+                        }
+                    }
                 )
             }
             if stop {
@@ -193,6 +274,10 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                     return
                 }
                 await controller.cancelPrompt()
+            }
+            if !exitDuringAcknowledgment {
+                let acknowledgedInOrder = await XCTWaiter.fulfillment(of: [acknowledgment, terminal], timeout: 15, enforceOrder: true)
+                XCTAssertEqual(acknowledgedInOrder, .completed)
             }
             let remaining = stop ? [secondReturned] : [firstReturned, secondReturned]
             guard await XCTWaiter.fulfillment(of: remaining, timeout: 15) == .completed else {
@@ -214,7 +299,8 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
             do {
                 try await controller.prompt(
                     AgentMessage(systemPrompt: "", userMessage: "Too late to steer"),
-                    writeReceipt: lateReceipt, steeringActivePrompt: true
+                    writeReceipt: lateReceipt, steeringActivePrompt: true,
+                    acknowledgeBeforeTerminal: { XCTFail("Pre-write refusal must not acknowledge input") }
                 )
                 XCTFail("A settled prompt cannot be steered")
             } catch {
@@ -240,14 +326,15 @@ final class ACPAgentSessionControllerHostTests: XCTestCase {
                         observed.append("message_stop")
                     }
                 case let .terminal(state, _):
-                    XCTAssertEqual(state, stop ? .cancelled : .completed)
+                    XCTAssertEqual(state, exitDuringAcknowledgment ? .failed : stop ? .cancelled : .completed)
                     observed.append("terminal")
                 default: break
                 }
             }
             XCTAssertEqual(
                 observed,
-                stop ? ["ACK", "timer completed", "message_stop", "terminal"] : ["ACK", "timer completed", "TIMER", "message_stop", "terminal"]
+                exitDuringAcknowledgment ? ["ACK", "timer completed", "TIMER", "terminal"]
+                    : stop ? ["ACK", "timer completed", "message_stop", "terminal"] : ["ACK", "timer completed", "TIMER", "message_stop", "terminal"]
             )
         } catch {
             await controller.shutdown()

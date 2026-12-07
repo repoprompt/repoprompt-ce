@@ -33,6 +33,16 @@ package enum AgentSessionLinkPhysicalDispatchOutcome: Equatable {
     case ambiguous
 }
 
+package struct AgentSessionLinkHostMarkerPlacement: Equatable {
+    package let sequenceIndex: Int
+    package let generation: UInt64
+
+    package init(sequenceIndex: Int, generation: UInt64) {
+        self.sequenceIndex = sequenceIndex
+        self.generation = generation
+    }
+}
+
 package struct AgentSessionLinkAutoWakeAttempt {
     package enum Phase: Equatable {
         /// Gates passed; waiting for the observer to become dispatchable.
@@ -80,6 +90,7 @@ package struct AgentSessionLinkAutoWakeAttempt {
     /// Captured producer identity, independent of whether a supplement was owed.
     /// Nonsemantic shared lifetime, never claim/cache identity. Provider locals retain it across awaits.
     package var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
+    package var acpMarkerPlacement: (owner: AgentRunOwnership, placement: AgentSessionLinkHostMarkerPlacement)?
     package var periodicProducerDispatchID: AgentSessionLinkPromptDispatchID?
     package var periodicStartReturned = false
     package var periodicComposerAttemptID: UUID?

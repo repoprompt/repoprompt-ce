@@ -1671,6 +1671,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
 
     /// Sequence tracking
     var nextSequenceIndex: Int = 0
+    var hostMarkerSequenceGeneration: UInt64 = 0
 
     var bashLiveExecutionByTranscriptItemID: [UUID: AgentModeViewModel.BashLiveExecutionState] {
         var result: [UUID: AgentModeViewModel.BashLiveExecutionState] = [:]

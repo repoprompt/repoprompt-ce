@@ -356,7 +356,7 @@ extension AgentTabSession {
         onQuietDisplayMaskChanged?(self)
     }
 
-    private func quietSourceSuffix(in rows: [AgentChatItem], startKey: Int) -> ArraySlice<AgentChatItem> {
+    func quietSourceSuffix(in rows: [AgentChatItem], startKey: Int) -> ArraySlice<AgentChatItem> {
         var lower = rows.startIndex
         var upper = rows.endIndex
         while lower < upper {

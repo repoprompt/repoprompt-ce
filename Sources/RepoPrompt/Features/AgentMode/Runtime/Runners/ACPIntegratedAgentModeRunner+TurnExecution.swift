@@ -174,15 +174,22 @@ extension ACPIntegratedAgentModeRunner {
             let maximumTextBytes = runRequest.agentKind == .antigravity && carriesSwitchHandover
                 ? AgentProviderHandover.antigravityMaximumPromptBytes : nil
             phase = .providerDispatch
+            let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             do {
-                try await controller.prompt(oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes)
+                try await controller.prompt(
+                    oracle?.decorating(outbound) ?? outbound, request: runRequest, maximumTextBytes: maximumTextBytes,
+                    acknowledgeBeforeTerminal: acknowledge
+                )
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                // The successor's acceptance settles the written predecessor even without its own
+                // response. Publish its captured wake placement through the same acceptance seam.
+                acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
             }
             // Settle this dispatch's input before using the active prompt's terminal as the run outcome.
             session.oracleBackgroundAwareness.accept(oracle)
             session.settleLocalComposerOrigin(localComposerCandidate, disposition: .retained)
-            acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
+            acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             let identity = await controller.currentProviderSessionIdentity()
             applyProviderSessionIdentity(identity, session: session)
             log("controller.prompt returned; awaiting event consumer", runID: runID)
@@ -618,6 +625,30 @@ extension ACPIntegratedAgentModeRunner {
             return false
         }
         return true
+    }
+
+    func reserveWakeMarkerAcknowledgment(
+        session: AgentTabSession,
+        monitoring: AgentModeRunService.AgentSessionLinkDecoratedAgentMessage?,
+        claim: AgentSessionLinkOutboundPromptClaim?
+    ) -> (@MainActor @Sendable () -> Void)? {
+        guard var context = monitoring?.dispatchContext, !context.isPeriodic,
+              let claim, claim.passive != nil, let wakeID = claim.dispatchID.autoWakeID,
+              let owner = session.activeRunOwnership,
+              var wake = session.oversight.pendingAutoWake, wake.wakeID == wakeID,
+              !session.liveItemIDs.contains(wakeID) else { return nil }
+        if wake.acpMarkerPlacement?.owner != owner
+            || wake.acpMarkerPlacement?.placement.generation != session.hostMarkerSequenceGeneration
+        {
+            // Reserve only ordering. Refused overlapping prompts must not end the current text segment.
+            wake.acpMarkerPlacement = (owner, session.reserveHostMarkerPlacement())
+            session.oversight.pendingAutoWake = wake
+        }
+        context.markerPlacement = wake.acpMarkerPlacement?.placement
+        let placement = context
+        return { [hooks] in
+            hooks.providerInput.acceptAgentSessionLinkPrompt(session, placement, claim)
+        }
     }
 
     func acceptPromptInput(
