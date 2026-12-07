@@ -2,13 +2,6 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptVCS
 
-extension AgentContextWindowCapacity {
-    /// The identity a capacity is stored under: the base model, or the default model when none is named.
-    static func modelKey(forRaw raw: String?) -> String {
-        ClaudeModelSpecifier(raw: raw).baseModel ?? AgentModel.defaultModel.rawValue
-    }
-}
-
 extension AgentSelfCompactOwner {
     @MainActor
     func matchesLocalBinding(_ session: AgentTabSession) -> Bool {

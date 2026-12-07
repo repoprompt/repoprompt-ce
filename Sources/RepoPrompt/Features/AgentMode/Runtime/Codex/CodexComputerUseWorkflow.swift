@@ -1,13 +1,9 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptProcess
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
-
-struct CodexComputerUseActivation: Equatable {
-    let id: UUID
-    let createdAt: Date
-}
 
 extension Notification.Name {
     static let codexGoalSupportDidChange = Notification.Name("RepoPrompt.codexGoalSupportDidChange")

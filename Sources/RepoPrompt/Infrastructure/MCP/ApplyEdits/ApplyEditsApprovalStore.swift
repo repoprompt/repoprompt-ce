@@ -1,55 +1,5 @@
 import Foundation
-
-struct ApplyEditsApprovalScope: Hashable {
-    let windowID: Int
-    let tabID: UUID
-}
-
-struct PendingApplyEditsReview: Identifiable, Hashable {
-    let id: UUID
-    let scope: ApplyEditsApprovalScope
-    let path: String
-    let unifiedDiff: String
-    let createdAt: Date
-    /// Process-local admission ordering, never wall-clock cancellation or persisted identity.
-    let admissionTime: ContinuousClock.Instant
-
-    init(
-        id: UUID = UUID(),
-        scope: ApplyEditsApprovalScope,
-        path: String,
-        unifiedDiff: String,
-        createdAt: Date = Date(),
-        admissionTime: ContinuousClock.Instant = .now
-    ) {
-        self.id = id
-        self.scope = scope
-        self.path = path
-        self.unifiedDiff = unifiedDiff
-        self.createdAt = createdAt
-        self.admissionTime = admissionTime
-    }
-}
-
-enum ApplyEditsReviewDecision: Hashable {
-    case accept
-    case reject(reason: String)
-    case timeout
-    case cancelled(reason: String)
-
-    var editFlowPerfOutcome: String {
-        switch self {
-        case .accept:
-            "accept"
-        case .reject:
-            "reject"
-        case .timeout:
-            "timeout"
-        case .cancelled:
-            "cancelled"
-        }
-    }
-}
+import RepoPromptAgentRuntime
 
 struct ApplyEditsApprovalSnapshot: Equatable {
     let scope: ApplyEditsApprovalScope
@@ -92,13 +42,7 @@ actor ApplyEditsApprovalStore: Sendable {
         var syncSeedOwner: UUID?
     }
 
-    struct AutoEditOverride: Equatable {
-        fileprivate let scope: ApplyEditsApprovalScope
-        fileprivate let revision: UUID
-        fileprivate let expectedValue: Bool
-        let restoreValue: Bool
-        fileprivate let id = UUID()
-    }
+    typealias AutoEditOverride = AgentAutoEditOverride
 
     struct SyncPreparation {
         fileprivate let scope: ApplyEditsApprovalScope

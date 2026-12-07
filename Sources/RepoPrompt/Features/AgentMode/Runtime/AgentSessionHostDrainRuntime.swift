@@ -8,7 +8,7 @@ import RepoPromptDomainRuntime
 /// authorized lifetime transition. Detach, Stop, and terminal publication do not call this.
 @MainActor
 final class AgentSessionHostDrainRuntime {
-    enum SessionRemoval: Equatable { case archive, deletion }
+    typealias SessionRemoval = AgentSessionRemovalReason
 
     enum Outcome: Equatable {
         case released, retained(String), timedOut, cancelled

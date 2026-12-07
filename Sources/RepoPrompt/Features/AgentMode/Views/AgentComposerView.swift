@@ -1,5 +1,6 @@
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptSettingsCore

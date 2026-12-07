@@ -1,10 +1,8 @@
 import Foundation
-import MCP
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
-import RepoPromptMCPServer
 
 @MainActor
 extension AgentTabSession {
@@ -228,9 +226,9 @@ extension AgentTabSession {
         }
         if result.type == "tool_call" || result.type == "tool_result",
            selectedAgent == .claudeCode,
-           MCPIntegrationHelper.canonicalRepoPromptToolName(result.toolName) == MCPWindowToolName.selfNoop,
+           RepoPromptToolNameResolver.canonicalRepoPromptToolName(result.toolName) == MCPWindowToolName.selfNoop,
            result.toolInvocationID != nil,
-           ToolInvocationContext.candidateClaudeToolUseID(result.claudeToolUseID.map(MCP.Value.string)) != nil,
+           AgentRunQuietLedger.isValidCorrelationString(result.claudeToolUseID),
            // The Claude translator intentionally leaves host-owned error verdicts nil. The
            // exact successful host result remains mandatory at the terminal association fence.
            result.type == "tool_call" || result.toolIsError != true,

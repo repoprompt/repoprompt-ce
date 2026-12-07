@@ -1,12 +1,6 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
-
-/// Exact carrier identity used by the archive transaction and its presentation subscribers.
-struct AgentSessionLaneArchiveTarget: Hashable {
-    let workspaceID: UUID
-    let tabID: UUID
-    let sessionID: UUID
-}
 
 /// A managed lane can be retired while its workspace has no presenter. A command owns the
 /// live incarnation. The workspace authority owns the active-to-archived carrier transition.

@@ -1027,7 +1027,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         }
     }
 
-    var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
+    var selectedModelRaw: String = AgentModelDefaults.defaultModelRaw {
         didSet {
             // A different model can have a different window; wait for its own report.
             if selectedModelRaw != oldValue {
@@ -1045,11 +1045,14 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         }
     }
 
+    /// Process-level hook installed by app composition to recompute Claude estimated context windows
+    /// on provider/model identity changes without coupling `AgentTabSession` to app catalogs.
+    static var reconcileContextWindowAfterIdentityChangeHook: (@MainActor (AgentTabSession) -> Void)?
+
     /// The effective window belongs to a provider and model, so a switch recomputes it at once
     /// rather than leaving the previous identity's window in place until the next usage event.
     private func reconcileContextWindowAfterIdentityChange() {
-        guard ClaudeContextUsageEstimator.estimatesUsage(for: selectedAgent) else { return }
-        ClaudeContextUsageEstimator.reconcileContextWindow(session: self, createsUsage: false)
+        Self.reconcileContextWindowAfterIdentityChangeHook?(self)
     }
 
     var selectedReasoningEffortRaw: String?
@@ -1085,11 +1088,6 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
 
     func acpModelParameterSelectionRevision(for identity: ACPModelParameterIdentity) -> UInt64 {
         acpModelParameterTracker.revision(for: identity)
-    }
-
-    var selectedModel: AgentModel {
-        get { AgentModel.resolvedModel(forRaw: selectedModelRaw, agentKind: selectedAgent) ?? .defaultModel }
-        set { selectedModelRaw = newValue.rawValue }
     }
 
     /// Provider session ID for resumption (e.g., Claude CLI session_id)
@@ -1305,10 +1303,10 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     // repeated attempts against the same oversized reference must not spawn another process.
     var codexOversizedResumeTarget: AgentCodexOversizedResumeTarget?
     var codexToolPreferencesGeneration: Int = 0
-    var codexController: (any CodexSessionControlling)? {
+    var codexControllerStorage: AnyObject? {
         didSet {
             let oldIdentity = oldValue.map { ObjectIdentifier($0) }
-            let newIdentity = codexController.map { ObjectIdentifier($0) }
+            let newIdentity = codexControllerStorage.map { ObjectIdentifier($0) }
             guard oldIdentity != newIdentity else { return }
             resetCodexHookGateBinding()
             codexControllerGeneration = UUID()
@@ -1363,7 +1361,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var codexControllerPermissionProfile: AgentProviderPermissionProfile?
     /// The task label kind the current Codex controller was created with.
     /// Used to detect when role-specific native tool overrides require controller recycling.
-    var codexControllerTaskLabelKind: AgentModelCatalog.TaskLabelKind?
+    var codexControllerTaskLabelKind: AgentTaskLabelKind?
     /// The launch/execution directory pair the current Codex controller was created with.
     /// Controller replacement key: the provider is recycled when either directory changes,
     /// e.g. when a session worktree binding moves the execution cwd.
@@ -1739,7 +1737,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         var test_flushQuietToolObservations: (@MainActor () async -> Bool)?
         var test_quietToolObservationsAreComplete: @MainActor () -> Bool = { true }
         var test_quietDeclarationMembership: ((AIStreamResult) -> Bool)?
-        var test_codexQuietDeclarationMembership: ((CodexNativeSessionController.MCPToolIdentity) -> Bool)?
+        var test_codexQuietDeclarationMembership: ((CodexMCPToolIdentity) -> Bool)?
         /// Actual member validation/write visits; excludes source-boundary lookup and array CoW.
         var test_quietMetadataVisitedItems = 0
     #endif

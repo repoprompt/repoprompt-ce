@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 /// Structured tags for model discovery. Helps callers programmatically

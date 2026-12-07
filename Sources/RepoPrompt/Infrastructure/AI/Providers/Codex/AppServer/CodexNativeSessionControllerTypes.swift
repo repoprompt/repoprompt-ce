@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -289,29 +290,9 @@ extension CodexSessionControlling {
 }
 
 extension CodexNativeSessionController {
-    struct CommandExecutionRunningUpdate {
-        let invocationID: UUID?
-        let processID: String?
-        let appendedOutput: String?
-        let sealsAssistantBoundary: Bool
+    typealias CommandExecutionRunningUpdate = CodexCommandExecutionRunningUpdate
 
-        init(
-            invocationID: UUID?,
-            processID: String?,
-            appendedOutput: String?,
-            sealsAssistantBoundary: Bool = false
-        ) {
-            self.invocationID = invocationID
-            self.processID = processID
-            self.appendedOutput = appendedOutput
-            self.sealsAssistantBoundary = sealsAssistantBoundary
-        }
-    }
-
-    struct ItemScope: Hashable {
-        let turnID: String
-        let itemID: String
-    }
+    typealias ItemScope = CodexItemScope
 
     struct AssistantCompletionPayload: Equatable {
         let scope: ItemScope
@@ -493,11 +474,7 @@ extension CodexNativeSessionController {
     typealias ChatgptAuthTokensRefreshHandler = @Sendable (ChatgptAuthTokensRefreshRequest) async throws -> ChatgptAuthTokensRefreshResponse
 
     /// Original MCP item.id from the pinned native stream, alongside the local display UUID.
-    struct MCPToolIdentity: Equatable {
-        let callID: String
-        let threadID: String?
-        let turnID: String?
-    }
+    typealias MCPToolIdentity = CodexMCPToolIdentity
 
     struct ResponseUsage: Equatable {
         let inputTokens: Int

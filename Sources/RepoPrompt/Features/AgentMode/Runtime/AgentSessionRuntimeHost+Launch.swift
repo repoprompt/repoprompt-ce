@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentSessionRuntimeHost {
     /// Capture a request from the supplied writer, then enter the existing startup owner. Never

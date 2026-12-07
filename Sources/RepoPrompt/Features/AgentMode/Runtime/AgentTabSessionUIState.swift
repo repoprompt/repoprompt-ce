@@ -58,12 +58,12 @@ struct AgentTabSessionUIState {
     var activeReasoningItemID: UUID?
     var reasoningItemIDsByGroupID: [String: UUID] = [:]
     var pendingAssistantDelta: String = ""
-    var pendingCodexAssistantScope: CodexNativeSessionController.ItemScope?
-    var codexAssistantRowIDByScope: [CodexNativeSessionController.ItemScope: UUID] = [:]
+    var pendingCodexAssistantScope: CodexItemScope?
+    var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
     var assistantDeltaFlushTask: Task<Void, Never>?
     var assistantDeltaTaskGeneration: UInt64 = 0
     var assistantDeltaFlushGeneration: UInt64 = 0
-    var pendingCommandRunningByKey: [String: CodexNativeSessionController.CommandExecutionRunningUpdate] = [:]
+    var pendingCommandRunningByKey: [String: CodexCommandExecutionRunningUpdate] = [:]
     var pendingCommandRunningFlushTask: Task<Void, Never>?
     var pendingCommandRunningFlushUsesLiveOutputDelay: Bool = false
     var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] = [:]
@@ -265,12 +265,12 @@ extension AgentTabSession {
         _modify { yield &uiState.pendingAssistantDelta }
     }
 
-    var pendingCodexAssistantScope: CodexNativeSessionController.ItemScope? {
+    var pendingCodexAssistantScope: CodexItemScope? {
         get { uiState.pendingCodexAssistantScope }
         set { uiState.pendingCodexAssistantScope = newValue }
     }
 
-    var codexAssistantRowIDByScope: [CodexNativeSessionController.ItemScope: UUID] {
+    var codexAssistantRowIDByScope: [CodexItemScope: UUID] {
         get { uiState.codexAssistantRowIDByScope }
         set { uiState.codexAssistantRowIDByScope = newValue }
         _modify { yield &uiState.codexAssistantRowIDByScope }
@@ -291,7 +291,7 @@ extension AgentTabSession {
         set { uiState.assistantDeltaFlushGeneration = newValue }
     }
 
-    var pendingCommandRunningByKey: [String: CodexNativeSessionController.CommandExecutionRunningUpdate] {
+    var pendingCommandRunningByKey: [String: CodexCommandExecutionRunningUpdate] {
         get { uiState.pendingCommandRunningByKey }
         set { uiState.pendingCommandRunningByKey = newValue }
         _modify { yield &uiState.pendingCommandRunningByKey }

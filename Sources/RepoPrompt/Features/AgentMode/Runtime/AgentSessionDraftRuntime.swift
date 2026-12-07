@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// User work belongs to the runtime, not the lifetime of its composer. The existing
 /// fragment ledger remains the one acknowledgement authority; presentation only observes.

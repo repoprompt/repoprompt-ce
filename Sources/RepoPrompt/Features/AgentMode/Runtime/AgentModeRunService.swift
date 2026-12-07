@@ -63,16 +63,7 @@ final class AgentModeRunService {
     }
 
     /// Strategy for restoring draft text back to the composer.
-    enum DraftRestorationStrategy: Equatable {
-        /// Only restore if the composer is currently empty.
-        case replaceIfEmpty
-        /// Always prepend the restored text, even if the user has started typing.
-        case prependAlways
-        /// Replace the composer content with the restored text. Used when the
-        /// caller has already composed the restored draft together with any
-        /// newer typing, so applying the event again must not re-prepend.
-        case replaceAlways
-    }
+    typealias DraftRestorationStrategy = AgentDraftRestorationStrategy
 
     private let dependencies: Dependencies
     private let hooks: Hooks
