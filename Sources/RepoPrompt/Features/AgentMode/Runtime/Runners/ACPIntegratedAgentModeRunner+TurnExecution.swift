@@ -181,6 +181,9 @@ extension ACPIntegratedAgentModeRunner {
                     acknowledgeBeforeTerminal: acknowledge
                 )
             } catch ACPAgentSessionController.SupersededPromptFailure.acknowledgedSuccessor {
+                // The successor's acceptance settles the written predecessor even without its own
+                // response. Publish its captured wake placement through the same acceptance seam.
+                acknowledge?()
                 log("controller.prompt written and superseded by acknowledged Antigravity steering", runID: runID)
             }
             // Settle this dispatch's input before using the active prompt's terminal as the run outcome.

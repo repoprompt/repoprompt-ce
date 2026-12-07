@@ -1,5 +1,6 @@
 import MCP
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -1326,6 +1327,66 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
         XCTAssertNil(session.activeRunOwnership)
         XCTAssertEqual(session.runState, .cancelled)
         XCTAssertEqual(session.selfCompactState.active?.phase, .parked)
+        await controller.shutdown()
+        session.saveDebounceTask?.cancel()
+    }
+
+    func testAntigravityAcknowledgedSuccessorSettlesReservedWakeMarkerWhenEarlierResponseIsMissing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let promptLog = directory.appendingPathComponent("prompts.jsonl")
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .antigravity, commandPath: script.path,
+            environment: ["ACP_OVERLAP_FIRST_PROMPT": "hold", "ACP_PROMPT_LOG": promptLog.path]
+        )
+        let harness = AgentSessionLinkRunnerHarness(
+            headlessProviderFactory: { _, _ in AgentSessionLinkCapturingHeadlessProvider() },
+            acpProviderFactory: { _, _ in provider }, workspacePath: directory.path
+        )
+        let session = try harness.makeBoundSession(agent: .antigravity)
+        let input = try await AgentSessionLinkTransportLocalInputFixture.install(on: harness.host, session: session)
+        harness.localInputFixture = input
+        addTeardownBlock { @MainActor in await input.cleanup() }
+        await input.correction("Wake update")
+        let snapshot = try XCTUnwrap(input.host.publishedPassiveNoticesByEndpoint[input.observer])
+        let wakeID = UUID()
+        session.oversight.pendingAutoWake = .init(
+            wakeID: wakeID, observerEndpoint: input.observer, queueEpoch: snapshot.queueEpoch,
+            queueRevision: snapshot.queueRevision, wakeFingerprint: snapshot.wakeEligibilityFingerprint,
+            admissionBasis: .routineStatusOrOverflow, attemptedFingerprint: nil,
+            physicalOutcome: .notAttempted, phase: .dispatching, task: nil
+        )
+        let command = try harness.startCommand(for: session)
+        await harness.composition.startRun(
+            tabID: session.tabID, session: session, origin: command,
+            initialUserMessage: "Wake", initialMessageForRun: "Wake", attachments: []
+        )
+        let controller = try XCTUnwrap(session.acpController)
+        addTeardownBlock { await controller.shutdown() }
+        let runTask = try XCTUnwrap(session.agentTask)
+        try await AsyncTestWait.waitUntil("First wake prompt reaches provider", timeout: 15) {
+            FileManager.default.fileExists(atPath: promptLog.path)
+        }
+        let key = try XCTUnwrap(session.oversight.pendingAutoWake?.acpMarkerPlacement?.sequence)
+        XCTAssertFalse(session.liveItemIDs.contains(wakeID))
+        // Retire the pending slot so the user steer is ordinary, not another producer for the wake.
+        session.oversight.pendingAutoWake = nil
+        let sent = await harness.service.submitActiveACPPromptIfSupported(
+            session: session, messageForRun: "Acknowledge the steer", attachments: [], targetRunID: session.runID,
+            targetRunAttemptID: session.activeRunAttemptID, targetController: controller
+        )
+        await runTask.value
+        XCTAssertTrue(sent)
+        XCTAssertEqual(session.runState, .completed)
+        let accepted = harness.acceptedClaims.filter { $0.dispatchID.autoWakeID == wakeID }
+        XCTAssertEqual(accepted.count, 1)
+        XCTAssertNotNil(accepted.first?.passive)
+        let markers = session.items.filter { $0.id == wakeID }
+        XCTAssertEqual(markers.count, 1)
+        XCTAssertEqual(markers.first?.sequenceIndex, key)
+        try input.assertConsumed()
         await controller.shutdown()
         session.saveDebounceTask?.cancel()
     }
