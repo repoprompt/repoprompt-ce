@@ -41,3 +41,33 @@ jobs:
           --repository "$GITHUB_REPOSITORY"
           --summary "$GITHUB_STEP_SUMMARY"
           --execute
+
+  prune-build-caches:
+    name: Prune superseded main CI build caches
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out trusted cache pruner
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: Scripts/ci_cache_prune.py
+          sparse-checkout-cone-mode: false
+
+      - name: Prune superseded main CI build caches
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 Scripts/ci_cache_prune.py
+          --repository "$GITHUB_REPOSITORY"
+          --summary "$GITHUB_STEP_SUMMARY"
+          --execute

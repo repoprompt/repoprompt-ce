@@ -40,15 +40,6 @@ jobs:
         if: github.event_name != 'workflow_dispatch'
         run: python3 Scripts/ci_admission.py verify --context "$ADMISSION_CONTEXT" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
 
-      - name: Identify SwiftPM support cache compatibility
-        id: support-toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          key="$(python3 Scripts/ci_release_cache.py --sentry 0)"
-          [[ "$key" =~ ^swiftpm-release-v2-[0-9a-f]{64}$ ]]
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-
       - name: Identify Sentry build cache compatibility
         id: sentry-toolchain
         shell: bash
@@ -69,7 +60,9 @@ jobs:
             .build/repositories
             Packages/RepoPromptAgentProviders/.build/checkouts
             Packages/RepoPromptAgentProviders/.build/repositories
-          key: support-repositories-v1-${{ steps.support-toolchain.outputs.key }}
+          key: ${{ runner.os }}-${{ runner.arch }}-support-repositories-v2-${{ hashFiles('Package.resolved', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-support-repositories-v2-
 
       # Never restore compiled products/gate metadata here: this lane must build
       # the declared checkout with Sentry enabled, not consume a cached success.
@@ -82,7 +75,9 @@ jobs:
             .build/swiftbuild/artifacts
             Packages/RepoPromptAgentProviders/.build/artifacts
             ~/Library/Caches/org.swift.swiftpm/artifacts
-          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v2-${{ hashFiles('Package.swift', 'Package.resolved', 'Packages/RepoPromptAgentProviders/Package.swift', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v3-${{ hashFiles('Package.resolved', 'Packages/RepoPromptAgentProviders/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-swiftpm-binaries-v3-
 
       - name: Resolve Sentry dependencies
         id: resolve-sentry-dependencies

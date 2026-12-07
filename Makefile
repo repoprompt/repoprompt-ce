@@ -184,6 +184,7 @@ ci-macos-selftest:
 ci-workflow-selftest:
 	python3 Scripts/test_ci_admission.py
 	python3 Scripts/test_ci_build_cache_mtimes.py
+	python3 Scripts/test_ci_cache_prune.py
 	python3 Scripts/test_ci_recovery.py
 	python3 Scripts/test_ci_job_diagnostics.py
 	python3 Scripts/test_modularization_tooling.py

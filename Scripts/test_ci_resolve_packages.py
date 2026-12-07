@@ -201,7 +201,7 @@ class ResolutionTests(unittest.TestCase):
             resolver.seed_scratch_repositories(root, '.build/swiftbuild', timeout=300)
             self.assertEqual(seeded.read_text(), 'scratch can change independently')
 
-    def test_cli_grants_a_larger_budget_only_to_cold_primary_pinned_resolution(self):
+    def test_cli_grants_a_larger_budget_only_to_cold_pinned_workspace_resolution(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             base_args = ['ci_resolve_packages.py', '--root', str(root)]
@@ -217,6 +217,11 @@ class ResolutionTests(unittest.TestCase):
                     self.assertEqual(resolver.main(), 0)
                     resolve.assert_called_with(root, None, timeout=300)
                 with mock.patch.object(sys, 'argv', base_args + ['--scratch-path', '.build/swiftbuild']):
+                    self.assertEqual(resolver.main(), 0)
+                    resolve.assert_called_with(root, '.build/swiftbuild', timeout=600)
+                    scratch = root / '.build' / 'swiftbuild'
+                    scratch.mkdir()
+                    (scratch / 'workspace-state.json').write_text('{}')
                     self.assertEqual(resolver.main(), 0)
                     resolve.assert_called_with(root, '.build/swiftbuild', timeout=300)
 
