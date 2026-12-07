@@ -1665,6 +1665,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                     writes += 1
                     return fixture.rootURL.appendingPathComponent("switch.json")
                 }
+                session.isDirty = false
                 session.isInstallingHandoffWorktreeBindings = true
                 defer { session.isInstallingHandoffWorktreeBindings = false }
                 let messages = await fixture.viewModel.linkExecutionRuntime.prepareProviderSwitchHandoverForSend(
@@ -1672,6 +1673,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 )
                 XCTAssertNil(messages)
                 XCTAssertEqual(writes, 0)
+                XCTAssertFalse(session.isDirty, "A clean session refused before write must not leak isDirty")
                 XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
                 XCTAssertFalse(session.pendingHandoff.isStagedForSend)
                 XCTAssertNil(session.pendingHandoff.providerSwitchDispatch)
@@ -3349,6 +3351,109 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 XCTAssertNil(vm.providerSwitchPreview?.generatedSummary)
                 XCTAssertNil(vm.providerSwitchPreview?.choices.first(where: { $0.mode == .summary })?.carrier)
                 XCTAssertNil(session.pendingHandoff.payload)
+            }
+        }
+
+        func testProviderSwitchSummarySourceModelDriftUnsticksGeneratingPreview() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-model-drift.json") }
+                vm.test_providerSwitchGeneration = { outgoing, _, _ in
+                    outgoing.selectedModelRaw = "drifted-source-model"
+                    outgoing.appendItem(.assistant("drifted model summary", sequenceIndex: outgoing.nextSequenceIndex))
+                    outgoing.runState = .completed
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                await vm.generateProviderSwitchHandover(originalID)
+                try await AsyncTestWait.waitUntil("source-model drift refreshes preview instead of sticking on Generating") {
+                    vm.providerSwitchPreview?.id != originalID && vm.providerSwitchPreview?.building == false
+                }
+                let refreshed = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertNil(refreshed.generationItemID, "Source-model drift must clear Generating")
+                XCTAssertNil(refreshed.generatedSummary, "Drifted summary must not populate the refreshed preview")
+                XCTAssertNil(vm.handoffRuntime.providerSwitchSummary(for: session), "Stale in-flight summary must be pruned on settlement")
+            }
+        }
+
+        func testProviderSwitchPreviewReopenedDuringInFlightGenerationReceivesSettlement() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-reopen.json") }
+                let genEntered = AgentSessionLinkStopSignal<Void>()
+                let genRelease = AgentSessionLinkStopSignal<Void>()
+                defer {
+                    genRelease.finish(())
+                    vm.test_providerSwitchGeneration = nil
+                }
+                vm.test_providerSwitchGeneration = { outgoing, _, _ in
+                    genEntered.finish(())
+                    await genRelease.value()
+                    outgoing.appendItem(.assistant("summary for reopened preview", sequenceIndex: outgoing.nextSequenceIndex))
+                    outgoing.runState = .completed
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                let generation = Task { await vm.generateProviderSwitchHandover(originalID) }
+                await genEntered.value()
+
+                // Dismiss and reopen for the same destination while generation is still in flight.
+                vm.cancelProviderSwitchPreview()
+                XCTAssertNil(vm.providerSwitchPreview)
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertFalse(reopened.building)
+                XCTAssertNotNil(reopened.generationItemID, "Reopened preview must hydrate in-flight generationItemID")
+
+                genRelease.finish(())
+                await generation.value
+                try await AsyncTestWait.waitUntil("reopened preview receives settlement for in-flight generation") {
+                    vm.providerSwitchPreview?.id != reopened.id
+                        && vm.providerSwitchPreview?.building == false
+                        && vm.providerSwitchPreview?.generationItemID == nil
+                }
+                XCTAssertEqual(vm.providerSwitchPreview?.generatedSummary?.text, "summary for reopened preview")
+            }
+        }
+
+        func testReopenedProviderSwitchPreviewClearsDriftedStartupFailure() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let sourceModel = session.selectedModelRaw
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-reopen-startup.json") }
+                let startEntered = AgentSessionLinkStopSignal<Void>()
+                let startRelease = AgentSessionLinkStopSignal<Void>()
+                defer {
+                    startRelease.finish(())
+                    vm.test_providerSwitchGenerationStart = nil
+                }
+                vm.test_providerSwitchGenerationStart = { _, _, _ in
+                    startEntered.finish(())
+                    await startRelease.value()
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                let generation = Task { await vm.generateProviderSwitchHandover(originalID) }
+                await startEntered.value()
+
+                vm.cancelProviderSwitchPreview()
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertNotNil(reopened.generationItemID)
+
+                session.selectedModelRaw = "drifted-source-model"
+                startRelease.finish(())
+                await generation.value
+                try await AsyncTestWait.waitUntil("startup failure refreshes the reopened preview after source drift") {
+                    vm.providerSwitchPreview?.id != reopened.id && vm.providerSwitchPreview?.building == false
+                }
+                XCTAssertNil(vm.providerSwitchPreview?.generationItemID)
+                XCTAssertNil(vm.providerSwitchPreview?.generatedSummary)
+                session.selectedModelRaw = sourceModel
+                XCTAssertNil(vm.handoffRuntime.providerSwitchSummary(for: session))
             }
         }
 

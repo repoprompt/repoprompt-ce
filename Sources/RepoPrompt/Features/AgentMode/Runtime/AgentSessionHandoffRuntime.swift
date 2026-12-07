@@ -118,6 +118,13 @@ final class AgentSessionHandoffRuntime {
         var projection: ProviderSwitchSummary {
             .init(requestRowID: rowID, destination: destination, model: model, outcome: outcome)
         }
+
+        @MainActor
+        func matchesSource(_ session: AgentTabSession, expectedModel: String? = nil) -> Bool {
+            session.selectedAgent == sourceAgent
+                && (expectedModel ?? session.selectedModelRaw) == sourceModel
+                && session.pendingHandoffRevision == handoffRevision
+        }
     }
 
     private var summaryBySessionID: [UUID: SummaryGeneration] = [:]
@@ -269,14 +276,26 @@ final class AgentSessionHandoffRuntime {
     }
 
     private func failProviderSwitchSummary(_ session: AgentTabSession, rowID: UUID, message: String) {
-        guard let generation = currentSummaryGeneration(for: session), generation.rowID == rowID,
-              generation.outcome == nil else { return }
+        guard let generation = summaryGenerationForSettlement(session, expectedRowID: rowID) else { return }
         recordProviderSwitchSummary(.unavailable(message), generation: generation, session: session)
+    }
+
+    /// A current writer may discard its own drifted request and wake a reopened preview.
+    /// Startup failures must also match the admitted row before touching the record.
+    private func summaryGenerationForSettlement(_ session: AgentTabSession, expectedRowID: UUID? = nil) -> SummaryGeneration? {
+        guard let generation = ownedSummaryGeneration(for: session), generation.outcome == nil,
+              expectedRowID == nil || generation.rowID == expectedRowID else { return nil }
+        guard generation.matchesSource(session) else {
+            summaryBySessionID.removeValue(forKey: generation.writer.sessionID)
+            scope?.presentation.providerSwitchSummaryChanged(session)
+            return nil
+        }
+        return generation
     }
 
     /// Terminal events settle the original generation even when the session has no presentation.
     func settleProviderSwitchSummary(_ session: AgentTabSession) {
-        guard let generation = currentSummaryGeneration(for: session), generation.outcome == nil else { return }
+        guard let generation = summaryGenerationForSettlement(session) else { return }
         AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session)
         guard let turn = session.transcript.turns.first(where: { $0.request?.id == generation.rowID }),
               turn.completedAt != nil, !(turn.terminalState?.isActive ?? false) else { return }
@@ -302,10 +321,13 @@ final class AgentSessionHandoffRuntime {
     private func currentSummaryGeneration(
         for session: AgentTabSession, expectedSourceModel: String? = nil
     ) -> SummaryGeneration? {
+        guard let generation = ownedSummaryGeneration(for: session),
+              generation.matchesSource(session, expectedModel: expectedSourceModel) else { return nil }
+        return generation
+    }
+
+    private func ownedSummaryGeneration(for session: AgentTabSession) -> SummaryGeneration? {
         guard let scope, let id = session.activeAgentSessionID, let generation = summaryBySessionID[id],
-              session.selectedAgent == generation.sourceAgent,
-              (expectedSourceModel ?? session.selectedModelRaw) == generation.sourceModel,
-              session.pendingHandoffRevision == generation.handoffRevision,
               let writer = scope.originatingWriter(identity: generation.writer, session: session), writer.isCurrent
         else { return nil }
         return generation

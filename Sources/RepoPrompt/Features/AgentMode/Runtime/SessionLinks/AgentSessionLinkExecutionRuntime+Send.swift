@@ -168,11 +168,14 @@ extension AgentSessionLinkExecutionRuntime {
               let payload = preparation.handoff.payload
         else { return nil }
         let writer = preparation.command.writer
+        let wasDirty = session.isDirty
+        let beforeItemsRevision = session.sourceItemsRevision
         session.pendingHandoff.providerSwitchDelivery = .sending
         session.pendingHandoff.isStagedForSend = true
         session.pendingHandoff.providerSwitchDispatch = preparation.physicalDispatch
         let sending = session.pendingHandoff
         session.isDirty = true
+        let stagedMutationGeneration = session.persistenceMutationGeneration
         var sendingSavePhase: AgentSessionRequiredSavePhase = .beforeWrite
         let sendingSave = await flushSaveRequired(writer: writer, observingSavePhase: {
             sendingSavePhase = $0
@@ -188,6 +191,12 @@ extension AgentSessionLinkExecutionRuntime {
                     session.pendingHandoff.providerSwitchDelivery = .ready
                     session.pendingHandoff.isStagedForSend = false
                     session.pendingHandoff.providerSwitchDispatch = nil
+                    if !wasDirty,
+                       session.persistenceMutationGeneration == stagedMutationGeneration,
+                       session.sourceItemsRevision == beforeItemsRevision
+                    {
+                        session.isDirty = false
+                    }
                 case .writeReturned, .durablySaved:
                     // This runtime has not released input to a runner. A known returned write may re-save
                     // ready, but never authorizes dispatch or replay of the accepted input.

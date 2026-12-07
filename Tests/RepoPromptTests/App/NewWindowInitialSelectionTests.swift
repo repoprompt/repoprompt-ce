@@ -6657,6 +6657,136 @@ import XCTest
             }
         }
 
+        func testWorkspaceAdoptionMarksReadyAndRecordsLifecycleOwnerBeforeProjectionNotification() async throws {
+            try await Fixture.run(seeds: Fixture.standardSeeds) { fixture in
+                let window = fixture.makeWindow()
+                let workspaceManager = window.workspaceManager
+                let vm = window.agentModeViewModel
+                await workspaceManager.awaitInitialized()
+                await workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+
+                let workspace = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
+                var observations: [(awaiting: Bool, matchesOwner: Bool)] = []
+                let observer = NotificationCenter.default.addObserver(
+                    forName: .agentSessionLinkOverseerProjectionDidChange,
+                    object: vm,
+                    queue: nil
+                ) { _ in
+                    MainActor.assumeIsolated {
+                        guard vm.runtimeHost.workspaceActivation?.key.owner.workspaceID == workspace.id else { return }
+                        observations.append((
+                            awaiting: vm.isAwaitingWorkspaceAdoption,
+                            matchesOwner: vm.runtimeHost.workspaceActivation?.lifecycleProjectionOwner === vm.sessionIndexStore
+                        ))
+                    }
+                }
+                defer { NotificationCenter.default.removeObserver(observer) }
+
+                let opened = await workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(opened.didSwitch)
+                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adopted)
+                fixture.ownAgentHostForCleanup(vm.runtimeHost)
+
+                XCTAssertFalse(observations.isEmpty, "Expected synchronous projection notification during workspace adoption")
+                for observed in observations {
+                    XCTAssertFalse(observed.awaiting, "Destination must not still report isAwaitingWorkspaceAdoption when projection notifies")
+                    XCTAssertTrue(observed.matchesOwner, "Destination must record lifecycleProjectionOwner before projection notifies")
+                }
+            }
+        }
+
+        func testWorkspaceAdoptionReusesUnpinnedRetainedHostWhenActiveTabIsUnloaded() async throws {
+            var seeds = Fixture.standardSeeds
+            let index = try XCTUnwrap(seeds.firstIndex { $0.id == Fixture.aardvarkID })
+            let sessionID1 = UUID()
+            let sessionID2 = UUID()
+            let tab1 = ComposeTabState(name: "Retained tab", activeAgentSessionID: sessionID1)
+            let tab2 = ComposeTabState(name: "Unloaded active tab", activeAgentSessionID: sessionID2)
+            seeds[index].composeTabs = [tab1, tab2]
+            seeds[index].activeComposeTabID = tab1.id
+            try await Fixture.run(seeds: seeds) { fixture in
+                let window = fixture.makeWindow()
+                let workspaceManager = window.workspaceManager
+                let vm = window.agentModeViewModel
+                await workspaceManager.awaitInitialized()
+                await workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                try await fixture.awaitCaughtUpWithCatalogBaseline(window)
+
+                let workspace = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
+                _ = try await AgentSessionDataService.shared.saveAgentSession(
+                    AgentSession(id: sessionID1, workspaceID: workspace.id, composeTabID: tab1.id, name: tab1.name),
+                    for: workspace
+                )
+                _ = try await AgentSessionDataService.shared.saveAgentSession(
+                    AgentSession(id: sessionID2, workspaceID: workspace.id, composeTabID: tab2.id, name: tab2.name),
+                    for: workspace
+                )
+
+                // Visit aardvark and hydrate only tab1, leaving tab2 unloaded.
+                let opened = await workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
+                XCTAssertTrue(opened.didSwitch)
+                let adoptedInitial = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adoptedInitial)
+                let originalHost = vm.runtimeHost
+                fixture.ownAgentHostForCleanup(originalHost)
+                let restored1 = await vm.ensureSessionReady(tabID: tab1.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                XCTAssertEqual(restored1.activeAgentSessionID, sessionID1)
+                XCTAssertNil(originalHost.scope.sessions[tab2.id], "tab2 should remain unloaded on originalHost")
+
+                // Switch away to requested so originalHost detaches while retaining tab1.
+                let other = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.requestedID))
+                let switchedAway = await workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+                XCTAssertTrue(switchedAway.didSwitch)
+                let adoptedOther = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                XCTAssertTrue(adoptedOther)
+
+                // Advance aardvark's canonical activeComposeTabID to unloaded tab2 while away.
+                await workspaceManager.debugDrainScheduledSaves()
+                let authority = DomainWorkspaceAuthorityClient(store: fixture.runtime.workspaceStore, windowID: -1829)
+                let snapshot = await authority.canonicalWorkspaceSnapshot(workspace.id)
+                let record = try XCTUnwrap(snapshot)
+                var updated = try JSONDecoder().decode(WorkspaceModel.self, from: record.document.documentBytes)
+                updated.activeComposeTabID = tab2.id
+                let saved = try await authority.save(
+                    updated, fileURL: record.document.fileURL,
+                    expectedWorkspaceRevision: record.revisions.workingRevision,
+                    expectedContentDigest: record.document.contentDigest
+                )
+                XCTAssertEqual(saved.disposition, .applied)
+                try await fixture.awaitCatalogProjection(window)
+
+                // Switching back to aardvark whose active tab is unloaded must re-adopt originalHost
+                // (which still owns tab1) instead of creating a duplicate host for the same workspace.
+                let reloadedAardvark = try XCTUnwrap(workspaceManager.workspace(withID: Fixture.aardvarkID))
+                let switchedBack = await workspaceManager.requestWorkspaceSwitch(to: reloadedAardvark, silent: true)
+                XCTAssertTrue(switchedBack.didSwitch)
+                let adoptedReturn = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adoptedReturn)
+                XCTAssertTrue(vm.runtimeHost === originalHost, "Returning to a workspace whose active tab is unloaded must reuse its unpinned retained host")
+
+                let restored2 = await vm.ensureSessionReady(tabID: tab2.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                XCTAssertEqual(restored2.activeAgentSessionID, sessionID2)
+                XCTAssertTrue(restored2.permitsBoundOperationAndSave)
+
+                let leftAgain = await workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+                XCTAssertTrue(leftAgain.didSwitch)
+                let adoptedAway = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                XCTAssertTrue(adoptedAway)
+
+                // The active tab still has its exact writer. An inactive retained tab that
+                // cannot present its session must not veto adoption of the active writer.
+                restored1.hasLoadedPersistedState = false
+                defer { restored1.hasLoadedPersistedState = true }
+                let returnedAgain = await workspaceManager.requestWorkspaceSwitch(to: reloadedAardvark, silent: true)
+                XCTAssertTrue(returnedAgain.didSwitch)
+                let adoptedExactWriter = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adoptedExactWriter)
+                XCTAssertTrue(vm.runtimeHost === originalHost)
+            }
+        }
+
         private func assertCanonicalOversightLabelsThroughCoveredReconciliations(
             window: WindowState, endpoint: DomainAgentSessionLinkEndpointIdentity,
             authority: DomainWorkspaceAuthorityClient, fixture: Fixture

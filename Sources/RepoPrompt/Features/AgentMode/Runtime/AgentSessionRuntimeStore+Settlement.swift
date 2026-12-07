@@ -34,11 +34,8 @@ extension AgentSessionRuntimeStore.Scope {
         }
 
         let blockers: Set<Blocker>
-        // Phase-0 compatibility projections preserve the three predicates being consolidated.
-        // Existing callers must not adopt the full drain policy before host-owned retirement and
-        // settlement wakeups are installed. Retire these projections with that cutover.
-        var legacyPreparedOwnerIsIdle = false
-        var legacyPreparedHandoffIsSettled = false
+        // Phase-0 compatibility projection retained while `releaseWriterClaimsAfterDrain()`
+        // still owns legacy retirement; retire once all test fixtures use host-owned drains.
         var legacyDrainCanRelease = false
         var isSettled: Bool {
             blockers.isEmpty
@@ -108,8 +105,6 @@ extension AgentSessionRuntimeStore.Scope {
         if session.isDirty, !deleted { blockers.insert(.durability) }
         return .init(
             blockers: blockers,
-            legacyPreparedOwnerIsIdle: !session.runState.isActive,
-            legacyPreparedHandoffIsSettled: !session.runState.isActive && !session.isDirty,
             legacyDrainCanRelease: !session.runState.isActive && !session.isComposerSubmissionInFlight
                 && !session.terminalCommitInProgress && (!session.isDirty || deleted)
         )

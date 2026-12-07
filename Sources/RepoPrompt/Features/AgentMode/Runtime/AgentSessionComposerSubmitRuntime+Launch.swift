@@ -344,7 +344,9 @@ extension AgentSessionComposerSubmitRuntime {
                 stopFence: stop, isLocalUserInput: true
             )
         }
-        claim.cancellation.admitProducer()
+        // Active Codex input can release the composer after its immutable payload enters
+        // the serial queue. An idle start still owns its pending-start claim until launch.
+        claim.cancellation.admitProducer(transferringToActiveRunQueue: ticket != nil)
         return command.writer.scope.retainMessageEffect(for: session) { [self, host] in
             defer { claim.cancellation.releaseProducer() }
             var runnerOwnsComposerOrigin = false
@@ -389,13 +391,13 @@ extension AgentSessionComposerSubmitRuntime {
             defer { claim.cancellation.releaseProducer() }
             defer { session.settleLocalComposerOrigin(turn.options.localComposerCandidate, disposition: .retained) }
             defer { finished?() }
-            guard command.isCurrent, stop.permitsStart(of: session) else {
+            guard command.isCurrent, !claim.cancellation.isWithdrawn, stop.permitsStart(of: session) else {
                 receipt.settle(.notDispatched(cancelled))
                 return
             }
             await service.cancelRun(tabID: session.tabID, session: session)
             await afterStop?()
-            guard command.isCurrent, session.persistentSessionBindingIdentity == stop.binding,
+            guard command.isCurrent, !claim.cancellation.isWithdrawn, session.persistentSessionBindingIdentity == stop.binding,
                   session.stopState.cancellationCount == stop.cancellationCount + 1, !Task.isCancelled
             else {
                 receipt.settle(.notDispatched(cancelled))

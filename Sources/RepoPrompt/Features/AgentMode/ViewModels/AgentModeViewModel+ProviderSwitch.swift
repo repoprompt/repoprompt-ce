@@ -611,13 +611,16 @@ extension AgentModeViewModel {
                 fitProviderSwitchSummary(summary, into: &preview)
             } else if !preview.isReview,
                       let summary = handoffRuntime.reusableProviderSwitchSummary(for: session, context: preview.composition.summaryContext),
-                      summary.destination == preview.destination, summary.model == preview.model,
-                      case let .generated(text, revision)? = summary.outcome, revision == preview.sourceRevision
+                      summary.destination == preview.destination, summary.model == preview.model
             {
-                fitProviderSwitchSummary(.init(
-                    text: text, sourceRevision: revision, cutoff: preview.cutoff,
-                    sourceProvider: source.provider, sourceModel: source.model
-                ), into: &preview)
+                if case let .generated(text, revision)? = summary.outcome, revision == preview.sourceRevision {
+                    fitProviderSwitchSummary(.init(
+                        text: text, sourceRevision: revision, cutoff: preview.cutoff,
+                        sourceProvider: source.provider, sourceModel: source.model
+                    ), into: &preview)
+                } else if summary.outcome == nil {
+                    preview.generationItemID = summary.requestRowID
+                }
             }
             let retainedSelection = preview.selected
             // Read the live pick after the last suspension, not the build's stale value copy.
@@ -878,10 +881,16 @@ extension AgentModeViewModel {
         guard let preview = providerSwitchPreview, preview.matches(session),
               sessions[session.tabID] === session, session.currentRestorationBindingToken == preview.binding,
               workspaceManager?.activeWorkspaceID == preview.workspaceID,
-              session.pendingHandoff == preview.originalHandoff,
               let rowID = preview.generationItemID, !preview.generationFinished else { return }
-        guard let result = handoffRuntime.providerSwitchSummary(for: session),
-              result.requestRowID == rowID, let outcome = result.outcome else { return }
+        guard session.pendingHandoff == preview.originalHandoff,
+              let result = handoffRuntime.providerSwitchSummary(for: session),
+              result.requestRowID == rowID
+        else {
+            providerSwitchPreview?.generationFinished = true
+            refreshProviderSwitchPreviewAfterDrift(preview)
+            return
+        }
+        guard let outcome = result.outcome else { return }
         providerSwitchPreview?.generationFinished = true
         guard providerSwitchGenerationSourceIsCurrent(preview) else {
             refreshProviderSwitchPreviewAfterDrift(preview)

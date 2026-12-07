@@ -176,33 +176,73 @@ extension AgentModeViewModel {
     /// The workspace document names the carrier, but only the store can resolve its writer.
     /// Conflict or incomplete ownership never authorizes a second writer.
     private func workspaceExecutionDestination(_ workspace: WorkspaceModel) -> WorkspaceExecutionDestination {
-        guard let tabID = workspace.activeComposeTabID,
-              let sessionID = workspace.composeTabs.first(where: { $0.id == tabID })?.activeAgentSessionID
-        else { return .unowned }
-        switch runtimeSessionStore.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace.id) {
-        case .unavailable(.absent): return .unowned
-        case .unavailable, .conflicting: return .blocked
-        case let .unique(writer):
-            guard let host = writer.scope.executableHost, host.route.identity.kind == .independent else {
-                return writer.scope === runtimeSessionStore ? .unowned : .blocked
-            }
-            let session = writer.session
-            let readiness = session.qualifiedRestorationReadiness
-            // The exact retained writer can present its recovery UI. Command and save
-            // admission still require authoritative restoration.
-            let canPresentRecovery = !session.bindingTransitionInProgress
-                && !session.runState.isActive && session.activeRunOwnership == nil
-                && (readiness.isInterrupted || readiness.terminalFailure != nil)
-            guard writer.binding.tabID == tabID, writer.isCurrent,
-                  (session.hasLoadedPersistedState && session.permitsBoundOperationAndSave) || canPresentRecovery,
-                  !host.scope.isRetiring,
-                  host.workspaceActivation?.key.owner.workspaceID == workspace.id,
-                  host.workspaceActivation?.owns(scope: host.scope, route: host.route) == true,
-                  host.route.hasCurrentModelCatalogRoute,
-                  host === runtimeHost || !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
-            else { return .blocked }
-            return .retained(writer, host)
+        // Check the active tab first (preserving exact active-tab writer precedence and
+        // pinned saved/child adoption semantics), then scan remaining tabs for any
+        // unpinned visible workspace host retained from an earlier visit to this workspace.
+        var orderedTabs: [(tabID: UUID, sessionID: UUID, isActiveTab: Bool)] = []
+        if let activeTabID = workspace.activeComposeTabID,
+           let activeSessionID = workspace.composeTabs.first(where: { $0.id == activeTabID })?.activeAgentSessionID
+        {
+            orderedTabs.append((activeTabID, activeSessionID, true))
         }
+        for tab in workspace.composeTabs where tab.id != workspace.activeComposeTabID {
+            if let sessionID = tab.activeAgentSessionID {
+                orderedTabs.append((tab.id, sessionID, false))
+            }
+        }
+        guard !orderedTabs.isEmpty else { return .unowned }
+
+        var uniqueRetained: (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)?
+        for candidate in orderedTabs {
+            switch runtimeSessionStore.resolveWriter(sessionID: candidate.sessionID, expectedWorkspaceID: workspace.id) {
+            case .unavailable(.absent):
+                continue
+            case .unavailable, .conflicting:
+                if candidate.isActiveTab { return .blocked }
+                continue
+            case let .unique(writer):
+                guard let host = writer.scope.executableHost, host.route.identity.kind == .independent else {
+                    if writer.scope === runtimeSessionStore { continue }
+                    if candidate.isActiveTab { return .blocked }
+                    continue
+                }
+                guard let activation = host.workspaceActivation,
+                      activation.key.owner.workspaceID == workspace.id
+                else {
+                    if candidate.isActiveTab { return .blocked }
+                    continue
+                }
+                // Pinned saved/child hosts serve only their own session; an inactive tab's
+                // pinned host must not hijack or block visible adoption of a different active tab.
+                if !candidate.isActiveTab, activation.retainedCarrierSessionID != nil {
+                    continue
+                }
+                let session = writer.session
+                let readiness = session.qualifiedRestorationReadiness
+                // The exact retained writer can present its recovery UI. Command and save
+                // admission still require authoritative restoration.
+                let canPresentRecovery = !session.bindingTransitionInProgress
+                    && !session.runState.isActive && session.activeRunOwnership == nil
+                    && (readiness.isInterrupted || readiness.terminalFailure != nil)
+                guard writer.binding.tabID == candidate.tabID, writer.isCurrent,
+                      (session.hasLoadedPersistedState && session.permitsBoundOperationAndSave) || canPresentRecovery,
+                      !host.scope.isRetiring,
+                      activation.owns(scope: host.scope, route: host.route),
+                      host.route.hasCurrentModelCatalogRoute,
+                      host === runtimeHost || !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
+                else { return .blocked }
+                if candidate.isActiveTab { return .retained(writer, host) }
+                if let existing = uniqueRetained {
+                    if existing.host !== host { return .blocked }
+                } else {
+                    uniqueRetained = (writer, host)
+                }
+            }
+        }
+        if let uniqueRetained {
+            return .retained(uniqueRetained.writer, uniqueRetained.host)
+        }
+        return .unowned
     }
 
     func handleWorkspaceSwitch(_ workspace: WorkspaceModel?) async {
@@ -508,11 +548,14 @@ extension AgentModeViewModel {
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)
             synchronizeRunPresentationAttachments(previous: [:])
+            destination.workspaceActivation?.recordLifecycleProjectionOwner(sessionIndexStore, owner: owner)
+            completeWorkspaceAdoption(owner)
             agentSessionLinkProjectionDidChange()
             guard sessionIndexStore.isOwnerCurrent(owner), runtimeHost === destination,
                   !hasDetachedClosingPresentation, !hasPreparedForWindowClose
             else { return }
-            destination.workspaceActivation?.recordLifecycleProjectionOwner(sessionIndexStore, owner: owner)
+        } else {
+            completeWorkspaceAdoption(owner)
         }
         #if DEBUG
             restorePerfRecorder.event(
@@ -524,7 +567,6 @@ extension AgentModeViewModel {
                 ]
             )
         #endif
-        completeWorkspaceAdoption(owner)
         scheduleSkillCatalogRefresh()
 
         guard let workspace else {
