@@ -231,6 +231,7 @@ extension AgentModeViewModel {
                       host.route.hasCurrentModelCatalogRoute,
                       host === runtimeHost || !host.scope.sessions.values.contains(where: { host.scope.presentation.hasPresenter(for: $0) })
                 else { return .blocked }
+                if candidate.isActiveTab { return .retained(writer, host) }
                 if let existing = uniqueRetained {
                     if existing.host !== host { return .blocked }
                 } else {

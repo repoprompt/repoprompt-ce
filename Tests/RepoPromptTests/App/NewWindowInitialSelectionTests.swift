@@ -6765,6 +6765,25 @@ import XCTest
                 let adoptedReturn = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
                 XCTAssertTrue(adoptedReturn)
                 XCTAssertTrue(vm.runtimeHost === originalHost, "Returning to a workspace whose active tab is unloaded must reuse its unpinned retained host")
+
+                let restored2 = await vm.ensureSessionReady(tabID: tab2.id, reconnectActiveProviders: false, expectedWorkspaceID: workspace.id)
+                XCTAssertEqual(restored2.activeAgentSessionID, sessionID2)
+                XCTAssertTrue(restored2.permitsBoundOperationAndSave)
+
+                let leftAgain = await workspaceManager.requestWorkspaceSwitch(to: other, silent: true)
+                XCTAssertTrue(leftAgain.didSwitch)
+                let adoptedAway = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: other.id)
+                XCTAssertTrue(adoptedAway)
+
+                // The active tab still has its exact writer. An inactive retained tab that
+                // cannot present its session must not veto adoption of the active writer.
+                restored1.hasLoadedPersistedState = false
+                defer { restored1.hasLoadedPersistedState = true }
+                let returnedAgain = await workspaceManager.requestWorkspaceSwitch(to: reloadedAardvark, silent: true)
+                XCTAssertTrue(returnedAgain.didSwitch)
+                let adoptedExactWriter = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+                XCTAssertTrue(adoptedExactWriter)
+                XCTAssertTrue(vm.runtimeHost === originalHost)
             }
         }
 

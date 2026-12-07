@@ -3418,6 +3418,45 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             }
         }
 
+        func testReopenedProviderSwitchPreviewClearsDriftedStartupFailure() async throws {
+            try await withFixture { fixture in
+                let vm = fixture.viewModel
+                let session = fixture.sourceSession
+                let sourceModel = session.selectedModelRaw
+                vm.test_setAgentSessionSaver { _, _, _ in fixture.rootURL.appendingPathComponent("generation-reopen-startup.json") }
+                let startEntered = AgentSessionLinkStopSignal<Void>()
+                let startRelease = AgentSessionLinkStopSignal<Void>()
+                defer {
+                    startRelease.finish(())
+                    vm.test_providerSwitchGenerationStart = nil
+                }
+                vm.test_providerSwitchGenerationStart = { _, _, _ in
+                    startEntered.finish(())
+                    await startRelease.value()
+                }
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let originalID = try XCTUnwrap(vm.providerSwitchPreview?.id)
+                let generation = Task { await vm.generateProviderSwitchHandover(originalID) }
+                await startEntered.value()
+
+                vm.cancelProviderSwitchPreview()
+                await vm.openProviderSwitchPreview(agent: .openCode, model: "unknown-window", tabID: session.tabID)
+                let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+                XCTAssertNotNil(reopened.generationItemID)
+
+                session.selectedModelRaw = "drifted-source-model"
+                startRelease.finish(())
+                await generation.value
+                try await AsyncTestWait.waitUntil("startup failure refreshes the reopened preview after source drift") {
+                    vm.providerSwitchPreview?.id != reopened.id && vm.providerSwitchPreview?.building == false
+                }
+                XCTAssertNil(vm.providerSwitchPreview?.generationItemID)
+                XCTAssertNil(vm.providerSwitchPreview?.generatedSummary)
+                session.selectedModelRaw = sourceModel
+                XCTAssertNil(vm.handoffRuntime.providerSwitchSummary(for: session))
+            }
+        }
+
         func testConfiguredWindowDriftAfterAdmissionRefusesAtPhysicalFence() async throws {
             let store = ClaudeCodeCompatibleBackendStore.shared
             let original = store.config(for: .glmZAI)
