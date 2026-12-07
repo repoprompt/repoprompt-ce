@@ -1143,7 +1143,7 @@ extension AgentSessionLinkExecutionRuntime {
         guard commands.isAvailable() else { return }
         providerSwitchRecordPhysicalAcceptance(session: session, context: context)
         guard context?.isPeriodic == true else {
-            acceptAgentSessionLinkPromptClaim(claim)
+            acceptAgentSessionLinkPromptClaim(claim, markerSequenceIndex: context?.markerSequenceIndex)
             return
         }
         if let attempt = session.oversight.pendingAutoWake,
@@ -1169,12 +1169,12 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkDrainAutoWakeReevaluationIfOwed(session: session)
     }
 
-    func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?) {
+    func acceptAgentSessionLinkPromptClaim(_ claim: AgentSessionLinkOutboundPromptClaim?, markerSequenceIndex: Int? = nil) {
         guard commands.isAvailable() else { return }
         guard let claim else { return }
         agentSessionLinkPromptClaimStore.accept(claim)
         guard let passive = claim.passive else { return }
-        agentSessionLinkRecordAcceptedAutoWake(claim)
+        agentSessionLinkRecordAcceptedAutoWake(claim, markerSequenceIndex: markerSequenceIndex)
         AgentSessionLinkRuntimeBridge.shared.applyPassiveMonitorNoticeReceipt(
             passive.receipt,
             observerEndpoint: passive.observerEndpoint

@@ -1053,7 +1053,8 @@ package actor ACPAgentSessionController {
         request overrideRunRequest: ACPRunRequest? = nil,
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
-        steeringActivePrompt: Bool = false
+        steeringActivePrompt: Bool = false,
+        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         if steeringActivePrompt {
             try Task.checkCancellation()
@@ -1074,7 +1075,7 @@ package actor ACPAgentSessionController {
         try await submitPromptTurn(
             .message(message), sessionID: sessionID, overrideRunRequest: overrideRunRequest,
             writeReceipt: writeReceipt, maximumTextBytes: maximumTextBytes,
-            steeringActivePrompt: steeringActivePrompt
+            steeringActivePrompt: steeringActivePrompt, acknowledgeBeforeTerminal: acknowledgeBeforeTerminal
         )
     }
 

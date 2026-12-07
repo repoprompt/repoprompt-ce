@@ -80,6 +80,7 @@ package struct AgentSessionLinkAutoWakeAttempt {
     /// Captured producer identity, independent of whether a supplement was owed.
     /// Nonsemantic shared lifetime, never claim/cache identity. Provider locals retain it across awaits.
     package var quietMarkerProducerLifetime: AgentQuietMarkerProducerLifetime?
+    package var acpMarkerPlacement: (owner: AgentRunOwnership, sequence: Int)?
     package var periodicProducerDispatchID: AgentSessionLinkPromptDispatchID?
     package var periodicStartReturned = false
     package var periodicComposerAttemptID: UUID?

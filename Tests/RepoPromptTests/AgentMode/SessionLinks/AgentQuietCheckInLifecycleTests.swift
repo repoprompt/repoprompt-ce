@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
@@ -174,6 +175,69 @@ final class AgentQuietCheckInLifecycleTests: XCTestCase {
             }
             _ = await commit(h, s, owner)
             XCTAssertEqual(s.quietLedger.facts?.ordinaryThrough, 1, "No declaration: final text is never authority")
+        }
+    }
+
+    func testAcknowledgedLaneMarkerDoesNotSplitBufferedAssistantURL() throws {
+        let (h, s, _, _) = fixture(.antigravity)
+        let stream = h.host.streamRuntime
+        let revision = s.sourceItemsRevision
+        let key = s.reserveHostMarkerSequence()
+        XCTAssertEqual(s.sourceItemsRevision, revision)
+        stream.enqueueAssistantDelta("Open http://127.0.0.1", session: s)
+        stream.flushPendingAssistantDelta(s)
+        let assistantID = try XCTUnwrap(s.items.last?.id)
+        stream.enqueueAssistantDelta(":47613/", session: s)
+        let marker = AgentChatItem.laneUpdateAutoWake(wakeID: UUID(), acceptedAt: Date(), sequenceIndex: key)
+        XCTAssertTrue(s.appendAcceptedHostMarker(marker, fillsReservedSequence: true))
+        XCTAssertFalse(s.appendAcceptedHostMarker(marker, fillsReservedSequence: true))
+        stream.flushPendingAssistantDelta(s)
+        let rows = s.items.filter { $0.sequenceIndex >= key }
+        XCTAssertEqual(rows.map(\.kind), [.system, .assistant])
+        XCTAssertEqual(rows.last?.id, assistantID)
+        XCTAssertEqual(rows.last?.text, "Open http://127.0.0.1:47613/")
+    }
+
+    func testReservedMarkerAndExactDeclarationRetentionPreserveQuietProof() async throws {
+        for variant in ["exact", "changed-invocation", "changed-outcome", "changed-text", "removed-row", "unchanged", "other-reason"] {
+            let f = try AgentSelfNoopTests.Fixture()
+            let key = f.session.reserveHostMarkerSequence()
+            _ = try await f.body()
+            f.appendDeclaration()
+            f.session.noteAcceptedStream(.init(type: "content", text: "."), owner: f.owner)
+            f.session.appendItem(.assistant("."))
+            XCTAssertTrue(f.session.appendAcceptedHostMarker(
+                .laneUpdateAutoWake(wakeID: f.wakeID, acceptedAt: Date(), sequenceIndex: key), fillsReservedSequence: true
+            ))
+            XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: f.owner), key)
+            var replacement = f.session.items
+            let index = try XCTUnwrap(replacement.firstIndex { $0.kind == .toolResult && $0.toolName == "self_noop" })
+            let original = replacement[index]
+            let sanitized = try XCTUnwrap(AgentToolResultPersistencePolicy.sanitizedToolResult(for: original))
+            XCTAssertTrue(sanitized.shouldRetainEphemeralRawPayload)
+            XCTAssertNotEqual(sanitized.resultJSON, original.toolResultJSON)
+            if variant != "unchanged" {
+                replacement[index].text = sanitized.text
+                replacement[index].toolResultJSON = sanitized.resultJSON
+            }
+            switch variant {
+            case "changed-invocation": replacement[index].toolInvocationID = UUID()
+            case "changed-outcome": replacement[index].toolIsError = true
+            case "changed-text": replacement[index].text += " changed"
+            case "removed-row": replacement.removeLast()
+            default: break
+            }
+            if variant == "other-reason" {
+                f.session.setItemsSilently(replacement, reason: .pendingToolFinalizationRepair)
+            } else {
+                f.session.setItemsSilentlyForRetentionCompaction(replacement)
+            }
+            let quiet = variant == "exact"
+            XCTAssertEqual(f.session.quietLedger.candidateStartKey(owner: f.owner), quiet ? key : nil, variant)
+            XCTAssertEqual(f.seal()?.ordinaryThrough, quiet ? 0 : 1, variant)
+            let rows = f.session.items.filter { $0.sequenceIndex >= key }
+            XCTAssertEqual(rows.first?.id, f.wakeID, variant)
+            XCTAssertTrue(rows.allSatisfy { $0.quietCheckInWakeID == (quiet ? f.wakeID : nil) }, variant)
         }
     }
 

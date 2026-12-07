@@ -19,7 +19,8 @@ extension ACPAgentSessionController {
         overrideRunRequest: ACPRunRequest?,
         writeReceipt: PromptWriteReceipt? = nil,
         maximumTextBytes: Int? = nil,
-        steeringActivePrompt: Bool = false
+        steeringActivePrompt: Bool = false,
+        acknowledgeBeforeTerminal: (@MainActor @Sendable () async -> Void)? = nil
     ) async throws {
         let promptTurnID = UUID()
         if !steeringActivePrompt {
@@ -167,6 +168,14 @@ extension ACPAgentSessionController {
         // actor drain pending stderr so openCodeEmptyPromptDiagnosticMessage
         // sees the error line.
         await Task.yield()
+        // The matching RPC response confirms input; publish its host provenance before sealing.
+        if let acknowledgeBeforeTerminal {
+            await acknowledgeBeforeTerminal()
+            guard activePromptTurnID == promptTurnID, state == .promptRunning else {
+                settlePromptTurn(promptTurnID, result: .success(()))
+                return
+            }
+        }
         if steersWithoutCancellingPrompt, activePromptTurnID != promptTurnID {
             settlePromptTurn(promptTurnID, result: .success(()))
             return

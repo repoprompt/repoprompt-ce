@@ -796,12 +796,14 @@ final class ACPIntegratedAgentModeRunner {
             let oracle = carry.exactNote ? nil : session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let outbound = released?.message(agentMessage) ?? agentMessage
+            let acknowledge = reserveWakeMarkerAcknowledgment(session: session, monitoring: monitoring, claim: released?.claim)
             try await controller.prompt(
                 oracle?.decorating(outbound) ?? outbound, request: runRequest,
-                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel
+                writeReceipt: writeReceipt, steeringActivePrompt: steersWithoutCancel,
+                acknowledgeBeforeTerminal: acknowledge
             )
             session.oracleBackgroundAwareness.accept(oracle)
-            acceptPromptInput(session: session, monitoring: monitoring, claim: released?.claim, carry: carry)
+            acceptPromptInput(session: session, monitoring: acknowledge == nil ? monitoring : nil, claim: released?.claim, carry: carry)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
             let identity = await controller.currentProviderSessionIdentity()
             applyProviderSessionIdentity(identity, session: session)

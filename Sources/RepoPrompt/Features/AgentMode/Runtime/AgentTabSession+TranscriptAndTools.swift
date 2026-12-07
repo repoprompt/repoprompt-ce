@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptMCPServer
 
 @MainActor
 extension AgentTabSession {
@@ -710,6 +711,7 @@ extension AgentTabSession {
             payloadUpdate: payloadUpdate,
             localInputIdentity: localInputIdentity,
             diagnosticContext: "setItemsSilently reason=\(reason.rawValue)",
+            preservesQuietRange: reason == .retentionCompaction && retentionPreservesQuietDeclaration(in: items),
             preservesQuietCertificates: reason == .persistedSessionHydration || reason == .routeActivation || reason == .retentionCompaction
         )
         pendingSourceItemsMutationSummary = nil
@@ -717,6 +719,31 @@ extension AgentTabSession {
         derivedTranscriptRefreshGeneration &+= 1
         derivedTranscriptRefreshTask?.cancel()
         derivedTranscriptRefreshTask = nil
+    }
+
+    private func retentionPreservesQuietDeclaration(in replacement: [AgentChatItem]) -> Bool {
+        guard let owner = activeRunOwnership, let start = quietLedger.candidateStartKey(owner: owner) else { return false }
+        let before = quietSourceSuffix(in: items, startKey: start)
+        let after = quietSourceSuffix(in: replacement, startKey: start)
+        guard before.count == after.count else { return false }
+        var compactedDeclaration = false
+        let preservesMembership = zip(before, after).allSatisfy { previous, current in
+            if previous == current { return true }
+            // The declaration was proved at ingress. Summary retention must not erase that
+            // proof, but it cannot change the invocation, outcome, or source membership.
+            guard previous.kind == .toolResult, previous.toolName == MCPWindowToolName.selfNoop,
+                  previous.toolIsError != true, previous.toolResultJSON != nil,
+                  let sanitized = AgentToolResultPersistencePolicy.sanitizedToolResult(for: previous),
+                  sanitized.shouldRetainEphemeralRawPayload, sanitized.resultJSON != nil,
+                  sanitized.toolIsError == previous.toolIsError else { return false }
+            var expected = previous
+            expected.text = sanitized.text
+            expected.toolResultJSON = sanitized.resultJSON
+            guard expected == current else { return false }
+            compactedDeclaration = true
+            return true
+        }
+        return preservesMembership && compactedDeclaration
     }
 
     @discardableResult
@@ -865,9 +892,35 @@ extension AgentTabSession {
         isDirty = true
     }
 
+    func reserveHostMarkerSequence() -> Int {
+        defer { nextSequenceIndex += 1 }
+        return nextSequenceIndex
+    }
+
     @discardableResult
-    func appendAcceptedHostMarker(_ marker: AgentChatItem) -> Bool {
-        guard !liveItemIDs.contains(marker.id), quietLedger.registerHostMarker(marker) else { return false }
+    func appendAcceptedHostMarker(_ marker: AgentChatItem, fillsReservedSequence: Bool = false) -> Bool {
+        guard !liveItemIDs.contains(marker.id) else { return false }
+        if fillsReservedSequence {
+            let index = quietSourceSuffix(in: items, startKey: marker.sequenceIndex).startIndex
+            guard marker.sequenceIndex < nextSequenceIndex,
+                  index == items.endIndex || items[index].sequenceIndex != marker.sequenceIndex,
+                  quietLedger.registerHostMarker(marker)
+            else { return false }
+            var placed = marker
+            placed.quietCheckInWakeID = quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil
+            var ordered = items
+            ordered.insert(placed, at: index)
+            // A confirmed marker fills its original key without rekeying any already published row.
+            commitSourceItems(
+                ordered, dispatch: .notify(.structural), payloadUpdate: .preserveUnchangedRows,
+                localInputIdentity: .positionsOnly, diagnosticContext: "acceptedACPHostMarker",
+                preservesQuietRange: true, preservesQuietCertificates: true
+            )
+            lastActivityAt = Date()
+            isDirty = true
+            return true
+        }
+        guard quietLedger.registerHostMarker(marker) else { return false }
         appendItem(marker, certifiedWakeID: quietLedger.hiddenSourceIDs.contains(marker.id) ? marker.id : nil)
         return true
     }

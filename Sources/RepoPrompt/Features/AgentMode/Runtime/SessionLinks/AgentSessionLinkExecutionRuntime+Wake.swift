@@ -1107,7 +1107,8 @@ extension AgentSessionLinkExecutionRuntime {
     /// ordinary turn that merely happened to carry a lane batch is not a wake at all.
     func agentSessionLinkRecordAcceptedAutoWake(
         _ claim: AgentSessionLinkOutboundPromptClaim,
-        acceptedAt: Date = Date()
+        acceptedAt: Date = Date(),
+        markerSequenceIndex: Int? = nil
     ) {
         guard let wakeID = claim.dispatchID.autoWakeID,
               let endpoint = claim.passive?.observerEndpoint,
@@ -1141,10 +1142,12 @@ extension AgentSessionLinkExecutionRuntime {
         let marker = AgentChatItem.laneUpdateAutoWake(
             wakeID: wakeID,
             acceptedAt: acceptedAt,
-            sequenceIndex: session.nextSequenceIndex,
+            sequenceIndex: markerSequenceIndex ?? session.nextSequenceIndex,
             displayAttribution: claim.passive?.displayAttribution
         )
-        guard marker.id == wakeID, session.appendAcceptedHostMarker(marker) else { return }
+        guard marker.id == wakeID,
+              session.appendAcceptedHostMarker(marker, fillsReservedSequence: markerSequenceIndex != nil)
+        else { return }
         AgentSessionLinkRuntimeBridge.shared.recordAcceptedWake(claim, at: acceptedAt)
         session.isDirty = true
         requestUIRefresh(tabID: endpoint.tabID)
