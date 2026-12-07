@@ -137,9 +137,13 @@ final class MCPDomainHeadlessFileReaderTests: XCTestCase {
         defer { fixture.remove() }
         try Data("content".utf8).write(to: fixture.file)
         try FileManager.default.createDirectory(at: fixture.slots, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        child.arguments = ["-c", "import fcntl,os,sys; f=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); sys.stdin.read()", fixture.slots.appendingPathComponent("slot-0").path]
+        let child = pythonChild(script: """
+        import fcntl, os, sys
+        slot = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print('ready', flush=True)
+        sys.stdin.read()
+        """, argument: fixture.slots.appendingPathComponent("slot-0").path)
         let output = Pipe()
         let input = Pipe()
         child.standardOutput = output
@@ -296,11 +300,9 @@ final class MCPDomainHeadlessFileReaderTests: XCTestCase {
         defer { fixture.remove() }
         try Data("content".utf8).write(to: fixture.file)
         try FileManager.default.createDirectory(at: fixture.slots, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         // A separate process participates in the shared coordinator protocol: register a
         // monotonic FIFO ticket under the turnstile, then retain the claim lock while queued.
-        child.arguments = ["-c", """
+        let child = pythonChild(script: """
         import fcntl, os, struct, sys, uuid
         directory = sys.argv[1]
         t = os.open(directory + '/turnstile', os.O_RDWR | os.O_CREAT, 0o600)
@@ -315,7 +317,7 @@ final class MCPDomainHeadlessFileReaderTests: XCTestCase {
         os.close(t)
         print(name, flush=True)
         sys.stdin.read()
-        """, fixture.slots.path]
+        """, argument: fixture.slots.path)
         let output = Pipe()
         let input = Pipe()
         child.standardOutput = output
@@ -413,6 +415,14 @@ final class MCPDomainHeadlessFileReaderTests: XCTestCase {
         XCTAssertEqual(warning.value, 0)
     }
 
+    private func pythonChild(script: String, argument: String) -> Process {
+        let process = Process()
+        // Match conductor's PATH lookup so CI uses its installed Python directly.
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", "-I", "-S", "-c", script, argument]
+        return process
+    }
+
     private func withChildProcess(_ process: Process, body: (ChildProcess) async throws -> Void) async throws {
         let child = ChildProcess(process)
         try process.run()
@@ -441,6 +451,12 @@ final class MCPDomainHeadlessFileReaderTests: XCTestCase {
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(5))
             var bytes = Data()
+            func readinessFailure(_ reason: String) -> NSError {
+                NSError(domain: "ChildProcessReadiness", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Child \(process.processIdentifier) \(reason). Partial output: \(String(decoding: bytes, as: UTF8.self).debugDescription)"
+                ])
+            }
+
             while bytes.count < 128 {
                 let remaining = clock.now.duration(to: deadline)
                 guard remaining > .zero else { break }
@@ -462,15 +478,15 @@ final class MCPDomainHeadlessFileReaderTests: XCTestCase {
                 if count < 0 {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-                guard count > 0 else { break }
+                guard count > 0 else {
+                    throw readinessFailure("closed its output before sending a complete readiness line")
+                }
                 if byte == 10 {
                     return String(decoding: bytes, as: UTF8.self)
                 }
                 bytes.append(byte)
             }
-            throw NSError(domain: "ChildProcessReadiness", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Child \(process.processIdentifier) did not emit a readiness line within 5s: \(String(decoding: bytes, as: UTF8.self))"
-            ])
+            throw readinessFailure(bytes.count == 128 ? "exceeded the readiness line byte limit" : "did not emit a readiness line within 5s")
         }
 
         func crash() async {

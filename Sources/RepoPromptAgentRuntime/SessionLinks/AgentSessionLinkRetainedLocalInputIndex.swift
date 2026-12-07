@@ -269,7 +269,9 @@ package struct AgentSessionLinkRetainedLocalInputIndex {
         // The canonical transcript can change without a source revision. Compare identities, not
         // order: settlement order need not equal append/timestamp order. A seed's bounded suffix can
         // exclude older records; only absence from a complete seed proves deletion.
-        let byID = Dictionary(uniqueKeysWithValues: seed.rows.map { ($0.itemID, $0) })
+        // Seed rows can repeat an item ID (see SeedBuilder.makeSeed); the latest occurrence wins,
+        // matching how SeedBuilder records tracked candidates.
+        let byID = Dictionary(seed.rows.map { ($0.itemID, $0) }, uniquingKeysWith: { _, last in last })
         for index in records.indices {
             let record = records[index]
             guard !record.isDeleted else { continue }
