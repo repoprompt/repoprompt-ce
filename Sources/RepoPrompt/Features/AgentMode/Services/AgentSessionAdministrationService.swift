@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One administration call, already parsed from its surface (MCP `session_admin`, `agent_run`, the

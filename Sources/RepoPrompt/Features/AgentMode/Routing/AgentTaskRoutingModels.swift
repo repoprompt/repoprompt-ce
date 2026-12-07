@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
@@ -12,35 +13,6 @@ struct AutoWorkflowConfiguration: Equatable {
         guard let raw = selectedBackendRawValue,
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return DecisionServiceID(rawValue: raw)
-    }
-}
-
-/// Complete executable identity used for candidate deduplication and commit/rollback.
-/// It deliberately retains effort and normalized ACP parameters; provider/model alone is not executable identity.
-struct AgentRoutingExecutableTarget: Hashable {
-    let agentRaw: String
-    let modelRaw: String
-    let reasoningEffortRaw: String?
-    let modelParameters: [ACPModelParameterSelection]
-
-    init(
-        agentRaw: String,
-        modelRaw: String,
-        reasoningEffortRaw: String?,
-        modelParameters: [ACPModelParameterSelection]
-    ) {
-        self.agentRaw = agentRaw
-        self.modelRaw = modelRaw
-        self.reasoningEffortRaw = reasoningEffortRaw?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        self.modelParameters = Self.canonicalParameters(modelParameters)
-    }
-
-    private static func canonicalParameters(_ parameters: [ACPModelParameterSelection]) -> [ACPModelParameterSelection] {
-        ACPModelParameterSelection.normalized(parameters).sorted {
-            let lhs = ($0.providerID.rawValue, $0.baseModelRaw, $0.kind.rawValue, $0.configID, $0.valueRaw)
-            let rhs = ($1.providerID.rawValue, $1.baseModelRaw, $1.kind.rawValue, $1.configID, $1.valueRaw)
-            return lhs < rhs
-        }
     }
 }
 

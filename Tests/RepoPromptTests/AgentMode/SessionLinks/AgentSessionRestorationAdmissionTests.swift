@@ -373,6 +373,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
                 sourceWorkspaceID: source.sourceWorkspaceID, sessionID: source.sessionID,
                 persistedSession: source.persistedSession, canonicalLiveItems: source.canonicalLiveItems,
                 transcript: source.transcript, builtPresentation: source.builtPresentation,
+                canReusePreparedTranscript: source.canReusePreparedTranscript,
+                preparedWithPendingQuestionUI: source.preparedWithPendingQuestionUI,
                 normalizedRunState: source.normalizedRunState, normalizedSelection: source.normalizedSelection,
                 lastUserMessageAt: source.lastUserMessageAt, restoredIndexEntry: source.restoredIndexEntry,
                 needsReloadMigrationSave: true

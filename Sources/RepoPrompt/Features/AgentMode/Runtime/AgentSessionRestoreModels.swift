@@ -54,6 +54,8 @@ struct AgentSessionHydrationPayload {
     let canonicalLiveItems: [AgentChatItem]
     let transcript: AgentTranscript
     let builtPresentation: AgentBuiltTranscriptPresentation
+    let canReusePreparedTranscript: Bool
+    let preparedWithPendingQuestionUI: Bool
     let normalizedRunState: AgentSessionRunState
     let normalizedSelection: AgentModelCatalog.NormalizedAgentSelection
     let lastUserMessageAt: Date?

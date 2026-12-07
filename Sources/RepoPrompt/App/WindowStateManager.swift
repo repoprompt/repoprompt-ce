@@ -1,4 +1,5 @@
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
 import RepoPromptShared

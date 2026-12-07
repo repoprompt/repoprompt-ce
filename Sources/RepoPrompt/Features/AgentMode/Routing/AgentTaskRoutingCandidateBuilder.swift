@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 /// Builds router-owned choices from one provider-authoritative metadata snapshot.

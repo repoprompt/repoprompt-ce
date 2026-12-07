@@ -3,22 +3,22 @@ import Foundation
 import RepoPromptDomainRuntime
 
 /// One row on a batch confirmation card.
-struct BatchConfirmationItem: Identifiable, Hashable {
-    let sessionID: UUID
-    let title: String
+package struct BatchConfirmationItem: Identifiable, Hashable {
+    package let sessionID: UUID
+    package let title: String
     /// Human-readable per-item effect, for example "Unbind worktree and mark stale".
-    let effect: String
+    package let effect: String
     /// Exact release effects shown to the user, not a selector to resolve again at apply time.
-    let worktreeIDs: Set<String>?
+    package let worktreeIDs: Set<String>?
 
-    init(sessionID: UUID, title: String, effect: String, worktreeIDs: Set<String>? = nil) {
+    package init(sessionID: UUID, title: String, effect: String, worktreeIDs: Set<String>? = nil) {
         self.sessionID = sessionID
         self.title = title
         self.effect = effect
         self.worktreeIDs = worktreeIDs
     }
 
-    var id: UUID {
+    package var id: UUID {
         sessionID
     }
 }
@@ -28,8 +28,8 @@ struct BatchConfirmationItem: Identifiable, Hashable {
 /// It is bound to the exact scope generation, operation, idempotency key, and item set it was
 /// created for. The user may untick individual items; approval authorizes only the ticked subset.
 /// Cards never pass through the oversight transport: they are presentation plus an authority input.
-struct PendingBatchConfirmation: Identifiable, Equatable {
-    enum State: Equatable {
+package struct PendingBatchConfirmation: Identifiable, Equatable {
+    package enum State: Equatable {
         case pending
         case approved
         /// The approval is being applied right now. It authorizes nothing further, so a concurrent
@@ -42,32 +42,32 @@ struct PendingBatchConfirmation: Identifiable, Equatable {
         case invalidated
     }
 
-    let id: UUID
-    let scopeID: UUID
-    let scopeGeneration: UInt64
-    let operation: DomainAgentSessionTargetOperation
-    let idempotencyKey: String
-    let granteeSessionID: UUID
+    package let id: UUID
+    package let scopeID: UUID
+    package let scopeGeneration: UInt64
+    package let operation: DomainAgentSessionTargetOperation
+    package let idempotencyKey: String
+    package let granteeSessionID: UUID
     /// The tab whose Agent Mode view shows the card.
-    let granteeTabID: UUID?
-    let reason: DomainDelegationScopeConfirmationReason
-    let items: [BatchConfirmationItem]
+    package let granteeTabID: UUID?
+    package let reason: DomainDelegationScopeConfirmationReason
+    package let items: [BatchConfirmationItem]
     /// `DomainDelegationScopeArgumentsDigest` of the arguments the card was raised for.
-    let argumentsDigest: String
-    let createdAt: Date
-    var untickedSessionIDs: Set<UUID> = []
-    var state: State = .pending
+    package let argumentsDigest: String
+    package let createdAt: Date
+    package var untickedSessionIDs: Set<UUID> = []
+    package var state: State = .pending
 
-    var itemSessionIDs: Set<UUID> {
+    package var itemSessionIDs: Set<UUID> {
         Set(items.map(\.sessionID))
     }
 
-    var approvedSessionIDs: Set<UUID> {
+    package var approvedSessionIDs: Set<UUID> {
         itemSessionIDs.subtracting(untickedSessionIDs)
     }
 
     /// The domain authority input, available only once the user approved.
-    var domainConfirmation: DomainDelegationScopeConfirmation? {
+    package var domainConfirmation: DomainDelegationScopeConfirmation? {
         guard state == .approved else { return nil }
         return DomainDelegationScopeConfirmation(
             confirmationID: id,
@@ -79,9 +79,39 @@ struct PendingBatchConfirmation: Identifiable, Equatable {
             argumentsDigest: argumentsDigest
         )
     }
+
+    package init(
+        id: UUID,
+        scopeID: UUID,
+        scopeGeneration: UInt64,
+        operation: DomainAgentSessionTargetOperation,
+        idempotencyKey: String,
+        granteeSessionID: UUID,
+        granteeTabID: UUID?,
+        reason: DomainDelegationScopeConfirmationReason,
+        items: [BatchConfirmationItem],
+        argumentsDigest: String,
+        createdAt: Date,
+        untickedSessionIDs: Set<UUID> = [],
+        state: State = .pending
+    ) {
+        self.id = id
+        self.scopeID = scopeID
+        self.scopeGeneration = scopeGeneration
+        self.operation = operation
+        self.idempotencyKey = idempotencyKey
+        self.granteeSessionID = granteeSessionID
+        self.granteeTabID = granteeTabID
+        self.reason = reason
+        self.items = items
+        self.argumentsDigest = argumentsDigest
+        self.createdAt = createdAt
+        self.untickedSessionIDs = untickedSessionIDs
+        self.state = state
+    }
 }
 
-enum BatchConfirmationRequestResult: Equatable {
+package enum BatchConfirmationRequestResult: Equatable {
     case created(PendingBatchConfirmation)
     /// An identical retry under the same key: same scope generation, operation, item set, and
     /// arguments.
@@ -94,29 +124,29 @@ enum BatchConfirmationRequestResult: Equatable {
 
 /// Owns pending batch confirmation cards. Process-local; cards do not survive relaunch.
 @MainActor
-final class BatchConfirmationCoordinator: ObservableObject {
+package final class BatchConfirmationCoordinator: ObservableObject {
     private struct Key: Hashable {
         let granteeSessionID: UUID
         let idempotencyKey: String
     }
 
     /// Bounded retention of decided cards so `confirmation_status` can report outcomes.
-    static let maxRetainedConfirmations = 256
+    package static let maxRetainedConfirmations = 256
     /// Undecided cards per grantee. Keeps an agent minting new keys from flooding the user.
-    static let maxPendingPerGrantee = 8
+    package static let maxPendingPerGrantee = 8
 
-    @Published private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
+    @Published package private(set) var confirmations: [UUID: PendingBatchConfirmation] = [:]
     private var confirmationIDByKey: [Key: UUID] = [:]
     private var order: [UUID] = []
     private let now: () -> Date
     private let makeUUID: () -> UUID
 
-    init(now: @escaping () -> Date = Date.init, makeUUID: @escaping () -> UUID = UUID.init) {
+    package init(now: @escaping () -> Date = Date.init, makeUUID: @escaping () -> UUID = UUID.init) {
         self.now = now
         self.makeUUID = makeUUID
     }
 
-    func request(
+    package func request(
         scope: DomainDelegationScopeRecord,
         operation: DomainAgentSessionTargetOperation,
         idempotencyKey: String,
@@ -160,7 +190,7 @@ final class BatchConfirmationCoordinator: ObservableObject {
     }
 
     /// Ticks or unticks one item on a pending card. Ignored once decided.
-    func setItem(_ sessionID: UUID, ticked: Bool, confirmationID: UUID) {
+    package func setItem(_ sessionID: UUID, ticked: Bool, confirmationID: UUID) {
         guard var confirmation = confirmations[confirmationID],
               confirmation.state == .pending,
               confirmation.itemSessionIDs.contains(sessionID)
@@ -175,7 +205,7 @@ final class BatchConfirmationCoordinator: ObservableObject {
 
     /// Approves the ticked subset. An approval with every item unticked is a denial.
     @discardableResult
-    func approve(confirmationID: UUID) -> DomainDelegationScopeConfirmation? {
+    package func approve(confirmationID: UUID) -> DomainDelegationScopeConfirmation? {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .pending else { return nil }
         guard !confirmation.approvedSessionIDs.isEmpty else {
             confirmation.state = .denied(reason: "No items were selected.")
@@ -190,7 +220,7 @@ final class BatchConfirmationCoordinator: ObservableObject {
     /// Claims an approved card for one application before the handler runs. Returns `false` if the
     /// card is not (or no longer) approved, so a concurrent replay cannot apply it twice.
     @discardableResult
-    func beginApplying(confirmationID: UUID) -> Bool {
+    package func beginApplying(confirmationID: UUID) -> Bool {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .approved else { return false }
         confirmation.state = .applying
         confirmations[confirmationID] = confirmation
@@ -199,13 +229,13 @@ final class BatchConfirmationCoordinator: ObservableObject {
 
     /// Settles a claimed card: `consumed` only after the handler succeeded; a failure returns it to
     /// `approved` so the same approval can be retried.
-    func finishApplying(confirmationID: UUID, succeeded: Bool) {
+    package func finishApplying(confirmationID: UUID, succeeded: Bool) {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .applying else { return }
         confirmation.state = succeeded ? .consumed : .approved
         confirmations[confirmationID] = confirmation
     }
 
-    func deny(confirmationID: UUID, reason: String? = nil) {
+    package func deny(confirmationID: UUID, reason: String? = nil) {
         guard var confirmation = confirmations[confirmationID], confirmation.state == .pending else { return }
         confirmation.state = .denied(reason: reason)
         confirmations[confirmationID] = confirmation
@@ -213,7 +243,7 @@ final class BatchConfirmationCoordinator: ObservableObject {
 
     /// Invalidates every undecided or approved-but-unused card bound to the scope (revocation,
     /// expiry, re-generation). An approval for a generation that no longer exists authorizes nothing.
-    func invalidate(scopeID: UUID) {
+    package func invalidate(scopeID: UUID) {
         for (id, confirmation) in confirmations
             where confirmation.scopeID == scopeID && (confirmation.state == .pending || confirmation.state == .approved)
         {
@@ -224,20 +254,20 @@ final class BatchConfirmationCoordinator: ObservableObject {
     }
 
     /// The card, but only for the session it was created for.
-    func confirmation(id: UUID, granteeSessionID: UUID) -> PendingBatchConfirmation? {
+    package func confirmation(id: UUID, granteeSessionID: UUID) -> PendingBatchConfirmation? {
         guard let confirmation = confirmations[id], confirmation.granteeSessionID == granteeSessionID else {
             return nil
         }
         return confirmation
     }
 
-    func pendingConfirmations(forTab tabID: UUID, sessionID: UUID) -> [PendingBatchConfirmation] {
+    package func pendingConfirmations(forTab tabID: UUID, sessionID: UUID) -> [PendingBatchConfirmation] {
         order.compactMap { confirmations[$0] }
             .filter { $0.granteeTabID == tabID && $0.granteeSessionID == sessionID && $0.state == .pending }
     }
 
     /// Rebinding a tab cannot present or apply the previous session's unused approval.
-    func invalidateStaleConfirmations(tabID: UUID, currentSessionID: UUID?) {
+    package func invalidateStaleConfirmations(tabID: UUID, currentSessionID: UUID?) {
         for (id, card) in confirmations where card.granteeTabID == tabID
             && card.granteeSessionID != currentSessionID
             && (card.state == .pending || card.state == .approved)
@@ -251,7 +281,7 @@ final class BatchConfirmationCoordinator: ObservableObject {
     /// Invalidates a grantee's undecided cards whose tab no longer shows it, even when that tab's view
     /// is not on screen to run `invalidateStaleConfirmations`. Such a card could never be presented
     /// again, so it must not keep holding one of the grantee's pending slots.
-    func invalidateUnpresentableConfirmations(granteeSessionID: UUID, liveBoundSession: @MainActor (UUID) -> UUID?) {
+    package func invalidateUnpresentableConfirmations(granteeSessionID: UUID, liveBoundSession: @MainActor (UUID) -> UUID?) {
         for (id, card) in confirmations where card.granteeSessionID == granteeSessionID
             && (card.state == .pending || card.state == .approved)
         {
@@ -263,7 +293,7 @@ final class BatchConfirmationCoordinator: ObservableObject {
     }
 
     /// UI actions re-read the live binding rather than trusting the rendered card's tab.
-    func isCurrentPresentation(confirmationID: UUID, tabID: UUID, sessionID: UUID?) -> Bool {
+    package func isCurrentPresentation(confirmationID: UUID, tabID: UUID, sessionID: UUID?) -> Bool {
         guard let card = confirmations[confirmationID] else { return false }
         return card.granteeTabID == tabID && card.granteeSessionID == sessionID && card.state == .pending
     }

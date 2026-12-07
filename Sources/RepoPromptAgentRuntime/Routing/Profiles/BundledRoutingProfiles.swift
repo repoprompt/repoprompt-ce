@@ -2,8 +2,8 @@ import Foundation
 
 /// Immutable routing annotations compiled into the app target. This avoids process-specific
 /// resource bundle lookup and gives tests and the packaged app the same exact bytes.
-enum BundledRoutingProfiles {
-    static let data = Data((#"""
+package enum BundledRoutingProfiles {
+    package static let data = Data((#"""
     {
       "schemaVersion": 1,
       "profileVersion": "rpce.bundled-routing-profiles.2026-11-10.1",

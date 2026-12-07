@@ -254,7 +254,26 @@ enum AgentSessionHydrationRuntime {
         session.setItemsSilently(payload.canonicalLiveItems, reason: .persistedSessionHydration)
         // Replacement may sanitize raw tool payloads. There is no suspension or competing
         // writer between it and this application of the matching prepared transcript.
-        AgentSessionTranscriptRuntime.apply(payload.builtPresentation, to: session)
+        // The prepared presentation was built from the restored fields and the import policy,
+        // not from the session's pre-hydration fields. A later mutation invalidates this proof.
+        let preparedSyncState: AgentDerivedTranscriptSyncState? = if payload.canReusePreparedTranscript {
+            .init(
+                sourceItemsRevision: session.sourceItemsRevision,
+                nextSequenceIndex: payload.transcript.nextSequenceIndex,
+                runState: payload.normalizedRunState,
+                selectedAgent: payload.normalizedSelection.agent,
+                hidePendingQuestionToolCall: payload.preparedWithPendingQuestionUI,
+                projectionProtection: payload.builtPresentation.projectionProtection
+            )
+        } else {
+            nil
+        }
+        AgentSessionTranscriptRuntime.apply(
+            payload.builtPresentation,
+            preparedHydrationSyncState: preparedSyncState,
+            to: session
+        )
+        if !payload.canReusePreparedTranscript { session.derivedTranscriptSyncState = nil }
         session.hasSentFirstMessage = payload.transcript.turns.contains { $0.request != nil }
         session.parentSessionID = persisted.parentSessionID
         session.createdByOverseerSessionID = persisted.createdByOverseerSessionID

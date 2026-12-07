@@ -5,7 +5,7 @@ import RepoPromptDomainRuntime
 
 /// A request can abort only an uncommitted handoff. Session Stop can cancel either side.
 /// Continuations and worker cancellation always run outside the lock.
-final class OracleBackgroundHandoff: Sendable {
+package final class OracleBackgroundHandoff: Sendable {
     private enum Decision: Equatable { case pending, committed, aborted }
     private struct State {
         var decision = Decision.pending
@@ -15,15 +15,15 @@ final class OracleBackgroundHandoff: Sendable {
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
-    var isCommitted: Bool {
+    package var isCommitted: Bool {
         state.withLock { $0.decision == .committed }
     }
 
-    var isCancelled: Bool {
+    package var isCancelled: Bool {
         state.withLock { $0.cancelled }
     }
 
-    func install(_ worker: Task<Void, Never>) {
+    package func install(_ worker: Task<Void, Never>) {
         let cancelled = state.withLock { state in
             state.worker = worker
             return state.cancelled
@@ -31,12 +31,12 @@ final class OracleBackgroundHandoff: Sendable {
         if cancelled { worker.cancel() }
     }
 
-    func releaseWorker() {
+    package func releaseWorker() {
         state.withLock { $0.worker = nil }
     }
 
     @discardableResult
-    func commit() -> Bool {
+    package func commit() -> Bool {
         let result = state.withLock { state -> (Bool, CheckedContinuation<Void, Error>?) in
             guard state.decision == .pending, !state.cancelled else { return (false, nil) }
             state.decision = .committed
@@ -48,11 +48,11 @@ final class OracleBackgroundHandoff: Sendable {
         return result.0
     }
 
-    func abortPending() {
+    package func abortPending() {
         cancel(pendingOnly: true)
     }
 
-    func cancel() {
+    package func cancel() {
         cancel(pendingOnly: false)
     }
 
@@ -69,7 +69,7 @@ final class OracleBackgroundHandoff: Sendable {
         actions.1?.resume(throwing: CancellationError())
     }
 
-    func waitForCommit() async throws {
+    package func waitForCommit() async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
                 let result: Result<Void, Error>? = state.withLock { state in
@@ -85,19 +85,35 @@ final class OracleBackgroundHandoff: Sendable {
             self.cancel()
         }
     }
+
+    package init() {}
 }
 
 /// Process-local execution/discovery references only. Answers and terminal outcomes stay canonical.
 @MainActor
-final class OracleBackgroundInvocationRegistry {
-    static let shared = OracleBackgroundInvocationRegistry()
+package final class OracleBackgroundInvocationRegistry {
+    package struct DeletionFence {
+        package let isDeletionInProgress: @MainActor (UUID) -> Bool
+        package let isPermanentlyDeleted: @MainActor (UUID) -> Bool
+
+        package init(
+            isDeletionInProgress: @escaping @MainActor (UUID) -> Bool = { _ in false },
+            isPermanentlyDeleted: @escaping @MainActor (UUID) -> Bool = { _ in false }
+        ) {
+            self.isDeletionInProgress = isDeletionInProgress
+            self.isPermanentlyDeleted = isPermanentlyDeleted
+        }
+    }
+
+    package static var defaultDeletionFence = DeletionFence()
+    package static let shared = OracleBackgroundInvocationRegistry()
 
     /// UI availability changes only at lifecycle boundaries, never on token progress.
-    let availabilityChanges = PassthroughSubject<Owner, Never>()
+    package let availabilityChanges = PassthroughSubject<Owner, Never>()
 
-    static let activeLimit = 4
-    static let inactiveSessionLimit = 64
-    static let inactiveProcessLimit = 256
+    package static let activeLimit = 4
+    package static let inactiveSessionLimit = 64
+    package static let inactiveProcessLimit = 256
 
     fileprivate struct SessionKey: Hashable {
         let workspaceID: UUID
@@ -105,21 +121,29 @@ final class OracleBackgroundInvocationRegistry {
         let sessionID: UUID
     }
 
-    struct Owner: Hashable {
-        let workspaceID: UUID
+    package struct Owner: Hashable {
+        package let workspaceID: UUID
         /// A refused route attempt advances its transient transition counter without rebinding.
         /// Execution authority follows this persisted binding incarnation until a real rebind drains it.
-        let binding: AgentPersistentSessionBindingIdentity
+        package let binding: AgentPersistentSessionBindingIdentity
 
         fileprivate var sessionKey: SessionKey {
             SessionKey(workspaceID: workspaceID, tabID: binding.tabID, sessionID: binding.sessionID)
         }
+
+        package init(
+            workspaceID: UUID,
+            binding: AgentPersistentSessionBindingIdentity
+        ) {
+            self.workspaceID = workspaceID
+            self.binding = binding
+        }
     }
 
-    enum RegistryError: Error, Equatable { case busy, limit, staleOwner, notFound, invalidExecution }
-    enum Phase: Equatable {
+    package enum RegistryError: Error, Equatable { case busy, limit, staleOwner, notFound, invalidExecution }
+    package enum Phase: Equatable {
         case preparing, awaitingHandoff, running, cancelling, settled, orphaned
-        var isLive: Bool {
+        package var isLive: Bool {
             switch self {
             case .preparing, .awaitingHandoff, .running, .cancelling: true
             case .settled, .orphaned: false
@@ -127,38 +151,86 @@ final class OracleBackgroundInvocationRegistry {
         }
     }
 
-    struct Reference: Equatable {
-        let groupID: OracleGroupID
-        let turnID: OracleTurnID
-        let members: [OracleGroupMember]
-        let provenance: OracleBackgroundExecution
+    package struct Reference: Equatable {
+        package let groupID: OracleGroupID
+        package let turnID: OracleTurnID
+        package let members: [OracleGroupMember]
+        package let provenance: OracleBackgroundExecution
+
+        package init(
+            groupID: OracleGroupID,
+            turnID: OracleTurnID,
+            members: [OracleGroupMember],
+            provenance: OracleBackgroundExecution
+        ) {
+            self.groupID = groupID
+            self.turnID = turnID
+            self.members = members
+            self.provenance = provenance
+        }
     }
 
-    struct QueryIdentity: Equatable {
-        let sessionID: UUID
-        let queryID: UUID
+    package struct QueryIdentity: Equatable {
+        package let sessionID: UUID
+        package let queryID: UUID
+
+        package init(
+            sessionID: UUID,
+            queryID: UUID
+        ) {
+            self.sessionID = sessionID
+            self.queryID = queryID
+        }
     }
 
-    struct Snapshot {
-        let reference: Reference
-        let phase: Phase
-        let createdAt: Date
-        let laneOutcomes: [Int: OracleLaneResultStatus]
-        let queries: [Int: QueryIdentity]
-        let groupStatus: OracleGroupStatus?
+    package struct Snapshot {
+        package let reference: Reference
+        package let phase: Phase
+        package let createdAt: Date
+        package let laneOutcomes: [Int: OracleLaneResultStatus]
+        package let queries: [Int: QueryIdentity]
+        package let groupStatus: OracleGroupStatus?
+
+        package init(
+            reference: Reference,
+            phase: Phase,
+            createdAt: Date,
+            laneOutcomes: [Int: OracleLaneResultStatus],
+            queries: [Int: QueryIdentity],
+            groupStatus: OracleGroupStatus?
+        ) {
+            self.reference = reference
+            self.phase = phase
+            self.createdAt = createdAt
+            self.laneOutcomes = laneOutcomes
+            self.queries = queries
+            self.groupStatus = groupStatus
+        }
     }
 
-    struct OwnerSnapshot {
-        let epoch: UUID?
-        let generation: UInt64
-        let historyTruncated: Bool
-        let invocations: [Snapshot]
+    package struct OwnerSnapshot {
+        package let epoch: UUID?
+        package let generation: UInt64
+        package let historyTruncated: Bool
+        package let invocations: [Snapshot]
+
+        package init(
+            epoch: UUID?,
+            generation: UInt64,
+            historyTruncated: Bool,
+            invocations: [Snapshot]
+        ) {
+            self.epoch = epoch
+            self.generation = generation
+            self.historyTruncated = historyTruncated
+            self.invocations = invocations
+        }
     }
 
     @MainActor
-    final class Job {
-        let owner: Owner
-        let provenance: OracleBackgroundExecution
+    package final class Job {
+        package let owner: Owner
+        package let provenance: OracleBackgroundExecution
         fileprivate let epoch: UUID
         fileprivate let handoff = OracleBackgroundHandoff()
         private weak var registry: OracleBackgroundInvocationRegistry?
@@ -170,12 +242,12 @@ final class OracleBackgroundInvocationRegistry {
             provenance = OracleBackgroundExecution(agentSessionID: owner.binding.sessionID, agentRunID: runID, invocationID: invocationID)
         }
 
-        var isCancellationRequested: Bool {
+        package var isCancellationRequested: Bool {
             handoff.isCancelled
         }
 
         /// Compose after the app's projection callback, before the runtime may construct lanes.
-        func prepared(_ document: OracleGroupDocument) async throws {
+        package func prepared(_ document: OracleGroupDocument) async throws {
             guard let registry else { throw RegistryError.invalidExecution }
             try registry.prepared(self, document: document)
             try await handoff.waitForCommit()
@@ -183,7 +255,7 @@ final class OracleBackgroundInvocationRegistry {
 
         /// Called from the existing onQueryCreated hook. The capability must target this exact
         /// session/query, including revalidation inside any suspension-prone provider cleanup.
-        func registerQuery(
+        package func registerQuery(
             laneIndex: Int,
             identity: QueryIdentity,
             isCurrent: @escaping @MainActor (QueryIdentity) -> Bool,
@@ -193,7 +265,7 @@ final class OracleBackgroundInvocationRegistry {
             try registry.registerQuery(self, laneIndex: laneIndex, identity: identity, isCurrent: isCurrent, cancel: cancel)
         }
 
-        func retainQueryWork(laneIndex: Int, task: Task<Void, Never>, cancelOnStop: Bool = false) {
+        package func retainQueryWork(laneIndex: Int, task: Task<Void, Never>, cancelOnStop: Bool = false) {
             guard let query = registry?.entry(for: self)?.queries[laneIndex] else { return }
             query.work.append(task)
             if cancelOnStop {
@@ -202,17 +274,17 @@ final class OracleBackgroundInvocationRegistry {
             }
         }
 
-        func cancelExecution() {
+        package func cancelExecution() {
             guard let registry, let entry = registry.entry(for: self) else { return }
             registry.cancel(entry)
         }
 
-        func cancelQuery(laneIndex: Int) {
+        package func cancelQuery(laneIndex: Int) {
             guard let registry, let query = registry.entry(for: self)?.queries[laneIndex] else { return }
             registry.scheduleCleanup(query)
         }
 
-        func joinQueryCleanup(laneIndex: Int) async {
+        package func joinQueryCleanup(laneIndex: Int) async {
             guard let query = registry?.entry(for: self)?.queries[laneIndex] else { return }
             await query.cleanup?.value
             var index = 0
@@ -225,7 +297,7 @@ final class OracleBackgroundInvocationRegistry {
 
         /// After runtime.execute returns (including claim release), accept only metadata from
         /// its exact canonical publication, not a groupSettled event.
-        func recordPublishedTurn(_ document: OracleGroupDocument) throws {
+        package func recordPublishedTurn(_ document: OracleGroupDocument) throws {
             guard let registry, let entry = registry.entry(for: self), !entry.finishing,
                   let reference = entry.reference, document.group.id == reference.groupID,
                   document.members == reference.members,
@@ -245,7 +317,7 @@ final class OracleBackgroundInvocationRegistry {
             registry.changed(owner)
         }
 
-        func recordLaneOutcome(_ outcome: OracleLaneResultStatus, laneIndex: Int, sequence: UInt64) {
+        package func recordLaneOutcome(_ outcome: OracleLaneResultStatus, laneIndex: Int, sequence: UInt64) {
             guard let registry, let entry = registry.entry(for: self), !entry.finishing,
                   entry.reference?.members.indices.contains(laneIndex) == true,
                   entry.outcomes[laneIndex] == nil, sequence > entry.sequences[laneIndex, default: 0],
@@ -304,39 +376,49 @@ final class OracleBackgroundInvocationRegistry {
         var liveInvocationIDs: Set<UUID> = []
     }
 
-    private(set) var isShuttingDown = false
+    package private(set) var isShuttingDown = false
     private var shutdownDrain: Task<Void, Never>?
     private var entries: [UUID: Entry] = [:]
     private var owners: [Owner: OwnerState] = [:]
     private let now: () -> Date
 
-    init(now: @escaping () -> Date = Date.init) {
+    private let deletionFence: DeletionFence?
+
+    package init(
+        now: @escaping () -> Date = Date.init,
+        deletionFence: DeletionFence? = nil
+    ) {
         self.now = now
+        self.deletionFence = deletionFence
     }
 
-    func hasLiveOwner(_ owner: Owner) -> Bool {
+    private var activeDeletionFence: DeletionFence {
+        deletionFence ?? Self.defaultDeletionFence
+    }
+
+    package func hasLiveOwner(_ owner: Owner) -> Bool {
         entries.values.contains { $0.job.owner == owner && $0.phase.isLive }
     }
 
-    func hasLiveGroup(_ groupID: OracleGroupID) -> Bool {
+    package func hasLiveGroup(_ groupID: OracleGroupID) -> Bool {
         entries.values.contains { $0.reference?.groupID == groupID && $0.phase.isLive }
     }
 
-    func removeSettledGroup(_ groupID: OracleGroupID) {
+    package func removeSettledGroup(_ groupID: OracleGroupID) {
         guard !hasLiveGroup(groupID) else { return }
         let affected = entries.values.filter { $0.reference?.groupID == groupID }.map(\.job.owner)
         entries = entries.filter { $0.value.reference?.groupID != groupID }
         affected.forEach { changed($0) }
     }
 
-    func removeSettledWorkspace(_ workspaceID: UUID) {
+    package func removeSettledWorkspace(_ workspaceID: UUID) {
         let selected = owners.keys.filter { $0.workspaceID == workspaceID }
         for owner in selected {
             try? remove(owner)
         }
     }
 
-    func removeSettledSession(_ sessionID: UUID) {
+    package func removeSettledSession(_ sessionID: UUID) {
         let selected = owners.keys.filter { $0.binding.sessionID == sessionID }
         for owner in selected {
             try? remove(owner)
@@ -345,7 +427,7 @@ final class OracleBackgroundInvocationRegistry {
 
     /// Admission and logical receipt commit both revalidate the initiating run. After commit,
     /// execution and cleanup use only the captured session binding/epoch, never a later run.
-    func start(
+    package func start(
         owner: Owner,
         runID: UUID,
         invocationID: UUID,
@@ -354,10 +436,10 @@ final class OracleBackgroundInvocationRegistry {
         operation: @escaping @MainActor @Sendable (Job) async throws -> Void
     ) async throws -> Reference {
         func mayStart() -> Bool {
-            let deletion = AgentSessionDeletionRegistry.shared
+            let deletion = activeDeletionFence
             return !isShuttingDown && admissionIsCurrent()
-                && !deletion.isDeletionInProgress(sessionID: owner.binding.sessionID)
-                && !deletion.isPermanentlyDeleted(sessionID: owner.binding.sessionID)
+                && !deletion.isDeletionInProgress(owner.binding.sessionID)
+                && !deletion.isPermanentlyDeleted(owner.binding.sessionID)
         }
         guard mayStart() else { throw RegistryError.staleOwner }
         guard owners[owner]?.closed != true, entries[invocationID] == nil else { throw RegistryError.busy }
@@ -407,7 +489,7 @@ final class OracleBackgroundInvocationRegistry {
 
     /// Synchronous Stop fence, including idle sessions and starts still preparing. The returned
     /// coalesced ticket joins full worker exit, not merely a lane/group progress event.
-    func close(_ owner: Owner) -> Task<Void, Never> {
+    package func close(_ owner: Owner) -> Task<Void, Never> {
         let state = ownerState(owner)
         if let drain = state.drain { return drain }
         state.closed = true
@@ -432,24 +514,24 @@ final class OracleBackgroundInvocationRegistry {
         return drain
     }
 
-    func isDrained(_ owner: Owner) -> Bool {
+    package func isDrained(_ owner: Owner) -> Bool {
         owners[owner]?.drained == true
     }
 
-    func isIdleForDeletion(_ sessionID: UUID) -> Bool {
+    package func isIdleForDeletion(_ sessionID: UUID) -> Bool {
         !entries.values.contains { $0.job.owner.binding.sessionID == sessionID && $0.phase.isLive }
             && !owners.contains { $0.key.binding.sessionID == sessionID && $0.value.drain != nil && !$0.value.drained }
     }
 
     /// The deletion fence has already barred new starts, so an idle owner needs no drain task.
-    func removeIdleDeletedSession(_ sessionID: UUID) {
-        guard AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID),
+    package func removeIdleDeletedSession(_ sessionID: UUID) {
+        guard activeDeletionFence.isPermanentlyDeleted(sessionID),
               isIdleForDeletion(sessionID) else { return }
         entries = entries.filter { $0.value.job.owner.binding.sessionID != sessionID }
         owners = owners.filter { $0.key.binding.sessionID != sessionID }
     }
 
-    func closeAll(workspaceID: UUID? = nil, tabID: UUID? = nil, sessionID: UUID? = nil) -> Task<Void, Never> {
+    package func closeAll(workspaceID: UUID? = nil, tabID: UUID? = nil, sessionID: UUID? = nil) -> Task<Void, Never> {
         let selected = owners.keys.filter {
             (workspaceID == nil || $0.workspaceID == workspaceID) && (tabID == nil || $0.binding.tabID == tabID)
                 && (sessionID == nil || $0.binding.sessionID == sessionID)
@@ -460,7 +542,7 @@ final class OracleBackgroundInvocationRegistry {
         } }
     }
 
-    func drainGroup(_ groupID: OracleGroupID) -> Task<Void, Never> {
+    package func drainGroup(_ groupID: OracleGroupID) -> Task<Void, Never> {
         let selected = entries.values.filter { $0.reference?.groupID == groupID && $0.phase.isLive }
         selected.forEach { cancel($0) }
         let tasks = selected.compactMap(\.task)
@@ -469,7 +551,7 @@ final class OracleBackgroundInvocationRegistry {
         } }
     }
 
-    func beginShutdown() -> Task<Void, Never> {
+    package func beginShutdown() -> Task<Void, Never> {
         if let shutdownDrain { return shutdownDrain }
         isShuttingDown = true
         let drain = closeAll()
@@ -479,7 +561,7 @@ final class OracleBackgroundInvocationRegistry {
 
     /// Uses the existing bounded-stop completion signal. Timeout abandons only the waiter;
     /// registry ownership of the worker, exact-query cleanup and composition remains intact.
-    static func awaitDrain(_ drain: Task<Void, Never>, timeout: TimeInterval) async -> Bool {
+    package static func awaitDrain(_ drain: Task<Void, Never>, timeout: TimeInterval) async -> Bool {
         let signal = AgentSessionLinkStopSignal<Bool>()
         let timer = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(max(0, timeout))) } catch { return }
@@ -494,7 +576,7 @@ final class OracleBackgroundInvocationRegistry {
     }
 
     /// Only an explicit new start may reopen a stopped epoch, after its drain completed.
-    func reopen(_ owner: Owner, admissionIsCurrent: @MainActor () -> Bool) throws {
+    package func reopen(_ owner: Owner, admissionIsCurrent: @MainActor () -> Bool) throws {
         guard !isShuttingDown, admissionIsCurrent() else { throw RegistryError.staleOwner }
         guard let prior = owners[owner], prior.closed, prior.drained else { throw RegistryError.busy }
         let next = OwnerState()
@@ -504,7 +586,7 @@ final class OracleBackgroundInvocationRegistry {
     }
 
     @discardableResult
-    func cancel(owner: Owner, reference: Reference) throws -> Bool {
+    package func cancel(owner: Owner, reference: Reference) throws -> Bool {
         guard let entry = entries.values.first(where: { $0.reference == reference && $0.job.owner.sessionKey == owner.sessionKey }) else { throw RegistryError.notFound }
         guard entry.phase.isLive else { return false }
         guard entry.job.owner == owner else { throw RegistryError.notFound }
@@ -513,23 +595,23 @@ final class OracleBackgroundInvocationRegistry {
     }
 
     /// Constant-time version check for a future cached next-input supplement; no list or I/O.
-    func awarenessVersion(for owner: Owner) -> (epoch: UUID?, generation: UInt64) {
+    package func awarenessVersion(for owner: Owner) -> (epoch: UUID?, generation: UInt64) {
         (owners[owner]?.epoch, owners[owner]?.generation ?? 0)
     }
 
-    func admissionIsClosed(for owner: Owner) -> Bool {
+    package func admissionIsClosed(for owner: Owner) -> Bool {
         owners[owner]?.closed == true
     }
 
     /// Internal teardown join; public collect and cancel never await this method.
-    func join(owner: Owner, reference: Reference) async throws {
+    package func join(owner: Owner, reference: Reference) async throws {
         guard let entry = entries.values.first(where: { $0.reference == reference && $0.job.owner == owner }) else { throw RegistryError.notFound }
         await entry.task?.value
     }
 
     /// Provider-input awareness needs only this exact owner's bounded live set, not process-wide
     /// retained history or its truncation metadata. Preparing/uncommitted entries stay invisible.
-    func liveInvocations(for owner: Owner) -> [Snapshot] {
+    package func liveInvocations(for owner: Owner) -> [Snapshot] {
         let live = (owners[owner]?.liveInvocationIDs ?? []).compactMap { entries[$0] }
             .filter { $0.phase.isLive && $0.job.owner == owner && $0.job.handoff.isCommitted }
         return invocationSnapshots(live)
@@ -547,7 +629,7 @@ final class OracleBackgroundInvocationRegistry {
 
     /// Settled discovery follows persisted session identity, like canonical provenance. Live
     /// resources remain fenced to the exact binding incarnation until its drain completes.
-    func snapshot(for owner: Owner, includeFinished: Bool = true) -> OwnerSnapshot {
+    package func snapshot(for owner: Owner, includeFinished: Bool = true) -> OwnerSnapshot {
         let selected = entries.values.filter {
             $0.job.owner.sessionKey == owner.sessionKey && (!$0.phase.isLive || $0.job.owner == owner)
                 && $0.job.handoff.isCommitted && (includeFinished || $0.phase.isLive)
@@ -560,7 +642,7 @@ final class OracleBackgroundInvocationRegistry {
     }
 
     /// Destructive lifecycle callers close and join before dropping references or history.
-    func remove(_ owner: Owner) throws {
+    package func remove(_ owner: Owner) throws {
         guard owners[owner]?.drained == true,
               !entries.values.contains(where: { $0.job.owner.sessionKey == owner.sessionKey && $0.phase.isLive })
         else { throw RegistryError.busy }
