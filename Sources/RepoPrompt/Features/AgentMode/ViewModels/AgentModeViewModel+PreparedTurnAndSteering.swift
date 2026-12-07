@@ -733,6 +733,7 @@ extension AgentModeViewModel {
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
+            let producerBindingGeneration = session.bindingTransitionGeneration
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(),
                 providerText: wrappedText,
@@ -844,10 +845,12 @@ extension AgentModeViewModel {
                         itemID: userItem.id,
                         reason: "manual send was rejected before provider dispatch"
                     )
-                    self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
                     if let authoritativeSession = self.sessions[tabID],
-                       authoritativeSession === session
+                       authoritativeSession === session,
+                       authoritativeSession.persistentSessionBindingIdentity == producerStopFence.binding,
+                       authoritativeSession.bindingTransitionGeneration == producerBindingGeneration
                     {
+                        self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: authoritativeSession)
                         self.restoreRejectedManualSubmissionComposerState(
                             repromptedText: repromptedText,
                             tabID: tabID,

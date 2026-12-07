@@ -356,6 +356,12 @@ final class MCPReadAutoSelectionRecoveryTests: XCTestCase {
             }
             let drainResult = await coordinator.drain(.mirroredSelectionAndMetrics, for: key)
             XCTAssertEqual(drainResult, expectedDrain)
+            // Drain settles the ticket before the canonical worker necessarily exits.
+            guard await probe.waitFor(kind: .workerStopped, lane: .canonical) != nil else {
+                await failWait("terminal-outcome canonical worker exit")
+                coordinator.invalidate(context: key)
+                return
+            }
             coordinator.invalidate(context: key)
             assertFullyReclaimed(coordinator)
         }

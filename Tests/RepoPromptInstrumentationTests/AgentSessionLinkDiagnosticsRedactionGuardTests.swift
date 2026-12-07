@@ -39,18 +39,20 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
         "mcpRoutingInternalDebugLog"
     ]
 
-    /// Directory whose entire contents are session-link owned, so files added later are guarded
-    /// automatically instead of silently escaping this test.
-    private static let guardedDirectory = "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks"
+    /// Directories whose entire contents are session-link owned, including future files.
+    private static let guardedDirectories = [
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks",
+        "Sources/RepoPromptAgentRuntime/SessionLinks"
+    ]
 
-    /// Session-link files that live outside the guarded directory.
+    /// Session-link files that live outside the guarded directories.
     private static let guardedFiles = [
         "Sources/RepoPromptDomainRuntime/DomainAgentSessionLinkAuthority.swift",
         "Sources/RepoPromptDomainRuntime/DomainAgentSessionLinkModels.swift",
         "Sources/RepoPromptDomainRuntime/DomainAgentSessionOperationAuthorizer.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSessionLinkMCPToolService.swift",
         "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSessionTargetOperationGuard.swift",
-        "Sources/RepoPrompt/Infrastructure/AI/Prompts/AgentSessionLinkPrompts.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Prompts/SystemPromptService+SessionLinks.swift",
         "Sources/RepoPrompt/App/WindowStatesManager+AgentSessionLinks.swift",
         "Sources/RepoPrompt/Features/AgentMode/ViewModels/UI/AgentMonitorPillModels.swift",
         "Sources/RepoPrompt/Features/AgentMode/Views/Components/AgentMonitorPill.swift"
@@ -79,17 +81,18 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
         )
     }
 
-    /// The guarded directory must actually be the session-link implementation, so a rename that
-    /// empties it fails loudly instead of turning the whole guard into a no-op.
+    /// A rename must fail loudly when it leaves an old guarded path.
     func testGuardedPathsAllExist() throws {
         let root = try RepoRoot.url()
-        var isDirectory: ObjCBool = false
-        let directory = root.appendingPathComponent(Self.guardedDirectory, isDirectory: true)
-        XCTAssertTrue(
-            FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory)
-                && isDirectory.boolValue,
-            "missing guarded directory \(Self.guardedDirectory)"
-        )
+        for path in Self.guardedDirectories {
+            var isDirectory: ObjCBool = false
+            let directory = root.appendingPathComponent(path, isDirectory: true)
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory)
+                    && isDirectory.boolValue,
+                "missing guarded directory \(path)"
+            )
+        }
         for path in Self.guardedFiles {
             XCTAssertTrue(
                 FileManager.default.fileExists(atPath: root.appendingPathComponent(path).path),
@@ -101,13 +104,14 @@ final class AgentSessionLinkDiagnosticsRedactionGuardTests: XCTestCase {
     // MARK: - Helpers
 
     private func guardedSourceURLs(root: URL) throws -> [URL] {
-        let directory = root.appendingPathComponent(Self.guardedDirectory, isDirectory: true)
-        let contents = try FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil
-        )
-        let inDirectory = contents.filter { $0.pathExtension == "swift" }
-        return inDirectory + Self.guardedFiles.map { root.appendingPathComponent($0) }
+        let inDirectories = try Self.guardedDirectories.flatMap { path in
+            let directory = root.appendingPathComponent(path, isDirectory: true)
+            return try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil
+            ).filter { $0.pathExtension == "swift" }
+        }
+        return inDirectories + Self.guardedFiles.map { root.appendingPathComponent($0) }
     }
 
     /// Removes whole-line `//` comments so prose such as "never print the message body" cannot trip

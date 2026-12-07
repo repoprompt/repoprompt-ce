@@ -118,14 +118,6 @@ extension CodexAgentModeCoordinator {
         var retryDelayNanos: UInt64 = 100_000_000
         var attempts = 0
         while !Task.isCancelled {
-            guard attempts < Self.maxCodexFallbackIdlePumpAttempts else {
-                abandonCodexFallbackQueue(
-                    session: session,
-                    reason: "Codex queued follow-up timed out waiting for the thread to become idle."
-                )
-                return
-            }
-            attempts += 1
             guard session.codexFallbackDispatchInFlight == nil,
                   // An accepted owner turn owns the queue until its lifecycle resolves, and
                   // resolving it releases or abandons these entries through the lifecycle
@@ -142,6 +134,14 @@ extension CodexAgentModeCoordinator {
                   session.runID == head.originRunID,
                   session.activeRunAttemptID == head.originRunAttemptID
             else { return }
+            guard attempts < Self.maxCodexFallbackIdlePumpAttempts else {
+                abandonCodexFallbackQueue(
+                    session: session,
+                    reason: "Codex queued follow-up timed out waiting for the thread to become idle."
+                )
+                return
+            }
+            attempts += 1
             let observedBlockingTurn = head.blockingTurn
             let observedHookGateGeneration = session.codexHookGateGeneration
             do {
@@ -316,9 +316,13 @@ extension CodexAgentModeCoordinator {
         // ships the current membership revision rather than the one that was live at enqueue time.
         let promptDispatchID = AgentSessionLinkPromptDispatchID.codexFallback(queueID: head.id)
         let dispatchAttemptID = session.activeRunAttemptID
+        let dispatchBinding = session.persistentSessionBindingIdentity
+        let dispatchBindingGeneration = session.bindingTransitionGeneration
         func ownsFallbackDispatch() -> Bool {
             session.codexFallbackDispatchInFlight?.id == head.id
                 && session.activeRunAttemptID == dispatchAttemptID
+                && session.persistentSessionBindingIdentity == dispatchBinding
+                && session.bindingTransitionGeneration == dispatchBindingGeneration
                 && session.runID == head.originRunID
                 && session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
                 && session.codexControllerGeneration == head.originControllerGeneration
@@ -404,14 +408,24 @@ extension CodexAgentModeCoordinator {
             await failCodexFallbackDispatch(session: session, entry: head, message: "Computer Use follow-ups must steer the existing operation, not start another companion turn.")
             return false
         }
+        updateCodexStallWatchdogState(for: session)
+        if let auditTurnID = head.optimisticUserItemID {
+            session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexDispatch(.fallbackStart) }
+            persistenceRuntime?.scheduleSave(for: session)
+        }
+        let released = inputProof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
+        guard released?.mustAbortDispatch != true else {
+            linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(
+                for: session,
+                dispatchID: promptDispatchID
+            )
+            await failCodexFallbackDispatch(
+                session: session, entry: head,
+                message: "Codex queued follow-up lost its exact RepoPrompt MCP route before dispatch."
+            )
+            return false
+        }
         do {
-            updateCodexStallWatchdogState(for: session)
-            if let auditTurnID = head.optimisticUserItemID {
-                session.updateAutomationAudit(turnID: auditTurnID) { $0.recordCodexDispatch(.fallbackStart) }
-                persistenceRuntime?.scheduleSave(for: session)
-            }
-            let released = inputProof.flatMap { linkExecutionRuntime?.agentSessionLinkHandoffProviderInput(for: session, dispatchID: promptDispatchID, claim: monitoring?.claim, proof: $0) }
-            guard released?.mustAbortDispatch != true else { throw CancellationError() }
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let ordinaryText = released?.text(head.providerText) ?? monitoring?.text ?? head.providerText
@@ -460,6 +474,8 @@ extension CodexAgentModeCoordinator {
             }
             return true
         } catch {
+            // Teardown or a newer run may have taken ownership while turn/start was suspended.
+            guard ownsFallbackDispatch() else { return false }
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchFailure(
                 for: session,
                 dispatchID: promptDispatchID
@@ -467,7 +483,8 @@ extension CodexAgentModeCoordinator {
             await failCodexFallbackDispatch(
                 session: session,
                 entry: head,
-                message: "Codex queued follow-up failed to start: \(error.localizedDescription)"
+                message: "Codex queued follow-up failed to start: \(error.localizedDescription)",
+                restoreUnsentInput: false
             )
             return false
         }
@@ -477,7 +494,7 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession,
         entry: AgentTabSession.CodexFallbackQueueEntry,
         message: String?,
-        removeOptimisticUserItem: Bool = true
+        restoreUnsentInput: Bool = true
     ) async {
         if session.codexFallbackQueue.first?.id == entry.id {
             session.codexFallbackQueue.removeFirst()
@@ -487,34 +504,38 @@ extension CodexAgentModeCoordinator {
         }
         session.mcpFollowUpRunPending = false
         session.codexPendingTurnKind = nil
-        if removeOptimisticUserItem,
-           let optimisticUserItemID = entry.optimisticUserItemID,
-           let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
-        {
-            _ = session.removeItem(at: index)
-        }
         attachmentRuntime?.finalizeAttachmentsForTurn(
             for: session,
             reservationID: entry.attachmentReservationID,
             disposition: .restoreToPending
         )
-        let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
-        session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
-            !pendingTaggedIDs.contains($0.id)
-        })
-        if case .manual = entry.origin,
-           !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            draftRecovery?.restoreDraftText(
-                session,
-                entry.draftText,
-                message ?? "Codex queued follow-up could not start.",
-                .prependAlways
-            )
+        // After a transport error, Codex may already have received the turn.
+        if restoreUnsentInput {
+            if let optimisticUserItemID = entry.optimisticUserItemID,
+               let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
+            {
+                _ = session.removeItem(at: index)
+            }
+            let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
+            session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
+                !pendingTaggedIDs.contains($0.id)
+            })
+            if case .manual = entry.origin,
+               !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                draftRecovery?.restoreDraftText(
+                    session,
+                    entry.draftText,
+                    message ?? "Codex queued follow-up could not start.",
+                    .prependAlways
+                )
+            }
         }
         if let message {
             session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
         }
+        let failedBinding = session.persistentSessionBindingIdentity
+        let queuedSuccessorID = session.codexFallbackQueue.first?.id
         if session.activeRunOwnership != nil {
             await finalizeCodexRun(
                 session,
@@ -527,7 +548,8 @@ extension CodexAgentModeCoordinator {
             session.runState = .failed
             presentationRuntime.setAgentRunActive(session, isActive: false)
         }
-        if !session.codexFallbackQueue.isEmpty {
+        guard session.persistentSessionBindingIdentity == failedBinding else { return }
+        if let queuedSuccessorID, session.codexFallbackQueue.first?.id == queuedSuccessorID {
             abandonCodexFallbackQueue(
                 session: session,
                 reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
@@ -971,11 +993,8 @@ extension CodexAgentModeCoordinator {
                 session.codexFallbackSuccessorDispatchTask?.cancel()
                 session.codexFallbackSuccessorDispatchTask = Task { @MainActor [weak self, weak session, claimedHead] in
                     defer {
-                        if let session,
-                           session.codexFallbackDispatchInFlight == nil
-                           || session.codexFallbackDispatchInFlight?.id == claimedHead.id
-                        {
-                            session.codexFallbackSuccessorDispatchTask = nil
+                        if !Task.isCancelled {
+                            session?.codexFallbackSuccessorDispatchTask = nil
                         }
                     }
                     guard let self, let session else { return }
