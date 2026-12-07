@@ -153,32 +153,32 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
             response = try await withAgentQuestionPresentation(
                 requestID: DomainInteractionPresentationContext.requestID
             ) {
-                try await revealAgentQuestionIfNeeded(
-                    shouldRevealLocally: {
-                        guard !targetWindow.isClosing else { return false }
-                        if let identity = target.identity, let sessionID = identity.sessionID {
-                            guard targetWindow.agentModeViewModel.agentSessionLinkModelIdentity(
-                                workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID
-                            ) == identity else { return false }
+                let viewModel = targetWindow.agentModeViewModel
+                return try await viewModel.askUserInteraction(target: target, interaction: parsed.interaction) { command in
+                    try await revealAgentQuestionIfNeeded(
+                        interaction: parsed.interaction,
+                        shouldRevealLocally: {
+                            guard command.isCurrent, !targetWindow.isClosing else { return false }
+                            if let identity = target.identity, let sessionID = identity.sessionID {
+                                guard viewModel.agentSessionLinkModelIdentity(
+                                    workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID
+                                ) == identity else { return false }
+                            }
+                            return !viewModel.isMCPControlled(tabID: tabID)
+                                && !Self.prefersNotificationOverActivation(
+                                    isAppActive: NSApp?.isActive == true,
+                                    preferences: GlobalSettingsStore.shared.notificationPreferences()
+                                )
+                        },
+                        hasIncomingManager: {
+                            guard let endpoint = target.identity?.monitorEndpoint(windowID: targetWindow.windowID) else { return false }
+                            return await AgentSessionLinkRuntimeBridge.shared.hasIncomingManagerForQuestion(targetEndpoint: endpoint)
+                        },
+                        reveal: {
+                            _ = await targetWindow.revealPendingInteraction(tabID: tabID, surface: .agentQuestion)
                         }
-                        return !targetWindow.agentModeViewModel.isMCPControlled(tabID: tabID)
-                            && !Self.prefersNotificationOverActivation(
-                                isAppActive: NSApp?.isActive == true,
-                                preferences: GlobalSettingsStore.shared.notificationPreferences()
-                            )
-                    },
-                    hasIncomingManager: {
-                        guard let endpoint = target.identity?.monitorEndpoint(windowID: targetWindow.windowID) else { return false }
-                        return await AgentSessionLinkRuntimeBridge.shared.hasIncomingManagerForQuestion(targetEndpoint: endpoint)
-                    },
-                    reveal: {
-                        _ = await targetWindow.revealPendingInteraction(tabID: tabID, surface: .agentQuestion)
-                    }
-                )
-                return try await targetWindow.agentModeViewModel.askUserInteraction(
-                    target: target,
-                    interaction: parsed.interaction
-                )
+                    )
+                }
             }
 
         case .unknown:
@@ -219,6 +219,7 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
     /// An MCP controller or live inbound manager can answer questions without activating the UI.
     /// Only the reveal is optional; the pending interaction and its response remain independent.
     static func revealAgentQuestionIfNeeded(
+        interaction: AgentAskUserInteraction,
         shouldRevealLocally: () -> Bool,
         hasIncomingManager: () async -> Bool,
         reveal: () async -> Void
@@ -226,7 +227,8 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
         guard shouldRevealLocally() else { return }
         let managed = await hasIncomingManager()
         try Task.checkCancellation()
-        guard !managed, shouldRevealLocally() else { return }
+        guard shouldRevealLocally() else { return }
+        if managed, AgentSessionInteractionRuntime.overseerCanAnswerQuestion(interaction) { return }
         await reveal()
     }
 

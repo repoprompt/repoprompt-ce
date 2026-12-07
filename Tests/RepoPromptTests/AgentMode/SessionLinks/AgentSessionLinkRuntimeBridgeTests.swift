@@ -1789,6 +1789,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         func revealCount(for candidate: AgentSessionLinkEndpointCandidate) async throws -> Int {
             var count = 0
             try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+                interaction: makePresentationTestQuestion(),
                 shouldRevealLocally: { true },
                 hasIncomingManager: { await fixture.bridge.hasIncomingManagerForQuestion(targetEndpoint: candidate.domainEndpoint) },
                 reveal: { count += 1 }
@@ -1847,12 +1848,14 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
         ) else { return XCTFail("Watch-only activation failed") }
         var revealCount = 0
         try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+            interaction: makePresentationTestQuestion(),
             shouldRevealLocally: { true },
             hasIncomingManager: { await fixture.bridge.hasIncomingManagerForQuestion(targetEndpoint: fixture.target.domainEndpoint) },
             reveal: { revealCount += 1 }
         )
         XCTAssertEqual(revealCount, 1)
         try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+            interaction: makePresentationTestQuestion(),
             shouldRevealLocally: { false },
             hasIncomingManager: {
                 XCTFail("Existing local suppression must short-circuit")
@@ -1902,6 +1905,7 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
     func testQuestionRevealRechecksLocalStateAfterManagerLookup() async throws {
         var sameTarget = true
         try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+            interaction: makePresentationTestQuestion(),
             shouldRevealLocally: { sameTarget },
             hasIncomingManager: {
                 sameTarget = false
@@ -1909,6 +1913,33 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             },
             reveal: { XCTFail("A replacement target must not receive a stale reveal") }
         )
+    }
+
+    func testQuestionRevealKeepsOversizedManagedQuestionsAvailableLocally() async throws {
+        let fixture = makeFixture()
+        guard case .added = await addLink(fixture) else { return XCTFail("Expected a live manage link") }
+
+        // A single question is represented in the prompt and in its answer field.
+        for (prompt, expectedReveals) in [
+            ("Continue?", 0),
+            (String(repeating: "Could you confirm the scope? ", count: 1400), 1),
+            (String(repeating: "Could you confirm the scope? ", count: 5000), 1)
+        ] {
+            var revealCount = 0
+            try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+                interaction: makePresentationTestQuestion(prompt),
+                shouldRevealLocally: { true },
+                hasIncomingManager: { await fixture.bridge.hasIncomingManagerForQuestion(targetEndpoint: fixture.target.domainEndpoint) },
+                reveal: { revealCount += 1 }
+            )
+            XCTAssertEqual(revealCount, expectedReveals, "Unexpected local reveal count for a question of size \(prompt.utf8.count)")
+        }
+    }
+
+    private func makePresentationTestQuestion(_ prompt: String = "Continue?") throws -> AgentAskUserInteraction {
+        try MCPAskUserToolProvider.parseAskUserInteraction(
+            args: ["question": .string(prompt)], defaultTimeout: 30
+        ).interaction
     }
 
     func testManagedRespondAnswersAMultipleChoiceQuestionAndKeepsSecretsAndHookTrustManual() async throws {
@@ -1957,19 +1988,30 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
                 allowsCustom: false
             )]
         )
-        let command = try XCTUnwrap(viewModel.runtimeCommand(sessionID: sessionID))
+        let questionTarget = try viewModel.resolveAgentSessionLifecycleMutationTarget(
+            tabID: tabID, expectedSessionID: sessionID, intent: .askUser
+        )
+        var preparedPresentation = false
         var revealCount = 0
         let answered = Task { @MainActor in
-            try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
-                shouldRevealLocally: { true },
-                hasIncomingManager: { await bridge.hasIncomingManagerForQuestion(targetEndpoint: target.domainEndpoint) },
-                reveal: { revealCount += 1 }
+            try await viewModel.askUserInteraction(
+                target: questionTarget, interaction: interaction,
+                preparePresentation: { command in
+                    XCTAssertTrue(command.isCurrent)
+                    preparedPresentation = true
+                    try await MCPAskUserToolProvider.revealAgentQuestionIfNeeded(
+                        interaction: interaction,
+                        shouldRevealLocally: { command.isCurrent },
+                        hasIncomingManager: { await bridge.hasIncomingManagerForQuestion(targetEndpoint: target.domainEndpoint) },
+                        reveal: { revealCount += 1 }
+                    )
+                }
             )
-            return try await viewModel.interactionRuntime.askUser(command: command, interaction: interaction)
         }
         try await AsyncTestWait.waitUntil("the question to be pending") {
             await MainActor.run { session.askUserContinuation != nil }
         }
+        XCTAssertTrue(preparedPresentation)
         XCTAssertEqual(revealCount, 0, "Managed questions must not activate the target")
 
         let readTarget = try await authorizedTarget(
@@ -1992,7 +2034,8 @@ final class AgentSessionLinkRuntimeBridgeTests: XCTestCase {
             request: interactionRequest(interaction.id, ["answers": .object(["scope": .string("All relevant")])])
         )
         XCTAssertEqual(result, .responded(.submitted(kind: .question, decision: "answered")))
-        _ = try await answered.value
+        let answer = try await answered.value
+        XCTAssertEqual(answer.answersByQuestionID["scope"]?.answers, ["All relevant"])
         XCTAssertNil(session.pendingAskUser)
 
         // Policy that keeps prompts with the target's own user, independent of provider.
