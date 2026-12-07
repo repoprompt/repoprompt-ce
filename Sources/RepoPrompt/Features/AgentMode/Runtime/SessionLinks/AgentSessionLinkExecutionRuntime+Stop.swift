@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One-shot, exact-object managed Stop. The authority fence precedes every target mutation;

@@ -1,73 +1,188 @@
 import Foundation
 
 /// Non-executable annotations. Neither this schema nor its resolver can publish targets.
-struct RoutingProfileDocument: Decodable {
-    struct Family: Decodable {
-        let providerID: String
-        let id: String
-        let utilityTier: String?
-        let summary: String?
-        let rubric: String?
-        let aliases: [String]
-        let matchers: [Matcher]
+package struct RoutingProfileDocument: Decodable {
+    package struct Family: Decodable {
+        package let providerID: String
+        package let id: String
+        package let utilityTier: String?
+        package let summary: String?
+        package let rubric: String?
+        package let aliases: [String]
+        package let matchers: [Matcher]
+
+        package init(
+            providerID: String,
+            id: String,
+            utilityTier: String?,
+            summary: String?,
+            rubric: String?,
+            aliases: [String],
+            matchers: [Matcher]
+        ) {
+            self.providerID = providerID
+            self.id = id
+            self.utilityTier = utilityTier
+            self.summary = summary
+            self.rubric = rubric
+            self.aliases = aliases
+            self.matchers = matchers
+        }
     }
 
-    struct Matcher: Decodable {
-        enum Kind: String, Decodable { case versionedPrefix }
-        let kind: Kind
-        let prefix: String
+    package struct Matcher: Decodable {
+        package enum Kind: String, Decodable { case versionedPrefix }
+        package let kind: Kind
+        package let prefix: String
+
+        package init(
+            kind: Kind,
+            prefix: String
+        ) {
+            self.kind = kind
+            self.prefix = prefix
+        }
     }
 
-    struct Model: Decodable {
-        let providerID: String
-        let id: String
-        let aliases: [String]
-        let familyID: String?
-        let utilityTier: String?
-        let summary: String?
-        let rubric: String?
-        let price: DatedText?
-        let evidenceIDs: [String]
+    package struct Model: Decodable {
+        package let providerID: String
+        package let id: String
+        package let aliases: [String]
+        package let familyID: String?
+        package let utilityTier: String?
+        package let summary: String?
+        package let rubric: String?
+        package let price: DatedText?
+        package let evidenceIDs: [String]
+
+        package init(
+            providerID: String,
+            id: String,
+            aliases: [String],
+            familyID: String?,
+            utilityTier: String?,
+            summary: String?,
+            rubric: String?,
+            price: DatedText?,
+            evidenceIDs: [String]
+        ) {
+            self.providerID = providerID
+            self.id = id
+            self.aliases = aliases
+            self.familyID = familyID
+            self.utilityTier = utilityTier
+            self.summary = summary
+            self.rubric = rubric
+            self.price = price
+            self.evidenceIDs = evidenceIDs
+        }
     }
 
-    struct DatedText: Decodable {
-        let text: String
-        let checkedAt: Date
-        let expiresAt: Date?
+    package struct DatedText: Decodable {
+        package let text: String
+        package let checkedAt: Date
+        package let expiresAt: Date?
+
+        package init(
+            text: String,
+            checkedAt: Date,
+            expiresAt: Date?
+        ) {
+            self.text = text
+            self.checkedAt = checkedAt
+            self.expiresAt = expiresAt
+        }
     }
 
-    struct Evidence: Decodable {
-        let id: String
-        let text: String
-        let publisher: String
-        let sourceURL: String?
-        let checkedAt: Date
-        let expiresAt: Date?
-        let familyWide: Bool
+    package struct Evidence: Decodable {
+        package let id: String
+        package let text: String
+        package let publisher: String
+        package let sourceURL: String?
+        package let checkedAt: Date
+        package let expiresAt: Date?
+        package let familyWide: Bool
+
+        package init(
+            id: String,
+            text: String,
+            publisher: String,
+            sourceURL: String?,
+            checkedAt: Date,
+            expiresAt: Date?,
+            familyWide: Bool
+        ) {
+            self.id = id
+            self.text = text
+            self.publisher = publisher
+            self.sourceURL = sourceURL
+            self.checkedAt = checkedAt
+            self.expiresAt = expiresAt
+            self.familyWide = familyWide
+        }
     }
 
-    struct Effort: Decodable {
-        let id: String
-        let aliases: [String]
-        let description: String
+    package struct Effort: Decodable {
+        package let id: String
+        package let aliases: [String]
+        package let description: String
+
+        package init(
+            id: String,
+            aliases: [String],
+            description: String
+        ) {
+            self.id = id
+            self.aliases = aliases
+            self.description = description
+        }
     }
 
-    let schemaVersion: Int
+    package let schemaVersion: Int
     /// Required for signed remote snapshots; absent in the bundled offline resource.
-    let sequence: UInt64?
-    let minimumResolverVersion: Int?
-    let profileVersion: String
-    let evidenceVersion: String
-    let rubricVersion: String
-    let issuedAt: Date
-    let expiresAt: Date?
-    let families: [Family]
-    let models: [Model]
-    let evidence: [Evidence]
-    let efforts: [Effort]
+    package let sequence: UInt64?
+    package let minimumResolverVersion: Int?
+    package let profileVersion: String
+    package let evidenceVersion: String
+    package let rubricVersion: String
+
+    package init(
+        schemaVersion: Int,
+        sequence: UInt64?,
+        minimumResolverVersion: Int?,
+        profileVersion: String,
+        evidenceVersion: String,
+        rubricVersion: String,
+        issuedAt: Date,
+        expiresAt: Date?,
+        families: [Family],
+        models: [Model],
+        evidence: [Evidence],
+        efforts: [Effort]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.sequence = sequence
+        self.minimumResolverVersion = minimumResolverVersion
+        self.profileVersion = profileVersion
+        self.evidenceVersion = evidenceVersion
+        self.rubricVersion = rubricVersion
+        self.issuedAt = issuedAt
+        self.expiresAt = expiresAt
+        self.families = families
+        self.models = models
+        self.evidence = evidence
+        self.efforts = efforts
+    }
+
+    package let issuedAt: Date
+    package let expiresAt: Date?
+    package let families: [Family]
+    package let models: [Model]
+    package let evidence: [Evidence]
+    package let efforts: [Effort]
 }
 
-enum RoutingProfileDecodeError: Error, Equatable {
+package enum RoutingProfileDecodeError: Error, Equatable {
     case malformedJSON
     case duplicateJSONKey(String)
     case unknownField(String)
@@ -76,10 +191,10 @@ enum RoutingProfileDecodeError: Error, Equatable {
     case invalidReference(String)
 }
 
-enum RoutingProfileDocumentDecoder {
-    static let maximumBytes = 1_048_576
+package enum RoutingProfileDocumentDecoder {
+    package static let maximumBytes = 1_048_576
 
-    static func decode(_ data: Data) throws -> RoutingProfileDocument {
+    package static func decode(_ data: Data) throws -> RoutingProfileDocument {
         guard data.count <= maximumBytes else { throw RoutingProfileDecodeError.invalidSchema("oversized document") }
         try rejectDuplicateKeys(data)
         let root = try JSONSerialization.jsonObject(with: data)
@@ -93,7 +208,7 @@ enum RoutingProfileDocumentDecoder {
         return document
     }
 
-    static func rejectDuplicateKeys(_ data: Data) throws {
+    package static func rejectDuplicateKeys(_ data: Data) throws {
         var scanner = DuplicateJSONKeyScanner(data)
         try scanner.validate()
     }

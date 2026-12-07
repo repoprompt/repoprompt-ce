@@ -1,27 +1,27 @@
 import Foundation
 
-enum RoutingProfileFieldSource: Equatable {
+package enum RoutingProfileFieldSource: Equatable {
     case providerCatalog
     case exactProfile
     case familyProfile
     case genericFallback
 }
 
-enum RoutingProfileFreshness: Equatable {
+package enum RoutingProfileFreshness: Equatable {
     case current
     case stale
     case unknown
 }
 
-struct Provenanced<Value: Equatable>: Equatable {
-    let value: Value
-    let source: RoutingProfileFieldSource
-    let sourceID: String?
-    let version: String?
-    let freshness: RoutingProfileFreshness
-    let checkedAt: Date?
+package struct Provenanced<Value: Equatable>: Equatable {
+    package let value: Value
+    package let source: RoutingProfileFieldSource
+    package let sourceID: String?
+    package let version: String?
+    package let freshness: RoutingProfileFreshness
+    package let checkedAt: Date?
 
-    init(
+    package init(
         value: Value,
         source: RoutingProfileFieldSource,
         sourceID: String?,
@@ -38,24 +38,24 @@ struct Provenanced<Value: Equatable>: Equatable {
     }
 }
 
-struct ResolvedRoutingProfile: Equatable {
-    enum Match: Equatable { case exact, exactAlias, family, unknown }
+package struct ResolvedRoutingProfile: Equatable {
+    package enum Match: Equatable { case exact, exactAlias, family, unknown }
 
-    let match: Match
-    let familyID: Provenanced<String?>
-    let executionProviderID: Provenanced<String>
-    let modelID: Provenanced<String>
-    let displayName: Provenanced<String>
-    let advertisedEffortIDs: Provenanced<[String]>
-    let executableEffortIDs: Provenanced<[String]>
-    let defaultEffortID: Provenanced<String?>
-    let utilityTier: Provenanced<String>
-    let summary: Provenanced<String>
-    let rubric: Provenanced<String>
-    let price: Provenanced<String?>
-    let evidence: Provenanced<[String]>
+    package let match: Match
+    package let familyID: Provenanced<String?>
+    package let executionProviderID: Provenanced<String>
+    package let modelID: Provenanced<String>
+    package let displayName: Provenanced<String>
+    package let advertisedEffortIDs: Provenanced<[String]>
+    package let executableEffortIDs: Provenanced<[String]>
+    package let defaultEffortID: Provenanced<String?>
+    package let utilityTier: Provenanced<String>
+    package let summary: Provenanced<String>
+    package let rubric: Provenanced<String>
+    package let price: Provenanced<String?>
+    package let evidence: Provenanced<[String]>
 
-    func description(snapshotDate: String) -> String {
+    package func description(snapshotDate: String) -> String {
         var parts = [summary.value]
         if !evidence.value.isEmpty {
             let prefix = evidence.freshness == .stale ? "Stale historical evidence: " : ""
@@ -68,37 +68,67 @@ struct ResolvedRoutingProfile: Equatable {
         }
         return "Evidence snapshot \(snapshotDate) (provider-published; API list price is a comparison proxy and CLI or subscription billing may differ): \(parts.joined(separator: " "))"
     }
+
+    package init(
+        match: Match,
+        familyID: Provenanced<String?>,
+        executionProviderID: Provenanced<String>,
+        modelID: Provenanced<String>,
+        displayName: Provenanced<String>,
+        advertisedEffortIDs: Provenanced<[String]>,
+        executableEffortIDs: Provenanced<[String]>,
+        defaultEffortID: Provenanced<String?>,
+        utilityTier: Provenanced<String>,
+        summary: Provenanced<String>,
+        rubric: Provenanced<String>,
+        price: Provenanced<String?>,
+        evidence: Provenanced<[String]>
+    ) {
+        self.match = match
+        self.familyID = familyID
+        self.executionProviderID = executionProviderID
+        self.modelID = modelID
+        self.displayName = displayName
+        self.advertisedEffortIDs = advertisedEffortIDs
+        self.executableEffortIDs = executableEffortIDs
+        self.defaultEffortID = defaultEffortID
+        self.utilityTier = utilityTier
+        self.summary = summary
+        self.rubric = rubric
+        self.price = price
+        self.evidence = evidence
+    }
 }
 
 /// Immutable profile annotation over an already-authorized execution catalog model.
 /// The result has no executable-target constructor and cannot admit a model or effort.
-struct RoutingModelProfileResolver {
-    let document: RoutingProfileDocument?
+package struct RoutingModelProfileResolver {
+    package let document: RoutingProfileDocument?
 
-    static let bundled: RoutingModelProfileResolver = {
+    package static let bundled: RoutingModelProfileResolver = {
         guard let document = try? RoutingProfileDocumentDecoder.decode(BundledRoutingProfiles.data)
         else { return .init(document: nil) }
         return .init(document: document)
     }()
 
-    var profileVersion: String {
+    package var profileVersion: String {
         document?.profileVersion ?? "rpce.routing-profiles.unavailable"
     }
 
-    var evidenceVersion: String {
+    package var evidenceVersion: String {
         document?.evidenceVersion ?? "rpce.model-routing-evidence.unavailable"
     }
 
-    var rubricVersion: String {
+    package var rubricVersion: String {
         document?.rubricVersion ?? "rpce.routing-rubric.unavailable"
     }
 
-    var snapshotDate: String {
+    package var snapshotDate: String {
         guard let date = document?.issuedAt else { return "unknown" }
         return ISO8601DateFormatter().string(from: date).prefix(10).description
     }
 
-    func resolve(
+    package func resolve(
         _ model: RoutingExecutionModelMetadata,
         catalogRevision: String,
         providerFamilyID: String? = nil,
@@ -275,7 +305,7 @@ struct RoutingModelProfileResolver {
         )
     }
 
-    func effortDescription(raw: String?, now: Date = Date()) -> Provenanced<String> {
+    package func effortDescription(raw: String?, now: Date = Date()) -> Provenanced<String> {
         guard let raw else {
             return .init(
                 value: "Effort is provider-default or unspecified, so total task cost and quality are less predictable.",
@@ -317,5 +347,11 @@ struct RoutingModelProfileResolver {
         let dates = [expiresAt, document?.expiresAt].compactMap(\.self)
         guard !dates.isEmpty else { return .unknown }
         return dates.contains(where: { now > $0 }) ? .stale : .current
+    }
+
+    package init(
+        document: RoutingProfileDocument?
+    ) {
+        self.document = document
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// `session_admin`'s entry point over `AgentSessionAdministrationCore` (design §2.5, §3.1).

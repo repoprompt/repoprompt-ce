@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// The logical launch root supplied by the command's composition, not a later UI selection.
 /// Resolving a bound worktree remains a live filesystem/identity check at execution time.
