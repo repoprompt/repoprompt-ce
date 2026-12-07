@@ -1103,34 +1103,7 @@ final class AgentSessionMCPRuntime {
             )
         }
         if let pendingAskUser = session.pendingAskUser {
-            let interaction = pendingAskUser.interaction
-            return .init(
-                id: interaction.id,
-                kind: .question,
-                responseType: .structured,
-                title: interaction.title ?? "Questions",
-                prompt: interaction.questions.count == 1
-                    ? interaction.questions[0].question
-                    : "Provide the requested answers to continue.",
-                context: interaction.context,
-                allowsMultiple: nil,
-                options: [],
-                fields: interaction.questions.map { question in
-                    .init(
-                        id: question.id,
-                        header: question.header,
-                        prompt: question.question,
-                        context: question.context,
-                        isSecret: false,
-                        allowsOther: question.allowsCustom,
-                        allowsMultiple: question.allowsMultiple,
-                        allowsCustom: question.allowsCustom,
-                        emitAllowsOther: false,
-                        options: question.options.map { .init(label: $0.label, description: $0.description) }
-                    )
-                },
-                details: []
-            )
+            return Self.askUserInteractionSnapshot(pendingAskUser.interaction)
         }
         if session.instructionContinuation != nil || session.waitingPrompt != nil {
             return .init(
@@ -1147,6 +1120,36 @@ final class AgentSessionMCPRuntime {
             )
         }
         return nil
+    }
+
+    static func askUserInteractionSnapshot(_ interaction: AgentAskUserInteraction) -> AgentRunMCPSnapshot.Interaction {
+        .init(
+            id: interaction.id,
+            kind: .question,
+            responseType: .structured,
+            title: interaction.title ?? "Questions",
+            prompt: interaction.questions.count == 1
+                ? interaction.questions[0].question
+                : "Provide the requested answers to continue.",
+            context: interaction.context,
+            allowsMultiple: nil,
+            options: [],
+            fields: interaction.questions.map { question in
+                .init(
+                    id: question.id,
+                    header: question.header,
+                    prompt: question.question,
+                    context: question.context,
+                    isSecret: false,
+                    allowsOther: question.allowsCustom,
+                    allowsMultiple: question.allowsMultiple,
+                    allowsCustom: question.allowsCustom,
+                    emitAllowsOther: false,
+                    options: question.options.map { .init(label: $0.label, description: $0.description) }
+                )
+            },
+            details: []
+        )
     }
 
     func mcpResolvedAssistantPreview(session: AgentTabSession, status: AgentRunMCPSnapshot.Status) -> String? {

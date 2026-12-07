@@ -131,6 +131,16 @@ extension AgentSessionInteractionRuntime {
 
     // MARK: - Policy
 
+    /// A manager can answer only when the same projected question fits its response policy.
+    static func overseerCanAnswerQuestion(_ question: AgentAskUserInteraction) -> Bool {
+        let interaction = AgentSessionMCPRuntime.askUserInteractionSnapshot(question)
+        guard !AgentSessionLinkPendingInteractionInspection.rawPromptExceedsWorkLimit(interaction) else { return false }
+        return !AgentSessionLinkPendingInteractionInspection(
+            interaction: overseerProjection(of: interaction),
+            manualOnlyReason: nil
+        ).exceedsPromptLimit
+    }
+
     /// Interactions that exist but must stay with the target's own user.
     func overseerManualOnlyReason(
         for interaction: AgentRunMCPSnapshot.Interaction,

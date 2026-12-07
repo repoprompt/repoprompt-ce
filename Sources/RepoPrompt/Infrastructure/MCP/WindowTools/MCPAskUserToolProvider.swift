@@ -150,27 +150,35 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
             // Route to agent mode UI.
             let target = try await dependencies.resolveAgentModeTabID(args, connectionID, .askUser)
             let tabID = target.tabID
-            // For non-MCP-controlled sessions, surface the tab so the user can
-            // see and answer the question. MCP-controlled runs handle interactions
-            // programmatically via `respond`, so pulling focus would be disruptive.
-            if !targetWindow.agentModeViewModel.isMCPControlled(tabID: tabID),
-               !Self.prefersNotificationOverActivation(
-                   isAppActive: NSApp?.isActive == true,
-                   preferences: GlobalSettingsStore.shared.notificationPreferences()
-               )
-            {
-                _ = await targetWindow.revealPendingInteraction(
-                    tabID: tabID,
-                    surface: .agentQuestion
-                )
-            }
             response = try await withAgentQuestionPresentation(
                 requestID: DomainInteractionPresentationContext.requestID
             ) {
-                try await targetWindow.agentModeViewModel.askUserInteraction(
-                    target: target,
-                    interaction: parsed.interaction
-                )
+                let viewModel = targetWindow.agentModeViewModel
+                return try await viewModel.askUserInteraction(target: target, interaction: parsed.interaction) { command in
+                    try await revealAgentQuestionIfNeeded(
+                        interaction: parsed.interaction,
+                        shouldRevealLocally: {
+                            guard command.isCurrent, !targetWindow.isClosing else { return false }
+                            if let identity = target.identity, let sessionID = identity.sessionID {
+                                guard viewModel.agentSessionLinkModelIdentity(
+                                    workspaceID: identity.workspaceID, tabID: tabID, sessionID: sessionID
+                                ) == identity else { return false }
+                            }
+                            return !viewModel.isMCPControlled(tabID: tabID)
+                                && !Self.prefersNotificationOverActivation(
+                                    isAppActive: NSApp?.isActive == true,
+                                    preferences: GlobalSettingsStore.shared.notificationPreferences()
+                                )
+                        },
+                        hasIncomingManager: {
+                            guard let endpoint = target.identity?.monitorEndpoint(windowID: targetWindow.windowID) else { return false }
+                            return await AgentSessionLinkRuntimeBridge.shared.hasIncomingManagerForQuestion(targetEndpoint: endpoint)
+                        },
+                        reveal: {
+                            _ = await targetWindow.revealPendingInteraction(tabID: tabID, surface: .agentQuestion)
+                        }
+                    )
+                }
             }
 
         case .unknown:
@@ -206,6 +214,22 @@ final class MCPAskUserToolProvider: MCPAppToolProviding {
         case .unknown:
             throw MCPError.invalidParams("ask_user is only available during Context Builder or agent mode runs")
         }
+    }
+
+    /// An MCP controller or live inbound manager can answer questions without activating the UI.
+    /// Only the reveal is optional; the pending interaction and its response remain independent.
+    static func revealAgentQuestionIfNeeded(
+        interaction: AgentAskUserInteraction,
+        shouldRevealLocally: () -> Bool,
+        hasIncomingManager: () async -> Bool,
+        reveal: () async -> Void
+    ) async throws {
+        guard shouldRevealLocally() else { return }
+        let managed = await hasIncomingManager()
+        try Task.checkCancellation()
+        guard shouldRevealLocally() else { return }
+        if managed, AgentSessionInteractionRuntime.overseerCanAnswerQuestion(interaction) { return }
+        await reveal()
     }
 
     /// Own the exact Agent question invocation, including its preparation awaits. Cancellation

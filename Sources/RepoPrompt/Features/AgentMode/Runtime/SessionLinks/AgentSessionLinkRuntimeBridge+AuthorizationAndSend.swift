@@ -721,6 +721,40 @@ extension AgentSessionLinkRuntimeBridge {
         await authority.hasActiveLink(endpoint: endpoint)
     }
 
+    /// Only question presentation uses this sample. The ordinary response still requires its
+    /// own exact interaction and live management authorization.
+    func hasIncomingManagerForQuestion(targetEndpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
+        guard !isFrozenForTermination, let host else { return false }
+        let proofs = await authority.inboundManagePresentationProofs(targetEndpoint: targetEndpoint)
+        guard !proofs.isEmpty, !isFrozenForTermination, self.host === host,
+              let target = host.agentSessionLinkCandidate(for: targetEndpoint, includeLocation: false),
+              target.domainEndpoint == targetEndpoint,
+              !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: targetEndpoint.sessionID),
+              AgentSessionLinkEndpointEligibility.targetResolveFailure(for: target, permitsChildTarget: true) == nil
+        else { return false }
+        return proofs.contains { proof in
+            let observerEndpoint = proof.lease.observer
+            guard delegationScopes.authorization.permitsLinkSourceForPresentation(scopeID: proof.lease.sourceScopeID),
+                  let observer = host.agentSessionLinkCandidate(for: observerEndpoint, includeLocation: false),
+                  observer.domainEndpoint == observerEndpoint,
+                  !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: observerEndpoint.sessionID),
+                  AgentSessionLinkEndpointEligibility.observerOperationEligibility(
+                      observer.eligibilityInput, roleAllowsOutboundMonitoring: observer.roleAllowsOutboundMonitoring
+                  ) == .eligible else { return false }
+            let permitsChildTarget = target.eligibilityInput.isChildSession
+                && target.parentSessionID != observerEndpoint.sessionID
+                && target.createdByOverseerSessionID != observerEndpoint.sessionID
+                && delegationScopes.authorization.permitsChildLinkTarget(
+                    observerSessionID: observerEndpoint.sessionID, targetSessionID: targetEndpoint.sessionID,
+                    at: now(), readOnly: true
+                )
+            guard AgentSessionLinkEndpointEligibility.targetResolveFailure(
+                for: target, observerSessionID: observerEndpoint.sessionID, permitsChildTarget: permitsChildTarget
+            ) == nil else { return false }
+            return (try? proof.withAuthorization { true }) == true
+        }
+    }
+
     /// Exact-pair active link for delegation-scope `link` (report as-is, never upgrade) and `unlink`
     /// (reference for the ordinary Stop). Bookkeeping only: the scope authority already authorized
     /// the operation, and Add/Stop below remain the only mutation paths.
