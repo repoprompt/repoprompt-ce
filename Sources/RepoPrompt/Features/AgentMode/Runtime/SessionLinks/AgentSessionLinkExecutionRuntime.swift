@@ -30,9 +30,6 @@ final class AgentSessionLinkExecutionRuntime {
         let initialThreadInput: @MainActor (AgentTabSession, AgentSessionRuntimeStore.Command?) async throws -> AgentSessionProviderInputRuntime.InitialThreadInput?
         let modelDisplayName: @MainActor (AgentTabSession) -> String
         let start: @MainActor (AgentSessionRuntimeStore.Command, String, [AgentFileAttachment], AgentDirectRunStartOptions, AgentRunStartOutcomeRecorder?, AgentProviderSwitchSendPreparation?) async -> CodexAgentModeCoordinator.NativeSendOutcome?
-        let settleSelfCompact: @MainActor (AgentTabSession) -> Void
-        let selfCompactBlocksWake: @MainActor (AgentTabSession) -> Bool
-        let selfCompactHoldsWakeAcquisition: @MainActor (AgentTabSession) -> Bool
         /// Capture resource currency from the writer's own host at managed Steer admission.
         var managedInputEnvironment: @MainActor (AgentTabSession) -> ManagedInputEnvironment? = { _ in nil }
         var workspaceCaptureOrder: AgentSessionProviderInputRuntime.WorkspaceCaptureOrder = .afterSkillExpansion

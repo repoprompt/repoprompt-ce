@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentModeViewModel {
     func makeStatusPillsSnapshot(subject: AgentComposerSubject = .currentTab) -> AgentStatusPillsSnapshot {

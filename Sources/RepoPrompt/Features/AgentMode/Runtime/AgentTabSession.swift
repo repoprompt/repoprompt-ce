@@ -573,7 +573,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var oversight = AgentSessionOversightState() {
         willSet {
             if oversight.overseerActivation != newValue.overseerActivation {
-                ServerNetworkManager.catalogAdvertisementDidChange()
+                AgentRuntimeCatalogAdvertisementSignal.didChange()
             }
         }
         didSet {
@@ -1299,11 +1299,11 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var acpBackgroundCompactionSettleTask: Task<Void, Never>?
 
     var codexNeedsReconnect: Bool = false
-    var codexNativeStartupDisposition: AgentModeViewModel.CodexNativeStartupDisposition?
-    var codexResumeTimeoutState: AgentModeViewModel.CodexResumeTimeoutState = .init()
+    var codexNativeStartupDisposition: AgentCodexNativeStartupDisposition?
+    var codexResumeTimeoutState: AgentCodexResumeTimeoutState = .init()
     // Like resume timeout accounting, this is session-scoped. A changed reference can resume;
     // repeated attempts against the same oversized reference must not spawn another process.
-    var codexOversizedResumeTarget: AgentModeViewModel.CodexOversizedResumeTarget?
+    var codexOversizedResumeTarget: AgentCodexOversizedResumeTarget?
     var codexToolPreferencesGeneration: Int = 0
     var codexController: (any CodexSessionControlling)? {
         didSet {
@@ -1400,8 +1400,8 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var codexEventTask: Task<Void, Never>?
     var codexEventTaskRunID: UUID?
     var codexLastEventAt: Date?
-    var codexWatchdogState: AgentModeViewModel.CodexWatchdogState = .init()
-    var codexNativeToolLiveness: AgentModeViewModel.CodexNativeToolLivenessState = .init()
+    var codexWatchdogState: AgentCodexWatchdogState = .init()
+    var codexNativeToolLiveness: AgentCodexNativeToolLivenessState = .init()
     /// Turn IDs started during the current run attempt, used to filter stale turnCompleted events.
     var claudeExpectedTurnIDs: Set<UUID> = []
     var hasReconciledPersistedCodexCommandStatus: Bool = false
@@ -1537,7 +1537,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     }
 
     var createdByOverseerSessionID: UUID? {
-        willSet { if createdByOverseerSessionID != newValue { ServerNetworkManager.catalogAdvertisementDidChange() } }
+        willSet { if createdByOverseerSessionID != newValue { AgentRuntimeCatalogAdvertisementSignal.didChange() } }
         didSet {
             if createdByOverseerSessionID != nil { oversight.overseerActivation = nil }
         }

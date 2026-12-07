@@ -10,7 +10,7 @@ struct AgentTabSessionUIState {
     // MARK: - Viewport & Expansion
 
     var transcriptViewportState: AgentTranscriptViewportState = .liveBottom
-    var transcriptAutoFollowArmingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState = .armed
+    var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState = .armed
     var isCompressedHistoryRevealed: Bool = false
     var isTranscriptWindowExpanded: Bool = false
 
@@ -66,7 +66,7 @@ struct AgentTabSessionUIState {
     var pendingCommandRunningByKey: [String: CodexNativeSessionController.CommandExecutionRunningUpdate] = [:]
     var pendingCommandRunningFlushTask: Task<Void, Never>?
     var pendingCommandRunningFlushUsesLiveOutputDelay: Bool = false
-    var bashLiveExecutionByKey: [String: AgentModeViewModel.BashLiveExecutionState] = [:]
+    var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] = [:]
     var bashLiveExecutionKeyByTranscriptItemID: [UUID: String] = [:]
 
     mutating func cancelEphemeralPresentationTasks() {
@@ -89,7 +89,7 @@ extension AgentTabSession {
         set { uiState.transcriptViewportState = newValue }
     }
 
-    var transcriptAutoFollowArmingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState {
+    var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState {
         get { uiState.transcriptAutoFollowArmingState }
         set { uiState.transcriptAutoFollowArmingState = newValue }
     }
@@ -307,7 +307,7 @@ extension AgentTabSession {
         set { uiState.pendingCommandRunningFlushUsesLiveOutputDelay = newValue }
     }
 
-    var bashLiveExecutionByKey: [String: AgentModeViewModel.BashLiveExecutionState] {
+    var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] {
         get { uiState.bashLiveExecutionByKey }
         set { uiState.bashLiveExecutionByKey = newValue }
     }
@@ -317,8 +317,8 @@ extension AgentTabSession {
         set { uiState.bashLiveExecutionKeyByTranscriptItemID = newValue }
     }
 
-    var bashLiveExecutionByTranscriptItemID: [UUID: AgentModeViewModel.BashLiveExecutionState] {
-        var result: [UUID: AgentModeViewModel.BashLiveExecutionState] = [:]
+    var bashLiveExecutionByTranscriptItemID: [UUID: AgentBashLiveExecutionState] {
+        var result: [UUID: AgentBashLiveExecutionState] = [:]
         for (itemID, key) in uiState.bashLiveExecutionKeyByTranscriptItemID {
             guard let state = uiState.bashLiveExecutionByKey[key] else { continue }
             result[itemID] = state
@@ -326,19 +326,19 @@ extension AgentTabSession {
         return result
     }
 
-    func bashLiveExecution(for transcriptItemID: UUID) -> AgentModeViewModel.BashLiveExecutionState? {
+    func bashLiveExecution(for transcriptItemID: UUID) -> AgentBashLiveExecutionState? {
         guard let key = uiState.bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
         return uiState.bashLiveExecutionByKey[key]
     }
 
-    func setBashLiveExecution(_ state: AgentModeViewModel.BashLiveExecutionState) {
+    func setBashLiveExecution(_ state: AgentBashLiveExecutionState) {
         uiState.bashLiveExecutionByKey[state.executionKey] = state
         uiState.bashLiveExecutionKeyByTranscriptItemID[state.transcriptItemID] = state.executionKey
         lastActivityAt = Date()
     }
 
     @discardableResult
-    func removeBashLiveExecution(forKey key: String) -> AgentModeViewModel.BashLiveExecutionState? {
+    func removeBashLiveExecution(forKey key: String) -> AgentBashLiveExecutionState? {
         guard let removed = uiState.bashLiveExecutionByKey.removeValue(forKey: key) else { return nil }
         uiState.bashLiveExecutionKeyByTranscriptItemID.removeValue(forKey: removed.transcriptItemID)
         lastActivityAt = Date()
@@ -346,7 +346,7 @@ extension AgentTabSession {
     }
 
     @discardableResult
-    func removeBashLiveExecution(forTranscriptItemID transcriptItemID: UUID) -> AgentModeViewModel.BashLiveExecutionState? {
+    func removeBashLiveExecution(forTranscriptItemID transcriptItemID: UUID) -> AgentBashLiveExecutionState? {
         guard let key = uiState.bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
         return removeBashLiveExecution(forKey: key)
     }

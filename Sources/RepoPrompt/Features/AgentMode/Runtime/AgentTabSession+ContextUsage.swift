@@ -177,4 +177,37 @@ extension AgentTabSession {
             noteMonitorObservationInputsChanged()
         }
     }
+
+    /// Context-usage facts exported to oversight and self-compaction admission.
+    ///
+    /// Usage written before the current provider was selected is not reported: a count or window is
+    /// reported only while it still equals the value the current provider's own live usage report
+    /// produced, since the last provider change, compaction (count only), or relaunch.
+    var observationContextLoad: DomainAgentSessionContextLoad? {
+        guard let usage = contextUsageSnapshot else { return nil }
+        // `ACPContextUsageEstimator` stores a billed count only under `.turnFinalization` (a later
+        // window-only update keeps that source), and occupancy only under `.acpUsageEvent`.
+        let isACPBilledCount = selectedAgent.acpProviderID != nil && usage.source == .turnFinalization
+        // A compaction signal carries the pre-compaction count forward; it no longer describes the
+        // context, so only the window can still be current until the next usage report.
+        let countIsCurrent = usage.source != .compactionSignal
+            && !isACPBilledCount
+            && usage.used.map { ContextUsageVouch(agent: selectedAgent, tokens: $0) }
+            == vouchedContextCount
+        let windowIsCurrent = usage.window.map { ContextUsageVouch(agent: selectedAgent, tokens: $0) }
+            == vouchedContextWindow
+        let countConfidence = countIsCurrent ? (vouchedContextCountConfidence ?? usage.confidence) : nil
+        let confidence: DomainAgentSessionContextLoad.Confidence? = countConfidence.map { label in
+            switch label {
+            case .exact: .exact
+            case .bestEffort: .bestEffort
+            case .inferred: .inferred
+            }
+        }
+        return DomainAgentSessionContextLoad(
+            usedTokens: countIsCurrent ? usage.used : nil,
+            windowTokens: windowIsCurrent ? usage.window : nil,
+            confidence: confidence
+        )
+    }
 }

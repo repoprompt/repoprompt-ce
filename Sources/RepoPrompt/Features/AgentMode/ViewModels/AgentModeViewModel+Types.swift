@@ -427,11 +427,7 @@ extension AgentModeViewModel {
     /// provider-neutral domain command vocabulary directly.
     typealias AttachmentTurnDisposition = DomainAgentRunAttachmentTurnDisposition
 
-    enum AttachmentTurnState: Equatable {
-        case idle
-        case reserved(reservationID: UUID, attachments: [AgentFileAttachment])
-        case consumed(reservationID: UUID, attachments: [AgentFileAttachment])
-    }
+    typealias AttachmentTurnState = AgentAttachmentTurnState
 
     struct NativeSlashPreparedUserTurn: Equatable {
         let command: CodexAgentModeCoordinator.NativeSlashCommand
@@ -445,126 +441,19 @@ extension AgentModeViewModel {
 
     typealias PendingHandoffState = AgentPendingHandoffState
 
-    struct CodexWatchdogState: Equatable {
-        var lastProgressAt: Date?
-        var progressGeneration: UInt64 = 0
-        var suppressUntil: Date?
-        /// Bounded, in-memory identity for the last ambiguous upstream probe.
-        /// Never logged or persisted; real provider/tool progress clears it.
-        var lastAmbiguousProbeKind: String?
-        var lastAmbiguousProbeFingerprint: String?
-        var ambiguousActiveProbeCount: Int = 0
-        /// Extra time granted to an unchanged active turn before the watchdog may reattach.
-        /// Read only by the active-turn probe decision; real Codex progress clears it.
-        var activeTurnGrace: ActiveTurnGrace?
-        /// Progress generation that already used the one-time "still in progress" extension.
-        var stillInProgressGraceGeneration: UInt64?
-        /// Watchdog-owned status pill text, cleared with the grace when Codex progresses.
-        var ownedStatusText: String?
-        /// Turn that already received the capacity transcript notice; survives watchdog resets.
-        var capacityNoticeTurnKey: String?
+    typealias CodexWatchdogState = AgentCodexWatchdogState
 
-        struct ActiveTurnGrace: Equatable {
-            enum Reason: Equatable {
-                case stillInProgress
-                case capacityRetry
-            }
+    typealias CodexNativeStartupDisposition = AgentCodexNativeStartupDisposition
 
-            var until: Date
-            var reason: Reason
-        }
-    }
+    typealias CodexOversizedResumeTarget = AgentCodexOversizedResumeTarget
 
-    enum CodexNativeStartupDisposition: Equatable {
-        case fresh
-        case resumed
-        case resumeFellBackToFresh
-        case resumeTimedOut
-    }
+    typealias CodexResumeTimeoutState = AgentCodexResumeTimeoutState
 
-    /// Exact provider reference known to exceed the resume frame budget in this session.
-    struct CodexOversizedResumeTarget: Equatable {
-        var conversationID: String?
-        var rolloutPath: String?
-    }
+    typealias CodexNativeToolLivenessState = AgentCodexNativeToolLivenessState
 
-    struct CodexResumeTimeoutState: Equatable {
-        var conversationID: String?
-        var rolloutPath: String?
-        var consecutiveTimeouts: Int = 0
-    }
+    typealias BashLiveExecutionState = AgentBashLiveExecutionState
 
-    struct CodexNativeToolLivenessState: Equatable {
-        struct Key: Hashable {
-            let invocationID: UUID?
-            let fallbackSignature: String
-        }
-
-        struct Execution: Equatable {
-            let toolName: String
-            let turnID: String?
-            let startedAt: Date
-            var lastSignalAt: Date
-            var processID: String?
-            var sawRunningUpdate: Bool = false
-        }
-
-        var inFlight: [Key: Execution] = [:]
-    }
-
-    struct BashLiveExecutionState: Equatable {
-        private static let runningStatusWords: Set<String> = ["running", "in_progress", "inprogress", "in-progress", "pending"]
-
-        let executionKey: String
-        let transcriptItemID: UUID
-        let toolName: String
-        let invocationID: UUID?
-        let fallbackSignature: String
-        var processID: String?
-        var command: String?
-        var statusWord: String?
-        var exitCode: Int?
-        var output: String?
-        var isSummaryOnly: Bool
-        var lastSignalAt: Date
-
-        var isRunning: Bool {
-            guard let statusWord = statusWord?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !statusWord.isEmpty
-            else {
-                return exitCode == nil
-            }
-            return Self.runningStatusWords.contains(statusWord)
-        }
-
-        var parsedResult: BashToolResultParser.ParsedResult {
-            .init(
-                isRunning: isRunning,
-                command: command,
-                statusWord: statusWord,
-                exitCode: exitCode,
-                output: output,
-                processID: processID,
-                isSummaryOnly: isSummaryOnly
-            )
-        }
-
-        var renderedResultJSON: String {
-            BashToolResultParser.resultJSON(
-                statusWord: statusWord ?? (isRunning ? "running" : "completed"),
-                command: command,
-                processID: processID,
-                output: output,
-                exitCode: exitCode,
-                summaryOnly: isSummaryOnly
-            )
-        }
-    }
-
-    enum AgentTranscriptAutoFollowArmingState: String, Codable, Equatable {
-        case armed
-        case disarmedAfterManualDetach
-    }
+    typealias AgentTranscriptAutoFollowArmingState = RepoPromptAgentRuntime.AgentTranscriptAutoFollowArmingState
 
     typealias DerivedTranscriptSyncState = AgentDerivedTranscriptSyncState
 
@@ -732,51 +621,9 @@ extension AgentModeViewModel {
         var stashedTabIDs: Set<UUID> = []
     }
 
-    struct AgentExecutionWorktreeSelection: Equatable, Identifiable {
-        let repositoryID: String
-        let repoKey: String
-        let worktreeID: String
-        let path: String
-        let name: String?
-        let branch: String?
-        let head: String?
-        let isDetached: Bool
-        let label: String
-        let colorHex: String?
-        let isLocked: Bool
-        let lockReason: String?
-        let isPrunable: Bool
-        let prunableReason: String?
+    typealias AgentExecutionWorktreeSelection = RepoPromptAgentRuntime.AgentExecutionWorktreeSelection
 
-        var id: String {
-            presentationID
-        }
-
-        /// Stable SwiftUI identity for picker presentation. Selection semantics
-        /// remain repositoryID + worktreeID; this ID also includes the normalized
-        /// path so malformed duplicate Git records cannot collide in ForEach.
-        var presentationID: String {
-            let checkoutPath = CheckoutPathIdentity.canonicalPathOrOriginal(path)
-            return "\(repositoryID)::\(worktreeID)::\(checkoutPath)"
-        }
-    }
-
-    enum InitialStartLocation: Equatable {
-        case local
-        case newWorktree
-        case existingWorktree(AgentExecutionWorktreeSelection)
-
-        var label: String {
-            switch self {
-            case .local:
-                "Work locally"
-            case .newWorktree:
-                "New worktree"
-            case let .existingWorktree(selection):
-                selection.label
-            }
-        }
-    }
+    typealias InitialStartLocation = AgentInitialStartLocation
 
     typealias ExecutionLocationChangeConfirmation = AgentSessionWorktreeRuntime.Confirmation
 

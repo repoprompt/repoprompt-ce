@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// A transient claim retains the source of the draft. Execution uses the existing source writer
 /// or the one exact destination writer installed by the first-send handoff.
@@ -53,7 +54,7 @@ enum AgentSessionComposerSubmitClaimResult {
 @MainActor
 final class AgentSessionComposerSubmitRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    var freshTaskRoutingByTabID: [UUID: AgentModeViewModel.FreshTaskRoutingOwnership] = [:]
+    var freshTaskRoutingByTabID: [UUID: AgentFreshTaskRoutingOwnership<AgentTaskRoutingPolicy.StagedTaskRoutingResult>] = [:]
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope

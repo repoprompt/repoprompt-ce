@@ -172,6 +172,7 @@
         "RepoPromptAgentProviderContracts",
         "RepoPromptAIContracts",
         "RepoPromptDomainRuntime",
+        "RepoPromptFoundation",
         "RepoPromptInstrumentation",
         "RepoPromptPersistence",
         "RepoPromptSettingsCore",
@@ -1180,7 +1181,10 @@
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionDiskWriter.swift",
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceSessionSidecarMigration.swift",
         "Sources/RepoPrompt/Features/AgentMode/WorkspaceDirectoryName.swift",
-        "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift"
+        "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunQuietLedger.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkCodexCatalogRepair.swift",
+        "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSelfMCPCallOrigin.swift"
       ]
     },
     "DesignSystemUI": {

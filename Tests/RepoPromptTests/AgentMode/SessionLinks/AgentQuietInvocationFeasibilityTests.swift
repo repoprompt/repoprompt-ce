@@ -2,6 +2,7 @@
     import Foundation
     import MCP
     import RepoPromptACPProviders
+    import RepoPromptAgentRuntime
     import RepoPromptAIContracts
     import RepoPromptSettingsCore
     import XCTest

@@ -43,7 +43,13 @@ enum AgentSessionDataServiceAppIntegration {
         ))
     }()
 
+    @MainActor
     static func installHooks() {
         _ = hookInstallation
+        if AgentRuntimeCatalogAdvertisementSignal.onChange == nil {
+            AgentRuntimeCatalogAdvertisementSignal.onChange = {
+                ServerNetworkManager.catalogAdvertisementDidChange()
+            }
+        }
     }
 }

@@ -4494,12 +4494,6 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
                 if let start { await start(command.writer.session, text, outcome) }
                 else { XCTFail("This fixture must never launch a provider") }
                 return nil
-            },
-            settleSelfCompact: { session in XCTAssertNil(session.selfCompactState.active) },
-            selfCompactBlocksWake: { $0.selfCompactState.blocksAutomaticWake },
-            selfCompactHoldsWakeAcquisition: { session in
-                XCTAssertNil(session.selfCompactState.active)
-                return false
             }
         ), diagnostics: NoopAgentSessionLinkCatalogEventSink())
         runtime.test_endpointRead = onEndpointRead

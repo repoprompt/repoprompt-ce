@@ -15,7 +15,7 @@ import Foundation
 /// cycle is keyed on the Codex controller generation rather than a Boolean so that surviving a
 /// generation rotation *is* the record that some replacement already happened — which is what
 /// bounds the repair to one replacement per cycle without instrumenting every teardown route.
-enum AgentSessionLinkCodexCatalogRepair {
+package enum AgentSessionLinkCodexCatalogRepair {
     /// One repair cycle, recorded as the controller generation the stuck projection was observed
     /// against.
     ///
@@ -32,15 +32,19 @@ enum AgentSessionLinkCodexCatalogRepair {
     /// teardown — clearing it there would erase the evidence and let a later projection revision or
     /// terminal commit replace a second time. Never persisted: it names a live process-local
     /// generation.
-    struct Cycle: Equatable {
-        let observedControllerGeneration: UUID
+    package struct Cycle: Equatable {
+        package let observedControllerGeneration: UUID
 
-        enum State: Equatable {
+        package init(observedControllerGeneration: UUID) {
+            self.observedControllerGeneration = observedControllerGeneration
+        }
+
+        package enum State: Equatable {
             case pending
             case spent
         }
 
-        func state(currentControllerGeneration: UUID) -> State {
+        package func state(currentControllerGeneration: UUID) -> State {
             observedControllerGeneration == currentControllerGeneration ? .pending : .spent
         }
     }
@@ -51,12 +55,17 @@ enum AgentSessionLinkCodexCatalogRepair {
     /// Both halves must be *exact current observations*. An unknown (`nil`) presence on either side
     /// is not a mismatch; it is a route torn down or not yet observed, which is not evidence of
     /// anything.
-    static func isStuckProjection(_ projection: AgentSessionLinkRunCatalogProjection) -> Bool {
-        if let expected = projection.expectedSurface, let returned = projection.returnedSurface {
+    package static func isStuckProjection(
+        expectedSurface: Data?,
+        returnedSurface: Data?,
+        hasAgentSessionLink: Bool?,
+        hasAnyActiveLink: Bool?
+    ) -> Bool {
+        if let expected = expectedSurface, let returned = returnedSurface {
             return expected != returned
         }
-        guard projection.expectedSurface == nil, projection.returnedSurface == nil else { return false }
-        return projection.hasAgentSessionLink == false && projection.hasAnyActiveLink == true
+        guard expectedSurface == nil, returnedSurface == nil else { return false }
+        return hasAgentSessionLink == false && hasAnyActiveLink == true
     }
 
     /// Exact surface equality ends the cycle, including withdrawal and activation-only full.
@@ -64,11 +73,16 @@ enum AgentSessionLinkCodexCatalogRepair {
     ///
     /// Deliberately not the negation of `isStuckProjection`: an unknown observation closes nothing
     /// and leaves a cycle pending, because it is not evidence that the catalog healed.
-    static func projectionResolvesCycle(_ projection: AgentSessionLinkRunCatalogProjection) -> Bool {
-        if let expected = projection.expectedSurface, let returned = projection.returnedSurface {
+    package static func projectionResolvesCycle(
+        expectedSurface: Data?,
+        returnedSurface: Data?,
+        hasAgentSessionLink: Bool?,
+        hasAnyActiveLink: Bool?
+    ) -> Bool {
+        if let expected = expectedSurface, let returned = returnedSurface {
             return expected == returned
         }
-        guard projection.expectedSurface == nil, projection.returnedSurface == nil else { return false }
-        return projection.hasAgentSessionLink == true || projection.hasAnyActiveLink == false
+        guard expectedSurface == nil, returnedSurface == nil else { return false }
+        return hasAgentSessionLink == true || hasAnyActiveLink == false
     }
 }

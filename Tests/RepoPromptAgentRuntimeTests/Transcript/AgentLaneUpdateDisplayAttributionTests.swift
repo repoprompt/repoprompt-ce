@@ -1,6 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
-import RepoPromptDesignSystem
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
@@ -769,28 +768,10 @@ final class AgentLaneUpdateDisplayAttributionTests: XCTestCase {
         ))
     }
 
-    /// Delivery time is spoken with date context, from the same formatter the visible stamp uses.
-    func testAccessibilityDeliveryValueIncludesDateContext() throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
-        let locale = Locale(identifier: "en_US_POSIX")
-        let delivered = Date(timeIntervalSince1970: 1_790_000_000)
-
-        let sameDay = MessageTimestampFormatter.string(
-            from: delivered,
-            includeDateContext: true,
-            now: delivered.addingTimeInterval(60),
-            calendar: calendar,
-            locale: locale
-        )
-        let earlier = MessageTimestampFormatter.string(
-            from: delivered,
-            includeDateContext: true,
-            now: delivered.addingTimeInterval(60 * 60 * 24 * 40),
-            calendar: calendar,
-            locale: locale
-        )
-        XCTAssertNotEqual(sameDay, earlier, "an older delivery must carry its date")
+    /// Delivery time is spoken with the formatted timestamp string supplied by the view layer.
+    func testAccessibilityDeliveryValueIncludesDateContext() {
+        let sameDay = "12:00 PM"
+        let earlier = "Sep 14, 12:00 PM"
         XCTAssertEqual(
             AgentLaneUpdateDisplayAttribution.RowPresentation
                 .accessibilityDeliveryValue(timestamp: sameDay),

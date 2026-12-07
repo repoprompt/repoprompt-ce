@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 

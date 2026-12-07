@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
@@ -686,31 +687,7 @@ extension AgentModeViewModel {
     /// occupancy, just as Claude's billed aggregate is never used as a count. The confidence label is
     /// the one the count was vouched with, and is `nil` whenever no count is exported.
     static func observationContextLoad(for session: TabSession) -> DomainAgentSessionContextLoad? {
-        guard let usage = session.contextUsageSnapshot else { return nil }
-        // `ACPContextUsageEstimator` stores a billed count only under `.turnFinalization` (a later
-        // window-only update keeps that source), and occupancy only under `.acpUsageEvent`.
-        let isACPBilledCount = session.selectedAgent.acpProviderID != nil && usage.source == .turnFinalization
-        // A compaction signal carries the pre-compaction count forward; it no longer describes the
-        // context, so only the window can still be current until the next usage report.
-        let countIsCurrent = usage.source != .compactionSignal
-            && !isACPBilledCount
-            && usage.used.map { TabSession.ContextUsageVouch(agent: session.selectedAgent, tokens: $0) }
-            == session.vouchedContextCount
-        let windowIsCurrent = usage.window.map { TabSession.ContextUsageVouch(agent: session.selectedAgent, tokens: $0) }
-            == session.vouchedContextWindow
-        let countConfidence = countIsCurrent ? (session.vouchedContextCountConfidence ?? usage.confidence) : nil
-        let confidence: DomainAgentSessionContextLoad.Confidence? = countConfidence.map { label in
-            switch label {
-            case .exact: .exact
-            case .bestEffort: .bestEffort
-            case .inferred: .inferred
-            }
-        }
-        return DomainAgentSessionContextLoad(
-            usedTokens: countIsCurrent ? usage.used : nil,
-            windowTokens: windowIsCurrent ? usage.window : nil,
-            confidence: confidence
-        )
+        session.observationContextLoad
     }
 
     /// Installs the tab-scoped observation for one overseen target.
