@@ -648,10 +648,14 @@ extension AgentSessionDataService {
                     policy: transcriptPolicy
                 )
             }()
-            let compactedTranscript = AgentTranscriptProjectionBuilder
+            var compactedTranscript = AgentTranscriptProjectionBuilder
                 .normalizedFrozenDetailedToolTailLimits(in: loadedTranscript)
             let frozenTailLimitNormalizationNeeded = compactedTranscript != loadedTranscript
-            let canonicalLiveItems = AgentTranscriptIO.workingSourceItems(from: compactedTranscript)
+            let (canonicalLiveItems, didRepairWorkingSourceIDs) = AgentTranscriptIO.workingSourceItemsWithRepairStatus(from: compactedTranscript)
+            let minimumNextSequenceIndex = max(0, (canonicalLiveItems.last?.sequenceIndex ?? -1) + 1)
+            let canReusePreparedTranscript = !didRepairWorkingSourceIDs
+                && compactedTranscript.nextSequenceIndex >= minimumNextSequenceIndex
+            compactedTranscript.nextSequenceIndex = max(compactedTranscript.nextSequenceIndex, minimumNextSequenceIndex)
             let projectionProtection = AgentSessionRestoreSupport.transcriptProjectionProtection(
                 for: compactedTranscript,
                 viewportState: request.transcriptViewportState
@@ -718,6 +722,8 @@ extension AgentSessionDataService {
                 canonicalLiveItems: canonicalLiveItems,
                 transcript: compactedTranscript,
                 builtPresentation: builtPresentation,
+                canReusePreparedTranscript: canReusePreparedTranscript,
+                preparedWithPendingQuestionUI: request.hasPendingQuestionUI,
                 normalizedRunState: normalizedRunState,
                 normalizedSelection: normalizedSelection,
                 lastUserMessageAt: lastUserMessageAt,

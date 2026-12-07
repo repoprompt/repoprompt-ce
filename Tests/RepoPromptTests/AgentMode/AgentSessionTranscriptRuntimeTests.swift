@@ -117,6 +117,118 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
+    func testRestoredCompletedClaudeAndCodexTurnsSupplyFirstQuietBaseline() async throws {
+        for agent in [AgentProviderKind.claudeCode, .codexExec] {
+            try await assertRestoredQuietBaseline(agent: agent, preparedWithPendingQuestion: false)
+        }
+    }
+
+    func testHydrationWithStalePendingQuestionImportPolicyCannotSupplyQuietBaseline() async throws {
+        for agent in [AgentProviderKind.claudeCode, .codexExec] {
+            try await assertRestoredQuietBaseline(agent: agent, preparedWithPendingQuestion: true)
+        }
+    }
+
+    func testHydrationWithStaleSavedSequenceRejectsPreparedTranscriptReuse() async throws {
+        try await withPayload(mutateSavedTranscript: { $0.nextSequenceIndex = 0 }) { payload in
+            XCTAssertEqual(payload.transcript.nextSequenceIndex, 2)
+            let session = try assertHydrationRejectsPreparedTranscriptReuse(payload)
+            XCTAssertEqual(session.items.map(\.sequenceIndex), [0, 1])
+            XCTAssertEqual(session.nextSequenceIndex, 2)
+            session.appendItem(.assistant("Next response"))
+            XCTAssertEqual(session.items.map(\.sequenceIndex), [0, 1, 2])
+        }
+    }
+
+    func testHydrationWithRepairedSavedRowIDsRejectsPreparedTranscriptReuse() async throws {
+        try await withPayload(mutateSavedTranscript: { transcript in
+            var duplicate = try XCTUnwrap(transcript.turns.first?.responseSpans.first?.activities.first)
+            duplicate.sequenceIndex = transcript.nextSequenceIndex
+            duplicate.text = "Persist this response with a repeated source ID"
+            transcript.turns[0].responseSpans[0].activities.append(duplicate)
+            transcript.nextSequenceIndex += 1
+        }) { payload in
+            XCTAssertEqual(payload.transcript.nextSequenceIndex, 3)
+            let session = try assertHydrationRejectsPreparedTranscriptReuse(payload)
+            XCTAssertEqual(session.items.map(\.text), [
+                "Persist this request", "Persist this response", "Persist this response with a repeated source ID"
+            ])
+            XCTAssertEqual(Set(session.items.map(\.id)).count, 3)
+            XCTAssertEqual(session.nextSequenceIndex, 3)
+        }
+    }
+
+    private func assertHydrationRejectsPreparedTranscriptReuse(_ payload: AgentSessionHydrationPayload) throws -> AgentTabSession {
+        XCTAssertFalse(payload.canReusePreparedTranscript)
+        let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+        session.installPersistentSessionBinding(.init(
+            tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+        ))
+        let attempt = try hydrationAttempt(for: session)
+        let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+            payload, attempt: attempt,
+            selection: AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil),
+            codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+            indexedPlacement: nil, usage: attempt.writer.scope.usage
+        ))
+        XCTAssertTrue(applied.commitReadiness())
+        XCTAssertNil(session.derivedTranscriptSyncState)
+        XCTAssertFalse(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
+            for: session, projectionProtection: session.transcriptProjectionProtection
+        ))
+        let owner = session.beginRunAttempt(source: "restored quiet wake")
+        XCTAssertNil(session.quietLedger.baseline(owner: owner))
+        return session
+    }
+
+    private func assertRestoredQuietBaseline(agent: AgentProviderKind, preparedWithPendingQuestion: Bool) async throws {
+        try await withPayload(agent: agent, hasPendingQuestionUI: preparedWithPendingQuestion) { payload in
+            let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+            if agent == .codexExec { XCTAssertNotEqual(session.selectedAgent, agent) }
+            session.installPersistentSessionBinding(.init(
+                tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+            ))
+            let attempt = try hydrationAttempt(for: session)
+            let policy = AgentCodexSelectionPolicy(options: [.low, .high], defaultEffort: .low, lastUsed: nil)
+            let selection = AgentSessionHydrationRuntime.selection(for: payload, availability: .current, codexDynamicModels: nil)
+            let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+                payload, attempt: attempt, selection: selection, codexPolicy: policy,
+                indexedPlacement: nil, usage: attempt.writer.scope.usage
+            ))
+            XCTAssertTrue(applied.commitReadiness())
+            XCTAssertEqual(payload.normalizedSelection.agent, agent)
+            XCTAssertEqual(session.selectedAgent, agent)
+            XCTAssertEqual(session.runState, .completed)
+            XCTAssertFalse(session.hasPendingQuestionUI)
+            XCTAssertEqual(payload.preparedWithPendingQuestionUI, preparedWithPendingQuestion)
+            XCTAssertTrue(payload.canReusePreparedTranscript)
+            XCTAssertGreaterThan(session.sourceItemsRevision, attempt.transition.sourceItemsRevision)
+            XCTAssertEqual(session.derivedTranscriptSyncState, AgentDerivedTranscriptSyncState(
+                sourceItemsRevision: session.sourceItemsRevision,
+                nextSequenceIndex: payload.transcript.nextSequenceIndex,
+                runState: .completed,
+                selectedAgent: agent,
+                hidePendingQuestionToolCall: preparedWithPendingQuestion,
+                projectionProtection: payload.builtPresentation.projectionProtection
+            ), "Prepared provenance must match for \(agent)")
+            let sync = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: session.transcriptProjectionProtection)
+            XCTAssertEqual(session.derivedTranscriptSyncState == sync, !preparedWithPendingQuestion)
+            XCTAssertEqual(AgentSessionTranscriptRefreshRuntime.canReuseDerivedTranscriptForSave(
+                for: session, projectionProtection: session.transcriptProjectionProtection
+            ), !preparedWithPendingQuestion)
+            let turn = try XCTUnwrap(session.transcript.turns.last)
+            XCTAssertEqual(turn.retentionTier, .full)
+            XCTAssertNotNil(turn.completedAt)
+            let owner = session.beginRunAttempt(source: "restored quiet wake")
+            if preparedWithPendingQuestion {
+                XCTAssertNil(session.quietLedger.baseline(owner: owner), "The prepared import policy no longer matches the live session")
+            } else {
+                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.turnID, turn.id)
+                XCTAssertEqual(session.quietLedger.baseline(owner: owner)?.sourceRevision, session.sourceItemsRevision)
+            }
+        }
+    }
+
     func testFullHydrationRejectsStaleIncarnationBeforeAnyPayloadMutation() async throws {
         try await withPayload { payload in
             let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
@@ -254,7 +366,13 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         }
     }
 
-    private func withPayload(legacyWorkspace: Bool = false, _ body: (AgentSessionHydrationPayload) throws -> Void) async throws {
+    private func withPayload(
+        legacyWorkspace: Bool = false,
+        agent: AgentProviderKind? = nil,
+        hasPendingQuestionUI: Bool = false,
+        mutateSavedTranscript: ((inout AgentTranscript) throws -> Void)? = nil,
+        _ body: (AgentSessionHydrationPayload) throws -> Void
+    ) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9TranscriptRuntime-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let workspace = WorkspaceModel(name: "Window-free transcript", repoPaths: [], customStoragePath: root)
@@ -268,6 +386,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
             ].map { AgentChatItemPersist(from: $0) },
             lastRunState: "completed"
         )
+        if let agent { saved.agentKind = agent.rawValue }
         saved.parentSessionID = UUID()
         saved.createdByOverseerSessionID = UUID()
         saved.isMCPOriginated = true
@@ -275,10 +394,18 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         saved.agentSessionLinkAutoWakeTargetSessionIDs = [UUID()]
         saved.providerSessionID = "persisted-provider"
         saved.contextWindowCapacity = .init(tokens: 200_000, agentRaw: "codexExec", modelRaw: "gpt-5")
-        _ = try await service.saveAgentSession(saved, for: workspace)
+        let savedURL = try await service.saveAgentSession(saved, for: workspace)
+        if let mutateSavedTranscript {
+            // Edit the existing envelope on disk so the regular save path cannot repair the fixture.
+            var stored = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: savedURL))
+            var transcript = try XCTUnwrap(stored.transcript)
+            try mutateSavedTranscript(&transcript)
+            stored.transcript = transcript
+            try JSONEncoder().encode(stored).write(to: savedURL, options: .atomic)
+        }
         let payload = try await service.preparePersistedHydration(.init(
             workspace: workspace, tabID: tabID, sessionID: sessionID, resolvedDisplayName: "Saved transcript",
-            hasPendingQuestionUI: false, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
+            hasPendingQuestionUI: hasPendingQuestionUI, transcriptViewportState: .init(isDetachedFromLiveBottom: false), isCompressedHistoryRevealed: false,
             initialPerformanceSnapshot: .empty
         ))
         try body(XCTUnwrap(payload))

@@ -23,17 +23,6 @@ package enum AgentTranscriptIO {
         return hiddenTranscriptToolNames.contains(AgentTranscriptToolNormalizer.normalizedToolName(name) ?? "")
     }
 
-    static func repairedSourceItems(
-        _ items: [AgentChatItem],
-        diagnosticContext: String
-    ) -> [AgentChatItem] {
-        let repair = AgentSourceItemIDRepair.repairDuplicateIDs(in: items)
-        if repair.didRepair {
-            AgentSourceItemIDRepair.logDiagnostics(repair.diagnostics, context: diagnosticContext)
-        }
-        return repair.items
-    }
-
     package static func shouldIncludeLegacyItem(
         _ item: AgentChatItem,
         policy: AgentTranscriptImportPolicy = .canonical
@@ -216,6 +205,12 @@ package enum AgentTranscriptIO {
     package static func workingSourceItems(
         from transcript: AgentTranscript, preservingLiveInputFrom liveItems: [AgentChatItem]
     ) -> [AgentChatItem] {
+        workingSourceItemsWithRepairStatus(from: transcript, preservingLiveInputFrom: liveItems).items
+    }
+
+    package static func workingSourceItemsWithRepairStatus(
+        from transcript: AgentTranscript, preservingLiveInputFrom liveItems: [AgentChatItem] = []
+    ) -> (items: [AgentChatItem], didRepair: Bool) {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
         #endif
@@ -235,7 +230,11 @@ package enum AgentTranscriptIO {
             liveItems.lazy.filter { $0.kind == .user && $0.dispatchedProviderText != nil }.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        var repairedRows = repairedSourceItems(rows, diagnosticContext: "working_source_items")
+        let repair = AgentSourceItemIDRepair.repairDuplicateIDs(in: rows)
+        if repair.didRepair {
+            AgentSourceItemIDRepair.logDiagnostics(repair.diagnostics, context: "working_source_items")
+        }
+        var repairedRows = repair.items
         if !liveRequests.isEmpty {
             for index in repairedRows.indices {
                 let row = repairedRows[index]
@@ -255,7 +254,7 @@ package enum AgentTranscriptIO {
                 ))
             }
         #endif
-        return repairedRows
+        return (repairedRows, repair.didRepair)
     }
 
     #if DEBUG
