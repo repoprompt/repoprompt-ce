@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptFileSystem
 
 package struct GitObjectID: Hashable {
     package let objectFormat: GitObjectFormat
@@ -18,7 +19,7 @@ package struct GitObjectID: Hashable {
     }
 }
 
-package struct GitRepositoryRelativeRootPrefix: Hashable {
+package struct GitRepositoryRelativeRootPrefix: Hashable, IgnoreRepositoryRootPrefix {
     package let value: String
 
     package init(_ value: String, maximumUTF8Bytes: Int = 16 * 1024, maximumDepth: Int = 512) throws {

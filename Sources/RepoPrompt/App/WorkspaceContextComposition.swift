@@ -45,15 +45,10 @@ extension CodeMapArtifactRuntime {
 }
 
 /// App defaults preserve the existing actors, filesystem hooks, and shared helper identities.
-extension GitService {
-    nonisolated func isGitProcessError(_ error: Error) -> Bool {
-        error is GitError
-    }
-}
-
 extension WorkspaceFileContextHost {
     static func app(ignoreRulesManager: IgnoreRulesManager = .shared) -> Self {
         FileSystemAppIntegration.installHooks()
+        VCSAppIntegration.installHooks()
         return Self(
             rootReusableSnapshotCoordinator: .shared,
             rootMaterializationHintEvaluator: .shared,

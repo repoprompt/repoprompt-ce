@@ -371,13 +371,30 @@ let package = Package(
         ),
         .testTarget(
             name: "RepoPromptVCSTests",
-            dependencies: ["RepoPromptVCS"],
+            dependencies: [
+                "RepoPromptVCS",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptTestSupport",
+                "RepoPromptWorkspaceCore"
+            ],
             path: "Tests/RepoPromptVCSTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
         .target(
             name: "RepoPromptVCS",
-            dependencies: ["RepoPromptFoundation", "RepoPromptProcess", "RepoPromptInstrumentation", "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptWorkspaceCore"],
+            dependencies: [
+                "RepoPromptFoundation",
+                "RepoPromptProcess",
+                "RepoPromptInstrumentation",
+                "RepoPromptDomainRuntime",
+                "RepoPromptFileSystem",
+                "RepoPromptSettingsCore",
+                "RepoPromptShared",
+                "RepoPromptWorkspaceCore"
+            ],
             path: "Sources/RepoPromptVCS",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]
         ),
@@ -483,7 +500,7 @@ let package = Package(
             dependencies: [
                 "RepoPromptWorkspaceContext", "RepoPromptWorkspaceContextTestSupport",
                 "RepoPromptCodeMapCore", "RepoPromptDomainRuntime", "RepoPromptFileSystem", "RepoPromptFoundation",
-                "RepoPromptPersistence", "RepoPromptWorkspaceCore"
+                "RepoPromptPersistence", "RepoPromptTestSupport", "RepoPromptVCS", "RepoPromptWorkspaceCore"
             ],
             path: "Tests/RepoPromptWorkspaceContextTests",
             swiftSettings: [.define("DEBUG", .when(configuration: .debug))]

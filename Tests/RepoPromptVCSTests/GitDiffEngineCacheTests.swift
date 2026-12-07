@@ -1,6 +1,6 @@
 import Foundation
-@testable import RepoPromptApp
-import RepoPromptVCS
+import RepoPromptTestSupport
+@testable import RepoPromptVCS
 import XCTest
 
 #if DEBUG

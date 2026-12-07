@@ -2,6 +2,7 @@ import Foundation
 import MCP
 @testable import RepoPromptApp
 import RepoPromptPersistence
+import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 import XCTest
 

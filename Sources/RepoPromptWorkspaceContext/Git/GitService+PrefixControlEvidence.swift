@@ -1,16 +1,27 @@
 import CryptoKit
 import Darwin
 import Foundation
-import OSLog
-import RepoPromptDomainRuntime
 import RepoPromptFileSystem
-import RepoPromptInstrumentation
-import RepoPromptPersistence
-import RepoPromptProcess
-import RepoPromptShared
 import RepoPromptVCS
-import RepoPromptWorkspaceContext
-import RepoPromptWorkspaceCore
+
+package protocol GitPrefixControlCandidateSource: AnyObject {
+    func nextCandidate() throws -> URL?
+    func skipDescendants()
+    var currentCandidateKind: GitPrefixControlCandidateKind { get }
+}
+
+package enum GitPrefixControlCandidateKind {
+    case directory
+    case regularFile
+    case symbolicLink
+    case other
+}
+
+package extension GitPrefixControlCandidateSource {
+    var currentCandidateKind: GitPrefixControlCandidateKind {
+        .other
+    }
+}
 
 private final class GitFileManagerPrefixControlCandidateSource: GitPrefixControlCandidateSource {
     private final class ErrorBox {
@@ -59,7 +70,7 @@ private final class GitFileManagerPrefixControlCandidateSource: GitPrefixControl
     }
 }
 
-extension GitService {
+package extension GitService {
     enum BoundedAuthorityFileState {
         case missing
         case directory
@@ -285,7 +296,7 @@ extension GitService {
         func snapshot() -> GitPrefixControlCollectionDetail {
             lock.lock()
             defer { lock.unlock() }
-            var summary = prunedRootSummary
+            let summary = prunedRootSummary
             return GitPrefixControlCollectionDetail(
                 collectionCompleted: collectionCompleted,
                 ignoreControlCount: ignoreControlCount,
@@ -424,8 +435,8 @@ extension GitService {
         postArtifactFinalizationHook: (@Sendable () async throws -> Void)? = nil
     ) async throws -> GitPrefixControlEvidenceManifestFooter {
         #if DEBUG
-            let recorder = WorktreeStartupPreparationInstrumentation.currentRecorder
-            let scanSpan = recorder?.begin(.prefixControlScan)
+            let recorder = WorkspacePreparationInstrumentation.currentRecorder
+            let scanSpan = recorder?.beginPhase(.prefixControlScan)
             recorder?.increment(.prefixScanCount)
             defer { scanSpan?.end() }
             var unpublishedCandidateCount: UInt64 = 0
@@ -464,7 +475,7 @@ extension GitService {
         let globalIgnoreContent = if let globalIgnoreDefaultsOverride {
             globalIgnoreDefaultsOverride
         } else {
-            await IgnoreRulesManager.shared.resolvedGlobalIgnoreContent()
+            await WorkspaceGlobalIgnoreDefaultsProvider.resolvedGlobalIgnoreContent()
         }
         var retainedControlBytes = UInt64(globalIgnoreContent.utf8.count)
         guard retainedControlBytes <= resourcePolicy.maximumAggregateControlBytes else {
@@ -922,9 +933,9 @@ extension GitService {
                 publishPrefixControlProgress(force: true)
                 recorder?.increment(.controlRecordCount, by: controlRecordCount)
                 if error is CancellationError {
-                    recorder?.recordReason(.cancellation)
+                    recorder?.recordPreparationReason(.cancellation)
                 } else {
-                    recorder?.recordReason(.failure)
+                    recorder?.recordPreparationReason(.failure)
                 }
             #endif
             await writer.cancel()
@@ -1151,35 +1162,5 @@ extension GitService {
     nonisolated static func appendUInt64(_ value: UInt64, to data: inout Data) {
         var bigEndian = value.bigEndian
         withUnsafeBytes(of: &bigEndian) { data.append(contentsOf: $0) }
-    }
-
-    nonisolated static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    nonisolated static func gitAdmissionDeadline(
-        after duration: Duration
-    ) -> GitProcessAdmissionDeadline {
-        let components = duration.components
-        let seconds = UInt64(clamping: max(0, components.seconds))
-        let attoseconds = UInt64(clamping: max(0, components.attoseconds))
-        let secondsNanoseconds = seconds.multipliedReportingOverflow(by: 1_000_000_000)
-        let nanoseconds = secondsNanoseconds.overflow
-            ? UInt64.max
-            : secondsNanoseconds.partialValue.addingReportingOverflow(attoseconds / 1_000_000_000).partialValue
-        let now = DispatchTime.now().uptimeNanoseconds
-        let deadline = now.addingReportingOverflow(nanoseconds)
-        return GitProcessAdmissionDeadline(
-            uptimeNanoseconds: deadline.overflow ? UInt64.max : deadline.partialValue
-        )
-    }
-
-    nonisolated func appendLiteralPrefix(
-        _ prefix: GitRepositoryRelativeRootPrefix,
-        to args: inout [String]
-    ) {
-        guard !prefix.value.isEmpty else { return }
-        args.append("--")
-        args.append(prefix.value)
     }
 }

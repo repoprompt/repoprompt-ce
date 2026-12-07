@@ -11,6 +11,7 @@ import RepoPromptInstrumentation
 @testable import RepoPromptMCPServer
 import RepoPromptRemoteProtocol
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 import XCTest
 

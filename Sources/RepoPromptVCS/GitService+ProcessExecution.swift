@@ -1,18 +1,11 @@
 import CryptoKit
 import Darwin
 import Foundation
-import OSLog
 import RepoPromptDomainRuntime
-import RepoPromptFileSystem
 import RepoPromptInstrumentation
-import RepoPromptPersistence
 import RepoPromptProcess
-import RepoPromptShared
-import RepoPromptVCS
-import RepoPromptWorkspaceContext
-import RepoPromptWorkspaceCore
 
-extension GitService {
+package extension GitService {
     // MARK: - Private Implementation
 
     // Use AsyncStream to collect pipe output without locks/queues per chunk
@@ -58,31 +51,39 @@ extension GitService {
         GitReadSafety.isRead(args)
     }
 
-    func withWorkspaceAuthorityMutation<T>(
+    func withMutationLifecycle<T>(
         at repoURL: URL,
-        kind: GitWorkspaceMutationKind,
+        kind: GitRepositoryMutationKind,
         correlationID: UUID? = nil,
         operation: () async throws -> T
     ) async throws -> T {
-        guard let layout = getLayout(for: repoURL) else {
+        guard let layout = getLayout(for: repoURL),
+              let observer = mutationLifecycleObserver ?? GitMutationLifecycleHooks.currentObserver(),
+              let token = await observer.beginMutation(
+                  layout: layout,
+                  kind: kind,
+                  correlationID: correlationID
+              )
+        else {
             return try await operation()
         }
-        let token = await workspaceStateAuthority.beginMutation(
-            repositoryKey: GitWorkspaceAuthorityRepositoryKey(layout: layout),
-            kind: kind,
-            correlationID: correlationID
-        )
         do {
             let value = try await operation()
-            await workspaceStateAuthority.finishMutation(token, outcome: .succeeded)
+            await observer.finishMutation(token, outcome: .succeeded)
             return value
         } catch is CancellationError {
-            await workspaceStateAuthority.finishMutation(token, outcome: .cancelled)
+            await observer.finishMutation(token, outcome: .cancelled)
             throw CancellationError()
         } catch {
-            await workspaceStateAuthority.finishMutation(token, outcome: .failed)
+            await observer.finishMutation(token, outcome: .failed)
             throw error
         }
+    }
+
+    nonisolated static func processLaunchFailure(from error: any Error) -> (domain: String, code: Int)? {
+        guard let launcherError = error as? ProcessLauncherError else { return nil }
+        let failure = launcherError.processLaunchFailure
+        return (failure.domain, failure.code)
     }
 
     func runGit(
@@ -292,13 +293,13 @@ extension GitService {
             )
             await processAdmissionController.release(admissionLease)
             if terminationReason == .uncaughtSignal {
-                throw GitTargetEvidenceCollectionError.gitSignal(
+                throw GitSpoolingCommandError.gitSignal(
                     signal: exitCode,
                     stderr: stderr
                 )
             }
             guard allowedExitCodes.contains(exitCode) else {
-                throw GitTargetEvidenceCollectionError.gitFailure(
+                throw GitSpoolingCommandError.gitFailure(
                     exitCode: exitCode,
                     stderr: stderr
                 )
@@ -330,11 +331,11 @@ extension GitService {
         let hostLease = try await acquireHostGitPermit(priority: admissionPriority, deadline: hostAdmission?.takeDeadline())
         defer { hostLease.release() }
         #if DEBUG
-            let benchmarkMetricTag = WorktreeStartupInstrumentation.currentBenchmarkMetricTag
+            let benchmarkMetricTag = VCSRuntimeHooks.current.currentBenchmarkMetricTag()
         #endif
         let timeoutController = GitProcessActivityTimeoutController()
         let lifecycleController = GitProcessLifecycleController()
-        let commandRecorder = MCPToolWorkCountDiagnostics.gitCommandRecorder()
+        let commandRecorder = VCSRuntimeHooks.current.gitCommandRecorder()
         let spool = try GitRawOutputSpool(resourcePolicy: resourcePolicy)
         let processMetrics = GitProcessMetricsBox()
         let commandStartedAt = DispatchTime.now().uptimeNanoseconds
@@ -364,23 +365,23 @@ extension GitService {
                             : 0
                     )
                     let wasCancelled = lifecycleController.cancellationErrorIfRequested() != nil
-                    WorktreeStartupInstrumentation.recordGitCommand(
-                        family: commandFamily,
-                        priority: admissionPriority,
-                        queueWaitMicroseconds: processQueueWaitMicroseconds,
-                        durationMicroseconds: durationMicroseconds,
-                        outputByteCount: outputByteCount,
-                        cancelled: wasCancelled
+                    VCSRuntimeHooks.current.recordGitCommand(
+                        commandFamily,
+                        admissionPriority,
+                        processQueueWaitMicroseconds,
+                        durationMicroseconds,
+                        outputByteCount,
+                        wasCancelled
                     )
                     #if DEBUG
-                        WorktreeStartupInstrumentation.recordBenchmarkGitCommand(
-                            tag: benchmarkMetricTag,
-                            family: commandFamily,
-                            priority: admissionPriority,
-                            queueWaitMicroseconds: processQueueWaitMicroseconds,
-                            durationMicroseconds: durationMicroseconds,
-                            outputByteCount: outputByteCount,
-                            cancelled: wasCancelled
+                        VCSRuntimeHooks.current.recordBenchmarkGitCommand(
+                            benchmarkMetricTag,
+                            commandFamily,
+                            admissionPriority,
+                            processQueueWaitMicroseconds,
+                            durationMicroseconds,
+                            outputByteCount,
+                            wasCancelled
                         )
                     #endif
                 }
@@ -745,7 +746,7 @@ extension GitService {
     final class HostGitAdmissionContext: @unchecked Sendable {
         private let lock = NSLock()
         private var deadline: GitProcessAdmissionDeadline?
-        init(deadline: GitProcessAdmissionDeadline?) {
+        package init(deadline: GitProcessAdmissionDeadline?) {
             self.deadline = deadline
         }
 
@@ -815,11 +816,11 @@ extension GitService {
         let hostLease = try await acquireHostGitPermit(priority: admissionPriority, deadline: hostAdmission?.takeDeadline())
         defer { hostLease.release() }
         #if DEBUG
-            let benchmarkMetricTag = WorktreeStartupInstrumentation.currentBenchmarkMetricTag
+            let benchmarkMetricTag = VCSRuntimeHooks.current.currentBenchmarkMetricTag()
         #endif
         let timeoutController = GitProcessActivityTimeoutController()
         let lifecycleController = GitProcessLifecycleController()
-        let commandRecorder = MCPToolWorkCountDiagnostics.gitCommandRecorder()
+        let commandRecorder = VCSRuntimeHooks.current.gitCommandRecorder()
         let processMetrics = GitProcessMetricsBox()
         let commandStartedAt = DispatchTime.now().uptimeNanoseconds
         let terminationGrace = processTerminationGrace
@@ -853,23 +854,23 @@ extension GitService {
                             : 0
                     )
                     let wasCancelled = lifecycleController.cancellationErrorIfRequested() != nil
-                    WorktreeStartupInstrumentation.recordGitCommand(
-                        family: commandFamily,
-                        priority: admissionPriority,
-                        queueWaitMicroseconds: processQueueWaitMicroseconds,
-                        durationMicroseconds: durationMicroseconds,
-                        outputByteCount: outputByteCount,
-                        cancelled: wasCancelled
+                    VCSRuntimeHooks.current.recordGitCommand(
+                        commandFamily,
+                        admissionPriority,
+                        processQueueWaitMicroseconds,
+                        durationMicroseconds,
+                        outputByteCount,
+                        wasCancelled
                     )
                     #if DEBUG
-                        WorktreeStartupInstrumentation.recordBenchmarkGitCommand(
-                            tag: benchmarkMetricTag,
-                            family: commandFamily,
-                            priority: admissionPriority,
-                            queueWaitMicroseconds: processQueueWaitMicroseconds,
-                            durationMicroseconds: durationMicroseconds,
-                            outputByteCount: outputByteCount,
-                            cancelled: wasCancelled
+                        VCSRuntimeHooks.current.recordBenchmarkGitCommand(
+                            benchmarkMetricTag,
+                            commandFamily,
+                            admissionPriority,
+                            processQueueWaitMicroseconds,
+                            durationMicroseconds,
+                            outputByteCount,
+                            wasCancelled
                         )
                     #endif
                 }

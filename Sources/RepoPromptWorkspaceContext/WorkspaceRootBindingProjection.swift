@@ -5,6 +5,9 @@ import RepoPromptFoundation
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceCore
+#if DEBUG
+    import CryptoKit
+#endif
 
 package enum FilePathDisplay: String, CaseIterable {
     case full = "Full"
@@ -70,6 +73,132 @@ package enum FilePathDisplay: String, CaseIterable {
         case notEvaluated
         case match
         case mismatch
+    }
+
+    package enum WorkspaceReceiptSourceLayoutState: String, Equatable {
+        case missing
+        case mainCheckout
+        case linkedWorktree
+    }
+
+    package enum WorkspaceReceiptDestinationEligibility: String, Equatable {
+        case eligible
+        case notAppManaged
+        case includeCopyDisabled
+    }
+
+    package enum WorkspaceReceiptParentLookupRoute: String, Equatable {
+        case notAttempted
+        case currentAlias
+        case recovered
+        case failed
+    }
+
+    package enum WorkspaceReceiptParentLookupFailure: String, Equatable {
+        case none
+        case currentLeaseUnavailable
+        case currentSnapshotUnavailable
+        case recoveryObservationUnavailable
+        case recoveryCollectionUnavailable
+        case externalAuthorityChanged
+        case recoveryObservationStale
+        case recoveryInstallFailed
+        case compatibleSnapshotMissing
+        case recoveryAdmissionFailed
+        case unexpected
+    }
+
+    package enum WorkspaceReceiptGateState: String, Equatable {
+        case notAttempted
+        case succeeded
+        case failed
+    }
+
+    package enum WorkspaceReceiptCreationOutcome: String, Equatable {
+        case receiptEmitted
+        case receiptAbsent
+        case failed
+        case cancelled
+    }
+
+    package enum WorkspaceReceiptDecisionDigestDomain: String {
+        case authorityKey = "authority-key"
+        case commonDirectory = "common-directory"
+        case repositoryID = "repository-id"
+        case repositoryNamespace = "repository-namespace"
+        case requestedPrefix = "requested-prefix"
+        case snapshot
+    }
+
+    package struct WorkspaceReceiptCreationDecision: Equatable {
+        package var sourceLayoutState: WorkspaceReceiptSourceLayoutState = .missing
+        package var destinationEligibility: WorkspaceReceiptDestinationEligibility = .notAppManaged
+        package var sourceAuthorityKeyDigest: String?
+        package var sourceCommonDirectoryDigest: String?
+        package var repositoryIDDigest: String?
+        package var repositoryNamespaceDigest: String?
+        package var requestedPrefixDigest: String?
+        package var currentLeasePresent: Bool?
+        package var currentLeaseCurrentAtSnapshotLookup: Bool?
+        package var currentSnapshotPresent: Bool?
+        package var currentSnapshotContentAddressValid: Bool?
+        package var currentSnapshotSHA256: String?
+        package var parentLookupRoute: WorkspaceReceiptParentLookupRoute = .notAttempted
+        package var parentLookupFailure: WorkspaceReceiptParentLookupFailure = .none
+        package var parentAuthorityKeyMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var parentPrefixMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var targetTreeResolution: WorkspaceReceiptGateState = .notAttempted
+        package var witnessRequested: Bool?
+        package var witnessStarted: Bool?
+        package var witnessFinished: Bool?
+        package var witnessStartEventID: UInt64?
+        package var witnessEndEventID: UInt64?
+        package var witnessStartEventIDValid: Bool?
+        package var witnessEndEventIDValid: Bool?
+        package var witnessStableRootAvailableBeforeMutation: Bool?
+        package var witnessDestinationAbsentBeforeMutation: Bool?
+        package var witnessDestinationStrictDescendant: Bool?
+        package var witnessStableRootUnchangedAfterInitialization: Bool?
+        package var witnessStreamCreationSucceeded: Bool?
+        package var witnessActivationFlushCompleted: Bool?
+        package var witnessActivationCallbackBarrierCompleted: Bool?
+        package var witnessEndingFlushCompleted: Bool?
+        package var witnessEndingCallbackBarrierCompleted: Bool?
+        package var witnessStartAcceptedCallbackWatermark: UInt64?
+        package var witnessEndAcceptedCallbackWatermark: UInt64?
+        package var witnessAcceptedCallbackCount: Int?
+        package var witnessAcceptedEventCount: Int?
+        package var witnessAcceptedDestinationEventCount: Int?
+        package var witnessAcceptedNonDestinationEventCount: Int?
+        package var witnessMustScanSubDirs: Bool?
+        package var witnessRootChanged: Bool?
+        package var witnessUserDropped: Bool?
+        package var witnessKernelDropped: Bool?
+        package var witnessEventIDsWrapped: Bool?
+        package var witnessEventIDRegressed: Bool?
+        package var witnessLifetimeExceeded: Bool?
+        package var witnessGap: Bool?
+        package var witnessDrop: Bool?
+        package var witnessOverflow: Bool?
+        package var witnessProvesInterval: Bool?
+        package var includeCopyRequested: Bool?
+        package var includeCopyResultPresent: Bool?
+        package var includeCopyComplete: Bool?
+        package var includeCopyHadFailures: Bool?
+        package var targetLayoutPresent: Bool?
+        package var targetLayoutLinked: Bool?
+        package var targetAuthorityCapture: WorkspaceReceiptGateState = .notAttempted
+        package var commonDirectoryMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var repositoryIDMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var repositoryNamespaceMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var targetPrefixMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var targetTreeAuthorityMatch: WorkspaceReceiptMatchState = .notEvaluated
+        package var receiptEmitted: Bool = false
+        package var receiptFallbackReason: WorkspaceRootSeedFallbackReason?
+        package var initializationFallbackReason: WorkspaceRootSeedFallbackReason?
+        package var outcome: WorkspaceReceiptCreationOutcome = .receiptAbsent
+
+        package init() {}
     }
 
     package enum WorkspaceReceiptFinalObservation: Equatable {
@@ -1255,6 +1384,7 @@ package enum WorkspaceStartupDiagnosticEvent {
     case seedProjectedPreparation(baseEntryCount: Int, overlayEntryCount: Int, tombstoneCount: Int)
     case seedFullCrawlFallback
     #if DEBUG
+        case receiptCreation(correlationID: UUID, decision: WorkspaceReceiptCreationDecision, terminal: Bool)
         case receiptProjection(correlationID: UUID, decision: WorkspaceReceiptProjectionDecision, terminal: Bool)
         case receiptConsumption(correlationID: UUID, decision: WorkspaceReceiptConsumptionDecision, terminal: Bool)
         case deltaCompatibility(
@@ -1275,6 +1405,7 @@ package enum WorkspaceStartupDiagnosticEvent {
         case benchmarkPassiveTree(tag: WorkspaceBenchmarkMetricTag?, durationMicroseconds: UInt64)
         case benchmarkFilesystemWork(tag: WorkspaceBenchmarkMetricTag?, durationMicroseconds: UInt64, itemCount: Int)
         case benchmarkCodemapWork(tag: WorkspaceBenchmarkMetricTag?, durations: CodeMapArtifactCoordinatorDurations?, buildPerformed: Bool, exactlyAttributed: Bool)
+        case benchmarkMutationWork(tag: WorkspaceBenchmarkMetricTag?, mutationDurationMicroseconds: UInt64, postMutationFinalizationMicroseconds: UInt64)
         case benchmarkMarkerPublication(tag: WorkspaceBenchmarkMetricTag?, rootID: UUID, rootLifetimeID: UUID, revision: UInt64, effectiveChangeCount: Int, source: WorkspaceBenchmarkMarkerPublicationSource)
     #endif
 }
@@ -1297,6 +1428,7 @@ package extension WorktreeStartupFeatureFlags {
 
 package enum WorkspaceContextStartupInstrumentation {
     #if DEBUG
+        typealias ReceiptCreationDecision = WorkspaceReceiptCreationDecision
         typealias ReceiptProjectionDecision = WorkspaceReceiptProjectionDecision
         typealias ReceiptConsumptionDecision = WorkspaceReceiptConsumptionDecision
         typealias BenchmarkMetricTag = WorkspaceBenchmarkMetricTag
@@ -1371,6 +1503,18 @@ package enum WorkspaceContextStartupInstrumentation {
             currentRecorder()?.currentBenchmarkMetricTag
         }
 
+        static func receiptDecisionDigest(
+            _ value: String,
+            domain: WorkspaceReceiptDecisionDigestDomain
+        ) -> String {
+            let material = "rpce-receipt-decision-v1\0\(domain.rawValue)\0\(value)"
+            return SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+
+        static func recordReceiptCreationDecision(correlationID: UUID, decision: ReceiptCreationDecision, terminal: Bool = false) {
+            emit(.receiptCreation(correlationID: correlationID, decision: decision, terminal: terminal))
+        }
+
         static func recordReceiptProjectionDecision(correlationID: UUID, decision: ReceiptProjectionDecision, terminal: Bool = false) {
             emit(.receiptProjection(correlationID: correlationID, decision: decision, terminal: terminal))
         }
@@ -1423,6 +1567,10 @@ package enum WorkspaceContextStartupInstrumentation {
 
         static func recordBenchmarkCodemapWork(tag: BenchmarkMetricTag?, durations: CodeMapArtifactCoordinatorDurations?, buildPerformed: Bool, exactlyAttributed: Bool) {
             emit(.benchmarkCodemapWork(tag: tag, durations: durations, buildPerformed: buildPerformed, exactlyAttributed: exactlyAttributed))
+        }
+
+        static func recordBenchmarkMutationWork(tag: BenchmarkMetricTag?, mutationDurationMicroseconds: UInt64, postMutationFinalizationMicroseconds: UInt64) {
+            emit(.benchmarkMutationWork(tag: tag, mutationDurationMicroseconds: mutationDurationMicroseconds, postMutationFinalizationMicroseconds: postMutationFinalizationMicroseconds))
         }
 
         static func recordBenchmarkMarkerPublication(tag: BenchmarkMetricTag?, rootID: UUID, rootLifetimeID: UUID, revision: UInt64, effectiveChangeCount: Int, source: WorkspaceBenchmarkMarkerPublicationSource) {

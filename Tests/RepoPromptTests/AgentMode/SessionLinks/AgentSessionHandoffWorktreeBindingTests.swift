@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest

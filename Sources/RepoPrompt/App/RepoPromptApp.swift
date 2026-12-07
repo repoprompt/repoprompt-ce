@@ -286,6 +286,7 @@ public enum RepoPromptApplication {
         SecureStorageIdentityMigrationBootstrap.prepareIfConfigured()
         GlobalSettingsStore.installProcessApplicationEventBridge()
         FileSystemAppIntegration.installHooks()
+        VCSAppIntegration.installHooks()
         bootstrapSpan.end()
         RepoPromptSwiftUIApp.main()
     }

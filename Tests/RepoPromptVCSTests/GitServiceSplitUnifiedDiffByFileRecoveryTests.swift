@@ -1,8 +1,8 @@
 import Foundation
-@testable import RepoPromptApp
 import RepoPromptFileSystem
 import RepoPromptShared
-import RepoPromptVCS
+import RepoPromptTestSupport
+@testable import RepoPromptVCS
 import XCTest
 
 // MARK: - Untracked file statistics

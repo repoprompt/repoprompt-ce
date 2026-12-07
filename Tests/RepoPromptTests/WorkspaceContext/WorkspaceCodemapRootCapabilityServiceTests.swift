@@ -3,6 +3,7 @@ import Foundation
 @testable import RepoPromptApp
 import RepoPromptPersistence
 import RepoPromptShared
+import RepoPromptTestSupport
 @testable import RepoPromptWorkspaceContext
 import XCTest
 

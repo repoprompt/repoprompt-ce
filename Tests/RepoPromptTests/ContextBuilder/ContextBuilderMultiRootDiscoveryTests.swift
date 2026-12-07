@@ -4,6 +4,8 @@ import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
+import RepoPromptTestSupport
+import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 import XCTest

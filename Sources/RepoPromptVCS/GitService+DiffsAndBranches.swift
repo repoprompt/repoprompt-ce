@@ -1,18 +1,8 @@
-import CryptoKit
-import Darwin
 import Foundation
-import OSLog
-import RepoPromptDomainRuntime
 import RepoPromptFileSystem
-import RepoPromptInstrumentation
-import RepoPromptPersistence
-import RepoPromptProcess
 import RepoPromptShared
-import RepoPromptVCS
-import RepoPromptWorkspaceContext
-import RepoPromptWorkspaceCore
 
-extension GitService {
+package extension GitService {
     func getUncommittedFiles(at repoURL: URL) async throws -> [VCSUncommittedFile] {
         try await requireCompleteWorkingTreeInspection(at: repoURL)
         let (stdout, stderr, exitCode) = try await runGit(
@@ -85,7 +75,7 @@ extension GitService {
         fingerprintData.append(0)
 
         // Include per-path size/mtime to invalidate cache when modified file content changes.
-        let paths = MCPToolWorkCountDiagnostics.measureGitParse {
+        let paths = VCSRuntimeHooks.measureGitParse {
             GitOutputParsers.changedPathsFromPorcelainZ(statusData)
         }
         let fm = FileManager.default
@@ -102,7 +92,7 @@ extension GitService {
             }
             fingerprintData.append(0)
         }
-        let statusHash = MCPToolWorkCountDiagnostics.measureGitParse {
+        let statusHash = VCSRuntimeHooks.measureGitParse {
             sha256Hex(fingerprintData)
         }
         return GitDiffFingerprint(
@@ -615,7 +605,7 @@ extension GitService {
 
             try await requireBranchNotCheckedOutInAnotherWorktree(request.branchName, at: repoURL)
 
-            return try await withWorkspaceAuthorityMutation(at: repoURL, kind: .branchSwitch) {
+            return try await withMutationLifecycle(at: repoURL, kind: .branchSwitch) {
                 let switchResult = try await self.runGit(["switch", "--no-guess", request.branchName], at: repoURL)
                 if switchResult.2 != 0 {
                     if GitBranchSwitchValidation.shouldFallbackFromGitSwitchError(switchResult.1) {
@@ -718,7 +708,7 @@ extension GitService {
     /// Fetch updates from all remotes
     /// Updates local tracking refs (e.g., origin/main) to match remote state
     func fetch(at repoURL: URL) async throws {
-        try await withWorkspaceAuthorityMutation(at: repoURL, kind: .fetch) {
+        try await withMutationLifecycle(at: repoURL, kind: .fetch) {
             let (_, stderr, exitCode) = try await runGit(
                 ["fetch", "--all", "--prune"],
                 at: repoURL
@@ -838,7 +828,7 @@ extension GitService {
         }
 
         // Parse outputs ----------------------------------------------------------
-        let (statsMap, statusMap) = try MCPToolWorkCountDiagnostics.measureGitParse {
+        let (statsMap, statusMap) = try VCSRuntimeHooks.measureGitParse {
             try (
                 GitOutputParsers.parseNumstatOutput(numOut),
                 GitOutputParsers.parseNameStatusOutput(nameOut)
@@ -957,7 +947,7 @@ extension GitService {
         async let nameOutTask = getDiffNameStatus(compare: compare, detectRenames: detectRenames, paths: paths, at: repoURL)
         async let untrackedFilesTask = includeUntracked ? getUntrackedPaths(paths: paths, at: repoURL) : []
         let (numOut, nameOut, untrackedFiles) = try await (numOutTask, nameOutTask, untrackedFilesTask)
-        let (statsMap, statusMap) = try MCPToolWorkCountDiagnostics.measureGitParse {
+        let (statsMap, statusMap) = try VCSRuntimeHooks.measureGitParse {
             try (
                 GitOutputParsers.parseNumstatOutput(numOut),
                 GitOutputParsers.parseNameStatusOutput(nameOut)
@@ -1086,7 +1076,7 @@ extension GitService {
         guard exitCode == 0 else {
             throw GitError(message: "git status --porcelain=v2 failed: \(stderr)")
         }
-        let parsed = try MCPToolWorkCountDiagnostics.measureGitParse {
+        let parsed = try VCSRuntimeHooks.measureGitParse {
             try GitStatusPorcelainV2Parser.parse(stdout)
         }
         return VCSRepositoryStatus(

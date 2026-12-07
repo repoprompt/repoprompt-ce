@@ -337,53 +337,19 @@ extension WorktreeStartupContext {
 
 enum WorktreeStartupInstrumentation {
     #if DEBUG
-        enum ReceiptSourceLayoutState: String, Equatable {
-            case missing
-            case mainCheckout
-            case linkedWorktree
-        }
+        typealias ReceiptSourceLayoutState = WorkspaceReceiptSourceLayoutState
 
-        enum ReceiptDestinationEligibility: String, Equatable {
-            case eligible
-            case notAppManaged
-            case includeCopyDisabled
-        }
+        typealias ReceiptDestinationEligibility = WorkspaceReceiptDestinationEligibility
 
-        enum ReceiptParentLookupRoute: String, Equatable {
-            case notAttempted
-            case currentAlias
-            case recovered
-            case failed
-        }
+        typealias ReceiptParentLookupRoute = WorkspaceReceiptParentLookupRoute
 
-        enum ReceiptParentLookupFailure: String, Equatable {
-            case none
-            case currentLeaseUnavailable
-            case currentSnapshotUnavailable
-            case recoveryObservationUnavailable
-            case recoveryCollectionUnavailable
-            case externalAuthorityChanged
-            case recoveryObservationStale
-            case recoveryInstallFailed
-            case compatibleSnapshotMissing
-            case recoveryAdmissionFailed
-            case unexpected
-        }
+        typealias ReceiptParentLookupFailure = WorkspaceReceiptParentLookupFailure
 
-        enum ReceiptGateState: String, Equatable {
-            case notAttempted
-            case succeeded
-            case failed
-        }
+        typealias ReceiptGateState = WorkspaceReceiptGateState
 
         typealias ReceiptMatchState = WorkspaceReceiptMatchState
 
-        enum ReceiptCreationOutcome: String, Equatable {
-            case receiptEmitted
-            case receiptAbsent
-            case failed
-            case cancelled
-        }
+        typealias ReceiptCreationOutcome = WorkspaceReceiptCreationOutcome
 
         typealias ReceiptFinalObservation = WorkspaceReceiptFinalObservation
 
@@ -394,85 +360,9 @@ enum WorktreeStartupInstrumentation {
             case consumption
         }
 
-        enum ReceiptDecisionDigestDomain: String {
-            case authorityKey = "authority-key"
-            case commonDirectory = "common-directory"
-            case repositoryID = "repository-id"
-            case repositoryNamespace = "repository-namespace"
-            case requestedPrefix = "requested-prefix"
-            case snapshot
-        }
+        typealias ReceiptDecisionDigestDomain = WorkspaceReceiptDecisionDigestDomain
 
-        struct ReceiptCreationDecision: Equatable {
-            var sourceLayoutState: ReceiptSourceLayoutState = .missing
-            var destinationEligibility: ReceiptDestinationEligibility = .notAppManaged
-            var sourceAuthorityKeyDigest: String?
-            var sourceCommonDirectoryDigest: String?
-            var repositoryIDDigest: String?
-            var repositoryNamespaceDigest: String?
-            var requestedPrefixDigest: String?
-            var currentLeasePresent: Bool?
-            var currentLeaseCurrentAtSnapshotLookup: Bool?
-            var currentSnapshotPresent: Bool?
-            var currentSnapshotContentAddressValid: Bool?
-            var currentSnapshotSHA256: String?
-            var parentLookupRoute: ReceiptParentLookupRoute = .notAttempted
-            var parentLookupFailure: ReceiptParentLookupFailure = .none
-            var parentAuthorityKeyMatch: ReceiptMatchState = .notEvaluated
-            var parentPrefixMatch: ReceiptMatchState = .notEvaluated
-            var targetTreeResolution: ReceiptGateState = .notAttempted
-            var witnessRequested: Bool?
-            var witnessStarted: Bool?
-            var witnessFinished: Bool?
-            var witnessStartEventID: UInt64?
-            var witnessEndEventID: UInt64?
-            var witnessStartEventIDValid: Bool?
-            var witnessEndEventIDValid: Bool?
-            var witnessStableRootAvailableBeforeMutation: Bool?
-            var witnessDestinationAbsentBeforeMutation: Bool?
-            var witnessDestinationStrictDescendant: Bool?
-            var witnessStableRootUnchangedAfterInitialization: Bool?
-            var witnessStreamCreationSucceeded: Bool?
-            var witnessActivationFlushCompleted: Bool?
-            var witnessActivationCallbackBarrierCompleted: Bool?
-            var witnessEndingFlushCompleted: Bool?
-            var witnessEndingCallbackBarrierCompleted: Bool?
-            var witnessStartAcceptedCallbackWatermark: UInt64?
-            var witnessEndAcceptedCallbackWatermark: UInt64?
-            var witnessAcceptedCallbackCount: Int?
-            var witnessAcceptedEventCount: Int?
-            var witnessAcceptedDestinationEventCount: Int?
-            var witnessAcceptedNonDestinationEventCount: Int?
-            var witnessMustScanSubDirs: Bool?
-            var witnessRootChanged: Bool?
-            var witnessUserDropped: Bool?
-            var witnessKernelDropped: Bool?
-            var witnessEventIDsWrapped: Bool?
-            var witnessEventIDRegressed: Bool?
-            var witnessLifetimeExceeded: Bool?
-            var witnessGap: Bool?
-            var witnessDrop: Bool?
-            var witnessOverflow: Bool?
-            var witnessProvesInterval: Bool?
-            var includeCopyRequested: Bool?
-            var includeCopyResultPresent: Bool?
-            var includeCopyComplete: Bool?
-            var includeCopyHadFailures: Bool?
-            var targetLayoutPresent: Bool?
-            var targetLayoutLinked: Bool?
-            var targetAuthorityCapture: ReceiptGateState = .notAttempted
-            var commonDirectoryMatch: ReceiptMatchState = .notEvaluated
-            var repositoryIDMatch: ReceiptMatchState = .notEvaluated
-            var repositoryNamespaceMatch: ReceiptMatchState = .notEvaluated
-            var targetPrefixMatch: ReceiptMatchState = .notEvaluated
-            var targetTreeAuthorityMatch: ReceiptMatchState = .notEvaluated
-            var receiptEmitted: Bool = false
-            var receiptFallbackReason: WorkspaceRootSeedFallbackReason?
-            var initializationFallbackReason: WorkspaceRootSeedFallbackReason?
-            var outcome: ReceiptCreationOutcome = .receiptAbsent
-
-            init() {}
-        }
+        typealias ReceiptCreationDecision = WorkspaceReceiptCreationDecision
 
         struct ReceiptCoordinatorDecision: Equatable {
             var createResultReceiptCount = 0
@@ -1415,6 +1305,12 @@ struct AppWorkspaceStartupEventRecorder: WorkspaceStartupEventRecording {
         case .seedFullCrawlFallback:
             WorktreeStartupInstrumentation.recordSeedFullCrawlFallback()
         #if DEBUG
+            case let .receiptCreation(correlationID, decision, terminal):
+                WorktreeStartupInstrumentation.recordReceiptCreationDecision(
+                    correlationID: correlationID,
+                    decision: decision,
+                    terminal: terminal
+                )
             case let .receiptProjection(correlationID, decision, terminal):
                 WorktreeStartupInstrumentation.recordReceiptProjectionDecision(
                     correlationID: correlationID,
@@ -1463,6 +1359,12 @@ struct AppWorkspaceStartupEventRecorder: WorkspaceStartupEventRecording {
                     durations: durations,
                     buildPerformed: buildPerformed,
                     exactlyAttributed: exactlyAttributed
+                )
+            case let .benchmarkMutationWork(tag, mutationDurationMicroseconds, postMutationFinalizationMicroseconds):
+                WorktreeStartupInstrumentation.recordBenchmarkMutationWork(
+                    tag: tag,
+                    mutationDurationMicroseconds: mutationDurationMicroseconds,
+                    postMutationFinalizationMicroseconds: postMutationFinalizationMicroseconds
                 )
             case let .benchmarkMarkerPublication(tag, rootID, rootLifetimeID, revision, effectiveChangeCount, source):
                 WorktreeStartupInstrumentation.recordBenchmarkMarkerPublication(

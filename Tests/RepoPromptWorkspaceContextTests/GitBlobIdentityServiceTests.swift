@@ -1,6 +1,6 @@
 import Darwin
 import Foundation
-@testable import RepoPromptApp
+import RepoPromptTestSupport
 import RepoPromptVCS
 @testable import RepoPromptWorkspaceContext
 import XCTest
@@ -43,7 +43,7 @@ final class GitBlobIdentityServiceTests: XCTestCase {
         try fixture.stage("Sources/Feature.swift", at: pointerWorktree)
         try fixture.commit("Pointer repository", at: pointerWorktree)
 
-        let service = GitBlobIdentityService()
+        let service = GitBlobIdentityService(gitService: GitService())
         for root in [nested, pointerWorktree] {
             let batch = await service.classify(
                 workspaceRoot: root,

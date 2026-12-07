@@ -1,5 +1,4 @@
 import Foundation
-import RepoPromptVCS
 import RepoPromptWorkspaceCore
 
 extension VCSService: GitRepositoryQuerying, VCSBackendResolving {
@@ -13,20 +12,20 @@ extension VCSService: GitRepositoryQuerying, VCSBackendResolving {
     }
 }
 
-extension GitRepoTargetResolver.Dependencies {
+package extension GitRepoTargetResolver.Dependencies {
     static let live = Self(
         resolveRepo: { await VCSService.shared.resolveRepository(from: $0) },
         listWorktrees: { try await VCSService.shared.listWorktrees(in: $0) }
     )
 }
 
-extension GitRepoTargetResolver {
+package extension GitRepoTargetResolver {
     init() {
         self.init(dependencies: .live)
     }
 }
 
-extension GitDiffEngine {
+package extension GitDiffEngine {
     static let shared = GitDiffEngine()
 
     init(
@@ -44,7 +43,7 @@ extension GitDiffEngine {
     }
 }
 
-extension GitDiffSnapshotPublisher {
+package extension GitDiffSnapshotPublisher {
     static let shared = GitDiffSnapshotPublisher()
 
     init(
@@ -56,14 +55,14 @@ extension GitDiffSnapshotPublisher {
     }
 }
 
-extension GitWorktreeMergePreviewPublisher {
+package extension GitWorktreeMergePreviewPublisher {
     static let shared = GitWorktreeMergePreviewPublisher(snapshotPublisher: .shared)
 }
 
 /// The app translates its existing workspace-root projection at the module boundary.
 /// Repository/worktree authorization remains implemented once, in RepoPromptVCS. A nil default
 /// selects the optional-default entry points, which throw `DefaultRepositoryRequired` for relative selectors.
-extension GitRepoTargetResolver {
+package extension GitRepoTargetResolver {
     func resolveRepoRoots(
         explicitRootTokens: [String]?,
         allRepos: [GitRepoDescriptor],

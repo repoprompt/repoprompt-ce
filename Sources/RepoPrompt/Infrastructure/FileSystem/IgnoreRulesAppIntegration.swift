@@ -157,8 +157,6 @@ extension IgnoreRulePolicy {
     }
 }
 
-extension GitRepositoryRelativeRootPrefix: IgnoreRepositoryRootPrefix {}
-
 extension IgnoreRulesManager {
     static let shared = FileSystemAppIntegration.makeIgnoreRulesManager()
 }

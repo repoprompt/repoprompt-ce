@@ -44,7 +44,7 @@ final class TaskLocalPayloadLayoutGuardTests: XCTestCase {
             "final class",
         "Sources/RepoPromptWorkspaceContext/Search/WorkspaceFileSearchDebugTiming.swift#coldStartCollector":
             "final class",
-        "Sources/RepoPrompt/Infrastructure/VCS/GitService.swift#currentReceiptParentLookupTrace": "final class",
+        "Sources/RepoPromptWorkspaceContext/Git/GitService+WorktreeReceipts.swift#currentReceiptParentLookupTrace": "final class",
         "Sources/RepoPromptInstrumentation/MCPToolExecutionPhaseInstrumentation.swift#recorder": "existential container",
         "Sources/RepoPromptFileSystem/FileSystemRuntimeHooks.swift#currentContext":
             "struct of closures and an existential only; no Foundation or resilient fields",
