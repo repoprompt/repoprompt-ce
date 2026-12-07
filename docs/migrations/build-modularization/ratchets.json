@@ -1,5 +1,5 @@
 {
-  "description": "Codex required discovery merge-forward after oversight revert: measured upstream/main bdfa1b3910fe4aef7722ed787d52efad3552ae96 app baseline 604207 plus exact net PR app-source delta 122 = 604329, with zero app-line headroom. Required discovery, cold compaction ownership and renewed replacement admission are unchanged. All other upstream numeric metrics and enforcement remain unchanged. Agent Re-prompt adds the seven explicitly planned app-boundary test suites; only the testable-import ceiling increases by seven (333 to 340), with no source-size ratchet relaxation.",
+  "description": "Phase 4 build-modularization baselines after #2021-#2025. Records 505,147 App Swift lines with the existing 2,000-line advisory allowance. The shared Swift import scanner counts 351 App test files, including 73 missed by the previous matcher on this tree. The testable import ceiling is set to that measured count.",
   "ratcheted": [
     "app_files_over_5000_lines",
     "app_files_over_2000_lines",
@@ -18,21 +18,21 @@
     "tests_sleep_calls"
   ],
   "metrics": {
-    "app_components": 69,
+    "app_components": 53,
     "app_files_over_2000_lines": 0,
     "app_files_over_5000_lines": 0,
-    "app_largest_cycle_components": 56,
-    "app_share_permille": 868,
+    "app_largest_cycle_components": 51,
+    "app_share_permille": 542,
     "app_shared_accessor_uses": 1218,
-    "app_static_shared_declarations": 84,
+    "app_static_shared_declarations": 71,
     "app_target_swift_files": 1126,
-    "app_target_swift_lines": 567127,
+    "app_target_swift_lines": 505147,
     "app_userdefaults_standard_uses": 234,
-    "app_wrong_way_file_edges": 739,
+    "app_wrong_way_file_edges": 664,
     "first_party_swift_lines": 747202,
-    "tests_app_target_swift_files": 382,
-    "tests_app_target_swift_lines": 347831,
+    "tests_app_target_swift_files": 364,
+    "tests_app_target_swift_lines": 338026,
     "tests_sleep_calls": 59,
-    "tests_testable_import_app_files": 323
+    "tests_testable_import_app_files": 351
   }
 }

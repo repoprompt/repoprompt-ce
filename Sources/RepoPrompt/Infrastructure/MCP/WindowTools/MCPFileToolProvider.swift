@@ -3,6 +3,7 @@ import MCP
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
 import RepoPromptInstrumentation
+import RepoPromptMCPToolOutput
 import RepoPromptRegexCore
 import RepoPromptShared
 import RepoPromptWorkspaceContext

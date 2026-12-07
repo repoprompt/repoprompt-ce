@@ -30,6 +30,8 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from swift_imports import SwiftImportScanError, imported_modules
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_ROOT = SCRIPT_DIR.parent
 DEFAULT_BASELINE = Path("docs/migrations/build-modularization/ratchets.json")
@@ -83,7 +85,6 @@ _IDENTIFIER = re.compile(r"\b[A-Za-z_]\w{3,}\b")
 _STATIC_SHARED = re.compile(r"\bstatic\s+(?:let|var)\s+shared\b")
 _SHARED_USE = re.compile(r"\b[A-Z]\w+\.shared\b")
 _USER_DEFAULTS = re.compile(r"\bUserDefaults\.standard\b")
-_TESTABLE_APP = re.compile(r"^@testable\s+import\s+RepoPromptApp\b", re.M)
 _SLEEP = re.compile(r"\bTask\.sleep\b|\busleep\(|\bThread\.sleep\b|(?<![\w.])sleep\(")
 
 # Triage layering (lower rank = more foundational). Mirrors Appendix A of the plan;
@@ -299,6 +300,14 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
     def total(pattern: re.Pattern, texts: Iterable[str]) -> int:
         return sum(len(pattern.findall(text)) for text in texts)
 
+    testable_app_import_files = 0
+    for relative, text in tests.raw.items():
+        try:
+            if "RepoPromptApp" in imported_modules(text, attribute="testable"):
+                testable_app_import_files += 1
+        except SwiftImportScanError as error:
+            raise SwiftImportScanError(f"{tests.base / relative}: {error}") from error
+
     metrics: Dict[str, int] = {
         "app_target_swift_files": len(app_lines),
         "app_target_swift_lines": app_total,
@@ -311,7 +320,7 @@ def collect(root: Path) -> Tuple[Dict[str, int], Dict[str, object]]:
         "app_userdefaults_standard_uses": total(_USER_DEFAULTS, app.stripped.values()),
         "tests_app_target_swift_files": len(tests_lines),
         "tests_app_target_swift_lines": sum(tests_lines.values()),
-        "tests_testable_import_app_files": sum(1 for text in tests.raw.values() if _TESTABLE_APP.search(text)),
+        "tests_testable_import_app_files": testable_app_import_files,
         "tests_sleep_calls": total(_SLEEP, tests.stripped.values()),
     }
     graph, details = graph_metrics(app)

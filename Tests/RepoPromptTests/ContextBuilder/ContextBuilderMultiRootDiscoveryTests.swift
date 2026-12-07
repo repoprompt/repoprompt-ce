@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAIContracts
 @testable import RepoPromptApp
+import RepoPromptMCPToolOutput
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
 import RepoPromptTestSupport

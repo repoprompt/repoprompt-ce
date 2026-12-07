@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptMCPToolOutput
 import RepoPromptSettingsCore
 import RepoPromptWorkspaceContext
 
