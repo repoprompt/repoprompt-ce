@@ -1045,16 +1045,6 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         }
     }
 
-    /// Process-level hook installed by app composition to recompute Claude estimated context windows
-    /// on provider/model identity changes without coupling `AgentTabSession` to app catalogs.
-    static var reconcileContextWindowAfterIdentityChangeHook: (@MainActor (AgentTabSession) -> Void)?
-
-    /// The effective window belongs to a provider and model, so a switch recomputes it at once
-    /// rather than leaving the previous identity's window in place until the next usage event.
-    private func reconcileContextWindowAfterIdentityChange() {
-        Self.reconcileContextWindowAfterIdentityChangeHook?(self)
-    }
-
     var selectedReasoningEffortRaw: String?
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
     var selectedClaudeEffortRaw: String?
