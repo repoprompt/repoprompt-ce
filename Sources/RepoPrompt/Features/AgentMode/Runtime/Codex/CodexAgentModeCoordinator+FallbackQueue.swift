@@ -108,12 +108,24 @@ extension CodexAgentModeCoordinator {
         }
     }
 
+    private static let maxCodexFallbackIdlePumpAttempts = 60
+    private static let maxCodexFallbackSuccessorRetryAttempts = 30
+
     private func pumpCodexFallbackIfAuthoritativelyIdle(
         session: AgentTabSession,
         queueID: UUID
     ) async {
         var retryDelayNanos: UInt64 = 100_000_000
+        var attempts = 0
         while !Task.isCancelled {
+            guard attempts < Self.maxCodexFallbackIdlePumpAttempts else {
+                abandonCodexFallbackQueue(
+                    session: session,
+                    reason: "Codex queued follow-up timed out waiting for the thread to become idle."
+                )
+                return
+            }
+            attempts += 1
             guard session.codexFallbackDispatchInFlight == nil,
                   // An accepted owner turn owns the queue until its lifecycle resolves, and
                   // resolving it releases or abandons these entries through the lifecycle
@@ -464,7 +476,8 @@ extension CodexAgentModeCoordinator {
     private func failCodexFallbackDispatch(
         session: AgentTabSession,
         entry: AgentTabSession.CodexFallbackQueueEntry,
-        message: String?
+        message: String?,
+        removeOptimisticUserItem: Bool = true
     ) async {
         if session.codexFallbackQueue.first?.id == entry.id {
             session.codexFallbackQueue.removeFirst()
@@ -474,11 +487,31 @@ extension CodexAgentModeCoordinator {
         }
         session.mcpFollowUpRunPending = false
         session.codexPendingTurnKind = nil
+        if removeOptimisticUserItem,
+           let optimisticUserItemID = entry.optimisticUserItemID,
+           let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
+        {
+            _ = session.removeItem(at: index)
+        }
         attachmentRuntime?.finalizeAttachmentsForTurn(
             for: session,
             reservationID: entry.attachmentReservationID,
             disposition: .restoreToPending
         )
+        let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
+        session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
+            !pendingTaggedIDs.contains($0.id)
+        })
+        if case .manual = entry.origin,
+           !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            draftRecovery?.restoreDraftText(
+                session,
+                entry.draftText,
+                message ?? "Codex queued follow-up could not start.",
+                .prependAlways
+            )
+        }
         if let message {
             session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
         }
@@ -518,6 +551,8 @@ extension CodexAgentModeCoordinator {
         session.codexFallbackPumpTask = nil
         session.codexFallbackSuccessorRetryTask?.cancel()
         session.codexFallbackSuccessorRetryTask = nil
+        session.codexFallbackSuccessorDispatchTask?.cancel()
+        session.codexFallbackSuccessorDispatchTask = nil
         session.mcpFollowUpRunPending = false
         session.codexFallbackHookGateOwnerBlocker = nil
         // Capture the original producer before teardown; settlement may admit a successor.
@@ -933,7 +968,16 @@ extension CodexAgentModeCoordinator {
                     mcpRuntime?.handleObservedMCPStateChange(for: session)
                     return false
                 }
-                Task { @MainActor [weak self, weak session, claimedHead] in
+                session.codexFallbackSuccessorDispatchTask?.cancel()
+                session.codexFallbackSuccessorDispatchTask = Task { @MainActor [weak self, weak session, claimedHead] in
+                    defer {
+                        if let session,
+                           session.codexFallbackDispatchInFlight == nil
+                           || session.codexFallbackDispatchInFlight?.id == claimedHead.id
+                        {
+                            session.codexFallbackSuccessorDispatchTask = nil
+                        }
+                    }
                     guard let self, let session else { return }
                     await dispatchClaimedCodexFallback(claimedHead, session: session)
                 }
@@ -971,6 +1015,7 @@ extension CodexAgentModeCoordinator {
         session.codexFallbackSuccessorRetryTask = Task { @MainActor [weak self, weak session] in
             defer { session?.codexFallbackSuccessorRetryTask = nil }
             var retryDelayNanos: UInt64 = 10_000_000
+            var attempts = 0
             while !Task.isCancelled {
                 guard let self, let session,
                       let head = session.codexFallbackQueue.first,
@@ -978,6 +1023,14 @@ extension CodexAgentModeCoordinator {
                       case .eligibleForSuccessor = head.state,
                       let terminalCommitBarrier
                 else { return }
+                guard attempts < Self.maxCodexFallbackSuccessorRetryAttempts else {
+                    abandonCodexFallbackQueue(
+                        session: session,
+                        reason: "Codex queued follow-up timed out waiting for terminal commit."
+                    )
+                    return
+                }
+                attempts += 1
                 _ = await terminalCommitBarrier.commit(request)
                 guard session.codexFallbackQueue.first?.id == providerSuccessor.id,
                       session.codexFallbackQueue.first?.state == head.state
