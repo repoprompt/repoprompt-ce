@@ -1,5 +1,5 @@
 {
-  "description": "Phase 4 build-modularization ratchet baselines updated after #2021-#2025. Tightens all improved ratcheted and tracked metrics with zero app-line headroom while preserving untouched tracked baselines. Rebaselines tests_testable_import_app_files from 323 to 351 (true count) after fixing _TESTABLE_APP in Scripts/modularization_metrics.py to include @_spi(...) and indented @testable import RepoPromptApp files (73 previously uncounted files; net reduction from ~370+ pre-Phase-4).",
+  "description": "Phase 4 build-modularization baselines after #2021-#2025. Records 505,147 App Swift lines with the existing 2,000-line advisory allowance. The shared Swift import scanner counts 351 App test files, including 73 missed by the previous matcher on this tree. The testable import ceiling is set to that measured count.",
   "ratcheted": [
     "app_files_over_5000_lines",
     "app_files_over_2000_lines",

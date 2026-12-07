@@ -87,33 +87,33 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(metrics["app_largest_cycle_components"], 2)
         self.assertEqual(details["top_wrong_way_targets"][0]["file"], "App/FontPresetValue.swift")
 
-    def test_testable_import_counts_attributed_and_indented_imports(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            make_fixture(root)
-            write(
-                root,
-                "Tests/RepoPromptTests/SpiTests.swift",
-                "@_spi(TestSupport) @testable import RepoPromptApp\n",
-            )
-            write(
-                root,
-                "Tests/RepoPromptTests/ConditionalTests.swift",
-                "#if DEBUG\n    @testable import RepoPromptApp\n#endif\n",
-            )
-            write(
-                root,
-                "Tests/RepoPromptTests/ConditionalSpiTests.swift",
-                "#if DEBUG\n    @_spi(TestSupport) @testable import RepoPromptApp\n#endif\n",
-            )
-            write(
-                root,
-                "Tests/RepoPromptTests/CommentedOnlyTests.swift",
-                "// @testable import RepoPromptApp\nlet fixture = \"@testable import RepoPromptApp\"\n",
-            )
-            metrics, _ = mm.collect(root)
-        # ChatTests (bare) + SpiTests + ConditionalTests + ConditionalSpiTests; CommentedOnlyTests excluded.
-        self.assertEqual(metrics["tests_testable_import_app_files"], 4)
+    def test_testable_app_import_counts_swift_imports(self) -> None:
+        cases = (
+            ("leading SPI", "@_spi(TestSupport) @testable import RepoPromptApp\n", 1),
+            ("trailing SPI", "@testable @_spi(TestSupport) import RepoPromptApp\n", 1),
+            ("conditional", "#if DEBUG\n    @testable import RepoPromptApp\n#endif\n", 1),
+            ("scoped with a comment", "@testable /* comment */ import struct RepoPromptApp.Model\n", 1),
+            (
+                "comment delimiters inside strings",
+                'let opening = "/*"\n@testable import RepoPromptApp\nlet closing = "*/"\n',
+                1,
+            ),
+            (
+                "quoted strings within interpolation",
+                'let delimiters = "\\("/*") \\("*/")"\n@testable import RepoPromptApp\n',
+                1,
+            ),
+            ("multiple imports in one file", "@testable import RepoPromptApp\n@testable import RepoPromptApp\n", 1),
+            ("regular import", "import RepoPromptApp\n", 0),
+            ("nested comment", "/*\n/* nested */\n@testable import RepoPromptApp\n*/\n", 0),
+            ("raw multiline string", 'let fixture = #"""\n@testable import RepoPromptApp\n"""#\n', 0),
+        )
+        for name, code, expected in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                write(root, "Tests/RepoPromptTests/FixtureTests.swift", code)
+                metrics, _ = mm.collect(root)
+                self.assertEqual(metrics["tests_testable_import_app_files"], expected)
 
 
 class RatchetCommandTests(unittest.TestCase):

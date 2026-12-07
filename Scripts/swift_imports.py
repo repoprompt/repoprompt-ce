@@ -10,15 +10,17 @@ from pathlib import Path
 
 # Mask non-code text before matching; whitespace from comments is legal between
 # an import attribute/access modifier and `import` (including across lines).
+_IMPORT_ATTRIBUTE = re.compile(r'@([A-Za-z_]\w*)(?:\([^)]*\))?')
 IMPORT = re.compile(
-    r'(?:^|;)[ \t]*(?:(?:@[A-Za-z_]\w*(?:\([^)]*\))?|'
-    r'(?:public|internal|private|fileprivate|package))\s+)*'
+    rf'(?:^|;)[ \t]*(?P<modifiers>(?:(?:{_IMPORT_ATTRIBUTE.pattern}|'
+    r'(?:public|internal|private|fileprivate|package))\s+)*)'
     r'import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?'
-    r'(?:`([A-Za-z_]\w*)`|([A-Za-z_]\w*)\b)',
+    r'(?:`(?P<quoted_module>[A-Za-z_]\w*)`|(?P<module>[A-Za-z_]\w*)\b)',
     re.M,
 )
 UI_MODULES = frozenset({'AppKit', 'SwiftUI'})
 SPECIAL = re.compile(r'[/#"]')
+INTERPOLATION_SPECIAL = re.compile(r'[/#"()]')
 
 
 class SwiftImportScanError(ValueError):
@@ -41,36 +43,46 @@ def mask_non_code(source: str) -> str:
 
     def quoted_end(start: int, quote_at: int, hashes: int, opener: str) -> int:
         terminator = opener + '#' * hashes
+        escape = '\\' + '#' * hashes
         position = quote_at + len(opener)
         while position < length:
-            # A matching escape can contain a quote that is not a terminator.
-            escape = '\\' + '#' * hashes
             if source.startswith(escape, position):
                 position += len(escape)
-                if position < length:
+                if opener != '/' and source.startswith('(', position):
+                    position = interpolation_end(position)
+                elif position < length:
                     position += 1
                 continue
             if source.startswith(terminator, position):
-                end = position + len(terminator)
-                blank(start, end)
-                return end
+                return position + len(terminator)
             position += 1
         raise SwiftImportScanError(f'unterminated string or raw regex at offset {start}')
 
-    position = 0
-    while match := SPECIAL.search(source, position):
-        position = match.start()
-        if source.startswith('//', position):
-            end = source.find('\n', position)
-            if end < 0:
-                end = length
-            blank(position, end)
-            position = end
-            continue
-        if source.startswith('/*', position):
-            start = position
+    def interpolation_end(start: int) -> int:
+        depth = 1
+        position = start + 1
+        while match := INTERPOLATION_SPECIAL.search(source, position):
+            position = match.start()
+            end = non_code_end(position)
+            if end is not None:
+                position = end
+                continue
+            if source[position] == '(':
+                depth += 1
+            elif source[position] == ')':
+                depth -= 1
+                if depth == 0:
+                    return position + 1
+            position += 1
+        raise SwiftImportScanError(f'unterminated string interpolation at offset {start}')
+
+    def non_code_end(start: int) -> int | None:
+        if source.startswith('//', start):
+            end = source.find('\n', start)
+            return length if end < 0 else end
+        if source.startswith('/*', start):
             depth = 1
-            position += 2
+            position = start + 2
             while position < length and depth:
                 if source.startswith('/*', position):
                     depth += 1
@@ -82,21 +94,27 @@ def mask_non_code(source: str) -> str:
                     position += 1
             if depth:
                 raise SwiftImportScanError(f'unterminated block comment at offset {start}')
-            blank(start, position)
-            continue
+            return position
         hashes = 0
-        if source[position] == '#':
-            while position + hashes < length and source[position + hashes] == '#':
-                hashes += 1
-        quote_at = position + hashes
+        while start + hashes < length and source[start + hashes] == '#':
+            hashes += 1
+        quote_at = start + hashes
         if quote_at < length and source[quote_at] == '"':
             opener = '"""' if source.startswith('"""', quote_at) else '"'
-            position = quoted_end(position, quote_at, hashes, opener)
-            continue
+            return quoted_end(start, quote_at, hashes, opener)
         if hashes and quote_at < length and source[quote_at] == '/':
-            position = quoted_end(position, quote_at, hashes, '/')
-            continue
-        position += 1
+            return quoted_end(start, quote_at, hashes, '/')
+        return None
+
+    position = 0
+    while match := SPECIAL.search(source, position):
+        start = match.start()
+        end = non_code_end(start)
+        if end is None:
+            position = start + 1
+        else:
+            blank(start, end)
+            position = end
     return ''.join(masked)
 
 
@@ -105,16 +123,21 @@ def strip_bom(source: str) -> str:
     return source[1:] if source.startswith('\ufeff') else source
 
 
-def scan_imports(source: str) -> list[tuple[int, str]]:
+def scan_imports(source: str, *, attribute: str | None = None) -> list[tuple[int, str]]:
     source = strip_bom(source)
     masked = mask_non_code(source)
-    return [(source.count('\n', 0, match.start(1) if match.group(1) else match.start(2)) + 1,
-             match.group(1) or match.group(2))
-            for match in IMPORT.finditer(masked)]
+    imports = []
+    for match in IMPORT.finditer(masked):
+        if attribute is not None and attribute not in _IMPORT_ATTRIBUTE.findall(match['modifiers']):
+            continue
+        module_group = 'quoted_module' if match['quoted_module'] else 'module'
+        line = source.count('\n', 0, match.start(module_group)) + 1
+        imports.append((line, match[module_group]))
+    return imports
 
 
-def imported_modules(source: str) -> list[str]:
-    return [module for _, module in scan_imports(source)]
+def imported_modules(source: str, *, attribute: str | None = None) -> list[str]:
+    return [module for _, module in scan_imports(source, attribute=attribute)]
 
 
 def sources_import_module(root: Path, module: str) -> bool:
