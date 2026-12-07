@@ -671,10 +671,10 @@ final class AgentSessionMetadataIndexCoalescingTests: XCTestCase {
 
 private final class MetadataIndexCoalescingGate: @unchecked Sendable {
     private let lock = NSLock()
+    private let entry = XCTestExpectation(description: "Metadata index coalescing window opened")
     private var entered = false
     private var released = false
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-    private var enteredWaiters: [CheckedContinuation<Bool, Never>] = []
     private var cancelledWaiters = Set<UUID>()
 
     func enterAndWait() async {
@@ -682,16 +682,15 @@ private final class MetadataIndexCoalescingGate: @unchecked Sendable {
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 lock.lock()
+                let notifyEntered = !entered
                 entered = true
-                let notifyEntered = enteredWaiters
-                enteredWaiters.removeAll()
                 let shouldResume = released || Task.isCancelled || cancelledWaiters.remove(waiterID) != nil
                 if !shouldResume {
                     waiters[waiterID] = continuation
                 }
                 lock.unlock()
-                for waiter in notifyEntered {
-                    waiter.resume(returning: true)
+                if notifyEntered {
+                    entry.fulfill()
                 }
                 if shouldResume {
                     continuation.resume()
@@ -709,16 +708,9 @@ private final class MetadataIndexCoalescingGate: @unchecked Sendable {
     }
 
     func waitUntilEntered() async -> Bool {
-        await withCheckedContinuation { continuation in
-            lock.lock()
-            if entered {
-                lock.unlock()
-                continuation.resume(returning: true)
-                return
-            }
-            enteredWaiters.append(continuation)
-            lock.unlock()
-        }
+        let result = await XCTWaiter.fulfillment(of: [entry], timeout: 10)
+        XCTAssertEqual(result, .completed, "The metadata index producer did not open its coalescing window")
+        return result == .completed
     }
 
     func release() {
