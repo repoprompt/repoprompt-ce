@@ -6,97 +6,33 @@ import RepoPromptInstrumentation
 @MainActor
 extension AgentTabSession {
     typealias ToolCorrelationScanResult = AgentToolCorrelationScanResult
-
-    enum ToolCorrelationBoundary: Equatable {
-        case start
-        case after(itemID: UUID, sequenceIndex: Int)
-    }
-
-    struct ToolCorrelationIndexes: Equatable {
-        var activeTurnBoundary: ToolCorrelationBoundary = .start
-        var activeTurnStartIndex: Int = 0
-        var itemIndicesByInvocationID: [UUID: Set<Int>] = [:]
-        var itemIndicesBySignature: [String: Set<Int>] = [:]
-        var pendingCallIndicesBySignature: [String: Set<Int>] = [:]
-        var nilInvocationItemIndicesByName: [String: Set<Int>] = [:]
-    }
+    typealias ToolCorrelationBoundary = AgentToolCorrelationBoundary
+    typealias ToolCorrelationIndexes = AgentToolCorrelationIndexes
 
     static func normalizedToolCorrelationName(_ toolName: String?) -> String {
-        let normalized = MCPIntegrationHelper.normalizedRepoPromptToolName(toolName ?? "")
-        if !normalized.isEmpty {
-            return normalized
-        }
-        return toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        AgentToolCorrelationIndexes.normalizedToolName(toolName)
     }
 
     static func canonicalToolInvocationSignature(toolName: String?, argsJSON: String?) -> String {
-        let normalizedToolName = normalizedToolCorrelationName(toolName)
-        let normalizedArgs: String = {
-            guard let raw = argsJSON?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty,
-                  let data = raw.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data),
-                  JSONSerialization.isValidJSONObject(object),
-                  let canonicalData = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
-                  let canonical = String(data: canonicalData, encoding: .utf8)
-            else {
-                return argsJSON?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            }
-            return canonical
-        }()
-        return "\(normalizedToolName)|\(normalizedArgs)"
+        AgentToolCorrelationIndexes.canonicalInvocationSignature(toolName: toolName, argsJSON: argsJSON)
     }
 
     func indexedToolItemIndices(invocationID: UUID) -> [Int] {
-        sortedValidToolItemIndices(toolCorrelationIndexes.itemIndicesByInvocationID[invocationID] ?? [])
+        toolCorrelationIndexes.indexedItemIndices(invocationID: invocationID, in: items)
     }
 
     func indexedToolItemIndices(signature: String, pendingCallsOnly: Bool = false) -> [Int] {
-        let indices = pendingCallsOnly
-            ? toolCorrelationIndexes.pendingCallIndicesBySignature[signature] ?? []
-            : toolCorrelationIndexes.itemIndicesBySignature[signature] ?? []
-        return sortedValidToolItemIndices(indices)
+        toolCorrelationIndexes.indexedItemIndices(signature: signature, pendingCallsOnly: pendingCallsOnly, in: items)
     }
 
     func indexedNilInvocationToolItemIndices(normalizedToolName: String) -> [Int] {
-        sortedValidToolItemIndices(
-            toolCorrelationIndexes.nilInvocationItemIndicesByName[normalizedToolName] ?? []
-        )
+        toolCorrelationIndexes.indexedNilInvocationItemIndices(normalizedToolName: normalizedToolName, in: items)
     }
 
     func activeTurnToolItemIndices(
         where predicate: (AgentChatItem) -> Bool
     ) -> ToolCorrelationScanResult {
-        var matches: [Int] = []
-        var scannedItemCount = 0
-        guard toolCorrelationIndexes.activeTurnStartIndex < items.endIndex else {
-            return ToolCorrelationScanResult(indices: [], scannedItemCount: 0)
-        }
-        for index in stride(
-            from: items.index(before: items.endIndex),
-            through: toolCorrelationIndexes.activeTurnStartIndex,
-            by: -1
-        ) {
-            scannedItemCount += 1
-            if predicate(items[index]) {
-                matches.append(index)
-            }
-        }
-        matches.reverse()
-        return ToolCorrelationScanResult(indices: matches, scannedItemCount: scannedItemCount)
-    }
-
-    private func sortedValidToolItemIndices(_ indices: Set<Int>) -> [Int] {
-        indices.lazy
-            .filter { index in
-                self.items.indices.contains(index)
-                    && index >= self.toolCorrelationIndexes.activeTurnStartIndex
-                    && Self.isToolCorrelationItem(self.items[index])
-            }
-            .sorted()
-    }
-
-    private static func isToolCorrelationItem(_ item: AgentChatItem) -> Bool {
-        item.kind == .toolCall || item.kind == .toolResult
+        toolCorrelationIndexes.activeTurnToolItemIndices(in: items, where: predicate)
     }
 
     private func syncNextSequenceIndexFromItems() {
@@ -109,11 +45,7 @@ extension AgentTabSession {
         case notify(AgentSourceItemsMutation)
     }
 
-    enum SourceItemPayloadUpdate {
-        case rebuildFromSource
-        case preserveSurvivingPayloads
-        case preserveUnchangedRows
-    }
+    typealias SourceItemPayloadUpdate = AgentSourceItemPayloadUpdate
 
     /// How a committed source-items change treats the retained local-input index's identity.
     private enum LocalInputIdentityDisposition {
@@ -302,106 +234,7 @@ extension AgentTabSession {
     }
 
     private func rebuildToolCorrelationIndexes() {
-        let activeTurnBoundaryOverride = runState.isActive ? toolCorrelationIndexes.activeTurnBoundary : nil
-        toolCorrelationIndexes = Self.makeToolCorrelationIndexes(
-            for: items,
-            activeTurnBoundaryOverride: activeTurnBoundaryOverride
-        )
-    }
-
-    private static func makeToolCorrelationIndexes(
-        for items: [AgentChatItem],
-        activeTurnBoundaryOverride: ToolCorrelationBoundary? = nil
-    ) -> ToolCorrelationIndexes {
-        var indexes = ToolCorrelationIndexes()
-        let boundary: ToolCorrelationBoundary = if let activeTurnBoundaryOverride {
-            activeTurnBoundaryOverride
-        } else if let lastUserIndex = items.lastIndex(where: { $0.kind == .user }) {
-            .after(
-                itemID: items[lastUserIndex].id,
-                sequenceIndex: items[lastUserIndex].sequenceIndex
-            )
-        } else {
-            .start
-        }
-        indexes.activeTurnBoundary = boundary
-        indexes.activeTurnStartIndex = resolvedToolCorrelationStartIndex(for: items, boundary: boundary)
-        guard indexes.activeTurnStartIndex < items.endIndex else { return indexes }
-        for index in indexes.activeTurnStartIndex ..< items.endIndex {
-            addToolCorrelationItem(items[index], at: index, to: &indexes)
-        }
-        return indexes
-    }
-
-    private static func resolvedToolCorrelationStartIndex(
-        for items: [AgentChatItem],
-        boundary: ToolCorrelationBoundary
-    ) -> Int {
-        switch boundary {
-        case .start:
-            return items.startIndex
-        case let .after(itemID, sequenceIndex):
-            if let anchorIndex = items.firstIndex(where: { $0.id == itemID }) {
-                return items.index(after: anchorIndex)
-            }
-            return items.firstIndex(where: { $0.sequenceIndex > sequenceIndex }) ?? items.endIndex
-        }
-    }
-
-    private static func addToolCorrelationItem(
-        _ item: AgentChatItem,
-        at index: Int,
-        to indexes: inout ToolCorrelationIndexes
-    ) {
-        guard isToolCorrelationItem(item), index >= indexes.activeTurnStartIndex else { return }
-        if let invocationID = item.toolInvocationID {
-            indexes.itemIndicesByInvocationID[invocationID, default: []].insert(index)
-        }
-        let signature = canonicalToolInvocationSignature(
-            toolName: item.toolName,
-            argsJSON: item.toolArgsJSON
-        )
-        indexes.itemIndicesBySignature[signature, default: []].insert(index)
-        if item.kind == .toolCall {
-            indexes.pendingCallIndicesBySignature[signature, default: []].insert(index)
-        }
-        if item.toolInvocationID == nil {
-            let normalizedName = normalizedToolCorrelationName(item.toolName)
-            indexes.nilInvocationItemIndicesByName[normalizedName, default: []].insert(index)
-        }
-    }
-
-    private static func removeToolCorrelationItem(
-        _ item: AgentChatItem,
-        at index: Int,
-        from indexes: inout ToolCorrelationIndexes
-    ) {
-        guard isToolCorrelationItem(item), index >= indexes.activeTurnStartIndex else { return }
-        if let invocationID = item.toolInvocationID {
-            remove(index, from: &indexes.itemIndicesByInvocationID, key: invocationID)
-        }
-        let signature = canonicalToolInvocationSignature(
-            toolName: item.toolName,
-            argsJSON: item.toolArgsJSON
-        )
-        remove(index, from: &indexes.itemIndicesBySignature, key: signature)
-        if item.kind == .toolCall {
-            remove(index, from: &indexes.pendingCallIndicesBySignature, key: signature)
-        }
-        if item.toolInvocationID == nil {
-            let normalizedName = normalizedToolCorrelationName(item.toolName)
-            remove(index, from: &indexes.nilInvocationItemIndicesByName, key: normalizedName)
-        }
-    }
-
-    private static func remove<Key: Hashable>(
-        _ index: Int,
-        from map: inout [Key: Set<Int>],
-        key: Key
-    ) {
-        guard var indices = map[key] else { return }
-        indices.remove(index)
-        map[key] = indices.isEmpty ? nil : indices
+        toolCorrelationIndexes.rebuild(for: items, isRunActive: runState.isActive)
     }
 
     private func updateToolCorrelationIndexes(
@@ -409,24 +242,17 @@ extension AgentTabSession {
         updatedItem: AgentChatItem,
         at index: Int
     ) {
-        guard previousItem.kind != .user, updatedItem.kind != .user else {
-            rebuildToolCorrelationIndexes()
-            return
-        }
-        Self.removeToolCorrelationItem(previousItem, at: index, from: &toolCorrelationIndexes)
-        Self.addToolCorrelationItem(updatedItem, at: index, to: &toolCorrelationIndexes)
+        toolCorrelationIndexes.update(
+            previousItem: previousItem,
+            updatedItem: updatedItem,
+            at: index,
+            items: items,
+            isRunActive: runState.isActive
+        )
     }
 
     private func appendToolCorrelationIndexes(for item: AgentChatItem, at index: Int) {
-        if item.kind == .user {
-            guard !runState.isActive else { return }
-            toolCorrelationIndexes = ToolCorrelationIndexes(
-                activeTurnBoundary: .after(itemID: item.id, sequenceIndex: item.sequenceIndex),
-                activeTurnStartIndex: index + 1
-            )
-            return
-        }
-        Self.addToolCorrelationItem(item, at: index, to: &toolCorrelationIndexes)
+        toolCorrelationIndexes.append(item, at: index, isRunActive: runState.isActive)
     }
 
     private func reconcileIncrementalEphemeralPayload(
@@ -440,61 +266,19 @@ extension AgentTabSession {
                 quietLedger.retireSourceIDs([previousItem.id])
                 quietDisplayMaskDidChange(since: maskRevision)
             }
-            setEphemeralToolResultPayload(nil, for: previousItem.id)
+            ephemeralToolResultPayloads.setPayload(nil, for: previousItem.id)
         }
         guard let updatedItem else { return }
         liveItemIDs.insert(updatedItem.id)
-        refreshEphemeralPayload(for: updatedItem)
+        ephemeralToolResultPayloads.refresh(for: updatedItem)
     }
 
     private func refreshEphemeralPayload(for item: AgentChatItem) {
-        if let retainedPayload = AgentToolResultPersistencePolicy.retainedEphemeralRawPayload(for: item) {
-            setEphemeralToolResultPayload(retainedPayload, for: item.id)
-        } else {
-            setEphemeralToolResultPayload(nil, for: item.id)
-        }
+        ephemeralToolResultPayloads.refresh(for: item)
     }
 
     func replaceEphemeralToolResultPayloadMap(_ payloadByItemID: [UUID: String], liveItemIDs: Set<UUID>) {
-        let filteredPayloadByItemID = payloadByItemID.filter { itemID, payload in
-            liveItemIDs.contains(itemID) && !payload.isEmpty
-        }
-        let previousPayloadByItemID = ephemeralToolResultPayloadByItemID
-        ephemeralToolResultPayloadByItemID = filteredPayloadByItemID
-        for itemID in Set(previousPayloadByItemID.keys).union(filteredPayloadByItemID.keys) {
-            guard previousPayloadByItemID[itemID] != filteredPayloadByItemID[itemID] else { continue }
-            if filteredPayloadByItemID[itemID] != nil {
-                ephemeralToolResultPayloadRevisionByItemID[itemID] = consumeNextEphemeralToolResultPayloadRevision()
-            } else {
-                ephemeralToolResultPayloadRevisionByItemID.removeValue(forKey: itemID)
-            }
-        }
-        pruneEphemeralToolResultPayloadRevisions(liveItemIDs: liveItemIDs)
-    }
-
-    private func setEphemeralToolResultPayload(_ payload: String?, for itemID: UUID) {
-        let retainedPayload = payload.flatMap { $0.isEmpty ? nil : $0 }
-        let previousPayload = ephemeralToolResultPayloadByItemID[itemID]
-        guard previousPayload != retainedPayload else { return }
-        if let retainedPayload {
-            ephemeralToolResultPayloadByItemID[itemID] = retainedPayload
-            ephemeralToolResultPayloadRevisionByItemID[itemID] = consumeNextEphemeralToolResultPayloadRevision()
-        } else {
-            ephemeralToolResultPayloadByItemID.removeValue(forKey: itemID)
-            ephemeralToolResultPayloadRevisionByItemID.removeValue(forKey: itemID)
-        }
-    }
-
-    private func consumeNextEphemeralToolResultPayloadRevision() -> Int {
-        let revision = nextEphemeralToolResultPayloadRevision
-        nextEphemeralToolResultPayloadRevision &+= 1
-        return revision
-    }
-
-    private func pruneEphemeralToolResultPayloadRevisions(liveItemIDs: Set<UUID>) {
-        ephemeralToolResultPayloadRevisionByItemID = ephemeralToolResultPayloadRevisionByItemID.filter {
-            liveItemIDs.contains($0.key) && ephemeralToolResultPayloadByItemID[$0.key] != nil
-        }
+        ephemeralToolResultPayloads.replaceMap(payloadByItemID, liveItemIDs: liveItemIDs)
     }
 
     func finishIncrementalSourceItemsMutation(
@@ -600,7 +384,7 @@ extension AgentTabSession {
                 line: line
             )
             assert(
-                toolCorrelationIndexes == Self.makeToolCorrelationIndexes(
+                toolCorrelationIndexes == AgentToolCorrelationIndexes.make(
                     for: items,
                     activeTurnBoundaryOverride: runState.isActive ? toolCorrelationIndexes.activeTurnBoundary : nil
                 ),
@@ -637,16 +421,7 @@ extension AgentTabSession {
         return true
     }
 
-    enum SilentItemReplacementReason: String {
-        case persistedSessionHydration
-        case pendingToolFinalizationRepair
-        case retentionCompaction
-        case codexCommandStatusReconciliation
-        case routeActivation
-        case clearedChat
-        case stressHarnessReset
-        case testOverride
-    }
+    typealias SilentItemReplacementReason = AgentSilentItemReplacementReason
 
     func setItemsSilently(_ items: [AgentChatItem], reason: SilentItemReplacementReason) {
         let payloadUpdate: SourceItemPayloadUpdate = switch reason {
@@ -1017,37 +792,5 @@ extension AgentTabSession {
             mutation: .replace(index: index, previousKind: previousItem.kind, currentKind: updatedItem.kind),
             diagnosticContext: "updateLastItem"
         )
-    }
-
-    func bashLiveExecution(for transcriptItemID: UUID) -> AgentModeViewModel.BashLiveExecutionState? {
-        guard let key = bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
-        return bashLiveExecutionByKey[key]
-    }
-
-    func setBashLiveExecution(_ state: AgentModeViewModel.BashLiveExecutionState) {
-        bashLiveExecutionByKey[state.executionKey] = state
-        bashLiveExecutionKeyByTranscriptItemID[state.transcriptItemID] = state.executionKey
-        lastActivityAt = Date()
-    }
-
-    @discardableResult
-    func removeBashLiveExecution(forKey key: String) -> AgentModeViewModel.BashLiveExecutionState? {
-        guard let removed = bashLiveExecutionByKey.removeValue(forKey: key) else { return nil }
-        bashLiveExecutionKeyByTranscriptItemID.removeValue(forKey: removed.transcriptItemID)
-        lastActivityAt = Date()
-        return removed
-    }
-
-    @discardableResult
-    func removeBashLiveExecution(forTranscriptItemID transcriptItemID: UUID) -> AgentModeViewModel.BashLiveExecutionState? {
-        guard let key = bashLiveExecutionKeyByTranscriptItemID[transcriptItemID] else { return nil }
-        return removeBashLiveExecution(forKey: key)
-    }
-
-    func clearBashLiveExecutions() {
-        guard !bashLiveExecutionByKey.isEmpty || !bashLiveExecutionKeyByTranscriptItemID.isEmpty else { return }
-        bashLiveExecutionByKey.removeAll()
-        bashLiveExecutionKeyByTranscriptItemID.removeAll()
-        lastActivityAt = Date()
     }
 }

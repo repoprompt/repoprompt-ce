@@ -201,34 +201,38 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     }
 
     private(set) var remoteTranscriptMutationRevision: UInt64 = 0
-    var baseTranscriptProjection: AgentTranscriptProjection = .empty
-    var fullTranscriptProjection: AgentTranscriptProjection = .empty
-    var workingTranscriptProjection: AgentTranscriptProjection = .empty
-    var transcriptProjection: AgentTranscriptProjection = .empty
-    var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
-    var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
-        didSet {
-            quietTranscriptDisplayCache = nil
-            quietTranscriptArchiveDisplayCache = nil
-        }
+    /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state.
+    var uiState = AgentTabSessionUIState()
+    /// Owned composer draft, workflow, and pending-attachment state (non-`@Published` so keystrokes
+    /// never emit `objectWillChange`; attachment setters publish explicitly).
+    var composerState = AgentTabSessionComposerState()
+    /// Owned ephemeral raw tool-result payloads and per-item render revisions.
+    var ephemeralToolResultPayloads = AgentEphemeralToolResultPayloadStore()
+    /// Owned context-window capacity and live usage vouching state machine.
+    var contextUsageState = AgentSessionContextUsageState()
+    /// Owned durable origin workflow and latest run-start metadata.
+    var runMetadata = AgentSessionRunMetadata()
+    /// Owned volatile ACP model-parameter revision tracker.
+    var acpModelParameterTracker = AgentACPModelParameterSelectionTracker()
+
+    var ephemeralToolResultPayloadByItemID: [UUID: String] {
+        get { ephemeralToolResultPayloads.payloadByItemID }
+        set { ephemeralToolResultPayloads.payloadByItemID = newValue }
     }
 
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache?
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive?
+    var ephemeralToolResultPayloadRevisionByItemID: [UUID: Int] {
+        get { ephemeralToolResultPayloads.revisionByItemID }
+        set { ephemeralToolResultPayloads.revisionByItemID = newValue }
+    }
+
+    var nextEphemeralToolResultPayloadRevision: Int {
+        get { ephemeralToolResultPayloads.nextRevision }
+        set { ephemeralToolResultPayloads.nextRevision = newValue }
+    }
+
     var onQuietDisplayMaskChanged: ((AgentTabSession) -> Void)?
-    var isCompressedHistoryRevealed: Bool = false
-    var isTranscriptWindowExpanded: Bool = false
-    var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
-    var transcriptCanonicalVisibleRowCount: Int = 0
-    var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
-    var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
-    var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
-    var ephemeralToolResultPayloadByItemID: [UUID: String] = [:]
-    var ephemeralToolResultPayloadRevisionByItemID: [UUID: Int] = [:]
     var liveItemIDs: Set<UUID> = []
     var toolCorrelationIndexes = ToolCorrelationIndexes()
-    var nextEphemeralToolResultPayloadRevision: Int = 1
-    var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
     var onSourceItemsChanged: ((AgentTabSession, AgentSourceItemsMutation) -> Void)?
     var onRunStateChanged: ((AgentTabSession) -> Void)?
     var onTerminalCommitSettled: ((AgentTabSession) -> Void)?
@@ -353,11 +357,22 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
 
     var activeAgentRunStartedAt: Date?
     /// Durable identity of the workflow applied to the first accepted run.
-    var originWorkflowID: String?
-    var originWorkflowDisplayName: String?
+    var originWorkflowID: String? {
+        get { runMetadata.originWorkflowID }
+        set { runMetadata.originWorkflowID = newValue }
+    }
+
+    var originWorkflowDisplayName: String? {
+        get { runMetadata.originWorkflowDisplayName }
+        set { runMetadata.originWorkflowDisplayName = newValue }
+    }
+
     /// Durable start time of the most recently accepted run. Do not derive
     /// this from `activeAgentRunStartedAt`, which is cleared at run end.
-    var lastRunStartedAt: Date?
+    var lastRunStartedAt: Date? {
+        get { runMetadata.lastRunStartedAt }
+        set { runMetadata.lastRunStartedAt = newValue }
+    }
 
     @discardableResult
     func recordRunMetadataIfAccepted(
@@ -366,8 +381,12 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         workflow: AgentWorkflowDefinition?,
         startedAt: Date
     ) -> Bool {
-        guard !wasActiveBeforeStart, dispatchAccepted else { return false }
-        return recordAcceptedRunMetadata(workflow: workflow, startedAt: startedAt)
+        runMetadata.recordIfAccepted(
+            wasActiveBeforeStart: wasActiveBeforeStart,
+            dispatchAccepted: dispatchAccepted,
+            workflow: workflow,
+            startedAt: startedAt
+        )
     }
 
     @discardableResult
@@ -375,21 +394,8 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         workflow: AgentWorkflowDefinition?,
         startedAt: Date = Date()
     ) -> Bool {
-        let previous = (originWorkflowID, originWorkflowDisplayName, lastRunStartedAt)
-        if lastRunStartedAt == nil, let workflow {
-            originWorkflowID = workflow.id
-            originWorkflowDisplayName = workflow.displayName
-        }
-        lastRunStartedAt = startedAt
-        return previous.0 != originWorkflowID
-            || previous.1 != originWorkflowDisplayName
-            || previous.2 != lastRunStartedAt
+        runMetadata.recordAccepted(workflow: workflow, startedAt: startedAt)
     }
-
-    /// Last Auto Effort service choice submitted for this tab, plus a transient in-flight indication.
-    /// Neither changes the user's manual model/effort selection or persisted session state.
-    var autoEffortFeedback: AutoEffortTurnFeedback?
-    var autoEffortJudgmentID: UUID?
 
     typealias DeferredActiveAgentRunTimerRollback = AgentDeferredActiveAgentRunTimerRollback
 
@@ -401,14 +407,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
 
     typealias AgentTurnRuntimeAnchor = RepoPromptAgentRuntime.AgentTurnRuntimeAnchor
 
-    var runningStatusSource: RunningStatusSource?
-    var nativeControlProgressID: UUID?
-    var claudeReasoningStatusBuffer: String = ""
-    var claudeReasoningStatusPendingText: String?
-    var claudeReasoningStatusFlushTask: Task<Void, Never>?
-    var codexReasoningSegmentsByKey: [String: CodexReasoningSegmentState] = [:]
     var pendingTurnRuntimeAnchors: [AgentTurnRuntimeAnchor] = []
-    var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] = [:]
 
     /// Tracks whether this session already contains a real user turn.
     /// Provider selection may still remain temporarily editable for a handoff destination
@@ -419,10 +418,6 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         runState.isActive || providerSessionID != nil || !items.isEmpty || hasSentFirstMessage
     }
 
-    /// Ephemeral location intent for a new manual thread. It is consumed on first send
-    /// and intentionally never persisted as session state.
-    var pendingInitialStartLocation: AgentModeViewModel.InitialStartLocation = .local
-    var composerSubmissionToken = UUID()
     /// Exact pending-start capability; runtime-only and never persisted.
     var composerStartCancellation: AgentComposerStartCancellation?
     var activeComposerSubmitAttempt: AgentComposerSubmitAttempt? {
@@ -606,8 +601,6 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
 
     var queuedUserInputRequests: [AgentRequestUserInputRequest] = []
     var queuedMCPElicitationRequests: [AgentMCPElicitationRequest] = []
-    var transcriptViewportState: AgentTranscriptViewportState = .liveBottom
-    var transcriptAutoFollowArmingState: AgentModeViewModel.AgentTranscriptAutoFollowArmingState = .armed
     var askUserContinuation: CheckedContinuation<AgentAskUserResponse, Error>?
     var askUserTimeoutTask: Task<Void, Never>?
     var askUserDeadline: DomainInteractionBroker.Deadline?
@@ -710,17 +703,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
 
     /// An ACP fallback handed to the scheduled-start task but not yet accepted by a provider.
     /// Stop owns every queued local recovery payload until that start is accepted or withdrawn.
-    struct ScheduledACPFollowUp {
-        struct QueuedInstruction {
-            let instruction: PendingInstruction
-            let stopFence: AgentRunStartStopFence
-        }
-
-        let id: UUID
-        let instruction: PendingInstruction
-        let stopFence: AgentRunStartStopFence
-        var queuedInstructions: [QueuedInstruction] = []
-    }
+    typealias ScheduledACPFollowUp = AgentScheduledACPFollowUp
 
     var scheduledACPFollowUp: ScheduledACPFollowUp?
 
@@ -772,49 +755,13 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var claudeSupersedingProtectedTurnIDs: Set<UUID> = []
     /// One installed queue drain. Its identity survives cancellation so an old continuation
     /// cannot clear or recover work belonging to a replacement flush.
-    struct ClaudeSteeringFlushTask {
-        let id: UUID
-        let task: Task<Void, Never>
-
-        func cancel() {
-            task.cancel()
-        }
-    }
+    typealias ClaudeSteeringFlushTask = AgentClaudeSteeringFlushTask
 
     /// Task that drains `pendingClaudeSteeringInstructions` one-by-one, waiting for MCP tool idle between each.
     var claudeSteeringFlushTask: ClaudeSteeringFlushTask?
 
     /// ACP steering queue — carries text accepted for serialized live steering.
-    struct ACPSteeringManagedContext {
-        let sink: AgentSessionLinkManagedSteerSink
-        let attributedItemID: UUID
-        let endpoint: DomainAgentSessionLinkEndpointIdentity
-        let attribution: AgentCrossSessionAttribution?
-
-        init(
-            sink: AgentSessionLinkManagedSteerSink,
-            attributedItemID: UUID,
-            endpoint: DomainAgentSessionLinkEndpointIdentity,
-            attribution: AgentCrossSessionAttribution?
-        ) {
-            self.sink = sink
-            self.attributedItemID = attributedItemID
-            self.endpoint = endpoint
-            self.attribution = attribution
-        }
-
-        init(
-            sink: AgentSessionLinkManagedSteerSink,
-            attributedItemID: UUID,
-            candidate: AgentSessionLinkEndpointCandidate,
-            attribution: AgentCrossSessionAttribution
-        ) {
-            self.init(
-                sink: sink, attributedItemID: attributedItemID,
-                endpoint: candidate.domainEndpoint, attribution: attribution
-            )
-        }
-    }
+    typealias ACPSteeringManagedContext = AgentACPSteeringManagedContext
 
     struct ACPSteeringInstruction: Identifiable {
         let id: UUID
@@ -1123,18 +1070,9 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
         )
     }
 
-    private var acpModelParameterSelectionRevisionByIdentity: [ACPModelParameterIdentity: UInt64] = [:]
-    private var nextACPModelParameterSelectionRevision: UInt64 = 0
-    var acpModelParameterSelections: [ACPModelParameterSelection] = [] {
-        didSet {
-            let oldByIdentity = Self.acpModelParameterSelectionsByIdentity(oldValue)
-            let newByIdentity = Self.acpModelParameterSelectionsByIdentity(acpModelParameterSelections)
-            for identity in Set(oldByIdentity.keys).union(newByIdentity.keys)
-                where oldByIdentity[identity] != newByIdentity[identity]
-            {
-                advanceACPModelParameterSelectionRevision(for: identity)
-            }
-        }
+    var acpModelParameterSelections: [ACPModelParameterSelection] {
+        get { acpModelParameterTracker.selections }
+        set { acpModelParameterTracker.selections = newValue }
     }
 
     var autoEditEnabled: Bool = true
@@ -1142,57 +1080,16 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     /// separate from durable selections so stale asynchronous rollbacks cannot
     /// overwrite a newer selection, including a normalized no-op write.
     func recordAcceptedACPModelParameterWrite(_ selections: [ACPModelParameterSelection]) {
-        for selection in ACPModelParameterSelection.normalized(selections) {
-            advanceACPModelParameterSelectionRevision(for: selection.identity)
-        }
+        acpModelParameterTracker.recordAcceptedWrite(selections)
     }
 
     func acpModelParameterSelectionRevision(for identity: ACPModelParameterIdentity) -> UInt64 {
-        acpModelParameterSelectionRevisionByIdentity[identity] ?? 0
-    }
-
-    private func advanceACPModelParameterSelectionRevision(for identity: ACPModelParameterIdentity) {
-        nextACPModelParameterSelectionRevision &+= 1
-        acpModelParameterSelectionRevisionByIdentity[identity] = nextACPModelParameterSelectionRevision
-    }
-
-    private static func acpModelParameterSelectionsByIdentity(
-        _ selections: [ACPModelParameterSelection]
-    ) -> [ACPModelParameterIdentity: ACPModelParameterSelection] {
-        selections.reduce(into: [ACPModelParameterIdentity: ACPModelParameterSelection]()) { result, selection in
-            result[selection.identity] = selection
-        }
+        acpModelParameterTracker.revision(for: identity)
     }
 
     var selectedModel: AgentModel {
         get { AgentModel.resolvedModel(forRaw: selectedModelRaw, agentKind: selectedAgent) ?? .defaultModel }
         set { selectedModelRaw = newValue.rawValue }
-    }
-
-    /// Draft text for input field
-    var draftText: String = "" {
-        didSet {
-            guard draftText != oldValue else { return }
-            draftMutationGeneration &+= 1
-        }
-    }
-
-    private(set) var draftMutationGeneration: UInt64 = 0
-
-    /// Selected workflow template for next message
-    var selectedWorkflow: AgentWorkflowDefinition?
-    var userWorkflowSelectionMutationGeneration: UInt64 = 0
-
-    // Pending image attachments for the next user turn
-    @Published var pendingFileAttachments: [AgentFileAttachment] = []
-    @Published var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
-    var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
-    var attachmentTurnState: AgentModeViewModel.AttachmentTurnState = .idle
-    /// `AgentSessions/attachments` of the workspace this turn was sent from, captured when its
-    /// images are reserved so a mid-turn workspace switch cannot retain them elsewhere.
-    var attachmentRetentionPlacement: AgentSessionAttachmentPlacement?
-    var attachmentRetentionRoot: URL? {
-        attachmentRetentionPlacement?.location.retainedRoot
     }
 
     /// Provider session ID for resumption (e.g., Claude CLI session_id)
@@ -1289,16 +1186,25 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     /// environment, as reported by its runtime init. Not persisted: each launch reports it again.
     /// Cleared when the provider changes or the conversation resets, because it describes one process.
     /// A model switch keeps it: the process and its launch environment stay the same.
-    var claudeAutoCompactWindowTokens: Int?
+    var claudeAutoCompactWindowTokens: Int? {
+        get { contextUsageState.claudeAutoCompactWindowTokens }
+        set { contextUsageState.claudeAutoCompactWindowTokens = newValue }
+    }
 
     /// The model's own context capacity as the provider last reported it, before any auto-compact
     /// cap. Persisted with the provider and model it describes.
-    var contextWindowCapacity: AgentContextWindowCapacity?
+    var contextWindowCapacity: AgentContextWindowCapacity? {
+        get { contextUsageState.contextWindowCapacity }
+        set { contextUsageState.contextWindowCapacity = newValue }
+    }
 
     var contextCompactedAt: Date? {
-        didSet {
+        get { contextUsageState.contextCompactedAt }
+        set {
+            let oldValue = contextUsageState.contextCompactedAt
+            contextUsageState.contextCompactedAt = newValue
             // A compaction invalidates the count; the window is unchanged.
-            if contextCompactedAt != oldValue {
+            if newValue != oldValue {
                 vouchedContextCount = nil
                 oracleBackgroundAwareness.resetContext()
             }
@@ -1314,42 +1220,65 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     /// change clears both, a compaction clears the count, and clearing the usage clears both. Not
     /// persisted, so restored figures are never reported as current load.
     var vouchedContextCount: ContextUsageVouch? {
-        didSet {
-            contextCountVouchRevision &+= 1
-            if vouchedContextCount == nil { vouchedContextCountConfidence = nil }
-            noteContextVouchTransition(from: oldValue, to: vouchedContextCount)
-            selfCompactNativeCompletion?.noteVouchedContextCount(vouchedContextCount?.tokens)
+        get { contextUsageState.vouchedContextCount }
+        set {
+            if contextUsageState.setVouchedContextCount(newValue) {
+                noteMonitorObservationInputsChanged()
+            }
+            selfCompactNativeCompletion?.noteVouchedContextCount(newValue?.tokens)
         }
     }
 
     var vouchedContextWindow: ContextUsageVouch? {
-        didSet { noteContextVouchTransition(from: oldValue, to: vouchedContextWindow) }
+        get { contextUsageState.vouchedContextWindow }
+        set {
+            if contextUsageState.setVouchedContextWindow(newValue) {
+                noteMonitorObservationInputsChanged()
+            }
+        }
     }
 
     /// How the report that vouched the count obtained it: `exact` for a reported occupancy count,
-    /// `bestEffort` for a prompt-count fallback. Estimators may relabel the stored snapshot later
-    /// without changing its figures (Claude's end-of-turn rebuild marks it `bestEffort`; a window-only
-    /// ACP update does too), so oversight reports how the vouched figure was produced instead.
-    var vouchedContextCountConfidence: ContextUsageSnapshotConfidence?
+    /// `bestEffort` for a prompt-count fallback.
+    var vouchedContextCountConfidence: ContextUsageSnapshotConfidence? {
+        get { contextUsageState.vouchedContextCountConfidence }
+        set { contextUsageState.vouchedContextCountConfidence = newValue }
+    }
 
-    var contextVouchSignalBatchDepth = 0
-    var contextVouchSignalPending = false
+    var contextVouchSignalBatchDepth: Int {
+        get { contextUsageState.contextVouchSignalBatchDepth }
+        set { contextUsageState.contextVouchSignalBatchDepth = newValue }
+    }
+
+    var contextVouchSignalPending: Bool {
+        get { contextUsageState.contextVouchSignalPending }
+        set { contextUsageState.contextVouchSignalPending = newValue }
+    }
 
     /// The model epoch an ACP `usage_update` occupancy report belongs to, marked for the current
     /// turn only. Consumed at turn finalization and cleared when a turn begins; kept on the session
     /// so it can never outlive or be inherited across session objects.
     typealias ContextOccupancyEpoch = AgentContextOccupancyEpoch
 
-    var acpOccupancyReportThisTurn: ContextOccupancyEpoch?
+    var acpOccupancyReportThisTurn: ContextOccupancyEpoch? {
+        get { contextUsageState.acpOccupancyReportThisTurn }
+        set { contextUsageState.acpOccupancyReportThisTurn = newValue }
+    }
 
     /// Bumped by every write to `vouchedContextCount`, including a withdrawal that leaves it `nil`, so
     /// a restore can prove no report touched the count since it was withdrawn.
-    var contextCountVouchRevision: UInt64 = 0
+    var contextCountVouchRevision: UInt64 {
+        get { contextUsageState.contextCountVouchRevision }
+        set { contextUsageState.contextCountVouchRevision = newValue }
+    }
 
     /// True while an overseer-requested compaction turn runs on a runtime without a verified
     /// compaction signal (ACP). Its billed prompt count describes the pre-compaction context, so
     /// only an occupancy report may vouch for a count until the turn ends.
-    var contextCountVouchAwaitsOccupancyReport = false
+    var contextCountVouchAwaitsOccupancyReport: Bool {
+        get { contextUsageState.contextCountVouchAwaitsOccupancyReport }
+        set { contextUsageState.contextCountVouchAwaitsOccupancyReport = newValue }
+    }
 
     /// When an ACP compaction that ended its turn instantly (fire-and-forget) stops being protected.
     ///
@@ -1476,14 +1405,6 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     /// Turn IDs started during the current run attempt, used to filter stale turnCompleted events.
     var claudeExpectedTurnIDs: Set<UUID> = []
     var hasReconciledPersistedCodexCommandStatus: Bool = false
-    var activeReasoningItemID: UUID?
-    var reasoningItemIDsByGroupID: [String: UUID] = [:]
-    var pendingAssistantDelta: String = ""
-    var pendingCodexAssistantScope: CodexNativeSessionController.ItemScope?
-    var codexAssistantRowIDByScope: [CodexNativeSessionController.ItemScope: UUID] = [:]
-    var assistantDeltaFlushTask: Task<Void, Never>?
-    var assistantDeltaTaskGeneration: UInt64 = 0
-    var assistantDeltaFlushGeneration: UInt64 = 0
     var providerTerminalDrainGeneration: UInt64 {
         runLifecycle.providerTerminalDrainGeneration
     }
@@ -1590,7 +1511,7 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     var oracleBackgroundDrain: Task<Void, Never>?
     var oracleBackgroundAwareness = OracleBackgroundAwareness()
-    let bindingRestoration = AgentTabSessionRestorationState()
+    var bindingRestoration = AgentTabSessionRestorationState()
     var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID
     }
@@ -1658,28 +1579,9 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
     }
 
     var sourceItemsRevision: Int = 0
-    var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
-    var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
-    var derivedTranscriptRefreshTask: Task<Void, Never>?
-    var derivedTranscriptRefreshGeneration: UInt64 = 0
-    var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
-    var pendingCommandRunningByKey: [String: CodexNativeSessionController.CommandExecutionRunningUpdate] = [:]
-    var pendingCommandRunningFlushTask: Task<Void, Never>?
-    var pendingCommandRunningFlushUsesLiveOutputDelay: Bool = false
-    var bashLiveExecutionByKey: [String: AgentModeViewModel.BashLiveExecutionState] = [:]
-    var bashLiveExecutionKeyByTranscriptItemID: [UUID: String] = [:]
 
     /// Sequence tracking
     var nextSequenceIndex: Int = 0
-
-    var bashLiveExecutionByTranscriptItemID: [UUID: AgentModeViewModel.BashLiveExecutionState] {
-        var result: [UUID: AgentModeViewModel.BashLiveExecutionState] = [:]
-        for (itemID, key) in bashLiveExecutionKeyByTranscriptItemID {
-            guard let state = bashLiveExecutionByKey[key] else { continue }
-            result[itemID] = state
-        }
-        return result
-    }
 
     init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
         self.tabID = tabID
@@ -1725,21 +1627,13 @@ final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession {
             selfCompactState = selfCompact
         }
         selfCompactACPCommandItemIDs = nil
-        derivedTranscriptRefreshTask?.cancel()
-        derivedTranscriptRefreshTask = nil
-        pendingDerivedTranscriptRefreshReason = nil
-        pendingCommandRunningFlushTask?.cancel()
-        pendingCommandRunningFlushTask = nil
-        pendingCommandRunningByKey.removeAll()
+        uiState.cancelEphemeralPresentationTasks()
         claudeSteeringFlushTask?.cancel()
         claudeSteeringFlushTask = nil
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
         acpSteeringFlushID = nil
         clearClaudeReasoningStatus(clearDisplayedStatus: true)
-        assistantDeltaFlushTask?.cancel()
-        assistantDeltaFlushTask = nil
-        pendingAssistantDelta = ""
         agentTask?.cancel()
         agentTask = nil
         if hasActiveCodexHookGateOperation {
