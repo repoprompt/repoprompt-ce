@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Read + unlink access to oversight links. Unlink always goes through the bridge's

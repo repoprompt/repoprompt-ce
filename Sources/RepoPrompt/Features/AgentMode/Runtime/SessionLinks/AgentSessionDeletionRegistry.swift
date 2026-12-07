@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import RepoPromptPersistence
 import RepoPromptShared
@@ -38,9 +39,20 @@ struct AgentSessionDeletionOrigin: Equatable {
 /// intent reauthorize against a resurrected binding that reused the identifier.
 @MainActor
 final class AgentSessionDeletionRegistry {
-    static let shared = AgentSessionDeletionRegistry(
-        scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
-    )
+    static let shared: AgentSessionDeletionRegistry = {
+        let registry = AgentSessionDeletionRegistry(
+            scopePersistenceMode: AppLaunchConfiguration.isUnitTestProcess ? .ephemeral : .requiresStore
+        )
+        OracleBackgroundInvocationRegistry.defaultDeletionFence = .init(
+            isDeletionInProgress: { [weak registry] sessionID in
+                registry?.isDeletionInProgress(sessionID: sessionID) ?? false
+            },
+            isPermanentlyDeleted: { [weak registry] sessionID in
+                registry?.isPermanentlyDeleted(sessionID: sessionID) ?? false
+            }
+        )
+        return registry
+    }()
 
     private var restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
 

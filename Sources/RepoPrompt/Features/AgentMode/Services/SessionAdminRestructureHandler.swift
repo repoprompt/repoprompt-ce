@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// `link`, `unlink`, `reparent`, `adopt`, and `attenuate` under a delegation scope.

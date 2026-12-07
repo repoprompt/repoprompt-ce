@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Storage is qualified by the admitted workspace, including its custom sidecar location.

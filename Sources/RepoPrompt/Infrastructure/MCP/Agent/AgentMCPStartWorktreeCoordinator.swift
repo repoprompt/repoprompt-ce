@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 import RepoPromptProcess
 import RepoPromptSettingsCore

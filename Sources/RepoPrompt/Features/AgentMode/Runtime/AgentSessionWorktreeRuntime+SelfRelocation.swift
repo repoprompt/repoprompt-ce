@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 
 /// One execution-worktree change a session requested for itself, owned by the exact run attempt
 /// whose `manage_worktree` call asked for it.

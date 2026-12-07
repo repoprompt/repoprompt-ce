@@ -1,12 +1,13 @@
 import Foundation
+import RepoPromptDomainRuntime
 import RepoPromptVCS
 
-enum AgentWorktreeRuntimeWorkspaceResolver {
-    struct Dependencies {
-        let directoryExists: (String) -> Bool
-        let resolveIdentity: (String) -> GitWorktreeIdentitySnapshot?
+package enum AgentWorktreeRuntimeWorkspaceResolver {
+    package struct Dependencies {
+        package let directoryExists: (String) -> Bool
+        package let resolveIdentity: (String) -> GitWorktreeIdentitySnapshot?
 
-        static let live = Dependencies(
+        package static let live = Dependencies(
             directoryExists: { path in
                 var isDirectory: ObjCBool = false
                 return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
@@ -16,9 +17,17 @@ enum AgentWorktreeRuntimeWorkspaceResolver {
                 GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: URL(fileURLWithPath: path))
             }
         )
+
+        package init(
+            directoryExists: @escaping (String) -> Bool,
+            resolveIdentity: @escaping (String) -> GitWorktreeIdentitySnapshot?
+        ) {
+            self.directoryExists = directoryExists
+            self.resolveIdentity = resolveIdentity
+        }
     }
 
-    static func primaryExecutionBinding(
+    package static func primaryExecutionBinding(
         in bindings: [AgentSessionWorktreeBinding],
         fallbackWorkspacePath: String?
     ) -> AgentSessionWorktreeBinding? {
@@ -30,7 +39,7 @@ enum AgentWorktreeRuntimeWorkspaceResolver {
         } ?? (primaryWorkspacePath == nil && bindings.count == 1 ? bindings[0] : nil)
     }
 
-    static func effectiveWorkspacePath(
+    package static func effectiveWorkspacePath(
         bindings: [AgentSessionWorktreeBinding],
         fallbackWorkspacePath: String?,
         dependencies: Dependencies = .live
@@ -52,7 +61,7 @@ enum AgentWorktreeRuntimeWorkspaceResolver {
     /// while thread/turn execution targets the bound worktree. The logical root is validated
     /// eagerly so a launch-directory failure surfaces before provider startup instead of as an
     /// opaque process-spawn error.
-    static func codexRuntimeWorkspacePaths(
+    package static func codexRuntimeWorkspacePaths(
         bindings: [AgentSessionWorktreeBinding],
         fallbackWorkspacePath: String?,
         dependencies: Dependencies = .live
@@ -79,7 +88,7 @@ enum AgentWorktreeRuntimeWorkspaceResolver {
         )
     }
 
-    static func validateBindingsAvailable(
+    package static func validateBindingsAvailable(
         _ bindings: [AgentSessionWorktreeBinding],
         dependencies: Dependencies = .live
     ) throws {
@@ -131,7 +140,7 @@ enum AgentWorktreeRuntimeWorkspaceResolver {
         return true
     }
 
-    static func standardizedWorkspacePath(_ path: String?) -> String? {
+    package static func standardizedWorkspacePath(_ path: String?) -> String? {
         guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty
         else {

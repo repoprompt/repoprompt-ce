@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 import RepoPromptFileSystem
 @testable import RepoPromptMCPServer
 import RepoPromptSettingsCore

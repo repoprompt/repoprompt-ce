@@ -3,34 +3,60 @@ import RepoPromptDomainRuntime
 
 /// Provider-only, process-local reservation/acceptance. No transcript row, disk read or wake.
 @MainActor
-final class OracleBackgroundAwareness {
+package final class OracleBackgroundAwareness {
     private nonisolated static func text(open: Int, ready: Int, groupID: UUID, turnID: UUID) -> String {
         AgentSessionLinkPromptBudgets.oracleAwarenessText(open: open, ready: ready, groupID: groupID, turnID: turnID)
     }
 
-    nonisolated static let maximumTextScalars = AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars
+    package nonisolated static let maximumTextScalars = AgentSessionLinkPromptBudgets.oracleAwarenessMaximumTextScalars
 
-    struct Context: Equatable {
-        let owner: OracleBackgroundInvocationRegistry.Owner
-        let runID: UUID
-        let providerID: ObjectIdentifier?
-        let generation: UUID
+    package struct Context: Equatable {
+        package let owner: OracleBackgroundInvocationRegistry.Owner
+        package let runID: UUID
+        package let providerID: ObjectIdentifier?
+        package let generation: UUID
+
+        package init(
+            owner: OracleBackgroundInvocationRegistry.Owner,
+            runID: UUID,
+            providerID: ObjectIdentifier?,
+            generation: UUID
+        ) {
+            self.owner = owner
+            self.runID = runID
+            self.providerID = providerID
+            self.generation = generation
+        }
     }
 
-    struct Reservation {
-        let id: UUID
-        let context: Context
-        let epoch: UUID?
-        let revision: UInt64
-        let text: String
-        func decorating(_ base: String) -> String {
+    package struct Reservation {
+        package let id: UUID
+        package let context: Context
+        package let epoch: UUID?
+        package let revision: UInt64
+        package let text: String
+        package func decorating(_ base: String) -> String {
             base.isEmpty ? text : base + "\n\n" + text
         }
 
-        func decorating(_ base: AgentMessage) -> AgentMessage {
+        package func decorating(_ base: AgentMessage) -> AgentMessage {
             var message = base
             message.userMessage = decorating(base.userMessage)
             return message
+        }
+
+        package init(
+            id: UUID,
+            context: Context,
+            epoch: UUID?,
+            revision: UInt64,
+            text: String
+        ) {
+            self.id = id
+            self.context = context
+            self.epoch = epoch
+            self.revision = revision
+            self.text = text
         }
     }
 
@@ -42,14 +68,14 @@ final class OracleBackgroundAwareness {
     private var accepted: (UUID?, UInt64)?
     private var inFlight: Reservation?
 
-    func resetContext() {
+    package func resetContext() {
         contextGeneration = UUID()
         currentContext = nil
         accepted = nil
         inFlight = nil
     }
 
-    func reserve(owner: OracleBackgroundInvocationRegistry.Owner, runID: UUID, providerID: ObjectIdentifier?, registry: OracleBackgroundInvocationRegistry) -> Reservation? {
+    package func reserve(owner: OracleBackgroundInvocationRegistry.Owner, runID: UUID, providerID: ObjectIdentifier?, registry: OracleBackgroundInvocationRegistry) -> Reservation? {
         guard !registry.admissionIsClosed(for: owner) else { return nil }
         let context = Context(owner: owner, runID: runID, providerID: providerID, generation: contextGeneration)
         if currentContext != context {
@@ -74,12 +100,12 @@ final class OracleBackgroundAwareness {
         return reservation
     }
 
-    func release(_ reservation: Reservation?) {
+    package func release(_ reservation: Reservation?) {
         guard let reservation, inFlight?.id == reservation.id else { return }
         inFlight = nil
     }
 
-    func accept(_ reservation: Reservation?, registry: OracleBackgroundInvocationRegistry? = nil) {
+    package func accept(_ reservation: Reservation?, registry: OracleBackgroundInvocationRegistry? = nil) {
         guard let reservation, inFlight?.id == reservation.id, currentContext == reservation.context else { return }
         let registry = registry ?? OracleBackgroundInvocationRegistry.shared
         guard registry.awarenessVersion(for: reservation.context.owner).epoch == reservation.epoch else {
@@ -89,4 +115,6 @@ final class OracleBackgroundAwareness {
         accepted = (reservation.epoch, reservation.revision)
         inFlight = nil
     }
+
+    package init() {}
 }

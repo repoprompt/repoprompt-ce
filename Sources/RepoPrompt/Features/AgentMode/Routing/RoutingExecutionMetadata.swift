@@ -1,35 +1,7 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
-
-/// An opaque provider value. An advertised value is not necessarily executable by this app.
-struct ExecutionEffortID: Hashable {
-    let rawValue: String
-}
-
-struct RoutingExecutionEffort: Equatable {
-    let id: ExecutionEffortID
-    let executableTarget: AgentRoutingExecutableTarget?
-
-    var isExecutable: Bool {
-        executableTarget != nil
-    }
-}
-
-struct RoutingExecutionModelMetadata: Equatable {
-    let provider: AgentProviderKind
-    let baseModelRaw: String
-    let displayName: String
-    let isProviderDefault: Bool
-    let catalogOrder: Int
-    let advertisedOptionRawValues: [String]
-    let defaultEffortID: ExecutionEffortID?
-    let efforts: [RoutingExecutionEffort]
-
-    var baseTarget: AgentRoutingExecutableTarget {
-        .init(agentRaw: provider.rawValue, modelRaw: baseModelRaw, reasoningEffortRaw: nil, modelParameters: [])
-    }
-}
 
 /// One immutable provider-catalog read for a complete model-then-effort transaction.
 /// Equality of scope fences application when the surface, availability or catalog changes.

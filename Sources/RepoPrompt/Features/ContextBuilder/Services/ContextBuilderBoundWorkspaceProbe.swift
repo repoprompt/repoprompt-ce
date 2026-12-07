@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptFoundation
 
 /// Filesystem-only checks for an immutable bound Context Builder invocation.
