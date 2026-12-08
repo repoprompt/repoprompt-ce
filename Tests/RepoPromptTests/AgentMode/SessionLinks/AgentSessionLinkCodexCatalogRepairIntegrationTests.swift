@@ -1025,6 +1025,26 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             XCTAssertNil(vm.sessions[sentinel.id], "The unrelated sentinel must remain unhydrated")
         }
 
+        private func assertCatalogRetry(
+            _ response: PersistentMCPTestRPCResponse,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) throws {
+            let object = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any],
+                response.rawJSON, file: file, line: line
+            )
+            XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id, file: file, line: line)
+            XCTAssertNil(object["result"], response.rawJSON, file: file, line: line)
+            let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON, file: file, line: line)
+            XCTAssertEqual((error["code"] as? NSNumber)?.intValue, -32603, response.rawJSON, file: file, line: line)
+            XCTAssertEqual(
+                (error["data"] as? [String: Any])?["detail"] as? String,
+                "Tool catalog not ready. Please retry.",
+                response.rawJSON, file: file, line: line
+            )
+        }
+
         private func exerciseLiveDiscovery(
             activate: Bool = false, inbound: Bool = false, originalQualificationFamilyABA: Bool = false,
             proofMutation: ProofMutation? = nil, contractJourney: Bool = false, withoutSelectingWorkspace: Bool = false,
@@ -1076,7 +1096,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
             let unrelatedClientName = "proof-unrelated-\(UUID())"
             var unrelatedTransport: PersistentMCPTestEndpoint?
             var catalogDisabledForTesting = false
-            var delayedCatalog: Task<Set<String>, Error>?
+            var delayedCatalog: Task<PersistentMCPTestRPCResponse, Error>?
             var fixtureWorkspaceID: UUID?
             var fixtureStorageDirectory: URL?
             var runRouteID = window.windowID
@@ -1603,7 +1623,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     await manager.debugSetAfterExpectedCatalogSurfaceForTesting {
                         await catalogGate.hold { paused.fulfill() }
                     }
-                    delayedCatalog = Task { try await provider.listTools() }
+                    delayedCatalog = Task { try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2) }
                     await fulfillment(of: [paused], timeout: 2)
                     await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
                 }
@@ -1655,17 +1675,20 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                 if activate {
                     let staleCatalogIsHeld = await catalogGate.isHeld
                     XCTAssertTrue(staleCatalogIsHeld, "The real notification must arrive before the older tools/list response is released")
+                    let activationObservation = await manager.debugRunCatalogProjection(for: runID)
+                    let activationProjection = try XCTUnwrap(activationObservation)
+                    XCTAssertEqual(activationProjection.routeToken, route)
+                    XCTAssertFalse(activationProjection.isReady, "Activation without links must not certify readiness")
+                    XCTAssertNotNil(activationProjection.expectedSurface, "Repair needs the live expected fingerprint")
+                    XCTAssertNotNil(activationProjection.returnedSurface, "Repair needs the last returned fingerprint")
+                    XCTAssertNotEqual(activationProjection.expectedSurface, activationProjection.returnedSurface)
+                    XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(activationProjection))
+
                     await catalogGate.release()
-                    let stale = try await XCTUnwrap(delayedCatalog).value
-                    XCTAssertTrue(stale.contains(MCPWindowToolName.becomeOverseer))
-                    XCTAssertFalse(stale.contains(MCPWindowToolName.agentSessionLink))
-                    let observed = await manager.debugRunCatalogProjection(for: runID)
-                    let projection = try XCTUnwrap(observed)
-                    XCTAssertFalse(projection.isReady, "A mismatched completion must not certify readiness")
-                    XCTAssertNotNil(projection.expectedSurface, "Repair needs the live expected fingerprint")
-                    XCTAssertNotNil(projection.returnedSurface, "Repair needs the actual returned fingerprint")
-                    XCTAssertNotEqual(projection.expectedSurface, projection.returnedSurface, "A late bootstrap completion must preserve newer full expectations")
-                    XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(projection))
+                    let rejected = try await XCTUnwrap(delayedCatalog).value
+                    try assertCatalogRetry(rejected)
+                    let afterRejection = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(afterRejection, activationObservation, "A rejected list must preserve the exact activation projection")
                 }
                 if w0fProvider != nil {
                     await bridge.test_settleProjections()
@@ -1739,9 +1762,8 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     _ = try await provider.listTools()
                     XCTAssertEqual(frames.snapshot.count, frameCount, "Stable full/no-link must not loop notices")
 
-                    // Configuration-only overlap: activation and link membership remain unchanged.
-                    // The old full list must merge its returned evidence with the newer empty
-                    // expectation, not restore equality from its pre-disable shaping snapshot.
+                    // Disabling MCP leaves activation and link membership unchanged. A full list
+                    // shaped before disable must fail without publishing over the disabled projection.
                     let fullProjection = try XCTUnwrap(stable)
                     let fullSurface = try XCTUnwrap(fullProjection.expectedSurface)
                     let emptySurface = Data("[]".utf8)
@@ -1750,7 +1772,7 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                         paused.fulfill()
                         await disabledCatalogGate.hold()
                     }
-                    delayedCatalog = Task { try await provider.listTools() }
+                    delayedCatalog = Task { try await connection.client.request(method: "tools/list", params: [:], timeoutSeconds: 2) }
                     await fulfillment(of: [paused], timeout: 2)
                     await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
                     catalogDisabledForTesting = true
@@ -1767,20 +1789,13 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(disabledProjection))
                     XCTAssertFalse(AgentSessionLinkCodexCatalogRepair.projectionResolvesCycle(disabledProjection))
 
+                    XCTAssertEqual(disabledProjection.routeToken, route)
+                    XCTAssertFalse(disabledProjection.isReady, "Activation still grants no prompt authority")
                     await disabledCatalogGate.release()
-                    let lateFull = try await XCTUnwrap(delayedCatalog).value
-                    XCTAssertTrue(lateFull.contains(MCPWindowToolName.agentSessionLink))
-                    let lateObservation = await manager.debugRunCatalogProjection(for: runID)
-                    let lateProjection = try XCTUnwrap(lateObservation)
-                    XCTAssertGreaterThan(lateProjection.projectionRevision, disabledProjection.projectionRevision)
-                    XCTAssertEqual(lateProjection.routeToken, route)
-                    XCTAssertEqual(lateProjection.expectedSurface, emptySurface, "Late full completion must preserve newer disabled expectations")
-                    XCTAssertEqual(lateProjection.returnedSurface, fullSurface)
-                    XCTAssertEqual(lateProjection.hasAnyActiveLink, fullProjection.hasAnyActiveLink)
-                    XCTAssertEqual(lateProjection.hasActiveOutboundLink, fullProjection.hasActiveOutboundLink)
-                    XCTAssertFalse(lateProjection.isReady, "Activation still grants no prompt authority")
-                    XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(lateProjection))
-                    XCTAssertFalse(AgentSessionLinkCodexCatalogRepair.projectionResolvesCycle(lateProjection))
+                    let rejected = try await XCTUnwrap(delayedCatalog).value
+                    try assertCatalogRetry(rejected)
+                    let afterRejection = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(afterRejection, disabledObservation, "A rejected list must preserve the exact disabled projection")
 
                     let emptyList = try await provider.listTools()
                     XCTAssertFalse(emptyList.contains(MCPWindowToolName.agentSessionLink))
