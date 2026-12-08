@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import JSONSchema
 import MCP
+import os
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
@@ -1514,6 +1515,7 @@ import XCTest
         }
 
         private func withReadyRunCatalogAgent(
+            prepareInitialList: (@MainActor @Sendable (ServerNetworkManager, UUID) async throws -> Void)? = nil,
             _ body: (ServerNetworkManager, QueuedSessionAdminAgent, MCPRunRoutingCleanupReceipt, AgentSessionLinkRunCatalogRouteToken) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -1559,9 +1561,17 @@ import XCTest
                     )
                     let receipt = try XCTUnwrap(installedReceipt)
                     preparedReceipt = receipt
+                    let beforeInitialToolList: (@Sendable () async throws -> Void)?
+                    var requiredToolNames: Set<String> = [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
+                    if let prepareInitialList {
+                        beforeInitialToolList = { try await prepareInitialList(manager, runID) }
+                        requiredToolNames.insert(MCPWindowToolName.agentSessionLink)
+                    } else {
+                        beforeInitialToolList = nil
+                    }
                     let endpoint = try await PersistentMCPTestEndpoint.make(
                         label: "catalog-lifecycle", networkManager: manager, clientName: clientName,
-                        requiredToolNames: [MCPWindowToolName.sessionAdmin, MCPWindowToolName.readFile]
+                        requiredToolNames: requiredToolNames, beforeInitialToolList: beforeInitialToolList
                     )
                     let agent = QueuedSessionAdminAgent(
                         context: context, endpoint: endpoint, host: host,
@@ -1570,12 +1580,14 @@ import XCTest
                     preparedAgent = agent
                     let resolvedRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
                     let route = try XCTUnwrap(resolvedRoute)
-                    await manager.debugSetSessionLinkCatalogEndpointsForTesting(
-                        anyActive: [route.observerEndpoint],
-                        outbound: [route.observerEndpoint]
-                    )
-                    let readyResponse = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
-                    _ = try XCTUnwrap(Self.responseObject(from: readyResponse)["result"] as? [String: Any], readyResponse.rawJSON)
+                    if prepareInitialList == nil {
+                        await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                            anyActive: [route.observerEndpoint],
+                            outbound: [route.observerEndpoint]
+                        )
+                        let readyResponse = try await endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 5)
+                        _ = try XCTUnwrap(Self.responseObject(from: readyResponse)["result"] as? [String: Any], readyResponse.rawJSON)
+                    }
                     let initial = await manager.debugRunCatalogProjection(for: runID)
                     XCTAssertTrue(try XCTUnwrap(initial).isReady)
                     try await body(manager, agent, receipt, route)
@@ -1739,6 +1751,40 @@ import XCTest
                     _ = try? await held.value
                     throw error
                 }
+            }
+        }
+
+        func testFirstCatalogListResamplesAfterPreexistingInvalidation() async throws {
+            let invalidatedInitialResponse = OSAllocatedUnfairLock(initialState: false)
+            try await withReadyRunCatalogAgent(prepareInitialList: { manager, runID in
+                let liveRoute = await manager.authoritativeRunCatalogRouteToken(for: runID)
+                let route = try XCTUnwrap(liveRoute)
+                await manager.debugSetSessionLinkCatalogEndpointsForTesting(
+                    anyActive: [route.observerEndpoint],
+                    outbound: [route.observerEndpoint]
+                )
+                await manager.notifyToolListChangedForAgentSession(route.observerEndpoint.sessionID, forceRelist: true)
+                let seeded = await manager.debugRunCatalogProjection(for: runID)
+                let invalidation = try XCTUnwrap(seeded)
+                XCTAssertEqual(invalidation.routeToken, route)
+                XCTAssertNil(invalidation.returnedSurface)
+                XCTAssertFalse(invalidation.isReady)
+
+                await manager.debugSetBeforeCatalogResponseCommitForTesting {
+                    let beforeCommit = await manager.debugRunCatalogProjection(for: runID)
+                    XCTAssertEqual(beforeCommit?.routeToken, route)
+                    XCTAssertNil(beforeCommit?.returnedSurface)
+                    // Advance the watermark after the first sample and before it can commit.
+                    await manager.advanceRunCatalogCausalWatermark(for: runID)
+                    invalidatedInitialResponse.withLock { $0 = true }
+                }
+            }) { manager, agent, _, route in
+                XCTAssertTrue(invalidatedInitialResponse.withLock { $0 })
+                let latest = await manager.debugRunCatalogProjection(for: agent.runID)
+                let firstResponse = try XCTUnwrap(latest)
+                XCTAssertEqual(firstResponse.routeToken, route)
+                XCTAssertEqual(route.connectionID, agent.endpoint.connectionID)
+                XCTAssertEqual(firstResponse.returnedCatalog?[MCPWindowToolName.agentSessionLink]?.count, 1)
             }
         }
 
@@ -6479,7 +6525,8 @@ import XCTest
                 MCPWindowToolName.readFile,
                 MCPWindowToolName.search,
                 "bind_context"
-            ]
+            ],
+            beforeInitialToolList: (@Sendable () async throws -> Void)? = nil
         ) async throws -> PersistentMCPTestEndpoint {
             let connectionID = UUID()
             let sessionToken = overrideSessionToken ?? "persistent-mcp-distinct-\(label)-\(UUID().uuidString)"
@@ -6573,6 +6620,7 @@ import XCTest
                 _ = try MCPExportWatchdogIntegrationTests.responseObject(from: initialize)
                 try await startTask.value
                 try client.sendNotification(method: "notifications/initialized", params: [:])
+                try await beforeInitialToolList?()
                 let tools = try await client.request(method: "tools/list", params: [:])
                 let names = try Set(Self.toolNames(from: tools))
                 let missing = requiredToolNames.subtracting(names)
