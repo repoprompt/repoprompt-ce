@@ -568,6 +568,19 @@ extension CodexAgentModeCoordinator {
         let stopFence: AgentRunStartStopFence
     }
 
+    func captureCodexLaunchInput(for session: AgentTabSession) async throws -> AgentProviderLaunchInput? {
+        #if DEBUG
+            if routingOwner == nil { return nil }
+        #endif
+        guard let interactions else { throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+        let command = try interactions.codexHookCommand(for: session)
+        guard let host = command.writer.scope.executableHost else {
+            throw AgentHostWorkspaceResources.Failure.authorityUnavailable
+        }
+        let startup = try await host.captureStartupResources(for: command)
+        return try await startup.captureProviderLaunchInput(for: command)
+    }
+
     func ensureCodexNativeSession(
         session: AgentTabSession,
         policyAlreadyInstalled: Bool = false,
@@ -622,9 +635,18 @@ extension CodexAgentModeCoordinator {
         let runAttemptIDAtEntry = session.activeRunAttemptID
         let bootstrapStopFenceAtEntry = AgentRunStartStopFence(session: session)
         let effectiveRunState = semanticRunState ?? session.runState
+        let compactedThread = compactedCodexThread(for: session)
+        func canReconnectAfterCompaction(_ intent: CodexTurnRuntimeState.CompactionReconnect) -> Bool {
+            !session.terminalCommitInProgress && (
+                !session.runState.isActive || session.activeRunAttemptID != intent.attemptID || preserveFallbackQueueForReconnect
+            )
+        }
+        let reconnectAfterCompaction = compactedThread.map(canReconnectAfterCompaction) ?? false
+        let mayUseFreshThread = allowMissingRolloutFallback && compactedThread == nil
+        let maySkipResume = skipResumeWhenNoPriorCodexHistory && compactedThread == nil
         cancelCodexIdleShutdown(for: session.tabID)
 
-        if session.codexNeedsReconnect,
+        if session.codexNeedsReconnect || reconnectAfterCompaction,
            let activeController = session.codexController,
            activeController.hasActiveThread
         {
@@ -646,7 +668,7 @@ extension CodexAgentModeCoordinator {
                     session: session,
                     policyAlreadyInstalled: policyAlreadyInstalled,
                     deferPublicationUntilRouting: deferPublicationUntilRouting,
-                    allowMissingRolloutFallback: allowMissingRolloutFallback,
+                    allowMissingRolloutFallback: mayUseFreshThread,
                     forIdleNativeCompact: forIdleNativeCompact,
                     preserveFallbackQueueForReconnect: preserveFallbackQueueForReconnect,
                     skipResumeWhenNoPriorCodexHistory: false,
@@ -1064,6 +1086,9 @@ extension CodexAgentModeCoordinator {
             && hasActiveThread
             && !requiresTransportStart
             && !hasLiveRunRoute
+            // An active compacted turn can still have provider interactions. Ordinary
+            // re-adoption must reattach its listener and leave that controller in place.
+            && (compactedCodexThread(for: session).map(canReconnectAfterCompaction) ?? true)
         if shouldForceReconnectForMissingLiveRoute {
             logCodex("[AgentModeVM][CodexReconnect] forcing reconnect for tab \(session.tabID) because run \(runID) has cached tool policy but no live MCP route")
             let expectedController = session.codexController
@@ -1078,10 +1103,10 @@ extension CodexAgentModeCoordinator {
                 session: session,
                 policyAlreadyInstalled: policyAlreadyInstalled,
                 deferPublicationUntilRouting: deferPublicationUntilRouting,
-                allowMissingRolloutFallback: allowMissingRolloutFallback,
+                allowMissingRolloutFallback: mayUseFreshThread,
                 forIdleNativeCompact: forIdleNativeCompact,
                 preserveFallbackQueueForReconnect: preserveFallbackQueueForReconnect,
-                skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
+                skipResumeWhenNoPriorCodexHistory: maySkipResume,
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken,
                 providerLaunchInput: providerLaunchInput,
@@ -1173,7 +1198,7 @@ extension CodexAgentModeCoordinator {
             await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
             let routingReadinessResumeCandidate = Self.codexResumeCandidate(
                 for: session,
-                skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory
+                skipResumeWhenNoPriorCodexHistory: maySkipResume
             )
             let routingReadinessAttemptedResume = Self.isCodexResumeAttempt(routingReadinessResumeCandidate)
             if forIdleNativeCompact {
@@ -1191,9 +1216,10 @@ extension CodexAgentModeCoordinator {
                 session: session,
                 policyAlreadyInstalled: true,
                 deferPublicationUntilRouting: true,
-                allowMissingRolloutFallback: allowMissingRolloutFallback,
+                allowMissingRolloutFallback: mayUseFreshThread,
                 forIdleNativeCompact: forIdleNativeCompact,
-                skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
+                preserveFallbackQueueForReconnect: preserveFallbackQueueForReconnect,
+                skipResumeWhenNoPriorCodexHistory: maySkipResume,
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken,
                 providerLaunchInput: providerLaunchInput,
@@ -1415,7 +1441,7 @@ extension CodexAgentModeCoordinator {
         let developerInstructions = Self.codexDeveloperInstructionPlan(for: session)
         let resumeCandidate = Self.codexResumeCandidate(
             for: session,
-            skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory
+            skipResumeWhenNoPriorCodexHistory: maySkipResume
         )
         let existingRef = resumeCandidate
         guard let startController = session.codexController else { return }
@@ -1430,7 +1456,8 @@ extension CodexAgentModeCoordinator {
                 model: selection.model,
                 reasoningEffort: selection.reasoningEffort,
                 serviceTier: selection.serviceTier,
-                allowMissingRolloutFallback: allowMissingRolloutFallback,
+                allowMissingRolloutFallback: mayUseFreshThread,
+                requiredResumeThreadID: compactedThread?.threadID,
                 beforeStart: { await computerUseStartupIsCurrent(startController) }
             )
             guard await computerUseStartupIsCurrent(startController) else { return }
@@ -1512,7 +1539,8 @@ extension CodexAgentModeCoordinator {
                             model: selection.model,
                             reasoningEffort: selection.reasoningEffort,
                             serviceTier: selection.serviceTier,
-                            allowMissingRolloutFallback: allowMissingRolloutFallback,
+                            allowMissingRolloutFallback: mayUseFreshThread,
+                            requiredResumeThreadID: compactedThread?.threadID,
                             beforeStart: { await computerUseStartupIsCurrent(recoveredController) }
                         )
                         guard await computerUseStartupIsCurrent(recoveredController) else { return }

@@ -230,6 +230,17 @@ package final class CodexTurnRuntimeState {
         }
     }
 
+    package struct CompactionReconnect {
+        package let threadID: String
+        package let attemptID: UUID?
+
+        package init(threadID: String, attemptID: UUID?) {
+            self.threadID = threadID
+            self.attemptID = attemptID
+        }
+    }
+
+    package var compactionReconnect: CompactionReconnect?
     package var pendingTurnKind: TurnKind?
     package var pendingAuthRetryTurn: PendingAuthRetryTurn?
     package var authoritativeActiveTurn: AuthoritativeTurnIdentity?

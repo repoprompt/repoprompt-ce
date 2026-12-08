@@ -1688,8 +1688,8 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
 
             XCTAssertNotNil(fixture.session.contextCompactedAt, "shouldManage=\(shouldManage)")
             XCTAssertEqual(
-                fixture.session.codexNeedsReconnect,
-                shouldManage,
+                fixture.session.codexTurnState.compactionReconnect?.threadID,
+                shouldManage ? "lifecycle" : nil,
                 "Managed Codex sessions must reconnect after overseer compaction to re-apply MCP overrides"
             )
             await fixture.viewModel.test_codexCoordinator.shutdownCodexSession(fixture.session)
