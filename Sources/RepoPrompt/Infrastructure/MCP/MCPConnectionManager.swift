@@ -1090,6 +1090,11 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         let lifecycleGeneration: UInt64
     }
 
+    struct RunCatalogListReceipt: Equatable {
+        let socket: RunCatalogSocketIncarnation
+        let runID: UUID
+    }
+
     struct RunCatalogObservation: Equatable {
         let origin: RunCatalogObservationOrigin
         let runID: UUID
@@ -1159,8 +1164,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     var runCatalogObservationByRunID: [UUID: RunCatalogObservation] = [:]
-    /// A run observation may be an invalidation or belong to a predecessor socket.
-    var runCatalogListSuccessByConnectionID: [UUID: RunCatalogSocketIncarnation] = [:]
+    /// A run observation may be an invalidation, and a socket can move to a new run.
+    var runCatalogListSuccessByConnectionID: [UUID: RunCatalogListReceipt] = [:]
     // Projection revisions order delivery; causal watermarks qualify work within one run.
     var runCatalogProjectionRevision: UInt64 = 0
     var nextRunCatalogCausalWatermark: UInt64 = 0

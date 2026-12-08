@@ -133,11 +133,14 @@ extension ServerNetworkManager {
 
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
         let connectionID = incarnation.connectionID
-        guard runCatalogListSuccessByConnectionID[connectionID] != incarnation,
-              let runID = runIDByConnectionID[connectionID],
+        guard let runID = runIDByConnectionID[connectionID],
               let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
               let admissionRevision = runPolicyStateByRunID[runID]?.admissionRevision
         else {
+            return try await listToolsOnce(incarnation: incarnation)
+        }
+        let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+        guard runCatalogListSuccessByConnectionID[connectionID] != receipt else {
             return try await listToolsOnce(incarnation: incarnation)
         }
 
@@ -150,7 +153,7 @@ extension ServerNetworkManager {
             guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
                   runRoutingAuthorityGenerationByRunID[runID] == routingGeneration,
                   runPolicyStateByRunID[runID]?.admissionRevision == admissionRevision,
-                  runCatalogListSuccessByConnectionID[connectionID] != incarnation
+                  runCatalogListSuccessByConnectionID[connectionID] != receipt
             else { throw MCPError.internalError(detail) }
             return try await listToolsOnce(incarnation: incarnation)
         }
@@ -207,8 +210,8 @@ extension ServerNetworkManager {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
         }
-        if completed.shapingRoute != nil {
-            runCatalogListSuccessByConnectionID[incarnation.connectionID] = incarnation
+        if let route = completed.shapingRoute {
+            runCatalogListSuccessByConnectionID[incarnation.connectionID] = .init(socket: incarnation, runID: route.runID)
         }
         return completed.result
     }
