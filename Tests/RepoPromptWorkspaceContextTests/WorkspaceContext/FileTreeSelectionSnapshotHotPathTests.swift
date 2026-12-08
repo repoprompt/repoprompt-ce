@@ -177,8 +177,9 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
 
         // 2. mode == .none -> 0 visits, candidate rootCount preserved.
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
+        let sourcesPath = rootA.appendingPathComponent("Sources").path
         let nonePresentation = await store.makeCurrentSnapshotFileTreePresentation(
-            selection: selectedInAlpha,
+            selection: StoredSelection(selectedPaths: [sourcesPath]),
             request: WorkspaceFileTreePresentationRequest(
                 mode: .none,
                 filePathDisplay: .relative,
@@ -197,26 +198,33 @@ final class FileTreeSelectionSnapshotHotPathTests: XCTestCase {
         // 3. Pre-cancelled task -> 0 visits, empty content.
         await store.resetFileTreeFolderSnapshotVisitCountForTesting()
         let cancelledTask = Task {
-            await withTaskCancellationHandler {
-                await store.makeCurrentSnapshotFileTreePresentation(
-                    selection: selectedInAlpha,
-                    request: WorkspaceFileTreePresentationRequest(
-                        mode: .full,
-                        filePathDisplay: .relative,
-                        onlyIncludeRootsWithSelectedFiles: false,
-                        includeLegend: false,
-                        showCodeMapMarkers: false,
-                        rootScope: .visibleWorkspace
-                    ),
-                    lookupContext: .visibleWorkspace
-                )
-            } onCancel: {}
+            withUnsafeCurrentTask { $0?.cancel() }
+            XCTAssertTrue(Task.isCancelled)
+            let presentation = await store.makeCurrentSnapshotFileTreePresentation(
+                selection: selectedInAlpha,
+                request: WorkspaceFileTreePresentationRequest(
+                    mode: .full,
+                    filePathDisplay: .relative,
+                    onlyIncludeRootsWithSelectedFiles: false,
+                    includeLegend: false,
+                    showCodeMapMarkers: false,
+                    rootScope: .visibleWorkspace
+                ),
+                lookupContext: .visibleWorkspace
+            )
+            let expansion = await store.expandFolderInputToFiles(sourcesPath)
+            XCTAssertTrue(expansion.handled)
+            XCTAssertEqual(
+                expansion.files.map(\.standardizedRelativePath),
+                ["Sources/Alpha/Keep.swift", "Sources/Beta/Other.swift"]
+            )
+            return presentation
         }
-        cancelledTask.cancel()
         let cancelledPresentation = await cancelledTask.value
         let cancelledVisits = await store.fileTreeFolderSnapshotVisitCountValueForTesting()
         XCTAssertEqual(cancelledVisits, 0, "Cancelled task must bail before walking folder snapshots")
         XCTAssertEqual(cancelledPresentation.content, "")
+        XCTAssertEqual(cancelledPresentation.rootCount, 0)
     }
 
     func testManagedOnlyMaterializedFileVisibilityParityAcrossAutoAndSelectedModes() async throws {

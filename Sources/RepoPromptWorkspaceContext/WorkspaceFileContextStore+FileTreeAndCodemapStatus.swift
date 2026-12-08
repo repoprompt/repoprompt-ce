@@ -54,13 +54,13 @@ extension WorkspaceFileContextStore {
             }
         #endif
         let unmarkedSnapshot = await makeFileTreeSelectionSnapshot(
-            selection: selection,
+            selection: request.mode == .none ? StoredSelection() : selection,
             request: request,
             renderableCodemapFileIDs: [],
             profile: profile
         )
         let rootDisplayNames = await lookupContext.logicalRootDisplayNamesByRootID(store: self)
-        let renderableCodemapFileIDs = request.showCodeMapMarkers
+        let renderableCodemapFileIDs = request.showCodeMapMarkers && !Task.isCancelled
             ? currentRenderableCodemapFileIDs(rootScope: request.rootScope)
             : Set<UUID>()
         let snapshot = fileTreeSnapshot(
@@ -91,7 +91,7 @@ extension WorkspaceFileContextStore {
         profile: PathLocateProfile
     ) async -> WorkspaceFileTreePresentation {
         let snapshot = await makeFileTreeSelectionSnapshot(
-            selection: selection,
+            selection: request.mode == .none ? StoredSelection() : selection,
             request: request,
             renderableCodemapFileIDs: renderableCodemapFileIDs,
             profile: profile
@@ -134,34 +134,25 @@ extension WorkspaceFileContextStore {
         renderableCodemapFileIDs: Set<UUID>,
         showCodeMapMarkers: Bool
     ) -> FileTreeSelectionSnapshot {
-        guard !Task.isCancelled else {
-            return FileTreeSelectionSnapshot(
-                roots: [],
-                selectedFileIDs: snapshot.selectedFileIDs,
-                mode: snapshot.mode,
-                showFullPaths: snapshot.showFullPaths,
-                onlyIncludeRootsWithSelectedFiles: snapshot.onlyIncludeRootsWithSelectedFiles,
-                includeLegend: snapshot.includeLegend,
-                showCodeMapMarkers: showCodeMapMarkers,
-                maxDepth: snapshot.maxDepth,
-                candidateRootCount: snapshot.candidateRootCount
-            )
+        let roots: [FileTreeFolderSnapshot] = if Task.isCancelled {
+            []
+        } else {
+            snapshot.roots.compactMap {
+                fileTreeFolderSnapshot($0, renderableCodemapFileIDs: renderableCodemapFileIDs)
+            }
         }
+        // A later root can be interrupted after earlier roots were mapped.
+        let isCancelled = Task.isCancelled
         return FileTreeSelectionSnapshot(
-            roots: snapshot.roots.compactMap {
-                fileTreeFolderSnapshot(
-                    $0,
-                    renderableCodemapFileIDs: renderableCodemapFileIDs
-                )
-            },
-            selectedFileIDs: snapshot.selectedFileIDs,
+            roots: isCancelled ? [] : roots,
+            selectedFileIDs: isCancelled ? [] : snapshot.selectedFileIDs,
             mode: snapshot.mode,
             showFullPaths: snapshot.showFullPaths,
             onlyIncludeRootsWithSelectedFiles: snapshot.onlyIncludeRootsWithSelectedFiles,
             includeLegend: snapshot.includeLegend,
             showCodeMapMarkers: showCodeMapMarkers,
             maxDepth: snapshot.maxDepth,
-            candidateRootCount: snapshot.candidateRootCount
+            candidateRootCount: isCancelled ? 0 : snapshot.candidateRootCount
         )
     }
 
@@ -231,7 +222,7 @@ extension WorkspaceFileContextStore {
             if let folder = result.folder,
                let state = rootStatesByID[folder.rootID]
             {
-                selectedStoreFileIDs.formUnion(descendantFileIDs(in: folder.id, state: state))
+                selectedStoreFileIDs.formUnion(descendantFileIDs(in: folder.id, state: state, checksCancellation: true))
             }
         }
         for (path, _) in selection.slices {
@@ -331,14 +322,15 @@ extension WorkspaceFileContextStore {
         return true
     }
 
-    func descendantFileIDs(in folderID: UUID, state: RootState) -> Set<UUID> {
-        guard !Task.isCancelled else { return [] }
+    /// Directory expansion promises a complete result. Only a speculative tree walk can bail out.
+    func descendantFileIDs(in folderID: UUID, state: RootState, checksCancellation: Bool = false) -> Set<UUID> {
+        if checksCancellation, Task.isCancelled { return [] }
         var fileIDs = Set((state.childFileIDsByFolderID[folderID] ?? []).filter(isDiscoverableFileID))
         for childFolderID in (state.childFolderIDsByFolderID[folderID] ?? []).filter(isDiscoverableFolderID) {
-            if Task.isCancelled { break }
-            fileIDs.formUnion(descendantFileIDs(in: childFolderID, state: state))
+            if checksCancellation, Task.isCancelled { return [] }
+            fileIDs.formUnion(descendantFileIDs(in: childFolderID, state: state, checksCancellation: checksCancellation))
         }
-        return fileIDs
+        return checksCancellation && Task.isCancelled ? [] : fileIDs
     }
 
     func makeFileTreeSelectionSnapshot(
@@ -360,19 +352,7 @@ extension WorkspaceFileContextStore {
         renderableCodemapFileIDs: Set<UUID>,
         profile: PathLocateProfile
     ) async -> FileTreeSelectionSnapshot {
-        if Task.isCancelled {
-            return FileTreeSelectionSnapshot(
-                roots: [],
-                selectedFileIDs: selectedStoreFileIDs,
-                mode: request.mode.rawValue,
-                showFullPaths: request.filePathDisplay == .full,
-                onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
-                includeLegend: request.includeLegend,
-                showCodeMapMarkers: request.showCodeMapMarkers,
-                maxDepth: request.maxDepth,
-                candidateRootCount: 0
-            )
-        }
+        if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
         let trimmedStartPath = request.startPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmedStartPath, !trimmedStartPath.isEmpty else {
             return makeFileTreeSelectionSnapshot(
@@ -418,19 +398,7 @@ extension WorkspaceFileContextStore {
         renderableCodemapFileIDs: Set<UUID>,
         startFolder: WorkspaceFolderRecord?
     ) -> FileTreeSelectionSnapshot {
-        if Task.isCancelled {
-            return FileTreeSelectionSnapshot(
-                roots: [],
-                selectedFileIDs: selectedStoreFileIDs,
-                mode: request.mode.rawValue,
-                showFullPaths: request.filePathDisplay == .full,
-                onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
-                includeLegend: request.includeLegend,
-                showCodeMapMarkers: request.showCodeMapMarkers,
-                maxDepth: request.maxDepth,
-                candidateRootCount: 0
-            )
-        }
+        if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
         let selectedFileIDs = selectedStoreFileIDs
         let explicitlyIncludedManagedOnlyFileIDs = request.mode == .selected
             ? Set(selectedFileIDs.filter { managedOnlyFileIDs.contains($0) })
@@ -494,10 +462,7 @@ extension WorkspaceFileContextStore {
                 var builtRoots: [FileTreeFolderSnapshot] = []
                 builtRoots.reserveCapacity(candidateRoots.count)
                 for candidate in candidateRoots {
-                    if Task.isCancelled {
-                        builtRoots.removeAll()
-                        break
-                    }
+                    if Task.isCancelled { break }
                     if shouldFilterRootsToSelection, !includedSelectedAncestorFolderIDs.contains(candidate.folder.id) {
                         continue
                     }
@@ -520,6 +485,7 @@ extension WorkspaceFileContextStore {
             }
         }
 
+        if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
         return FileTreeSelectionSnapshot(
             roots: roots,
             selectedFileIDs: selectedFileIDs,
@@ -530,6 +496,20 @@ extension WorkspaceFileContextStore {
             showCodeMapMarkers: request.showCodeMapMarkers,
             maxDepth: request.maxDepth,
             candidateRootCount: candidateRootCount
+        )
+    }
+
+    private func cancelledFileTreeSnapshot(for request: WorkspaceFileTreeSnapshotRequest) -> FileTreeSelectionSnapshot {
+        FileTreeSelectionSnapshot(
+            roots: [],
+            selectedFileIDs: [],
+            mode: request.mode.rawValue,
+            showFullPaths: request.filePathDisplay == .full,
+            onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
+            includeLegend: request.includeLegend,
+            showCodeMapMarkers: request.showCodeMapMarkers,
+            maxDepth: request.maxDepth,
+            candidateRootCount: 0
         )
     }
 
