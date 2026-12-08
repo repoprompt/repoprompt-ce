@@ -313,7 +313,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
             host.discovery = [.init(epoch: .init(windowID: 1, workspaceID: observer.workspaceID, generation: 1), isComplete: true)]
             let delegate = PreparationDelegate(host: host)
             delegate.freezeDuringPreparation = interrupted
-            let coordinator = AgentSessionOversightLaunchCoordinator(delegate: delegate)
+            let coordinator = AgentSessionOversightLaunchCoordinator(delegate: delegate, deletionStatus: { _ in .live })
             let token = AgentSessionOversightIntentToken(storeProcessGeneration: UUID(), pair: pair, pairRevision: 1)
             coordinator.loadLaunchEntries(.init(source: .loaded, storeRevision: 1, tokenByPair: [pair: token]), automaticRestoreEnabled: true)
             coordinator.updateTopologyState(.completeAllEntriesConsumed)

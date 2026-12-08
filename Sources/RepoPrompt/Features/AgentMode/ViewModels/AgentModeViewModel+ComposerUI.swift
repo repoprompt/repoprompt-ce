@@ -21,7 +21,7 @@ extension AgentModeViewModel {
     func composerOracleBackgroundCancelTarget(tabID: UUID?) -> OracleBackgroundCancelTarget? {
         guard let tabID, let session = sessions[tabID], !session.runState.isActive,
               session.activeRunAttemptID == nil, !session.bindingTransitionInProgress,
-              freshTaskRoutingByTabID[tabID] == nil,
+              composerSubmitRuntime[freshTaskRouting: tabID] == nil,
               let owner = session.oracleBackgroundOwner,
               session.persistentSessionBindingIdentity == owner.binding,
               workspaceManager?.activeWorkspaceID == owner.workspaceID,

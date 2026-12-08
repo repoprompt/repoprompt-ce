@@ -12,7 +12,7 @@ import XCTest
 @MainActor
 final class AgentSessionLinkObservationSignalTests: XCTestCase {
     private func makeSession() -> (AgentTabSession, () -> Int, AnyCancellable) {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let counter = Counter()
         let cancellable = session.monitorObservationSignal.sink { _ in counter.value += 1 }
         return (session, { counter.value }, cancellable)
@@ -47,7 +47,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
     // MARK: - Non-replaying contract
 
     func testSignalDoesNotReplayToNewSubscribers() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
 
         // A `PassthroughSubject` was chosen over an `@Published` counter precisely so a late

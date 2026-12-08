@@ -198,7 +198,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     #endif
     let authRecovery: any CodexManagedAuthRecovering
     let codexHookApprovalSettings: any CodexHookApprovalSettingsProviding
-    private var codexModelsSubscriptionTask: Task<Void, Never>?
     let commandRunningStatusCoalesceDelayNanos: UInt64 = 75_000_000
     let commandRunningLiveOutputCoalesceDelayNanos: UInt64 = 225_000_000
     let assistantDeltaFlushDelayNanos: UInt64 = 75_000_000
@@ -345,7 +344,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func attachPresentation(_ viewModel: AgentModeViewModel?) {
         presentationOwner = viewModel
-        if viewModel == nil { stopCodexModelsSubscription() }
     }
 
     func installExecutionServices(
@@ -407,7 +405,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     func stop() {
-        stopCodexModelsSubscription()
         stopRuntimeTasksForManagedLogout()
     }
 
@@ -419,43 +416,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         codexRecoveryAttemptKeys.removeAll()
         codexActiveReattachAttemptKeys.removeAll()
         codexReattachReconciliationsByTabID.removeAll()
-    }
-
-    func updateCodexModelPolling() {
-        guard let presentationOwner else { return }
-        if presentationOwner.selectedAgent == .codexExec {
-            startCodexModelsSubscriptionIfNeeded()
-        } else {
-            stopCodexModelsSubscription()
-        }
-    }
-
-    private func startCodexModelsSubscriptionIfNeeded() {
-        guard codexModelsSubscriptionTask == nil else { return }
-        codexModelsSubscriptionTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await CodexModelPollingService.shared.subscribe()
-            for await snapshot in stream {
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard snapshot.isAuthorizedForPublication,
-                          let self,
-                          let presentationOwner
-                    else { return }
-                    // Update UI state — registry updates are owned by the polling service
-                    presentationOwner.updateCodexDynamicModels(snapshot.models)
-                    // Preserve existing "normalize selection after refresh" behavior
-                    if let session = presentationOwner.activeSession, session.selectedAgent == .codexExec {
-                        normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
-                    }
-                }
-            }
-        }
-    }
-
-    private func stopCodexModelsSubscription() {
-        codexModelsSubscriptionTask?.cancel()
-        codexModelsSubscriptionTask = nil
     }
 
     func modelOptions(
@@ -759,34 +719,29 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
     func normalizeCodexSelectionForSession(
         _ session: AgentTabSession,
-        preservingExplicitEffort: Bool
+        preservingExplicitEffort: Bool,
+        updateBindings: (@MainActor (String, String?) -> Void)? = nil
     ) {
-        guard session.selectedAgent == .codexExec else {
+        if session.selectedAgent == .codexExec {
+            let normalizedModel = Self.normalizedCodexSelectionModelRaw(from: session.selectedModelRaw)
+            let chosenEffort = selectionPolicy(
+                forModelRaw: normalizedModel, includeGlobalFallback: preservingExplicitEffort
+            ).reasoningEffort(
+                modelRaw: session.selectedModelRaw,
+                explicitRaw: preservingExplicitEffort ? session.selectedReasoningEffortRaw : nil
+            )
+            session.selectedModelRaw = normalizedModel
+            session.selectedReasoningEffortRaw = chosenEffort?.rawValue
+        } else {
             session.selectedReasoningEffortRaw = nil
-            if session.tabID == presentationOwner?.currentTabID {
-                presentationOwner?.applyCodexSelectionToBindings(
-                    modelRaw: session.selectedModelRaw,
-                    reasoningEffortRaw: nil
-                )
-            }
-            return
         }
 
-        let normalizedModel = Self.normalizedCodexSelectionModelRaw(from: session.selectedModelRaw)
-        let chosenEffort = selectionPolicy(
-            forModelRaw: normalizedModel, includeGlobalFallback: preservingExplicitEffort
-        ).reasoningEffort(
-            modelRaw: session.selectedModelRaw,
-            explicitRaw: preservingExplicitEffort ? session.selectedReasoningEffortRaw : nil
-        )
-
-        session.selectedModelRaw = normalizedModel
-        session.selectedReasoningEffortRaw = chosenEffort?.rawValue
-
-        if session.tabID == presentationOwner?.currentTabID {
+        if let updateBindings {
+            updateBindings(session.selectedModelRaw, session.selectedReasoningEffortRaw)
+        } else if session.tabID == presentationOwner?.currentTabID {
             presentationOwner?.applyCodexSelectionToBindings(
-                modelRaw: normalizedModel,
-                reasoningEffortRaw: chosenEffort?.rawValue
+                modelRaw: session.selectedModelRaw,
+                reasoningEffortRaw: session.selectedReasoningEffortRaw
             )
         }
     }

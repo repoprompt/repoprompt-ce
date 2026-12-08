@@ -13,16 +13,8 @@ extension MCPPhysicalOracleToolService {
         else { return nil }
         guard context.tabID == tabID, let workspaceID = context.workspaceID,
               window.workspaceManager.activeWorkspaceID == workspaceID,
-              let sessionID = context.activeAgentSessionID, let runID = context.runID
-        else { return nil }
-        let resolvedSession: AgentTabSession? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-            sessionID: sessionID, expectedWorkspaceID: workspaceID
-        ), writer.isCurrent, writer.session.tabID == tabID {
-            writer.session
-        } else {
-            window.agentModeViewModel.session(for: tabID, createIfNeeded: false)
-        }
-        guard let session = resolvedSession,
+              let sessionID = context.activeAgentSessionID, let runID = context.runID,
+              let session = window.agentModeViewModel.session(for: tabID, createIfNeeded: false),
               session.activeAgentSessionID == sessionID, session.runID == runID,
               session.permitsBoundOperationAndSave, !session.bindingTransitionInProgress,
               let binding = session.persistentSessionBindingIdentity,
@@ -31,19 +23,12 @@ extension MCPPhysicalOracleToolService {
         else { return nil }
         let owner = OracleBackgroundInvocationRegistry.Owner(workspaceID: workspaceID, binding: binding)
         return OracleBackgroundCaller(session: session, owner: owner, runID: runID, bindingTransitionGeneration: session.bindingTransitionGeneration, stopFence: .init(session: session)) {
-            let liveSession: AgentTabSession? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-                sessionID: owner.binding.sessionID, expectedWorkspaceID: owner.workspaceID
-            ), writer.isCurrent, writer.session.tabID == owner.binding.tabID {
-                writer.session
-            } else {
-                window.agentModeViewModel.session(for: owner.binding.tabID, createIfNeeded: false)
-            }
-            return !window.isClosing && !WindowStatesManager.shared.isTerminating && !window.workspaceManager.isSwitchingWorkspace
+            !window.isClosing && !WindowStatesManager.shared.isTerminating && !window.workspaceManager.isSwitchingWorkspace
                 && !session.bindingTransitionInProgress && !session.worktreeBindingTransitionInProgress && !session.isChangingExecutionLocation
                 && !AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: owner.binding.sessionID)
                 && !AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: owner.binding.sessionID)
                 && window.workspaceManager.activeWorkspaceID == owner.workspaceID
-                && liveSession === session
+                && window.agentModeViewModel.session(for: owner.binding.tabID, createIfNeeded: false) === session
                 && session.persistentSessionBindingIdentity == owner.binding
         }
     }

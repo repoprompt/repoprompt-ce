@@ -6,9 +6,9 @@ import XCTest
 @MainActor
 final class AgentSessionPresentationRuntimeTests: XCTestCase {
     func testDetachLeavesWriterAndActivityOwnedWithoutPresentation() throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let workspaceID = UUID(), sessionID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
         session.runState = .running
@@ -40,7 +40,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testPresenterClosedToAdmissionStillReceivesTerminalActivityUntilDetach() {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let events = Events()
         var closing = false
         var sink = events.sink
@@ -61,7 +61,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testOldDetachCannotDisconnectNewAttachmentAndRecycledTabCannotReceiveCallbacks() {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let oldEvents = Events(), newEvents = Events(), replacementEvents = Events()
         let old = runtime.attach(session, sink: oldEvents.sink)
         let current = runtime.attach(session, sink: newEvents.sink)
@@ -71,7 +71,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(oldEvents.refreshes, 0)
         XCTAssertEqual(newEvents.refreshes, 1)
         runtime.detach(current)
-        let replacement = AgentTabSession(tabID: session.tabID)
+        let replacement = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
         _ = runtime.attach(replacement, sink: replacementEvents.sink)
         hooks.requestUIRefresh(session, true)
         hooks.notifyAgentTurnComplete(session)
@@ -84,7 +84,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testReattachmentSeedsAlreadySettledStateWithoutReplayingCompletion() throws {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let outgoing = Events(), incoming = Events()
         let initial = runtime.attach(session, sink: outgoing.sink)
         let hooks = runtime.makeRunHooks()
@@ -116,7 +116,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testRejectedProvisionalAttachmentLeavesCurrentPresenterInstalled() {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let incumbent = Events(), candidate = Events()
         _ = runtime.attach(session, sink: incumbent.sink)
         var destinationIsCurrent = true
@@ -136,7 +136,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testReentrantSuccessorAttachmentPreventsObsoleteSeed() {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let obsolete = Events(), successor = Events()
         runtime.detachedSink = .init(turnComplete: { _ in }, turnFailed: { _, _ in }, stateChanged: {
             runtime.detachedSink = nil
@@ -155,7 +155,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testRouterHooksDoNotRetainOptionalPresenter() throws {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var presenter: Events? = Events()
         weak let weakPresenter = presenter
         _ = try runtime.attach(session, sink: XCTUnwrap(presenter?.sink))
@@ -169,7 +169,7 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
 
     func testDetachedSinkTakesOverOnlyAfterExactPresenterIsGone() throws {
         let runtime = AgentSessionPresentationRuntime()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         var complete = 0, failed = 0, stateChanges = 0
         runtime.detachedSink = .init(
             turnComplete: { _ in complete += 1 }, turnFailed: { _, _ in failed += 1 },

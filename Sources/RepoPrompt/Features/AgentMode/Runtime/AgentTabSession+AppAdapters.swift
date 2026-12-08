@@ -1,11 +1,21 @@
 import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
 
 /// App-side typed adapters over `AgentTabSession`'s and `AgentTabSessionUIState`'s
 /// module-boundary storage slots.
 @MainActor
 extension AgentTabSession {
+    convenience init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
+        self.init(tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: AgentTabSession.reconcileAppContextWindow)
+    }
+
+    static func reconcileAppContextWindow(_ session: AgentTabSession) {
+        guard ClaudeContextUsageEstimator.estimatesUsage(for: session.selectedAgent) else { return }
+        ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: false)
+    }
+
     var workflowSessionPolicy: AgentWorkflowAvailability.SessionPolicy {
         .init(taskLabelKind: mcpControlContext?.taskLabelKind, isParented: parentSessionID != nil, isMCPControlled: mcpControlContext != nil)
     }

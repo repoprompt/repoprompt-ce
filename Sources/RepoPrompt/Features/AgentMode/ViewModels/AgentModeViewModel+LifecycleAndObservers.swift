@@ -1329,6 +1329,7 @@ extension AgentModeViewModel {
                 codexCoordinator.stop()
                 claudeCoordinator.stop()
             }
+            stopCodexModelsSubscription()
             stopOpenCodeModelsSubscription()
             stopCursorModelsSubscription()
             let cancelledOwner = activeSessionIndexRefreshToken?.owner
@@ -1342,6 +1343,7 @@ extension AgentModeViewModel {
             }
             return
         }
+        updateCodexModelPolling()
         let targetTabID = pendingTabIDForLoad ?? currentTabID
         #if DEBUG
             let targetTabIDForLog = targetTabID?.uuidString.prefix(8).description ?? "nil"
@@ -1468,6 +1470,7 @@ extension AgentModeViewModel {
         workspaceAdoption?.refuse()
         queuedWorkspaceSwitchOwner = nil
         unregisterObserverRegistrations()
+        stopCodexModelsSubscription()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
         uiRefreshTask?.cancel()

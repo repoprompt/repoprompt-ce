@@ -29,12 +29,6 @@ final class AgentSessionDeletionRegistry {
                 registry?.isPermanentlyDeleted(sessionID: sessionID) ?? false
             }
         )
-        AgentSessionDeletionFence.isDeletionInProgress = { [weak registry] sessionID in
-            registry?.isDeletionInProgress(sessionID: sessionID) ?? false
-        }
-        AgentSessionDeletionFence.isPermanentlyDeleted = { [weak registry] sessionID in
-            registry?.isPermanentlyDeleted(sessionID: sessionID) ?? false
-        }
         return registry
     }()
 
@@ -246,6 +240,14 @@ final class AgentSessionDeletionRegistry {
 
     func state(forSessionID sessionID: UUID) -> State? {
         statesBySession[sessionID]
+    }
+
+    func deletionStatus(forSessionID sessionID: UUID) -> AgentSessionDeletionStatus {
+        switch state(forSessionID: sessionID) {
+        case .none: .live
+        case .some(.inProgress): .deleting
+        case .some(.committed): .deleted
+        }
     }
 
     /// Whether this session is mid-deletion.

@@ -34,7 +34,19 @@ extension AgentSessionRuntimeStore.WriterReceipt {
     }
 }
 
+@MainActor
 extension AgentSessionRuntimeStore {
+    static let shared = AgentSessionRuntimeStore()
+
+    convenience init() {
+        AgentSessionDataServiceAppIntegration.installHooks()
+        self.init(
+            deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
+            reconcileContextWindow: AgentTabSession.reconcileAppContextWindow,
+            configureScope: { $0.installAppHooksIfNeeded() }
+        )
+    }
+
     var retainedExecutionHosts: [AgentSessionRuntimeHost] {
         retainedExecutionHostStorage.compactMap { $0 as? AgentSessionRuntimeHost }
     }
@@ -141,8 +153,10 @@ extension AgentSessionRuntimeStore.Scope {
             await resolved?.linkExecution?.drainPendingSendEffects()
             await resolved?.linkExecution?.drainPendingStopEffects()
         }
-        appHooks.drainLinkSendAndStopEffectsForSession = { [weak resolved] session in
+        appHooks.drainLinkSendEffectsForSession = { [weak resolved] session in
             await resolved?.linkExecution?.drainPendingSendEffects(for: session)
+        }
+        appHooks.drainLinkStopEffectsForSession = { [weak resolved] session in
             await resolved?.linkExecution?.drainPendingStopEffects(for: session)
         }
         appHooks.drainWorktreeTransitions = { [weak resolved] in
@@ -306,12 +320,16 @@ extension AgentSessionPresentationRuntime {
         }
     }
 
+    func monitorProps(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps? {
+        monitorProjectionStorage[endpoint] as? AgentMonitorPillProps
+    }
+
     @discardableResult
     func storeMonitorProjection(
         _ props: AgentMonitorPillProps, for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         let superseded = monitorProjectionStorage.keys.filter { $0.tabID == endpoint.tabID && $0 != endpoint }
-        let existing = monitorProjectionStorage[endpoint] as? AgentMonitorPillProps
+        let existing = monitorProps(for: endpoint)
         guard !superseded.isEmpty || existing != props else { return false }
         for stale in superseded {
             monitorProjectionStorage.removeValue(forKey: stale)

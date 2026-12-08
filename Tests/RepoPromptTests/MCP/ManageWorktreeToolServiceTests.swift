@@ -1015,7 +1015,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionMultipleBindingsStillHonorIdentifyingSelectors() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.alpha, fixture.alphaPrime), (fixture.beta, fixture.betaPrime)])
                 let alphaPrimeID = try fixture.worktreeID(fixture.alphaPrime)
                 let betaPrimeID = try fixture.worktreeID(fixture.betaPrime)
@@ -1147,7 +1147,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
         }
 
         func testElectionRelativeSelectSelectorUsesTheElectedRepository() async throws {
-            try await withElectionFixture { fixture in
+            try await withElectionFixture(requiresCanonicalMutation: true) { fixture in
                 try fixture.bind([(fixture.beta, fixture.betaPrime)])
                 let bound = try XCTUnwrap(fixture.session.worktreeBindings.first)
                 let reply = try await fixture.manage([
@@ -1492,6 +1492,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             gitRootIndices: Set<Int> = [0, 1, 2],
             gammaLinkedToAlpha: Bool = false,
             adversarialOrder: Bool = true,
+            requiresCanonicalMutation: Bool = false,
             _ body: @escaping @MainActor (ElectionFixture) async throws -> Void
         ) async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver(rootNames: rootNames, configuration: { $0 }) { driver in
@@ -1514,8 +1515,13 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                     try FileManager.default.removeItem(at: roots[2].appendingPathComponent("README.md"))
                     _ = try git.runGit(["worktree", "add", "-b", "gamma-linked", roots[2].path, "HEAD"], at: roots[0])
                 }
+                let vm = driver.window.agentModeViewModel
+                let workspaceID = driver.fixture.workspace.id
+                let workspace = try XCTUnwrap(driver.manager.workspace(withID: workspaceID))
+                if requiresCanonicalMutation {
+                    _ = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+                }
                 if adversarialOrder {
-                    let workspace = try XCTUnwrap(driver.manager.workspace(withID: driver.fixture.workspace.id))
                     for root in roots {
                         await driver.files.unloadRootFolderPath(root.path)
                     }
@@ -1524,14 +1530,23 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                     }
                 }
 
-                let vm = driver.window.agentModeViewModel
-                let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
-                session.hasLoadedPersistedState = true
-                let sessionID = UUID()
-                vm.test_installLiveSession(session)
-                _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
-                session.recordRestorationAuthoritative(.persistedPayloadApplied)
-                vm.test_setAgentSessionSaver { _, _, _ in git.sandbox.appendingPathComponent("session.json") }
+                let saveURL = git.sandbox.appendingPathComponent("session.json")
+                let fixtureSession: (session: AgentModeViewModel.TabSession, sessionID: UUID)
+                if requiresCanonicalMutation {
+                    // Reordering replaces the root lifetimes, so compose the host on the newly loaded roots.
+                    await vm.handleWorkspaceSwitch(workspace)
+                    fixtureSession = try await Self.installCanonicalWorktreeSession(in: driver, saveURL: saveURL)
+                } else {
+                    let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
+                    session.hasLoadedPersistedState = true
+                    let sessionID = UUID()
+                    vm.test_installLiveSession(session)
+                    _ = vm.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true)
+                    session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                    vm.test_setAgentSessionSaver { _, _, _ in saveURL }
+                    fixtureSession = (session, sessionID)
+                }
+                let (session, sessionID) = fixtureSession
                 let tools = await driver.window.mcpServer.windowMCPTools
                 let gitTool = try XCTUnwrap(tools.first { $0.name == "git" })
                 let manageTool = try XCTUnwrap(tools.first { $0.name == "manage_worktree" })
@@ -1642,6 +1657,49 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             }
         }
 
+        private static func installCanonicalWorktreeSession(
+            in driver: ContextBuilderMultiRootDiscoveryDriver, saveURL: URL
+        ) async throws -> (session: AgentModeViewModel.TabSession, sessionID: UUID) {
+            let vm = driver.window.agentModeViewModel
+            let workspaceID = driver.fixture.workspace.id
+            let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceID)
+            let host = vm.runtimeHost
+            let activation = try XCTUnwrap(adopted ? host.workspaceActivation : nil, "Worktree mutations require the canonical Agent host.")
+            _ = try XCTUnwrap(host.scope.worktrees.effects, "The adopted host must own its worktree effects.")
+            let runtime = try XCTUnwrap(driver.fixture.runtime)
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: driver.window.windowID)
+            let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
+            let snapshot = try XCTUnwrap(canonical)
+            var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+            let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
+            let sessionID = UUID()
+            workspace.composeTabs[index].activeAgentSessionID = sessionID
+            let persisted = AgentSession(
+                id: sessionID, workspaceID: workspaceID, composeTabID: driver.tabID,
+                name: workspace.composeTabs[index].name, agentKind: AgentProviderKind.claudeCode.rawValue,
+                autoWakeOnOversightUpdates: false
+            )
+            _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+            let commit = try await authority.replaceWorkingFailClosed(
+                workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
+            )
+            XCTAssertEqual(commit.disposition, .applied)
+            let projection = try XCTUnwrap(driver.window.domainWorkspacePresentationBridgeForTesting)
+            let refreshed = await projection.refreshForAgentAdmission()
+            XCTAssertTrue(refreshed)
+            let session = await vm.ensureSessionReady(tabID: driver.tabID, reconnectActiveProviders: false, expectedWorkspaceID: workspaceID)
+            XCTAssertEqual(session.activeAgentSessionID, sessionID)
+            _ = try XCTUnwrap(
+                session.activeAgentSessionID == sessionID && host.scope.sessions[driver.tabID] === session && session.permitsBoundOperationAndSave
+                    ? session.currentRestorationBindingToken : nil,
+                "Worktree provider operations require the exact restored writer in the adopted host."
+            )
+            let rootLease = try XCTUnwrap(activation.catalogFileLease)
+            XCTAssertTrue(rootLease.rootsAreCurrent, "The adopted host must retain the current workspace roots.")
+            vm.test_setAgentSessionSaver { _, _, _ in saveURL }
+            return (session, sessionID)
+        }
+
         private func withProvider(_ body: @escaping @MainActor (Fixture) async throws -> Void) async throws {
             try await ContextBuilderMultiRootDiscoveryDriver.withDriver { driver in
                 let git = try ReviewGitRepositoryFixture(parentDirectory: driver.fixture.base)
@@ -1653,38 +1711,10 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let physical = git.sandbox.appendingPathComponent("physical")
                 _ = try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
                 let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
-                let vm = driver.window.agentModeViewModel
-                let adopted = await vm.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: driver.fixture.workspace.id)
-                _ = try XCTUnwrap(adopted ? vm.runtimeHost.workspaceActivation : nil, "Wait for the canonical Agent host, not just Git-data setup.")
+                let (session, sessionID) = try await Self.installCanonicalWorktreeSession(
+                    in: driver, saveURL: git.sandbox.appendingPathComponent("session.json")
+                )
                 let runtime = try XCTUnwrap(driver.fixture.runtime)
-                let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: driver.window.windowID)
-                let workspaceID = driver.fixture.workspace.id
-                let canonical = await authority.canonicalWorkspaceSnapshot(workspaceID)
-                let snapshot = try XCTUnwrap(canonical)
-                var workspace = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
-                let index = try XCTUnwrap(workspace.composeTabs.firstIndex { $0.id == driver.tabID })
-                let sessionID = UUID()
-                workspace.composeTabs[index].activeAgentSessionID = sessionID
-                let persisted = AgentSession(
-                    id: sessionID, workspaceID: workspaceID, composeTabID: driver.tabID,
-                    name: workspace.composeTabs[index].name, agentKind: AgentProviderKind.claudeCode.rawValue,
-                    autoWakeOnOversightUpdates: false
-                )
-                _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
-                let commit = try await authority.replaceWorkingFailClosed(
-                    workspace, fileURL: snapshot.document.fileURL, expectedWorkspaceRevision: snapshot.revisions.workingRevision
-                )
-                XCTAssertEqual(commit.disposition, .applied)
-                let projection = try XCTUnwrap(driver.window.domainWorkspacePresentationBridgeForTesting)
-                let refreshed = await projection.refreshForAgentAdmission()
-                XCTAssertTrue(refreshed)
-                let session = await vm.ensureSessionReady(tabID: driver.tabID, reconnectActiveProviders: false, expectedWorkspaceID: workspaceID)
-                XCTAssertEqual(session.activeAgentSessionID, sessionID)
-                _ = try XCTUnwrap(
-                    session.permitsBoundOperationAndSave ? session.currentRestorationBindingToken : nil,
-                    "Worktree provider operations require an already-restored session."
-                )
-                vm.test_setAgentSessionSaver { _, _, _ in git.sandbox.appendingPathComponent("session.json") }
                 let tools = await driver.window.mcpServer.windowMCPTools
                 let tool = try XCTUnwrap(tools.first { $0.name == "manage_worktree" })
                 let security = DomainToolInvocationSecurityContext(
