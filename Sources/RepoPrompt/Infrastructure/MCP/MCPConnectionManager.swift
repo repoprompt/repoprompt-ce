@@ -1159,6 +1159,8 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     var runCatalogObservationByRunID: [UUID: RunCatalogObservation] = [:]
+    /// A run observation may be an invalidation or belong to a predecessor socket.
+    var runCatalogListSuccessByConnectionID: [UUID: RunCatalogSocketIncarnation] = [:]
     // Projection revisions order delivery; causal watermarks qualify work within one run.
     var runCatalogProjectionRevision: UInt64 = 0
     var nextRunCatalogCausalWatermark: UInt64 = 0

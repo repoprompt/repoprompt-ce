@@ -133,8 +133,8 @@ extension ServerNetworkManager {
 
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
         let connectionID = incarnation.connectionID
-        guard let runID = runIDByConnectionID[connectionID],
-              runCatalogObservationByRunID[runID] == nil,
+        guard runCatalogListSuccessByConnectionID[connectionID] != incarnation,
+              let runID = runIDByConnectionID[connectionID],
               let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
               let admissionRevision = runPolicyStateByRunID[runID]?.admissionRevision
         else {
@@ -145,11 +145,12 @@ extension ServerNetworkManager {
             return try await listToolsOnce(incarnation: incarnation)
         } catch let MCPError.internalError(detail) where detail == Self.runCatalogNotReadyDetail {
             try Task.checkCancellation()
-            // A newly routed client may race its first notification. Re-read from scratch on
-            // the same socket and admission once. Established observations still reject stale lists.
+            // A newly routed socket may race its first notification. Resample once on the same
+            // admission while it still has no successful list. Established sockets reject stale lists.
             guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
                   runRoutingAuthorityGenerationByRunID[runID] == routingGeneration,
-                  runPolicyStateByRunID[runID]?.admissionRevision == admissionRevision
+                  runPolicyStateByRunID[runID]?.admissionRevision == admissionRevision,
+                  runCatalogListSuccessByConnectionID[connectionID] != incarnation
             else { throw MCPError.internalError(detail) }
             return try await listToolsOnce(incarnation: incarnation)
         }
@@ -205,6 +206,9 @@ extension ServerNetworkManager {
             {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
+        }
+        if completed.shapingRoute != nil {
+            runCatalogListSuccessByConnectionID[incarnation.connectionID] = incarnation
         }
         return completed.result
     }
