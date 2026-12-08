@@ -766,12 +766,14 @@ package extension AgentTabSession {
     ) {
         let updatedItem = invalidatingQuietCertificate(in: proposedItem, previous: previousItem)
         guard updatedItem != previousItem else { return }
-        var candidateItems = items
-        candidateItems[index] = updatedItem
-        if commitRepairedSourceItemsIfNeeded(candidateItems, diagnosticContext: diagnosticContext) {
-            lastActivityAt = Date()
-            isDirty = true
-            return
+        if updatedItem.id != previousItem.id {
+            var candidateItems = items
+            candidateItems[index] = updatedItem
+            if commitRepairedSourceItemsIfNeeded(candidateItems, diagnosticContext: diagnosticContext) {
+                lastActivityAt = Date()
+                isDirty = true
+                return
+            }
         }
         if let owner = activeRunOwnership, let start = quietLedger.startKey(owner: owner),
            previousItem.sequenceIndex >= start || updatedItem.sequenceIndex >= start,
@@ -803,6 +805,35 @@ package extension AgentTabSession {
             mutation: .mutate(index: index, itemKind: updatedItem.kind),
             diagnosticContext: "mutateItem"
         )
+    }
+
+    /// Fast-path streaming append for an active assistant bubble. Avoids retaining a pre-mutation
+    /// copy for O(N) string equality or re-scanning duplicate IDs when only `.text` grows.
+    @discardableResult
+    func appendAssistantText(_ delta: String, at index: Int) -> Bool {
+        guard !delta.isEmpty,
+              items.indices.contains(index),
+              items[index].kind == .assistant,
+              items[index].isStreaming
+        else {
+            return false
+        }
+        let itemID = items[index].id
+        let hadQuietCertificate = items[index].quietCheckInWakeID != nil
+        suppressSourceItemsChanged = true
+        items[index].text += delta
+        if hadQuietCertificate {
+            items[index].quietCheckInWakeID = nil
+        }
+        suppressSourceItemsChanged = false
+        if hadQuietCertificate {
+            invalidateQuietSourceCaches(for: itemID)
+        }
+        nextSequenceIndex = max(nextSequenceIndex, items[index].sequenceIndex + 1)
+        finishIncrementalSourceItemsMutation(.mutate(index: index, itemKind: .assistant))
+        lastActivityAt = Date()
+        isDirty = true
+        return true
     }
 
     @discardableResult

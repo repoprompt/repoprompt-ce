@@ -1470,23 +1470,38 @@ package struct AgentTranscriptPresentationSnapshot: Equatable {
         self.rawToolResultPayloadRenderRevisionByItemID = rawToolResultPayloadRenderRevisionByItemID
     }
 
+    private static func arraysEqualFast<T: Equatable>(_ lhs: [T], _ rhs: [T]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if lhs.isEmpty { return true }
+        let sameStorage = lhs.withUnsafeBufferPointer { lhsBuffer in
+            rhs.withUnsafeBufferPointer { rhsBuffer in
+                lhsBuffer.baseAddress == rhsBuffer.baseAddress
+            }
+        }
+        if sameStorage { return true }
+        return lhs.last == rhs.last && lhs == rhs
+    }
+
     package func contentEqualsExcludingPerformance(_ other: Self) -> Bool {
-        tabID == other.tabID
-            && visibleBlocks == other.visibleBlocks
-            && workingBlocks == other.workingBlocks
-            && visibleRows == other.visibleRows
-            && workingRows == other.workingRows
-            && rowAnchorIndex == other.rowAnchorIndex
+        guard tabID == other.tabID,
+              archivedHistoryState == other.archivedHistoryState,
+              isCompressedHistoryRevealed == other.isCompressedHistoryRevealed,
+              isTranscriptWindowExpanded == other.isTranscriptWindowExpanded,
+              isWindowCappedWhileActive == other.isWindowCappedWhileActive,
+              bindingsHydrated == other.bindingsHydrated,
+              hydratedPersistentBinding == other.hydratedPersistentBinding,
+              hydratedBindingTransitionGeneration == other.hydratedBindingTransitionGeneration,
+              metadata == other.metadata,
+              rawToolResultPayloadRenderRevisionByItemID == other.rawToolResultPayloadRenderRevisionByItemID,
+              Self.arraysEqualFast(visibleBlocks, other.visibleBlocks),
+              Self.arraysEqualFast(workingBlocks, other.workingBlocks),
+              Self.arraysEqualFast(visibleRows, other.visibleRows),
+              Self.arraysEqualFast(workingRows, other.workingRows)
+        else {
+            return false
+        }
+        return rowAnchorIndex == other.rowAnchorIndex
             && anchorBlockIndex == other.anchorBlockIndex
-            && archivedHistoryState == other.archivedHistoryState
-            && isCompressedHistoryRevealed == other.isCompressedHistoryRevealed
-            && isTranscriptWindowExpanded == other.isTranscriptWindowExpanded
-            && isWindowCappedWhileActive == other.isWindowCappedWhileActive
-            && bindingsHydrated == other.bindingsHydrated
-            && hydratedPersistentBinding == other.hydratedPersistentBinding
-            && hydratedBindingTransitionGeneration == other.hydratedBindingTransitionGeneration
-            && metadata == other.metadata
-            && rawToolResultPayloadRenderRevisionByItemID == other.rawToolResultPayloadRenderRevisionByItemID
     }
 
     package func hasVisiblePresentationDelta(comparedTo other: Self) -> Bool {
@@ -1764,8 +1779,10 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
     package var latestWorkspaceContextItem: AgentChatItem?
     package var latestManageSelectionItem: AgentChatItem?
     package var latestContextBuilderItem: AgentChatItem?
-    package var estimatedTranscriptTokens: Int?
+    package let estimatedTranscriptTokens: Int?
     package var selectedAgent: AgentProviderKind?
+    /// Exact input to the estimate, available when built from a transcript.
+    let transcriptCharacterCount: Int?
 
     package init(
         observedReadFiles: Set<String> = [],
@@ -1773,13 +1790,19 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
         latestManageSelectionItem: AgentChatItem? = nil,
         latestContextBuilderItem: AgentChatItem? = nil,
         estimatedTranscriptTokens: Int? = nil,
-        selectedAgent: AgentProviderKind? = nil
+        selectedAgent: AgentProviderKind? = nil,
+        transcriptCharacterCount: Int? = nil
     ) {
         self.observedReadFiles = observedReadFiles
         self.latestWorkspaceContextItem = latestWorkspaceContextItem
         self.latestManageSelectionItem = latestManageSelectionItem
         self.latestContextBuilderItem = latestContextBuilderItem
-        self.estimatedTranscriptTokens = estimatedTranscriptTokens
+        self.estimatedTranscriptTokens = if let transcriptCharacterCount {
+            transcriptCharacterCount > 0 ? transcriptCharacterCount / 4 : nil
+        } else {
+            estimatedTranscriptTokens
+        }
         self.selectedAgent = selectedAgent
+        self.transcriptCharacterCount = transcriptCharacterCount
     }
 }

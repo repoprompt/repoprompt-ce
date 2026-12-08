@@ -1,8 +1,10 @@
 import RepoPromptAgentRuntime
 #if DEBUG
+    import Darwin
     import Foundation
     import MCP
     import RepoPromptDomainRuntime
+    import RepoPromptSecureStorage
     import RepoPromptSettingsCore
     @_spi(TestSupport) @testable import RepoPromptApp
     import XCTest
@@ -529,10 +531,106 @@ import RepoPromptAgentRuntime
 
         // MARK: Synthetic fixture
 
-        private struct Fixture {
+        struct Fixture {
             let items: [AgentChatItem]
             let nextSequenceIndex: Int
             let averageToolResultBytes: Int
+        }
+
+        /// Deterministic variant of `makeFixture(turnCount:)` with stable UUIDs and timestamps so
+        /// baseline and candidate responsiveness/resource runs process identical payloads.
+        static func makeDeterministicFixture(turnCount: Int) -> Fixture {
+            var items: [AgentChatItem] = []
+            items.reserveCapacity(turnCount * itemsPerTurn)
+            var sequenceIndex = 0
+            var toolResultBytes = 0
+            let baseTime = Date(timeIntervalSince1970: 1_700_000_000)
+            func deterministicID(turn: Int, ordinal: Int) -> UUID {
+                let hi = UInt64(turn + 1)
+                let lo = UInt64(ordinal + 1)
+                let bytes: uuid_t = (
+                    0x4D, 0x31, 0x30, 0x44,
+                    UInt8((hi >> 24) & 0xFF), UInt8((hi >> 16) & 0xFF),
+                    UInt8((hi >> 8) & 0xFF), UInt8(hi & 0xFF),
+                    0x80, 0x00,
+                    UInt8((lo >> 40) & 0xFF), UInt8((lo >> 32) & 0xFF),
+                    UInt8((lo >> 24) & 0xFF), UInt8((lo >> 16) & 0xFF),
+                    UInt8((lo >> 8) & 0xFF), UInt8(lo & 0xFF)
+                )
+                return UUID(uuid: bytes)
+            }
+            func append(_ item: AgentChatItem) {
+                items.append(item)
+                sequenceIndex += 1
+            }
+            let toolNames = ["read_file", "file_search", "apply_edits", "bash"]
+            for turn in 0 ..< turnCount {
+                let turnTime = baseTime.addingTimeInterval(Double(turn) * 10)
+                append(AgentChatItem(
+                    id: deterministicID(turn: turn, ordinal: 0),
+                    timestamp: turnTime,
+                    kind: .user,
+                    text: "Turn \(turn): investigate the transcript scroll regression in module \(turn % 17) and propose a fix.",
+                    sequenceIndex: sequenceIndex
+                ))
+                append(AgentChatItem(
+                    id: deterministicID(turn: turn, ordinal: 1),
+                    timestamp: turnTime.addingTimeInterval(1),
+                    kind: .assistant,
+                    text: "I'll start by reading the relevant files for turn \(turn) and searching for the scroll anchor code paths.",
+                    sequenceIndex: sequenceIndex
+                ))
+                for call in 0 ..< toolCallsPerTurn {
+                    let toolName = toolNames[call % toolNames.count]
+                    let invocationID = deterministicID(turn: turn, ordinal: 100 + call)
+                    let resultJSON = toolResultJSON(turn: turn, call: call)
+                    toolResultBytes += resultJSON.utf8.count
+                    append(AgentChatItem(
+                        id: deterministicID(turn: turn, ordinal: 10 + call * 2),
+                        timestamp: turnTime.addingTimeInterval(2 + Double(call)),
+                        kind: .toolCall,
+                        text: "",
+                        toolName: toolName,
+                        toolInvocationID: invocationID,
+                        toolArgsJSON: "{\"path\":\"Sources/Module\(turn % 17)/File\(call).swift\",\"start_line\":\(call * 40 + 1),\"limit\":40}",
+                        sequenceIndex: sequenceIndex
+                    ))
+                    append(AgentChatItem(
+                        id: deterministicID(turn: turn, ordinal: 11 + call * 2),
+                        timestamp: turnTime.addingTimeInterval(2.5 + Double(call)),
+                        kind: .toolResult,
+                        text: resultJSON,
+                        toolName: toolName,
+                        toolInvocationID: invocationID,
+                        toolResultJSON: resultJSON,
+                        toolIsError: false,
+                        sequenceIndex: sequenceIndex
+                    ))
+                }
+                append(AgentChatItem(
+                    id: deterministicID(turn: turn, ordinal: 99),
+                    timestamp: turnTime.addingTimeInterval(8),
+                    kind: .assistant,
+                    text: """
+                    ## Turn \(turn) conclusion
+
+                    The anchor drift comes from height changes above the viewport in module \(turn % 17).
+                    - Preserve the anchor row offset across relayout.
+                    - Keep following only within the bottom threshold.
+
+                    ```swift
+                    let adjustment = model.layoutDidChange(from: old, to: new, clipOriginY: origin)
+                    ```
+                    """,
+                    sequenceIndex: sequenceIndex
+                ))
+            }
+            let toolResultCount = max(1, turnCount * toolCallsPerTurn)
+            return Fixture(
+                items: items,
+                nextSequenceIndex: sequenceIndex,
+                averageToolResultBytes: toolResultBytes / toolResultCount
+            )
         }
 
         /// Each turn: user request, assistant opener, `toolCallsPerTurn` tool call/result pairs with
@@ -614,6 +712,1053 @@ import RepoPromptAgentRuntime
 
         private static func ms(_ seconds: TimeInterval) -> String {
             String(format: "%.1f", seconds * 1000)
+        }
+    }
+
+    /// Opt-in M10-D (#1809) diagnostic for model action, source-item delivery, lifetime, and resources.
+    ///
+    /// Input timing starts after MainActor admission. For replay events, the probe timestamps a
+    /// main-run-loop block and checks the cumulative byte count in the live source item.
+    /// The fixture exercises an AgentModeViewModel adapter without an attached view.
+    /// The measured process is the `xctest` host running the controlled in-process replay.
+    ///
+    /// Run through conductor with its scale-test flag:
+    /// `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests --full-log`
+    /// Direct test execution also accepts `RPCE_RUN_M10D_RESPONSIVENESS=1`.
+    @MainActor
+    final class AgentM10DResponsivenessDiagnosticsTests: XCTestCase {
+        private static let warmupRuns = 1
+        private static let measuredRuns = 5
+        private static let deltasPerSecond = 100
+        private static let streamDurationSeconds = 30
+        private static let totalDeltasPerSession = deltasPerSecond * streamDurationSeconds // 3,000
+        private static let deltaByteLength = 128
+        private static let latencyBudgetMS = 100.0
+        private static let busyIntervalBudgetMS = 250.0
+
+        private var tempDirectories: [URL] = []
+
+        override func tearDown() {
+            for dir in tempDirectories {
+                try? FileManager.default.removeItem(at: dir)
+            }
+            tempDirectories.removeAll()
+            super.tearDown()
+        }
+
+        private func requireOptIn() throws {
+            let env = ProcessInfo.processInfo.environment
+            try XCTSkipUnless(
+                env["RPCE_RUN_SCALE_TESTS"] == "1" || env["RPCE_RUN_M10D_RESPONSIVENESS"] == "1",
+                "Opt-in M10-D responsiveness harness (run conductor with RPCE_RUN_SCALE_TESTS=1)"
+            )
+        }
+
+        private func makeTempDirectory(_ label: String) throws -> URL {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("M10D-\(label)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            tempDirectories.append(url)
+            return url
+        }
+
+        /// Fixed 128-UTF-8-byte text delta carrying a deterministic watermark token `[S<s>-D<d>]`.
+        private static func fixedDeltaPayload(sessionIndex: Int, deltaIndex: Int) -> String {
+            let prefix = String(format: "[S%d-D%04d] ", sessionIndex, deltaIndex)
+            let padLength = deltaByteLength - prefix.utf8.count - 1
+            precondition(padLength > 0)
+            let body = String(repeating: "x", count: padLength) + "\n"
+            let payload = prefix + body
+            precondition(payload.utf8.count == deltaByteLength)
+            return payload
+        }
+
+        private static func makeSavedCompactedSession(
+            turnCount: Int,
+            sessionID: UUID,
+            name: String
+        ) -> AgentSession {
+            let fixture = AgentTranscriptProjectionTimingDiagnostics.makeDeterministicFixture(turnCount: turnCount)
+            let transcript = AgentTranscriptIO.buildTranscript(
+                from: fixture.items,
+                terminalState: .completed,
+                nextSequenceIndex: fixture.nextSequenceIndex,
+                compact: true
+            )
+            return AgentSession(id: sessionID, name: name, transcript: transcript)
+        }
+
+        // MARK: - Probes (main-thread busy intervals, scheduler delay, CPU/RSS)
+
+        private final class MainThreadResponsivenessProbe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var observer: CFRunLoopObserver?
+            private var busyStartNanos: UInt64?
+            private var busyIntervalsMS: [Double] = []
+            private var schedulerDelaysMS: [Double] = []
+            private var timer: DispatchSourceTimer?
+            private let probeQueue = DispatchQueue(label: "com.repoprompt.m10d.sched-probe", qos: .userInteractive)
+            private var isStopped = false
+
+            struct Report {
+                let busyIntervalCount: Int
+                let maxBusyIntervalMS: Double
+                let busyIntervalsAtOrOver250MS: Int
+                let schedulerDelayP95MS: Double
+                let schedulerDelayMaxMS: Double
+            }
+
+            deinit {
+                _ = stop()
+            }
+
+            func start() {
+                let activities: CFRunLoopActivity = [.afterWaiting, .beforeSources, .beforeWaiting]
+                let unmanaged = Unmanaged.passUnretained(self)
+                var context = CFRunLoopObserverContext(
+                    version: 0,
+                    info: unmanaged.toOpaque(),
+                    retain: nil,
+                    release: nil,
+                    copyDescription: nil
+                )
+                let obs = CFRunLoopObserverCreate(
+                    kCFAllocatorDefault,
+                    activities.rawValue,
+                    true,
+                    0,
+                    { _, activity, info in
+                        guard let info else { return }
+                        let probe = Unmanaged<MainThreadResponsivenessProbe>.fromOpaque(info).takeUnretainedValue()
+                        probe.handleRunLoopActivity(activity)
+                    },
+                    &context
+                )
+                if let obs {
+                    observer = obs
+                    CFRunLoopAddObserver(CFRunLoopGetMain(), obs, .commonModes)
+                }
+
+                let source = DispatchSource.makeTimerSource(queue: probeQueue)
+                source.schedule(deadline: .now() + .milliseconds(10), repeating: .milliseconds(10), leeway: .milliseconds(1))
+                source.setEventHandler { [weak self] in
+                    guard let self else { return }
+                    let dispatchedAt = DispatchTime.now().uptimeNanoseconds
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        let arrivedAt = DispatchTime.now().uptimeNanoseconds
+                        let delayMS = Double(arrivedAt &- dispatchedAt) / 1_000_000.0
+                        lock.withLock {
+                            if !self.isStopped {
+                                self.schedulerDelaysMS.append(delayMS)
+                            }
+                        }
+                    }
+                }
+                timer = source
+                source.resume()
+            }
+
+            private func handleRunLoopActivity(_ activity: CFRunLoopActivity) {
+                let now = DispatchTime.now().uptimeNanoseconds
+                lock.withLock {
+                    guard !isStopped else { return }
+                    if activity.contains(.beforeWaiting) {
+                        if let start = busyStartNanos {
+                            let elapsedMS = Double(now &- start) / 1_000_000.0
+                            busyIntervalsMS.append(elapsedMS)
+                            busyStartNanos = nil
+                        }
+                    } else if busyStartNanos == nil {
+                        busyStartNanos = now
+                    }
+                }
+            }
+
+            func stop() -> Report {
+                timer?.cancel()
+                timer = nil
+                if let observer {
+                    CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+                    self.observer = nil
+                }
+                return lock.withLock {
+                    isStopped = true
+                    if let start = busyStartNanos {
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        busyIntervalsMS.append(Double(now &- start) / 1_000_000.0)
+                        busyStartNanos = nil
+                    }
+                    let maxBusy = busyIntervalsMS.max() ?? 0
+                    let over250 = busyIntervalsMS.count { $0 >= 250.0 }
+                    return Report(
+                        busyIntervalCount: busyIntervalsMS.count,
+                        maxBusyIntervalMS: maxBusy,
+                        busyIntervalsAtOrOver250MS: over250,
+                        schedulerDelayP95MS: AgentM10DResponsivenessDiagnosticsTests.percentile(schedulerDelaysMS, 0.95),
+                        schedulerDelayMaxMS: schedulerDelaysMS.max() ?? 0
+                    )
+                }
+            }
+        }
+
+        private static func currentProcessCPUSeconds() -> Double {
+            var usage = rusage()
+            guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+            let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000.0
+            let sys = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000.0
+            return user + sys
+        }
+
+        private static func currentProcessFootprintBytes() -> UInt64 {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+            let kr = withUnsafeMutablePointer(to: &info) { ptr in
+                ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+                }
+            }
+            guard kr == KERN_SUCCESS else { return 0 }
+            return info.phys_footprint
+        }
+
+        private nonisolated static func percentile(_ values: [Double], _ p: Double) -> Double {
+            guard !values.isEmpty else { return 0 }
+            let sorted = values.sorted()
+            let rank = Int(ceil(p * Double(sorted.count))) - 1
+            return sorted[max(0, min(sorted.count - 1, rank))]
+        }
+
+        private static func median(_ values: [Double]) -> Double {
+            guard !values.isEmpty else { return 0 }
+            let sorted = values.sorted()
+            let mid = sorted.count / 2
+            if sorted.count.isMultiple(of: 2) {
+                return (sorted[mid - 1] + sorted[mid]) / 2.0
+            }
+            return sorted[mid]
+        }
+
+        /// Yields until the main run loop executes a scheduled block.
+        private static func awaitMainRunLoopProbe() async {
+            await withCheckedContinuation { continuation in
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+                    continuation.resume()
+                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
+        }
+
+        private struct ViewModelHarness {
+            let viewModel: AgentModeViewModel
+            let workspaceManager: WorkspaceManagerViewModel
+            let workspace: WorkspaceModel
+            let storageDir: URL
+            let tabIDs: [UUID]
+            let sessionIDs: [UUID]
+
+            @MainActor
+            func teardown() async {
+                for session in viewModel.sessions.values {
+                    session.saveDebounceTask?.cancel()
+                }
+                await viewModel.prepareForWindowClose()
+                await viewModel.test_retireAndCancelFixture()
+                workspaceManager.prepareForWindowClose()
+                for tabID in Array(viewModel.sessions.keys) {
+                    viewModel.test_removeSession(tabID: tabID)
+                }
+            }
+        }
+
+        private var nextWindowID = 100
+
+        @MainActor
+        private final class HarnessLoopState {
+            var done = false
+            var activeViewModel: AgentModeViewModel?
+            var activeTabID: UUID?
+            var visibleIndex = 0
+            var inputLatenciesMS: [Double] = []
+            var eventLatenciesMS: [Double] = []
+            var pendingArrivals: [(deltaIndex: Int, arrivalNanos: UInt64)] = []
+            var peakFootprint: UInt64 = 0
+        }
+
+        private static func makeRunSession(from template: AgentSession, run: Int, slot: Int) -> AgentSession {
+            let uuidString = String(format: "10000000-0000-4000-8%03d-00000000%04d", run, slot)
+            let sessionID = UUID(uuidString: uuidString)!
+            return AgentSession(id: sessionID, name: template.name, transcript: template.transcript)
+        }
+
+        private func makeViewModelHarness(
+            storageDir: URL,
+            sessionCount: Int,
+            seedSessions: [AgentSession],
+            persistSeeds: Bool = true,
+            workspaceID: UUID = UUID(),
+            existingTabIDs: [UUID]? = nil
+        ) async throws -> ViewModelHarness {
+            precondition(seedSessions.count == sessionCount)
+            GlobalSettingsStore.installApplicationModelIdentityPolicy()
+            let fileManager = WorkspaceFilesViewModel()
+            let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let apiSettings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false
+            )
+            let windowID = nextWindowID
+            nextWindowID += 1
+            let prompt = PromptViewModel(
+                fileManager: fileManager,
+                apiSettingsViewModel: apiSettings,
+                windowID: windowID,
+                settingsManager: WindowSettingsManager(windowID: windowID)
+            )
+            let manager = WorkspaceManagerViewModel(
+                fileManager: fileManager,
+                promptViewModel: prompt,
+                performInitialWorkspaceActivation: false
+            )
+            let tabIDs = existingTabIDs ?? (0 ..< sessionCount).map { _ in UUID() }
+            let tabs = zip(tabIDs, seedSessions).enumerated().map { index, pair in
+                ComposeTabState(
+                    id: pair.0,
+                    name: "M10D Session \(index)",
+                    activeAgentSessionID: pair.1.id
+                )
+            }
+            let workspace = WorkspaceModel(
+                id: workspaceID,
+                name: "M10D Responsiveness",
+                repoPaths: [],
+                customStoragePath: storageDir,
+                ephemeralFlag: false,
+                composeTabs: tabs,
+                activeComposeTabID: tabIDs[0]
+            )
+            if persistSeeds {
+                for seed in seedSessions {
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(
+                        seed,
+                        for: workspace,
+                        preparation: .alreadyCanonicalTranscript
+                    )
+                }
+            }
+            manager.workspaces = [workspace]
+            manager.activeWorkspace = workspace
+
+            let viewModel = AgentModeViewModel(
+                testWindowID: windowID,
+                testWorkspacePath: storageDir.path,
+                shouldManageCodexTooling: false,
+                codexControllerFactory: { _, _, _, _, _, _ in
+                    preconditionFailure("M10-D harness must not launch a live Codex provider")
+                }
+            )
+            viewModel.workspaceManager = manager
+            await viewModel.handleWorkspaceSwitch(workspace)
+            viewModel.test_setCurrentTabIDOverride(tabIDs[0])
+            return ViewModelHarness(
+                viewModel: viewModel,
+                workspaceManager: manager,
+                workspace: workspace,
+                storageDir: storageDir,
+                tabIDs: tabIDs,
+                sessionIDs: seedSessions.map(\.id)
+            )
+        }
+
+        private struct RunMetrics {
+            let runIndex: Int
+            let isWarmup: Bool
+            let inputLatenciesMS: [Double]
+            let eventLatenciesMS: [Double]
+            let loadCompletionMS: Double
+            let busyReport: MainThreadResponsivenessProbe.Report
+            let cpuSeconds: Double
+            let peakFootprintBytes: UInt64
+        }
+
+        private static func logRun(_ scenario: String, _ metrics: RunMetrics) {
+            let inputP95 = percentile(metrics.inputLatenciesMS, 0.95)
+            let eventP95 = percentile(metrics.eventLatenciesMS, 0.95)
+            let peakMB = Double(metrics.peakFootprintBytes) / (1024.0 * 1024.0)
+            print(
+                String(
+                    format: "M10D_RUN scenario=%@ run=%d warmup=%@ mainActorInputCount=%d mainActorInputP95MS=%.2f sourceItemEventCount=%d sourceItemEventP95MS=%.2f loadMS=%.2f maxBusyMS=%.2f busyOver250=%d schedP95MS=%.2f schedMaxMS=%.2f cpuS=%.3f peakRSSMB=%.1f",
+                    scenario,
+                    metrics.runIndex,
+                    metrics.isWarmup ? "true" : "false",
+                    metrics.inputLatenciesMS.count,
+                    inputP95,
+                    metrics.eventLatenciesMS.count,
+                    eventP95,
+                    metrics.loadCompletionMS,
+                    metrics.busyReport.maxBusyIntervalMS,
+                    metrics.busyReport.busyIntervalsAtOrOver250MS,
+                    metrics.busyReport.schedulerDelayP95MS,
+                    metrics.busyReport.schedulerDelayMaxMS,
+                    metrics.cpuSeconds,
+                    peakMB
+                )
+            )
+        }
+
+        private static func logSummary(_ scenario: String, measured: [RunMetrics]) {
+            let pooledInput = measured.flatMap(\.inputLatenciesMS)
+            let pooledEvent = measured.flatMap(\.eventLatenciesMS)
+            let pooledInputP95 = percentile(pooledInput, 0.95)
+            let pooledEventP95 = percentile(pooledEvent, 0.95)
+            let medianLoadMS = median(measured.map(\.loadCompletionMS))
+            let maxBusyMS = measured.map(\.busyReport.maxBusyIntervalMS).max() ?? 0
+            let totalBusyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
+            let maxSchedP95 = measured.map(\.busyReport.schedulerDelayP95MS).max() ?? 0
+            let medianCPU = median(measured.map(\.cpuSeconds))
+            let medianPeakMB = median(measured.map { Double($0.peakFootprintBytes) / (1024.0 * 1024.0) })
+            print(
+                String(
+                    format: "M10D_SUMMARY scenario=%@ runs=%d pooledMainActorInputN=%d pooledMainActorInputP95MS=%.2f pooledSourceItemEventN=%d pooledSourceItemEventP95MS=%.2f medianLoadMS=%.2f maxBusyMS=%.2f totalBusyOver250=%d maxSchedP95MS=%.2f medianCPUS=%.3f medianPeakRSSMB=%.1f",
+                    scenario,
+                    measured.count,
+                    pooledInput.count,
+                    pooledInputP95,
+                    pooledEvent.count,
+                    pooledEventP95,
+                    medianLoadMS,
+                    maxBusyMS,
+                    totalBusyOver250,
+                    maxSchedP95,
+                    medianCPU,
+                    medianPeakMB
+                )
+            )
+        }
+
+        // MARK: - Scenario 1: Large saved transcript (1,000-turn fixture)
+
+        func testScenario1LargeSavedTranscript1000Turns() async throws {
+            try requireOptIn()
+            let seedSessionID = try XCTUnwrap(UUID(uuidString: "10000000-0000-4000-8000-000000000001"))
+            let seedSession = Self.makeSavedCompactedSession(
+                turnCount: 1000,
+                sessionID: seedSessionID,
+                name: "M10D 1000-turn session"
+            )
+            XCTAssertEqual(seedSession.transcript?.turns.count, 1000)
+
+            var measured: [RunMetrics] = []
+            for run in 0 ..< (Self.warmupRuns + Self.measuredRuns) {
+                let isWarmup = run < Self.warmupRuns
+                let dir = try makeTempDirectory("S1-\(run)")
+                let runSession = Self.makeRunSession(from: seedSession, run: run, slot: 1)
+                let harness = try await makeViewModelHarness(
+                    storageDir: dir,
+                    sessionCount: 1,
+                    seedSessions: [runSession]
+                )
+                let companionTabID = UUID()
+                let loopState = HarnessLoopState()
+                loopState.activeViewModel = harness.viewModel
+                loopState.activeTabID = harness.tabIDs[0]
+                loopState.peakFootprint = Self.currentProcessFootprintBytes()
+                let probe = MainThreadResponsivenessProbe()
+                let cpuStart = Self.currentProcessCPUSeconds()
+                probe.start()
+
+                let inputTask = Task { @MainActor in
+                    var step = 0
+                    while !loopState.done, !Task.isCancelled {
+                        let arrival = DispatchTime.now().uptimeNanoseconds
+                        let marker = "s1-input-\(step)"
+                        if let vm = loopState.activeViewModel, let tabID = loopState.activeTabID {
+                            switch step % 3 {
+                            case 0:
+                                vm.session(for: tabID).draftText = marker
+                            case 1:
+                                vm.session(for: tabID).transcriptViewportState =
+                                    AgentTranscriptViewportState(isDetachedFromLiveBottom: step % 2 == 1)
+                            default:
+                                vm.test_setCurrentTabIDOverride(companionTabID)
+                                vm.test_setCurrentTabIDOverride(tabID)
+                            }
+                            vm.prepareQuietTranscriptDisplay()
+                        }
+                        await Self.awaitMainRunLoopProbe()
+                        let observedAt = DispatchTime.now().uptimeNanoseconds
+                        loopState.inputLatenciesMS.append(Double(observedAt &- arrival) / 1_000_000.0)
+                        loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
+                        step += 1
+                        try? await Task.sleep(for: .milliseconds(20))
+                    }
+                }
+
+                let loadStart = DispatchTime.now().uptimeNanoseconds
+                let restored = await harness.viewModel.ensureSessionReady(tabID: harness.tabIDs[0])
+                harness.viewModel.prepareQuietTranscriptDisplay()
+                await Self.awaitMainRunLoopProbe()
+                let loadEnd = DispatchTime.now().uptimeNanoseconds
+                let loadMS = Double(loadEnd &- loadStart) / 1_000_000.0
+
+                // Check the restored turn count and projection before close/reattach.
+                XCTAssertEqual(restored.transcript.turns.count, 1000)
+                XCTAssertFalse(restored.transcriptProjection.workingBlocks.isEmpty)
+                XCTAssertFalse(restored.archivedTranscriptSnapshot.blocks.isEmpty)
+
+                // Close/detach presentation and reattach a second adapter onto the persisted workspace.
+                let originalBinding = restored.persistentSessionBindingIdentity
+                loopState.activeViewModel = nil
+                await harness.teardown()
+                let reattached = try await makeViewModelHarness(
+                    storageDir: dir,
+                    sessionCount: 1,
+                    seedSessions: [runSession],
+                    persistSeeds: false,
+                    workspaceID: harness.workspace.id,
+                    existingTabIDs: harness.tabIDs
+                )
+                loopState.activeViewModel = reattached.viewModel
+                loopState.activeTabID = reattached.tabIDs[0]
+                let reattachedSession = await reattached.viewModel.ensureSessionReady(tabID: reattached.tabIDs[0])
+                reattached.viewModel.prepareQuietTranscriptDisplay()
+                await Self.awaitMainRunLoopProbe()
+                XCTAssertEqual(reattachedSession.transcript.turns.count, 1000)
+                XCTAssertFalse(reattachedSession.transcriptProjection.workingBlocks.isEmpty)
+                XCTAssertNotNil(originalBinding)
+
+                loopState.done = true
+                await inputTask.value
+                loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
+                let report = probe.stop()
+                let cpuSeconds = Self.currentProcessCPUSeconds() - cpuStart
+                await reattached.teardown()
+
+                let metrics = RunMetrics(
+                    runIndex: run,
+                    isWarmup: isWarmup,
+                    inputLatenciesMS: loopState.inputLatenciesMS,
+                    eventLatenciesMS: [],
+                    loadCompletionMS: loadMS,
+                    busyReport: report,
+                    cpuSeconds: cpuSeconds,
+                    peakFootprintBytes: loopState.peakFootprint
+                )
+                Self.logRun("scenario1_large_saved_1000", metrics)
+                if !isWarmup { measured.append(metrics) }
+            }
+
+            Self.logSummary("scenario1_large_saved_1000", measured: measured)
+            let pooledInputP95 = Self.percentile(measured.flatMap(\.inputLatenciesMS), 0.95)
+            let busyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
+            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "Scenario 1 MainActor input probe p95 exceeded 100ms")
+            XCTAssertEqual(busyOver250, 0, "Scenario 1 had uninterrupted main-thread busy interval >= 250ms")
+        }
+
+        // MARK: - Scenario 2: Single active stream (300-turn start, 100 deltas/s x 30s)
+
+        func testScenario2SingleActiveStream300Turns30s() async throws {
+            try requireOptIn()
+            let seedSessionID = try XCTUnwrap(UUID(uuidString: "20000000-0000-4000-8000-000000000001"))
+            let seedSession = Self.makeSavedCompactedSession(
+                turnCount: 300,
+                sessionID: seedSessionID,
+                name: "M10D 300-turn stream"
+            )
+            XCTAssertEqual(seedSession.transcript?.turns.count, 300)
+
+            var measured: [RunMetrics] = []
+            for run in 0 ..< (Self.warmupRuns + Self.measuredRuns) {
+                let isWarmup = run < Self.warmupRuns
+                let dir = try makeTempDirectory("S2-\(run)")
+                let runSession = Self.makeRunSession(from: seedSession, run: run, slot: 2)
+                let harness = try await makeViewModelHarness(
+                    storageDir: dir,
+                    sessionCount: 1,
+                    seedSessions: [runSession]
+                )
+                let session = await harness.viewModel.ensureSessionReady(tabID: harness.tabIDs[0])
+                XCTAssertEqual(session.transcript.turns.count, 300)
+                let companionTabID = UUID()
+
+                let loopState = HarnessLoopState()
+                loopState.peakFootprint = Self.currentProcessFootprintBytes()
+                let probe = MainThreadResponsivenessProbe()
+                let cpuStart = Self.currentProcessCPUSeconds()
+                probe.start()
+
+                session.runState = .running
+                let runID = UUID()
+                session.installRunID(runID)
+                _ = session.beginRunAttempt(source: "m10d.scenario2")
+                session.appendItem(.user("Stream 3000 fixed 128-byte deltas", sequenceIndex: session.nextSequenceIndex))
+
+                // Deterministic UI input driver (every 50ms: typing / scroll / tab switch)
+                let uiTask = Task { @MainActor in
+                    var step = 0
+                    while !loopState.done, !Task.isCancelled {
+                        let arrival = DispatchTime.now().uptimeNanoseconds
+                        let marker = "s2-draft-\(step)"
+                        switch step % 3 {
+                        case 0:
+                            session.draftText = marker
+                            XCTAssertEqual(session.draftText, marker)
+                        case 1:
+                            session.transcriptViewportState =
+                                AgentTranscriptViewportState(isDetachedFromLiveBottom: step % 2 == 1)
+                        default:
+                            harness.viewModel.test_setCurrentTabIDOverride(companionTabID)
+                            harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[0])
+                        }
+                        harness.viewModel.prepareQuietTranscriptDisplay()
+                        await Self.awaitMainRunLoopProbe()
+                        let observedAt = DispatchTime.now().uptimeNanoseconds
+                        loopState.inputLatenciesMS.append(Double(observedAt &- arrival) / 1_000_000.0)
+                        loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
+                        step += 1
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                }
+
+                // Probe the active session source item for the cumulative bytes of enqueued deltas.
+                let witnessTask = Task { @MainActor in
+                    var lastObservedFlushGen = session.assistantDeltaFlushGeneration
+                    var cursor = 0
+                    while !loopState.done || cursor < loopState.pendingArrivals.count {
+                        let flushed = session.assistantDeltaFlushGeneration != lastObservedFlushGen
+                        if flushed || loopState.done, cursor < loopState.pendingArrivals.count {
+                            lastObservedFlushGen = session.assistantDeltaFlushGeneration
+                            harness.viewModel.prepareQuietTranscriptDisplay()
+                            await Self.awaitMainRunLoopProbe()
+                            let observedAt = DispatchTime.now().uptimeNanoseconds
+                            let sourceText = session.items.last(where: { $0.kind == .assistant })?.text ?? ""
+                            let sourceByteCount = sourceText.utf8.count
+                            while cursor < loopState.pendingArrivals.count {
+                                let pending = loopState.pendingArrivals[cursor]
+                                if sourceByteCount >= (pending.deltaIndex + 1) * Self.deltaByteLength {
+                                    loopState.eventLatenciesMS.append(Double(observedAt &- pending.arrivalNanos) / 1_000_000.0)
+                                    cursor += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            if loopState.done { break }
+                        } else {
+                            if loopState.done { break }
+                            try? await Task.sleep(for: .milliseconds(5))
+                        }
+                    }
+                }
+
+                // Controlled replay at 100 deltas/s for 30s = 3,000 deltas.
+                let streamStartNanos = DispatchTime.now().uptimeNanoseconds
+                for deltaIndex in 0 ..< Self.totalDeltasPerSession {
+                    let targetNanos = streamStartNanos + UInt64(deltaIndex) * 10_000_000 // 10ms cadence
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if targetNanos > now {
+                        try? await Task.sleep(for: .nanoseconds(Int64(targetNanos - now)))
+                    }
+                    let payload = Self.fixedDeltaPayload(sessionIndex: 0, deltaIndex: deltaIndex)
+                    let arrival = DispatchTime.now().uptimeNanoseconds
+                    loopState.pendingArrivals.append((deltaIndex, arrival))
+                    harness.viewModel.streamRuntime.enqueueAssistantDelta(payload, session: session)
+                }
+
+                // Terminal completion and durable save (keep UI input driver running through save).
+                harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
+                harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
+                session.runState = .completed
+                AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                session.saveDebounceTask?.cancel()
+                await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSession.id)
+
+                let saveResult = await harness.viewModel.persistenceRuntime.flushSaveRequired(
+                    for: harness.tabIDs[0],
+                    workspaceID: harness.workspace.id
+                )
+                loopState.done = true
+                await uiTask.value
+                await witnessTask.value
+                if case let .failure(error) = saveResult {
+                    _ = probe.stop()
+                    await harness.teardown()
+                    return XCTFail("Expected saved result in Scenario 2, got failure: \(error.message)")
+                }
+                loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
+                let report = probe.stop()
+                let cpuSeconds = Self.currentProcessCPUSeconds() - cpuStart
+                let perf = session.transcriptPerformanceSnapshot
+                print(
+                    String(
+                        format: "M10D_PERF scenario=scenario2 run=%d refreshReq=%d incAttempt=%d incOk=%d incFall=%d maxImportMS=%.1f maxSanitizeMS=%.1f projBuilds=%d projReuseOk=%d projReuseFall=%d maxProjMS=%.1f",
+                        run,
+                        perf.refreshRequestCount,
+                        perf.incrementalImportAttemptCount,
+                        perf.incrementalImportSuccessCount,
+                        perf.incrementalImportFallbackCount,
+                        perf.maxImportDurationMS ?? 0,
+                        perf.maxSanitizeDurationMS ?? 0,
+                        perf.projectionBuildCount,
+                        perf.projectionReuseSuccessCount,
+                        perf.projectionReuseFallbackCount,
+                        perf.maxProjectionBuildDurationMS ?? 0
+                    )
+                )
+
+                // Check live byte totals and boundary markers, then check the durable readback byte total.
+                let expectedBytes = Self.totalDeltasPerSession * Self.deltaByteLength
+                let liveAssistantText = try XCTUnwrap(session.items.last(where: { $0.kind == .assistant })?.text)
+                XCTAssertEqual(liveAssistantText.utf8.count, expectedBytes)
+                XCTAssertTrue(liveAssistantText.hasPrefix("[S0-D0000] "))
+                XCTAssertTrue(liveAssistantText.contains(String(format: "[S0-D%04d] ", Self.totalDeltasPerSession - 1)))
+                XCTAssertEqual(session.transcript.turns.count, 301)
+
+                let readBack = try await AgentSessionDataService.shared.loadAgentSession(
+                    id: runSession.id,
+                    for: harness.workspace
+                )
+                let persisted = try XCTUnwrap(readBack)
+                let persistedTranscript = try XCTUnwrap(persisted.transcript)
+                XCTAssertEqual(persistedTranscript.turns.count, 301)
+                let persistedAssistant = persistedTranscript.turns.last?.allActivities
+                    .last(where: { $0.itemKind == .assistant })?.text ?? ""
+                XCTAssertEqual(persistedAssistant.utf8.count, expectedBytes)
+                await harness.teardown()
+
+                let metrics = RunMetrics(
+                    runIndex: run,
+                    isWarmup: isWarmup,
+                    inputLatenciesMS: loopState.inputLatenciesMS,
+                    eventLatenciesMS: loopState.eventLatenciesMS,
+                    loadCompletionMS: 0,
+                    busyReport: report,
+                    cpuSeconds: cpuSeconds,
+                    peakFootprintBytes: loopState.peakFootprint
+                )
+                Self.logRun("scenario2_single_stream_30s", metrics)
+                if !isWarmup { measured.append(metrics) }
+            }
+
+            Self.logSummary("scenario2_single_stream_30s", measured: measured)
+            let pooledInputP95 = Self.percentile(measured.flatMap(\.inputLatenciesMS), 0.95)
+            let pooledEventP95 = Self.percentile(measured.flatMap(\.eventLatenciesMS), 0.95)
+            let busyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
+            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "Scenario 2 MainActor input probe p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledEventP95, Self.latencyBudgetMS, "Scenario 2 source-item event probe p95 exceeded 100ms")
+            XCTAssertEqual(busyOver250, 0, "Scenario 2 had uninterrupted main-thread busy interval >= 250ms")
+        }
+
+        // MARK: - Scenario 3A & 3B: Concurrent streams (4 x 300-turn x 100 deltas/s x 30s)
+
+        func testScenario3ConcurrentStreamsRetainedAndLifetime() async throws {
+            try requireOptIn()
+            try await runScenario3(scenarioLabel: "scenario3a_concurrent_retained", exerciseLifetimeAndDelay: false)
+            try await runScenario3(scenarioLabel: "scenario3b_concurrent_lifetime", exerciseLifetimeAndDelay: true)
+        }
+
+        private func runScenario3(scenarioLabel: String, exerciseLifetimeAndDelay: Bool) async throws {
+            let sessionCount = 4
+            let seedIDs = try (0 ..< sessionCount).map {
+                try XCTUnwrap(UUID(uuidString: String(format: "30000000-0000-4000-8000-00000000000%d", $0 + 1)))
+            }
+            let baseSeed = Self.makeSavedCompactedSession(
+                turnCount: 300,
+                sessionID: seedIDs[0],
+                name: "M10D Concurrent 0"
+            )
+            let seedSessions = seedIDs.enumerated().map { idx, id in
+                AgentSession(id: id, name: "M10D Concurrent \(idx)", transcript: baseSeed.transcript)
+            }
+
+            var measured: [RunMetrics] = []
+            for run in 0 ..< (Self.warmupRuns + Self.measuredRuns) {
+                let isWarmup = run < Self.warmupRuns
+                let dir = try makeTempDirectory("\(scenarioLabel)-\(run)")
+                let runSeeds = (0 ..< sessionCount).map { idx in
+                    Self.makeRunSession(from: seedSessions[idx], run: run, slot: (exerciseLifetimeAndDelay ? 20 : 10) + idx)
+                }
+                let runSeedIDs = runSeeds.map(\.id)
+                let harness = try await makeViewModelHarness(
+                    storageDir: dir,
+                    sessionCount: sessionCount,
+                    seedSessions: runSeeds
+                )
+                var sessions: [AgentTabSession] = []
+                for idx in 0 ..< sessionCount {
+                    let s = await harness.viewModel.ensureSessionReady(tabID: harness.tabIDs[idx])
+                    XCTAssertEqual(s.transcript.turns.count, 300)
+                    sessions.append(s)
+                }
+                harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[0])
+
+                // Inject a deterministic 1.0s save suspension on session #1 during the terminal save phase.
+                let delayedSessionID = runSeedIDs[1]
+                let saveDelayEntered = TestReleaseFence(name: "m10d-s3-save-delay-\(run)")
+                let saveDelayClock = ContinuousClock()
+                var delayArmed = false
+                var saveReleaseDeadline: ContinuousClock.Instant?
+                var sessionsSavedBeforeDeadline: Set<UUID> = []
+                if exerciseLifetimeAndDelay {
+                    let workspace = harness.workspace
+                    harness.viewModel.test_setAgentSessionSaver { sessionPayload, _, _ in
+                        let isArmed = delayArmed
+                        if isArmed, sessionPayload.id == delayedSessionID {
+                            if saveReleaseDeadline == nil {
+                                saveReleaseDeadline = saveDelayClock.now.advanced(by: .seconds(1))
+                            }
+                            await saveDelayEntered.enterAndWait()
+                        }
+                        let savedURL = try await AgentSessionDataService.shared.saveAgentSession(
+                            sessionPayload,
+                            for: workspace,
+                            preparation: .alreadyCanonicalTranscript
+                        )
+                        if isArmed, sessionPayload.id != delayedSessionID,
+                           let saveReleaseDeadline, saveDelayClock.now < saveReleaseDeadline
+                        {
+                            sessionsSavedBeforeDeadline.insert(sessionPayload.id)
+                        }
+                        return savedURL
+                    }
+                }
+
+                let loopState = HarnessLoopState()
+                loopState.peakFootprint = Self.currentProcessFootprintBytes()
+                let probe = MainThreadResponsivenessProbe()
+                let cpuStart = Self.currentProcessCPUSeconds()
+                probe.start()
+
+                var originalRunIDs: [UUID] = []
+                var originalAttemptIDs: [UUID] = []
+                for (idx, session) in sessions.enumerated() {
+                    session.runState = .running
+                    let runID = UUID()
+                    session.installRunID(runID)
+                    let attempt = session.beginRunAttempt(source: "m10d.scenario3.\(idx)")
+                    originalRunIDs.append(runID)
+                    originalAttemptIDs.append(attempt.attemptID)
+                    session.appendItem(.user("Concurrent stream \(idx)", sequenceIndex: session.nextSequenceIndex))
+                }
+
+                let uiTask = Task { @MainActor in
+                    var step = 0
+                    while !loopState.done, !Task.isCancelled {
+                        let arrival = DispatchTime.now().uptimeNanoseconds
+                        let visibleSession = sessions[loopState.visibleIndex]
+                        switch step % 3 {
+                        case 0:
+                            visibleSession.draftText = "s3-draft-\(step)"
+                        case 1:
+                            visibleSession.transcriptViewportState =
+                                AgentTranscriptViewportState(isDetachedFromLiveBottom: step % 2 == 1)
+                        default:
+                            if exerciseLifetimeAndDelay, step % 12 == 2 {
+                                loopState.visibleIndex = (loopState.visibleIndex + 1) % sessionCount
+                                loopState.pendingArrivals.removeAll()
+                                harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[loopState.visibleIndex])
+                            } else {
+                                let other = (loopState.visibleIndex + 1) % sessionCount
+                                harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[other])
+                                harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[loopState.visibleIndex])
+                            }
+                        }
+                        harness.viewModel.prepareQuietTranscriptDisplay()
+                        await Self.awaitMainRunLoopProbe()
+                        let observedAt = DispatchTime.now().uptimeNanoseconds
+                        loopState.inputLatenciesMS.append(Double(observedAt &- arrival) / 1_000_000.0)
+                        loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
+                        step += 1
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                }
+
+                let witnessTask = Task { @MainActor in
+                    var lastFlushByIdx = Array(repeating: UInt64(0), count: sessionCount)
+                    var cursor = 0
+                    var trackedVisibleIndex = loopState.visibleIndex
+                    while !loopState.done || cursor < loopState.pendingArrivals.count {
+                        let idx = loopState.visibleIndex
+                        if idx != trackedVisibleIndex {
+                            trackedVisibleIndex = idx
+                            cursor = 0
+                        }
+                        let visibleSession = sessions[idx]
+                        let flushed = visibleSession.assistantDeltaFlushGeneration != lastFlushByIdx[idx]
+                        if flushed || loopState.done, cursor < loopState.pendingArrivals.count {
+                            lastFlushByIdx[idx] = visibleSession.assistantDeltaFlushGeneration
+                            harness.viewModel.prepareQuietTranscriptDisplay()
+                            await Self.awaitMainRunLoopProbe()
+                            let observedAt = DispatchTime.now().uptimeNanoseconds
+                            let text = visibleSession.items.last(where: { $0.kind == .assistant })?.text ?? ""
+                            let sourceByteCount = text.utf8.count
+                            while cursor < loopState.pendingArrivals.count, loopState.visibleIndex == idx {
+                                let pending = loopState.pendingArrivals[cursor]
+                                if sourceByteCount >= (pending.deltaIndex + 1) * Self.deltaByteLength {
+                                    loopState.eventLatenciesMS.append(Double(observedAt &- pending.arrivalNanos) / 1_000_000.0)
+                                    cursor += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            if loopState.done { break }
+                        } else {
+                            if loopState.done { break }
+                            try? await Task.sleep(for: .milliseconds(5))
+                        }
+                    }
+                }
+
+                let streamStartNanos = DispatchTime.now().uptimeNanoseconds
+                for deltaIndex in 0 ..< Self.totalDeltasPerSession {
+                    let targetNanos = streamStartNanos + UInt64(deltaIndex) * 10_000_000
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    if targetNanos > now {
+                        try? await Task.sleep(for: .nanoseconds(Int64(targetNanos - now)))
+                    }
+                    // Mid-stream detach/reattach on the lifetime leg at 15s mark.
+                    if exerciseLifetimeAndDelay, deltaIndex == Self.totalDeltasPerSession / 2 {
+                        harness.viewModel.detachRunPresentation()
+                        harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[loopState.visibleIndex])
+                        harness.viewModel.prepareQuietTranscriptDisplay()
+                        // Original ownership must remain intact across presentation detach/reattach.
+                        for idx in 0 ..< sessionCount {
+                            XCTAssertEqual(sessions[idx].runID, originalRunIDs[idx])
+                            XCTAssertEqual(sessions[idx].activeRunAttemptID, originalAttemptIDs[idx])
+                        }
+                    }
+                    let arrival = DispatchTime.now().uptimeNanoseconds
+                    for idx in 0 ..< sessionCount {
+                        let payload = Self.fixedDeltaPayload(sessionIndex: idx, deltaIndex: deltaIndex)
+                        if idx == loopState.visibleIndex {
+                            loopState.pendingArrivals.append((deltaIndex, arrival))
+                        }
+                        harness.viewModel.streamRuntime.enqueueAssistantDelta(payload, session: sessions[idx])
+                    }
+                }
+
+                for (idx, session) in sessions.enumerated() {
+                    harness.viewModel.streamRuntime.flushPendingAssistantDelta(session)
+                    harness.viewModel.streamRuntime.endActiveAssistantSegment(session)
+                    session.runState = .completed
+                    AgentSessionTranscriptRefreshRuntime.refreshDerivedTranscriptState(for: session, reason: .saveSession)
+                    session.saveDebounceTask?.cancel()
+                    await harness.viewModel.persistenceRuntime.waitForInFlightSave(sessionID: runSeedIDs[idx])
+                }
+
+                if exerciseLifetimeAndDelay {
+                    delayArmed = true
+                    let delayedSaveTask = Task { @MainActor in
+                        await harness.viewModel.persistenceRuntime.flushSaveRequired(
+                            for: harness.tabIDs[1],
+                            workspaceID: harness.workspace.id
+                        )
+                    }
+                    let entered = await saveDelayEntered.waitUntilEntered(timeout: 5)
+                    XCTAssertTrue(entered)
+                    let releaseDeadline = saveReleaseDeadline
+                    // Release independently of the other writes, even if they serialize behind this save.
+                    let releaseTask = Task.detached {
+                        if let releaseDeadline {
+                            try? await saveDelayClock.sleep(until: releaseDeadline, tolerance: .zero)
+                        }
+                        saveDelayEntered.release()
+                    }
+                    let independentIndices = [0, 2, 3]
+                    for idx in independentIndices {
+                        let res = await harness.viewModel.persistenceRuntime.flushSaveRequired(
+                            for: harness.tabIDs[idx],
+                            workspaceID: harness.workspace.id
+                        )
+                        if case let .failure(error) = res {
+                            await releaseTask.value
+                            _ = await delayedSaveTask.value
+                            loopState.done = true
+                            await uiTask.value
+                            await witnessTask.value
+                            _ = probe.stop()
+                            await harness.teardown()
+                            return XCTFail("Independent session \(idx) failed to save: \(error.message)")
+                        }
+                    }
+                    XCTAssertEqual(
+                        sessionsSavedBeforeDeadline,
+                        Set(independentIndices.map { runSeedIDs[$0] }),
+                        "Each independent session must finish saving before the one-second suspension ends."
+                    )
+                    await releaseTask.value
+                    let delayedRes = await delayedSaveTask.value
+                    loopState.done = true
+                    await uiTask.value
+                    await witnessTask.value
+                    if case let .failure(error) = delayedRes {
+                        _ = probe.stop()
+                        await harness.teardown()
+                        return XCTFail("Suspended session 1 failed to settle after release: \(error.message)")
+                    }
+                } else {
+                    for idx in 0 ..< sessionCount {
+                        let res = await harness.viewModel.persistenceRuntime.flushSaveRequired(
+                            for: harness.tabIDs[idx],
+                            workspaceID: harness.workspace.id
+                        )
+                        if case let .failure(error) = res {
+                            loopState.done = true
+                            await uiTask.value
+                            await witnessTask.value
+                            _ = probe.stop()
+                            await harness.teardown()
+                            return XCTFail("Session \(idx) failed to save: \(error.message)")
+                        }
+                    }
+                    loopState.done = true
+                    await uiTask.value
+                    await witnessTask.value
+                }
+
+                loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
+                let report = probe.stop()
+                let cpuSeconds = Self.currentProcessCPUSeconds() - cpuStart
+
+                // Check the durable turn and byte totals and boundary markers for all four sessions.
+                let expectedBytes = Self.totalDeltasPerSession * Self.deltaByteLength
+                for idx in 0 ..< sessionCount {
+                    let readBack = try await AgentSessionDataService.shared.loadAgentSession(
+                        id: runSeedIDs[idx],
+                        for: harness.workspace
+                    )
+                    let persisted = try XCTUnwrap(readBack, "Missing persisted session \(idx)")
+                    let persistedTranscript = try XCTUnwrap(persisted.transcript, "Missing persisted transcript \(idx)")
+                    XCTAssertEqual(persistedTranscript.turns.count, 301)
+                    let persistedAssistant = persistedTranscript.turns.last?.allActivities
+                        .last(where: { $0.itemKind == .assistant })?.text ?? ""
+                    XCTAssertEqual(persistedAssistant.utf8.count, expectedBytes)
+                    XCTAssertTrue(persistedAssistant.hasPrefix("[S\(idx)-D0000] "))
+                    XCTAssertTrue(persistedAssistant.contains(String(format: "[S%d-D%04d] ", idx, Self.totalDeltasPerSession - 1)))
+                }
+                await harness.teardown()
+
+                let metrics = RunMetrics(
+                    runIndex: run,
+                    isWarmup: isWarmup,
+                    inputLatenciesMS: loopState.inputLatenciesMS,
+                    eventLatenciesMS: loopState.eventLatenciesMS,
+                    loadCompletionMS: 0,
+                    busyReport: report,
+                    cpuSeconds: cpuSeconds,
+                    peakFootprintBytes: loopState.peakFootprint
+                )
+                Self.logRun(scenarioLabel, metrics)
+                if !isWarmup { measured.append(metrics) }
+            }
+
+            Self.logSummary(scenarioLabel, measured: measured)
+            let pooledInputP95 = Self.percentile(measured.flatMap(\.inputLatenciesMS), 0.95)
+            let pooledEventP95 = Self.percentile(measured.flatMap(\.eventLatenciesMS), 0.95)
+            let busyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
+            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "\(scenarioLabel) MainActor input probe p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledEventP95, Self.latencyBudgetMS, "\(scenarioLabel) source-item event probe p95 exceeded 100ms")
+            XCTAssertEqual(busyOver250, 0, "\(scenarioLabel) had uninterrupted main-thread busy interval >= 250ms")
         }
     }
 

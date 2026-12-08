@@ -118,6 +118,77 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertNotNil(f.session.captureCreationRetryHandle())
     }
 
+    func testUserAttachmentPromotesQueuedInactiveTranscriptRefresh() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let session = scope.makeSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+        scope.persistence.presentation = .init(
+            currentTabID: { nil },
+            isActivelyPresenting: { _ in false },
+            didRefreshDerivedState: { _ in },
+            requestRefresh: { _ in },
+            didCommit: { _, _, _ in }
+        )
+
+        session.beginRunAttempt(source: "test-background-refresh")
+        session.runState = .running
+        session.appendItem(.assistant("Background streaming", isStreaming: true))
+        let delayedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        let delayedGeneration = session.derivedTranscriptRefreshGeneration
+        XCTAssertTrue(session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay)
+        session.appendItem(.assistant("Another fragment", isStreaming: true))
+        XCTAssertEqual(session.derivedTranscriptRefreshGeneration, delayedGeneration)
+        XCTAssertFalse(delayedRefresh.isCancelled)
+
+        let attachment = AgentFileAttachment(source: .localFile(path: "/fixture/notes.txt"), title: "notes.txt", kind: .text)
+        session.appendItem(.user("Review the file", attachments: [attachment]))
+        let promotedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        XCTAssertTrue(delayedRefresh.isCancelled)
+        XCTAssertNotEqual(session.derivedTranscriptRefreshGeneration, delayedGeneration)
+        XCTAssertFalse(session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay)
+
+        await promotedRefresh.value
+        await delayedRefresh.value
+        XCTAssertEqual(session.transcript.turns.last?.request?.attachments, [attachment])
+        XCTAssertNil(session.derivedTranscriptRefreshTask)
+    }
+
+    func testIdleAssistantCompletionPromotesQueuedInactiveTranscriptRefresh() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let session = scope.makeSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+        scope.persistence.presentation = .init(
+            currentTabID: { nil },
+            isActivelyPresenting: { _ in false },
+            didRefreshDerivedState: { _ in },
+            requestRefresh: { _ in },
+            didCommit: { _, _, _ in }
+        )
+
+        session.appendItem(.user("Ordinary request"))
+        await session.derivedTranscriptRefreshTask?.value
+        let ownership = session.beginRunAttempt(source: "test-background-refresh")
+        session.runState = .running
+        session.appendItem(.assistant("In progress", isStreaming: true))
+        let delayedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        XCTAssertTrue(session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay)
+
+        session.endRunAttempt(ifCurrent: ownership, source: "test-background-refresh")
+        session.runState = .idle
+        let completion = AgentChatItem.assistant("Later ordinary completion")
+        session.appendItem(completion)
+        let promotedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        XCTAssertTrue(delayedRefresh.isCancelled)
+        XCTAssertFalse(session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay)
+
+        await promotedRefresh.value
+        await delayedRefresh.value
+        XCTAssertEqual(session.transcript.turns.last?.conclusionActivityID, completion.id)
+        XCTAssertNil(session.derivedTranscriptRefreshTask)
+    }
+
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()

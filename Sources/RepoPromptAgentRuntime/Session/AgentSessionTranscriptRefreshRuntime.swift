@@ -211,6 +211,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             )
         )
         let workingItemsSnapshot = session.items
+        let sourceItemsRevisionAtStart = session.sourceItemsRevision
         let existingTranscript = session.transcript
         let projectionProtection = transcriptProjectionProtection(
             for: session,
@@ -277,6 +278,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
         )
         let importedTranscript: AgentTranscript
         var trustedIncrementalFinalTurnStartSequenceIndex: Int?
+        var trustedEqualPrefixTurnCount: Int?
         if reason == .liveMutation,
            session.pendingAskUser == nil,
            let mutationSummary = pendingMutationSummary,
@@ -297,7 +299,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     performanceSnapshot.frontierReuseAttemptCount += 1
                 }
             #endif
-            if let incrementallyUpdatedTranscript = AgentTranscriptIO.incrementallyUpdatedTranscriptForFinalTurn(
+            if let incrementalUpdate = AgentTranscriptIO.incrementallyUpdatedTranscriptForFinalTurnWithStatus(
                 existingTranscript: existingTranscript,
                 items: workingItemsSnapshot,
                 earliestChangedIndex: mutationSummary.earliestChangedIndex,
@@ -306,7 +308,13 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 policy: importPolicy,
                 protection: projectionProtection
             ) {
-                importedTranscript = incrementallyUpdatedTranscript
+                importedTranscript = incrementalUpdate.transcript
+                if incrementalUpdate.preservedAllPrecedingTurns,
+                   importedTranscript.turns.count == existingTranscript.turns.count,
+                   existingTranscript.turns.count > 1
+                {
+                    trustedEqualPrefixTurnCount = existingTranscript.turns.count - 1
+                }
                 if workingItemsSnapshot.indices.contains(mutationSummary.earliestChangedIndex) {
                     trustedIncrementalFinalTurnStartSequenceIndex =
                         workingItemsSnapshot[mutationSummary.earliestChangedIndex].sequenceIndex
@@ -322,7 +330,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     }
                 #endif
             } else {
-                importedTranscript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                let rebuilt = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefixWithStatus(
                     existingTranscript: existingTranscript,
                     workingItems: workingItemsSnapshot,
                     terminalState: session.runState,
@@ -330,6 +338,10 @@ package enum AgentSessionTranscriptRefreshRuntime {
                     policy: importPolicy,
                     protection: projectionProtection
                 )
+                importedTranscript = rebuilt.transcript
+                if rebuilt.preservedFrozenPrefixTurnCount > 0 {
+                    trustedEqualPrefixTurnCount = rebuilt.preservedFrozenPrefixTurnCount
+                }
                 #if DEBUG
                     debugIncrementalPath = usesDurableFrontier ? "incremental-fallback:frontier-rejected" : "incremental-fallback:no-frontier-rejected"
                 #endif
@@ -362,7 +374,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
             #if DEBUG || EDIT_FLOW_PERF
                 performanceSnapshot.lastIncrementalImportDurationMS = nil
             #endif
-            importedTranscript = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+            let rebuilt = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefixWithStatus(
                 existingTranscript: existingTranscript,
                 workingItems: workingItemsSnapshot,
                 terminalState: session.runState,
@@ -370,6 +382,10 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 policy: importPolicy,
                 protection: projectionProtection
             )
+            importedTranscript = rebuilt.transcript
+            if reason != .coldLoad, rebuilt.preservedFrozenPrefixTurnCount > 0 {
+                trustedEqualPrefixTurnCount = rebuilt.preservedFrozenPrefixTurnCount
+            }
         }
         #if DEBUG
             if let debugPendingMutationSummary,
@@ -419,35 +435,54 @@ package enum AgentSessionTranscriptRefreshRuntime {
             trackedLocalInputIDs: Set(session.localInputIndex.records.map(\.itemID)),
             previousSanitizedTranscript: existingTranscript,
             previousBaseProjection: session.baseTranscriptProjection,
+            previousWorkingProjection: session.workingTranscriptProjection,
+            previousArchivedSnapshot: session.archivedTranscriptSnapshot,
+            previousAnalyticsSnapshot: session.transcriptAnalyticsSnapshot,
             previousTurnProjectionCaches: session.turnProjectionCaches,
             previousProjectionProtection: session.transcriptProjectionProtection,
             projectionProtection: projectionProtection,
             isCompressedHistoryRevealed: session.isCompressedHistoryRevealed,
             isColdLoad: reason == .coldLoad,
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
+            trustedEqualPrefixTurnCount: trustedEqualPrefixTurnCount,
             quietDisplayCandidate: session.quietDisplayCandidate
         )
-        let fullDetailTurnEnvelopeChanged = AgentTranscriptIO.fullDetailTurnEnvelopeChanged(
-            from: existingTranscript,
-            to: builtPresentation.transcript
-        )
+        let fullDetailTurnEnvelopeChanged: Bool = {
+            if let trustedEqualPrefixTurnCount,
+               trustedEqualPrefixTurnCount == existingTranscript.turns.count - 1,
+               existingTranscript.turns.count == builtPresentation.transcript.turns.count,
+               let oldLast = existingTranscript.turns.last,
+               let newLast = builtPresentation.transcript.turns.last,
+               oldLast.id == newLast.id,
+               oldLast.retentionTier == newLast.retentionTier
+            {
+                return false
+            }
+            return AgentTranscriptIO.fullDetailTurnEnvelopeChanged(
+                from: existingTranscript,
+                to: builtPresentation.transcript
+            )
+        }()
         applyBuiltTranscriptPresentation(
             builtPresentation,
             sourceItems: workingItemsSnapshot,
+            expectedSourceItemsRevision: sourceItemsRevisionAtStart,
             reconcilesQuietSourceRetirement: pendingMutationSummary?.containsStructuralMutation != false
                 || fullDetailTurnEnvelopeChanged || builtPresentation.sanitizedActivityCount > 0,
             isLiveRefresh: reason == .liveMutation,
             to: session
         )
-        let hasCompactedTranscriptPrefix = builtPresentation.transcript.turns.contains { $0.retentionTier != .full }
+        let hasCompactedTranscriptPrefix = builtPresentation.transcript.compactionFrontier != nil
+            || builtPresentation.transcript.turns.contains { $0.retentionTier != .full }
         let canReconcileForStandardRetention = (!session.runState.isActive || hasCompactedTranscriptPrefix)
             && (session.runState != .completed || hasCompactedTranscriptPrefix)
         let containsExcludedLegacyItems = AgentTranscriptIO.containsExcludedLegacyItems(
             workingItemsSnapshot,
             policy: importPolicy
         )
+        let sourceItemsUnchanged = session.sourceItemsRevision == sourceItemsRevisionAtStart
         let shouldReconcileWorkingItems: Bool = {
-            guard session.items == workingItemsSnapshot,
+            guard sourceItemsUnchanged,
                   canReconcileForStandardRetention
             else {
                 return false
@@ -457,7 +492,7 @@ package enum AgentSessionTranscriptRefreshRuntime {
                 || builtPresentation.sanitizedActivityCount > 0
         }()
         let mayCompactActiveSummaryOnlyToolResults = !shouldReconcileWorkingItems
-            && session.items == workingItemsSnapshot
+            && sourceItemsUnchanged
             && session.runState.isActive
             && !hasCompactedTranscriptPrefix
             && builtPresentation.sanitizedActivityCount > 0
@@ -738,12 +773,14 @@ package enum AgentSessionTranscriptRefreshRuntime {
     package static func applyBuiltTranscriptPresentation(
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
+        expectedSourceItemsRevision: Int? = nil,
         reconcilesQuietSourceRetirement: Bool = true,
         isLiveRefresh: Bool = false,
         to session: AgentTabSession
     ) {
         guard AgentSessionTranscriptRuntime.apply(
             presentation, sourceItems: sourceItems,
+            expectedSourceItemsRevision: expectedSourceItemsRevision,
             reconcilesQuietSourceRetirement: reconcilesQuietSourceRetirement,
             isLiveRefresh: isLiveRefresh, to: session
         ) else {

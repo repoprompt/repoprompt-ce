@@ -39,7 +39,13 @@ package struct AgentTabSessionUIState {
     package var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] = [:]
     package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
     package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
-    package var derivedTranscriptRefreshTask: Task<Void, Never>?
+    package var pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false
+    package var derivedTranscriptRefreshTask: Task<Void, Never>? {
+        didSet {
+            if derivedTranscriptRefreshTask == nil { pendingDerivedTranscriptRefreshUsesLiveOutputDelay = false }
+        }
+    }
+
     package var derivedTranscriptRefreshGeneration: UInt64 = 0
     package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
 
@@ -179,6 +185,11 @@ package extension AgentTabSession {
     var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason? {
         get { uiState.pendingDerivedTranscriptRefreshReason }
         set { uiState.pendingDerivedTranscriptRefreshReason = newValue }
+    }
+
+    var pendingDerivedTranscriptRefreshUsesLiveOutputDelay: Bool {
+        get { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay }
+        set { uiState.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = newValue }
     }
 
     var derivedTranscriptRefreshTask: Task<Void, Never>? {

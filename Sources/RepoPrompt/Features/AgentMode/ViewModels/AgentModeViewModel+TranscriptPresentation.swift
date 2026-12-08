@@ -84,8 +84,12 @@ extension AgentModeViewModel {
         let visibleProjection = session.transcriptProjection
         let workingProjection = session.workingTranscriptProjection
         let archivedHistoryState = session.archivedTranscriptSnapshot.historyState
-        let nextVisibleBlocks = visibleProjection.archivedBlocks + visibleProjection.workingBlocks
-        let nextVisibleRows = visibleProjection.archivedRows + visibleProjection.workingRows
+        let nextVisibleBlocks = visibleProjection.archivedBlocks.isEmpty
+            ? visibleProjection.workingBlocks
+            : visibleProjection.archivedBlocks + visibleProjection.workingBlocks
+        let nextVisibleRows = visibleProjection.archivedRows.isEmpty
+            ? visibleProjection.workingRows
+            : visibleProjection.archivedRows + visibleProjection.workingRows
         let isCapped = archivedHistoryState.hasArchivedHistory && !session.isCompressedHistoryRevealed
         return .init(
             tabID: session.tabID,
@@ -281,9 +285,25 @@ extension AgentModeViewModel {
             ? currentSnapshot.revision &+ 1
             : currentSnapshot.revision
         activeTranscriptPresentationScope = sessions[session.tabID] === session ? transcriptPresentationScope(for: session) : nil
-        activeTranscriptPresentation = transcriptPresentationSnapshot(
-            from: session,
-            revision: nextRevision
+        activeTranscriptPresentation = AgentTranscriptPresentationSnapshot(
+            tabID: candidateSnapshot.tabID,
+            revision: nextRevision,
+            visibleBlocks: candidateSnapshot.visibleBlocks,
+            workingBlocks: candidateSnapshot.workingBlocks,
+            visibleRows: candidateSnapshot.visibleRows,
+            workingRows: candidateSnapshot.workingRows,
+            rowAnchorIndex: candidateSnapshot.rowAnchorIndex,
+            anchorBlockIndex: candidateSnapshot.anchorBlockIndex,
+            archivedHistoryState: candidateSnapshot.archivedHistoryState,
+            isCompressedHistoryRevealed: candidateSnapshot.isCompressedHistoryRevealed,
+            isTranscriptWindowExpanded: candidateSnapshot.isTranscriptWindowExpanded,
+            isWindowCappedWhileActive: candidateSnapshot.isWindowCappedWhileActive,
+            bindingsHydrated: candidateSnapshot.bindingsHydrated,
+            hydratedPersistentBinding: candidateSnapshot.hydratedPersistentBinding,
+            hydratedBindingTransitionGeneration: candidateSnapshot.hydratedBindingTransitionGeneration,
+            performanceSnapshot: session.transcriptPerformanceSnapshot,
+            metadata: candidateSnapshot.metadata,
+            rawToolResultPayloadRenderRevisionByItemID: candidateSnapshot.rawToolResultPayloadRenderRevisionByItemID
         )
         if !isActiveUISyncSuppressed {
             syncRuntimeMetricsUIState()

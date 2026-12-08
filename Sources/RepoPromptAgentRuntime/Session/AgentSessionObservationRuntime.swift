@@ -282,7 +282,14 @@ package final class AgentSessionObservationRuntime {
             return
         }
 
-        if session.derivedTranscriptRefreshTask != nil {
+        // Only coalesce background updates behind a delay while the current provider run is streaming.
+        // Idle consumers such as routine check-ins may need a completed turn on the next actor turn.
+        let delaysForBackground = session.runState == .running
+            && session.activeRunOwnership.map { session.isCurrentRunAttemptForCurrentBinding($0) } == true
+            && session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
+            && owner.persistence.presentation?.isActivelyPresenting(session) == false
+        let promotesQueuedRefresh = session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay && !delaysForBackground
+        if session.derivedTranscriptRefreshTask != nil, !promotesQueuedRefresh {
             EditFlowPerf.end(
                 EditFlowPerf.Stage.Transcript.scheduleRefresh,
                 scheduleSignpost,
@@ -303,11 +310,16 @@ package final class AgentSessionObservationRuntime {
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
+        session.derivedTranscriptRefreshTask?.cancel()
+        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delaysForBackground
         session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
                     session.derivedTranscriptRefreshTask = nil
                 }
+            }
+            if delaysForBackground {
+                try? await Task.sleep(nanoseconds: 200_000_000)
             }
             guard !Task.isCancelled else { return }
             guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims else { return }

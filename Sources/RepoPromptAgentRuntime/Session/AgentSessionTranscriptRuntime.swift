@@ -30,12 +30,18 @@ package enum AgentSessionTranscriptRuntime {
     package static func apply(
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
+        expectedSourceItemsRevision: Int? = nil,
         reconcilesQuietSourceRetirement: Bool = true,
         isLiveRefresh: Bool = false,
         preparedHydrationSyncState: AgentDerivedTranscriptSyncState? = nil,
         to session: AgentTabSession
     ) -> Bool {
-        guard sourceItems == nil || sourceItems == session.items else {
+        let sourceItemsMatch: Bool = if let expectedSourceItemsRevision {
+            session.sourceItemsRevision == expectedSourceItemsRevision
+        } else {
+            sourceItems == nil || sourceItems == session.items
+        }
+        guard sourceItemsMatch else {
             session.compactSummaryOnlyToolResultsAndAlignEphemeralPayloadMap()
             return false
         }
@@ -52,7 +58,16 @@ package enum AgentSessionTranscriptRuntime {
             session.archivedTranscriptSnapshot = presentation.archivedSnapshot
         } else {
             #if DEBUG
-                assert(presentation.archivedSnapshot == session.archivedTranscriptSnapshot, "Live refresh archive reuse must preserve the installed snapshot")
+                let installed = session.archivedTranscriptSnapshot
+                let candidate = presentation.archivedSnapshot
+                assert(
+                    candidate.blockCount == installed.blockCount
+                        && candidate.presentedRowCount == installed.presentedRowCount
+                        && candidate.rows.count == installed.rows.count
+                        && candidate.blocks.first?.id == installed.blocks.first?.id
+                        && candidate.blocks.last?.id == installed.blocks.last?.id,
+                    "Live refresh archive reuse must preserve the installed snapshot"
+                )
             #endif
         }
         session.transcriptProjection = materializedProjection(for: session)

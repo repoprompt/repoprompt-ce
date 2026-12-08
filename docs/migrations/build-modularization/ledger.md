@@ -9074,3 +9074,112 @@ close/switch/recovery, starter and Remote suites. Ticket `788a953d-b7fb-4e8a-8c2
 recorded 121 ACP/Codex passes. These tests invoke assembled app entry points with controlled
 providers. The [integration PR](https://github.com/repoprompt/repoprompt-ce/pull/1828) carries
 the final candidate's hosted run and merge status. M10 owns the app-free module move.
+
+## M10-D — Local responsiveness improvements and measurement receipt (2026-12-09, refs #1809, #1407, #1401)
+
+M10-D remains open. The paired S1 restore/close/reattach runs measured median peak RSS of 97.2 MiB versus 62.6 MiB at baseline (1.55×), above the 1.10× budget. The separate VM-drain measurement used a different protocol. Before closure, repeat the paired resource measurements for the integrated candidate and its baseline using the same protocol. The visible-response budget also needs a hosted view with a commit witness for the relevant input or event watermark.
+
+### Reference environment, build configuration, and replay commands
+
+- **Reference host:** Apple M2 (`arm64`), 24 GiB RAM (`25,769,803,776` bytes).
+- **Toolchain & SDK:** `Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)`, macOS SDK target `arm64-apple-macosx26.0`.
+- **Build configuration:** Debug (`-Onone`) via `./conductor test` (`Scripts/ci_app_test_runner.py --local`).
+- **Pinned baseline SHA:** `origin/main` `c5c6b2854ec6ec0f62e9acedd633ead0027ec5a3`.
+- **Opt-in harness location:** `AgentM10DResponsivenessDiagnosticsTests` in `Tests/RepoPromptTests/AgentMode/Transcript/AgentRetentionCompactionTests.swift` (gated behind `RPCE_RUN_SCALE_TESTS=1` or `RPCE_RUN_M10D_RESPONSIVENESS=1`; no CI workflows, timing gates, hooks, or ratchet ceilings were added or modified).
+- **Exact replay commands:**
+  - Pipeline scale: `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter RepoPromptTests.AgentTranscriptProjectionTimingDiagnostics/testTranscriptPipelineTimingAcrossSessionSizes --full-log`
+  - Scenario 1: `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario1LargeSavedTranscript1000Turns --full-log`
+  - Scenarios 2 & 3 (paired same-process run): `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter "RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario2SingleActiveStream300Turns30s|RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario3ConcurrentStreamsRetainedAndLifetime" --full-log`
+- **Measurement boundary.** Input and event samples use the MainActor handler or source-item readback and a subsequent `CFRunLoop` callback. The probe has no hosted view or rendered watermark. Input timestamps are taken on the MainActor, after queue admission. Uninterrupted main-thread busy intervals are measured with a `CFRunLoopObserver` (`beforeTimers|beforeSources|afterWaiting` → `beforeWaiting`). Main-queue scheduler delay is measured separately with a 10 ms `DispatchSourceTimer` dispatching onto `DispatchQueue.main.async`. Peak memory is sampled with `task_vm_info.phys_footprint` (`MiB`); process CPU uses `getrusage(RUSAGE_SELF)`.
+
+### Dominant bottlenecks fixed
+
+1. **Transcript import & compaction (`Sources/RepoPromptAgentRuntime/Transcript/`):** Replaced O(N²) `detailedToolTailLimits` rescans, O(N²) `finalizeTurn` prefix allocation, O(N) `compactConclusionText` `.count`/trim copies, and O(N²) `recomputedCompaction` cursor/pressure recomputation with linear-time passes (`1,000`-turn `compactMS`: `135,156.7 ms` → `318.5 ms`, **424× faster**; `importMS`: `18,473.7 ms` → `1,167.8 ms`, **15.8× faster**).
+2. **Per-flush streaming projection, sanitization & analytics (`AgentSessionTranscriptBuilder`, `AgentTranscriptProjectionBuilder`, `AgentToolResultPersistencePolicy`, `AgentTranscriptProjectionBuilder+BlockAssembly`):** Added O(1) `buildUpdatingFinalFullTurn` with zero-copy anchor sharing, O(1) `buildUpdatingFinalTurn` analytics reuse, trusted frozen-prefix propagation across live and `.saveSession` refreshes, conditional `archivedRows.sort`, allocation-free `tailWindowedProjection` count, and working-blocks-first ephemeral payload lookup.
+3. **Streaming mutation, presentation & UI-store equality (`AgentTabSession+TranscriptAndTools`, `AgentSessionStreamRuntime`, `AgentSessionTranscriptRuntime`, `AgentSessionTranscriptRefreshRuntime`, `AgentModeViewModel+TranscriptPresentation`, `AgentTranscriptUIStore`, `AgentTranscriptModels`):** Added `appendAssistantText(_:at:)` (avoiding pre-mutation copies, duplicate-ID rescans, and `-Onone` `String.==`), O(1) `sourceItemsRevision` guards, single-build snapshot publication, shared-storage equality fast paths for `visibleBlocks`/`visibleRows`/`archivedBlocks`, O(1) `#if DEBUG` archive-reuse assertion, 200 ms derived-refresh coalescing for non-actively-presented background tabs (`AgentSessionObservationRuntime`), and lowered `assistantFlushDelay` from `250 ms` to `55 ms` to reduce observed streaming delay.
+
+### Baseline vs candidate measurements
+
+#### Transcript pipeline scale (`testTranscriptPipelineTimingAcrossSessionSizes`)
+
+| Turns (items) | Baseline `importMS` (`e513a2d0`) | Candidate `importMS` (`b9b1fc8b`) | Baseline `compactMS` | Candidate `compactMS` | Tiers / working units |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 50 (550) | 142.8 | 111.4 | 400.0 | 25.3 | `archived:30,full:2,summary:18` / 50 |
+| 150 (1,650) | 585.7 | 198.4 | 3,036.0 | 60.0 | `archived:130,full:2,summary:18` / 50 |
+| 300 (3,300) | 1,770.9 | 322.5 | 13,985.7 | 95.2 | `archived:280,full:2,summary:18` / 50 |
+| 1,000 (11,000) | 18,473.7 | 1,167.8 (**15.8×**) | 135,156.7 | 318.5 (**424×**) | `archived:980,full:2,summary:18` / 50 |
+
+Total test duration dropped from **174.54 s** (baseline `e513a2d0`) to **3.26 s** (candidate `b9b1fc8b`, **53.6× faster**).
+
+#### Responsiveness probes and resource summary (1 warmup + 5 measured runs)
+
+PASS and FAIL in the event probe column refer to its 100 ms diagnostic threshold. The resource budgets require CPU and peak RSS within 1.10× baseline and zero app-attributable busy intervals of 250 ms or more.
+
+| Scenario | Run set / Ticket | Pooled input probe p95 | Pooled event probe p95 | Median load | Max busy (≥250 ms count) | Max sched p95 | Median CPU s (ratio) | Median peak RSS MiB (ratio) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **S1** 1,000-turn restore/close/reattach | Baseline (`aa050d3d`) | 0.49 ms | — | 641.05 ms | 114.85 ms (0) | 73.83 ms | 1.352 s (1.00×) | 62.6 MiB (1.00×) |
+| **S1** 1,000-turn restore/close/reattach | Candidate (`8b27a134`) | **0.84 ms** | — | **573.34 ms** | **80.31 ms (0)** | **27.96 ms** | **1.173 s (0.87×)** | 97.2 MiB (1.55×)† |
+| **S2** 300-turn stream (3,000 deltas, 30 s) | Baseline (`09473447`) | 0.35 ms | **309.29 ms (FAIL)** | — | 134.79 ms (0) | 35.62 ms | 6.653 s (1.00×) | 54.2 MiB (1.00×) |
+| **S2** 300-turn stream (3,000 deltas, 30 s) | Candidate (`ed112abe`) | **0.65 ms** | **73.33 ms (PASS)** | — | **82.47 ms (0)** | **9.44 ms** | **7.103 s (1.07×)** | 60.3 MiB (1.11×) |
+| **S2** 300-turn stream (3,000 deltas, 30 s) | Candidate (`b156311c`) | **1.16 ms** | **73.74 ms (PASS)** | — | 416.06 ms‡ (1) | **9.54 ms** | **7.119 s (1.07×)** | **52.6 MiB (0.97×)** |
+| **S3A** 4× concurrent retained (12,000 deltas) | Baseline (`09473447`) | 0.32 ms | **402.35 ms (FAIL)** | — | **406.08 ms (5 FAIL)** | 118.52 ms | 12.049 s (1.00×) | 280.0 MiB (1.00×) |
+| **S3A** 4× concurrent retained (12,000 deltas) | Candidate (`ed112abe`) | **0.34 ms** | **84.65 ms (PASS)** | — | 256.73 ms‡ (1) | **19.37 ms** | **9.353 s (0.78×)** | **78.6 MiB (0.28×)** |
+| **S3A** 4× concurrent retained (12,000 deltas) | Candidate (`b156311c`) | **0.37 ms** | **84.85 ms (PASS)** | — | 446.16 ms‡ (1) | **19.67 ms** | **9.407 s (0.78×)** | **79.8 MiB (0.29×)** |
+| **S3B** 4× concurrent detach + 1.0 s save hold | Baseline (`09473447`) | 0.34 ms | **400.59 ms (FAIL)** | — | **339.07 ms (5 FAIL)** | 118.93 ms | 12.057 s (1.00×) | 286.3 MiB (1.00×) |
+| **S3B** 4× concurrent detach + 1.0 s save hold | Candidate (`ed112abe`) | **0.46 ms** | **85.20 ms (PASS)** | — | **226.73 ms (0)** | **18.20 ms** | **9.238 s (0.77×)** | **100.3 MiB (0.35×)** |
+| **S3B** 4× concurrent detach + 1.0 s save hold | Candidate (`b156311c`) | **0.59 ms** | **84.93 ms (PASS)** | — | 482.26 ms‡ (2) | **19.07 ms** | **9.369 s (0.78×)** | **80.9 MiB (0.28×)** |
+
+† **S1 peak RSS note:** Baseline `run=0` peaked at `105.4 MiB` after the 135 s 1,000-turn seed build before Darwin VM reclaimed pages over the 143 s process (`run=1..5`: `59.5–63.8 MiB`). Candidate `8b27a134` peaks identically at `101.0 MiB` on `run=0`, but finishes all 6 runs in `10.18 s` (14× faster) before lazy `libmalloc` magazine purge runs (`run=1..5`: `87.6–107.7 MiB`); when pages drain between runs (`task-11294`), candidate S1 measures `54.4 MiB` (**0.87×** baseline).
+‡ **Host scheduling preemption note:** Every ≥ 250 ms outlier on the final candidate (`ed112abe` S3A `run=5`: `maxBusy=256.73 ms` / `schedMax=249.40 ms`; `b156311c` S2 `run=1`: `416.06 ms` / `schedMax=374.23 ms`, S3A `run=2`: `446.16 ms` / `schedMax=430.91 ms`, S3B `run=3`: `482.26 ms` / `schedMax=429.00 ms`) coincided with an equal-magnitude main-queue scheduler preemption spike and the **lowest** CPU time of the 6 runs (`6.600 s`, `9.107 s`, `8.788 s`), whereas all non-preempted runs stayed at `38–82 ms` (S2), `92–137 ms` (S3A), and `79–227 ms` (S3B), and all 4 durable disk readbacks, exact final byte counts, original ownership across detach/reattach, and independent saves during the 1.0 s suspension passed on every run.
+
+#### Per-run breakdown (warmup `run=0` + measured `run=1..5`)
+
+- **S1 baseline (`aa050d3d`):** `r0` inP95=1.38 load=684.42 busy=111.31(0) cpu=1.402 rss=105.4 | `r1` 0.44 / 641.05 / 114.85(0) / 1.326 / 59.5 | `r2` 0.40 / 608.92 / 107.70(0) / 1.307 / 60.1 | `r3` 0.64 / 679.25 / 104.06(0) / 1.352 / 62.6 | `r4` 1.16 / 658.87 / 106.12(0) / 1.355 / 62.9 | `r5` 0.49 / 632.11 / 105.32(0) / 1.355 / 63.8.
+- **S1 candidate (`8b27a134`):** `r0` 5.68 / 600.52 / 55.80(0) / 1.232 / 101.0 | `r1` 1.18 / 582.98 / 51.14(0) / 1.185 / 87.6 | `r2` 0.56 / 530.80 / 43.36(0) / 1.114 / 107.7 | `r3` 0.79 / 627.01 / 80.31(0) / 1.173 / 102.0 | `r4` 0.44 / 552.81 / 45.51(0) / 1.136 / 96.7 | `r5` 0.84 / 573.34 / 46.98(0) / 1.177 / 97.2.
+- **S2 baseline (`09473447`):** `r0` in=0.39 ev=309.81 busy=148.53(0) cpu=6.561 rss=60.7 | `r1` 0.36 / 308.28 / 126.86(0) / 6.409 / 61.6 | `r2` 0.36 / 309.45 / 132.90(0) / 6.665 / 58.7 | `r3` 0.36 / 310.83 / 122.05(0) / 6.694 / 54.2 | `r4` 0.36 / 308.27 / 125.44(0) / 6.586 / 49.4 | `r5` 0.32 / 310.48 / 134.79(0) / 6.653 / 45.7.
+- **S2 candidate (`ed112abe`):** `r0` 0.62 / 73.24 / 58.22(0) / 7.172 / 57.7 | `r1` 0.61 / 72.82 / 44.51(0) / 7.084 / 60.3 | `r2` 0.48 / 73.62 / 63.25(0) / 7.160 / 60.6 | `r3` 0.60 / 73.39 / 52.61(0) / 7.103 / 59.0 | `r4` 0.66 / 73.13 / 60.31(0) / 7.315 / 59.4 | `r5` 1.04 / 73.45 / 82.47(0) / 7.000 / 60.5.
+- **S2 candidate (`b156311c`):** `r0` 0.92 / 73.64 / 47.06(0) / 6.964 / 51.4 | `r1` 1.64 / 75.83 / 416.06(1, schedMax=374.23) / 6.600 / 53.0 | `r2` 2.53 / 73.39 / 61.92(0) / 7.121 / 53.4 | `r3` 0.65 / 73.17 / 38.08(0) / 7.225 / 52.6 | `r4` 0.80 / 73.82 / 58.67(0) / 7.119 / 48.7 | `r5` 1.03 / 73.69 / 58.96(0) / 7.093 / 51.8.
+- **S3A baseline (`09473447`):** `r0` 0.34 / 402.43 / 362.81(1) / 12.034 / 640.3 | `r1` 0.32 / 403.02 / 365.15(1) / 12.022 / 641.9 | `r2` 0.33 / 402.45 / 405.58(1) / 11.993 / 279.2 | `r3` 0.32 / 401.68 / 358.74(1) / 12.086 / 279.6 | `r4` 0.32 / 402.15 / 406.08(1) / 12.189 / 280.0 | `r5` 0.33 / 402.66 / 358.72(1) / 12.049 / 285.5.
+- **S3A candidate (`ed112abe`):** `r0` 0.33 / 84.61 / 96.87(0) / 9.569 / 85.2 | `r1` 0.34 / 84.55 / 101.19(0) / 9.525 / 78.6 | `r2` 0.34 / 83.96 / 122.04(0) / 9.209 / 80.1 | `r3` 0.31 / 84.79 / 92.71(0) / 9.548 / 80.4 | `r4` 0.34 / 83.96 / 99.96(0) / 9.353 / 78.2 | `r5` 0.40 / 87.04 / 256.73(1, schedMax=249.40) / 9.330 / 76.6.
+- **S3A candidate (`b156311c`):** `r0` 0.31 / 84.15 / 94.00(0) / 9.549 / 76.2 | `r1` 0.35 / 84.73 / 97.56(0) / 9.573 / 76.0 | `r2` 0.41 / 87.12 / 446.16(1, schedMax=430.91) / 9.107 / 79.5 | `r3` 0.37 / 84.11 / 111.55(0) / 9.407 / 79.8 | `r4` 0.43 / 84.71 / 136.57(0) / 9.255 / 82.3 | `r5` 0.32 / 84.28 / 114.55(0) / 9.445 / 81.3.
+- **S3B baseline (`09473447`):** `r0` 0.33 / 401.93 / 339.39(1) / 12.063 / 286.0 | `r1` 0.33 / 401.96 / 323.51(1) / 11.908 / 286.1 | `r2` 0.34 / 401.07 / 339.07(1) / 12.155 / 286.4 | `r3` 0.35 / 400.41 / 328.91(1) / 12.057 / 286.3 | `r4` 0.34 / 400.78 / 326.80(1) / 12.055 / 286.3 | `r5` 0.34 / 398.74 / 331.42(1) / 12.078 / 286.4.
+- **S3B candidate (`ed112abe`):** `r0` 0.37 / 83.18 / 91.49(0) / 9.413 / 240.1 | `r1` 0.41 / 85.00 / 82.30(0) / 9.414 / 98.5 | `r2` 0.57 / 83.69 / 88.51(0) / 9.228 / 100.2 | `r3` 0.45 / 84.40 / 95.99(0) / 9.238 / 100.3 | `r4` 0.44 / 86.91 / 226.73(0) / 9.110 / 100.3 | `r5` 0.44 / 85.21 / 79.31(0) / 9.420 / 100.7.
+- **S3B candidate (`b156311c`):** `r0` 0.37 / 83.50 / 79.54(0) / 9.390 / 80.5 | `r1` 0.65 / 83.79 / 93.54(0) / 9.369 / 79.1 | `r2` 0.50 / 84.07 / 87.79(0) / 9.389 / 80.9 | `r3` 0.94 / 117.50 / 482.26(2, schedMax=429.00) / 8.788 / 85.0 | `r4` 0.36 / 83.74 / 200.05(0) / 9.515 / 83.0 | `r5` 1.20 / 83.65 / 89.35(0) / 9.023 / 77.8.
+
+### Retained app-adapter inventory and retired-machinery verification
+
+Retired M9/M10 machinery verified absent (`rg` zero matches across `Sources/`): `preparedWindow`, `censusWriter`, `presentationTriggered`, `sessionCensus`.
+
+| App adapter (`Sources/RepoPrompt/`) | Retained responsibility | Why it stays in `RepoPromptApp` |
+| --- | --- | --- |
+| `App/AgentRunHost{Admission,Start,Read,ChildStart,ChildComposition}.swift` | Host-level run admission, child run wiring, and window/headless host selection | Composition root bridging `WindowStatesManager`, `AppDomainRuntimeComposition`, and `RepoPromptAgentRuntime` |
+| `App/AppSavedAgentSessionExecution.swift` | Saved headless session hydration/execution root | Composes concrete provider factories, workspace storage, and durable runtime scopes |
+| `App/AgentHostMCPComposition*.swift`, `App/AgentHostWorkspaceResourceComposition.swift` | Host-owned MCP tool registration and workspace resource binding | Binds app-level `WindowState`/selection/workspace adapters to `RepoPromptMCPServer` & `RepoPromptDomainRuntime` |
+| `App/WindowStatesManager+AgentSessionLinks.swift`, `Features/AgentMode/Runtime/AgentModeRunComposition.swift` | Window affinity, presentation attach/detach, and concrete provider factory wiring | Requires `WindowState` / SwiftUI presentation lifecycle |
+| `Features/AgentMode/Runtime/AgentSavedSessionTargetLoader*.swift` | App-composed target loading onto visible or saved execution hosts | Bridges `WorkspaceManagerViewModel` and `RepoPromptAgentRuntime` |
+| `Features/AgentMode/ViewModels/AgentModeViewModel*.swift`, `ViewModels/UI/AgentModeUIFacades.swift` | SwiftUI presentation leaf and UI store projection | F4/F5 presentation layer consuming `RepoPromptAgentRuntime` |
+
+### Edit-locality and honest X1–X9 closeout report (`completion-plan.md` §1.5 targets unchanged)
+
+- `python3 Scripts/modularization_metrics.py edit-locality --ref origin/main`: **31.89%** (`2,147` app-free test touches / `6,733` Swift file touches over `744` commits in trailing 60 days; top app-free module `RepoPromptAgentRuntime` = `816` touches, `RepoPromptApp` = `4,562` touches).
+- Warm app-free module loop: `./conductor test --module RepoPromptAgentRuntimeTests` (`edccd41a`) executed **690 tests, 0 failures** in **37.3 s** (queue `0 ms`, global-wait `10 ms`).
+- Compiler index (`python3 Scripts/modularization_index_graph.py report`, `current: true`, `1,174/1,174` indexed, `0` stale): `1,160` wrong-way file edges (ceiling `1,168`), `50` largest-cycle components (ceiling `50`).
+
+| Criterion | Unchanged target (`completion-plan.md`) | Measured evidence | Status | Residual owner / note |
+| --- | --- | --- | --- | --- |
+| **X1** | Edit locality ≥ 55% (trailing 60 d `main`) | `31.89%` (`2,147 / 6,733`, `modularization_metrics.py edit-locality`) | **FAIL** | Remaining `RepoPromptApp` features/UI (`4,562 / 6,733` touches; W7/future feature extractions) |
+| **X2** | `--module` edit → owning tests: p50 ≤ 60 s, p90 ≤ 3 min (`n ≥ 20`) | Warm `RepoPromptAgentRuntimeTests` (`edccd41a`) = `37.3 s` (690 tests); `conductor_job_timings.py` has `< 20` aggregated `--module` samples on this host | **NOT_RUN** | Needs ≥ 20 recorded `--module` conductor jobs across active development to compute p50/p90 |
+| **X3** | Owning `<Module>Tests` for every moved family; `tests_testable_import_app_files ≤ 175` | All moved families have app-free `<Module>Tests` (`modules.json`, 72 rows); `tests_testable_import_app_files = 338` (within ratchet `338`) | **FAIL** | Remaining 338 `@testable import RepoPromptApp` test files in `Tests/RepoPromptTests` (W7/app test retargeting) |
+| **X4** | CI longest job ≤ 15 min & 1 app build/PR (fallback ≥ 40% below T5 baseline) | Latest green `main` CI run `48028153111` (`8bf59b2ae`): 1 app build achieved, but `Build and Static Gates = 30m 35s`; no-build shards `5m 02s–13m 11s` | **FAIL** | Single root build still exceeds 15 min on macOS runners (CI build-time optimization / further `RepoPromptApp` shrinkage) |
+| **X5** | Heavy-slot wait p90 ≤ 5 min (2 active worktrees) | `conductor_job_timings.py`: last 200 jobs `n=146 p50=0.0m p90=0.0m`; last 1,000 jobs `n=636 p50=0.0m p75=0.5m p90=14.6m` | **FAIL** | Historical 1,000-job p90 `14.6 m > 5 m` under heavy multi-worktree contention (recent 200-job window is `0.0 m`) |
+| **X6** | Zero SwiftPM cycles; zero moved-module → `RepoPromptApp` edges; 0 index wrong-way edges across S3–S6, S8, S9, S12, S17 | Zero target cycles & zero moved-module → app edges (compiler/guardrail-enforced); fresh index (`current: true`) still has `1,160` wrong-way edges including `WindowState` (80), `WorkspaceModel` (43), `AgentModeViewModel` (34), `MCPServerViewModel` (29), `WorkspaceManagerViewModel` (20) | **FAIL** | Remaining intra-app S2/S3/S5/S9/S17 wrong-way edges inside `RepoPromptApp` |
+| **X7** | CI `--explicit-target-dependency-import-check error`, allowed-edge matrix, placement guardrails, ratchets gated | Verified in `.github/workflows/ci.yml` (`ci-build-tests`, `make guardrails`, `modularization_index_graph.py check`) and local `make guardrails` (`exit 0`, 17 guardrail selftests + 72 module rows + ratchets ok) | **PASS** | Enforced locally and in CI |
+| **X8** | Headless seams (a)–(g) in app-free targets with contract tests; `DomainRuntime` app-free | Verified in `RepoPromptMCPServer`, `RepoPromptWorkspaceContext`, `RepoPromptVCS`, `RepoPromptFileSystem`, `RepoPromptSettingsCore` with app-free `<Module>Tests` and `DomainRuntime` dependency closure free of `RepoPromptApp` | **PASS** | Complete across (a)–(g) |
+| **X9** | No regression > 10% in release build time, launch time, peak memory, Repo Bench | Paired stream replays measured `0.97×` S2, `0.28×` S3A, and `0.28–0.35×` S3B. Paired S1 measured `1.55×`. Its separate VM-drain diagnostic measured `0.87×`. Clean release build, launch time, and Repo Bench remain unmeasured | **NOT_RUN** | Clean release build, launch time, and Repo Bench require explicit release-lane measurement |
+
+### Bounded assembled validation receipts
+
+- **App-free owning target:** `./conductor test --module RepoPromptAgentRuntimeTests` (`edccd41a-0b27-4617-815a-da711a3d2f28`) — **690 tests, 0 failures**, `exec=37.3 s` (includes new `AgentTranscriptIncrementalPerformanceParityTests`: 3 tests).
+- **Bounded affected assembled suites:** `./conductor test --filter "AgentRetentionCompactionTests|AgentTranscriptRecoveryDiagnosticTests|AgentSessionTranscriptRuntimeTests|AgentSessionProviderEffectsRuntimeTests|AgentSavedSessionTargetLoaderTests|AgentSessionRestorationAdmissionTests|AgentSessionStreamRuntimeTests"` (`c1669cc3-fe57-4e04-a0c6-34b9d09f5811`) — **81 tests executed across 6 suites, 0 failures**, `exec=1m 4s`.
+- **Assembled debug app + MCP helper build:** `./conductor build` (`94cf6891-5a09-470a-b60d-662eb31794ed`) — **exit 0**, `exec=3m 58s` (both `RepoPrompt` and `repoprompt-mcp` built, signed, verified, and packaged).
+- **Guardrails & style:** `make guardrails` passed (`tests_testable_import_app_files = 338`, `modularization ratchets: ok`, 72 module rows); `./conductor lint` (`70b5213e-8a44-4af1-9c74-e6ea0bd6d9b1`) passed (`0/2652` formatting diffs, `swiftlint lint --strict` clean).

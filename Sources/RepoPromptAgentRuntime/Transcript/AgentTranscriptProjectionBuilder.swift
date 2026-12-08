@@ -465,6 +465,9 @@ package enum AgentTranscriptProjectionBuilder {
         let detailedToolTailLimits = detailedToolTailLimits(for: updatedTranscript)
         for turnIndex in updatedTranscript.turns.indices {
             let turn = updatedTranscript.turns[turnIndex]
+            if turnIndex < firstTurnIndex, turn.retentionTier != .full {
+                continue
+            }
             let detailedToolTailLimit = detailedToolTailLimits[turn.id] ?? 0
             if turnIndex < firstTurnIndex,
                canReuseGroupedHistoryState(
@@ -593,6 +596,187 @@ package enum AgentTranscriptProjectionBuilder {
         )
     }
 
+    package struct FinalFullTurnProjectionUpdateResult {
+        package let baseProjection: AgentTranscriptProjection
+        package let workingProjection: AgentTranscriptProjection
+        package let updatedTurnCaches: [UUID: AgentTranscriptTurnProjectionCache]
+    }
+
+    /// O(1) incremental projection update when only the final `.full` turn mutated without
+    /// changing its standalone tool count (so preceding turns' detailed tool tail limits and
+    /// all archived blocks/rows are mathematically invariant).
+    package static func buildUpdatingFinalFullTurn(
+        from transcript: AgentTranscript,
+        previousTranscript: AgentTranscript,
+        previousBaseProjection: AgentTranscriptProjection,
+        previousWorkingProjection: AgentTranscriptProjection,
+        previousProtection: AgentTranscriptProjectionProtection,
+        protection: AgentTranscriptProjectionProtection,
+        turnCaches: [UUID: AgentTranscriptTurnProjectionCache],
+        context: AgentToolResultProcessingContext? = nil,
+        excludingQuiet: Bool = true,
+        replyPresentation: Bool = true
+    ) -> FinalFullTurnProjectionUpdateResult? {
+        guard protection == previousProtection,
+              transcript.turns.count == previousTranscript.turns.count,
+              !transcript.turns.isEmpty,
+              let canonicalPreviousFinal = previousTranscript.turns.last,
+              let canonicalCurrentFinal = transcript.turns.last,
+              canonicalPreviousFinal.id == canonicalCurrentFinal.id,
+              canonicalPreviousFinal.retentionTier == .full,
+              canonicalCurrentFinal.retentionTier == .full
+        else {
+            return nil
+        }
+        let previousFinal = excludingQuiet
+            ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalPreviousFinal)
+            : canonicalPreviousFinal
+        let currentFinal = excludingQuiet
+            ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalCurrentFinal)
+            : canonicalCurrentFinal
+        guard previousFinal.retentionTier == .full,
+              currentFinal.retentionTier == .full,
+              standaloneToolBlockCount(for: previousFinal, excludingQuiet: excludingQuiet)
+              == standaloneToolBlockCount(for: currentFinal, excludingQuiet: excludingQuiet),
+              normalizedFrozenDetailedToolTailLimit(for: previousFinal, excludingQuiet: excludingQuiet)
+              == normalizedFrozenDetailedToolTailLimit(for: currentFinal, excludingQuiet: excludingQuiet)
+        else {
+            return nil
+        }
+
+        let buildContext = AgentTranscriptProjectionBuildContext(
+            processingContext: context ?? AgentToolResultProcessingContext(),
+            excludingQuiet: excludingQuiet,
+            replyPresentation: replyPresentation
+        )
+        let tailLimits = detailedToolTailLimits(for: transcript, excludingQuiet: excludingQuiet)
+        let finalTailLimit = tailLimits[currentFinal.id] ?? 0
+        let newFinalBlocks = blocksForTurn(
+            currentFinal,
+            archived: false,
+            detailedToolTailLimit: finalTailLimit,
+            context: buildContext,
+            protectDetachedFocus: false
+        )
+        // Tool blocks can straddle a row from another response span. The working rows,
+        // unlike the blocks that contain them, must remain in source sequence order.
+        let newFinalRows = projectionRows(for: newFinalBlocks).sorted { $0.sequenceIndex < $1.sequenceIndex }
+
+        // Trim only the trailing blocks/rows belonging to the final turn.
+        var workingBlocks = previousBaseProjection.workingBlocks
+        var oldFinalBlocksStart = workingBlocks.count
+        while oldFinalBlocksStart > 0, workingBlocks[oldFinalBlocksStart - 1].turnID == currentFinal.id {
+            oldFinalBlocksStart -= 1
+        }
+        let oldFinalBlocks = Array(workingBlocks[oldFinalBlocksStart...])
+        workingBlocks.removeSubrange(oldFinalBlocksStart...)
+        workingBlocks.append(contentsOf: newFinalBlocks)
+
+        let oldFinalRowCount = oldFinalBlocks.reduce(0) { $0 + projectionRows(for: $1).count }
+        var workingRows = previousBaseProjection.workingRows
+        if oldFinalRowCount > 0, oldFinalRowCount <= workingRows.count {
+            workingRows.removeLast(oldFinalRowCount)
+        } else if oldFinalRowCount > 0 {
+            let oldRowIDs = Set(oldFinalBlocks.flatMap(projectionRows(for:)).map(\.id))
+            workingRows.removeAll { oldRowIDs.contains($0.id) }
+        }
+        workingRows.append(contentsOf: newFinalRows)
+
+        var oldTurnRowAnchors: [UUID: AgentTranscriptAnchor] = [:]
+        registerAnchors(for: previousFinal, blocks: oldFinalBlocks, into: &oldTurnRowAnchors)
+        var newTurnRowAnchors: [UUID: AgentTranscriptAnchor] = [:]
+        registerAnchors(for: currentFinal, blocks: newFinalBlocks, into: &newTurnRowAnchors)
+
+        var oldTurnBlockAnchors: [AgentTranscriptAnchor: String] = [:]
+        registerBlockAnchors(for: previousFinal, blocks: oldFinalBlocks, replyPresentation: replyPresentation, into: &oldTurnBlockAnchors)
+        var newTurnBlockAnchors: [AgentTranscriptAnchor: String] = [:]
+        registerBlockAnchors(for: currentFinal, blocks: newFinalBlocks, replyPresentation: replyPresentation, into: &newTurnBlockAnchors)
+
+        // Streaming text deltas can keep the existing dictionaries when identities stay fixed.
+        let rowAnchorsChanged = oldTurnRowAnchors != newTurnRowAnchors
+        var baseRowAnchorIndex = previousBaseProjection.rowAnchorIndex
+        if rowAnchorsChanged {
+            for key in oldTurnRowAnchors.keys where newTurnRowAnchors[key] == nil {
+                baseRowAnchorIndex.removeValue(forKey: key)
+            }
+            baseRowAnchorIndex.merge(newTurnRowAnchors) { _, updated in updated }
+        }
+
+        // The base index retains raw source aliases. The working index contains visible rows.
+        let previousFinalRows = previousBaseProjection.workingRows.suffix(oldFinalRowCount)
+        var workingRowAnchorIndex = previousWorkingProjection.rowAnchorIndex
+        if rowAnchorsChanged || !previousFinalRows.elementsEqual(newFinalRows, by: { $0.id == $1.id }) {
+            for row in projectionRows(for: oldFinalBlocks) {
+                workingRowAnchorIndex.removeValue(forKey: row.id)
+            }
+            for row in newFinalRows {
+                workingRowAnchorIndex[row.id] = newTurnRowAnchors[row.id]
+            }
+        }
+
+        let baseAnchorBlockIndex: [AgentTranscriptAnchor: String]
+        let workingAnchorBlockIndex: [AgentTranscriptAnchor: String]
+        if oldTurnBlockAnchors == newTurnBlockAnchors {
+            baseAnchorBlockIndex = previousBaseProjection.anchorBlockIndex
+            workingAnchorBlockIndex = previousWorkingProjection.anchorBlockIndex
+        } else {
+            var updatedBase = previousBaseProjection.anchorBlockIndex
+            var updatedWorking = previousWorkingProjection.anchorBlockIndex
+            for key in oldTurnBlockAnchors.keys where newTurnBlockAnchors[key] == nil {
+                updatedBase.removeValue(forKey: key)
+                updatedWorking.removeValue(forKey: key)
+            }
+            for (key, value) in newTurnBlockAnchors {
+                updatedBase[key] = value
+                updatedWorking[key] = value
+            }
+            baseAnchorBlockIndex = updatedBase
+            workingAnchorBlockIndex = updatedWorking
+        }
+
+        let baseProjection = AgentTranscriptProjection(
+            workingBlocks: workingBlocks,
+            archivedBlocks: previousBaseProjection.archivedBlocks,
+            workingRows: workingRows,
+            archivedRows: previousBaseProjection.archivedRows,
+            rowAnchorIndex: baseRowAnchorIndex,
+            anchorBlockIndex: baseAnchorBlockIndex,
+            workingUnitCount: workingBlocks.count
+        )
+        let workingProjection = AgentTranscriptProjection(
+            workingBlocks: workingBlocks,
+            workingRows: workingRows,
+            rowAnchorIndex: workingRowAnchorIndex,
+            anchorBlockIndex: workingAnchorBlockIndex,
+            workingUnitCount: workingBlocks.count
+        )
+        var updatedCaches = turnCaches
+        if currentFinal.isCompleted, currentFinal.id != protection.protectedTurnID {
+            updatedCaches[currentFinal.id] = projectionCache(
+                for: currentFinal,
+                token: validationToken(
+                    for: currentFinal,
+                    excludingQuiet: excludingQuiet,
+                    replyPresentation: replyPresentation,
+                    effectiveTailLimit: finalTailLimit
+                ),
+                workingBlocks: newFinalBlocks,
+                archivedBlocks: [],
+                workingRows: newFinalRows,
+                archivedRows: [],
+                rowAnchorIndex: newTurnRowAnchors,
+                anchorBlockIndex: newTurnBlockAnchors
+            )
+        } else if updatedCaches[currentFinal.id] != nil {
+            updatedCaches.removeValue(forKey: currentFinal.id)
+        }
+        return FinalFullTurnProjectionUpdateResult(
+            baseProjection: baseProjection,
+            workingProjection: workingProjection,
+            updatedTurnCaches: updatedCaches
+        )
+    }
+
     package static func buildReusingFrozenPrefix(
         from transcript: AgentTranscript,
         previousTranscript: AgentTranscript,
@@ -602,6 +786,7 @@ package enum AgentTranscriptProjectionBuilder {
         previousReplyPresentation: Bool = false,
         protection: AgentTranscriptProjectionProtection = .none,
         reusableFrozenPrefixTurnCount: Int,
+        validatedEqualPrefixTurnCount: Int = 0,
         turnCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
         context: AgentToolResultProcessingContext? = nil,
         excludingQuiet: Bool = false,
@@ -614,18 +799,31 @@ package enum AgentTranscriptProjectionBuilder {
               AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: transcript) == reusableFrozenPrefixTurnCount,
               previousTranscript.turns.count >= reusableFrozenPrefixTurnCount,
               transcript.turns.count > reusableFrozenPrefixTurnCount,
-              previousTranscript.turns.prefix(reusableFrozenPrefixTurnCount).elementsEqual(
+              validatedEqualPrefixTurnCount >= reusableFrozenPrefixTurnCount
+              || previousTranscript.turns.prefix(reusableFrozenPrefixTurnCount).elementsEqual(
                   transcript.turns.prefix(reusableFrozenPrefixTurnCount)
               )
         else {
             return nil
         }
-        let prefixTurnIDs = Set(transcript.turns.prefix(reusableFrozenPrefixTurnCount).map(\.id))
-        let reusablePrefix = reusableProjectionPrefix(
-            from: previousProjection,
-            turnIDs: prefixTurnIDs,
-            turnCount: reusableFrozenPrefixTurnCount
-        )
+        let reusablePrefix: ReusableProjectionPrefix
+        let previousSuffixTurns = previousTranscript.turns.dropFirst(reusableFrozenPrefixTurnCount)
+        if previousSuffixTurns.allSatisfy({ $0.retentionTier == .full }) {
+            reusablePrefix = reusableProjectionPrefixRemovingFullSuffix(
+                from: previousProjection,
+                suffixTurns: previousSuffixTurns,
+                turnCount: reusableFrozenPrefixTurnCount,
+                excludingQuiet: previousExcludingQuiet,
+                replyPresentation: previousReplyPresentation
+            )
+        } else {
+            let prefixTurnIDs = Set(transcript.turns.prefix(reusableFrozenPrefixTurnCount).map(\.id))
+            reusablePrefix = reusableProjectionPrefix(
+                from: previousProjection,
+                turnIDs: prefixTurnIDs,
+                turnCount: reusableFrozenPrefixTurnCount
+            )
+        }
         return buildProjection(
             from: transcript,
             protection: protection,
@@ -658,11 +856,17 @@ package enum AgentTranscriptProjectionBuilder {
         var archivedBlocks: [AgentTranscriptRenderBlock] = reusablePrefix?.archivedBlocks ?? []
         var workingRows: [AgentChatItem] = reusablePrefix?.workingRows ?? []
         var archivedRows: [AgentChatItem] = reusablePrefix?.archivedRows ?? []
+        let initialArchivedRowCount = archivedRows.count
         var rowAnchorIndex: [UUID: AgentTranscriptAnchor] = reusablePrefix?.rowAnchorIndex ?? [:]
         var anchorBlockIndex: [AgentTranscriptAnchor: String] = reusablePrefix?.anchorBlockIndex ?? [:]
-        let transcriptTurnIDs = Set(transcript.turns.map(\.id))
         let protectedTurnID = protection.protectedTurnID
-        var updatedTurnCaches = turnCaches.filter { transcriptTurnIDs.contains($0.key) }
+        var updatedTurnCaches: [UUID: AgentTranscriptTurnProjectionCache]
+        if turnCaches.isEmpty {
+            updatedTurnCaches = [:]
+        } else {
+            let transcriptTurnIDs = Set(transcript.turns.map(\.id))
+            updatedTurnCaches = turnCaches.filter { transcriptTurnIDs.contains($0.key) }
+        }
         var cacheHitCount = 0
 
         for canonicalTurn in transcript.turns.dropFirst(reusablePrefix?.turnCount ?? 0) {
@@ -718,7 +922,9 @@ package enum AgentTranscriptProjectionBuilder {
         }
 
         workingRows.sort { lhs, rhs in lhs.sequenceIndex < rhs.sequenceIndex }
-        archivedRows.sort { lhs, rhs in lhs.sequenceIndex < rhs.sequenceIndex }
+        if archivedRows.count != initialArchivedRowCount {
+            archivedRows.sort { lhs, rhs in lhs.sequenceIndex < rhs.sequenceIndex }
+        }
         let projection = AgentTranscriptProjection(
             workingBlocks: workingBlocks,
             archivedBlocks: archivedBlocks,
@@ -868,16 +1074,31 @@ package enum AgentTranscriptProjectionBuilder {
         )
     }
 
+    package static func projectionCounts(
+        workingBlocks: [AgentTranscriptRenderBlock],
+        archivedPresentedRowCount: Int
+    ) -> AgentTranscriptProjectionCounts {
+        let workingPresentedRowCount = presentedItemCount(for: workingBlocks)
+        return .init(
+            canonicalVisibleRowCount: workingPresentedRowCount + archivedPresentedRowCount,
+            defaultPresentedRowCount: workingPresentedRowCount
+        )
+    }
+
     package static func workingProjection(from fullProjection: AgentTranscriptProjection) -> AgentTranscriptProjection {
-        let workingRowIDs = Set(fullProjection.workingRows.map(\.id))
+        // Source aliases can remain outside the working rows even without archived history.
+        var workingRowAnchorIndex: [UUID: AgentTranscriptAnchor] = [:]
+        workingRowAnchorIndex.reserveCapacity(fullProjection.workingRows.count)
+        for row in fullProjection.workingRows {
+            if let anchor = fullProjection.rowAnchorIndex[row.id] {
+                workingRowAnchorIndex[row.id] = anchor
+            }
+        }
         let workingBlockIDs = Set(fullProjection.workingBlocks.map(\.id))
         return .init(
             workingBlocks: fullProjection.workingBlocks,
             workingRows: fullProjection.workingRows,
-            rowAnchorIndex: filteredRowAnchorIndex(
-                fullProjection.rowAnchorIndex,
-                retaining: workingRowIDs
-            ),
+            rowAnchorIndex: workingRowAnchorIndex,
             anchorBlockIndex: filteredAnchorBlockIndex(
                 fullProjection.anchorBlockIndex,
                 retaining: workingBlockIDs
@@ -893,8 +1114,15 @@ package enum AgentTranscriptProjectionBuilder {
         tailTurnLimit: Int = 40
     ) -> AgentTranscriptProjection {
         guard !isExpanded, tailTurnLimit > 0 else { return projection }
+        var nonArchivedCount = 0
+        for turn in transcript.turns where turn.retentionTier != .archived {
+            nonArchivedCount += 1
+            if nonArchivedCount > tailTurnLimit {
+                break
+            }
+        }
+        guard nonArchivedCount > tailTurnLimit else { return projection }
         let nonArchivedTurns = transcript.turns.filter { $0.retentionTier != .archived }
-        guard nonArchivedTurns.count > tailTurnLimit else { return projection }
 
         let tailTurnIDs = Set(nonArchivedTurns.suffix(tailTurnLimit).map(\.id))
         let hiddenTurnIDs = Set(nonArchivedTurns.compactMap { turn -> UUID? in
@@ -1040,6 +1268,58 @@ package enum AgentTranscriptProjectionBuilder {
             archivedRows: projection.archivedRows.filter { reusableArchivedRowIDs.contains($0.id) },
             rowAnchorIndex: rowAnchorIndex,
             anchorBlockIndex: projection.anchorBlockIndex.filter { turnIDs.contains(turnID(for: $0.key)) }
+        )
+    }
+
+    static func reusableProjectionPrefixRemovingFullSuffix(
+        from projection: AgentTranscriptProjection,
+        suffixTurns: ArraySlice<AgentTranscriptTurn>,
+        turnCount: Int,
+        excludingQuiet: Bool,
+        replyPresentation: Bool
+    ) -> ReusableProjectionPrefix {
+        let suffixTurnIDs = Set(suffixTurns.map(\.id))
+        var keptWorkingBlocks: [AgentTranscriptRenderBlock] = []
+        keptWorkingBlocks.reserveCapacity(projection.workingBlocks.count)
+        var removedWorkingBlocksByTurn: [UUID: [AgentTranscriptRenderBlock]] = [:]
+        var removedWorkingRowIDs = Set<UUID>()
+        for block in projection.workingBlocks {
+            if suffixTurnIDs.contains(block.turnID) {
+                removedWorkingBlocksByTurn[block.turnID, default: []].append(block)
+                for row in projectionRows(for: block) {
+                    removedWorkingRowIDs.insert(row.id)
+                }
+            } else {
+                keptWorkingBlocks.append(block)
+            }
+        }
+        let keptWorkingRows = removedWorkingRowIDs.isEmpty
+            ? projection.workingRows
+            : projection.workingRows.filter { !removedWorkingRowIDs.contains($0.id) }
+        var rowAnchorIndex = projection.rowAnchorIndex
+        var anchorBlockIndex = projection.anchorBlockIndex
+        for canonicalTurn in suffixTurns {
+            let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
+            let blocks = removedWorkingBlocksByTurn[turn.id] ?? []
+            var turnRowAnchors: [UUID: AgentTranscriptAnchor] = [:]
+            registerAnchors(for: turn, blocks: blocks, into: &turnRowAnchors)
+            for key in turnRowAnchors.keys {
+                rowAnchorIndex.removeValue(forKey: key)
+            }
+            var turnBlockAnchors: [AgentTranscriptAnchor: String] = [:]
+            registerBlockAnchors(for: turn, blocks: blocks, replyPresentation: replyPresentation, into: &turnBlockAnchors)
+            for key in turnBlockAnchors.keys {
+                anchorBlockIndex.removeValue(forKey: key)
+            }
+        }
+        return ReusableProjectionPrefix(
+            turnCount: turnCount,
+            workingBlocks: keptWorkingBlocks,
+            archivedBlocks: projection.archivedBlocks,
+            workingRows: keptWorkingRows,
+            archivedRows: projection.archivedRows,
+            rowAnchorIndex: rowAnchorIndex,
+            anchorBlockIndex: anchorBlockIndex
         )
     }
 

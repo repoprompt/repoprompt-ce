@@ -10,7 +10,8 @@ extension AgentTranscriptIO {
         _ turn: inout AgentTranscriptTurn,
         priorTurns: [AgentTranscriptTurn],
         terminalState: AgentSessionRunState?,
-        isCompleted: Bool
+        isCompleted: Bool,
+        includeSummaries: Bool = true
     ) {
         let activities = turn.allActivities
         turn.terminalState = terminalState ?? turn.terminalState
@@ -62,16 +63,13 @@ extension AgentTranscriptIO {
         }
         if isCompleted, turn.retentionTier == .full {
             let toolCount = AgentTranscriptProjectionBuilder.standaloneToolBlockCount(for: turn)
-            let transcriptForAllocation = AgentTranscript(
-                turns: priorTurns + [turn],
-                nextSequenceIndex: (turn.request?.sequenceIndex ?? turn.allActivities.last?.sequenceIndex ?? 0) + 1
+            // When finalizing the newest turn, it is visited first in reverse order with the full
+            // global tail budget and no prior frozen limit, so its allocated limit is independent
+            // of earlier turns.
+            let allocatedLimit = min(
+                toolCount,
+                AgentTranscriptProjectionBuilder.globalDetailedToolTailLimit
             )
-            let allocatedLimit =
-                AgentTranscriptProjectionBuilder.detailedToolTailLimits(for: transcriptForAllocation)[turn.id]
-                    ?? min(
-                        toolCount,
-                        AgentTranscriptProjectionBuilder.globalDetailedToolTailLimit
-                    )
             turn.frozenDetailedToolTailLimit = AgentTranscriptProjectionBuilder.groupedHistoryWouldCollapse(
                 in: turn,
                 detailedToolTailLimit: allocatedLimit
@@ -81,9 +79,14 @@ extension AgentTranscriptIO {
         }
         // Keep both outputs from the already-required passes: this same build may
         // downshift before a full-tier trim has cleared the canonical summary.
-        let summaries = buildSummaries(for: turn)
-        turn.summary = summaries.canonical
-        turn.quietLocal?.summary = summaries.local
+        if includeSummaries {
+            let summaries = buildSummaries(for: turn)
+            turn.summary = summaries.canonical
+            turn.quietLocal?.summary = summaries.local
+        } else {
+            turn.summary = nil
+            turn.quietLocal?.summary = nil
+        }
     }
 
     struct ConclusionInputs {
@@ -327,12 +330,33 @@ extension AgentTranscriptIO {
     }
 
     static func compactConclusionText(from text: String?) -> String? {
-        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-        if text.count <= 220 {
-            return text
+        guard let text, !text.isEmpty else { return nil }
+        let scalars = text.unicodeScalars
+        guard let firstScalar = scalars.firstIndex(where: { !CharacterSet.whitespacesAndNewlines.contains($0) }) else {
+            return nil
         }
-        let endIndex = text.index(text.startIndex, offsetBy: 220)
-        return String(text[..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        var endScalar = scalars.endIndex
+        while endScalar > firstScalar {
+            let prev = scalars.index(before: endScalar)
+            if !CharacterSet.whitespacesAndNewlines.contains(scalars[prev]) {
+                break
+            }
+            endScalar = prev
+        }
+        let trimmed: Substring = if let start = firstScalar.samePosition(in: text),
+                                    let end = endScalar.samePosition(in: text)
+        {
+            text[start ..< end]
+        } else {
+            // Whitespace can share a grapheme with a non-whitespace scalar.
+            String(scalars[firstScalar ..< endScalar])[...]
+        }
+        if let limitIndex = trimmed.index(trimmed.startIndex, offsetBy: 220, limitedBy: trimmed.endIndex),
+           limitIndex < trimmed.endIndex
+        {
+            return String(trimmed[..<limitIndex]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return String(trimmed)
     }
 
     static func conclusionActivity(in turn: AgentTranscriptTurn) -> AgentTranscriptActivity? {
@@ -422,13 +446,24 @@ package enum AgentTranscriptCompactor {
             workingUnitCount = AgentTranscriptCompactor.estimatedWorkingUnitCount(for: transcript)
         }
 
-        private init(workingUnitCount: Int) {
+        init(workingUnitCount: Int) {
             self.workingUnitCount = workingUnitCount
         }
 
         func removingWorkingUnits(_ count: Int) -> CompactionPressure {
             CompactionPressure(workingUnitCount: max(0, workingUnitCount - max(0, count)))
         }
+
+        func adjustingWorkingUnits(delta: Int) -> CompactionPressure {
+            CompactionPressure(workingUnitCount: max(0, workingUnitCount + delta))
+        }
+    }
+
+    struct CompactionOutcome {
+        let transcript: AgentTranscript
+        /// True when compaction neither downshifted/archived nor structurally modified any turn
+        /// strictly before the final turn, preserving bit-exact equality on `0 ..< turns.count - 1`.
+        let preservedAllPrecedingTurns: Bool
     }
 
     package static func compact(
@@ -437,54 +472,108 @@ package enum AgentTranscriptCompactor {
         protection: AgentTranscriptProjectionProtection = .none,
         enforceActualByteBackstop: Bool = true
     ) -> AgentTranscript {
+        compactWithOutcome(
+            transcript,
+            mode: mode,
+            protection: protection,
+            enforceActualByteBackstop: enforceActualByteBackstop
+        ).transcript
+    }
+
+    static func compactWithOutcome(
+        _ transcript: AgentTranscript,
+        mode: AgentTranscriptCompactionMode = .recomputeAll,
+        protection: AgentTranscriptProjectionProtection = .none,
+        enforceActualByteBackstop: Bool = true,
+        alreadyTrimmedPrecedingTurns: Bool = false,
+        validatedFrozenPrefixTurnCount: Int? = nil
+    ) -> CompactionOutcome {
         switch mode {
         case .recomputeAll:
-            return AgentTranscriptDurableFrontierSupport.normalizedTranscript(
-                recomputedCompaction(
-                    transcript,
-                    mode: mode,
-                    protection: protection
-                )
-            )
-        case .preserveDurableFrontier:
-            guard let frozenPrefixTurnCount = AgentTranscriptDurableFrontierSupport.validatedFrozenPrefixTurnCountForIncrementalReuse(
-                in: transcript
-            ),
-                frozenPrefixTurnCount > 0
-            else {
-                return compact(
-                    transcript,
-                    mode: .recomputeAll,
-                    protection: protection
-                )
-            }
-            let frozenPrefix = Array(transcript.turns.prefix(frozenPrefixTurnCount))
-            // This prevention fix does not promote legacy non-full prefix turns back to `.full`.
-            // When the protected tool-tail region overlaps an already-frozen prefix, reusing the
-            // full frozen prefix is therefore the least destructive no-worsening behavior: it
-            // preserves whatever summary/archived/recoverable legacy detail remains, while new
-            // full-detail suffix turns are still protected by the recomputed compaction pass.
-            let safeReusablePrefixCount = frozenPrefixTurnCount
-            var compacted = recomputedCompaction(
+            let trimStart = alreadyTrimmedPrecedingTurns ? max(0, transcript.turns.count - 1) : 0
+            let result = recomputedCompaction(
                 transcript,
                 mode: mode,
-                protection: protection
+                protection: protection,
+                trimStartIndex: trimStart
             )
+            let normalized: AgentTranscript = if alreadyTrimmedPrecedingTurns,
+                                                 result.preservedAllPrecedingTurns,
+                                                 result.transcript.turns.last?.retentionTier == .full
+            {
+                result.transcript
+            } else {
+                AgentTranscriptDurableFrontierSupport.normalizedTranscript(result.transcript)
+            }
+            return CompactionOutcome(
+                transcript: normalized,
+                preservedAllPrecedingTurns: result.preservedAllPrecedingTurns
+            )
+        case .preserveDurableFrontier:
+            guard let frozenPrefixTurnCount = validatedFrozenPrefixTurnCount
+                ?? AgentTranscriptDurableFrontierSupport.validatedFrozenPrefixTurnCountForIncrementalReuse(in: transcript),
+                frozenPrefixTurnCount > 0
+            else {
+                return compactWithOutcome(
+                    transcript,
+                    mode: .recomputeAll,
+                    protection: protection,
+                    enforceActualByteBackstop: enforceActualByteBackstop,
+                    alreadyTrimmedPrecedingTurns: alreadyTrimmedPrecedingTurns
+                )
+            }
+            let trimStart = alreadyTrimmedPrecedingTurns
+                ? max(frozenPrefixTurnCount, transcript.turns.count - 1)
+                : frozenPrefixTurnCount
+            let result = recomputedCompaction(
+                transcript,
+                mode: mode,
+                protection: protection,
+                trimStartIndex: trimStart,
+                preservedFrozenPrefixTurnCount: frozenPrefixTurnCount
+            )
+            var compacted = result.transcript
             guard compacted.turns.count >= frozenPrefixTurnCount else {
-                return AgentTranscriptDurableFrontierSupport.normalizedTranscript(compacted)
+                return CompactionOutcome(
+                    transcript: AgentTranscriptDurableFrontierSupport.normalizedTranscript(compacted),
+                    preservedAllPrecedingTurns: false
+                )
             }
-            if safeReusablePrefixCount > 0 {
-                compacted.turns.replaceSubrange(0 ..< safeReusablePrefixCount, with: frozenPrefix.prefix(safeReusablePrefixCount))
+            if !result.preservedFrozenPrefix {
+                // This prevention fix does not promote legacy non-full prefix turns back to `.full`.
+                // When the protected tool-tail region overlaps an already-frozen prefix, reusing the
+                // full frozen prefix is therefore the least destructive no-worsening behavior: it
+                // preserves whatever summary/archived/recoverable legacy detail remains, while new
+                // full-detail suffix turns are still protected by the recomputed compaction pass.
+                compacted.turns.replaceSubrange(0 ..< frozenPrefixTurnCount, with: transcript.turns.prefix(frozenPrefixTurnCount))
             }
-            return AgentTranscriptDurableFrontierSupport.normalizedTranscript(compacted)
+            let normalized: AgentTranscript = if result.preservedAllPrecedingTurns,
+                                                 compacted.turns.last?.retentionTier == .full
+            {
+                compacted
+            } else {
+                AgentTranscriptDurableFrontierSupport.normalizedTranscript(compacted)
+            }
+            return CompactionOutcome(
+                transcript: normalized,
+                preservedAllPrecedingTurns: result.preservedAllPrecedingTurns
+            )
         }
+    }
+
+    private struct RecomputedCompactionResult {
+        let transcript: AgentTranscript
+        let preservedFrozenPrefix: Bool
+        let preservedAllPrecedingTurns: Bool
     }
 
     private static func recomputedCompaction(
         _ transcript: AgentTranscript,
         mode: AgentTranscriptCompactionMode,
-        protection: AgentTranscriptProjectionProtection
-    ) -> AgentTranscript {
+        protection: AgentTranscriptProjectionProtection,
+        trimStartIndex: Int = 0,
+        preservedFrozenPrefixTurnCount: Int = 0
+    ) -> RecomputedCompactionResult {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
             var downshiftIterationCount = 0
@@ -492,13 +581,21 @@ package enum AgentTranscriptCompactor {
             var archivedTurnCount = 0
         #endif
         var copy = transcript
-        var pressure = CompactionPressure(transcript: copy)
+        var tailLimits = AgentTranscriptProjectionBuilder.detailedToolTailLimits(for: copy)
+        let initialWorkingUnits = copy.turns.reduce(into: 0) { partial, turn in
+            guard turn.retentionTier != .archived else { return }
+            partial += AgentTranscriptProjectionBuilder.estimatedBlockCount(
+                for: turn,
+                detailedToolTailLimit: tailLimits[turn.id] ?? 0
+            )
+        }
+        var pressure = CompactionPressure(workingUnitCount: initialWorkingUnits)
         #if DEBUG
             let initialWorkingUnitCount = pressure.workingUnitCount
         #endif
         let protectedTurnID = protection.protectedTurnID
         guard pressure.exceedsSoftLimit else {
-            let trimmed = structurallyTrimmedTranscript(copy)
+            let trimmed = structurallyTrimmedTranscript(copy, startingAt: trimStartIndex)
             #if DEBUG
                 if AgentTranscriptDebugInstrumentation.isEnabled {
                     AgentTranscriptDebugInstrumentation.emitCompaction(.init(
@@ -514,19 +611,34 @@ package enum AgentTranscriptCompactor {
                     ))
                 }
             #endif
-            return trimmed
+            return RecomputedCompactionResult(
+                transcript: trimmed,
+                preservedFrozenPrefix: true,
+                preservedAllPrecedingTurns: trimStartIndex >= max(0, copy.turns.count - 1)
+            )
         }
         let protectedToolTailTurnIDs = protectedToolTailRegion(in: copy).protectedTurnIDs
+        let activeContinuationProtectedIDs = activeContinuationProtectedTurnIDs(in: copy.turns)
+        let lastTurnIndex = copy.turns.count - 1
+        var nextDownshiftIndex = 0
+        var modifiedFrozenPrefix = false
         while pressure.exceedsTargetLimit {
-            if applyOldestTierDownshiftIfPossible(
+            if let downshiftedIndex = applyOldestTierDownshiftIfPossible(
                 to: &copy,
+                startingAt: &nextDownshiftIndex,
+                lastTurnIndex: lastTurnIndex,
                 protectedTurnID: protectedTurnID,
-                protectedToolTailTurnIDs: protectedToolTailTurnIDs
+                activeContinuationProtectedIDs: activeContinuationProtectedIDs,
+                protectedToolTailTurnIDs: protectedToolTailTurnIDs,
+                tailLimits: &tailLimits,
+                pressure: &pressure
             ) {
+                if downshiftedIndex < preservedFrozenPrefixTurnCount {
+                    modifiedFrozenPrefix = true
+                }
                 #if DEBUG
                     downshiftIterationCount += 1
                 #endif
-                pressure = CompactionPressure(transcript: copy)
                 continue
             }
             guard pressure.exceedsHardLimit else {
@@ -536,7 +648,9 @@ package enum AgentTranscriptCompactor {
                 in: &copy,
                 pressure: &pressure,
                 protectedTurnID: protectedTurnID,
-                protectedToolTailTurnIDs: protectedToolTailTurnIDs
+                protectedToolTailTurnIDs: protectedToolTailTurnIDs,
+                modifiedFrozenPrefix: &modifiedFrozenPrefix,
+                preservedFrozenPrefixTurnCount: preservedFrozenPrefixTurnCount
             )
             guard archivedThisPass > 0 else {
                 break
@@ -546,7 +660,8 @@ package enum AgentTranscriptCompactor {
                 archivedTurnCount += archivedThisPass
             #endif
         }
-        let trimmed = structurallyTrimmedTranscript(copy)
+        let effectiveTrimStart = modifiedFrozenPrefix ? 0 : preservedFrozenPrefixTurnCount
+        let trimmed = structurallyTrimmedTranscript(copy, startingAt: effectiveTrimStart)
         #if DEBUG
             if AgentTranscriptDebugInstrumentation.isEnabled {
                 AgentTranscriptDebugInstrumentation.emitCompaction(.init(
@@ -562,7 +677,11 @@ package enum AgentTranscriptCompactor {
                 ))
             }
         #endif
-        return trimmed
+        return RecomputedCompactionResult(
+            transcript: trimmed,
+            preservedFrozenPrefix: !modifiedFrozenPrefix,
+            preservedAllPrecedingTurns: false
+        )
     }
 
     package static func estimatedWorkingUnitCount(for transcript: AgentTranscript) -> Int {
@@ -571,32 +690,62 @@ package enum AgentTranscriptCompactor {
 
     private static func applyOldestTierDownshiftIfPossible(
         to transcript: inout AgentTranscript,
+        startingAt nextDownshiftIndex: inout Int,
+        lastTurnIndex: Int,
         protectedTurnID: UUID?,
-        protectedToolTailTurnIDs: Set<UUID>
-    ) -> Bool {
-        guard let index = oldestTierDownshiftableTurnIndex(
-            in: transcript.turns,
-            protectedTurnID: protectedTurnID,
-            protectedToolTailTurnIDs: protectedToolTailTurnIDs
-        ) else {
-            return false
+        activeContinuationProtectedIDs: Set<UUID>,
+        protectedToolTailTurnIDs: Set<UUID>,
+        tailLimits: inout [UUID: Int],
+        pressure: inout CompactionPressure
+    ) -> Int? {
+        while nextDownshiftIndex < lastTurnIndex {
+            let turn = transcript.turns[nextDownshiftIndex]
+            let eligible = turn.isCompleted
+                && (turn.retentionTier == .full || turn.retentionTier == .condensed)
+                && turn.id != protectedTurnID
+                && !activeContinuationProtectedIDs.contains(turn.id)
+                && !protectedToolTailTurnIDs.contains(turn.id)
+            if !eligible {
+                nextDownshiftIndex += 1
+                continue
+            }
+            let index = nextDownshiftIndex
+            let tailLimit = tailLimits[turn.id] ?? 0
+            let oldUnits = tailLimit == 0
+                ? AgentTranscriptProjectionBuilder.estimatedBlockCount(for: turn, detailedToolTailLimit: 0)
+                : 0
+            switch transcript.turns[index].retentionTier {
+            case .full:
+                transcript.turns[index].retentionTier = .condensed
+            case .condensed:
+                transcript.turns[index].retentionTier = .summary
+                nextDownshiftIndex += 1
+            case .summary, .archived:
+                nextDownshiftIndex += 1
+                continue
+            }
+            if tailLimit == 0 {
+                let newUnits = AgentTranscriptProjectionBuilder.estimatedBlockCount(
+                    for: transcript.turns[index],
+                    detailedToolTailLimit: 0
+                )
+                pressure = pressure.adjustingWorkingUnits(delta: newUnits - oldUnits)
+            } else {
+                tailLimits = AgentTranscriptProjectionBuilder.detailedToolTailLimits(for: transcript)
+                pressure = CompactionPressure(transcript: transcript)
+            }
+            return index
         }
-        switch transcript.turns[index].retentionTier {
-        case .full:
-            transcript.turns[index].retentionTier = .condensed
-        case .condensed:
-            transcript.turns[index].retentionTier = .summary
-        case .summary, .archived:
-            return false
-        }
-        return true
+        return nil
     }
 
     private static func archiveOldestEligibleSummariesIfNeeded(
         in transcript: inout AgentTranscript,
         pressure: inout CompactionPressure,
         protectedTurnID: UUID?,
-        protectedToolTailTurnIDs: Set<UUID>
+        protectedToolTailTurnIDs: Set<UUID>,
+        modifiedFrozenPrefix: inout Bool,
+        preservedFrozenPrefixTurnCount: Int
     ) -> Int {
         guard pressure.exceedsHardLimit, !transcript.turns.isEmpty else { return 0 }
         let lastTurnIndex = transcript.turns.count - 1
@@ -623,6 +772,9 @@ package enum AgentTranscriptCompactor {
 
         guard !indicesToArchive.isEmpty else { return 0 }
         for index in indicesToArchive {
+            if index < preservedFrozenPrefixTurnCount {
+                modifiedFrozenPrefix = true
+            }
             transcript.turns[index].retentionTier = .archived
         }
         pressure = pressure.removingWorkingUnits(releasedWorkingUnits)
@@ -905,9 +1057,13 @@ package enum AgentTranscriptCompactor {
         return max(summaryToolCount, collapsedToolCount)
     }
 
-    private static func structurallyTrimmedTranscript(_ transcript: AgentTranscript) -> AgentTranscript {
+    private static func structurallyTrimmedTranscript(
+        _ transcript: AgentTranscript,
+        startingAt startIndex: Int = 0
+    ) -> AgentTranscript {
         var copy = transcript
-        for index in copy.turns.indices {
+        let clampedStart = min(max(0, startIndex), copy.turns.count)
+        for index in clampedStart ..< copy.turns.count {
             trimTurnForRetention(&copy.turns[index])
         }
         return copy
