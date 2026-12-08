@@ -241,6 +241,7 @@ package final class AgentSessionObservationRuntime {
                 sourceItemCount: session.items.count
             )
         )
+        let wasEligibleForBackgroundDelay = session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
         if reason == .liveMutation, let mutation {
             if var pendingSummary = session.pendingSourceItemsMutationSummary {
                 pendingSummary.merge(mutation)
@@ -282,7 +283,9 @@ package final class AgentSessionObservationRuntime {
             return
         }
 
-        if session.derivedTranscriptRefreshTask != nil {
+        let isEligibleForBackgroundDelay = session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
+        let promotesQueuedRefresh = wasEligibleForBackgroundDelay && !isEligibleForBackgroundDelay
+        if session.derivedTranscriptRefreshTask != nil, !promotesQueuedRefresh {
             EditFlowPerf.end(
                 EditFlowPerf.Stage.Transcript.scheduleRefresh,
                 scheduleSignpost,
@@ -300,17 +303,21 @@ package final class AgentSessionObservationRuntime {
             scheduleSignpost,
             EditFlowPerf.Dimensions(status: reason.rawValue, outcome: "scheduled")
         )
-        let isActivelyPresented = owner.persistence.presentation?.isActivelyPresenting(session) ?? true
+        // User and structural changes may be read by Remote immediately after submission.
+        // Keep their usual next-turn refresh, even when a delayed streaming refresh was queued first.
+        let delaysForBackground = isEligibleForBackgroundDelay
+            && owner.persistence.presentation?.isActivelyPresenting(session) == false
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
-        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session, isActivelyPresented] in
+        session.derivedTranscriptRefreshTask?.cancel()
+        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
                     session.derivedTranscriptRefreshTask = nil
                 }
             }
-            if !isActivelyPresented {
+            if delaysForBackground {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
             guard !Task.isCancelled else { return }

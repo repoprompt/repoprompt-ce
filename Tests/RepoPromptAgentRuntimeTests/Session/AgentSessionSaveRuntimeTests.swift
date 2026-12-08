@@ -118,6 +118,38 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         XCTAssertNotNil(f.session.captureCreationRetryHandle())
     }
 
+    func testUserAttachmentPromotesQueuedInactiveTranscriptRefresh() async throws {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let session = scope.makeSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+        scope.persistence.presentation = .init(
+            currentTabID: { nil },
+            isActivelyPresenting: { _ in false },
+            didRefreshDerivedState: { _ in },
+            requestRefresh: { _ in },
+            didCommit: { _, _, _ in }
+        )
+
+        session.appendItem(.assistant("Background streaming", isStreaming: true))
+        let delayedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        let delayedGeneration = session.derivedTranscriptRefreshGeneration
+        session.appendItem(.assistant("Another fragment", isStreaming: true))
+        XCTAssertEqual(session.derivedTranscriptRefreshGeneration, delayedGeneration)
+        XCTAssertFalse(delayedRefresh.isCancelled)
+
+        let attachment = AgentFileAttachment(source: .localFile(path: "/fixture/notes.txt"), title: "notes.txt", kind: .text)
+        session.appendItem(.user("Review the file", attachments: [attachment]))
+        let promotedRefresh = try XCTUnwrap(session.derivedTranscriptRefreshTask)
+        XCTAssertTrue(delayedRefresh.isCancelled)
+        XCTAssertNotEqual(session.derivedTranscriptRefreshGeneration, delayedGeneration)
+
+        await promotedRefresh.value
+        await delayedRefresh.value
+        XCTAssertEqual(session.transcript.turns.last?.request?.attachments, [attachment])
+        XCTAssertNil(session.derivedTranscriptRefreshTask)
+    }
+
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {
         let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
