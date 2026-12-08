@@ -304,15 +304,11 @@ package enum StoreBackedWorkspaceSearch {
         #if DEBUG
             let diagnosticCatalogStart = WorkspaceFileSearchDebugTiming.now()
         #endif
-        let catalogRequirement: WorkspaceSearchCatalogAccessRequirement = switch mode {
-        case .path:
-            .recordsOnly
-        case .auto, .content, .both:
-            .recordsAndPathIndexes
-        }
+        // `performSearch` only consumes `snapshot.roots` and `snapshot.files` and never
+        // reads `snapshot.rootPathIndexes`, so avoid materializing/promoting path indexes.
         let catalogAccess = await store.searchCatalogAccess(
             rootScope: rootScope,
-            requirement: catalogRequirement
+            requirement: .recordsOnly
         )
         #if DEBUG
             let diagnosticCatalogEnd = WorkspaceFileSearchDebugTiming.now()

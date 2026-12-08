@@ -1324,6 +1324,7 @@ extension WorkspaceFileContextStore {
             root: WorkspaceRootRecord,
             files: [WorkspaceFileRecord],
             precomputedProjectionFiles: [RootCatalogProjectionFile]? = nil,
+            precomputedProjectionFileIndexByID: [UUID: Int]? = nil,
             folders: [WorkspaceFolderRecord],
             entries: [WorkspaceSearchCatalogEntry],
             pathSearchIndex: WorkspaceSearchRootPathIndex?,
@@ -1344,7 +1345,7 @@ extension WorkspaceFileContextStore {
                     WorkspaceFileContextStore.searchRootCatalogFilePrecedes(lhs.file, rhs.file)
                 }
             self.projectionFiles = projectionFiles
-            projectionFileIndexByID = Dictionary(
+            projectionFileIndexByID = precomputedProjectionFileIndexByID ?? Dictionary(
                 uniqueKeysWithValues: projectionFiles.enumerated().map { ($0.element.file.id, $0.offset) }
             )
             self.folders = folders
@@ -1384,6 +1385,60 @@ extension WorkspaceFileContextStore {
             )
             appliedIndexGeneration = source.appliedIndexGeneration
         }
+
+        /// Reuses all full-root array/index buffers via Swift COW when an applied-index
+        /// batch produces zero logical mutations (empty or byte-identical records).
+        init(
+            zeroMutationRetagging source: RootCatalogShard,
+            key: RootCatalogShardKey,
+            root: WorkspaceRootRecord,
+            appliedIndexGeneration: UInt64
+        ) {
+            precondition(key.rootID == source.key.rootID)
+            precondition(key.lifetimeID == source.key.lifetimeID)
+            precondition(key.canonicalConfigurationIdentity == source.key.canonicalConfigurationIdentity)
+            precondition(root.id == key.rootID)
+            precondition(root.standardizedFullPath == key.canonicalConfigurationIdentity.canonicalPath)
+
+            self.key = key
+            self.root = root
+            files = source.files
+            projectionFiles = source.projectionFiles
+            projectionFileIndexByID = source.projectionFileIndexByID
+            folders = source.folders
+            entries = source.entries
+            if key.topologyGeneration == source.key.topologyGeneration {
+                pathSearchIndex = source.pathSearchIndex
+            } else {
+                pathSearchIndex = source.pathSearchIndex?.applyingPatch(
+                    identity: WorkspaceSearchRootPathIndexIdentity(
+                        rootID: key.rootID,
+                        lifetimeID: key.lifetimeID,
+                        topologyGeneration: key.topologyGeneration
+                    ),
+                    entries: source.entries,
+                    changedFileIDs: []
+                )
+            }
+            self.appliedIndexGeneration = appliedIndexGeneration
+        }
+    }
+
+    struct PreparedRootCatalogShardBatch {
+        let shards: [RootCatalogShard]
+        let isFullyPublished: Bool
+    }
+
+    struct CodemapGraphIndexCatalogShardFlightKey: Hashable {
+        let rootEpoch: WorkspaceCodemapRootEpoch
+        let key: RootCatalogShardKey
+        let appliedIndexGeneration: UInt64
+        let graphIndexInvalidationGeneration: UInt64
+    }
+
+    struct CodemapGraphIndexCatalogShardFlight {
+        let task: Task<RootCatalogShard?, Never>
+        var waiterIDs: Set<UUID>
     }
 
     struct CodemapGraphIndexCatalogShardBuildSnapshot: @unchecked Sendable {
@@ -1487,6 +1542,7 @@ extension WorkspaceFileContextStore {
     struct SessionCatalogGenerationState {
         let validationToken: SearchCatalogSnapshotValidationToken
         let generation: UInt64
+        var lastAccessSequence: UInt64
     }
 
     struct StaticPathMatchSnapshotCacheEntry {

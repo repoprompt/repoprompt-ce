@@ -283,7 +283,8 @@ extension WorkspaceFileContextStore {
         #else
             let preparedShards = prepareAndPublishRootCatalogShardBatch(for: roots, requirement: requirement)
         #endif
-        if let shards = preparedShards {
+        if let preparedBatch = preparedShards {
+            let shards = preparedBatch.shards
             var composedSnapshot = composeSearchCatalogSnapshot(
                 rootScope: rootScope,
                 generation: generation,
@@ -291,10 +292,12 @@ extension WorkspaceFileContextStore {
                 shards: shards,
                 requirement: requirement
             )
-            shouldCacheSnapshot = true
-            leasedShardIdentitiesByRootID = Dictionary(
-                uniqueKeysWithValues: shards.map { ($0.key.rootID, ObjectIdentifier($0)) }
-            )
+            shouldCacheSnapshot = preparedBatch.isFullyPublished
+            if preparedBatch.isFullyPublished {
+                leasedShardIdentitiesByRootID = Dictionary(
+                    uniqueKeysWithValues: shards.map { ($0.key.rootID, ObjectIdentifier($0)) }
+                )
+            }
             #if DEBUG
                 if isCatalogShardShadowValidationEnabled {
                     let authoritativeSnapshot = buildAuthoritativeSearchCatalogSnapshot(
@@ -448,7 +451,7 @@ extension WorkspaceFileContextStore {
     func prepareAndPublishRootCatalogShardBatch(
         for roots: [WorkspaceRootRecord],
         requirement: WorkspaceSearchCatalogAccessRequirement
-    ) -> [RootCatalogShard]? {
+    ) -> PreparedRootCatalogShardBatch? {
         var keysByRootID: [UUID: RootCatalogShardKey] = [:]
         keysByRootID.reserveCapacity(roots.count)
         var rootsNeedingAuthoritativeBuild: [(root: WorkspaceRootRecord, key: RootCatalogShardKey)] = []
@@ -468,8 +471,15 @@ extension WorkspaceFileContextStore {
             }
         }
 
+        // Handle retention-capped roots individually so one capped root never forces
+        // uncached full-root rebuilds of healthy unchanged sibling roots.
+        var cappedRootIDs = Set<UUID>()
+        var publishableAuthoritativeBuilds: [(root: WorkspaceRootRecord, key: RootCatalogShardKey)] = []
+        var ephemeralAuthoritativeBuilds: [(root: WorkspaceRootRecord, key: RootCatalogShardKey)] = []
         for candidate in rootsNeedingAuthoritativeBuild {
-            guard canPublishAnotherRootCatalogShard(rootID: candidate.root.id) else {
+            if canPublishAnotherRootCatalogShard(rootID: candidate.root.id) {
+                publishableAuthoritativeBuilds.append(candidate)
+            } else {
                 #if DEBUG
                     recordRootCatalogShardFallback(
                         rootID: candidate.root.id,
@@ -484,11 +494,17 @@ extension WorkspaceFileContextStore {
                     capability: rootCatalogShardDeltaStatesByRootID[candidate.root.id]?.capability ?? .recordsOnly
                 )
                 publishedRootCatalogShardsByRootID.removeValue(forKey: candidate.root.id)
-                return nil
+                cappedRootIDs.insert(candidate.root.id)
+                ephemeralAuthoritativeBuilds.append(candidate)
             }
         }
+
+        var publishablePromotions: [(root: WorkspaceRootRecord, key: RootCatalogShardKey, shard: RootCatalogShard)] = []
+        var ephemeralPromotions: [(root: WorkspaceRootRecord, key: RootCatalogShardKey, shard: RootCatalogShard)] = []
         for candidate in rootsNeedingPromotion {
-            guard canPublishAnotherRootCatalogShard(rootID: candidate.root.id) else {
+            if canPublishAnotherRootCatalogShard(rootID: candidate.root.id) {
+                publishablePromotions.append(candidate)
+            } else {
                 #if DEBUG
                     recordRootCatalogShardFallback(
                         rootID: candidate.root.id,
@@ -496,16 +512,17 @@ extension WorkspaceFileContextStore {
                         reason: .retentionBoundary
                     )
                 #endif
-                return nil
+                cappedRootIDs.insert(candidate.root.id)
+                ephemeralPromotions.append(candidate)
             }
         }
 
-        // Build the complete replacement batch privately; the actor publishes it with one assignment below.
+        // Build the complete publishable replacement batch privately; the actor publishes it with one assignment below.
         var newlyBuiltShardsByRootID: [UUID: (shard: RootCatalogShard, kind: RootCatalogShardBuildKind)] = [:]
         newlyBuiltShardsByRootID.reserveCapacity(
-            rootsNeedingAuthoritativeBuild.count + rootsNeedingPromotion.count
+            publishableAuthoritativeBuilds.count + publishablePromotions.count
         )
-        for candidate in rootsNeedingAuthoritativeBuild {
+        for candidate in publishableAuthoritativeBuilds {
             let appliedIndexGeneration = appliedIndexGenerationsByRootID[candidate.root.id] ?? 0
             let savedCapability = rootCatalogShardDeltaStatesByRootID[candidate.root.id].flatMap { state in
                 state.lifetimeID == candidate.key.lifetimeID ? state.capability : nil
@@ -523,11 +540,13 @@ extension WorkspaceFileContextStore {
             )
             newlyBuiltShardsByRootID[candidate.root.id] = (shard, .authoritative)
         }
-        for candidate in rootsNeedingPromotion {
+        for candidate in publishablePromotions {
             let promoted = RootCatalogShard(
                 key: candidate.shard.key,
                 root: candidate.shard.root,
                 files: candidate.shard.files,
+                precomputedProjectionFiles: candidate.shard.projectionFiles,
+                precomputedProjectionFileIndexByID: candidate.shard.projectionFileIndexByID,
                 folders: candidate.shard.folders,
                 entries: candidate.shard.entries,
                 pathSearchIndex: makeRootPathSearchIndex(
@@ -540,37 +559,79 @@ extension WorkspaceFileContextStore {
             newlyBuiltShardsByRootID[candidate.root.id] = (promoted, .promotion)
         }
 
+        var ephemeralShardsByRootID: [UUID: RootCatalogShard] = [:]
+        ephemeralShardsByRootID.reserveCapacity(
+            ephemeralAuthoritativeBuilds.count + ephemeralPromotions.count
+        )
+        for candidate in ephemeralAuthoritativeBuilds {
+            let appliedIndexGeneration = appliedIndexGenerationsByRootID[candidate.root.id] ?? 0
+            ephemeralShardsByRootID[candidate.root.id] = buildAuthoritativeRootCatalogShard(
+                root: candidate.root,
+                key: candidate.key,
+                appliedIndexGeneration: appliedIndexGeneration,
+                requirement: requirement
+            )
+        }
+        for candidate in ephemeralPromotions {
+            ephemeralShardsByRootID[candidate.root.id] = RootCatalogShard(
+                key: candidate.shard.key,
+                root: candidate.shard.root,
+                files: candidate.shard.files,
+                precomputedProjectionFiles: candidate.shard.projectionFiles,
+                precomputedProjectionFileIndexByID: candidate.shard.projectionFileIndexByID,
+                folders: candidate.shard.folders,
+                entries: candidate.shard.entries,
+                pathSearchIndex: makeRootPathSearchIndex(
+                    key: candidate.shard.key,
+                    root: candidate.shard.root,
+                    entries: candidate.shard.entries
+                ),
+                appliedIndexGeneration: candidate.shard.appliedIndexGeneration
+            )
+        }
+
         var publication = publishedRootCatalogShardsByRootID
         publication.reserveCapacity(max(publication.count, roots.count))
+        var resolvedShards: [RootCatalogShard] = []
+        resolvedShards.reserveCapacity(roots.count)
         for root in roots {
             guard let key = keysByRootID[root.id] else { return nil }
             if let newlyBuilt = newlyBuiltShardsByRootID[root.id]?.shard {
                 publication[root.id] = newlyBuilt
+                resolvedShards.append(newlyBuilt)
+            } else if let ephemeral = ephemeralShardsByRootID[root.id] {
+                resolvedShards.append(ephemeral)
             } else if let retained = publishedRootCatalogShardsByRootID[root.id], retained.key == key,
                       !requirement.requiresPathIndexes || retained.pathSearchIndex != nil
             {
                 publication[root.id] = retained
+                resolvedShards.append(retained)
             } else {
                 return nil
             }
         }
 
-        publishedRootCatalogShardsByRootID = publication
-        for built in newlyBuiltShardsByRootID.values {
-            switch built.kind {
-            case .authoritative, .promotion:
-                rootCatalogShardDeltaStatesByRootID[built.shard.key.rootID] = RootCatalogShardDeltaState(
-                    lifetimeID: built.shard.key.lifetimeID,
-                    lastAppliedIndexGeneration: built.shard.appliedIndexGeneration,
-                    isDirty: false,
-                    capability: built.shard.pathSearchIndex == nil ? .recordsOnly : .recordsAndPathIndexes
-                )
-            case .patch:
-                break
+        if !newlyBuiltShardsByRootID.isEmpty {
+            publishedRootCatalogShardsByRootID = publication
+            for built in newlyBuiltShardsByRootID.values {
+                switch built.kind {
+                case .authoritative, .promotion:
+                    rootCatalogShardDeltaStatesByRootID[built.shard.key.rootID] = RootCatalogShardDeltaState(
+                        lifetimeID: built.shard.key.lifetimeID,
+                        lastAppliedIndexGeneration: built.shard.appliedIndexGeneration,
+                        isDirty: false,
+                        capability: built.shard.pathSearchIndex == nil ? .recordsOnly : .recordsAndPathIndexes
+                    )
+                case .patch:
+                    break
+                }
+                registerPublishedRootCatalogShard(built.shard, kind: built.kind)
             }
-            registerPublishedRootCatalogShard(built.shard, kind: built.kind)
         }
-        return roots.compactMap { publication[$0.id] }
+        return PreparedRootCatalogShardBatch(
+            shards: resolvedShards,
+            isFullyPublished: cappedRootIDs.isEmpty
+        )
     }
 
     func rootCatalogShardKey(for root: WorkspaceRootRecord) -> RootCatalogShardKey? {
@@ -1052,6 +1113,46 @@ extension WorkspaceFileContextStore {
             )
             return
         }
+        let isEmptyEvent = !hasTopologyMutation
+            && event.modifiedFileIDs.isEmpty
+            && event.modifiedFolderIDs.isEmpty
+        if isEmptyEvent {
+            guard canPublishAnotherRootCatalogShard(rootID: event.rootID) else {
+                #if DEBUG
+                    recordRootCatalogShardFallback(
+                        rootID: event.rootID,
+                        lifetimeID: state.lifetimeID,
+                        reason: .retentionBoundary
+                    )
+                #endif
+                markRootCatalogShardDirty(
+                    rootID: event.rootID,
+                    lifetimeID: state.lifetimeID,
+                    lastAppliedIndexGeneration: event.generation,
+                    capability: fallbackRequirement
+                )
+                publishedRootCatalogShardsByRootID.removeValue(forKey: event.rootID)
+                return
+            }
+            let retaggedShard = RootCatalogShard(
+                zeroMutationRetagging: previousShard,
+                key: currentKey,
+                root: state.root,
+                appliedIndexGeneration: event.generation
+            )
+            var publication = publishedRootCatalogShardsByRootID
+            publication[event.rootID] = retaggedShard
+            publishedRootCatalogShardsByRootID = publication
+            rootCatalogShardDeltaStatesByRootID[event.rootID] = RootCatalogShardDeltaState(
+                lifetimeID: state.lifetimeID,
+                lastAppliedIndexGeneration: event.generation,
+                isDirty: false,
+                capability: fallbackRequirement
+            )
+            registerPublishedRootCatalogShard(retaggedShard, kind: .patch)
+            return
+        }
+
         guard let builderOutput = buildRootCatalogShardPatch(event: event, previousShard: previousShard) else {
             #if DEBUG
                 recordRootCatalogShardFallback(
@@ -1102,19 +1203,29 @@ extension WorkspaceFileContextStore {
             return
         }
 
-        #if DEBUG
-            let indexPolicy = pathSearchCompactionPolicyForTesting
-        #else
-            let indexPolicy = WorkspacePathSearchCompactionPolicy.production
-        #endif
-        let patchedShard = Self.makePatchedRootCatalogShard(
-            root: state.root,
-            key: currentKey,
-            builderOutput: builderOutput,
-            previousPathSearchIndex: previousShard.pathSearchIndex,
-            appliedIndexGeneration: event.generation,
-            pathIndexPolicy: indexPolicy
-        )
+        let patchedShard: RootCatalogShard
+        if builderOutput.logicalMutationCount == 0 {
+            patchedShard = RootCatalogShard(
+                zeroMutationRetagging: previousShard,
+                key: currentKey,
+                root: state.root,
+                appliedIndexGeneration: event.generation
+            )
+        } else {
+            #if DEBUG
+                let indexPolicy = pathSearchCompactionPolicyForTesting
+            #else
+                let indexPolicy = WorkspacePathSearchCompactionPolicy.production
+            #endif
+            patchedShard = Self.makePatchedRootCatalogShard(
+                root: state.root,
+                key: currentKey,
+                builderOutput: builderOutput,
+                previousPathSearchIndex: previousShard.pathSearchIndex,
+                appliedIndexGeneration: event.generation,
+                pathIndexPolicy: indexPolicy
+            )
+        }
         var publication = publishedRootCatalogShardsByRootID
         publication[event.rootID] = patchedShard
         publishedRootCatalogShardsByRootID = publication
@@ -1439,85 +1550,99 @@ extension WorkspaceFileContextStore {
             work.sortedFolderCount = folderReplacements.count
             work.sortedFileCount = fileReplacements.count
         #endif
-        let sortedFolderReplacements = folderReplacements.values.sorted(by: folderPrecedes)
-        var folders: [WorkspaceFolderRecord] = []
-        folders.reserveCapacity(oldFolders.count + sortedFolderReplacements.count)
-        var folderCursor = 0
-        for folder in oldFolders {
-            #if DEBUG
-                work.folderVisits += 1
-            #endif
-            if touchedFolderIDs.contains(folder.id) { continue }
-            guard folder.parentFolderID.map({ !absentFolderIDs.contains($0) }) ?? true else { return nil }
-            while folderCursor < sortedFolderReplacements.count,
-                  folderPrecedes(sortedFolderReplacements[folderCursor], folder)
-            {
-                folders.append(sortedFolderReplacements[folderCursor])
-                folderCursor += 1
+        let folders: [WorkspaceFolderRecord]
+        if folderReplacements.isEmpty, touchedFolderIDs.isEmpty, absentFolderIDs.isEmpty {
+            folders = oldFolders
+        } else {
+            let sortedFolderReplacements = folderReplacements.values.sorted(by: folderPrecedes)
+            var mergedFolders: [WorkspaceFolderRecord] = []
+            mergedFolders.reserveCapacity(oldFolders.count + sortedFolderReplacements.count)
+            var folderCursor = 0
+            for folder in oldFolders {
+                #if DEBUG
+                    work.folderVisits += 1
+                #endif
+                if touchedFolderIDs.contains(folder.id) { continue }
+                guard folder.parentFolderID.map({ !absentFolderIDs.contains($0) }) ?? true else { return nil }
+                while folderCursor < sortedFolderReplacements.count,
+                      folderPrecedes(sortedFolderReplacements[folderCursor], folder)
+                {
+                    mergedFolders.append(sortedFolderReplacements[folderCursor])
+                    folderCursor += 1
+                }
+                mergedFolders.append(folder)
             }
-            folders.append(folder)
+            mergedFolders.append(contentsOf: sortedFolderReplacements[folderCursor...])
+            folders = mergedFolders
         }
-        folders.append(contentsOf: sortedFolderReplacements[folderCursor...])
 
-        let sortedFileReplacements = fileReplacements.values.sorted(by: filePrecedes)
-        var files: [WorkspaceFileRecord] = []
-        files.reserveCapacity(oldFiles.count + sortedFileReplacements.count)
-        var fileCursor = 0
+        let files: [WorkspaceFileRecord]
         var touchedFileIDs = Set(fileReplacements.keys).union(removedFileIDs)
-        var foundRemovedFileIDs = Set<UUID>()
-        var foundRemovedFilePaths = Set<String>()
-        var foundModifiedFileIDs = Set<UUID>()
-        for file in oldFiles {
-            #if DEBUG
-                work.fileVisits += 1
-            #endif
-            if modifiedFileIDs.contains(file.id) { foundModifiedFileIDs.insert(file.id) }
-            if removedFileIDs.contains(file.id) { foundRemovedFileIDs.insert(file.id) }
-            if removedFilePaths.contains(file.standardizedRelativePath) {
-                foundRemovedFilePaths.insert(file.standardizedRelativePath)
-            }
-            if let replacement = fileReplacements[file.id], file.isByteIdentical(to: replacement) {
-                touchedFileIDs.remove(file.id)
+        if fileReplacements.isEmpty, removedFileIDs.isEmpty, removedFilePaths.isEmpty,
+           modifiedFileIDs.isEmpty, absentFolderIDs.isEmpty
+        {
+            files = oldFiles
+        } else {
+            let sortedFileReplacements = fileReplacements.values.sorted(by: filePrecedes)
+            var mergedFiles: [WorkspaceFileRecord] = []
+            mergedFiles.reserveCapacity(oldFiles.count + sortedFileReplacements.count)
+            var fileCursor = 0
+            var foundRemovedFileIDs = Set<UUID>()
+            var foundRemovedFilePaths = Set<String>()
+            var foundModifiedFileIDs = Set<UUID>()
+            for file in oldFiles {
+                #if DEBUG
+                    work.fileVisits += 1
+                #endif
+                if modifiedFileIDs.contains(file.id) { foundModifiedFileIDs.insert(file.id) }
+                if removedFileIDs.contains(file.id) { foundRemovedFileIDs.insert(file.id) }
+                if removedFilePaths.contains(file.standardizedRelativePath) {
+                    foundRemovedFilePaths.insert(file.standardizedRelativePath)
+                }
+                if let replacement = fileReplacements[file.id], file.isByteIdentical(to: replacement) {
+                    touchedFileIDs.remove(file.id)
+                    while fileCursor < sortedFileReplacements.count,
+                          filePrecedes(sortedFileReplacements[fileCursor], file)
+                    {
+                        mergedFiles.append(sortedFileReplacements[fileCursor])
+                        fileCursor += 1
+                    }
+                    // Keep the original record and consume its byte-identical replacement.
+                    guard fileCursor < sortedFileReplacements.count,
+                          sortedFileReplacements[fileCursor].id == file.id
+                    else { return nil }
+                    fileCursor += 1
+                    mergedFiles.append(file)
+                    continue
+                }
+                let replaced = fileReplacements[file.id] != nil
+                let removed = removedFileIDs.contains(file.id)
+                    || removedFilePaths.contains(file.standardizedRelativePath)
+                    || replacementFilePaths.contains(file.standardizedRelativePath)
+                if replaced || removed {
+                    if !replaced {
+                        guard filesByID[file.id].map({ $0.rootID != root.id || managedOnlyFileIDs.contains($0.id) }) ?? true
+                        else { return nil }
+                    }
+                    touchedFileIDs.insert(file.id)
+                    continue
+                }
+                guard file.parentFolderID.map({ !absentFolderIDs.contains($0) }) ?? true else { return nil }
                 while fileCursor < sortedFileReplacements.count,
                       filePrecedes(sortedFileReplacements[fileCursor], file)
                 {
-                    files.append(sortedFileReplacements[fileCursor])
+                    mergedFiles.append(sortedFileReplacements[fileCursor])
                     fileCursor += 1
                 }
-                // Keep the original record and consume its byte-identical replacement.
-                guard fileCursor < sortedFileReplacements.count,
-                      sortedFileReplacements[fileCursor].id == file.id
-                else { return nil }
-                fileCursor += 1
-                files.append(file)
-                continue
+                mergedFiles.append(file)
             }
-            let replaced = fileReplacements[file.id] != nil
-            let removed = removedFileIDs.contains(file.id)
-                || removedFilePaths.contains(file.standardizedRelativePath)
-                || replacementFilePaths.contains(file.standardizedRelativePath)
-            if replaced || removed {
-                if !replaced {
-                    guard filesByID[file.id].map({ $0.rootID != root.id || managedOnlyFileIDs.contains($0.id) }) ?? true
-                    else { return nil }
-                }
-                touchedFileIDs.insert(file.id)
-                continue
-            }
-            guard file.parentFolderID.map({ !absentFolderIDs.contains($0) }) ?? true else { return nil }
-            while fileCursor < sortedFileReplacements.count,
-                  filePrecedes(sortedFileReplacements[fileCursor], file)
-            {
-                files.append(sortedFileReplacements[fileCursor])
-                fileCursor += 1
-            }
-            files.append(file)
+            guard foundRemovedFileIDs == removedFileIDs,
+                  foundRemovedFilePaths == removedFilePaths,
+                  foundModifiedFileIDs == modifiedFileIDs
+            else { return nil }
+            mergedFiles.append(contentsOf: sortedFileReplacements[fileCursor...])
+            files = touchedFileIDs.isEmpty ? oldFiles : mergedFiles
         }
-        guard foundRemovedFileIDs == removedFileIDs,
-              foundRemovedFilePaths == removedFilePaths,
-              foundModifiedFileIDs == modifiedFileIDs
-        else { return nil }
-        files.append(contentsOf: sortedFileReplacements[fileCursor...])
         var output = RootCatalogShardBuilderOutput(
             files: files,
             folders: folders,

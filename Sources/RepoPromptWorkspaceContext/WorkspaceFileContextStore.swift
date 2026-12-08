@@ -194,9 +194,11 @@ package actor WorkspaceFileContextStore {
     var fileExtensionSummariesByRootID: [UUID: FileExtensionCatalogSummary] = [:]
     var sessionCatalogGenerationStatesByScope: [WorkspaceLookupRootScope: SessionCatalogGenerationState] = [:]
     var nextSessionCatalogGeneration: UInt64 = 0
+    var nextSessionCatalogGenerationAccessSequence: UInt64 = 0
     var searchCatalogSnapshotsByScope: [WorkspaceLookupRootScope: SearchCatalogSnapshotCacheEntry] = [:]
     var nextSearchCatalogSnapshotAccessSequence: UInt64 = 0
     var publishedRootCatalogShardsByRootID: [UUID: RootCatalogShard] = [:]
+    var inFlightCodemapGraphIndexCatalogShardBuilds: [CodemapGraphIndexCatalogShardFlightKey: CodemapGraphIndexCatalogShardFlight] = [:]
     struct RootSeedSearchShadow {
         let scope: WorkspaceRootSeedShadowScope
         let control: WorkspaceProjectedPathSearchShadowControl
@@ -227,6 +229,7 @@ package actor WorkspaceFileContextStore {
     var activePublicationInvalidationBatch: PublicationInvalidationBatch?
     static let maxCachedSearchCatalogSnapshotScopes = 16
     static let maxCachedStaticPathMatchSnapshotScopes = 16
+    static let maxCachedSessionCatalogGenerationStates = 32
     /// Bounds tracked shard objects across overlapping readers/index builds, not independent
     /// array/index storage. Reclaim old cache-owned leases first; at the remaining reader cap,
     /// callers receive an authoritative uncached rebuild until those ARC leases drain.

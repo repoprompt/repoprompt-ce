@@ -1078,31 +1078,54 @@ extension WorkspaceFileContextStore {
             guard let snapshot = codemapGraphIndexCatalogShardBuildSnapshot(authority: authority) else {
                 return false
             }
-            #if DEBUG
-                let buildHandler = codemapGraphIndexCatalogBuildHandler
-            #endif
-            let buildTask = Task.detached(priority: .utility) { [snapshot] in
+            let flightKey = CodemapGraphIndexCatalogShardFlightKey(
+                rootEpoch: snapshot.authority.rootEpoch,
+                key: snapshot.key,
+                appliedIndexGeneration: snapshot.appliedIndexGeneration,
+                graphIndexInvalidationGeneration: snapshot.graphIndexInvalidationGeneration
+            )
+            let waiterID = UUID()
+            let buildTask: Task<RootCatalogShard?, Never>
+            if var existing = inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] {
+                existing.waiterIDs.insert(waiterID)
+                inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] = existing
+                buildTask = existing.task
+            } else {
                 #if DEBUG
-                    if let buildHandler {
-                        await buildHandler(snapshot.authority.rootEpoch)
-                    }
+                    let buildHandler = codemapGraphIndexCatalogBuildHandler
                 #endif
-                guard !Task.isCancelled else { return nil as RootCatalogShard? }
-                guard let hostLease = try? await HostResourceBudget.shared.acquire(
-                    .cpu,
-                    background: true
-                ) else {
-                    return nil
+                let createdTask = Task.detached(priority: .utility) { [snapshot] in
+                    #if DEBUG
+                        if let buildHandler {
+                            await buildHandler(snapshot.authority.rootEpoch)
+                        }
+                    #endif
+                    guard !Task.isCancelled else { return nil as RootCatalogShard? }
+                    guard let hostLease = try? await HostResourceBudget.shared.acquire(
+                        .cpu,
+                        background: true
+                    ) else {
+                        return nil
+                    }
+                    defer { hostLease.release() }
+                    guard !Task.isCancelled else { return nil as RootCatalogShard? }
+                    return Self.buildCodemapGraphIndexCatalogShard(snapshot: snapshot)
                 }
-                defer { hostLease.release() }
-                guard !Task.isCancelled else { return nil as RootCatalogShard? }
-                return Self.buildCodemapGraphIndexCatalogShard(snapshot: snapshot)
+                inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] = CodemapGraphIndexCatalogShardFlight(
+                    task: createdTask,
+                    waiterIDs: [waiterID]
+                )
+                buildTask = createdTask
             }
+
             let shard = await withTaskCancellationHandler {
                 await buildTask.value
             } onCancel: {
-                buildTask.cancel()
+                Task { [weak self] in
+                    await self?.releaseCodemapGraphIndexCatalogShardFlightWaiter(flightKey, waiterID: waiterID)
+                }
             }
+            releaseCodemapGraphIndexCatalogShardFlightWaiter(flightKey, waiterID: waiterID)
             guard !Task.isCancelled, let shard else { return false }
             switch publishCodemapGraphIndexCatalogShard(shard, snapshot: snapshot) {
             case .ready:
@@ -1116,6 +1139,20 @@ extension WorkspaceFileContextStore {
         return codemapGraphIndexCatalogShardAndToken(authority: authority) != nil
     }
 
+    private func releaseCodemapGraphIndexCatalogShardFlightWaiter(
+        _ flightKey: CodemapGraphIndexCatalogShardFlightKey,
+        waiterID: UUID
+    ) {
+        guard var flight = inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] else { return }
+        guard flight.waiterIDs.remove(waiterID) != nil else { return }
+        if flight.waiterIDs.isEmpty {
+            inFlightCodemapGraphIndexCatalogShardBuilds.removeValue(forKey: flightKey)
+            flight.task.cancel()
+        } else {
+            inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] = flight
+        }
+    }
+
     func codemapGraphIndexCatalogShardBuildSnapshot(
         authority: CodemapRootAuthority
     ) -> CodemapGraphIndexCatalogShardBuildSnapshot? {
@@ -1125,7 +1162,8 @@ extension WorkspaceFileContextStore {
               state.lifetimeID == authority.rootEpoch.rootLifetimeID,
               state.root.standardizedFullPath == authority.standardizedRootPath,
               let key = rootCatalogShardKey(for: state.root),
-              let appliedIndexGeneration = appliedIndexGenerationsByRootID[authority.rootEpoch.rootID]
+              let appliedIndexGeneration = appliedIndexGenerationsByRootID[authority.rootEpoch.rootID],
+              canPublishAnotherRootCatalogShard(rootID: authority.rootEpoch.rootID)
         else { return nil }
         return CodemapGraphIndexCatalogShardBuildSnapshot(
             authority: authority,
