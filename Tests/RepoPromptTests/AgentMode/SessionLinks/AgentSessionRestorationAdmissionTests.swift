@@ -1566,6 +1566,41 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertFalse(load.isCancelled)
     }
 
+    func testRemoveUnavailableTabRefusesWhenBoundPayloadReappearsDuringConfirmation() async throws {
+        let root = try makeRoot()
+        let tabID = UUID(), sessionID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: sessionID)
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
+        let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: missing))
+
+        let file = sessionFile(root: root, sessionID: sessionID)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var recovered = AgentSession(id: sessionID, workspaceID: workspace.id, name: "Recovered", items: [], autoEditEnabled: false)
+        recovered.composeTabID = tabID
+        let bytes = try JSONEncoder().encode(recovered)
+        var restoredFile = false
+        let observation = fixture.vm.objectWillChange.sink {
+            guard !restoredFile else { return }
+            do {
+                try bytes.write(to: file, options: .atomic)
+                restoredFile = true
+            } catch {
+                XCTFail("Could not restore the bound Agent payload: \(error)")
+            }
+        }
+        defer { observation.cancel() }
+
+        let result = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertTrue(restoredFile)
+        XCTAssertEqual(result, .refused)
+        XCTAssertEqual(fixture.manager.composeTab(with: tabID), target.carrier)
+        XCTAssertEqual(fixture.prompt.activeComposeTabID, tabID)
+        XCTAssertTrue(fixture.vm.sessions[tabID] === missing)
+        XCTAssertEqual(missing.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
     func testRemoveUnavailableTabConfirmationRefusesAfterRetryRestoresPayload() async throws {
         let root = try makeRoot()
         let tabID = UUID(), sessionID = UUID()

@@ -166,6 +166,9 @@ extension AgentModeViewModel {
                       let workspace = self.workspaceManager?.activeWorkspace
                 else { return false }
                 return ChatDataService.confirmsNoSavedChat(proof, for: target.carrier, workspace: workspace)
+                    && AgentSessionDataService.shared.confirmsMissingSavedConversation(
+                        id: target.origin.writer.sessionID, directory: target.origin.directory
+                    )
             },
             detach: {
                 guard self.sessions[tabID] === session else { return true }

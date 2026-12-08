@@ -236,6 +236,23 @@ package actor AgentSessionDataService {
         try readSavedConversation(id: id, workspaceID: workspace.id, directory: resolvedWorkspaceFolderURL(for: workspace))
     }
 
+    /// Recheck the bound file in an already-qualified workspace directory. Existing entries
+    /// and other lookup errors cannot establish absence.
+    package nonisolated func confirmsMissingSavedConversation(id: UUID, directory: URL) -> Bool {
+        guard directory.isFileURL else { return false }
+        let folder = directory.appendingPathComponent("AgentSessions", isDirectory: true).standardizedFileURL
+        let fileURL = folder.appendingPathComponent(agentSessionFilename(for: id))
+        do {
+            try AppProfileLocations.current.validateMetadataFile(fileURL)
+        } catch {
+            return false
+        }
+        var status = stat()
+        guard lstat(folder.path, &status) == 0 else { return errno == ENOENT }
+        guard status.st_mode & S_IFMT == S_IFDIR else { return false }
+        return lstat(fileURL.path, &status) != 0 && errno == ENOENT
+    }
+
     /// Read-only history presentation. Unlike runtime restoration this must not repair the
     /// payload/index, reconcile worktrees, allocate a writer, or create missing storage.
     package func readSavedConversation(id: UUID, workspaceID: UUID, directory: URL) throws -> AgentSession? {

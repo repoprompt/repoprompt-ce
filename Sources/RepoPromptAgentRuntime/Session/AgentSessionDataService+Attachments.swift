@@ -2,7 +2,7 @@ import Foundation
 import RepoPromptDomainRuntime
 
 package extension AgentSessionDataService {
-    func agentSessionFilename(for id: UUID) -> String {
+    nonisolated func agentSessionFilename(for id: UUID) -> String {
         "AgentSession-\(id.uuidString).json"
     }
 
