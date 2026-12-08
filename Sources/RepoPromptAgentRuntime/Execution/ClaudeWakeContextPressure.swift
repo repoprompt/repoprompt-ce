@@ -1,20 +1,25 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 
 /// Proactive maintenance is based on a live Claude occupancy count and a provider-vouched
 /// window. No catalog defaults, transcript estimates, or aggregate billed usage are eligible.
-struct ClaudeWakeContextPressure: Equatable {
-    let used: Int
-    let capacity: Int
-    let effectiveWindow: Int
+package struct ClaudeWakeContextPressure: Equatable {
+    package let used: Int
+    package let capacity: Int
+    package let effectiveWindow: Int
 
-    struct Presentation: Equatable {
-        let pressure: ClaudeWakeContextPressure?
-        let episodeSpent: Bool
+    package init(used: Int, capacity: Int, effectiveWindow: Int) {
+        self.used = used
+        self.capacity = capacity
+        self.effectiveWindow = effectiveWindow
+    }
+
+    package struct Presentation: Equatable {
+        package let pressure: ClaudeWakeContextPressure?
+        package let episodeSpent: Bool
 
         @MainActor
-        init?(session: AgentTabSession) {
+        package init?(session: AgentTabSession) {
             guard session.selectedAgent == .claudeCode, let conversation = session.providerSessionID else { return nil }
             pressure = ClaudeWakeContextPressure.current(for: session)
             episodeSpent = session.claudeWakeCompactionSpentConversation == conversation
@@ -23,15 +28,15 @@ struct ClaudeWakeContextPressure: Equatable {
 
     /// Auto-wake has no user attachments or tool results. Reserve for its bounded UTF-8 text
     /// at one estimated token per byte, plus space for fixed framing and the periodic instruction.
-    static let wakeReserve = AgentSessionLinkPrompts.maximumRenderedBytes + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes + 4096
+    package static let wakeReserve = AgentSessionLinkPrompts.maximumRenderedBytes + AgentSessionLinkPrompts.maximumLocalInputDeltaBytes + 4096
 
-    var hasRearmHeadroom: Bool {
+    package var hasRearmHeadroom: Bool {
         // Independent of the setting: turning the feature off or raising the threshold cannot
         // mint another attempt. Require a substantial measured margin below every threshold.
         ratio <= 0.60 && !needsReserve
     }
 
-    func isHigh(thresholdPercent: Int) -> Bool {
+    package func isHigh(thresholdPercent: Int) -> Bool {
         guard thresholdPercent > 0, used > 0, used <= capacity, effectiveWindow > 0 else { return false }
         return ratio >= Double(thresholdPercent) / 100 || needsReserve
     }
@@ -47,7 +52,7 @@ struct ClaudeWakeContextPressure: Equatable {
     }
 
     @MainActor
-    static func current(for session: AgentTabSession) -> Self? {
+    package static func current(for session: AgentTabSession) -> Self? {
         guard session.selectedAgent == .claudeCode, session.claudeController != nil,
               let conversation = session.providerSessionID, !conversation.isEmpty,
               let snapshot = session.contextUsageSnapshot,
@@ -64,23 +69,43 @@ struct ClaudeWakeContextPressure: Equatable {
 }
 
 /// Evidence carried by the existing native control command; it creates no wake claim or receipt.
-struct ClaudeWakeCompactionAdmission: Equatable {
+package struct ClaudeWakeCompactionAdmission: Equatable {
     private let id = UUID()
-    let wakeID: UUID
-    let composerAttemptID: UUID
-    let controllerID: ObjectIdentifier
-    let model: String
-    let pressure: ClaudeWakeContextPressure
-    let boundaryID: UUID?
-    let stopFence: AgentRunStartStopFence
-    let wakeIsStillEligible: @MainActor () -> Bool
+    package let wakeID: UUID
+    package let composerAttemptID: UUID
+    package let controllerID: ObjectIdentifier
+    package let model: String
+    package let pressure: ClaudeWakeContextPressure
+    package let boundaryID: UUID?
+    package let stopFence: AgentRunStartStopFence
+    package let wakeIsStillEligible: @MainActor () -> Bool
 
-    static func == (lhs: Self, rhs: Self) -> Bool {
+    package init(
+        wakeID: UUID,
+        composerAttemptID: UUID,
+        controllerID: ObjectIdentifier,
+        model: String,
+        pressure: ClaudeWakeContextPressure,
+        boundaryID: UUID?,
+        stopFence: AgentRunStartStopFence,
+        wakeIsStillEligible: @escaping @MainActor () -> Bool
+    ) {
+        self.wakeID = wakeID
+        self.composerAttemptID = composerAttemptID
+        self.controllerID = controllerID
+        self.model = model
+        self.pressure = pressure
+        self.boundaryID = boundaryID
+        self.stopFence = stopFence
+        self.wakeIsStillEligible = wakeIsStillEligible
+    }
+
+    package static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id
     }
 
     @MainActor
-    func isCurrent(for session: AgentTabSession) -> Bool {
+    package func isCurrent(for session: AgentTabSession) -> Bool {
         guard !Task.isCancelled, stopFence.permitsStart(of: session),
               session.permitsBoundOperationAndSave, !session.isChangingExecutionLocation,
               session.activeComposerSubmitAttempt?.id == composerAttemptID,

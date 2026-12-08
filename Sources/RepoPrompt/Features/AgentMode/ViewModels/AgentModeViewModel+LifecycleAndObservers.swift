@@ -37,8 +37,36 @@ extension AgentModeViewModel {
     }
 
     /// Transitional app composition for the scope-owned link executor. Only the remaining
-    /// canonical admission/start/switch commands depend on this adapter; inventories, claims,
-    /// route proof, wake tasks, snoozes and physical settlement live in the runtime.
+    /// Inert bootstrap placeholder installed on canonical windows before their first workspace
+    /// activation replaces `workspaceHostBinding.host` with an independent canonical host.
+    /// Never wires VM-bound run execution, coordinators, or workspace mutations.
+    func installBootstrapPlaceholderLinkExecution() {
+        let runtime = runtimeSessionStore.makeLinkExecution(routeID: windowID, commands: .init(
+            isAvailable: { false },
+            modelAvailability: { [weak apiSettings = promptManager?.apiSettingsViewModel] in apiSettings?.agentAvailability },
+            workspaceID: { _ in nil },
+            input: providerInputRuntime,
+            workspacePaths: { [] },
+            inputWorkspace: { _, _ in nil },
+            initialThreadInput: { _, _ in nil },
+            modelDisplayName: { [weak self] session in
+                self?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent) ?? session.selectedModelRaw
+            },
+            start: { _, _, _, _, outcome, _ in
+                outcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+                return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
+            },
+            managedInputEnvironment: { _ in nil }
+        ), diagnostics: catalogDiagnosticsSink)
+        runtimeSessionStore.worktrees.terminalContinuationLauncher = { _, _, _, outcome in
+            outcome.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+        }
+        runtime.perfRecorder = perfRecorder
+    }
+
+    /// Legacy test-only fallback for fixtures constructed without `MCPDomainRuntime` / canonical
+    /// workspace host preparation. Production windows always use `installBootstrapPlaceholderLinkExecution()`
+    /// until workspace activation installs the canonical independent `AgentSessionRuntimeHost`.
     func installLegacyLinkExecution() {
         _ = persistenceRuntime
         _ = attachmentRuntime
@@ -1297,7 +1325,7 @@ extension AgentModeViewModel {
                     "agentActivation.inactive windowID=\(windowID) workspaceID=\(restorePerfRecorder.shortID(workspaceIDForLog))"
                 )
             #endif
-            if runtimeHost.workspaceActivation == nil {
+            if canonicalWorkspaceHostPreparation == nil, runtimeHost.workspaceActivation == nil {
                 codexCoordinator.stop()
                 claudeCoordinator.stop()
             }

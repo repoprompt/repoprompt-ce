@@ -2,16 +2,6 @@ import Foundation
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-/// Narrow runtime contract for an active drain tracker retained by `AgentSessionRuntimeStore`.
-@MainActor
-package protocol AgentSessionDrainTracking: AnyObject {
-    var isReleased: Bool { get }
-    var hasEffectCapabilities: Bool { get }
-    var hasPendingScopeEffects: Bool { get }
-    var sessionRemovalReason: AgentSessionRemovalReason? { get }
-    func effectBlockers(for session: AgentTabSession) -> Set<AgentSessionRuntimeStore.Scope.Settlement.Blocker>
-}
-
 /// Process-owned live-object authority. Scopes retain objects; legacy scopes remain weak so
 /// presentation disposal cannot leave phantom claims. Explicit executable activations retain
 /// their actual host in that same census until full retirement acknowledgement, independently
@@ -155,7 +145,7 @@ package final class AgentSessionRuntimeStore {
             guard !scope.isRetiring else { return .retiring }
             guard !AgentSessionDeletionFence.blocksSession(binding.sessionID) else { return .deleted }
             guard scope.store.laneArchiveTargets[binding.sessionID] == nil,
-                  scope.sessionRemovalDrainStorage[ObjectIdentifier(session)] == nil else { return .retiring }
+                  scope.sessionRemovalDrains[ObjectIdentifier(session)] == nil else { return .retiring }
             guard !scope.isAwaitingWorkspaceAdoption else { return .restorationUnavailable }
             switch requirement {
             case .restored:
@@ -232,8 +222,6 @@ package final class AgentSessionRuntimeStore {
         package var hasPendingAttachmentRetention: () -> Bool = { false }
         package var hasPendingAttachmentRetentionForSession: (AgentTabSession) -> Bool = { _ in false }
         package var hasPendingWorktreeTransitions: () -> Bool = { false }
-        package var hasPendingContinuationStarts: () -> Bool = { false }
-        package var hasPendingContinuationStartsForSession: (AgentTabSession) -> Bool = { _ in false }
         package var hasPendingInteractionEffects: () -> Bool = { false }
         package var hasPendingInteractionEffectsForSession: (AgentTabSession) -> Bool = { _ in false }
         package var hasPendingLinkSendOrStopEffects: () -> Bool = { false }
@@ -243,6 +231,15 @@ package final class AgentSessionRuntimeStore {
         package var providerSwitchTerminalIsSettled: (AgentTabSession) -> Bool = { _ in false }
         package var hasBlockingContextBuilderRun: (ObjectIdentifier) -> Bool = { _ in false }
         package var shouldCheckDetachedFinalSaveFailureOnSettlement: () -> Bool = { false }
+        package var onObservedMCPStateChange: (AgentTabSession) -> Void = { _ in }
+        package var onSignalMCPInstructionDelivered: (AgentTabSession) async -> Void = { _ in }
+        package var drainAttachmentRetention: () async -> Void = {}
+        package var drainAttachmentRetentionForSession: (AgentTabSession) async -> Void = { _ in }
+        package var drainInteractionEffects: () async -> Void = {}
+        package var drainInteractionEffectsForSession: (AgentTabSession) async -> Void = { _ in }
+        package var drainLinkSendAndStopEffects: () async -> Void = {}
+        package var drainLinkSendAndStopEffectsForSession: (AgentTabSession) async -> Void = { _ in }
+        package var drainWorktreeTransitions: () async -> Void = {}
 
         package init() {}
     }
@@ -257,24 +254,24 @@ package final class AgentSessionRuntimeStore {
     private var scopes: [UUID: WeakScope] = [:]
 
     /// Retain the executable owner, not merely the weak writer census, through recovery.
-    private var drainingHostStorage: [UUID: any AgentSessionDrainTracking] = [:]
+    private var drainingHosts: [UUID: AgentSessionHostDrainRuntime] = [:]
 
-    package func retainDrainStorage(_ drain: any AgentSessionDrainTracking, for scope: Scope) {
-        precondition(drainingHostStorage[scope.id] == nil)
-        drainingHostStorage[scope.id] = drain
+    package func retainDrain(_ drain: AgentSessionHostDrainRuntime, for scope: Scope) {
+        precondition(drainingHosts[scope.id] == nil)
+        drainingHosts[scope.id] = drain
     }
 
-    package func retainedDrainStorage(for scope: Scope) -> (any AgentSessionDrainTracking)? {
-        drainingHostStorage[scope.id]
+    package func retainedDrain(for scope: Scope) -> AgentSessionHostDrainRuntime? {
+        drainingHosts[scope.id]
     }
 
     package func acknowledgeDrain(for scope: Scope) {
-        if drainingHostStorage[scope.id]?.isReleased == true {
+        if drainingHosts[scope.id]?.outcome == .released {
             // The drain publishes released only after its resource-release producer completes.
             // A cancelled observer or failed/manual recovery acknowledgement cannot drop this.
             scopes[scope.id]?.retainedHostStorage = nil
         }
-        drainingHostStorage[scope.id] = nil
+        drainingHosts[scope.id] = nil
     }
 
     package func retainExecutableHostStorage(_ host: AnyObject, for scope: Scope) {
@@ -289,8 +286,13 @@ package final class AgentSessionRuntimeStore {
         scopes.values.compactMap(\.retainedHostStorage)
     }
 
-    package var retainedDrainStorageValues: [any AgentSessionDrainTracking] {
-        Array(drainingHostStorage.values)
+    package var retainedDrains: [AgentSessionHostDrainRuntime] {
+        Array(drainingHosts.values)
+    }
+
+    package var retainedSessionRemovalDrains: [AgentSessionHostDrainRuntime] {
+        scopes.values.compactMap { $0.retainedHostStorage != nil ? $0.value : nil }
+            .flatMap(\.sessionRemovalDrains.values)
     }
 
     package func liveLaneChildRetirementRecords() -> [AgentSessionLaneChildRetirementRecord] {
@@ -475,12 +477,12 @@ package final class AgentSessionRuntimeStore {
             store.retainExecutableHostStorage(executableHostStorage, for: self)
         }
 
-        package var retainedDrainStorage: (any AgentSessionDrainTracking)? {
-            store.retainedDrainStorage(for: self)
+        package var retainedDrain: AgentSessionHostDrainRuntime? {
+            store.retainedDrain(for: self)
         }
 
-        package func retainDrainStorage(_ drain: any AgentSessionDrainTracking) {
-            store.retainDrainStorage(drain, for: self)
+        package func retainDrain(_ drain: AgentSessionHostDrainRuntime) {
+            store.retainDrain(drain, for: self)
         }
 
         package func acknowledgeDrain() {
@@ -556,6 +558,8 @@ package final class AgentSessionRuntimeStore {
             return session
         }
 
+        package lazy var submissions = AgentSessionComposerSubmitRuntime(scope: self)
+        package lazy var continuation = AgentSessionRunContinuationRuntime(scope: self)
         package lazy var persistence = AgentSessionPersistenceRuntime(scope: self)
         package lazy var drafts = AgentSessionDraftRuntime(scope: self)
         package var saveQueue: AgentSessionSaveQueue {
@@ -580,9 +584,9 @@ package final class AgentSessionRuntimeStore {
             !saveQueue.inFlightSessionIDs.isEmpty
                 || appHooks.hasPendingAttachmentRetention()
                 || appHooks.hasPendingWorktreeTransitions()
-                || appHooks.hasPendingContinuationStarts()
+                || continuation.hasPendingStarts
                 || appHooks.hasPendingInteractionEffects()
-                || !sessionRemovalDrainStorage.isEmpty
+                || !sessionRemovalDrains.isEmpty
                 || messageDelivery.hasPending()
                 || appHooks.hasPendingLinkSendOrStopEffects()
                 || appHooks.hasPendingLinkSelfCompactEffects()
@@ -611,7 +615,7 @@ package final class AgentSessionRuntimeStore {
             guard isRetiring, saveQueue.inFlightSessionIDs.isEmpty,
                   !appHooks.hasPendingAttachmentRetention(),
                   !appHooks.hasPendingWorktreeTransitions(),
-                  !appHooks.hasPendingContinuationStarts(),
+                  !continuation.hasPendingStarts,
                   !appHooks.hasPendingLinkSendOrStopEffects(),
                   sessions.values.allSatisfy({ settlement(for: $0).legacyDrainCanRelease }) else { return false }
             replaceSessions([:])
@@ -623,7 +627,7 @@ package final class AgentSessionRuntimeStore {
         /// effects. Verify that there is nothing admitted before releasing any of its resources.
         package func releaseUnpublishedWriterClaims() -> Bool {
             guard sessions.isEmpty, !appHooks.hasInstalledLinkOrExecutionOwner(),
-                  retainedDrainStorage == nil, !appHooks.hasPendingInteractionEffects()
+                  retainedDrain == nil, !appHooks.hasPendingInteractionEffects()
             else { return false }
             return releaseWriterClaimsAfterDrain()
         }
@@ -632,8 +636,8 @@ package final class AgentSessionRuntimeStore {
         /// Legacy prepared teardown continues to call the compatibility entry point above.
         @discardableResult
         package func releaseWriterClaimsAfterHostDrain() -> Bool {
-            guard retainedDrainStorage?.hasEffectCapabilities == true,
-                  retainedDrainStorage?.hasPendingScopeEffects == false,
+            guard retainedDrain?.hasEffectCapabilities == true,
+                  retainedDrain?.hasPendingScopeEffects == false,
                   sessions.isEmpty, !appHooks.hasPendingInteractionEffects() else { return false }
             return releaseWriterClaimsAfterDrain()
         }
@@ -642,7 +646,7 @@ package final class AgentSessionRuntimeStore {
         @discardableResult
         package func releaseWriterClaim(for session: AgentTabSession, after removal: AgentSessionRemovalReason? = nil) -> Bool {
             if let removal {
-                guard sessionRemovalDrainStorage[ObjectIdentifier(session)]?.sessionRemovalReason == removal else { return false }
+                guard sessionRemovalDrains[ObjectIdentifier(session)]?.sessionRemoval == removal else { return false }
                 if removal == .deletion {
                     guard let id = session.activeAgentSessionID,
                           AgentSessionDeletionFence.isPermanentlyDeleted?(id) == true else { return false }
@@ -656,7 +660,7 @@ package final class AgentSessionRuntimeStore {
             return true
         }
 
-        package var sessionRemovalDrainStorage: [ObjectIdentifier: any AgentSessionDrainTracking] = [:]
+        package var sessionRemovalDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] = [:]
         package private(set) var sessions: [UUID: AgentTabSession] = [:]
         private var releasedSessionTabIDs: Set<UUID> = []
         fileprivate var incarnations = AgentSessionIncarnationIndex()
@@ -694,12 +698,12 @@ package final class AgentSessionRuntimeStore {
             guard !hasReleasedWriterClaims || replacement.isEmpty else { return }
             let previous = sessions
             sessions = replacement.filter { !releasedSessionTabIDs.contains($0.key) }
-            if !sessionRemovalDrainStorage.isEmpty || !store.laneArchiveTargets.isEmpty {
+            if !sessionRemovalDrains.isEmpty || !store.laneArchiveTargets.isEmpty {
                 // An archive may still fence new admission while the full host drain acknowledges
                 // this writer. Retain only participants whose release has not been acknowledged.
                 for (tabID, session) in previous where !releasedSessionTabIDs.contains(tabID) && ObjectIdentifier(session) != acknowledgingRemoval {
                     let archiving = session.activeAgentSessionID.map { store.laneArchiveTargets[$0] != nil } == true
-                    if archiving || sessionRemovalDrainStorage[ObjectIdentifier(session)] != nil {
+                    if archiving || sessionRemovalDrains[ObjectIdentifier(session)] != nil {
                         sessions[tabID] = session
                     }
                 }

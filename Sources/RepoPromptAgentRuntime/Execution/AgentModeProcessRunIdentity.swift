@@ -1,18 +1,17 @@
 import Foundation
-import RepoPromptAgentRuntime
 
 @MainActor
-enum AgentModeProcessRunIdentity {
-    static func existingProcessRunID(for session: AgentTabSession) -> UUID? {
+package enum AgentModeProcessRunIdentity {
+    package static func existingProcessRunID(for session: AgentTabSession) -> UUID? {
         session.runID
     }
 
-    static func mostRecentTranscriptProcessRunID(for session: AgentTabSession) -> UUID? {
+    package static func mostRecentTranscriptProcessRunID(for session: AgentTabSession) -> UUID? {
         session.transcript.turns.last?.responseSpans.reversed().compactMap(\.runID).first
     }
 
     @discardableResult
-    static func retainProcessRunID(
+    package static func retainProcessRunID(
         _ runID: UUID,
         inTranscriptTurnID turnID: UUID,
         for session: AgentTabSession
@@ -38,7 +37,7 @@ enum AgentModeProcessRunIdentity {
         return true
     }
 
-    static func startFreshProcessRun(for session: AgentTabSession) -> UUID {
+    package static func startFreshProcessRun(for session: AgentTabSession) -> UUID {
         let runID = UUID()
         session.installRunID(runID)
         return runID
@@ -46,7 +45,7 @@ enum AgentModeProcessRunIdentity {
 
     /// Returns the live process run ID, installing a fresh one when none is
     /// present. Use on start/resume paths that reuse an in-flight identity.
-    static func ensureProcessRunID(for session: AgentTabSession) -> UUID {
+    package static func ensureProcessRunID(for session: AgentTabSession) -> UUID {
         if let existing = session.runID {
             return existing
         }
@@ -61,7 +60,7 @@ enum AgentModeProcessRunIdentity {
     /// not be separated by a suspension point unless a successor started during
     /// that suspension is also invalid in the new context. Run-scoped cleanup
     /// must use `AgentTabSession.clearRunID(ifCurrent:)` instead.
-    static func clearProcessRunID(for session: AgentTabSession) {
+    package static func clearProcessRunID(for session: AgentTabSession) {
         session.runLifecycle.forceClearRunID()
     }
 }

@@ -75,9 +75,14 @@ extension AgentSessionLinkExecutionRuntime {
                 providerTaggedFileAttachments: providerTaggedFiles
             )
             let command = originatingCommand ?? instructionCommand(for: session)
+            #if DEBUG
+                let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
+            #else
+                let steeringAdmitted: @MainActor () -> Bool = { command?.isCurrent == true }
+            #endif
             return enqueueACPSteering(
                 steering, session: session, owner: owner, service: service, localComposerCandidate: localComposerCandidate,
-                admitted: { command?.isCurrent ?? (owner.executableHost?.workspaceActivation == nil) }
+                admitted: steeringAdmitted
             )
         case .claudeNativeInterrupt:
             return owner.startup.queueClaudeSteering(

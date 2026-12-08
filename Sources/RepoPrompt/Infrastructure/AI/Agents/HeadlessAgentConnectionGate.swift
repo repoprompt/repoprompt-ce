@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptShared
 
 /// Outcome of a bounded wait on the headless agent connection gate.
@@ -8,23 +9,7 @@ enum HeadlessAgentConnectionWaitOutcome {
     case timedOut
 }
 
-/// Acquiring the gate exceeded its deadline (see #419).
-///
-/// Deliberately distinct from `CancellationError` so a provisioning timeout is not
-/// misclassified as an intentional cancel by `catch is CancellationError` branches
-/// (e.g. the `agent_run` start path). Callers that fail fast on cancellation should
-/// keep treating `CancellationError` as a cancel and surface this as a retryable error.
-struct HeadlessAgentConnectionAcquireTimeoutError: Error, CustomStringConvertible, LocalizedError {
-    private static let message = "Timed out waiting to acquire the headless agent connection gate. Another agent start may still be in progress; please retry."
-    var description: String {
-        Self.message
-    }
-
-    /// Surfaced via `error.localizedDescription` by callers that finalize the run as failed.
-    var errorDescription: String? {
-        Self.message
-    }
-}
+typealias HeadlessAgentConnectionAcquireTimeoutError = RepoPromptAgentRuntime.HeadlessAgentConnectionAcquireTimeoutError
 
 /// Global gate to serialize headless agent connections and prevent racing.
 /// This ensures that only one headless agent (discovery, delegate-edit, or future types)

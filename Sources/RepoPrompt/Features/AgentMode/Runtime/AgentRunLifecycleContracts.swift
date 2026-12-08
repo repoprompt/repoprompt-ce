@@ -2,47 +2,12 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
-/// Terminal outcome an Agent Mode runner commits when `MCPBootstrapLease.acquire()` returns `false`.
-///
-/// A gate deadline is a retryable failure the user must see; every other acquire failure
-/// (cancellation, release, enabler or routing failure) remains an intentional cancel.
-struct MCPBootstrapLeaseAcquireFailureOutcome: Equatable {
-    let terminalState: AgentSessionRunState
-    let errorText: String?
-
-    init(timedOut: Bool) {
-        if timedOut {
-            terminalState = .failed
-            errorText = HeadlessAgentConnectionAcquireTimeoutError().localizedDescription
-        } else {
-            terminalState = .cancelled
-            errorText = nil
-        }
-    }
-}
-
 /// Agent Mode owns terminal presentation policy; MCP infrastructure exposes only the
 /// acquisition fact. Keep the mapping in this layer, not in MCPBootstrapLease.swift.
 extension MCPBootstrapLease {
     /// How a runner should finalize after `acquire()` returned `false`.
     var acquireFailureOutcome: MCPBootstrapLeaseAcquireFailureOutcome {
         MCPBootstrapLeaseAcquireFailureOutcome(timedOut: lastAcquireWasTimeout)
-    }
-}
-
-extension AgentSessionRunState {
-    var isTerminalForCommit: Bool {
-        self == .completed || self == .cancelled || self == .failed
-    }
-
-    /// MCP snapshot status equivalent of a committed terminal run state.
-    var mcpTerminalSnapshotStatus: DomainAgentRunSnapshot.Status? {
-        switch self {
-        case .completed: .completed
-        case .failed: .failed
-        case .cancelled: .cancelled
-        case .idle, .running, .waitingForUser, .waitingForQuestion, .waitingForApproval: nil
-        }
     }
 }
 

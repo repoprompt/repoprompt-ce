@@ -212,10 +212,10 @@ package struct AgentRunCancellationAdmission {
             guard candidate.activeRunOwnership == nil,
                   pendingStartFence?.permitsStart(of: candidate) ?? true else { return false }
             if let expectedComposerAttemptID {
-                guard let start = candidate.composerStartCancellationStorage,
+                guard let start = candidate.composerStartCancellation,
                       start.attemptID == expectedComposerAttemptID, start.canWithdraw(on: candidate) else { return false }
             } else {
-                guard candidate.composerStartCancellationStorage == nil,
+                guard candidate.composerStartCancellation == nil,
                       candidate.mcpFollowUpRunPending || !candidate.pendingInstructions.isEmpty else { return false }
             }
         }

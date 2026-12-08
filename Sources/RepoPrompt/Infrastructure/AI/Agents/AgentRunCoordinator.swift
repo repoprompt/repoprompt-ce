@@ -1,6 +1,7 @@
 import Foundation
 import OSLog
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptInstrumentation
 

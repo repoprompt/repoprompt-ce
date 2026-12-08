@@ -55,6 +55,10 @@ extension AgentModeViewModel {
                 options: directStartOptions, outcome: startOutcome, providerSwitchPreparation: providerSwitchPreparation
             )
         }
+        guard canonicalWorkspaceHostPreparation == nil else {
+            startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+            return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
+        }
         let session: TabSession
         if directStartOptions.periodicWakeID != nil {
             guard let existing = sessions[tabID] else { return nil }

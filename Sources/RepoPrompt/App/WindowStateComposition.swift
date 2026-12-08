@@ -423,6 +423,21 @@ enum WindowStateCompositionFactory {
             perfRecorder: AppAgentModePerfRecorder()
         )
 
+        let canonicalWorkspaceHostPreparation: AgentModeViewModel.CanonicalWorkspaceHostPreparation? = if agentModeViewModelFactory == nil, let domainRuntime {
+            { workspace, owner, activations in
+                try await prepareVisibleAgentHost(
+                    workspace: workspace, owner: owner, activations: activations,
+                    resources: workspaceResources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
+                    runtime: domainRuntime, providerResources: visibleAgentProviderResources,
+                    claudeControllerFactory: visibleClaudeControllerFactory
+                ) { host, roots in
+                    try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
+                }
+            }
+        } else {
+            nil
+        }
+
         // 13) Bootstrap the presenter. A real workspace activation replaces the empty bootstrap
         // scope with an independent canonical host before restoring or creating its sessions.
         let agentModeViewModel: AgentModeViewModel
@@ -455,20 +470,9 @@ enum WindowStateCompositionFactory {
                 usesProductionAgentDefaultsAndModelPolling: automaticProviderModelDiscoveryEnabled,
                 catalogDiagnosticsSink: AppAgentSessionLinkCatalogEventSink(),
                 restorePerfRecorder: AppWorkspaceRestorePerfRecorder(),
-                perfRecorder: AppAgentModePerfRecorder()
+                perfRecorder: AppAgentModePerfRecorder(),
+                canonicalWorkspaceHostPreparation: canonicalWorkspaceHostPreparation
             )
-        }
-        if agentModeViewModelFactory == nil, let domainRuntime {
-            agentModeViewModel.canonicalWorkspaceHostPreparation = { workspace, owner, activations in
-                try await prepareVisibleAgentHost(
-                    workspace: workspace, owner: owner, activations: activations,
-                    resources: workspaceResources, apiSettings: apiSettingsViewModel, settingsStore: settingsStore,
-                    runtime: domainRuntime, providerResources: visibleAgentProviderResources,
-                    claudeControllerFactory: visibleClaudeControllerFactory
-                ) { host, roots in
-                    try await installVisibleExecution(host, workspaceLease: roots, settings: settingsStore, service: sharedMCPService)
-                }
-            }
         }
         agentModeViewModel.repromptService = .live(keyManager: keyManager)
         agentModeViewModel.preparedSessionRuntimes = WindowStatesManager.shared

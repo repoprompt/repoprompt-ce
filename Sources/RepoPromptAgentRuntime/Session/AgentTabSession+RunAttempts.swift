@@ -65,7 +65,7 @@ package extension AgentTabSession {
         )
         // Cancellation/startup-failure bookkeeping can manufacture a terminal-only attempt.
         // That is not the pending input's provider prologue and must not retire its capability.
-        if beginsProviderRun { composerStartCancellationStorage?.runAttemptBegan(on: self) }
+        if beginsProviderRun { composerStartCancellation?.runAttemptBegan(on: self) }
         if pendingHandoff.providerSwitchDelivery == .sending,
            let proof = pendingHandoff.providerSwitchDispatch
         {

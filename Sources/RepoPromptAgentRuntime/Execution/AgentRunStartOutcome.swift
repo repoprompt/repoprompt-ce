@@ -1,6 +1,6 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
+import RepoPromptDomainRuntime
 
 // MARK: - Provider control commands
 
@@ -11,23 +11,39 @@ import RepoPromptAIContracts
 /// for a compaction without any sender-controlled string ever reaching a provider as a command. The
 /// conversation binding travels with the command because run preparation can suspend after the
 /// admitting transaction's last fence; the runtime re-proves it at its own send boundary.
-struct AgentProviderControlCommand: Equatable {
-    enum Kind: String, Equatable {
+package struct AgentProviderControlCommand: Equatable {
+    package enum Kind: String, Equatable {
         case compact
     }
 
-    let kind: Kind
+    package let kind: Kind
     /// The exact app-session binding the command was admitted for. Every rebind — including one to
     /// the same session UUID — installs a new identity, so any rebind refuses the command.
-    let expectedBinding: AgentPersistentSessionBindingIdentity
+    package let expectedBinding: AgentPersistentSessionBindingIdentity
     /// The provider conversation the command was admitted for. It runs only against exactly this
     /// conversation; a fresh-start fallback or any other conversation refuses it.
-    let expectedProviderConversation: String
-    let selfCompactDispatchID: AgentSelfCompactionDispatchID?
-    let claudeWakeCompaction: ClaudeWakeCompactionAdmission?
-    let isClaudeOverflowRecovery: Bool
+    package let expectedProviderConversation: String
+    package let selfCompactDispatchID: AgentSelfCompactionDispatchID?
+    package let claudeWakeCompaction: ClaudeWakeCompactionAdmission?
+    package let isClaudeOverflowRecovery: Bool
 
-    static func compact(
+    package init(
+        kind: Kind,
+        expectedBinding: AgentPersistentSessionBindingIdentity,
+        expectedProviderConversation: String,
+        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        claudeWakeCompaction: ClaudeWakeCompactionAdmission? = nil,
+        isClaudeOverflowRecovery: Bool = false
+    ) {
+        self.kind = kind
+        self.expectedBinding = expectedBinding
+        self.expectedProviderConversation = expectedProviderConversation
+        self.selfCompactDispatchID = selfCompactDispatchID
+        self.claudeWakeCompaction = claudeWakeCompaction
+        self.isClaudeOverflowRecovery = isClaudeOverflowRecovery
+    }
+
+    package static func compact(
         expectedBinding: AgentPersistentSessionBindingIdentity,
         expectedProviderConversation: String,
         selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
@@ -45,7 +61,7 @@ struct AgentProviderControlCommand: Equatable {
     }
 
     /// The exact provider-bound text: the native slash command and nothing else.
-    var providerText: String {
+    package var providerText: String {
         "/\(kind.rawValue)"
     }
 
@@ -54,7 +70,7 @@ struct AgentProviderControlCommand: Equatable {
     /// OpenCode advertises the user's own commands and skills, so an advertised `compact` there may
     /// be a user command rather than native compaction; Cursor has no verified native command. Both
     /// stay unsupported whatever they advertise.
-    static func acpRuntimeAdvertisesNativeCommands(_ agent: AgentProviderKind) -> Bool {
+    package static func acpRuntimeAdvertisesNativeCommands(_ agent: AgentProviderKind) -> Bool {
         switch agent {
         case .devin, .grokBuild, .antigravity:
             true
@@ -66,7 +82,7 @@ struct AgentProviderControlCommand: Equatable {
     /// Whether `session`'s live ACP controller currently advertises `kind` in the provider session
     /// `providerConversation`. Live-unverified: no provider-recorded advertisement has been observed.
     @MainActor
-    static func acpSession(
+    package static func acpSession(
         _ session: AgentTabSession,
         advertises kind: Kind,
         inProviderConversation providerConversation: String
@@ -85,9 +101,9 @@ struct AgentProviderControlCommand: Equatable {
 /// Every field defaults to the ordinary local-send behaviour, so adding one cannot change an
 /// existing caller. Only a caller that must not act as "the target's next local send" sets any of
 /// them.
-struct AgentDirectRunStartOptions: Equatable {
+package struct AgentDirectRunStartOptions: Equatable {
     /// Provider text approved by the composer is data, not a new slash invocation.
-    var skipsSlashExpansion: Bool = false
+    package var skipsSlashExpansion: Bool
     /// Leaves `pendingHandoff` completely untouched: not prepended, not marked staged, not cleared,
     /// and not consulted for the history/payload decision.
     ///
@@ -95,7 +111,7 @@ struct AgentDirectRunStartOptions: Equatable {
     /// must not spend it: doing so would splice the target's own forked transcript into a turn a
     /// different session initiated, and would leave the local user's next message without the
     /// continuity it was staged for.
-    var ignoresPendingHandoff: Bool = false
+    package var ignoresPendingHandoff: Bool
 
     /// Marks this run as RepoPrompt's own lane-update follow-up rather than any kind of user send.
     ///
@@ -104,37 +120,64 @@ struct AgentDirectRunStartOptions: Equatable {
     /// auto-wake coordinator. It carries no user-authored base instruction, appends no `.user` row,
     /// does not move `lastUserMessageAt`, and never consumes a staged handoff — the rendered lane
     /// claim the ordinary supplement path attaches is its whole new provider input.
-    var laneUpdateWakeID: UUID?
-    var periodicWakeID: UUID?
+    package var laneUpdateWakeID: UUID?
+    package var periodicWakeID: UUID?
 
     /// Marks this run as a RepoPrompt-constructed provider maintenance command (an overseer
     /// compaction). Its provider input is exactly `command.providerText`: no user augmentation, no
     /// initial-thread context, no staged handoff, no oversight supplement, and no instruction or
     /// effort packaging, because any of those would turn a native command into inert prose.
-    var providerControlCommand: AgentProviderControlCommand?
+    package var providerControlCommand: AgentProviderControlCommand?
 
     /// One dedicated continuation-note turn; never an ordinary user send or a fallback queue item.
-    var selfCompactDispatchID: AgentSelfCompactionDispatchID?
+    package var selfCompactDispatchID: AgentSelfCompactionDispatchID?
 
     /// Captured at producer scheduling time so a prior Stop cannot bless deferred work.
-    var stopFence: AgentRunStartStopFence?
+    package var stopFence: AgentRunStartStopFence?
     /// Positive, exact retained-row candidate; absent for every non-composer producer.
-    var localComposerCandidate: UUID?
-    var autoEffortSelection: AutoEffortTurnSelection?
+    package var localComposerCandidate: UUID?
+    package var autoEffortSelection: AutoEffortTurnSelection?
     /// Exact row appended by this submission, never inferred from transcript history.
     /// Auto-wake and maintenance producers append no user row and leave this absent.
-    var initialUserItemID: UUID?
+    package var initialUserItemID: UUID?
     /// Original composer snapshot, separate from provider text containing prepared file bytes.
-    var restorationDraftText: String?
-    var skipsUserAugmentation: Bool {
+    package var restorationDraftText: String?
+
+    package init(
+        skipsSlashExpansion: Bool = false,
+        ignoresPendingHandoff: Bool = false,
+        laneUpdateWakeID: UUID? = nil,
+        periodicWakeID: UUID? = nil,
+        providerControlCommand: AgentProviderControlCommand? = nil,
+        selfCompactDispatchID: AgentSelfCompactionDispatchID? = nil,
+        stopFence: AgentRunStartStopFence? = nil,
+        localComposerCandidate: UUID? = nil,
+        autoEffortSelection: AutoEffortTurnSelection? = nil,
+        initialUserItemID: UUID? = nil,
+        restorationDraftText: String? = nil
+    ) {
+        self.skipsSlashExpansion = skipsSlashExpansion
+        self.ignoresPendingHandoff = ignoresPendingHandoff
+        self.laneUpdateWakeID = laneUpdateWakeID
+        self.periodicWakeID = periodicWakeID
+        self.providerControlCommand = providerControlCommand
+        self.selfCompactDispatchID = selfCompactDispatchID
+        self.stopFence = stopFence
+        self.localComposerCandidate = localComposerCandidate
+        self.autoEffortSelection = autoEffortSelection
+        self.initialUserItemID = initialUserItemID
+        self.restorationDraftText = restorationDraftText
+    }
+
+    package var skipsUserAugmentation: Bool {
         isLaneUpdate || periodicWakeID != nil || providerControlCommand != nil || selfCompactDispatchID != nil
     }
 
-    var isLaneUpdate: Bool {
+    package var isLaneUpdate: Bool {
         laneUpdateWakeID != nil
     }
 
-    static func periodicWake(
+    package static func periodicWake(
         wakeID: UUID,
         stopFence: AgentRunStartStopFence? = nil
     ) -> AgentDirectRunStartOptions {
@@ -145,13 +188,13 @@ struct AgentDirectRunStartOptions: Equatable {
         )
     }
 
-    static let `default` = AgentDirectRunStartOptions()
+    package static let `default` = AgentDirectRunStartOptions()
 
     /// Options for `agent_session_link.send`.
-    static let crossSessionDelivery = AgentDirectRunStartOptions(ignoresPendingHandoff: true)
+    package static let crossSessionDelivery = AgentDirectRunStartOptions(ignoresPendingHandoff: true)
 
     /// Options for one overseer-requested provider control command.
-    static func providerControl(_ command: AgentProviderControlCommand) -> AgentDirectRunStartOptions {
+    package static func providerControl(_ command: AgentProviderControlCommand) -> AgentDirectRunStartOptions {
         AgentDirectRunStartOptions(
             ignoresPendingHandoff: true,
             providerControlCommand: command,
@@ -160,7 +203,7 @@ struct AgentDirectRunStartOptions: Equatable {
         )
     }
 
-    static func selfCompactNote(requestID: UUID) -> AgentDirectRunStartOptions {
+    package static func selfCompactNote(requestID: UUID) -> AgentDirectRunStartOptions {
         AgentDirectRunStartOptions(
             ignoresPendingHandoff: true,
             selfCompactDispatchID: .init(requestID: requestID, stage: .note)
@@ -168,7 +211,7 @@ struct AgentDirectRunStartOptions: Equatable {
     }
 
     /// Options for one automatic lane-update follow-up.
-    static func laneUpdate(
+    package static func laneUpdate(
         wakeID: UUID,
         stopFence: AgentRunStartStopFence? = nil
     ) -> AgentDirectRunStartOptions {
@@ -184,72 +227,51 @@ struct AgentDirectRunStartOptions: Equatable {
 
 /// Provider-neutral record of whether a run reached its provider pipeline.
 ///
-/// `AgentModeRunComposition.startRun` returns `CodexAgentModeCoordinator.NativeSendOutcome?`, where
-/// `nil` means "not a Codex native send" — it says nothing about success, so Claude, ACP, and
-/// headless report success and pre-start failure identically. Callers that must distinguish the two
-/// (currently only the cross-session send receipt) pass a recorder instead of changing that return
-/// type, which would touch every existing caller.
-///
 /// Defaults to `.startFailed` on purpose: a path that returns without recording is a path nobody
 /// proved started, and a receipt that says `run_start_failed` makes the observer poll, whereas a
 /// wrong `run_started` makes it wait for output that will never arrive.
 @MainActor
-final class AgentRunStartOutcomeRecorder {
-    enum Outcome: Equatable {
+package final class AgentRunStartOutcomeRecorder {
+    package enum Outcome: Equatable {
         /// The run reached its provider pipeline. Later provider failures are ordinary run failures.
         case accepted
         /// The run was rejected before provider startup. No provider turn exists.
         case startFailed(message: String?)
 
-        var didStart: Bool {
+        package var didStart: Bool {
             self == .accepted
         }
     }
 
     /// Only the Claude proactive maintenance pipeline sets these. Start acceptance alone is not
     /// evidence of a successful compact, and another run's task must never resume the parked wake.
-    var claudeWakeCompactionTask: Task<Void, Never>?
-    var claudeWakeCompactionVerified = false
+    package var claudeWakeCompactionTask: Task<Void, Never>?
+    package var claudeWakeCompactionVerified = false
 
-    private(set) var hasRecordedOutcome = false
-    private(set) var outcome: Outcome = .startFailed(message: nil) {
+    package private(set) var hasRecordedOutcome = false
+    package private(set) var outcome: Outcome = .startFailed(message: nil) {
         didSet { hasRecordedOutcome = true }
     }
 
-    var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
+    package var recoverUnwrittenProviderSwitch: (@MainActor (AgentSessionLinkPromptDispatchID) async -> Void)?
 
-    let allowsStartup: () -> Bool
+    package let allowsStartup: () -> Bool
     private let attemptStarted: ((AgentRunOwnership) -> Void)?
 
-    init(allowsStartup: @escaping () -> Bool = { true }, attemptStarted: ((AgentRunOwnership) -> Void)? = nil) {
+    package init(allowsStartup: @escaping () -> Bool = { true }, attemptStarted: ((AgentRunOwnership) -> Void)? = nil) {
         self.allowsStartup = allowsStartup
         self.attemptStarted = attemptStarted
     }
 
-    func recordNewAttempt(_ ownership: AgentRunOwnership) {
+    package func recordNewAttempt(_ ownership: AgentRunOwnership) {
         attemptStarted?(ownership)
     }
 
-    func recordAccepted() {
+    package func recordAccepted() {
         outcome = .accepted
     }
 
-    func recordStartFailure(message: String?) {
+    package func recordStartFailure(message: String?) {
         outcome = .startFailed(message: message)
-    }
-
-    /// Maps the Codex native send outcome onto the provider-neutral vocabulary. A durably queued
-    /// fallback counts as started: the message is committed to the provider pipeline.
-    func record(codexOutcome: CodexAgentModeCoordinator.NativeSendOutcome) {
-        switch codexOutcome {
-        case .sent, .queuedFallback:
-            recordAccepted()
-        case let .preDispatchRejected(message), let .failed(message):
-            recordStartFailure(message: message)
-        case let .stale(reason):
-            recordStartFailure(message: reason)
-        case .cancelled:
-            recordStartFailure(message: nil)
-        }
     }
 }

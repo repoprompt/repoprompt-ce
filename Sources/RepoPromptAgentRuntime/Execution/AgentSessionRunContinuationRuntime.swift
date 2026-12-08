@@ -1,40 +1,45 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
 /// Owns follow-up producers and recovery, not a second run lifecycle. Each admitted producer
 /// retains its request's startup composition until settlement; presentation is not its task owner.
 @MainActor
-final class AgentSessionRunContinuationRuntime {
-    struct Launch {
-        let start: @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
+package final class AgentSessionRunContinuationRuntime {
+    package struct Launch {
+        package let start: @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
+
+        package init(
+            start: @escaping @MainActor (AgentTabSession, AgentTabSession.PendingInstruction, AgentRunStartOutcomeRecorder) async -> Void
+        ) {
+            self.start = start
+        }
     }
 
     private weak var scope: AgentSessionRuntimeStore.Scope?
     private var pendingStarts: [ObjectIdentifier: [UUID: Task<Void, Never>]] = [:]
-    var hasPendingStarts: Bool {
+    package var hasPendingStarts: Bool {
         !pendingStarts.isEmpty
     }
 
-    func hasPendingStarts(for session: AgentTabSession) -> Bool {
+    package func hasPendingStarts(for session: AgentTabSession) -> Bool {
         pendingStarts[ObjectIdentifier(session)]?.isEmpty == false
     }
 
     #if DEBUG
-        var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)?
-        var test_didFinishScheduledACPFollowUpStart: (@MainActor () -> Void)?
+        package var test_beforeScheduledACPFollowUpStart: (@MainActor () async -> Void)?
+        package var test_didFinishScheduledACPFollowUpStart: (@MainActor () -> Void)?
     #endif
 
-    init(scope: AgentSessionRuntimeStore.Scope) {
+    package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
     }
 
-    func makeRunHooks(prepareLaunch: @escaping () -> Launch?) -> AgentModeRunService.RunContinuationHooks {
+    package func makeRunHooks(prepareLaunch: @escaping () -> Launch?) -> AgentRunContinuationHooks {
         makeRunHooks(prepareSessionLaunch: { _ in prepareLaunch() })
     }
 
     /// Capture the originating command before enqueueing a producer, not after its suspension.
-    func makeRunHooks(prepareSessionLaunch: @escaping (AgentTabSession) -> Launch?) -> AgentModeRunService.RunContinuationHooks {
+    package func makeRunHooks(prepareSessionLaunch: @escaping (AgentTabSession) -> Launch?) -> AgentRunContinuationHooks {
         .init(
             startFollowUpRun: { [self] session, instruction in
                 if session.selectedAgent.acpProviderID != nil {
@@ -52,13 +57,13 @@ final class AgentSessionRunContinuationRuntime {
                 scheduleTypedACPFollowUp(session: session, instruction: instruction, launch: prepareSessionLaunch(session))
             },
             signalMCPInstructionDelivered: { [self] session in
-                await scope?.mcp.signalMCPInstructionDelivered(for: session)
+                await scope?.appHooks.onSignalMCPInstructionDelivered(session)
             }
         )
     }
 
     /// Cancelled waiters still join the originating producers. Task cancellation is not a drain receipt.
-    func drainPendingStarts(for session: AgentTabSession? = nil) async {
+    package func drainPendingStarts(for session: AgentTabSession? = nil) async {
         guard let owner = scope else { return }
         defer { withExtendedLifetime(owner) {} }
         let identity = session.map(ObjectIdentifier.init)
@@ -90,7 +95,7 @@ final class AgentSessionRunContinuationRuntime {
         return task
     }
 
-    func scheduleTypedACPFollowUp(
+    package func scheduleTypedACPFollowUp(
         session: AgentTabSession,
         instruction: AgentTabSession.PendingInstruction,
         capturedStopFence: AgentRunStartStopFence? = nil,
@@ -164,12 +169,12 @@ final class AgentSessionRunContinuationRuntime {
             }
             if session.scheduledACPFollowUp == nil {
                 session.mcpFollowUpRunPending = false
-                owner.mcp.handleObservedMCPStateChange(for: session)
+                owner.appHooks.onObservedMCPStateChange(session)
             }
         }
     }
 
-    func startFollowUp(
+    package func startFollowUp(
         session: AgentTabSession,
         instruction: AgentTabSession.PendingInstruction,
         launch: Launch?
@@ -194,7 +199,7 @@ final class AgentSessionRunContinuationRuntime {
                 session.perfRecorder.increment("run.followUp.dropped.staleSession", tabID: session.tabID)
                 session.perfRecorder.event("run.followUp.dropped", tabID: session.tabID, fields: ["reason": "staleSession"])
             #endif
-            owner.mcp.handleObservedMCPStateChange(for: session)
+            owner.appHooks.onObservedMCPStateChange(session)
             return
         }
         let fence = instruction.stopFence ?? AgentRunStartStopFence(session: session)
@@ -208,7 +213,7 @@ final class AgentSessionRunContinuationRuntime {
            fence.binding == session.persistentSessionBindingIdentity
         {
             session.mcpFollowUpRunPending = false
-            owner.mcp.handleObservedMCPStateChange(for: session)
+            owner.appHooks.onObservedMCPStateChange(session)
         }
         if !outcome.outcome.didStart,
            owner.sessions[session.tabID] === session, fence.permitsStart(of: session),

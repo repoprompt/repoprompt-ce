@@ -658,7 +658,13 @@ extension AgentSessionRuntimeHost {
     }
 
     var effectiveWorkflowRouteToolSupport: MCPRouteToolSupport {
-        guard route.identity.kind == .independent || workspaceActivation != nil else { return .unrestricted }
+        if route.identity.kind != .independent, workspaceActivation == nil {
+            #if DEBUG
+                return .unrestricted
+            #else
+                return .none
+            #endif
+        }
         guard !route.isClosing else { return .none }
         return route.catalogRouteToolSupport ?? MCPIndependentHostCapabilities.independentRouteToolSupport
     }
