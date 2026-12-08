@@ -60,11 +60,65 @@ extension WorkspaceFileContextStore {
 
     func fenceCodemapPaths(
         rootID: UUID,
-        commands rawCommands: [CodemapInvalidationCommand]
+        commands rawCommands: [CodemapInvalidationCommand],
+        cancelWaitWithCaller: Bool = false
     ) async -> CodemapPathFenceToken? {
         let launch = beginCodemapPathInvalidation(rootID: rootID, commands: rawCommands)
+        if cancelWaitWithCaller {
+            if let flightID = launch.flightID {
+                do {
+                    try await waitForCodemapPathInvalidationFlight(flightID: flightID)
+                } catch {
+                    releaseCodemapPathFence(launch.token, didCommitMutation: false)
+                    return nil
+                }
+            }
+            if Task.isCancelled {
+                releaseCodemapPathFence(launch.token, didCommitMutation: false)
+                return nil
+            }
+            return launch.token
+        }
         await launch.task?.value
         return launch.token
+    }
+
+    func waitForCodemapPathInvalidationFlight(flightID: UUID) async throws {
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                guard activeCodemapPathInvalidationFlightIDs.contains(flightID) else {
+                    continuation.resume()
+                    return
+                }
+                codemapPathInvalidationWaitersByFlightID[flightID, default: [:]][waiterID] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelCodemapPathInvalidationWaiter(flightID: flightID, waiterID: waiterID) }
+        }
+        try Task.checkCancellation()
+    }
+
+    func cancelCodemapPathInvalidationWaiter(flightID: UUID, waiterID: UUID) {
+        guard let continuation = codemapPathInvalidationWaitersByFlightID[flightID]?
+            .removeValue(forKey: waiterID)
+        else { return }
+        if codemapPathInvalidationWaitersByFlightID[flightID]?.isEmpty == true {
+            codemapPathInvalidationWaitersByFlightID.removeValue(forKey: flightID)
+        }
+        continuation.resume(throwing: CancellationError())
+    }
+
+    func resumeCodemapPathInvalidationWaiters(flightID: UUID) {
+        activeCodemapPathInvalidationFlightIDs.remove(flightID)
+        let waiters = codemapPathInvalidationWaitersByFlightID.removeValue(forKey: flightID) ?? [:]
+        for continuation in waiters.values {
+            continuation.resume()
+        }
     }
 
     /// Revokes path-level authority immediately for an explicit file mutation without making
@@ -85,10 +139,10 @@ extension WorkspaceFileContextStore {
         publicationCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
         diagnosticRootToken: UUID? = nil,
         servicePublicationSequence: UInt64? = nil
-    ) -> (token: CodemapPathFenceToken?, task: Task<Void, Never>?) {
+    ) -> (token: CodemapPathFenceToken?, flightID: UUID?, task: Task<Void, Never>?) {
         let commands = rawCommands.compactMap(standardizedCodemapInvalidationCommand)
         let paths = codemapPaths(in: commands)
-        guard !paths.isEmpty, let state = rootStatesByID[rootID] else { return (nil, nil) }
+        guard !paths.isEmpty, let state = rootStatesByID[rootID] else { return (nil, nil, nil) }
         let rootEpoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
 
         retainCodemapRootStatusCoverageAcrossPathInvalidation(
@@ -111,9 +165,10 @@ extension WorkspaceFileContextStore {
         guard var session = codemapSessionsByRootEpoch[rootEpoch] else {
             #if DEBUG
                 guard codemapPathInvalidationStageHandlerForTesting != nil else {
-                    return (token, nil)
+                    return (token, nil, nil)
                 }
                 let flightID = UUID()
+                activeCodemapPathInvalidationFlightIDs.insert(flightID)
                 let task = Task { [weak self] in
                     guard let self else { return }
                     await reportCodemapPathInvalidationStage(
@@ -134,9 +189,9 @@ extension WorkspaceFileContextStore {
                     rootEpoch: rootEpoch,
                     task: task
                 )
-                return (token, task)
+                return (token, flightID, task)
             #else
-                return (token, nil)
+                return (token, nil, nil)
             #endif
         }
 
@@ -198,6 +253,7 @@ extension WorkspaceFileContextStore {
         }
 
         let flightID = UUID()
+        activeCodemapPathInvalidationFlightIDs.insert(flightID)
         let task = Task { [weak self] in
             guard let self else { return }
             await reportCodemapPathInvalidationStage(
@@ -255,7 +311,7 @@ extension WorkspaceFileContextStore {
             rootEpoch: rootEpoch,
             task: task
         )
-        return (token, task)
+        return (token, flightID, task)
     }
 
     func retainCodemapRootStatusCoverageAcrossPathInvalidation(
@@ -403,7 +459,12 @@ extension WorkspaceFileContextStore {
         flightID: UUID,
         rootEpoch: WorkspaceCodemapRootEpoch
     ) {
-        guard removeCodemapPathInvalidationFlight(rootEpoch: rootEpoch, flightID: flightID) else { return }
+        let removedActiveFlight = removeCodemapPathInvalidationFlight(
+            rootEpoch: rootEpoch,
+            flightID: flightID
+        )
+        resumeCodemapPathInvalidationWaiters(flightID: flightID)
+        guard removedActiveFlight else { return }
         schedulePendingCodemapGraphIndexBuildIfFullyUnfenced(rootEpoch: rootEpoch)
         resumeCodemapPathQuiescenceWaitersIfNeeded(rootEpoch: rootEpoch)
     }
@@ -412,18 +473,16 @@ extension WorkspaceFileContextStore {
         flightID: UUID,
         authority: CodemapRootAuthority
     ) async {
-        guard codemapPathInvalidationFlightsByRootEpoch[authority.rootEpoch]?.id == flightID else {
-            return
-        }
-        defer {
-            if removeCodemapPathInvalidationFlight(rootEpoch: authority.rootEpoch, flightID: flightID) {
-                schedulePendingCodemapGraphIndexBuildIfFullyUnfenced(
-                    rootEpoch: authority.rootEpoch
-                )
-                resumeCodemapPathQuiescenceWaitersIfNeeded(rootEpoch: authority.rootEpoch)
-            }
-        }
-        guard codemapAuthorityIsCurrent(authority) else { return }
+        let removedActiveFlight = removeCodemapPathInvalidationFlight(
+            rootEpoch: authority.rootEpoch,
+            flightID: flightID
+        )
+        resumeCodemapPathInvalidationWaiters(flightID: flightID)
+        guard removedActiveFlight else { return }
+        schedulePendingCodemapGraphIndexBuildIfFullyUnfenced(
+            rootEpoch: authority.rootEpoch
+        )
+        resumeCodemapPathQuiescenceWaitersIfNeeded(rootEpoch: authority.rootEpoch)
     }
 
     func releaseCodemapPathFence(

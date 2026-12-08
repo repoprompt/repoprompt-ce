@@ -345,6 +345,10 @@ package actor WorkspaceFileContextStore {
     var codemapPathInvalidationFlightsByRootEpoch: [
         WorkspaceCodemapRootEpoch: CodemapPathInvalidationFlight
     ] = [:]
+    var activeCodemapPathInvalidationFlightIDs: Set<UUID> = []
+    var codemapPathInvalidationWaitersByFlightID: [
+        UUID: [UUID: CheckedContinuation<Void, Error>]
+    ] = [:]
     var codemapPathFenceTokensByID: [UUID: CodemapPathFenceToken] = [:]
     var codemapRootMutationFenceTokensByRootEpoch: [
         WorkspaceCodemapRootEpoch: CodemapRootMutationFenceToken
