@@ -107,7 +107,16 @@ extension WorkspaceManagerViewModel {
         }
     #endif
 
-    func refreshAgentCreatorNameSource() {
+    func refreshAgentCreatorNameSource(leavingWorkspaceID: UUID? = nil) {
+        // Capture descriptor-only links before publishing the departing workspace's topology.
+        if let leavingWorkspaceID, activeWorkspaceID != nil, promptViewModel.windowID > 0,
+           !isPreparingForWindowClose, !workspaceActivityCoordinator.isDeleting(workspaceID: leavingWorkspaceID)
+        {
+            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                windowID: promptViewModel.windowID,
+                workspaceID: leavingWorkspaceID
+            )
+        }
         let sources = Dictionary(
             (activeWorkspace?.composeTabs ?? []).compactMap { tab -> (UUID, AgentSessionCreatorNames.Source)? in
                 guard let workspaceID = activeWorkspaceID, let sessionID = tab.activeAgentSessionID else { return nil }

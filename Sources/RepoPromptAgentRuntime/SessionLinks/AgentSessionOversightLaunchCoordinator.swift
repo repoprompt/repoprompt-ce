@@ -151,10 +151,10 @@ package final class AgentSessionOversightLaunchCoordinator {
         /// what lets an ordinary close of a waiting pair end its attempt for this launch, retaining
         /// saved intent for a later launch instead of letting it reactivate in this one.
         var observedSessions: Set<UUID> = []
-        /// Last-observed `(windowID, workspaceID)` placements per waiting endpoint session ID.
+        /// Last-observed physical compose-tab placements per waiting endpoint session ID.
         var observedPlacementsBySessionID: [UUID: Set<ObservedPlacement>] = [:]
-        /// Waiting endpoints hidden by a non-deletion workspace switch; cleared when observed again.
-        var workspaceSwitchPausedSessions: Set<UUID> = []
+        /// A retained execution candidate cannot clear a pause. The saved tab must be visible again.
+        var workspaceSwitchPausedWorkspacesBySessionID: [UUID: UUID] = [:]
         /// The exact incarnations and grant generation this entry was activated against.
         ///
         /// Without them an active entry could never be re-audited: a late duplicate, a target that
@@ -314,6 +314,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         entry.token = token
         entry.parkedReference = nil
         entry.closedReferences.removeAll()
+        entry.workspaceSwitchPausedWorkspacesBySessionID.removeAll()
         if let generation { entry.assertionGeneration = generation }
         entry.state = token == nil ? .terminal(.lifecycleRevoked) : .active
         // The interactive path owns this pair from here, so the automatic entry stops carrying an
@@ -385,25 +386,26 @@ package final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// Marks waiting launch entries whose observed endpoint lived on `(windowID, leavingWorkspaceID)`
-    /// as workspace-switch-paused so switching away from an unhydrated workspace does not retire the
-    /// entry as `.bindingDrift` before the user switches back.
+    /// so an offscreen execution candidate cannot restore the link until its saved tab returns.
     package func noteWorkspaceSwitch(windowID: Int, leavingWorkspaceID workspaceID: UUID) {
         guard !isFrozen else { return }
         let placement = ObservedPlacement(windowID: windowID, workspaceID: workspaceID)
         for pair in launchPairOrder {
-            guard var entry = entries[pair], entry.state == .waiting else { continue }
-            var changed = false
-            for sessionID in [pair.observerSessionID, pair.targetSessionID]
-                where entry.observedPlacementsBySessionID[sessionID]?.contains(placement) == true
-            {
-                if entry.workspaceSwitchPausedSessions.insert(sessionID).inserted {
-                    changed = true
-                }
+            guard var entry = entries[pair], entry.state == .waiting || entry.state == .establishing else { continue }
+            let departingSessionIDs = [pair.observerSessionID, pair.targetSessionID].filter { sessionID in
+                entry.observedPlacementsBySessionID[sessionID]?.contains(placement) == true
+                    && entry.workspaceSwitchPausedWorkspacesBySessionID[sessionID] != workspaceID
             }
-            if changed {
-                entries[pair] = entry
+            guard !departingSessionIDs.isEmpty else { continue }
+            for sessionID in departingSessionIDs {
+                entry.workspaceSwitchPausedWorkspacesBySessionID[sessionID] = workspaceID
             }
+            entries[pair] = entry
         }
+    }
+
+    package func isPausedForWorkspaceSwitch(pair: AgentSessionOversightIntent) -> Bool {
+        entries[pair]?.workspaceSwitchPausedWorkspacesBySessionID.isEmpty == false
     }
 
     package func permitsCloseRetirement(
@@ -728,9 +730,6 @@ package final class AgentSessionOversightLaunchCoordinator {
         var candidatesBySession: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
         for candidate in candidates {
             candidatesBySession[candidate.sessionID, default: []].append(candidate)
-            placementsBySession[candidate.sessionID, default: []].insert(
-                ObservedPlacement(windowID: candidate.windowID, workspaceID: candidate.workspaceID)
-            )
         }
 
         for pair in launchPairOrder {
@@ -892,19 +891,16 @@ package final class AgentSessionOversightLaunchCoordinator {
                 placements: placementsBySession[sessionID] ?? []
             )
         }
+        // Committed deletion of either endpoint wins even while the other workspace is paused.
+        let sessionIDs = [pair.observerSessionID, pair.targetSessionID]
+        let deletions = sessionIDs.map(deletionStatus)
+        if deletions.contains(.deleted) { return .terminal(.deleted) }
+        if deletions.contains(.deleting) || isPausedForWorkspaceSwitch(pair: pair) { return .wait }
+
         var resolved: [UUID: AgentSessionLinkEndpointCandidate] = [:]
-        for sessionID in [pair.observerSessionID, pair.targetSessionID] {
+        for sessionID in sessionIDs {
             let descriptorCount = descriptorCounts[sessionID] ?? 0
             let matches = candidatesBySession[sessionID] ?? []
-
-            // Deletion state outranks topology. A committed tombstone is permanent even after its
-            // candidate disappeared; an in-progress attempt is reversible and therefore waits even
-            // when the ordinary topology would otherwise prove absence.
-            switch deletionStatus(sessionID) {
-            case .deleted: return .terminal(.deleted)
-            case .deleting: return .wait
-            case .live: break
-            }
 
             // Neither copy may be granted, but a waiting, not active, entry can become unique when
             // the extra window closes. Keep waiting on ordinary topology/readiness events and
@@ -912,12 +908,6 @@ package final class AgentSessionOversightLaunchCoordinator {
             if descriptorCount > 1 || matches.count > 1 { return .wait }
 
             if descriptorCount == 0, matches.isEmpty {
-                // A non-deletion workspace switch pauses an unhydrated waiting endpoint rather than
-                // retiring this launch attempt as binding drift; returning to that workspace clears
-                // the pause and lets restoration proceed.
-                if entries[pair]?.workspaceSwitchPausedSessions.contains(sessionID) == true {
-                    return .wait
-                }
                 // An endpoint this launch already observed and then watched disappear is a fact about
                 // *this* process, not the uncertainty an abandoned restore leftover represents: the
                 // tab, window, or workspace holding it was torn down while we were looking. That ends
@@ -984,7 +974,13 @@ package final class AgentSessionOversightLaunchCoordinator {
         guard var entry = entries[pair] else { return }
         let inserted = entry.observedSessions.insert(sessionID).inserted
         let updatedPlacements = entry.observedPlacementsBySessionID[sessionID] != placements
-        let clearedPause = entry.workspaceSwitchPausedSessions.remove(sessionID) != nil
+        var clearedPause = false
+        if let pausedWorkspaceID = entry.workspaceSwitchPausedWorkspacesBySessionID[sessionID],
+           placements.contains(where: { $0.workspaceID == pausedWorkspaceID })
+        {
+            entry.workspaceSwitchPausedWorkspacesBySessionID.removeValue(forKey: sessionID)
+            clearedPause = true
+        }
         guard inserted || updatedPlacements || clearedPause else { return }
         entry.observedPlacementsBySessionID[sessionID] = placements
         entries[pair] = entry

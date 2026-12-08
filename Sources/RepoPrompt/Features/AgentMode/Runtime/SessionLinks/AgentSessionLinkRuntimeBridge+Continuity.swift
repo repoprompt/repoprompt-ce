@@ -443,8 +443,17 @@ extension AgentSessionLinkRuntimeBridge {
 
     func noteOversightWorkspaceSwitching(windowID: Int, workspaceID: UUID) {
         guard !isFrozenForTermination else { return }
-        parkOversightLinks(matching: { $0.windowID == windowID && $0.workspaceID == workspaceID })
         launchCoordinator?.noteWorkspaceSwitch(windowID: windowID, leavingWorkspaceID: workspaceID)
+        parkOversightLinks(matching: { $0.windowID == windowID && $0.workspaceID == workspaceID })
+    }
+
+    /// The departing presenter may leave its executable host alive. Pause its links on that route
+    /// while the launch coordinator keeps tracking physical compose-tab placement.
+    func pauseOversightForWorkspaceSwitch(presentationWindowID: Int, routeID: Int, workspaceID: UUID) async {
+        guard !isFrozenForTermination else { return }
+        launchCoordinator?.noteWorkspaceSwitch(windowID: presentationWindowID, leavingWorkspaceID: workspaceID)
+        parkOversightLinks(matching: { $0.windowID == routeID && $0.workspaceID == workspaceID })
+        await invalidateWorkspace(workspaceID, windowID: routeID, reason: .workspaceSwitched)
     }
 
     private func parkOversightLinks(

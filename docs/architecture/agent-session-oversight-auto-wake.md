@@ -479,6 +479,9 @@ wakes scoped to the departing window or `(windowID, workspaceID)` binding. Befor
 runtime bridge captures only reference-backed saved pairs in the existing launch coordinator (and
 marks observed waiting endpoints on the departing `(windowID, workspaceID)` as
 workspace-switch-paused so unhydrated saved links wait instead of retiring as `.bindingDrift`).
+Canonical workspace adoption pauses grants on the departing presenter's exact executable route
+while leaving retained execution running. A retained offscreen candidate cannot resume a waiting
+pair. The corresponding saved compose-tab descriptor must return.
 Workspace deletion (`WorkspaceActivityCoordinator.isDeleting(workspaceID:)`) does not park links.
 Its current parked reference owns restoration or an already-admitted Unlink; historical closed
 references only fence late cleanup. Exact endpoints, durable token, and assertion generation fence

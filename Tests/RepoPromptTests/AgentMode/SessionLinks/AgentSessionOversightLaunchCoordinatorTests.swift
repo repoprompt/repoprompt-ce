@@ -778,6 +778,51 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
     }
 
+    func testWorkspaceSwitchPausesAnInFlightRestoreEvenWhileTheExecutionCandidateSurvives() async throws {
+        try seedSavedPair()
+        let fixture = makeFixture()
+        let observer = makeReadyCandidate(windowID: 101, sessionID: observerSessionID)
+        let target = makeReadyCandidate(windowID: 102, sessionID: targetSessionID)
+        let observerDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 1, workspaceID: observer.workspaceID, tabID: observer.tabID, sessionID: observerSessionID
+        )
+        let targetDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 2, workspaceID: target.workspaceID, tabID: target.tabID, sessionID: targetSessionID
+        )
+        fixture.host.candidates = [observer, target]
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        var activatedWhileOffscreen = false
+        fixture.bridge.test_afterActivationBeforeDeletionFence = { _ in activatedWhileOffscreen = true }
+        defer {
+            fixture.bridge.test_beforeSynchronousSeed = nil
+            fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+        }
+        fixture.bridge.test_beforeSynchronousSeed = {
+            fixture.bridge.test_beforeSynchronousSeed = nil
+            fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: observer.workspaceID)
+            fixture.host.descriptors = [targetDescriptor]
+            fixture.bridge.noteTopologyMayHaveChanged()
+        }
+
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let parkedToken = await fixture.store.token(for: pair)
+        let offscreenLink = await liveReference(fixture)
+        XCTAssertNotNil(parkedToken)
+        XCTAssertNil(offscreenLink, "A retained executable candidate cannot restore while its presenter is away")
+        XCTAssertFalse(activatedWhileOffscreen, "The pending reservation must never become an offscreen grant")
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+        XCTAssertTrue(fixture.bridge.currentPersistencePresentation.warnings.isEmpty)
+
+        fixture.bridge.test_afterActivationBeforeDeletionFence = nil
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        let restored = await isRestored(fixture)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+    }
+
     func testReturningFromWorkspaceSwitchClearsPauseSoSubsequentTabCloseStillDetectsBindingDrift() async throws {
         try seedSavedPair()
         let ws1 = UUID()
