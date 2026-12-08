@@ -100,12 +100,16 @@ package enum AgentSessionTranscriptBuilder {
         trackedLocalInputIDs: Set<UUID> = [],
         previousSanitizedTranscript: AgentTranscript? = nil,
         previousBaseProjection: AgentTranscriptProjection? = nil,
+        previousWorkingProjection: AgentTranscriptProjection? = nil,
+        previousArchivedSnapshot: AgentArchivedTranscriptSnapshot? = nil,
+        previousAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot? = nil,
         previousTurnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:],
         previousProjectionProtection: AgentTranscriptProjectionProtection = .none,
         projectionProtection: AgentTranscriptProjectionProtection = .none,
         isCompressedHistoryRevealed: Bool = false,
         isColdLoad: Bool = false,
         trustedIncrementalFinalTurnStartSequenceIndex: Int? = nil,
+        trustedEqualPrefixTurnCount: Int? = nil,
         quietDisplayCandidate: AgentRunQuietDisplayCandidate? = nil
     ) -> AgentBuiltTranscriptPresentation {
         let processingContext = AgentToolResultProcessingContext()
@@ -168,10 +172,33 @@ package enum AgentSessionTranscriptBuilder {
             EditFlowPerf.Stage.Transcript.sanitize,
             EditFlowPerf.Dimensions(sourceItemCount: sourceItems.count)
         )
-        let sanitizeReusableTurnCount = commonEqualTurnPrefixCount(
-            in: transcript,
-            previousTranscript: previousSanitizedTranscript
-        )
+        let validatedTrustedPrefixCount: Int? = {
+            if let trustedEqualPrefixTurnCount,
+               trustedEqualPrefixTurnCount > 0,
+               let previousSanitizedTranscript,
+               transcript.turns.count >= trustedEqualPrefixTurnCount,
+               previousSanitizedTranscript.turns.count >= trustedEqualPrefixTurnCount,
+               transcript.turns[trustedEqualPrefixTurnCount - 1].id
+               == previousSanitizedTranscript.turns[trustedEqualPrefixTurnCount - 1].id
+            {
+                // Extend across any small unchanged suffix prefix (typically 0-2 full turns)
+                // without re-checking the already-trusted frozen prefix.
+                var extendedCount = trustedEqualPrefixTurnCount
+                let limit = min(transcript.turns.count, previousSanitizedTranscript.turns.count)
+                while extendedCount < limit,
+                      transcript.turns[extendedCount] == previousSanitizedTranscript.turns[extendedCount]
+                {
+                    extendedCount += 1
+                }
+                return extendedCount
+            }
+            return nil
+        }()
+        let sanitizeReusableTurnCount: Int = validatedTrustedPrefixCount
+            ?? commonEqualTurnPrefixCount(
+                in: transcript,
+                previousTranscript: previousSanitizedTranscript
+            )
         #if DEBUG || EDIT_FLOW_PERF
             if sanitizeReusableTurnCount > 0 {
                 performanceSnapshot.sanitizeReuseAttemptCount += 1
@@ -181,6 +208,7 @@ package enum AgentSessionTranscriptBuilder {
             transcript,
             previousSanitizedTranscript: previousSanitizedTranscript,
             reusablePrefixTurnCount: sanitizeReusableTurnCount > 0 ? sanitizeReusableTurnCount : nil,
+            trustedReusablePrefixTurnCount: validatedTrustedPrefixCount,
             trustedIncrementalFinalTurnStartSequenceIndex: trustedIncrementalFinalTurnStartSequenceIndex,
             context: processingContext,
             purpose: .runtimePresentation
@@ -211,7 +239,6 @@ package enum AgentSessionTranscriptBuilder {
             )
         )
         let localDisplayTranscript = AgentTranscriptIO.stagingQuietCandidate(quietDisplayCandidate, in: sanitizedTranscript)
-        let projectionReusableTurnCount = AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: localDisplayTranscript) ?? 0
         func rebuildProjection() -> AgentTranscriptProjectionBuildResult {
             AgentTranscriptProjectionBuilder.buildWithCaches(
                 from: localDisplayTranscript,
@@ -223,79 +250,161 @@ package enum AgentSessionTranscriptBuilder {
             )
         }
         let baseProjection: AgentTranscriptProjection
+        let fastWorkingProjection: AgentTranscriptProjection?
         let updatedTurnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache]
-        if projectionReusableTurnCount > 0,
+        if !isColdLoad,
+           quietDisplayCandidate == nil,
            let previousSanitizedTranscript,
-           !previousSanitizedTranscript.turns.isEmpty,
-           let previousBaseProjection
+           let previousBaseProjection,
+           let previousWorkingProjection,
+           sanitizeMetrics.reusedTurnCount > 0,
+           sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
+           let fastUpdate = AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
+               from: localDisplayTranscript,
+               previousTranscript: previousSanitizedTranscript,
+               previousBaseProjection: previousBaseProjection,
+               previousWorkingProjection: previousWorkingProjection,
+               previousProtection: previousProjectionProtection,
+               protection: projectionProtection,
+               turnCaches: previousTurnProjectionCaches,
+               context: processingContext,
+               excludingQuiet: true,
+               replyPresentation: true
+           )
         {
+            baseProjection = fastUpdate.baseProjection
+            fastWorkingProjection = fastUpdate.workingProjection
+            updatedTurnProjectionCaches = fastUpdate.updatedTurnCaches
             #if DEBUG || EDIT_FLOW_PERF
                 performanceSnapshot.projectionReuseAttemptCount += 1
+                performanceSnapshot.projectionReuseSuccessCount += 1
+                performanceSnapshot.lastProjectionReusedTurnCount = sanitizeMetrics.reusedTurnCount
             #endif
-            if let reusedProjection = AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(
-                from: localDisplayTranscript,
-                previousTranscript: previousSanitizedTranscript,
-                previousProjection: previousBaseProjection,
-                previousProtection: previousProjectionProtection,
-                previousExcludingQuiet: true,
-                previousReplyPresentation: true,
-                protection: projectionProtection,
-                reusableFrozenPrefixTurnCount: projectionReusableTurnCount,
-                turnCaches: previousTurnProjectionCaches,
-                context: processingContext,
-                excludingQuiet: true,
-                replyPresentation: true
-            ) {
-                baseProjection = reusedProjection.projection
-                updatedTurnProjectionCaches = reusedProjection.updatedTurnCaches
+        } else {
+            fastWorkingProjection = nil
+            let projectionReusableTurnCount = AgentTranscriptIO.validatedReusableFrozenPrefixTurnCount(in: localDisplayTranscript) ?? 0
+            if projectionReusableTurnCount > 0,
+               let previousSanitizedTranscript,
+               !previousSanitizedTranscript.turns.isEmpty,
+               let previousBaseProjection
+            {
                 #if DEBUG || EDIT_FLOW_PERF
-                    performanceSnapshot.projectionReuseSuccessCount += 1
-                    performanceSnapshot.lastProjectionReusedTurnCount = projectionReusableTurnCount
+                    performanceSnapshot.projectionReuseAttemptCount += 1
                 #endif
+                if let reusedProjection = AgentTranscriptProjectionBuilder.buildReusingFrozenPrefix(
+                    from: localDisplayTranscript,
+                    previousTranscript: previousSanitizedTranscript,
+                    previousProjection: previousBaseProjection,
+                    previousProtection: previousProjectionProtection,
+                    previousExcludingQuiet: true,
+                    previousReplyPresentation: true,
+                    protection: projectionProtection,
+                    reusableFrozenPrefixTurnCount: projectionReusableTurnCount,
+                    validatedEqualPrefixTurnCount: sanitizeMetrics.reusedTurnCount,
+                    turnCaches: previousTurnProjectionCaches,
+                    context: processingContext,
+                    excludingQuiet: true,
+                    replyPresentation: true
+                ) {
+                    baseProjection = reusedProjection.projection
+                    updatedTurnProjectionCaches = reusedProjection.updatedTurnCaches
+                    #if DEBUG || EDIT_FLOW_PERF
+                        performanceSnapshot.projectionReuseSuccessCount += 1
+                        performanceSnapshot.lastProjectionReusedTurnCount = projectionReusableTurnCount
+                    #endif
+                } else {
+                    let buildResult = rebuildProjection()
+                    baseProjection = buildResult.projection
+                    updatedTurnProjectionCaches = buildResult.updatedTurnCaches
+                    #if DEBUG || EDIT_FLOW_PERF
+                        performanceSnapshot.projectionReuseFallbackCount += 1
+                        performanceSnapshot.lastProjectionReusedTurnCount = 0
+                    #endif
+                }
             } else {
                 let buildResult = rebuildProjection()
                 baseProjection = buildResult.projection
                 updatedTurnProjectionCaches = buildResult.updatedTurnCaches
                 #if DEBUG || EDIT_FLOW_PERF
-                    performanceSnapshot.projectionReuseFallbackCount += 1
-                    performanceSnapshot.lastProjectionReusedTurnCount = 0
+                    performanceSnapshot.lastProjectionReusedTurnCount = nil
                 #endif
             }
-        } else {
-            let buildResult = rebuildProjection()
-            baseProjection = buildResult.projection
-            updatedTurnProjectionCaches = buildResult.updatedTurnCaches
-            #if DEBUG || EDIT_FLOW_PERF
-                performanceSnapshot.lastProjectionReusedTurnCount = nil
-            #endif
         }
-        let visibleRetainedIDs = visibleToolResultIDs(in: baseProjection)
-        let rawToolResultPayloadRenderRevisionByItemID = Dictionary(
-            uniqueKeysWithValues: visibleRetainedIDs.compactMap { itemID in
-                capturedPayloadRevisionByItemID[itemID].map { (itemID, $0) }
+        let rawToolResultPayloadRenderRevisionByItemID: [UUID: Int]
+        if capturedPayloadRevisionByItemID.isEmpty {
+            rawToolResultPayloadRenderRevisionByItemID = [:]
+        } else {
+            var filtered: [UUID: Int] = [:]
+            filtered.reserveCapacity(capturedPayloadRevisionByItemID.count)
+            for block in baseProjection.workingBlocks {
+                for row in block.rows where row.kind == .toolResult {
+                    if let revision = capturedPayloadRevisionByItemID[row.id] {
+                        filtered[row.id] = revision
+                    }
+                }
             }
-        )
+            if filtered.count < capturedPayloadRevisionByItemID.count {
+                for block in baseProjection.archivedBlocks {
+                    for row in block.rows where row.kind == .toolResult {
+                        if let revision = capturedPayloadRevisionByItemID[row.id] {
+                            filtered[row.id] = revision
+                        }
+                    }
+                    if filtered.count == capturedPayloadRevisionByItemID.count {
+                        break
+                    }
+                }
+            }
+            rawToolResultPayloadRenderRevisionByItemID = filtered
+        }
         let fullProjection = degradeCollapsedTranscriptBlocksIfNeeded(
             baseProjection,
             isColdLoad: isColdLoad
         )
-        let workingProjection = AgentTranscriptProjectionBuilder.workingProjection(from: fullProjection)
-        let archivedSnapshot = AgentTranscriptProjectionBuilder.archivedSnapshot(from: fullProjection)
-        // The sanitizer already validated the equal prefix. With the same turn envelope and
-        // protection, a changed final full-detail turn cannot change any archived projection.
+        // The sanitizer already validated the equal prefix. With the same protection and no
+        // archived turns at or after `reusedTurnCount`, no archived projection block can change.
         // Forward that existing proof; do not compare/scan the archive a second time here.
-        let reusesPreviousArchive = !isColdLoad
-            && trustedIncrementalFinalTurnStartSequenceIndex != nil
-            && previousBaseProjection != nil
-            && projectionProtection == previousProjectionProtection
-            && sanitizeMetrics.reusedTurnCount > 0
-            && sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1
-            && previousSanitizedTranscript?.turns.count == sanitizedTranscript.turns.count
-            && previousSanitizedTranscript?.turns.last?.id == sanitizedTranscript.turns.last?.id
-            && previousSanitizedTranscript?.turns.last?.retentionTier == .full
-            && sanitizedTranscript.turns.last?.retentionTier == .full
+        let reusesPreviousArchive: Bool = {
+            guard !isColdLoad,
+                  quietDisplayCandidate == nil,
+                  previousBaseProjection != nil,
+                  previousArchivedSnapshot != nil,
+                  projectionProtection == previousProjectionProtection,
+                  sanitizeMetrics.reusedTurnCount > 0,
+                  let previousSanitizedTranscript
+            else {
+                return false
+            }
+            if trustedIncrementalFinalTurnStartSequenceIndex != nil,
+               sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
+               previousSanitizedTranscript.turns.count == sanitizedTranscript.turns.count,
+               previousSanitizedTranscript.turns.last?.id == sanitizedTranscript.turns.last?.id,
+               previousSanitizedTranscript.turns.last?.retentionTier == .full,
+               sanitizedTranscript.turns.last?.retentionTier == .full
+            {
+                return true
+            }
+            return previousSanitizedTranscript.turns.dropFirst(sanitizeMetrics.reusedTurnCount)
+                .allSatisfy { $0.retentionTier != .archived }
+                && sanitizedTranscript.turns.dropFirst(sanitizeMetrics.reusedTurnCount)
+                .allSatisfy { $0.retentionTier != .archived }
+        }()
+        let workingProjection = fastWorkingProjection
+            ?? AgentTranscriptProjectionBuilder.workingProjection(from: fullProjection)
+        let archivedSnapshot: AgentArchivedTranscriptSnapshot = if reusesPreviousArchive, let previousArchivedSnapshot {
+            previousArchivedSnapshot
+        } else {
+            AgentTranscriptProjectionBuilder.archivedSnapshot(from: fullProjection)
+        }
         let projection = isCompressedHistoryRevealed ? fullProjection : workingProjection
-        let projectionCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: baseProjection)
+        let projectionCounts: AgentTranscriptProjectionCounts = if reusesPreviousArchive, let previousArchivedSnapshot {
+            AgentTranscriptProjectionBuilder.projectionCounts(
+                workingBlocks: baseProjection.workingBlocks,
+                archivedPresentedRowCount: previousArchivedSnapshot.presentedRowCount
+            )
+        } else {
+            AgentTranscriptProjectionBuilder.projectionCounts(for: baseProjection)
+        }
         let canonicalVisibleRowCount = projectionCounts.canonicalVisibleRowCount
         #if DEBUG
             if AgentTranscriptDebugInstrumentation.isEnabled, let previousBaseProjection {
@@ -392,10 +501,31 @@ package enum AgentSessionTranscriptBuilder {
             }
         #endif
         var localInputSeedBuilder = AgentSessionLinkRetainedLocalInputIndex.SeedBuilder(trackedIDs: trackedLocalInputIDs)
-        let analytics = AgentTranscriptAnalyticsBuilder.build(
-            from: sanitizedTranscript, selectedAgent: selectedAgent,
-            visitRequest: { localInputSeedBuilder.append($0) }
-        )
+        let analytics: AgentTranscriptAnalyticsSnapshot
+        if sanitizeMetrics.reusedTurnCount == sanitizedTranscript.turns.count - 1,
+           let previousSanitizedTranscript,
+           let previousAnalyticsSnapshot,
+           let incrementalAnalytics = AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+               from: sanitizedTranscript,
+               previousTranscript: previousSanitizedTranscript,
+               previousSnapshot: previousAnalyticsSnapshot,
+               selectedAgent: selectedAgent
+           )
+        {
+            if !trackedLocalInputIDs.isEmpty {
+                for turn in sanitizedTranscript.turns {
+                    if let request = turn.request {
+                        localInputSeedBuilder.append(request)
+                    }
+                }
+            }
+            analytics = incrementalAnalytics
+        } else {
+            analytics = AgentTranscriptAnalyticsBuilder.build(
+                from: sanitizedTranscript, selectedAgent: selectedAgent,
+                visitRequest: { localInputSeedBuilder.append($0) }
+            )
+        }
         return AgentBuiltTranscriptPresentation(
             localInputSeed: localInputSeedBuilder.makeSeed(),
             transcript: sanitizedTranscript,
@@ -462,10 +592,6 @@ package enum AgentSessionTranscriptBuilder {
             count += 1
         }
         return count
-    }
-
-    private nonisolated static func visibleToolResultIDs(in projection: AgentTranscriptProjection) -> Set<UUID> {
-        AgentTranscriptProjectionBuilder.visibleToolResultRowIDs(in: projection)
     }
 
     private nonisolated static func degradeCollapsedTranscriptBlocksIfNeeded(

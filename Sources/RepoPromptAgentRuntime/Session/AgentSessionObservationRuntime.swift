@@ -300,14 +300,18 @@ package final class AgentSessionObservationRuntime {
             scheduleSignpost,
             EditFlowPerf.Dimensions(status: reason.rawValue, outcome: "scheduled")
         )
+        let isActivelyPresented = owner.persistence.presentation?.isActivelyPresenting(session) ?? true
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
-        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
+        session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session, isActivelyPresented] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
                     session.derivedTranscriptRefreshTask = nil
                 }
+            }
+            if !isActivelyPresented {
+                try? await Task.sleep(nanoseconds: 200_000_000)
             }
             guard !Task.isCancelled else { return }
             guard owner.sessions[session.tabID] === session, !owner.hasReleasedWriterClaims else { return }

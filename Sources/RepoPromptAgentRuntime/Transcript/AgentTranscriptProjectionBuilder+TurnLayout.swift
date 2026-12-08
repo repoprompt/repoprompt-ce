@@ -66,16 +66,20 @@ extension AgentTranscriptProjectionBuilder {
         var limits: [UUID: Int] = [:]
 
         for canonicalTurn in transcript.turns.reversed() {
+            if remainingBudget <= 0 {
+                break
+            }
             let turn = excludingQuiet ? AgentTranscriptIO.quietLocalProjectionTurn(canonicalTurn) : canonicalTurn
             guard turn.retentionTier == .full else {
-                limits[turn.id] = 0
                 continue
             }
             let visibleToolCeiling = normalizedFrozenDetailedToolTailLimit(for: turn, excludingQuiet: excludingQuiet)
                 ?? standaloneToolBlockCount(for: turn, excludingQuiet: excludingQuiet)
             let visibleToolCount = min(visibleToolCeiling, remainingBudget)
-            limits[turn.id] = visibleToolCount
-            remainingBudget = max(0, remainingBudget - visibleToolCount)
+            if visibleToolCount > 0 {
+                limits[turn.id] = visibleToolCount
+                remainingBudget -= visibleToolCount
+            }
         }
 
         return limits

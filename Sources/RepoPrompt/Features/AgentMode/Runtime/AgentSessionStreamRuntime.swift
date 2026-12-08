@@ -16,7 +16,7 @@ final class AgentSessionStreamRuntime {
     }
 
     weak var codexCoordinator: CodexAgentModeCoordinator?
-    var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
+    var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 55_000_000) }
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -753,10 +753,7 @@ final class AgentSessionStreamRuntime {
     @discardableResult
     func applyAssistantDelta(_ delta: String, session: AgentTabSession) -> Bool {
         if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session) {
-            session.mutateItem(at: streamingAssistantIndex) { item in
-                item.text += delta
-            }
-            return true
+            return session.appendAssistantText(delta, at: streamingAssistantIndex)
         }
 
         guard AgentDisplayableText.hasDisplayableBody(delta) else {

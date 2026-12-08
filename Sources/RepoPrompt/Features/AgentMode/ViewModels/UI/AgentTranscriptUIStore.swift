@@ -45,6 +45,21 @@ struct AgentTranscriptUISnapshot: Equatable {
     /// compared directly because they can change independently of the
     /// transcript presentation (follow state, live bash, runtime footers,
     /// archived blocks, etc.).
+    private static func renderBlocksEqual(
+        _ lhs: [AgentTranscriptRenderBlock],
+        _ rhs: [AgentTranscriptRenderBlock]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        if lhs.isEmpty { return true }
+        let sameStorage = lhs.withUnsafeBufferPointer { lhsBuffer in
+            rhs.withUnsafeBufferPointer { rhsBuffer in
+                lhsBuffer.baseAddress == rhsBuffer.baseAddress
+            }
+        }
+        if sameStorage { return true }
+        return lhs == rhs
+    }
+
     static func == (lhs: AgentTranscriptUISnapshot, rhs: AgentTranscriptUISnapshot) -> Bool {
         lhs.currentTabID == rhs.currentTabID
             && lhs.presentationRevision == rhs.presentationRevision
@@ -56,7 +71,7 @@ struct AgentTranscriptUISnapshot: Equatable {
             && lhs.fallbackFollowArmingState == rhs.fallbackFollowArmingState
             && lhs.activeBashLiveExecutionByItemID == rhs.activeBashLiveExecutionByItemID
             && lhs.runtimeFooterByItemID == rhs.runtimeFooterByItemID
-            && lhs.archivedBlocks == rhs.archivedBlocks
+            && renderBlocksEqual(lhs.archivedBlocks, rhs.archivedBlocks)
             && lhs.panePresentation == rhs.panePresentation
             && lhs.paneTarget == rhs.paneTarget
     }

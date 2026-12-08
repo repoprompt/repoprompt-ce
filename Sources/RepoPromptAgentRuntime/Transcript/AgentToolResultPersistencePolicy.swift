@@ -665,11 +665,22 @@ package enum AgentToolResultPersistencePolicy {
     ) -> AgentSanitizedTranscriptMetrics {
         let reusedTurnCount: Int = switch purpose {
         case .runtimePresentation:
-            validatedReusablePrefixTurnCount(
-                in: transcript,
-                previousSanitizedTranscript: previousSanitizedTranscript,
-                requestedPrefixTurnCount: trustedReusablePrefixTurnCount ?? reusablePrefixTurnCount
-            )
+            if let trustedReusablePrefixTurnCount,
+               trustedReusablePrefixTurnCount > 0,
+               let previousSanitizedTranscript,
+               transcript.turns.count >= trustedReusablePrefixTurnCount,
+               previousSanitizedTranscript.turns.count >= trustedReusablePrefixTurnCount,
+               transcript.turns[trustedReusablePrefixTurnCount - 1].id
+               == previousSanitizedTranscript.turns[trustedReusablePrefixTurnCount - 1].id
+            {
+                trustedReusablePrefixTurnCount
+            } else {
+                validatedReusablePrefixTurnCount(
+                    in: transcript,
+                    previousSanitizedTranscript: previousSanitizedTranscript,
+                    requestedPrefixTurnCount: reusablePrefixTurnCount
+                )
+            }
         case .persistentStorage:
             0
         }

@@ -1309,6 +1309,55 @@ package enum AgentTranscriptAnalyticsBuilder {
         }
     }
 
+    private static func turnCharacterEstimate(_ turn: AgentTranscriptTurn) -> Int {
+        var count = turn.request?.text.utf8.count ?? 0
+        for span in turn.responseSpans {
+            for activity in span.activities {
+                count += activity.text.utf8.count
+            }
+        }
+        return count
+    }
+
+    private static func hasToolActivity(_ turn: AgentTranscriptTurn) -> Bool {
+        for span in turn.responseSpans {
+            for activity in span.activities where activity.itemKind == .toolCall || activity.itemKind == .toolResult {
+                return true
+            }
+        }
+        return false
+    }
+
+    package static func buildUpdatingFinalTurn(
+        from transcript: AgentTranscript,
+        previousTranscript: AgentTranscript,
+        previousSnapshot: AgentTranscriptAnalyticsSnapshot,
+        selectedAgent: AgentProviderKind?
+    ) -> AgentTranscriptAnalyticsSnapshot? {
+        guard previousSnapshot.selectedAgent == selectedAgent,
+              transcript.turns.count == previousTranscript.turns.count,
+              let previousFinal = previousTranscript.turns.last,
+              let currentFinal = transcript.turns.last,
+              previousFinal.id == currentFinal.id,
+              !hasToolActivity(previousFinal),
+              !hasToolActivity(currentFinal)
+        else {
+            return nil
+        }
+        let previousTurnChars = turnCharacterEstimate(previousFinal)
+        let currentTurnChars = turnCharacterEstimate(currentFinal)
+        let previousEstimatedChars = (previousSnapshot.estimatedTranscriptTokens ?? 0) * 4
+        let updatedChars = max(0, previousEstimatedChars - previousTurnChars + currentTurnChars)
+        return AgentTranscriptAnalyticsSnapshot(
+            observedReadFiles: previousSnapshot.observedReadFiles,
+            latestWorkspaceContextItem: previousSnapshot.latestWorkspaceContextItem,
+            latestManageSelectionItem: previousSnapshot.latestManageSelectionItem,
+            latestContextBuilderItem: previousSnapshot.latestContextBuilderItem,
+            estimatedTranscriptTokens: updatedChars > 0 ? updatedChars / 4 : nil,
+            selectedAgent: selectedAgent
+        )
+    }
+
     package static func build(from transcript: AgentTranscript, selectedAgent: AgentProviderKind?, visitRequest: ((AgentTranscriptRequestAnchor) -> Void)? = nil) -> AgentTranscriptAnalyticsSnapshot {
         var observedReadFiles = Set<String>()
         var latestWorkspaceContextItem: AgentChatItem?
@@ -1317,45 +1366,48 @@ package enum AgentTranscriptAnalyticsBuilder {
         var totalCharacters = 0
 
         for turn in transcript.turns {
-            totalCharacters += turn.request?.text.count ?? 0
+            totalCharacters += turn.request?.text.utf8.count ?? 0
             if let request = turn.request {
                 visitRequest?(request)
             }
-        }
-
-        for activity in transcript.allActivities {
-            let row = activity.toItem()
-            totalCharacters += row.text.count
-            guard row.kind == .toolCall || row.kind == .toolResult,
-                  !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity),
-                  let normalizedToolName = AgentTranscriptToolVisibilityPolicy.normalizedVisibleToolName(row.toolName)?.lowercased()
-            else {
-                continue
-            }
-            if row.kind == .toolCall, normalizedToolName == "read_file",
-               let args = ToolJSON.decodeArgs(ToolArgsDTOs.ReadFileArgs.self, from: row.toolArgsJSON),
-               let path = args.path?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !path.isEmpty
-            {
-                observedReadFiles.insert(path)
-            }
-            guard row.kind == .toolResult else { continue }
-            switch normalizedToolName {
-            case "workspace_context":
-                latestWorkspaceContextItem = row
-            case "manage_selection":
-                latestManageSelectionItem = row
-            case "context_builder":
-                latestContextBuilderItem = row
-            case "read_file":
-                if let dto = ToolJSON.decodeResult(ReadFileDisplayPathReply.self, from: row.toolResultJSON),
-                   let path = dto.displayPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !path.isEmpty
-                {
-                    observedReadFiles.insert(path)
+            for span in turn.responseSpans {
+                for activity in span.activities {
+                    totalCharacters += activity.text.utf8.count
+                    guard activity.itemKind == .toolCall || activity.itemKind == .toolResult,
+                          !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity)
+                    else {
+                        continue
+                    }
+                    let row = activity.toItem()
+                    guard let normalizedToolName = AgentTranscriptToolVisibilityPolicy.normalizedVisibleToolName(row.toolName)?.lowercased() else {
+                        continue
+                    }
+                    if row.kind == .toolCall, normalizedToolName == "read_file",
+                       let args = ToolJSON.decodeArgs(ToolArgsDTOs.ReadFileArgs.self, from: row.toolArgsJSON),
+                       let path = args.path?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !path.isEmpty
+                    {
+                        observedReadFiles.insert(path)
+                    }
+                    guard row.kind == .toolResult else { continue }
+                    switch normalizedToolName {
+                    case "workspace_context":
+                        latestWorkspaceContextItem = row
+                    case "manage_selection":
+                        latestManageSelectionItem = row
+                    case "context_builder":
+                        latestContextBuilderItem = row
+                    case "read_file":
+                        if let dto = ToolJSON.decodeResult(ReadFileDisplayPathReply.self, from: row.toolResultJSON),
+                           let path = dto.displayPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !path.isEmpty
+                        {
+                            observedReadFiles.insert(path)
+                        }
+                    default:
+                        break
+                    }
                 }
-            default:
-                break
             }
         }
 

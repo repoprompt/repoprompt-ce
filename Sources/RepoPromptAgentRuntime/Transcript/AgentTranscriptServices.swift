@@ -70,13 +70,15 @@ package enum AgentTranscriptIO {
         policy: AgentTranscriptImportPolicy = .canonical,
         compact: Bool = true,
         protection: AgentTranscriptProjectionProtection = .none,
-        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:]
+        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
+        includeSummaries: Bool = true
     ) -> AgentTranscript {
         let transcript = importLegacyItems(
             filteredLegacyItems(items, policy: policy),
             terminalState: terminalState,
             nextSequenceIndex: nextSequenceIndex,
-            quietLocalBaselines: quietLocalBaselines
+            quietLocalBaselines: quietLocalBaselines,
+            includeSummaries: includeSummaries
         )
         return compact ? AgentTranscriptCompactor.compact(transcript, protection: protection) : transcript
     }
@@ -371,6 +373,26 @@ package enum AgentTranscriptIO {
         policy: AgentTranscriptImportPolicy = .canonical,
         protection: AgentTranscriptProjectionProtection = .none
     ) -> AgentTranscript {
+        rebuiltTranscriptPreservingCompactedPrefixWithStatus(
+            existingTranscript: existingTranscript,
+            workingItems: workingItems,
+            earliestChangedIndex: earliestChangedIndex,
+            terminalState: terminalState,
+            nextSequenceIndex: nextSequenceIndex,
+            policy: policy,
+            protection: protection
+        ).transcript
+    }
+
+    package static func rebuiltTranscriptPreservingCompactedPrefixWithStatus(
+        existingTranscript: AgentTranscript,
+        workingItems: [AgentChatItem],
+        earliestChangedIndex: Int? = nil,
+        terminalState: AgentSessionRunState? = nil,
+        nextSequenceIndex: Int? = nil,
+        policy: AgentTranscriptImportPolicy = .canonical,
+        protection: AgentTranscriptProjectionProtection = .none
+    ) -> (transcript: AgentTranscript, preservedFrozenPrefixTurnCount: Int) {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
             let existingWorkingItemCount = workingSourceItemCountWithoutProjection(from: existingTranscript)
@@ -417,11 +439,23 @@ package enum AgentTranscriptIO {
             mergedTranscript.compactionFrontier = existingTranscript.compactionFrontier
         }
         let requestedCompactionMode: AgentTranscriptCompactionMode = reusableFrozenPrefixTurnCount != nil ? .preserveDurableFrontier : .recomputeAll
-        let compacted = AgentTranscriptCompactor.compact(
+        let compactionOutcome = AgentTranscriptCompactor.compactWithOutcome(
             mergedTranscript,
             mode: requestedCompactionMode,
-            protection: protection
+            protection: protection,
+            validatedFrozenPrefixTurnCount: (reusableFrozenPrefixTurnCount ?? 0) > 0 ? reusableFrozenPrefixTurnCount : nil
         )
+        let compacted = compactionOutcome.transcript
+        let preservedFrozenPrefixTurnCount: Int = if let frozenCount = reusableFrozenPrefixTurnCount,
+                                                     frozenCount > 0,
+                                                     compacted.turns.count >= frozenCount,
+                                                     existingTranscript.turns.count >= frozenCount,
+                                                     compacted.turns[frozenCount - 1].id == existingTranscript.turns[frozenCount - 1].id
+        {
+            frozenCount
+        } else {
+            0
+        }
         #if DEBUG
             if AgentTranscriptDebugInstrumentation.isEnabled {
                 let worsening = retentionTierWorseningCounts(from: existingTranscript, to: compacted)
@@ -440,11 +474,16 @@ package enum AgentTranscriptIO {
                 ))
             }
         #endif
-        return compacted
+        return (compacted, preservedFrozenPrefixTurnCount)
     }
 
     package static func validatedReusableFrozenPrefixTurnCount(in transcript: AgentTranscript) -> Int? {
         AgentTranscriptDurableFrontierSupport.validatedFrozenPrefixTurnCountForIncrementalReuse(in: transcript)
+    }
+
+    package struct IncrementalFinalTurnUpdateResult {
+        package let transcript: AgentTranscript
+        package let preservedAllPrecedingTurns: Bool
     }
 
     package static func incrementallyUpdatedTranscriptForFinalTurn(
@@ -456,6 +495,26 @@ package enum AgentTranscriptIO {
         policy: AgentTranscriptImportPolicy = .canonical,
         protection: AgentTranscriptProjectionProtection = .none
     ) -> AgentTranscript? {
+        incrementallyUpdatedTranscriptForFinalTurnWithStatus(
+            existingTranscript: existingTranscript,
+            items: items,
+            earliestChangedIndex: earliestChangedIndex,
+            terminalState: terminalState,
+            nextSequenceIndex: nextSequenceIndex,
+            policy: policy,
+            protection: protection
+        )?.transcript
+    }
+
+    package static func incrementallyUpdatedTranscriptForFinalTurnWithStatus(
+        existingTranscript: AgentTranscript,
+        items: [AgentChatItem],
+        earliestChangedIndex: Int,
+        terminalState: AgentSessionRunState? = nil,
+        nextSequenceIndex: Int? = nil,
+        policy: AgentTranscriptImportPolicy = .canonical,
+        protection: AgentTranscriptProjectionProtection = .none
+    ) -> IncrementalFinalTurnUpdateResult? {
         guard !items.isEmpty,
               !existingTranscript.turns.isEmpty,
               let frozenPrefixTurnCount = AgentTranscriptDurableFrontierSupport.validatedFrozenPrefixTurnCountForIncrementalReuse(
@@ -474,7 +533,8 @@ package enum AgentTranscriptIO {
             policy: policy,
             compact: false,
             protection: protection,
-            quietLocalBaselines: existingTranscript.turns.last.map { quietLocalBaselines(in: .init(turns: [$0])) } ?? [:]
+            quietLocalBaselines: existingTranscript.turns.last.map { quietLocalBaselines(in: .init(turns: [$0])) } ?? [:],
+            includeSummaries: false
         )
         guard rebuiltSuffixTranscript.turns.count == 1,
               let rebuiltFinalTurn = rebuiltSuffixTranscript.turns.first,
@@ -486,10 +546,16 @@ package enum AgentTranscriptIO {
         var updatedTranscript = existingTranscript
         updatedTranscript.turns[updatedTranscript.turns.count - 1] = rebuiltFinalTurn
         updatedTranscript.nextSequenceIndex = nextSequenceIndex ?? updatedTranscript.nextSequenceIndex
-        return AgentTranscriptCompactor.compact(
+        let outcome = AgentTranscriptCompactor.compactWithOutcome(
             updatedTranscript,
             mode: frozenPrefixTurnCount > 0 ? .preserveDurableFrontier : .recomputeAll,
-            protection: protection
+            protection: protection,
+            alreadyTrimmedPrecedingTurns: true,
+            validatedFrozenPrefixTurnCount: frozenPrefixTurnCount > 0 ? frozenPrefixTurnCount : nil
+        )
+        return IncrementalFinalTurnUpdateResult(
+            transcript: outcome.transcript,
+            preservedAllPrecedingTurns: outcome.preservedAllPrecedingTurns
         )
     }
 
@@ -736,7 +802,8 @@ package enum AgentTranscriptIO {
         _ items: [AgentChatItem],
         terminalState: AgentSessionRunState? = nil,
         nextSequenceIndex: Int? = nil,
-        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:]
+        quietLocalBaselines: [UUID: AgentTranscriptQuietLocalTurn] = [:],
+        includeSummaries: Bool = true
     ) -> AgentTranscript {
         guard !items.isEmpty else {
             return AgentTranscript(version: 3, turns: [], nextSequenceIndex: nextSequenceIndex ?? 0)
@@ -783,7 +850,8 @@ package enum AgentTranscriptIO {
                 &turn,
                 priorTurns: turns,
                 terminalState: terminalState,
-                isCompleted: isCompleted
+                isCompleted: isCompleted,
+                includeSummaries: includeSummaries
             )
             if turn.request != nil || !turn.responseSpans.isEmpty {
                 turns.append(turn)
