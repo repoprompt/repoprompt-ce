@@ -64,71 +64,71 @@ extension AgentModeViewModel {
         runtime.perfRecorder = perfRecorder
     }
 
-    /// Legacy test-only fallback for fixtures constructed without `MCPDomainRuntime` / canonical
-    /// workspace host preparation. Production windows always use `installBootstrapPlaceholderLinkExecution()`
-    /// until workspace activation installs the canonical independent `AgentSessionRuntimeHost`.
-    func installLegacyLinkExecution() {
-        _ = persistenceRuntime
-        _ = attachmentRuntime
-        _ = mcpRuntime
-        _ = draftRuntime
-        let runtime = runtimeSessionStore.makeLinkExecution(routeID: windowID, commands: .init(
-            isAvailable: { [weak self] in self != nil },
-            modelAvailability: { [weak apiSettings = promptManager?.apiSettingsViewModel] in apiSettings?.agentAvailability },
-            workspaceID: { [weak self] session in
-                guard let self, sessions[session.tabID] === session else { return nil }
-                return workspaceManager?.activeWorkspaceID
-            },
-            input: providerInputRuntime,
-            workspacePaths: { [weak self] in self?.runtimeInputWorkspacePaths() ?? [] },
-            inputWorkspace: { [weak self] session, _ in self?.runtimeInputWorkspaceSource(session: session) },
-            initialThreadInput: { [weak self] session, _ in
-                guard let self else { return nil }
-                return captureInitialThreadInput(tabID: session.tabID, workspace: runtimeInputWorkspaceSource(session: session))
-            },
-            modelDisplayName: { [weak self] session in
-                self?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent) ?? session.selectedModelRaw
-            },
-            start: { [weak self] command, text, attachments, options, outcome, preparation in
-                let session = command.writer.session
-                guard let self, command.writer.scope === runtimeSessionStore,
-                      command.isCurrent, sessions[session.tabID] === session else { return nil }
-                return await startAgentRun(
-                    tabID: session.tabID,
-                    initialMessage: text,
-                    attachments: attachments,
-                    directStartOptions: options,
-                    startOutcome: outcome,
-                    providerSwitchPreparation: preparation
-                )
-            },
-            managedInputEnvironment: { [weak self] _ in self?.runtimeInputEnvironmentSource() }
-        ), diagnostics: catalogDiagnosticsSink)
-        runtime.codexCoordinator = codexCoordinator
-        runtime.activeMCPToolProbe = { [tools = runtimeHost.route.toolExecutionRuntime] runID in
-            tools.hasActiveToolExecutions(runID: runID)
-        }
-        runtimeSessionStore.worktrees.terminalContinuationLauncher = { [weak self] command, message, options, outcome in
-            guard let self, command.isCurrent, command.writer.scope === runtimeSessionStore else {
-                outcome.recordStartFailure(message: "The legacy execution host is unavailable.")
-                return
+    #if DEBUG
+        /// Legacy test-only fallback for fixtures constructed without `MCPDomainRuntime` / canonical
+        /// workspace host preparation. Production windows always use `installBootstrapPlaceholderLinkExecution()`
+        /// until workspace activation installs the canonical independent `AgentSessionRuntimeHost`.
+        func installLegacyLinkExecution() {
+            _ = persistenceRuntime
+            _ = attachmentRuntime
+            _ = mcpRuntime
+            _ = draftRuntime
+            let runtime = runtimeSessionStore.makeLinkExecution(routeID: windowID, commands: .init(
+                isAvailable: { [weak self] in self != nil },
+                modelAvailability: { [weak apiSettings = promptManager?.apiSettingsViewModel] in apiSettings?.agentAvailability },
+                workspaceID: { [weak self] session in
+                    guard let self, sessions[session.tabID] === session else { return nil }
+                    return workspaceManager?.activeWorkspaceID
+                },
+                input: providerInputRuntime,
+                workspacePaths: { [weak self] in self?.runtimeInputWorkspacePaths() ?? [] },
+                inputWorkspace: { [weak self] session, _ in self?.runtimeInputWorkspaceSource(session: session) },
+                initialThreadInput: { [weak self] session, _ in
+                    guard let self else { return nil }
+                    return captureInitialThreadInput(tabID: session.tabID, workspace: runtimeInputWorkspaceSource(session: session))
+                },
+                modelDisplayName: { [weak self] session in
+                    self?.inputBarModelDisplayName(rawModel: session.selectedModelRaw, agentKind: session.selectedAgent) ?? session.selectedModelRaw
+                },
+                start: { [weak self] command, text, attachments, options, outcome, preparation in
+                    let session = command.writer.session
+                    guard let self, command.writer.scope === runtimeSessionStore,
+                          command.isCurrent, sessions[session.tabID] === session else { return nil }
+                    return await startAgentRun(
+                        tabID: session.tabID,
+                        initialMessage: text,
+                        attachments: attachments,
+                        directStartOptions: options,
+                        startOutcome: outcome,
+                        providerSwitchPreparation: preparation
+                    )
+                },
+                managedInputEnvironment: { [weak self] _ in self?.runtimeInputEnvironmentSource() }
+            ), diagnostics: catalogDiagnosticsSink)
+            runtime.codexCoordinator = codexCoordinator
+            runtime.activeMCPToolProbe = { [tools = runtimeHost.route.toolExecutionRuntime] runID in
+                tools.hasActiveToolExecutions(runID: runID)
             }
-            let session = command.writer.session
-            #if DEBUG
+            runtimeSessionStore.worktrees.terminalContinuationLauncher = { [weak self] command, message, options, outcome in
+                guard let self, command.isCurrent, command.writer.scope === runtimeSessionStore else {
+                    outcome.recordStartFailure(message: "The legacy execution host is unavailable.")
+                    return
+                }
+                let session = command.writer.session
                 if let starter = test_selfWorktreeRelocationContinuationStarter {
                     await starter(session, message)
                     outcome.recordAccepted()
                     return
                 }
-            #endif
-            _ = await startAgentRun(
-                tabID: session.tabID, initialMessage: message,
-                directStartOptions: options,
-                startOutcome: outcome
-            )
+                _ = await startAgentRun(
+                    tabID: session.tabID, initialMessage: message,
+                    directStartOptions: options,
+                    startOutcome: outcome
+                )
+            }
+            runtime.perfRecorder = perfRecorder
         }
-        runtime.perfRecorder = perfRecorder
-    }
+    #endif
 
     var interactionRuntime: AgentSessionInteractionRuntime {
         let runtime = runtimeSessionStore.interactions(routeID: runtimeHost.routeID, approvalStore: applyEditsApprovalStore)

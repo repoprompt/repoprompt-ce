@@ -55,29 +55,34 @@ extension AgentModeViewModel {
                 options: directStartOptions, outcome: startOutcome, providerSwitchPreparation: providerSwitchPreparation
             )
         }
-        guard canonicalWorkspaceHostPreparation == nil else {
+        #if DEBUG
+            guard canonicalWorkspaceHostPreparation == nil else {
+                startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
+                return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
+            }
+            let session: TabSession
+            if directStartOptions.periodicWakeID != nil {
+                guard let existing = sessions[tabID] else { return nil }
+                session = existing
+            } else {
+                session = self.session(for: tabID)
+            }
+            if let sessionID = session.activeAgentSessionID,
+               AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
+               || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
+            { return nil }
+            return await runtimeSessionStore.startup.start(
+                session: session, initialMessage: initialMessage, attachments: attachments,
+                taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
+                appliedWorkflow: appliedWorkflow, autoEffortSelection: autoEffortSelection,
+                directStartOptions: directStartOptions, startOutcome: startOutcome,
+                providerSwitchPreparation: providerSwitchPreparation,
+                claudeCoordinator: claudeCoordinator, links: linkExecutionRuntime, environment: makeRunStartEnvironment()
+            )
+        #else
             startOutcome?.recordStartFailure(message: Self.staleComposerSubmitTargetMessage)
             return .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
-        }
-        let session: TabSession
-        if directStartOptions.periodicWakeID != nil {
-            guard let existing = sessions[tabID] else { return nil }
-            session = existing
-        } else {
-            session = self.session(for: tabID)
-        }
-        if let sessionID = session.activeAgentSessionID,
-           AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
-           || AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
-        { return nil }
-        return await runtimeSessionStore.startup.start(
-            session: session, initialMessage: initialMessage, attachments: attachments,
-            taggedFileAttachments: taggedFileAttachments, codexFallbackContext: codexFallbackContext,
-            appliedWorkflow: appliedWorkflow, autoEffortSelection: autoEffortSelection,
-            directStartOptions: directStartOptions, startOutcome: startOutcome,
-            providerSwitchPreparation: providerSwitchPreparation,
-            claudeCoordinator: claudeCoordinator, links: linkExecutionRuntime, environment: makeRunStartEnvironment()
-        )
+        #endif
     }
 
     /// A runtime start supplies the exact bound session. Sidebar selection is not lookup authority.

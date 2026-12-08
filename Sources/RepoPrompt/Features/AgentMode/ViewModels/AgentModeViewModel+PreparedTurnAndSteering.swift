@@ -988,7 +988,9 @@ extension AgentModeViewModel {
                 )
             }
         } else if case let .steer(steering) = route {
-            if canonicalWorkspaceHostPreparation == nil, runtimeHost.workspaceActivation == nil { _ = runService }
+            #if DEBUG
+                if canonicalWorkspaceHostPreparation == nil, runtimeHost.workspaceActivation == nil { _ = runService }
+            #endif
             let accepted = linkExecutionRuntime.submitActiveProviderSteering(
                 steering,
                 session: session,

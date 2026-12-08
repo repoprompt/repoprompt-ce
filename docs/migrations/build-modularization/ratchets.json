@@ -1,5 +1,5 @@
 {
-  "description": "Track A4 baselines for the oversight extraction. App Swift sources total 491,915 lines, and the shared Swift import scanner measures 338 App-importing test files.",
+  "description": "Build modularization baselines after Track A (A1-A5). Measure the reconciled Agent Runtime extraction and test relocations, preserving the App-owned session runtime store and historical tracked baselines for shared accessor, UserDefaults, and sleep usage.",
   "ratcheted": [
     "app_files_over_5000_lines",
     "app_files_over_2000_lines",
@@ -22,16 +22,16 @@
     "app_files_over_2000_lines": 0,
     "app_files_over_5000_lines": 0,
     "app_largest_cycle_components": 51,
-    "app_share_permille": 542,
+    "app_share_permille": 527,
     "app_shared_accessor_uses": 1218,
     "app_static_shared_declarations": 71,
     "app_target_swift_files": 1126,
-    "app_target_swift_lines": 491915,
+    "app_target_swift_lines": 492537,
     "app_userdefaults_standard_uses": 234,
-    "app_wrong_way_file_edges": 629,
-    "first_party_swift_lines": 747202,
+    "app_wrong_way_file_edges": 628,
+    "first_party_swift_lines": 933937,
     "tests_app_target_swift_files": 351,
-    "tests_app_target_swift_lines": 330865,
+    "tests_app_target_swift_lines": 331759,
     "tests_sleep_calls": 59,
     "tests_testable_import_app_files": 338
   }

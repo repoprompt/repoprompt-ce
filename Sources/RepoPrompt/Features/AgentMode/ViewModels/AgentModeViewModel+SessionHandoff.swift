@@ -212,6 +212,7 @@ extension AgentModeViewModel {
         guard let sourceWorkspaceID = workspaceManager.activeWorkspaceID else {
             throw AgentSessionError.noActiveWorkspace
         }
+        let sourceHost = runtimeHost
         let sourceBindingToken = sourceSession.currentRestorationBindingToken
         let sourceTabName = workspaceManager.composeTabName(with: sourceTabID) ?? "Session"
         let sourceAgent = sourceSession.selectedAgent
@@ -265,13 +266,15 @@ extension AgentModeViewModel {
 
         // Capture the destination through the actual creation owner, before a visible tab can
         // suspend in Oracle cloning or activation. Never claim its later occupant by tab UUID.
-        guard workspaceManager.activeWorkspaceID == sourceWorkspaceID,
+        guard runtimeHost === sourceHost,
+              workspaceManager.activeWorkspaceID == sourceWorkspaceID,
               sessions[sourceTabID] === sourceSession,
               sourceSession.currentRestorationBindingToken == sourceBindingToken,
               sourceSession.operationAdmissionFailureMessage == nil
         else {
             throw PersistentBindingMutationError.staleTransition
         }
+        let requiresCarrier = sourceHost.workspaceActivation != nil && workspaceManager.activeWorkspace?.isEphemeral == false
         let destinationClaim = AgentSessionCreationClaim(workspaceID: sourceWorkspaceID)
         var destinationCreation: FreshSessionCreation?
         guard isStillAuthorized?() ?? true else { throw SessionAdminHostError.authorityEnded }
@@ -279,6 +282,7 @@ extension AgentModeViewModel {
             sourceTabID: sourceTabID,
             named: "\(sourceTabName) (handoff)",
             freshAgentSessionID: destinationClaim.sessionID,
+            schedulesWorkspaceSave: !requiresCarrier,
             isMutationContextCurrent: isStillAuthorized,
             onCreated: { [self] tab in
                 destinationCreation = captureFreshSessionCreation(tab: tab, claim: destinationClaim)
@@ -295,6 +299,7 @@ extension AgentModeViewModel {
         // or create a replacement as compensation.
         let destTabID = destTab.id
         guard let destinationCreation,
+              runtimeHost === sourceHost,
               freshSessionCreationIsCurrent(destinationCreation)
         else {
             throw SessionAdminPartialForkError(
@@ -316,8 +321,38 @@ extension AgentModeViewModel {
         func destinationIsCurrent() -> Bool {
             // Storage placement can change without rebinding the tab. Copied paths must still
             // belong to the destination's current root at every later preparation boundary.
-            freshSessionCreationIsCurrent(destinationCreation)
+            runtimeHost === sourceHost && freshSessionCreationIsCurrent(destinationCreation)
                 && (localAttachments.isEmpty || sessionAttachmentsRootURL() == handoffAttachmentStore?.rootURL)
+        }
+        if requiresCarrier {
+            guard let command = try? sourceHost.scope.admit(
+                session: destSession, expectedWorkspaceID: sourceWorkspaceID, requirement: .creation(destinationCreation)
+            ) else {
+                throw SessionAdminPartialForkError(
+                    sessionID: destinationClaim.sessionID, code: "target_changed",
+                    detail: "The fork was created, but its destination changed before the workspace save."
+                )
+            }
+            // Canonical payload writes derive the title from the workspace carrier.
+            let saved = await workspaceManager.persistAgentCarrier(expectedChildBindingToken.bindingIdentity)
+            guard command.isCurrent, destinationIsCurrent() else {
+                throw SessionAdminPartialForkError(
+                    sessionID: destinationClaim.sessionID, code: "target_changed",
+                    detail: "The fork was created, but its destination changed during the workspace save."
+                )
+            }
+            guard !Task.isCancelled else {
+                throw SessionAdminPartialForkError(
+                    sessionID: destinationClaim.sessionID, code: "cancelled",
+                    detail: "The fork was created, but preparation was cancelled during the workspace save."
+                )
+            }
+            guard saved else {
+                throw SessionAdminPartialForkError(
+                    sessionID: destinationClaim.sessionID, code: "persist_failed",
+                    detail: "The fork tab was created, but its workspace save could not be confirmed. It remains unavailable."
+                )
+            }
         }
         #if DEBUG
             await test_afterHandoffDestinationCreation?(destSession)
