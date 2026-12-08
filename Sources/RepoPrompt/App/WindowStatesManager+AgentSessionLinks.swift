@@ -1439,9 +1439,16 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
     }
 
     /// Workspace switch on one window. Only links bound to the window's previous workspace are
-    /// revoked; links held by other windows on that workspace survive.
+    /// revoked; links held by other windows on that workspace survive. Non-deletion switches park
+    /// exact saved ownership before revocation so returning to that workspace can restore them.
     func invalidateAgentSessionLinks(forWindowID windowID: Int, leavingWorkspaceID workspaceID: UUID) {
         guard !isTerminating else { return }
+        if !workspaceActivityCoordinator.isDeleting(workspaceID: workspaceID) {
+            AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                windowID: windowID,
+                workspaceID: workspaceID
+            )
+        }
         Task { @MainActor in
             await AgentSessionLinkRuntimeBridge.shared.invalidateWorkspace(
                 workspaceID,

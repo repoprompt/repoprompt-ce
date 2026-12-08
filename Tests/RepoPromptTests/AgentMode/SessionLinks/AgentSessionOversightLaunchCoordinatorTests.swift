@@ -633,6 +633,219 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         }
     }
 
+    // MARK: - Non-deletion workspace switch pause & restore (#1816)
+
+    func testCapturedWorkspaceSwitchPausesAndRestoresOneFreshManagedGrant() async throws {
+        let switchedSides: [Set<Int>] = [[1], [2], [1, 2]]
+        for windows in switchedSides {
+            let (fixture, observer, target) = try await makeRestoredFixture()
+            let originalReference = await liveReference(fixture)
+            let oldReference = try XCTUnwrap(originalReference)
+            let originalToken = await fixture.store.token(for: pair)
+            let switchingEndpoints = [observer, target].filter { windows.contains($0.windowID) }
+            for endpoint in switchingEndpoints {
+                fixture.bridge.noteOversightWorkspaceSwitching(
+                    windowID: endpoint.windowID,
+                    workspaceID: endpoint.workspaceID
+                )
+            }
+            replaceTopology(fixture, with: [observer, target].filter { !windows.contains($0.windowID) })
+            for endpoint in switchingEndpoints {
+                await fixture.bridge.invalidateWorkspace(
+                    endpoint.workspaceID,
+                    windowID: endpoint.windowID,
+                    reason: .workspaceSwitched
+                )
+            }
+            await fixture.bridge.test_settleLaunchReconciliation()
+
+            let parkedToken = await fixture.store.token(for: pair)
+            let retiredGrant = await fixture.authority.activeGrant(for: oldReference)
+            XCTAssertEqual(parkedToken, originalToken, "Non-deletion workspace switch must preserve durable intent")
+            XCTAssertNil(retiredGrant, "Live grant bound to the switched workspace must be paused/retired")
+            XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.lifecycleRevoked))
+
+            let returnedObserver = windows.contains(1)
+                ? makeReadyCandidate(windowID: 1, sessionID: observerSessionID, workspaceID: observer.workspaceID)
+                : observer
+            let returnedTarget = windows.contains(2)
+                ? makeReadyCandidate(windowID: 2, sessionID: targetSessionID, workspaceID: target.workspaceID)
+                : target
+            replaceTopology(fixture, with: [returnedObserver, returnedTarget])
+            fixture.bridge.noteTopologyMayHaveChanged()
+            await fixture.bridge.test_settleLaunchReconciliation()
+
+            let replacement = await liveReference(fixture)
+            XCTAssertNotNil(replacement, "Switching back must restore a live managed grant")
+            XCTAssertNotEqual(replacement, oldReference)
+            let inventory = await fixture.authority.links(forObserverEndpoint: returnedObserver.domainEndpoint)
+            XCTAssertEqual(inventory.items.map(\.targetSessionID), [targetSessionID])
+            XCTAssertEqual(inventory.items.first?.capabilities, DomainAgentSessionLinkCapability.managed)
+            XCTAssertEqual(fixture.host.providerTaskRequests, 0)
+        }
+    }
+
+    func testWorkspaceSwitchScopingLeavesUnrelatedWindowOnSameWorkspaceLive() async throws {
+        let sharedWorkspaceID = UUID()
+        let secondObserverID = UUID()
+        let secondTargetID = UUID()
+        let secondPair = AgentSessionOversightIntent(
+            observerSessionID: secondObserverID,
+            targetSessionID: secondTargetID
+        )
+        let document = AgentSessionOversightIntentDocument(links: [pair, secondPair])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(document).write(
+            to: directory.appendingPathComponent(AgentSessionOversightIntentStore.filename),
+            options: .atomic
+        )
+
+        let fixture = makeFixture()
+        let observer1 = makeReadyCandidate(windowID: 1, sessionID: observerSessionID, workspaceID: sharedWorkspaceID)
+        let target1 = makeReadyCandidate(windowID: 2, sessionID: targetSessionID)
+        let observer2 = makeReadyCandidate(windowID: 3, sessionID: secondObserverID, workspaceID: sharedWorkspaceID)
+        let target2 = makeReadyCandidate(windowID: 4, sessionID: secondTargetID)
+        replaceTopology(fixture, with: [observer1, target1, observer2, target2])
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        let maybeRef1 = await liveReference(fixture)
+        let ref1 = try XCTUnwrap(maybeRef1)
+        let inv2Before = await fixture.authority.links(forObserverEndpoint: observer2.domainEndpoint)
+        XCTAssertEqual(inv2Before.items.map(\.targetSessionID), [secondTargetID])
+
+        // Window 1 switches away from sharedWorkspaceID while Window 3 stays on it.
+        fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: sharedWorkspaceID)
+        replaceTopology(fixture, with: [target1, observer2, target2])
+        await fixture.bridge.invalidateWorkspace(sharedWorkspaceID, windowID: 1, reason: .workspaceSwitched)
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        let grant1AfterSwitch = await fixture.authority.activeGrant(for: ref1)
+        let token1AfterSwitch = await fixture.store.token(for: pair)
+        XCTAssertNil(grant1AfterSwitch)
+        XCTAssertNotNil(token1AfterSwitch)
+
+        let inv2AfterSwitch = await fixture.authority.links(forObserverEndpoint: observer2.domainEndpoint)
+        XCTAssertEqual(inv2AfterSwitch.items.map(\.targetSessionID), [secondTargetID])
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: secondPair), .active)
+    }
+
+    func testUnhydratedWaitingEntryPausesAcrossWorkspaceSwitchWithoutBindingDriftAndRestoresOnReturn() async throws {
+        try seedSavedPair()
+        let ws1 = UUID()
+        let ws2 = UUID()
+        let fixture = makeFixture()
+        let observerDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 1, workspaceID: ws1, tabID: UUID(), sessionID: observerSessionID
+        )
+        let targetDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 2, workspaceID: ws2, tabID: UUID(), sessionID: targetSessionID
+        )
+        // Both endpoints are initially described-only (unhydrated).
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.host.candidates = []
+
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+
+        // Window 1 switches ws1 -> ws3 before hydration completes.
+        fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: ws1)
+        fixture.host.descriptors = [targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        XCTAssertEqual(
+            fixture.bridge.test_launchEntryState(for: pair),
+            .waiting,
+            "Non-deletion workspace switch must pause an unhydrated waiting entry instead of retiring as bindingDrift"
+        )
+        XCTAssertTrue(
+            fixture.bridge.currentPersistencePresentation.warnings.isEmpty,
+            "Workspace switch pause must not emit a terminal restoration warning"
+        )
+
+        // Returning to ws1 restores both endpoints and establishes the link.
+        let observerReady = makeReadyCandidate(windowID: 1, sessionID: observerSessionID, workspaceID: ws1)
+        let targetReady = makeReadyCandidate(windowID: 2, sessionID: targetSessionID, workspaceID: ws2)
+        replaceTopology(fixture, with: [observerReady, targetReady])
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        let restored = await isRestored(fixture)
+        XCTAssertTrue(restored)
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .active)
+    }
+
+    func testReturningFromWorkspaceSwitchClearsPauseSoSubsequentTabCloseStillDetectsBindingDrift() async throws {
+        try seedSavedPair()
+        let ws1 = UUID()
+        let ws2 = UUID()
+        let fixture = makeFixture()
+        let observerDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 1, workspaceID: ws1, tabID: UUID(), sessionID: observerSessionID
+        )
+        let targetDescriptor = AgentSessionLinkComposeTabDescriptor(
+            windowID: 2, workspaceID: ws2, tabID: UUID(), sessionID: targetSessionID
+        )
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.host.candidates = []
+        await fixture.bridge.bootstrapIntentStore(fixture.store)
+        await fixture.bridge.test_settleLaunchReconciliation()
+
+        // Switch away and return (still unhydrated).
+        fixture.bridge.noteOversightWorkspaceSwitching(windowID: 1, workspaceID: ws1)
+        fixture.host.descriptors = [targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+
+        fixture.host.descriptors = [observerDescriptor, targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .waiting)
+
+        // Closing the observer tab (without a workspace switch) must still retire as bindingDrift.
+        fixture.host.descriptors = [targetDescriptor]
+        fixture.bridge.noteTopologyMayHaveChanged()
+        await fixture.bridge.test_settleLaunchReconciliation()
+        XCTAssertEqual(fixture.bridge.test_launchEntryState(for: pair), .terminal(.bindingDrift))
+    }
+
+    func testWorkspaceDeletionDoesNotParkOversightLinksAndRemovesIntent() async throws {
+        let coordinator = WorkspaceActivityCoordinator()
+        let (fixture, observer, target) = try await makeRestoredFixture()
+        let maybeOldReference = await liveReference(fixture)
+        let oldReference = try XCTUnwrap(maybeOldReference)
+
+        XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+        let deletionClaim = coordinator.claimDeletion(workspaceIDs: [observer.workspaceID])
+        XCTAssertTrue(coordinator.isDeleting(workspaceID: observer.workspaceID))
+
+        // Deletion skips `noteOversightWorkspaceSwitching` and revokes directly.
+        if !coordinator.isDeleting(workspaceID: observer.workspaceID) {
+            fixture.bridge.noteOversightWorkspaceSwitching(
+                windowID: observer.windowID,
+                workspaceID: observer.workspaceID
+            )
+        }
+        replaceTopology(fixture, with: [target])
+        await fixture.bridge.invalidateWorkspace(
+            observer.workspaceID,
+            windowID: observer.windowID,
+            reason: .workspaceSwitched
+        )
+        await fixture.bridge.test_settleLaunchReconciliation()
+        coordinator.releaseDeletion(deletionClaim.lease)
+        XCTAssertFalse(coordinator.isDeleting(workspaceID: observer.workspaceID))
+
+        let retiredGrant = await fixture.authority.activeGrant(for: oldReference)
+        let remainingToken = await fixture.store.token(for: pair)
+        XCTAssertNil(retiredGrant)
+        XCTAssertNil(remainingToken, "Workspace deletion must remove durable oversight intent instead of parking it")
+    }
+
     // MARK: - Barriers
 
     func testCreatorLaneRestoresAsOrdinaryManagedLinkWithoutStartingAProviderTask() async throws {

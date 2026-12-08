@@ -438,11 +438,23 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func noteOversightWindowClosing(windowID: Int) {
+        parkOversightLinks(matching: { $0.windowID == windowID })
+    }
+
+    func noteOversightWorkspaceSwitching(windowID: Int, workspaceID: UUID) {
+        guard !isFrozenForTermination else { return }
+        parkOversightLinks(matching: { $0.windowID == windowID && $0.workspaceID == workspaceID })
+        launchCoordinator?.noteWorkspaceSwitch(windowID: windowID, leavingWorkspaceID: workspaceID)
+    }
+
+    private func parkOversightLinks(
+        matching endpointPredicate: (DomainAgentSessionLinkEndpointIdentity) -> Bool
+    ) {
         guard !isFrozenForTermination else { return }
         for (reference, bookkeeping) in bookkeepingByReference {
-            let closing = [bookkeeping.observerEndpoint, bookkeeping.targetEndpoint]
-                .filter { $0.windowID == windowID }
-            guard !closing.isEmpty, let token = bookkeeping.token,
+            let matching = [bookkeeping.observerEndpoint, bookkeeping.targetEndpoint]
+                .filter(endpointPredicate)
+            guard !matching.isEmpty, let token = bookkeeping.token,
                   let generation = bookkeeping.assertionGeneration
             else { continue }
             launchCoordinatorIfNeeded().noteWindowClose(

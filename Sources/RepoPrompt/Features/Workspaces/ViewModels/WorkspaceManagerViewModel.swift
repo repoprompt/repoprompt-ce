@@ -126,6 +126,17 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaceSearchReadinessFence.publish(nil)
             refreshSelectionMirrorContextRevision()
             synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "workspace_selection")
+            if let previousWorkspaceID = oldValue,
+               activeWorkspaceID != nil,
+               promptViewModel.windowID > 0,
+               !isPreparingForWindowClose,
+               !workspaceActivityCoordinator.isDeleting(workspaceID: previousWorkspaceID)
+            {
+                AgentSessionLinkRuntimeBridge.shared.noteOversightWorkspaceSwitching(
+                    windowID: promptViewModel.windowID,
+                    workspaceID: previousWorkspaceID
+                )
+            }
             refreshAgentCreatorNameSource()
         }
     }

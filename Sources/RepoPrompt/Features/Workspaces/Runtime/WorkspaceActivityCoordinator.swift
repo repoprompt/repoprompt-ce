@@ -81,6 +81,10 @@ final class WorkspaceActivityCoordinator {
         fencedComposeTabIDs(workspaceID: workspaceID).contains(tabID)
     }
 
+    func isDeleting(workspaceID: UUID) -> Bool {
+        deletionLeaseIDByWorkspaceID[workspaceID] != nil
+    }
+
     func beginActivation(workspaceID: UUID) -> ActivationLease? {
         guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
               laneRetirementClaims[workspaceID] == nil

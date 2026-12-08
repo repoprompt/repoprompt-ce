@@ -124,6 +124,11 @@ package final class AgentSessionOversightLaunchCoordinator {
         case terminal(AgentSessionOversightLaunchTerminalReason)
     }
 
+    private struct ObservedPlacement: Hashable {
+        let windowID: Int
+        let workspaceID: UUID
+    }
+
     private struct Entry {
         let pair: AgentSessionOversightIntent
         var token: AgentSessionOversightIntentToken?
@@ -146,6 +151,10 @@ package final class AgentSessionOversightLaunchCoordinator {
         /// what lets an ordinary close of a waiting pair end its attempt for this launch, retaining
         /// saved intent for a later launch instead of letting it reactivate in this one.
         var observedSessions: Set<UUID> = []
+        /// Last-observed `(windowID, workspaceID)` placements per waiting endpoint session ID.
+        var observedPlacementsBySessionID: [UUID: Set<ObservedPlacement>] = [:]
+        /// Waiting endpoints hidden by a non-deletion workspace switch; cleared when observed again.
+        var workspaceSwitchPausedSessions: Set<UUID> = []
         /// The exact incarnations and grant generation this entry was activated against.
         ///
         /// Without them an active entry could never be re-audited: a late duplicate, a target that
@@ -373,6 +382,28 @@ package final class AgentSessionOversightLaunchCoordinator {
         entries[pair] = entry
         if !launchPairOrder.contains(pair) { launchPairOrder.append(pair) }
         markDirty()
+    }
+
+    /// Marks waiting launch entries whose observed endpoint lived on `(windowID, leavingWorkspaceID)`
+    /// as workspace-switch-paused so switching away from an unhydrated workspace does not retire the
+    /// entry as `.bindingDrift` before the user switches back.
+    package func noteWorkspaceSwitch(windowID: Int, leavingWorkspaceID workspaceID: UUID) {
+        guard !isFrozen else { return }
+        let placement = ObservedPlacement(windowID: windowID, workspaceID: workspaceID)
+        for pair in launchPairOrder {
+            guard var entry = entries[pair], entry.state == .waiting else { continue }
+            var changed = false
+            for sessionID in [pair.observerSessionID, pair.targetSessionID]
+                where entry.observedPlacementsBySessionID[sessionID]?.contains(placement) == true
+            {
+                if entry.workspaceSwitchPausedSessions.insert(sessionID).inserted {
+                    changed = true
+                }
+            }
+            if changed {
+                entries[pair] = entry
+            }
+        }
     }
 
     package func permitsCloseRetirement(
@@ -687,12 +718,19 @@ package final class AgentSessionOversightLaunchCoordinator {
         let descriptors = host.agentSessionLinkComposeTabDescriptors()
         let candidates = host.agentSessionLinkCandidates()
         var descriptorCounts: [UUID: Int] = [:]
+        var placementsBySession: [UUID: Set<ObservedPlacement>] = [:]
         for descriptor in descriptors {
             descriptorCounts[descriptor.sessionID, default: 0] += 1
+            placementsBySession[descriptor.sessionID, default: []].insert(
+                ObservedPlacement(windowID: descriptor.windowID, workspaceID: descriptor.workspaceID)
+            )
         }
         var candidatesBySession: [UUID: [AgentSessionLinkEndpointCandidate]] = [:]
         for candidate in candidates {
             candidatesBySession[candidate.sessionID, default: []].append(candidate)
+            placementsBySession[candidate.sessionID, default: []].insert(
+                ObservedPlacement(windowID: candidate.windowID, workspaceID: candidate.workspaceID)
+            )
         }
 
         for pair in launchPairOrder {
@@ -731,7 +769,8 @@ package final class AgentSessionOversightLaunchCoordinator {
                 let disposition = classify(
                     pair: pair,
                     descriptorCounts: descriptorCounts,
-                    candidatesBySession: candidatesBySession
+                    candidatesBySession: candidatesBySession,
+                    placementsBySession: placementsBySession
                 )
                 if case .wait = disposition {
                     logUnresolvedPairIfNeeded(pair)
@@ -838,7 +877,8 @@ package final class AgentSessionOversightLaunchCoordinator {
     private func classify(
         pair: AgentSessionOversightIntent,
         descriptorCounts: [UUID: Int],
-        candidatesBySession: [UUID: [AgentSessionLinkEndpointCandidate]]
+        candidatesBySession: [UUID: [AgentSessionLinkEndpointCandidate]],
+        placementsBySession: [UUID: Set<ObservedPlacement>]
     ) -> Disposition {
         // Record presence for both endpoints before any early wait (including a duplicate on the
         // first endpoint). Closing every observed copy must still end the launch entry rather than
@@ -846,7 +886,11 @@ package final class AgentSessionOversightLaunchCoordinator {
         for sessionID in [pair.observerSessionID, pair.targetSessionID]
             where (descriptorCounts[sessionID] ?? 0) > 0 || !(candidatesBySession[sessionID] ?? []).isEmpty
         {
-            noteObserved(pair: pair, sessionID: sessionID)
+            noteObserved(
+                pair: pair,
+                sessionID: sessionID,
+                placements: placementsBySession[sessionID] ?? []
+            )
         }
         var resolved: [UUID: AgentSessionLinkEndpointCandidate] = [:]
         for sessionID in [pair.observerSessionID, pair.targetSessionID] {
@@ -868,6 +912,12 @@ package final class AgentSessionOversightLaunchCoordinator {
             if descriptorCount > 1 || matches.count > 1 { return .wait }
 
             if descriptorCount == 0, matches.isEmpty {
+                // A non-deletion workspace switch pauses an unhydrated waiting endpoint rather than
+                // retiring this launch attempt as binding drift; returning to that workspace clears
+                // the pause and lets restoration proceed.
+                if entries[pair]?.workspaceSwitchPausedSessions.contains(sessionID) == true {
+                    return .wait
+                }
                 // An endpoint this launch already observed and then watched disappear is a fact about
                 // *this* process, not the uncertainty an abandoned restore leftover represents: the
                 // tab, window, or workspace holding it was torn down while we were looking. That ends
@@ -926,9 +976,17 @@ package final class AgentSessionOversightLaunchCoordinator {
         return .establish(proof)
     }
 
-    private func noteObserved(pair: AgentSessionOversightIntent, sessionID: UUID) {
-        guard var entry = entries[pair], !entry.observedSessions.contains(sessionID) else { return }
-        entry.observedSessions.insert(sessionID)
+    private func noteObserved(
+        pair: AgentSessionOversightIntent,
+        sessionID: UUID,
+        placements: Set<ObservedPlacement>
+    ) {
+        guard var entry = entries[pair] else { return }
+        let inserted = entry.observedSessions.insert(sessionID).inserted
+        let updatedPlacements = entry.observedPlacementsBySessionID[sessionID] != placements
+        let clearedPause = entry.workspaceSwitchPausedSessions.remove(sessionID) != nil
+        guard inserted || updatedPlacements || clearedPause else { return }
+        entry.observedPlacementsBySessionID[sessionID] = placements
         entries[pair] = entry
     }
 
