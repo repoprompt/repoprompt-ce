@@ -149,11 +149,43 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         }
     }
 
+    func testExplicitTargetsWithOpaqueWaitCursorsRetainTheirCardinality() throws {
+        let singleReceipt = #"{"result":"changed","targets":[{"session_id":"\#(firstID)"}]}"#
+        for args in [
+            #"{"op":"wait","session_id":"\#(firstID)","cursors":["w_first"]}"#,
+            #"{"op":"wait","session_ids":["\#(firstID)"],"cursors":["w_first"]}"#
+        ] {
+            for receipt in [nil, singleReceipt] {
+                let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: receipt))
+                XCTAssertEqual(presentation.targetCount, 1, args)
+                XCTAssertEqual(presentation.jumpSessionID, firstID, args)
+                XCTAssertEqual(presentation.subtitle(displayName: "Lane A"), "wait · Lane A", args)
+            }
+        }
+        let multiReceipt = #"{"result":"changed","targets":[{"session_id":"\#(firstID)"},{"session_id":"\#(secondID)"}]}"#
+        for args in [
+            #"{"op":"wait","session_ids":["\#(firstID)","\#(secondID)"],"cursors":["w_first","w_second"]}"#,
+            #"{"op":"wait","session_ids":["\#(firstID)","\#(secondID)"],"cursors":["w_second"]}"#,
+            #"{"op":"wait","session_ids":["\#(firstID)","\#(secondID)"],"cursors":[{"session_id":"\#(firstID)","cursor":"w_first"},"w_second"]}"#
+        ] {
+            for receipt in [nil, multiReceipt] {
+                let presentation = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: receipt))
+                XCTAssertEqual(presentation.targetCount, 2, args)
+                XCTAssertNil(presentation.jumpSessionID, args)
+                XCTAssertEqual(presentation.subtitle(displayName: "Lane A"), "wait · Lane A (+1)", args)
+            }
+        }
+    }
+
     func testConflictingSelectorsCannotProduceSingleTargetJump() throws {
         let result = #"{"session_id":"\#(firstID)"}"#
         for args in [
             #"{"op":"wait","session_id":"\#(firstID)","session_ids":["\#(secondID)"]}"#,
-            #"{"op":"wait","session_id":"\#(firstID)","cursors":["w_other"]}"#,
+            #"{"op":"wait","session_id":"\#(firstID)","cursors":[" "]}"#,
+            #"{"op":"wait","session_id":"\#(firstID)","cursors":[42]}"#,
+            #"{"op":"wait","session_id":"\#(firstID)","cursors":[{"session_id":"\#(firstID)"}]}"#,
+            #"{"op":"wait","session_id":"invalid","cursors":["w_first"]}"#,
+            #"{"op":"wait","session_ids":[42],"cursors":["w_first"]}"#,
             #"{"op":"wait","session_ids":["\#(firstID)"],"cursors":[{"session_id":"\#(secondID)","cursor":"w_other"}]}"#,
             #"{"op":"wait","session_ids":[],"cursors":["w_first","w_second"]}"#,
             #"{"op":"wait","session_id":" ","cursors":["w_first","w_second"]}"#
@@ -167,7 +199,7 @@ final class AgentSessionLinkToolCardPresentationTests: XCTestCase {
         let matching = try XCTUnwrap(AgentSessionLinkCardPresentation.build(argsJSON: #"{"op":"WAIT","session_ids":["\#(firstID)"],"cursors":[{"session_id":"\#(firstID)","cursor":"w_first"}]}"#))
         XCTAssertEqual(matching.jumpSessionID, firstID)
         XCTAssertEqual(matching.subtitle(displayName: "Lane A"), "wait · Lane A")
-        for args in [#"{"op":"wait"}"#, #"{"op":"poll","session_ids":[]}"#] {
+        for args in [#"{"op":"wait"}"#, #"{"op":"poll","session_ids":[]}"#, #"{"op":"wait","session_ids":[],"cursors":["w_first"]}"#] {
             XCTAssertNil(AgentSessionLinkCardPresentation.build(argsJSON: args, resultJSON: result)?.jumpSessionID, args)
         }
     }

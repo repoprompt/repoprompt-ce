@@ -53,13 +53,14 @@ struct AgentSessionLinkCardPresentation: Equatable {
 
         var allowsReceiptTarget = isCreate
         if isTargetOp {
-            let targets = targetReferences(in: args)
+            let targets = targetReferences(in: args, isWait: operation == "wait")
             firstID = targets.first ?? nil
             count = targets.count
             // A cursor-only wait can identify its target in the completed receipt. For a
             // non-fan-out operation, the receipt can also restore an omitted explicit ID.
             allowsReceiptTarget = (
                 operation == "wait" && count == 1 && firstID == nil
+                    && (args["session_ids"] == nil || args["session_ids"] is NSNull)
                     && (args["cursors"] as? [String])?.first.flatMap(nonempty) != nil
             )
                 || (operation != "wait" && operation != "poll" && count == 0)
@@ -79,22 +80,35 @@ struct AgentSessionLinkCardPresentation: Equatable {
         return Self(operation: operation, firstSessionID: firstID, targetCount: count, laneName: laneName)
     }
 
-    private static func targetReferences(in args: [String: Any]) -> [UUID?] {
+    private static func targetReferences(in args: [String: Any], isWait: Bool) -> [UUID?] {
         var explicit: [UUID?] = []
         if let single = args["session_id"], !(single is NSNull), (single as? String).map({ nonempty($0) != nil }) ?? true {
             explicit.append(uuid(single))
         }
+        let hasSingle = !explicit.isEmpty
+        let hasMany = args["session_ids"].map { !($0 is NSNull) } ?? false
         explicit.append(contentsOf: selectorEntries(args["session_ids"]).map(uuid))
         let explicitIDs = Set(explicit.compactMap(\.self))
-        let cursors = selectorEntries(args["cursors"]).map { entry in
-            uuid((entry as? [String: Any])?["session_id"])
+        let hasValidExplicitTargets = hasSingle != hasMany && !explicitIDs.isEmpty && explicitIDs.count == explicit.count
+
+        // A wait's explicit selectors define its target set. Opaque cursor strings are
+        // membership-checked by the runtime, not resolved by this presentation.
+        var targets = explicit
+        for entry in selectorEntries(args["cursors"]) {
+            if isWait, hasValidExplicitTargets, nonempty(entry as? String) != nil {
+                continue
+            }
+            let record = entry as? [String: Any]
+            let id = uuid(record?["session_id"])
+            if let id, nonempty(record?["cursor"] as? String) != nil {
+                if !explicitIDs.contains(id) {
+                    targets.append(id)
+                }
+            } else {
+                targets.append(nil)
+            }
         }
-        // Explicit cursor objects can accompany an explicit selector. Matching IDs add no
-        // target; conflicting or opaque entries count as additional unresolved references.
-        return explicit + cursors.filter { id in
-            guard let id else { return true }
-            return !explicitIDs.contains(id)
-        }
+        return targets
     }
 
     private static func selectorEntries(_ value: Any?) -> [Any] {
