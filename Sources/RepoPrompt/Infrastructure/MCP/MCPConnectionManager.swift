@@ -1080,7 +1080,18 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         willSet { revokeBecomeOverseerActivationProofs { revocationFenceGenerationByRunID[$0.runID] != newValue[$0.runID] } }
     }
 
+    enum RunCatalogObservationOrigin: Equatable {
+        case completeList, invalidation, syntheticDebug, retirement
+    }
+
+    struct RunCatalogSocketIncarnation: Hashable {
+        let connectionID: UUID
+        let connectionIdentity: ObjectIdentifier
+        let lifecycleGeneration: UInt64
+    }
+
     struct RunCatalogObservation: Equatable {
+        let origin: RunCatalogObservationOrigin
         let runID: UUID
         let observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
         let connectionID: UUID?
@@ -1148,7 +1159,10 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     var runCatalogObservationByRunID: [UUID: RunCatalogObservation] = [:]
+    // Projection revisions order delivery; causal watermarks qualify work within one run.
     var runCatalogProjectionRevision: UInt64 = 0
+    var nextRunCatalogCausalWatermark: UInt64 = 0
+    var runCatalogCausalWatermarkByRunID: [UUID: UInt64] = [:]
     var runCatalogWaitersByRunID: [UUID: [UUID: RunCatalogWaiter]] = [:]
 
     /// Per-run "route may have changed" pulses for `awaitAuthoritativeRunCatalogRouteToken`.
@@ -1540,6 +1554,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
         }
 
         var debugAfterExpectedCatalogSurfaceForTesting: (@Sendable () async -> Void)?
+        var debugBeforeCatalogResponseCommitForTesting: (@Sendable () async -> Void)?
         var debugAfterBecomeOverseerProofRegistrationForTesting: (
             @Sendable (UUID, DomainAgentSessionLinkEndpointIdentity) async -> Void
         )?

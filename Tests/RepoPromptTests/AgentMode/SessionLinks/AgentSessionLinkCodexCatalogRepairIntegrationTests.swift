@@ -1661,6 +1661,9 @@ final class AgentSessionLinkCodexCatalogRepairIntegrationTests: XCTestCase {
                     XCTAssertFalse(stale.contains(MCPWindowToolName.agentSessionLink))
                     let observed = await manager.debugRunCatalogProjection(for: runID)
                     let projection = try XCTUnwrap(observed)
+                    XCTAssertFalse(projection.isReady, "A mismatched completion must not certify readiness")
+                    XCTAssertNotNil(projection.expectedSurface, "Repair needs the live expected fingerprint")
+                    XCTAssertNotNil(projection.returnedSurface, "Repair needs the actual returned fingerprint")
                     XCTAssertNotEqual(projection.expectedSurface, projection.returnedSurface, "A late bootstrap completion must preserve newer full expectations")
                     XCTAssertTrue(AgentSessionLinkCodexCatalogRepair.isStuckProjection(projection))
                 }

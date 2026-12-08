@@ -346,18 +346,67 @@ extension ServerNetworkManager {
         return try? AgentSessionLinkCatalogSurface.fingerprint(tools)
     }
 
+    func currentOrInitializeRunCatalogCausalWatermark(for runID: UUID) -> UInt64 {
+        if let watermark = runCatalogCausalWatermarkByRunID[runID] { return watermark }
+        nextRunCatalogCausalWatermark += 1
+        runCatalogCausalWatermarkByRunID[runID] = nextRunCatalogCausalWatermark
+        return nextRunCatalogCausalWatermark
+    }
+
+    func advanceRunCatalogCausalWatermark(for runID: UUID, onlyIfTracked: Bool = true) {
+        guard !onlyIfTracked || runCatalogCausalWatermarkByRunID[runID] != nil else { return }
+        nextRunCatalogCausalWatermark += 1
+        runCatalogCausalWatermarkByRunID[runID] = nextRunCatalogCausalWatermark
+    }
+
+    func runCatalogSocketIncarnation(for connectionID: UUID) -> RunCatalogSocketIncarnation? {
+        guard !connectionsBeingRemoved.contains(connectionID), let connection = connections[connectionID],
+              let generation = connectionLifecycleGenerationByID[connectionID], isCurrentLifecycle(generation)
+        else { return nil }
+        return .init(connectionID: connectionID, connectionIdentity: ObjectIdentifier(connection), lifecycleGeneration: generation)
+    }
+
+    func runCatalogSocketIsCurrent(_ incarnation: RunCatalogSocketIncarnation) -> Bool {
+        runCatalogSocketIncarnation(for: incarnation.connectionID) == incarnation
+    }
+
+    struct RetainedReadyCatalog {
+        let projection: AgentSessionLinkRunCatalogProjection
+        let watermark: UInt64?
+        let advertisementRevision: UInt64
+    }
+
+    struct RunCatalogListCompletion {
+        let needsRelist: Bool
+        var commitList: ((isolated ServerNetworkManager) -> AgentSessionLinkRunCatalogProjection?)?
+        var requiresRetry = false
+        var retainedReadyCatalog: RetainedReadyCatalog?
+    }
+
+    @discardableResult
     func completeRunCatalogObservation(
         connectionID: UUID,
+        incarnation capturedIncarnation: RunCatalogSocketIncarnation? = nil,
         initialRouteToken: AgentSessionLinkRunCatalogRouteToken?,
         returnedSessionLinkPresence: Bool,
         returnedSurface: Data? = nil,
         returnedCatalog: [String: [MCP.Tool]]? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
-        catalogStartRevision: UInt64? = nil
-    ) async {
+        catalogStartWatermark: UInt64? = nil,
+        catalogStartProjectionRevision: UInt64? = nil
+    ) async -> RunCatalogListCompletion {
+        guard let incarnation = capturedIncarnation ?? runCatalogSocketIncarnation(for: connectionID),
+              runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
         let runID = initialRouteToken?.runID ?? runIDByConnectionID[connectionID]
-        guard let runID else { return }
+        let synthetic = capturedIncarnation == nil
+        let actualSelfNoop = returnedCatalog?[MCPWindowToolName.selfNoop]
+        let completionWatermark = catalogStartWatermark
+        guard let runID, runIDByConnectionID[connectionID] == runID,
+              synthetic || initialRouteToken?.runID == runID
+        else {
+            return .init(needsRelist: false, requiresRetry: !synthetic && initialRouteToken != nil)
+        }
 
         let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
         // Advertisement crossed other owners above. This fresh read is intentional: reusing its
@@ -372,6 +421,29 @@ extension ServerNetworkManager {
         #if DEBUG
             await debugAfterExpectedCatalogSurfaceForTesting?()
         #endif
+        guard runCatalogSocketIsCurrent(incarnation) else { return .init(needsRelist: false) }
+        guard runIDByConnectionID[connectionID] == runID else {
+            return .init(needsRelist: false, requiresRetry: !synthetic)
+        }
+        /// Defer actual-list publication to the successful response boundary. The same
+        /// run-local fences apply whether the response carries definitions or just fingerprints.
+        func stageList(
+            route: AgentSessionLinkRunCatalogRouteToken, needsRelist: Bool,
+            publish: @escaping (isolated ServerNetworkManager) -> AgentSessionLinkRunCatalogProjection?
+        ) -> RunCatalogListCompletion {
+            let watermark = runCatalogCausalWatermarkByRunID[runID]
+            let advertisement = Self.catalogAdvertisementRevision
+            let enabled = isEnabledState
+            return .init(needsRelist: needsRelist, commitList: { manager in
+                guard manager.runCatalogSocketIsCurrent(incarnation), manager.runIDByConnectionID[connectionID] == runID,
+                      manager.isCurrentCatalogRouteToken(route), manager.isEnabledState == enabled,
+                      manager.runCatalogCausalWatermarkByRunID[runID] == watermark,
+                      manager.pendingPolicyApplicationIDByRunID[runID] == nil,
+                      manager.pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+                      Self.catalogAdvertisementRevision == advertisement else { return nil }
+                return publish(manager)
+            })
+        }
         let currentObservation = runCatalogObservationByRunID[runID]
         let hasNewerObservation = (currentObservation?.projectionRevision ?? 0) > initialRevision
         let routeTokensAgree = finalSnapshot?.routeToken == initialRouteToken
@@ -381,46 +453,127 @@ extension ServerNetworkManager {
         // A newer unknown/successor route must not be overwritten by this old completion either.
         let routeIsCurrent = routeTokensAgree && isCurrentCatalogRouteToken(finalSnapshot?.routeToken)
             && (!hasNewerObservation || currentObservation?.routeToken == finalSnapshot?.routeToken)
-        let expectedSurface = hasNewerObservation ? currentObservation?.expectedSurface : computedSurface
-        let liveAnyLinkPresence = hasNewerObservation ? currentObservation?.hasAnyActiveLink : finalSnapshot?.hasAnyActiveLink
-        let liveOutboundPresence = hasNewerObservation ? currentObservation?.hasActiveOutboundLink : finalSnapshot?.hasActiveOutboundLink
+        // A list that began before a newer publication cannot supply positive tool evidence.
+        // Causal qualification is local to the run, independently of delivery ordering.
+        let catalogIsCurrent = completionWatermark.map {
+            runCatalogCausalWatermarkByRunID[runID] == $0
+        } ?? synthetic
+        let currentRouteToken = currentObservation?.routeToken
+        // A late list records what the client received, but cannot restore
+        // cached definitions invalidated by a newer publication on the same route.
+        let mergesLateSurface = !synthetic && routeIsCurrent && !catalogIsCurrent
+            && currentRouteToken == initialRouteToken && returnedSurface != nil
+            && pendingPolicyApplicationIDByRunID[runID] == nil && pendingPolicyApplicationIDByConnectionID[connectionID] == nil
+            && catalogStartProjectionRevision.map { (currentObservation?.projectionRevision ?? 0) > $0 } == true
+        let preservesNewerExpectation = hasNewerObservation || mergesLateSurface
+        let expectedSurface = preservesNewerExpectation ? currentObservation?.expectedSurface : computedSurface
+        let liveAnyLinkPresence = preservesNewerExpectation ? currentObservation?.hasAnyActiveLink : finalSnapshot?.hasAnyActiveLink
+        let liveOutboundPresence = preservesNewerExpectation ? currentObservation?.hasActiveOutboundLink : finalSnapshot?.hasActiveOutboundLink
         let liveCatalogPresence = liveAnyLinkPresence == true || finalSnapshot?.hasActivatedOverseer == true
         let membershipAgrees = returnedSurface.map { $0 == expectedSurface }
             ?? (liveCatalogPresence == returnedSessionLinkPresence)
-        // A list that began before a newer publication cannot supply positive tool evidence.
-        // Use the existing revision clock, not another list counter or capability record. The
-        // ordinary family merge/repair semantics above deliberately remain unchanged.
-        let catalogIsCurrent = catalogStartRevision.map {
-            (currentObservation?.projectionRevision ?? runCatalogProjectionRevision) <= $0
-        } ?? false
-        let currentRouteToken = currentObservation?.routeToken
         // The currently authoritative successor may replace a preserved unready predecessor.
         // A late predecessor completion still fails `routeIsCurrent` and cannot overwrite a
         // successor observation it does not own.
-        let ownsObservation = routeIsCurrent || currentRouteToken == initialRouteToken
-        if ownsObservation {
+        let ownsObservation = routeIsCurrent || (initialRouteToken != nil && currentRouteToken == initialRouteToken)
+        let offerIsCurrent = !synthetic && routeIsCurrent && catalogIsCurrent && isEnabledState
+            && pendingPolicyApplicationIDByRunID[runID] == nil && pendingPolicyApplicationIDByConnectionID[connectionID] == nil
+            && offerInputs != nil && offerInputs == currentOfferInputs
+            && offerInputs?.advertisementRevision == Self.catalogAdvertisementRevision
+            && (offerExpiresAt.map { Date() < $0 } ?? true)
+        let observedSelfNoop = currentObservation?.returnedCatalog?[MCPWindowToolName.selfNoop]
+        let contradictsObservedSelfNoop = !offerIsCurrent && observedSelfNoop != nil && observedSelfNoop != actualSelfNoop
+        if !synthetic, !mergesLateSurface, let observation = currentObservation, currentRouteToken == initialRouteToken,
+           routeIsCurrent, let initialRouteToken, contradictsObservedSelfNoop
+        {
+            return stageList(route: initialRouteToken, needsRelist: isEnabledState) { manager in
+                manager.prepareRunCatalogObservation(
+                    runID: runID, routeToken: initialRouteToken,
+                    hasAgentSessionLink: nil,
+                    hasAnyActiveLink: observation.hasAnyActiveLink, hasActiveOutboundLink: observation.hasActiveOutboundLink,
+                    origin: .invalidation
+                )
+            }
+        }
+        if ownsObservation, catalogIsCurrent || mergesLateSurface {
+            if !synthetic, routeIsCurrent, let route = finalSnapshot?.routeToken {
+                let qualifiedInputs = offerIsCurrent ? offerInputs : nil
+                let needsRelist = !membershipAgrees || (mergesLateSurface && isEnabledState && contradictsObservedSelfNoop)
+                return stageList(route: route, needsRelist: needsRelist) { manager in
+                    if let qualifiedInputs {
+                        guard qualifiedInputs.advertisementRevision == Self.catalogAdvertisementRevision,
+                              offerExpiresAt.map({ Date() < $0 }) ?? true else { return nil }
+                    }
+                    return manager.prepareRunCatalogObservation(
+                        runID: runID, routeToken: route,
+                        hasAgentSessionLink: membershipAgrees ? returnedSessionLinkPresence : nil,
+                        hasAnyActiveLink: liveAnyLinkPresence, hasActiveOutboundLink: liveOutboundPresence,
+                        expectedSurface: expectedSurface, returnedSurface: returnedSurface,
+                        returnedCatalog: membershipAgrees && qualifiedInputs != nil ? returnedCatalog : nil,
+                        offerInputs: membershipAgrees ? qualifiedInputs : nil,
+                        offerExpiresAt: membershipAgrees && qualifiedInputs != nil ? offerExpiresAt : nil,
+                        origin: membershipAgrees ? .completeList : .invalidation
+                    )
+                }
+            }
+            guard synthetic else { return .init(needsRelist: false, requiresRetry: initialRouteToken != nil) }
             _ = await publishRunCatalogObservation(
                 runID: runID,
-                routeToken: routeIsCurrent ? finalSnapshot?.routeToken : nil,
-                hasAgentSessionLink: routeIsCurrent ? returnedSessionLinkPresence : nil,
+                routeToken: routeIsCurrent ? finalSnapshot?.routeToken : currentRouteToken,
+                hasAgentSessionLink: routeIsCurrent && (membershipAgrees || synthetic) ? returnedSessionLinkPresence : nil,
                 hasAnyActiveLink: routeIsCurrent ? liveAnyLinkPresence : nil,
                 hasActiveOutboundLink: routeIsCurrent ? liveOutboundPresence : nil,
                 expectedSurface: routeIsCurrent ? expectedSurface : nil,
                 returnedSurface: routeIsCurrent ? returnedSurface : nil,
-                returnedCatalog: routeIsCurrent && catalogIsCurrent && offerInputs != nil && offerInputs == currentOfferInputs
-                    && offerInputs?.advertisementRevision == Self.catalogAdvertisementRevision ? returnedCatalog : nil,
-                offerInputs: offerInputs,
-                offerExpiresAt: offerExpiresAt,
-                supersedesWaiters: false
+                supersedesWaiters: false,
+                origin: .syntheticDebug
             )
+        } else if !synthetic, routeIsCurrent, !membershipAgrees, let actual = returnedSurface,
+                  let initialRouteToken, runCatalogSocketIsCurrent(incarnation)
+        {
+            let repairWatermark = runCatalogCausalWatermarkByRunID[runID]
+            let repairPolicy = runPolicyStateByRunID[runID]?.admissionRevision
+            let repairAdvertisement = Self.catalogAdvertisementRevision
+            let repairEnabled = isEnabledState
+            let freshSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
+            let freshExpected = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: freshSnapshot)
+            if let freshExpected, freshExpected != actual, freshSnapshot?.routeToken == initialRouteToken,
+               runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
+               isCurrentCatalogRouteToken(initialRouteToken), runCatalogCausalWatermarkByRunID[runID] == repairWatermark,
+               runPolicyStateByRunID[runID]?.admissionRevision == repairPolicy,
+               Self.catalogAdvertisementRevision == repairAdvertisement, isEnabledState == repairEnabled,
+               pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil
+            {
+                return stageList(route: initialRouteToken, needsRelist: true) { manager in
+                    manager.prepareRunCatalogObservation(
+                        runID: runID, routeToken: initialRouteToken, hasAgentSessionLink: nil,
+                        hasAnyActiveLink: freshSnapshot?.hasAnyActiveLink, hasActiveOutboundLink: freshSnapshot?.hasActiveOutboundLink,
+                        expectedSurface: freshExpected, returnedSurface: actual, origin: .invalidation
+                    )
+                }
+            }
         }
 
-        guard !routeIsCurrent || !membershipAgrees else { return }
-        if routeIsCurrent, let authoritativeConnectionID = finalSnapshot?.routeToken.connectionID {
-            await notifyToolListChanged(connectionID: authoritativeConnectionID)
-        } else if let authoritativeRouteToken = await authoritativeRunCatalogRouteToken(for: runID) {
-            await notifyToolListChanged(connectionID: authoritativeRouteToken.connectionID)
-        }
+        // Without its own commit, a run-backed response may only succeed if a
+        // matching current observation already proves readiness.
+        let requiresObservation = !synthetic && initialRouteToken != nil
+        let retainedReadyCatalog: RetainedReadyCatalog? = if requiresObservation, routeIsCurrent,
+                                                             let observation = currentObservation, observation.origin == .completeList,
+                                                             observation.routeToken == initialRouteToken, observation.returnedSurface == returnedSurface,
+                                                             observation.projection.isReady
+        {
+            .init(
+                projection: observation.projection,
+                watermark: runCatalogCausalWatermarkByRunID[runID],
+                advertisementRevision: Self.catalogAdvertisementRevision
+            )
+        } else { nil }
+        return .init(
+            needsRelist: routeIsCurrent && (!membershipAgrees || (mergesLateSurface && isEnabledState && contradictsObservedSelfNoop))
+                && runCatalogSocketIsCurrent(incarnation) && isCurrentCatalogRouteToken(initialRouteToken),
+            requiresRetry: requiresObservation && retainedReadyCatalog == nil,
+            retainedReadyCatalog: retainedReadyCatalog
+        )
     }
 
     /// Reads only the existing run observation; never waits for catalog convergence or requests a
@@ -435,7 +588,9 @@ extension ServerNetworkManager {
         let enabled = await MainActor.run { ToolAvailabilityStore.shared.isEnabled(definition.name) }
         let inputs = await runCatalogOfferInputs(route: currentRoute)
         guard enabled, isEnabledState, isCurrentCatalogRouteToken(currentRoute),
-              let projection = runCatalogObservationByRunID[routeToken.runID]?.projection,
+              let observation = runCatalogObservationByRunID[routeToken.runID],
+              observation.origin == .completeList,
+              case let projection = observation.projection,
               projection.projectionRevision == projectionRevision,
               projection.routeToken == routeToken,
               let inputs, let offered = projection.offerInputs,
@@ -459,8 +614,13 @@ extension ServerNetworkManager {
 
     private func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
         let connectionID = route.connectionID
-        let expiresAt = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
-        guard let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
+        let linkExpiry = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
+        let scopeExpiry = await MainActor.run {
+            AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: route.observerEndpoint.sessionID)
+        }
+        let expiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
+        guard expiresAt.map({ Date() < $0 }) ?? true,
+              let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
               grants.routeToken == route, grants.hasActiveOutboundLink else { return nil }
         let policy = effectivePolicyState(for: connectionID)
         let disabled = await MainActor.run { ToolAvailabilityStore.shared.effectiveDisabledTools }
@@ -481,6 +641,7 @@ extension ServerNetworkManager {
                 hasActiveAgentRoute: isCurrentCatalogRouteToken(route)
             )
         ) else { return nil }
+        guard expiresAt.map({ Date() < $0 }) ?? true else { return nil }
         let tool = MCP.Tool(
             name: current.name,
             description: advertisedToolDescription(for: current.name, baseDescription: current.description, purpose: policy.purpose),
@@ -559,10 +720,45 @@ extension ServerNetworkManager {
         returnedCatalog: [String: [MCP.Tool]]? = nil,
         offerInputs: MCPRunCatalogOfferInputs? = nil,
         offerExpiresAt: Date? = nil,
-        supersedesWaiters: Bool
+        supersedesWaiters: Bool,
+        origin: RunCatalogObservationOrigin = .invalidation
     ) async -> AgentSessionLinkRunCatalogProjection {
+        let projection = prepareRunCatalogObservation(
+            runID: runID,
+            routeToken: routeToken,
+            hasAgentSessionLink: hasAgentSessionLink,
+            hasAnyActiveLink: hasAnyActiveLink,
+            hasActiveOutboundLink: hasActiveOutboundLink,
+            expectedSurface: expectedSurface,
+            returnedSurface: returnedSurface,
+            returnedCatalog: returnedCatalog,
+            offerInputs: offerInputs,
+            offerExpiresAt: offerExpiresAt,
+            supersedesWaiters: supersedesWaiters,
+            origin: origin
+        )
+        await deliverRunCatalogObservation(projection, supersedesWaiters: supersedesWaiters)
+        return projection
+    }
+
+    func prepareRunCatalogObservation(
+        runID: UUID,
+        routeToken: AgentSessionLinkRunCatalogRouteToken?,
+        hasAgentSessionLink: Bool?,
+        hasAnyActiveLink: Bool? = nil,
+        hasActiveOutboundLink: Bool? = nil,
+        expectedSurface: Data? = nil,
+        returnedSurface: Data? = nil,
+        returnedCatalog: [String: [MCP.Tool]]? = nil,
+        offerInputs: MCPRunCatalogOfferInputs? = nil,
+        offerExpiresAt: Date? = nil,
+        supersedesWaiters: Bool = false,
+        origin: RunCatalogObservationOrigin = .invalidation
+    ) -> AgentSessionLinkRunCatalogProjection {
+        advanceRunCatalogCausalWatermark(for: runID)
         runCatalogProjectionRevision &+= 1
         let observation = RunCatalogObservation(
+            origin: origin,
             runID: runID,
             observerEndpoint: routeToken?.observerEndpoint,
             connectionID: routeToken?.connectionID,
@@ -591,6 +787,18 @@ extension ServerNetworkManager {
             outbound: hasActiveOutboundLink
         ))
         let projection = observation.projection
+        // Retirement settles the existing cohort before another owner can publish.
+        if supersedesWaiters {
+            settleRunCatalogWaiters(for: runID, projection: projection, superseded: true)
+        }
+        return projection
+    }
+
+    func deliverRunCatalogObservation(
+        _ projection: AgentSessionLinkRunCatalogProjection,
+        supersedesWaiters: Bool = false
+    ) async {
+        let runID = projection.runID
         #if DEBUG
             await debugSuspendRunCatalogPublicationBeforeMainActorIfRequested()
         #endif
@@ -598,10 +806,11 @@ extension ServerNetworkManager {
             WindowStatesManager.shared.agentSessionLinkPublishRunCatalogProjection(projection)
         }
         guard runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision else {
-            return projection
+            return
         }
-        settleRunCatalogWaiters(for: runID, projection: projection, superseded: supersedesWaiters)
-        return projection
+        if !supersedesWaiters {
+            settleRunCatalogWaiters(for: runID, projection: projection, superseded: false)
+        }
     }
 
     @discardableResult
@@ -629,7 +838,8 @@ extension ServerNetworkManager {
                 hasAgentSessionLink: nil,
                 hasAnyActiveLink: nil,
                 hasActiveOutboundLink: nil,
-                supersedesWaiters: true
+                supersedesWaiters: true,
+                origin: .retirement
             )
             if runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision {
                 runCatalogObservationByRunID.removeValue(forKey: runID)
@@ -642,7 +852,8 @@ extension ServerNetworkManager {
             hasAgentSessionLink: nil,
             hasAnyActiveLink: nil,
             hasActiveOutboundLink: nil,
-            supersedesWaiters: true
+            supersedesWaiters: true,
+            origin: .retirement
         )
         guard runCatalogObservationByRunID[runID]?.projectionRevision == projection.projectionRevision else { return }
         runCatalogObservationByRunID.removeValue(forKey: runID)
@@ -792,9 +1003,13 @@ extension ServerNetworkManager {
     /// A redundant `tools/list` is idempotent and advertisement is never authority, so nudging a
     /// connection that is already current costs one extra round trip and nothing else.
     private func requestRunCatalogRelist(runID: UUID) async {
+        advanceRunCatalogCausalWatermark(for: runID)
         for (connectionID, mappedRunID) in runIDByConnectionID
             where mappedRunID == runID && !connectionsBeingRemoved.contains(connectionID)
         {
+            guard runIDByConnectionID[connectionID] == runID,
+                  pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+                  pendingPolicyApplicationIDByRunID[runID] == nil else { continue }
             await notifyToolListChanged(connectionID: connectionID)
         }
     }
@@ -861,16 +1076,46 @@ extension ServerNetworkManager {
             }
         }
         for recipient in matching {
-            guard isCurrentAgentSessionRelistRecipient(recipient) else { continue }
             let connectionID = recipient.connectionID
             let runID = recipient.runID
+            guard isCurrentAgentSessionRelistRecipient(recipient),
+                  let incarnation = runCatalogSocketIncarnation(for: connectionID),
+                  pendingPolicyApplicationIDByRunID[runID] == nil,
+                  pendingPolicyApplicationIDByConnectionID[connectionID] == nil else { continue }
+            advanceRunCatalogCausalWatermark(for: runID, onlyIfTracked: false)
+            guard let watermark = runCatalogCausalWatermarkByRunID[runID] else { continue }
             let initialRevision = runCatalogObservationByRunID[runID]?.projectionRevision ?? 0
             let snapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
             let routeToken = snapshot?.routeToken
+            // Uncertain sampling is not an authoritative change in the catalog. An existing
+            // projection on this live client is independently reproved when it is consumed.
+            if snapshot == nil {
+                let liveRoute = await authoritativeRunCatalogRouteToken(for: runID)
+                guard isCurrentAgentSessionRelistRecipient(recipient),
+                      runCatalogSocketIsCurrent(incarnation),
+                      pendingPolicyApplicationIDByRunID[runID] == nil,
+                      pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+                      runCatalogCausalWatermarkByRunID[runID] == watermark else { continue }
+                if let liveRoute {
+                    guard liveRoute.connectionID == connectionID,
+                          liveRoute.connectionLifecycleGeneration == incarnation.lifecycleGeneration,
+                          liveRoute.observerEndpoint.sessionID == sessionID,
+                          isCurrentCatalogRouteToken(liveRoute) else { continue }
+                    await notifyToolListChanged(connectionID: connectionID)
+                    continue
+                }
+                guard let observedRoute = runCatalogObservationByRunID[runID]?.routeToken,
+                      observedRoute.connectionID == connectionID,
+                      observedRoute.connectionLifecycleGeneration == incarnation.lifecycleGeneration else { continue }
+            }
             guard isCurrentAgentSessionRelistRecipient(recipient),
                   routeToken.map({ $0.observerEndpoint.sessionID == sessionID }) ?? true else { continue }
             let computedSurface = await expectedSessionLinkCatalogSurface(connectionID: connectionID, snapshot: snapshot)
             guard isCurrentAgentSessionRelistRecipient(recipient),
+                  runCatalogSocketIsCurrent(incarnation),
+                  runCatalogCausalWatermarkByRunID[runID] == watermark,
+                  pendingPolicyApplicationIDByRunID[runID] == nil,
+                  pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
                   routeToken == nil || isCurrentCatalogRouteToken(routeToken) else { continue }
             let observation = runCatalogObservationByRunID[runID]
             if (observation?.projectionRevision ?? 0) > initialRevision {
@@ -901,20 +1146,22 @@ extension ServerNetworkManager {
             {
                 continue
             }
-            let returnedPresence = observation?.routeToken == routeToken
+            let sameRoute = observation?.routeToken == routeToken
+            let returnedPresence = sameRoute
                 ? observation?.hasAgentSessionLink
                 : nil
             _ = await publishRunCatalogObservation(
                 runID: runID,
-                routeToken: routeToken,
+                routeToken: routeToken ?? observation?.routeToken,
                 hasAgentSessionLink: returnedPresence,
                 hasAnyActiveLink: hasAnyActiveLink,
                 hasActiveOutboundLink: hasActiveOutboundLink,
                 expectedSurface: expectedSurface,
-                returnedSurface: observation?.routeToken == routeToken ? observation?.returnedSurface : nil,
-                supersedesWaiters: false
+                returnedSurface: sameRoute ? observation?.returnedSurface : nil,
+                supersedesWaiters: false,
+                origin: sameRoute ? (observation?.origin ?? .invalidation) : .invalidation
             )
-            if isCurrentAgentSessionRelistRecipient(recipient) {
+            if isCurrentAgentSessionRelistRecipient(recipient), runCatalogSocketIsCurrent(incarnation) {
                 await notifyToolListChanged(connectionID: connectionID)
             }
         }
@@ -1385,7 +1632,8 @@ extension ServerNetworkManager {
                   window.mcpServer.runRouteBindings.hasCurrentMapping(
                       runID: runID, connectionID: connectionID, expectedTabID: tabID
                   ),
-                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
+                  let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID),
+                  endpoint.windowID == windowID
             else { return nil }
             return .init(connectionID: connectionID, endpoint: endpoint)
         }

@@ -450,6 +450,7 @@ extension ServerNetworkManager {
             log.warning("mapConnectionToRunID: registerRunIDMapping refused connection \(connectionID) run \(runID) window \(windowID)")
             return false
         }
+        advanceRunCatalogCausalWatermark(for: runID)
 
         await retractRunCatalogObservationBeforeHandover(
             runID: runID,
@@ -537,6 +538,7 @@ extension ServerNetworkManager {
             next.admissionRevision = current.admissionRevision
         } else {
             next.admissionRevision = UUID()
+            advanceRunCatalogCausalWatermark(for: runID)
         }
         runPolicyStateByRunID[runID] = next
     }
@@ -951,6 +953,7 @@ extension ServerNetworkManager {
             clearLiveRunAffinity(for: runID)
             signalRunRouteChanged(runID: runID)
             runRouteChangeGenerationByRunID.removeValue(forKey: runID)
+            runCatalogCausalWatermarkByRunID.removeValue(forKey: runID)
             await terminateRunCatalogObservation(runID: runID)
         }
         await routeOwner.toolExecutionRuntime.cancelActiveTools(ownedBy: receipt, reason: "originating_registration_cleanup")
@@ -991,7 +994,14 @@ extension ServerNetworkManager {
         #endif
         await observerCleanup?.value
         guard stillOwnsOriginalRegistration() else { return }
-        await terminateRunCatalogObservation(runID: runID)
+        let retiringBindings: [(windowID: Int, connectionID: UUID, pendingToken: UUID?)] = await MainActor.run {
+            WindowStatesManager.shared.allWindows.compactMap { window in
+                guard windowID == nil || window.windowID == windowID,
+                      let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID),
+                      window.mcpServer.runRouteBindings.allowsLegacyCleanup(runID: runID, connectionID: connectionID) else { return nil }
+                return (window.windowID, connectionID, window.mcpServer.runRouteBindings.pendingPolicyTokenIDByRunID[runID])
+            }
+        }
         guard stillOwnsOriginalRegistration() else { return }
         runPolicyStateByRunID.removeValue(forKey: runID)
         admittedPolicyRunIDs.remove(runID)
@@ -1006,14 +1016,18 @@ extension ServerNetworkManager {
         for connectionID in connectionIDsForRun {
             setConnectionRunID(nil, for: connectionID)
         }
+        runCatalogCausalWatermarkByRunID.removeValue(forKey: runID)
+        await terminateRunCatalogObservation(runID: runID)
+        guard runPolicyStateByRunID[runID] == nil,
+              runRoutingAuthorityGenerationByRunID[runID] == nil else { return }
 
         await MainActor.run {
-            let windows = WindowStatesManager.shared.allWindows.filter { window in
-                guard let windowID else { return true }
-                return window.windowID == windowID
-            }
-            for window in windows {
-                if let connectionID = window.mcpServer.runRouteBindings.connectionID(forRunID: runID) {
+            for binding in retiringBindings {
+                guard let window = WindowStatesManager.shared.window(withID: binding.windowID),
+                      window.mcpServer.runRouteBindings.pendingPolicyTokenIDByRunID[runID] == binding.pendingToken,
+                      window.mcpServer.runRouteBindings.allowsLegacyCleanup(runID: runID, connectionID: binding.connectionID) else { continue }
+                if window.mcpServer.runRouteBindings.connectionID(forRunID: runID) == binding.connectionID {
+                    let connectionID = binding.connectionID
                     window.mcpServer.cleanupRunIDMapping(
                         route: window.mcpServer.routeResources,
                         runID: runID,

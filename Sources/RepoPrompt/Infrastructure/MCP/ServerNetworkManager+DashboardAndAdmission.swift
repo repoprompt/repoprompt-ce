@@ -565,7 +565,9 @@ extension ServerNetworkManager {
         var set = activeConnectionsByClient[clientID, default: []]
         set.insert(connectionID)
         activeConnectionsByClient[clientID] = set
-        if clientIDByConnection[connectionID] != clientID { Self.catalogAdvertisementDidChange() }
+        if clientIDByConnection[connectionID] != clientID, let runID = runIDByConnectionID[connectionID] {
+            advanceRunCatalogCausalWatermark(for: runID)
+        }
         clientIDByConnection[connectionID] = clientID
         connectionLog("Admitted connection \(connectionID) with clientID='\(clientID)'")
         // Once admitted, the authoritative map is set — drop only the pending label this admission owns.

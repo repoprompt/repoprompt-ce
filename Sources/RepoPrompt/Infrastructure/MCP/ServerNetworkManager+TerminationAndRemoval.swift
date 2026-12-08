@@ -451,6 +451,10 @@ extension ServerNetworkManager {
         registration: MCPRunRoutingCleanupReceipt? = nil
     ) {
         guard let displacedConnectionID = token.displacedConnectionID else { return }
+        if runIDByConnectionID[displacedConnectionID] == token.runID {
+            runIDByConnectionID.removeValue(forKey: displacedConnectionID)
+            advanceRunCatalogCausalWatermark(for: token.runID)
+        }
         #if DEBUG
             debugPendingPolicyReplacementSchedules.append((
                 existing: displacedConnectionID,
@@ -835,6 +839,14 @@ extension ServerNetworkManager {
         // Fence this exact connection generation in the domain host before any
         // cleanup suspension can let a parked invocation cross final admission.
         let removedConnectionGeneration = connectionLifecycleGenerationByID[id]
+        if let cleanupRunID {
+            let observed = runCatalogObservationByRunID[cleanupRunID]?.routeToken
+            if (observed?.connectionID == id && observed?.connectionLifecycleGeneration == removedConnectionGeneration)
+                || !runIDByConnectionID.contains(where: { $0.key != id && $0.value == cleanupRunID && runCatalogSocketIncarnation(for: $0.key) != nil })
+            {
+                advanceRunCatalogCausalWatermark(for: cleanupRunID)
+            }
+        }
         if let removedConnectionGeneration {
             await domainHost.cancelInvocations(
                 connectionID: id,
