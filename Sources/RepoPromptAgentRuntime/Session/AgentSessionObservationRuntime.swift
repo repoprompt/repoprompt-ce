@@ -241,7 +241,6 @@ package final class AgentSessionObservationRuntime {
                 sourceItemCount: session.items.count
             )
         )
-        let wasEligibleForBackgroundDelay = session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
         if reason == .liveMutation, let mutation {
             if var pendingSummary = session.pendingSourceItemsMutationSummary {
                 pendingSummary.merge(mutation)
@@ -283,8 +282,13 @@ package final class AgentSessionObservationRuntime {
             return
         }
 
-        let isEligibleForBackgroundDelay = session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
-        let promotesQueuedRefresh = wasEligibleForBackgroundDelay && !isEligibleForBackgroundDelay
+        // Only coalesce background updates behind a delay while the current provider run is streaming.
+        // Idle consumers such as routine check-ins may need a completed turn on the next actor turn.
+        let delaysForBackground = session.runState == .running
+            && session.activeRunOwnership.map { session.isCurrentRunAttemptForCurrentBinding($0) } == true
+            && session.pendingSourceItemsMutationSummary?.allowsIncrementalFinalTurnRebuild == true
+            && owner.persistence.presentation?.isActivelyPresenting(session) == false
+        let promotesQueuedRefresh = session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay && !delaysForBackground
         if session.derivedTranscriptRefreshTask != nil, !promotesQueuedRefresh {
             EditFlowPerf.end(
                 EditFlowPerf.Stage.Transcript.scheduleRefresh,
@@ -303,14 +307,11 @@ package final class AgentSessionObservationRuntime {
             scheduleSignpost,
             EditFlowPerf.Dimensions(status: reason.rawValue, outcome: "scheduled")
         )
-        // User and structural changes may be read by Remote immediately after submission.
-        // Keep their usual next-turn refresh, even when a delayed streaming refresh was queued first.
-        let delaysForBackground = isEligibleForBackgroundDelay
-            && owner.persistence.presentation?.isActivelyPresenting(session) == false
         session.pendingDerivedTranscriptRefreshReason = .liveMutation
         session.derivedTranscriptRefreshGeneration &+= 1
         let scheduledGeneration = session.derivedTranscriptRefreshGeneration
         session.derivedTranscriptRefreshTask?.cancel()
+        session.pendingDerivedTranscriptRefreshUsesLiveOutputDelay = delaysForBackground
         session.derivedTranscriptRefreshTask = Task { @MainActor [self, owner, session] in
             defer {
                 if session.derivedTranscriptRefreshGeneration == scheduledGeneration {
