@@ -1309,7 +1309,7 @@ package enum AgentTranscriptAnalyticsBuilder {
         }
     }
 
-    private static func turnCharacterEstimate(_ turn: AgentTranscriptTurn) -> Int {
+    private static func turnUTF8ByteCount(_ turn: AgentTranscriptTurn) -> Int {
         var count = turn.request?.text.utf8.count ?? 0
         for span in turn.responseSpans {
             for activity in span.activities {
@@ -1328,6 +1328,15 @@ package enum AgentTranscriptAnalyticsBuilder {
         return false
     }
 
+    private static func latestToolResult(_ previous: AgentChatItem?, _ candidate: AgentChatItem) -> AgentChatItem {
+        guard let previous else { return candidate }
+        if candidate.sequenceIndex != previous.sequenceIndex {
+            return candidate.sequenceIndex > previous.sequenceIndex ? candidate : previous
+        }
+        // Stable transcript ordering keeps the last stored activity when both keys tie.
+        return candidate.timestamp >= previous.timestamp ? candidate : previous
+    }
+
     package static func buildUpdatingFinalTurn(
         from transcript: AgentTranscript,
         previousTranscript: AgentTranscript,
@@ -1335,6 +1344,7 @@ package enum AgentTranscriptAnalyticsBuilder {
         selectedAgent: AgentProviderKind?
     ) -> AgentTranscriptAnalyticsSnapshot? {
         guard previousSnapshot.selectedAgent == selectedAgent,
+              let previousTranscriptByteCount = previousSnapshot.transcriptUTF8ByteCount,
               transcript.turns.count == previousTranscript.turns.count,
               let previousFinal = previousTranscript.turns.last,
               let currentFinal = transcript.turns.last,
@@ -1344,17 +1354,15 @@ package enum AgentTranscriptAnalyticsBuilder {
         else {
             return nil
         }
-        let previousTurnChars = turnCharacterEstimate(previousFinal)
-        let currentTurnChars = turnCharacterEstimate(currentFinal)
-        let previousEstimatedChars = (previousSnapshot.estimatedTranscriptTokens ?? 0) * 4
-        let updatedChars = max(0, previousEstimatedChars - previousTurnChars + currentTurnChars)
+        let unchangedPrefixByteCount = previousTranscriptByteCount - turnUTF8ByteCount(previousFinal)
+        guard unchangedPrefixByteCount >= 0 else { return nil }
         return AgentTranscriptAnalyticsSnapshot(
             observedReadFiles: previousSnapshot.observedReadFiles,
             latestWorkspaceContextItem: previousSnapshot.latestWorkspaceContextItem,
             latestManageSelectionItem: previousSnapshot.latestManageSelectionItem,
             latestContextBuilderItem: previousSnapshot.latestContextBuilderItem,
-            estimatedTranscriptTokens: updatedChars > 0 ? updatedChars / 4 : nil,
-            selectedAgent: selectedAgent
+            selectedAgent: selectedAgent,
+            transcriptUTF8ByteCount: unchangedPrefixByteCount + turnUTF8ByteCount(currentFinal)
         )
     }
 
@@ -1363,16 +1371,16 @@ package enum AgentTranscriptAnalyticsBuilder {
         var latestWorkspaceContextItem: AgentChatItem?
         var latestManageSelectionItem: AgentChatItem?
         var latestContextBuilderItem: AgentChatItem?
-        var totalCharacters = 0
+        var transcriptUTF8ByteCount = 0
 
         for turn in transcript.turns {
-            totalCharacters += turn.request?.text.utf8.count ?? 0
+            transcriptUTF8ByteCount += turn.request?.text.utf8.count ?? 0
             if let request = turn.request {
                 visitRequest?(request)
             }
             for span in turn.responseSpans {
                 for activity in span.activities {
-                    totalCharacters += activity.text.utf8.count
+                    transcriptUTF8ByteCount += activity.text.utf8.count
                     guard activity.itemKind == .toolCall || activity.itemKind == .toolResult,
                           !AgentTranscriptToolVisibilityPolicy.shouldSuppressActivity(activity)
                     else {
@@ -1392,11 +1400,11 @@ package enum AgentTranscriptAnalyticsBuilder {
                     guard row.kind == .toolResult else { continue }
                     switch normalizedToolName {
                     case "workspace_context":
-                        latestWorkspaceContextItem = row
+                        latestWorkspaceContextItem = latestToolResult(latestWorkspaceContextItem, row)
                     case "manage_selection":
-                        latestManageSelectionItem = row
+                        latestManageSelectionItem = latestToolResult(latestManageSelectionItem, row)
                     case "context_builder":
-                        latestContextBuilderItem = row
+                        latestContextBuilderItem = latestToolResult(latestContextBuilderItem, row)
                     case "read_file":
                         if let dto = ToolJSON.decodeResult(ReadFileDisplayPathReply.self, from: row.toolResultJSON),
                            let path = dto.displayPath?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1416,8 +1424,8 @@ package enum AgentTranscriptAnalyticsBuilder {
             latestWorkspaceContextItem: latestWorkspaceContextItem,
             latestManageSelectionItem: latestManageSelectionItem,
             latestContextBuilderItem: latestContextBuilderItem,
-            estimatedTranscriptTokens: totalCharacters > 0 ? totalCharacters / 4 : nil,
-            selectedAgent: selectedAgent
+            selectedAgent: selectedAgent,
+            transcriptUTF8ByteCount: transcriptUTF8ByteCount
         )
     }
 }

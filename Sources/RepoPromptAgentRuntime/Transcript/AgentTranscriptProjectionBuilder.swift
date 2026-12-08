@@ -658,7 +658,9 @@ package enum AgentTranscriptProjectionBuilder {
             context: buildContext,
             protectDetachedFocus: false
         )
-        let newFinalRows = projectionRows(for: newFinalBlocks)
+        // Tool blocks can straddle a row from another response span. The working rows,
+        // unlike the blocks that contain them, must remain in source sequence order.
+        let newFinalRows = projectionRows(for: newFinalBlocks).sorted { $0.sequenceIndex < $1.sequenceIndex }
 
         // Trim only the trailing blocks/rows belonging to the final turn.
         var workingBlocks = previousBaseProjection.workingBlocks

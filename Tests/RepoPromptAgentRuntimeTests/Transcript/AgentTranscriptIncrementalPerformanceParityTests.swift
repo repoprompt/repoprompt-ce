@@ -109,6 +109,131 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         }
     }
 
+    func testFinalTurnFastProjectionKeepsInterleavedResponseRowsInSourceOrder() throws {
+        let invocationID = UUID()
+        let items = [
+            AgentChatItem.user("Earlier request", sequenceIndex: 0),
+            AgentChatItem.assistant("Earlier reply.", sequenceIndex: 1),
+            AgentChatItem.user("Current request", sequenceIndex: 2),
+            AgentChatItem.toolCall(name: "read_file", invocationID: invocationID, argsJSON: #"{"path":"File.swift"}"#, sequenceIndex: 3),
+            AgentChatItem.system("Independent response span", sequenceIndex: 4),
+            AgentChatItem.toolResult(
+                name: "read_file", invocationID: invocationID, resultJSON: #"{"content":"result"}"#,
+                isError: false, sequenceIndex: 5
+            ),
+            AgentChatItem.assistant("Current reply.", sequenceIndex: 6)
+        ]
+        var previousTranscript = AgentTranscriptIO.importLegacyItems(items, terminalState: .running)
+        let finalIndex = try XCTUnwrap(previousTranscript.turns.indices.last)
+        let finalActivities = previousTranscript.turns[finalIndex].allActivities
+        let toolActivities = finalActivities.filter { $0.itemKind == .toolCall || $0.itemKind == .toolResult }
+        let otherActivities = finalActivities.filter { $0.itemKind == .system || $0.itemKind == .assistant }
+        let toolStart = try XCTUnwrap(toolActivities.first?.timestamp)
+        let otherStart = try XCTUnwrap(otherActivities.first?.timestamp)
+        let assistantIndex = try XCTUnwrap(otherActivities.firstIndex(where: { $0.itemKind == .assistant }))
+        previousTranscript.turns[finalIndex].responseSpans = [
+            AgentTranscriptProviderResponseSpan(startedAt: toolStart, activities: toolActivities),
+            AgentTranscriptProviderResponseSpan(startedAt: otherStart, activities: otherActivities)
+        ]
+        let previousBase = AgentTranscriptProjectionBuilder.buildWithCaches(
+            from: previousTranscript, protection: .none, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+        ).projection
+        let oldToolBlock = try XCTUnwrap(previousBase.workingBlocks.first(where: { $0.kind == .standaloneTool }))
+        XCTAssertEqual(oldToolBlock.rows.map(\.sequenceIndex), [3, 5], "The tool block spans the cross-span row at sequence 4")
+
+        var updatedTranscript = previousTranscript
+        updatedTranscript.turns[finalIndex].responseSpans[1].activities[assistantIndex].text += " Updated."
+        let fast = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
+            from: updatedTranscript,
+            previousTranscript: previousTranscript,
+            previousBaseProjection: previousBase,
+            previousWorkingProjection: AgentTranscriptProjectionBuilder.workingProjection(from: previousBase),
+            previousProtection: .none,
+            protection: .none,
+            turnCaches: [:]
+        ))
+        let full = AgentTranscriptProjectionBuilder.buildWithCaches(
+            from: updatedTranscript, protection: .none, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+        ).projection
+        XCTAssertEqual(full.workingRows.map(\.sequenceIndex), Array(0 ... 6))
+        XCTAssertEqual(fast.baseProjection, full)
+        XCTAssertEqual(fast.workingProjection, AgentTranscriptProjectionBuilder.workingProjection(from: full))
+    }
+
+    func testIncrementalAnalyticsPreservesUTF8RemaindersOnRepeatedShortAppends() throws {
+        let initialItems = [
+            AgentChatItem.user("x", sequenceIndex: 0),
+            AgentChatItem.assistant("oo", sequenceIndex: 1)
+        ]
+        var previousTranscript = AgentTranscriptIO.importLegacyItems(initialItems, terminalState: .running)
+        var previousAnalytics = AgentTranscriptAnalyticsBuilder.build(from: previousTranscript, selectedAgent: .claudeCode)
+        XCTAssertEqual(previousAnalytics.estimatedTranscriptTokens, 0)
+
+        for delta in ["a", "b", "é", "語", "z"] {
+            var updatedTranscript = previousTranscript
+            updatedTranscript.turns[0].responseSpans[0].activities[0].text += delta
+            let fullAnalytics = AgentTranscriptAnalyticsBuilder.build(from: updatedTranscript, selectedAgent: .claudeCode)
+            let incrementalAnalytics = try XCTUnwrap(AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+                from: updatedTranscript,
+                previousTranscript: previousTranscript,
+                previousSnapshot: previousAnalytics,
+                selectedAgent: .claudeCode
+            ))
+            XCTAssertEqual(incrementalAnalytics, fullAnalytics)
+            XCTAssertNil(AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+                from: updatedTranscript,
+                previousTranscript: previousTranscript,
+                previousSnapshot: AgentTranscriptAnalyticsSnapshot(selectedAgent: .claudeCode),
+                selectedAgent: .claudeCode
+            ), "A reset snapshot does not have exact byte evidence")
+            previousTranscript = updatedTranscript
+            previousAnalytics = incrementalAnalytics
+        }
+        XCTAssertEqual(previousAnalytics.estimatedTranscriptTokens, 2)
+    }
+
+    func testLatestWorkspaceContextUsesTranscriptOrderAcrossSpans() {
+        let start = Date(timeIntervalSince1970: 1000)
+
+        func contextResult(sequenceIndex: Int, offset: TimeInterval) -> AgentTranscriptActivity {
+            let id = UUID()
+            return AgentTranscriptActivity(
+                id: id,
+                timestamp: start.addingTimeInterval(offset),
+                sequenceIndex: sequenceIndex,
+                role: .toolExecution,
+                itemKind: .toolResult,
+                text: "{}",
+                toolExecution: AgentTranscriptToolExecution(
+                    stableExecutionID: id.uuidString,
+                    toolName: "workspace_context",
+                    invocationID: id,
+                    argsJSON: nil,
+                    resultJSON: "{}",
+                    toolIsError: false,
+                    status: .success
+                )
+            )
+        }
+
+        let firstExactTie = contextResult(sequenceIndex: 2, offset: 2)
+        let expected = contextResult(sequenceIndex: 2, offset: 2)
+        let olderAtSameSequence = contextResult(sequenceIndex: 2, offset: 1)
+        let olderSequence = contextResult(sequenceIndex: 1, offset: 3)
+        let transcript = AgentTranscript(turns: [
+            AgentTranscriptTurn(responseSpans: [
+                AgentTranscriptProviderResponseSpan(startedAt: start, activities: [firstExactTie, expected]),
+                AgentTranscriptProviderResponseSpan(startedAt: start, activities: [olderAtSameSequence, olderSequence])
+            ], startedAt: start)
+        ], nextSequenceIndex: 3)
+
+        XCTAssertEqual(transcript.allActivities.last?.id, expected.id)
+        XCTAssertEqual(
+            AgentTranscriptAnalyticsBuilder.build(from: transcript, selectedAgent: .claudeCode).latestWorkspaceContextItem?.id,
+            expected.id
+        )
+    }
+
     func testLinearCompactionAndConclusionTruncationPreserveExpectedTiersAndText() {
         let items = makeMultiTurnItems(turnCount: 150, longConclusions: true)
         let imported = AgentTranscriptIO.importLegacyItems(items, terminalState: .completed)
