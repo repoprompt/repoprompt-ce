@@ -544,12 +544,14 @@ extension PromptViewModel {
     func createBackgroundForkComposeTab(
         sourceTabID: UUID, named name: String? = nil,
         freshAgentSessionID: UUID? = nil,
+        schedulesWorkspaceSave: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ComposeTabState? {
         await createBackgroundComposeTab(
             strategy: .forkDuplicate(sourceTabID: sourceTabID), name: name,
             freshAgentSessionID: freshAgentSessionID,
+            schedulesWorkspaceSave: schedulesWorkspaceSave,
             isMutationContextCurrent: isMutationContextCurrent,
             onCreated: onCreated
         )
@@ -599,6 +601,7 @@ extension PromptViewModel {
         strategy: ComposeTabCreationStrategy = .duplicateCurrent,
         name: String? = nil,
         freshAgentSessionID: UUID? = nil,
+        schedulesWorkspaceSave: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         onCreated: (@MainActor (ComposeTabState) -> Bool)? = nil
     ) async -> ComposeTabState? {
@@ -624,18 +627,7 @@ extension PromptViewModel {
         refreshComposeTabsFromWorkspace(manager.workspaces[index])
 
         manager.markWorkspaceDirty()
-        if manager.domainWorkspaceAuthorityClient != nil,
-           let captured = manager.captureActiveWorkspaceForSave(source: .pollAndSaveState)
-        {
-            _ = await manager.saveWorkspaceAsync(
-                workspaceID: captured.workspaceID,
-                fileURL: captured.fileURL,
-                source: .pollAndSaveState,
-                recaptureActivationGeneration: captured.activationGeneration
-            )
-        } else {
-            manager.pollAndSaveState()
-        }
+        if schedulesWorkspaceSave { manager.pollAndSaveState() }
         return newTab
     }
 

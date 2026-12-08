@@ -893,7 +893,7 @@ extension AgentModeViewModel {
         #endif
         guard freshSessionCreationIsCurrent(creation), runtimeHost === host else { return nil }
         if requiresCarrier {
-            guard await workspaceManager.persistForegroundAgentCarrier(creation.bindingToken.bindingIdentity),
+            guard await workspaceManager.persistAgentCarrier(creation.bindingToken.bindingIdentity),
                   freshSessionCreationIsCurrent(creation), runtimeHost === host
             else {
                 failSessionCreation(creation, message: "The workspace could not save this new chat.")

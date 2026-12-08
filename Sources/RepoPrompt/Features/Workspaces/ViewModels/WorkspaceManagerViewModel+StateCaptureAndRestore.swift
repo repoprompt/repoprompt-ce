@@ -473,7 +473,7 @@ extension WorkspaceManagerViewModel {
     /// The new Agent writer needs its carrier in canonical storage before its first
     /// payload write. Join the regular workspace save owner, then read back the
     /// binding that matters even if a pin or selection edit superseded the document.
-    func persistForegroundAgentCarrier(_ binding: AgentPersistentSessionBindingIdentity) async -> Bool {
+    func persistAgentCarrier(_ binding: AgentPersistentSessionBindingIdentity) async -> Bool {
         guard let workspaceID = binding.workspaceID, activeWorkspaceID == workspaceID,
               activeAgentSessionID(forTabID: binding.tabID, inWorkspaceID: workspaceID) == binding.sessionID
         else { return false }
