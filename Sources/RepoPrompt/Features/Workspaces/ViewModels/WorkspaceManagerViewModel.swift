@@ -126,7 +126,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaceSearchReadinessFence.publish(nil)
             refreshSelectionMirrorContextRevision()
             synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "workspace_selection")
-            refreshAgentCreatorNameSource()
+            refreshAgentCreatorNameSource(leavingWorkspaceID: oldValue)
         }
     }
 

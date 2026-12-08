@@ -438,11 +438,32 @@ extension AgentSessionLinkRuntimeBridge {
     }
 
     func noteOversightWindowClosing(windowID: Int) {
+        parkOversightLinks(matching: { $0.windowID == windowID })
+    }
+
+    func noteOversightWorkspaceSwitching(windowID: Int, workspaceID: UUID) {
+        guard !isFrozenForTermination else { return }
+        launchCoordinator?.noteWorkspaceSwitch(windowID: windowID, leavingWorkspaceID: workspaceID)
+        parkOversightLinks(matching: { $0.windowID == windowID && $0.workspaceID == workspaceID })
+    }
+
+    /// The departing presenter may leave its executable host alive. Pause its links on that route
+    /// while the launch coordinator keeps tracking physical compose-tab placement.
+    func pauseOversightForWorkspaceSwitch(presentationWindowID: Int, routeID: Int, workspaceID: UUID) async {
+        guard !isFrozenForTermination else { return }
+        launchCoordinator?.noteWorkspaceSwitch(windowID: presentationWindowID, leavingWorkspaceID: workspaceID)
+        parkOversightLinks(matching: { $0.windowID == routeID && $0.workspaceID == workspaceID })
+        await invalidateWorkspace(workspaceID, windowID: routeID, reason: .workspaceSwitched)
+    }
+
+    private func parkOversightLinks(
+        matching endpointPredicate: (DomainAgentSessionLinkEndpointIdentity) -> Bool
+    ) {
         guard !isFrozenForTermination else { return }
         for (reference, bookkeeping) in bookkeepingByReference {
-            let closing = [bookkeeping.observerEndpoint, bookkeeping.targetEndpoint]
-                .filter { $0.windowID == windowID }
-            guard !closing.isEmpty, let token = bookkeeping.token,
+            let matching = [bookkeeping.observerEndpoint, bookkeeping.targetEndpoint]
+                .filter(endpointPredicate)
+            guard !matching.isEmpty, let token = bookkeeping.token,
                   let generation = bookkeeping.assertionGeneration
             else { continue }
             launchCoordinatorIfNeeded().noteWindowClose(

@@ -725,7 +725,9 @@ extension AgentSessionLinkRuntimeBridge {
 
         // First restoration/expectation fence: the incarnations resolved here must be byte-for-byte
         // the ones the caller proved before entering this transaction.
-        if let proof, !proof.matches(observer: observer, target: target) {
+        if let proof,
+           !proof.matches(observer: observer, target: target) || launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) == true
+        {
             return EstablishmentResult(outcome: .failed(.rebinding))
         }
         guard expectedEndpoints.matches(
@@ -929,7 +931,9 @@ extension AgentSessionLinkRuntimeBridge {
         // that rebound during the reserve hop can present the same endpoint identity with a fresh
         // pending proof, and reauthorizing that would grant against a transcript this process has
         // not proved it read.
-        if let proof, !proof.matches(observer: liveObserver, target: liveTarget) {
+        if let proof,
+           !proof.matches(observer: liveObserver, target: liveTarget) || launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) == true
+        {
             await authority.abandonReservation(reservation)
             bookkeepingByReference.removeValue(forKey: Self.reference(for: reservation))
             return EstablishmentResult(outcome: .failed(.rebinding))
@@ -1139,7 +1143,12 @@ extension AgentSessionLinkRuntimeBridge {
 
     /// Whether both proved incarnations are still live with the same authoritative hydration proof.
     func liveCandidatesStillMatch(_ proof: AgentSessionOversightRestorationProof) -> Bool {
-        guard let host,
+        let pair = AgentSessionOversightIntent(
+            observerSessionID: proof.observerEndpoint.sessionID,
+            targetSessionID: proof.targetEndpoint.sessionID
+        )
+        guard launchCoordinator?.isPausedForWorkspaceSwitch(pair: pair) != true,
+              let host,
               let observer = host.agentSessionLinkCandidate(for: proof.observerEndpoint, includeLocation: true),
               let target = host.agentSessionLinkCandidate(for: proof.targetEndpoint, includeLocation: true)
         else { return false }

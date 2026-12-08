@@ -535,6 +535,24 @@ extension AgentModeViewModel {
             // Deletion or explicit retirement may have taken the exact origin while preparation
             // or cleanup was suspended. Its drain owns release; never re-retain a retiring scope.
             if preservableExecutionHost() === outgoing { outgoing.scope.retainExecutableHost() }
+            // The new session-index owner has already invalidated this window's old presentation
+            // attachment. Honor any remaining current presenter before pausing the outgoing route.
+            if let departingWorkspaceID = outgoing.workspaceActivation?.key.owner.workspaceID,
+               departingWorkspaceID != workspace?.id,
+               !outgoing.scope.isRetiring,
+               !activityCoordinator.isDeleting(workspaceID: departingWorkspaceID),
+               !outgoing.scope.sessions.values.contains(where: { outgoing.scope.presentation.hasPresenter(for: $0) })
+            {
+                await pauseAgentSessionLinksForWorkspaceSwitch(
+                    routeID: outgoing.routeID,
+                    workspaceID: departingWorkspaceID
+                )
+                guard adoptionIsCurrent(), destinationIsCurrent() else {
+                    abandonPreparedDestination()
+                    settleRefusedDestination("destination changed while pausing oversight")
+                    return
+                }
+            }
             detachRunPresentation()
         }
         if let destination {

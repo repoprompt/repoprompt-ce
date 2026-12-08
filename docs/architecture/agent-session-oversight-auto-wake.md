@@ -474,10 +474,18 @@ Arbitrary cross-session text and agent tool arguments cannot stand in for that a
 
 ## Same-process window reopen
 
-Window close still revokes live authority, leases, queues, and wakes. Before teardown, the runtime
-bridge captures only reference-backed saved pairs in the existing launch coordinator. Its current
-parked reference owns restoration or an already-admitted Unlink; historical closed references only
-fence late cleanup. Exact endpoints, durable token, and assertion generation fence both paths.
+Window close and non-deletion workspace switches still revoke live authority, leases, queues, and
+wakes scoped to the departing window or `(windowID, workspaceID)` binding. Before teardown, the
+runtime bridge captures only reference-backed saved pairs in the existing launch coordinator (and
+marks observed waiting endpoints on the departing `(windowID, workspaceID)` as
+workspace-switch-paused so unhydrated saved links wait instead of retiring as `.bindingDrift`).
+Canonical workspace adoption pauses grants on the departing presenter's exact executable route
+while leaving retained execution running. A retained offscreen candidate cannot resume a waiting
+pair. The corresponding saved compose-tab descriptor must return.
+Workspace deletion (`WorkspaceActivityCoordinator.isDeleting(workspaceID:)`) does not park links.
+Its current parked reference owns restoration or an already-admitted Unlink; historical closed
+references only fence late cleanup. Exact endpoints, durable token, and assertion generation fence
+both paths.
 Parking survives transient hydration and sequential closes until a valid restoration proof enters
 the ordinary establishment path. Unlink and committed deletion forget intent; failed removal uses
 the existing cleanup warning/retry. Parking is process-local, preserves no capabilities, and adds no

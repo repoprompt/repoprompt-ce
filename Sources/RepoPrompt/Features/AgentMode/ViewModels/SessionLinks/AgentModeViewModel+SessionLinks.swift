@@ -793,6 +793,19 @@ extension AgentModeViewModel {
         )
     }
 
+    func pauseAgentSessionLinksForWorkspaceSwitch(routeID: Int, workspaceID: UUID) async {
+        #if DEBUG
+            let bridge = test_workspaceSwitchOversightBridge ?? AgentSessionLinkRuntimeBridge.shared
+        #else
+            let bridge = AgentSessionLinkRuntimeBridge.shared
+        #endif
+        await bridge.pauseOversightForWorkspaceSwitch(
+            presentationWindowID: windowID,
+            routeID: routeID,
+            workspaceID: workspaceID
+        )
+    }
+
     func monitorPillProps(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps? {
         runtimeSessionStore.presentation.monitorProps(for: endpoint)
     }
