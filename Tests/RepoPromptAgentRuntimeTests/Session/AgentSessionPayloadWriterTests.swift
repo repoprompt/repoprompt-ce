@@ -78,7 +78,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
                 storageCurrent = false
             case .competingWriter:
                 competingScope = fixture.store.makeScope()
-                let competitor = AgentTabSession(tabID: fixture.session.tabID)
+                let competitor = AgentTabSession(tabID: fixture.session.tabID, reconcileContextWindow: { _ in })
                 competitor.installPersistentSessionBinding(.init(
                     tabID: competitor.tabID, sessionID: fixture.payload.id, workspaceID: fixture.workspace.id
                 ))
@@ -162,9 +162,9 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9PayloadWriter-\(UUID().uuidString)")
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope: AgentSessionRuntimeStore.Scope
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let workspace: AgentSessionWorkspaceDescriptor
         let payload: AgentSession
         let writer: AgentSessionRuntimeStore.Writer

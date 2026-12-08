@@ -119,7 +119,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     }
 
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let queue = scope.saveQueue
         let id = UUID()
@@ -155,10 +155,10 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope: AgentSessionRuntimeStore.Scope
         let workspace: AgentSessionWorkspaceDescriptor
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let creation: AgentSessionCreationHandle
         let writer: AgentSessionRuntimeStore.Writer
         let payload: AgentSession
