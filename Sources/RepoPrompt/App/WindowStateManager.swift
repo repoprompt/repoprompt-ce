@@ -558,7 +558,7 @@ class WindowStatesManager: ObservableObject {
 
     /// Finds a window that's showing a specific workspace
     func findWindowState(showing workspaceId: UUID) -> WindowState? {
-        allWindows.first { $0.workspaceManager.activeWorkspace?.id == workspaceId }
+        allWindows.first { !$0.isClosing && $0.workspaceManager.activeWorkspaceID == workspaceId }
     }
 
     /// Counts how many windows are showing a specific workspace
@@ -585,7 +585,7 @@ class WindowStatesManager: ObservableObject {
             guard let self else { return }
             let snapshot = await windowSessionWriter.load()
             await MainActor.run {
-                let entries = snapshot?.windows.filter { !$0.isEphemeral } ?? []
+                let entries = Self.uniqueRestoreEntries(snapshot?.windows ?? [])
                 #if DEBUG
                     if let loadStartMS {
                         WorkspaceRestorePerfLog.log(
@@ -596,7 +596,7 @@ class WindowStatesManager: ObservableObject {
                 #endif
 
                 // Seed instance-number state from snapshot for deterministic restore
-                self.preseedInstanceNumberState(from: snapshot)
+                self.preseedInstanceNumberState(from: snapshot.map { WindowSessionSnapshot(version: $0.version, windows: entries) })
 
                 self.restoreQueue = entries
                 // Count every restore entry as in-progress before handing any out, so
@@ -617,6 +617,26 @@ class WindowStatesManager: ObservableObject {
                     }
                 #endif
             }
+        }
+    }
+
+    /// Keep the saved order of surviving entries and preserve the MCP identity of the preferred window.
+    static func uniqueRestoreEntries(_ entries: [WindowSessionEntry]) -> [WindowSessionEntry] {
+        var winnerByWorkspace: [UUID: Int] = [:]
+        func priority(_ entry: WindowSessionEntry) -> Int {
+            (entry.mcpToolsEnabled == true ? 4 : 0)
+                + (entry.lastFocused ? 2 : 0)
+                + (entry.workspaceInstanceNumber == 1 ? 1 : 0)
+        }
+        for (index, entry) in entries.enumerated() where !entry.isEphemeral && !entry.isSystemWorkspace {
+            guard let id = entry.workspaceID else { continue }
+            if let winner = winnerByWorkspace[id], priority(entries[winner]) >= priority(entry) { continue }
+            winnerByWorkspace[id] = index
+        }
+        return entries.enumerated().compactMap { index, entry in
+            guard !entry.isEphemeral else { return nil }
+            guard !entry.isSystemWorkspace, let id = entry.workspaceID else { return entry }
+            return winnerByWorkspace[id] == index ? entry : nil
         }
     }
 

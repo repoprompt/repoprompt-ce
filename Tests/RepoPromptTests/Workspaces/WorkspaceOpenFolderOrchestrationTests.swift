@@ -85,15 +85,29 @@ import XCTest
                 await barrier.arriveAndWait()
             }
 
-            async let firstOpen: Void = firstManager.openWorkspace(
-                fromFolderURL: folder,
-                behavior: .createNewWorkspace
-            )
-            async let secondOpen: Void = secondManager.openWorkspace(
-                fromFolderURL: folder,
-                behavior: .createNewWorkspace
-            )
-            _ = try await (firstOpen, secondOpen)
+            // Independent window requests must not cancel the winning activation when
+            // the other loses admission.
+            let firstOpen = Task {
+                try await firstManager.openWorkspace(fromFolderURL: folder, behavior: .createNewWorkspace)
+            }
+            let secondOpen = Task {
+                try await secondManager.openWorkspace(fromFolderURL: folder, behavior: .createNewWorkspace)
+            }
+            let outcomes = await [firstOpen.result, secondOpen.result]
+            var successfulOpens = 0
+            for outcome in outcomes {
+                switch outcome {
+                case .success:
+                    successfulOpens += 1
+                case let .failure(error):
+                    guard case let .activationBlocked(_, _, reason)? = error as? WorkspaceOpenError else {
+                        XCTFail("Unexpected folder open failure: \(error)")
+                        continue
+                    }
+                    XCTAssertTrue(reason.contains("already open or opening"), reason)
+                }
+            }
+            XCTAssertEqual(successfulOpens, 1)
 
             let snapshot = await firstManager.workspaceRoutingCatalogSnapshot()
             let routingSnapshot = try XCTUnwrap(snapshot)
@@ -102,8 +116,7 @@ import XCTest
             }
             XCTAssertEqual(matches.count, 1)
             XCTAssertEqual(matches.first?.isSavedWorkspace, true)
-            XCTAssertEqual(firstManager.activeWorkspaceID, matches.first?.id)
-            XCTAssertEqual(secondManager.activeWorkspaceID, matches.first?.id)
+            XCTAssertEqual([firstManager, secondManager].count { $0.activeWorkspaceID == matches.first?.id }, 1)
             XCTAssertEqual(
                 firstManager.workspaces.count(where: {
                     WorkspaceFolderOpenResolver.containsExactRoot(folder.path, in: $0)

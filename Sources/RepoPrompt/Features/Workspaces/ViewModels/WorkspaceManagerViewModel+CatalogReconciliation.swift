@@ -916,6 +916,7 @@ extension WorkspaceManagerViewModel {
         }
 
         if let preferred = workspace(withID: preferredActiveWorkspaceID), isEligible(preferred),
+           preferred.id == activeWorkspaceID || !isWorkspaceOccupied(preferred),
            preferred.id == activeWorkspaceID || domainWorkspaceRevisionsByID[preferred.id]?.dirtyRevision == nil
         {
             adoptProjectedActiveWorkspaceID(preferred.id)
@@ -923,7 +924,9 @@ extension WorkspaceManagerViewModel {
         }
         if let activeWorkspace, isEligible(activeWorkspace) { return }
         let fallback = workspaces.first { workspace in
-            isEligible(workspace) && (workspace.isEphemeral || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil)
+            isEligible(workspace)
+                && !isWorkspaceOccupied(workspace)
+                && (workspace.isEphemeral || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil)
         }
         adoptProjectedActiveWorkspaceID(fallback?.id)
     }
@@ -962,7 +965,7 @@ extension WorkspaceManagerViewModel {
             return
         }
         guard workspaceID != activeWorkspaceID else { return }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: workspaceID) else {
+        guard let activationLease = beginWindowActivation(workspace) else {
             setActiveWorkspaceID(nil)
             return
         }

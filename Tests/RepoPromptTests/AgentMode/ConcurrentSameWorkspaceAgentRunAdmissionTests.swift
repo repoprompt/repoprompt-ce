@@ -2911,6 +2911,7 @@ import XCTest
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let peer = WindowState(domainRuntime: runtime)
+            peer.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
             peer.workspaceManager.setWorkspaceSaveConflictHandlerForTesting { fields in
                 print("WORKSPACE_SAVE_CONFLICT \(fields.sorted { $0.key < $1.key })")
             }

@@ -403,6 +403,7 @@ import XCTest
                 try await AppDomainRuntimeComposition.shared.withRuntimeForTesting(fixture.runtime) {
                     let manager = WindowStatesManager.shared
                     let first = fixture.makeWindow(), latest = fixture.makeWindow()
+                    latest.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                     for window in [first, latest] {
                         await window.workspaceManager.awaitInitialized()
                         let result = await window.workspaceManager.requestWorkspaceSwitch(to: workspace, silent: true)
@@ -1757,9 +1758,40 @@ import XCTest
 
         // MARK: 6. Queued restore after startup
 
+        func testUnusedNavigationWindowCloseSurvivesStartupActivationAndAttachment() async throws {
+            final class CloseProbeWindow: NSWindow {
+                var onClose: (() -> Void)?
+                override func performClose(_ sender: Any?) {
+                    onClose?()
+                }
+            }
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                let hold = f.holdInitialResolution(window.workspaceManager)
+                try await f.wait(hold.entered)
+                let close = Signal("unused navigation window closed after startup")
+                let native = CloseProbeWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+                var closeRequests = 0
+                native.onClose = {
+                    closeRequests += 1
+                    close.fire()
+                }
+                defer { window.attachWindow(nil) }
+                window.closeUnusedNavigationWindow()
+                window.attachWindow(native)
+                XCTAssertEqual(closeRequests, 0)
+                hold.gate.release()
+                await window.workspaceManager.awaitInitialized()
+                await window.workspaceManager.awaitInitialWorkspaceActivationCompletion()
+                try await f.wait(close)
+                XCTAssertEqual(closeRequests, 1)
+            }
+        }
+
         func testWorkspaceColorsRestoreAcrossThirtyFiveWindows() async throws {
             let colors = WorkspaceColor.allCases.map { Optional($0.rawValue) } + [nil, "future-color"]
-            let coloredSeeds = colors.enumerated().map { index, color in
+            let coloredSeeds = (0 ..< 35).map { index in
+                let color = colors[index % colors.count]
                 let suffix = String(format: "%012d", index + 100)
                 let id = UUID(uuidString: "C0100000-0000-0000-0000-" + suffix)!
                 var model = Fixture.model(id: id, name: "Color fixture \(index)")
@@ -1767,7 +1799,7 @@ import XCTest
                 return model
             }
             let seeds = Fixture.standardSeeds.filter(\.isSystemWorkspace) + coloredSeeds
-            let targets = coloredSeeds + coloredSeeds + [coloredSeeds[0], coloredSeeds[6], coloredSeeds[13]]
+            let targets = coloredSeeds
             XCTAssertEqual(targets.count, 35)
             try await Fixture.run(seeds: seeds) { f in
                 let restores = targets.map { target in
@@ -1814,6 +1846,7 @@ import XCTest
                         try await f.wait(resolved)
                     }
                     XCTAssertEqual(window.workspaceSticker.state, .init(workspaceID: target.id, color: expected))
+                    XCTAssertEqual(window.workspaceManager.workspace(withID: edited.id)?.workspaceColor, .blue)
                 }
                 for target in coloredSeeds {
                     let document = try Data(contentsOf: f.workspaceURL(for: target))
@@ -4847,9 +4880,13 @@ import XCTest
 
                 manager.setCatalogRecordDecodeFailureForTesting(nil)
                 let recovered = await manager.consolidateDuplicateWorkspaces()
-                XCTAssertEqual(recovered.groupsConsolidated, 1, "decoded known-group cleanup still works: \(recovered)")
-                XCTAssertEqual(manager.activeWorkspaceID, canonical.id)
-                try await f.wait(chatRestoreEntered)
+                XCTAssertEqual(recovered.groupsDetected, 1)
+                XCTAssertEqual(recovered.groupsConsolidated, 0, "an occupied canonical workspace must not displace the duplicate window")
+                XCTAssertTrue(recovered.reassignedWindowIDs.isEmpty)
+                XCTAssertTrue(recovered.retiredWorkspaceIDs.isEmpty)
+                XCTAssertTrue(recovered.skipped.contains { $0.workspaceID == duplicate.id && $0.reason.contains("already open or opening") })
+                XCTAssertEqual(manager.activeWorkspaceID, duplicate.id)
+                XCTAssertEqual(canonicalManager.activeWorkspaceID, canonical.id)
             }
         }
 

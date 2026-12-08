@@ -67,8 +67,8 @@ extension WorkspaceManagerViewModel {
         if isRefreshing {
             return .blocked("Cannot switch workspaces while refresh is in progress.")
         }
-        guard let activationLease = workspaceActivityCoordinator.beginActivation(workspaceID: newWorkspace.id) else {
-            return .blocked("Workspace \"\(newWorkspace.name)\" is being deleted and cannot be activated.")
+        guard let activationLease = beginWindowActivation(newWorkspace) else {
+            return .blocked(workspaceActivationBlockedMessage(newWorkspace))
         }
         defer { workspaceActivityCoordinator.endActivation(activationLease) }
         #if DEBUG
@@ -335,7 +335,8 @@ extension WorkspaceManagerViewModel {
                     ) {
                         return cancellation
                     }
-                    guard let publishIndex = workspaceIndex(for: targetBeforeLoad.id),
+                    guard upgraded.id == newWorkspace.id,
+                          let publishIndex = workspaceIndex(for: targetBeforeLoad.id),
                           workspaces[publishIndex] == targetBeforeLoad
                     else {
                         return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
@@ -346,7 +347,9 @@ extension WorkspaceManagerViewModel {
                     print("Error reloading workspace from disk: \(error)")
                 }
             }
-            guard let loadedWorkspace = workspace(withID: newWorkspace.id) else {
+            guard let loadedWorkspace = workspace(withID: newWorkspace.id),
+                  loadedWorkspace.isSystemWorkspace == newWorkspace.isSystemWorkspace
+            else {
                 return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
             }
             guard loadedWorkspace.consolidatedIntoWorkspaceID == nil,
@@ -393,7 +396,10 @@ extension WorkspaceManagerViewModel {
                 ) {
                     return cancellation
                 }
-                guard workspaceIndex(for: upgraded.id) == nil else {
+                guard upgraded.id == newWorkspace.id,
+                      upgraded.isSystemWorkspace == newWorkspace.isSystemWorkspace,
+                      workspaceIndex(for: upgraded.id) == nil
+                else {
                     return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
                 }
                 workspaces.append(upgraded)

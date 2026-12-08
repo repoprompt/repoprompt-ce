@@ -509,6 +509,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     var isUnusedAutomaticChat: (@MainActor (UUID) -> Bool)?
     /// Set as the first statement of `prepareForWindowClose`; never reset.
     private(set) var isPreparingForWindowClose = false
+    #if DEBUG
+        /// Deliberate malformed legacy topology fixtures only. Normal window tests use real admission.
+        var allowsLegacyDuplicateWorkspaceForTesting = false
+    #endif
     /// Synchronous Window hook fired when a non-startup activation is requested, before any
     /// await, so a not-yet-dispatched restore can be retired in favor of explicit intent.
     var onNonStartupWorkspaceActivationRequested: (@MainActor () -> Void)?

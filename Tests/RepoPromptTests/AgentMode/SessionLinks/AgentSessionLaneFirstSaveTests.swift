@@ -2228,6 +2228,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             let uniquelyBound = { WindowStatesManager.shared.agentSessionLinkBindingCount(sessionID: sessionID) == 1 }
             XCTAssertTrue(uniquelyBound())
             try await withSecondRegisteredWindow { second in
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let originalWorkspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
                 let copy = try XCTUnwrap(second.workspaceManager.workspace(withID: fixture.workspaceID))
                 XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, fixture.workspaceID)
@@ -2285,6 +2286,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             }
             let endpoint = try XCTUnwrap(fixture.window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID))
             try await withSecondRegisteredWindow { second in
+                second.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let originalWorkspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
                 let copy = try XCTUnwrap(second.workspaceManager.workspace(withID: fixture.workspaceID))
                 let activationLoaded = expectation(description: "peer loaded workspace before publication")
@@ -2530,6 +2532,7 @@ final class AgentSessionLaneFirstSaveTests: XCTestCase {
             )
             let endpoint = try XCTUnwrap(viewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: parentTabID))
             try await withSecondRegisteredWindow { peer in
+                peer.workspaceManager.allowsLegacyDuplicateWorkspaceForTesting = true
                 let copy = try XCTUnwrap(peer.workspaceManager.workspace(withID: fixture.workspaceID))
                 _ = await peer.workspaceManager.switchWorkspace(to: copy, saveState: false, reason: "retireChildTest")
                 var projected = peer.workspaceManager.workspaces

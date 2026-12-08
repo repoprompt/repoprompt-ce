@@ -264,8 +264,10 @@ class WindowState: ObservableObject {
     enum CommandHandlingOutcome {
         case terminal(AppCommandExecutionResult)
         case retry(expectedRoot: WorkspaceRootSetKey, failure: AppCommandExecutionFailure)
-        case forward(WindowState, FolderRouteState)
+        case forward(WindowState, FolderRouteState, workspaceID: UUID)
     }
+
+    var closeUnusedNavigationWindowPending = false
 
     enum FolderTargetResolution {
         case resolved(ResolvedFolderTarget)
@@ -700,6 +702,7 @@ class WindowState: ObservableObject {
                 guard !self.isClosing else { return }
                 StartupPhaseLog.mark(.initCallbackStart, window: self.windowID)
                 self.applyPendingRestoreEntryIfPossible()
+                self.attemptUnusedNavigationWindowClose()
                 await self.processCommands()
             }
         }
@@ -747,6 +750,9 @@ class WindowState: ObservableObject {
             .filter { $0 == nil }
             .sink { [weak self] _ in
                 self?.requestWindowTitleUpdate(reason: .workspaceChanged)
+                if self?.closeUnusedNavigationWindowPending == true {
+                    Task { @MainActor [weak self] in self?.attemptUnusedNavigationWindowClose() }
+                }
             }
             .store(in: &cancellables)
         // Same-ID model edits (colour, rename) do not republish the active ID. The initial value is
@@ -968,8 +974,43 @@ class WindowState: ObservableObject {
         }
     }
 
+    func isSettledShowingWorkspace(_ workspaceID: UUID) -> Bool {
+        !isClosing && !hasUnfinishedRestoreExecution && workspaceManager.isInitialized
+            && !workspaceManager.isSwitchingWorkspace && workspaceManager.activeWorkspaceSwitch == nil
+            && workspaceManager.activeWorkspace?.id == workspaceID
+    }
+
+    /// Dispose only the unused system window created by a navigation request.
+    func closeUnusedNavigationWindow() {
+        closeUnusedNavigationWindowPending = true
+        attemptUnusedNavigationWindowClose()
+    }
+
+    func attemptUnusedNavigationWindowClose() {
+        guard closeUnusedNavigationWindowPending else { return }
+        if isClosing || (
+            workspaceManager.activeWorkspaceID != nil
+                && workspaceManager.activeWorkspace.map { $0.isSystemWorkspace && $0.repoPaths.isEmpty } != true
+        ) {
+            closeUnusedNavigationWindowPending = false
+            return
+        }
+        // Initialization, restore completion and native attachment each retry the same intent.
+        // Never close a window while it might still be acquiring a real workspace.
+        guard workspaceManager.isInitialized, !hasUnfinishedRestoreExecution, !workspaceManager.isSwitchingWorkspace,
+              workspaceManager.activeWorkspaceSwitch == nil, nsWindow != nil
+        else { return }
+        closeUnusedNavigationWindowPending = false
+        requestClose()
+    }
+
     /// Attempts to bring this window to the front if possible
     func focusWindowIfPossible() {
+        guard !isClosing else { return }
+        if MCPBackgroundModeCoordinator.shared.backgroundedWindowID == windowID {
+            MCPBackgroundModeCoordinator.shared.restore()
+        }
+        if nsWindow?.isMiniaturized == true { nsWindow?.deminiaturize(nil) }
         NSApplication.shared.activate(ignoringOtherApps: true)
         nsWindow?.makeKeyAndOrderFront(nil)
     }
