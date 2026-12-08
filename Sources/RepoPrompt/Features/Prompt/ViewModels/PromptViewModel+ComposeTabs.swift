@@ -624,7 +624,18 @@ extension PromptViewModel {
         refreshComposeTabsFromWorkspace(manager.workspaces[index])
 
         manager.markWorkspaceDirty()
-        manager.pollAndSaveState()
+        if manager.domainWorkspaceAuthorityClient != nil,
+           let captured = manager.captureActiveWorkspaceForSave(source: .pollAndSaveState)
+        {
+            _ = await manager.saveWorkspaceAsync(
+                workspaceID: captured.workspaceID,
+                fileURL: captured.fileURL,
+                source: .pollAndSaveState,
+                recaptureActivationGeneration: captured.activationGeneration
+            )
+        } else {
+            manager.pollAndSaveState()
+        }
         return newTab
     }
 

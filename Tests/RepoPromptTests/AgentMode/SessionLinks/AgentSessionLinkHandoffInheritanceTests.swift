@@ -8,6 +8,7 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
+@testable import RepoPromptMCPServer
 import RepoPromptSettingsCore
 import SwiftUI
 import XCTest
@@ -5407,6 +5408,347 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
                 XCTAssertEqual(outcome, .released)
             }
+        }
+
+        private struct CanonicalWindowHostFixture {
+            let directory: URL
+            let runtime: MCPDomainRuntime
+            let window: WindowState
+            let workspace: WorkspaceModel
+            let secondaryWorkspace: WorkspaceModel
+            let host: AgentSessionRuntimeHost
+            let sourceTabID: UUID
+            let sourceSession: AgentTabSession
+            let provider: AgentSessionLinkCapturingACPProvider
+            let responseGate: AgentSessionLinkACPResponseGate
+        }
+
+        private func activateCanonicalHandoffWorkspace(_ workspace: WorkspaceModel, in window: WindowState) async throws {
+            let manager = window.workspaceManager
+            try await AsyncTestWait.waitUntil("project the canonical handoff workspace") {
+                manager.workspace(withID: workspace.id) != nil
+            }
+            let result = await manager.requestWorkspaceSwitch(to: workspace, reason: "canonicalHandoffWitness", silent: true)
+            XCTAssertTrue(result.didSwitch, "Production workspace switch must complete")
+            let adopted = await window.agentModeViewModel.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+            XCTAssertTrue(adopted, "Canonical window must adopt the independent runtime host")
+            XCTAssertEqual(window.agentModeViewModel.runtimeHost.route.identity.kind, .independent)
+            XCTAssertEqual(window.agentModeViewModel.runtimeHost.workspaceActivation?.key.owner.workspaceID, workspace.id)
+        }
+
+        private func routeCanonicalScriptedACPProvider(_ session: AgentTabSession) async throws {
+            let runID = try XCTUnwrap(session.runID)
+            let controller = try XCTUnwrap(session.acpController)
+            let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
+            let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
+            var captured: MCPRunRoutingCleanupReceipt?
+            try await AsyncTestWait.waitUntil("canonical ACP controller routing receipt") {
+                captured = appHost.test_originatingRoutingCleanupReceipt()
+                return captured != nil
+            }
+            let receipt = try XCTUnwrap(captured)
+            let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+        }
+
+        private func makeCanonicalWindowHostFixture(
+            assistantReply: String = "Canonical host summary reply."
+        ) async throws -> CanonicalWindowHostFixture {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CanonicalHandoffHost-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "canonical-handoff-\(UUID().uuidString)", storageDirectory: directory,
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"),
+                externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            addTeardownBlock {
+                _ = await runtime.shutdown()
+                try? FileManager.default.removeItem(at: directory)
+            }
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            addTeardownBlock { @MainActor in
+                GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            }
+            let transport = MCPService(
+                controller: ServerController(), hostBootstrapOperation: {},
+                controllerStartOperation: {}, controllerFullShutdownOperation: {}
+            )
+            addTeardownBlock { await transport.fullShutdown() }
+            let gate = try AgentSessionLinkACPResponseGate(directory: directory)
+            addTeardownBlock { gate.release() }
+            let script = try AgentSessionLinkACPServerScript.write(to: directory)
+            let provider = AgentSessionLinkCapturingACPProvider(
+                providerID: .openCode,
+                commandPath: script.path,
+                environment: [
+                    "ACP_HOLD_METHOD": "session/prompt",
+                    "ACP_RESPONSE_GATE": gate.path,
+                    "ACP_ASSISTANT_TEXT_ON_PROMPT": assistantReply
+                ]
+            )
+            provider.usesDefaultNormalizer = true
+            let providerResources = AgentRunProviderComposition(
+                headless: { _, _ in preconditionFailure("Canonical handoff fixture only launches ACP") },
+                acp: { _, _ in provider },
+                controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+            )
+            let sourceTabID = UUID()
+            let sourceSessionID = UUID()
+            let sourceTab = ComposeTabState(id: sourceTabID, name: "Canonical Source", activeAgentSessionID: sourceSessionID)
+            var workspace = WorkspaceModel(
+                name: "Canonical Handoff A",
+                repoPaths: [],
+                customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+            )
+            workspace.composeTabs = [sourceTab]
+            workspace.activeComposeTabID = sourceTabID
+            var secondaryWorkspace = WorkspaceModel(
+                name: "Canonical Handoff B",
+                repoPaths: [],
+                customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+            )
+            let secondaryTab = ComposeTabState(name: "Secondary")
+            secondaryWorkspace.composeTabs = [secondaryTab]
+            secondaryWorkspace.activeComposeTabID = secondaryTab.id
+            let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+            for candidate in [workspace, secondaryWorkspace] {
+                let created = try await authority.create(
+                    candidate,
+                    fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(candidate.id.uuidString).json")
+                )
+                XCTAssertEqual(created.disposition, .applied)
+            }
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                .init(
+                    id: sourceSessionID,
+                    workspaceID: workspace.id,
+                    composeTabID: sourceTabID,
+                    name: "Canonical Source",
+                    items: [
+                        AgentChatItemPersist(from: .user("Source user prompt", sequenceIndex: 0)),
+                        AgentChatItemPersist(from: .assistant("Source assistant reply", sequenceIndex: 1))
+                    ],
+                    agentKind: AgentProviderKind.openCode.rawValue
+                ),
+                for: workspace
+            )
+            let window = WindowState(
+                domainRuntime: runtime,
+                visibleAgentProviderResources: providerResources,
+                mcpTransport: transport
+            )
+            window.apiSettingsViewModel.isOpenCodeConnected = true
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                let activeHost = window.agentModeViewModel.runtimeHost
+                if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                    WindowStatesManager.shared.unregisterWindowState(window)
+                    await window.tearDown()
+                }
+                if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                    _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+                }
+            }
+            try await activateCanonicalHandoffWorkspace(workspace, in: window)
+            let host = window.agentModeViewModel.runtimeHost
+            addTeardownBlock { @MainActor in
+                if !host.scope.hasReleasedWriterClaims {
+                    _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+                }
+            }
+            let vm = window.agentModeViewModel
+            try await AsyncTestWait.waitUntil("select the saved canonical tab") { vm.currentTabID == sourceTabID }
+            let sourceSession = await vm.ensureSessionReady(tabID: sourceTabID)
+            XCTAssertEqual(sourceSession.activeAgentSessionID, sourceSessionID)
+            XCTAssertTrue(sourceSession.hasLoadedPersistedState)
+            XCTAssertEqual(sourceSession.items.count, 2)
+            sourceSession.selectedAgent = .openCode
+            sourceSession.oversight.autoWakeOnUpdates = false
+            vm.setAgentModeActive(true)
+            try await AsyncTestWait.waitUntil("canonical source session publishes submit target") {
+                vm.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession) != nil
+            }
+            return .init(
+                directory: directory,
+                runtime: runtime,
+                window: window,
+                workspace: workspace,
+                secondaryWorkspace: secondaryWorkspace,
+                host: host,
+                sourceTabID: sourceTabID,
+                sourceSession: sourceSession,
+                provider: provider,
+                responseGate: gate
+            )
+        }
+
+        func testCanonicalHostProviderSwitchExactOwnerProbeAndApplyDiscard() async throws {
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            XCTAssertEqual(fixture.host.route.identity.kind, .independent)
+            XCTAssertTrue(fixture.host.workspaceActivation?.owns(scope: fixture.host.scope, route: fixture.host.route) == true)
+
+            // Exercises the canonical WindowStateComposition exact-owner probe (not the #if DEBUG legacy branch).
+            let probe = try XCTUnwrap(vm.providerSwitchExactOwnerProbe)
+            XCTAssertTrue(probe(session))
+            let replacement = AgentTabSession(tabID: fixture.sourceTabID)
+            try replacement.testInstallPersistentSessionBinding(sessionID: XCTUnwrap(session.activeAgentSessionID))
+            XCTAssertFalse(probe(replacement), "Canonical exact-owner probe must reject a same-ID replacement session")
+            XCTAssertFalse(probe(AgentTabSession(tabID: UUID())))
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(preview.building)
+            XCTAssertNil(preview.failure, "Preview failure: \(preview.failure ?? "nil")")
+            XCTAssertNotNil(preview.chosen, "Preview selected: \(String(describing: preview.selected)), choices: \(preview.choices.map { "\($0.mode):unavailable=\($0.unavailable ?? "nil"):hidden=\($0.hidden)" })")
+            XCTAssertTrue(vm.providerSwitchPreviewAdmission(preview).isAdmissible(forcing: false), "Preview admission: \(vm.providerSwitchPreviewAdmission(preview))")
+            XCTAssertNotNil(vm.makeComposerSubmitTarget(tabID: session.tabID, session: session), "Submit target nil")
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied, "Canonical host must apply provider switch through its independent writer")
+            XCTAssertEqual(session.selectedModelRaw, "destination-model")
+            XCTAssertNotNil(session.pendingHandoff.payload)
+
+            let discarded = await vm.discardProviderSwitchHandover(tabID: session.tabID)
+            XCTAssertTrue(discarded, "Canonical host must discard pending provider switch through its independent writer")
+            XCTAssertNil(session.pendingHandoff.payload)
+        }
+
+        func testCanonicalHostHandoffPersistsBeforeInheritanceAndRetriesFailedFirstSave() async throws {
+            enum ExpectedCanonicalSaveFailure: Error { case failed }
+
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let cutoffItemID = try XCTUnwrap(fixture.sourceSession.items.last?.id)
+            let parentEndpoint = try XCTUnwrap(
+                fixture.host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: fixture.sourceTabID)
+            )
+            var events: [String] = []
+            let originalSaver = fixture.host.scope.persistence.saver
+            defer { fixture.host.scope.persistence.saver = originalSaver }
+
+            // 1. Failed first save on the canonical independent host retains blocked destination until explicit retry.
+            fixture.host.scope.persistence.saver = { _, _, _ in
+                throw ExpectedCanonicalSaveFailure.failed
+            }
+            var inheritanceCalled = false
+            vm.test_setAgentSessionLinkInheritanceHandler { _, _ in
+                inheritanceCalled = true
+                return .empty
+            }
+            var partialFailure: SessionAdminPartialForkError?
+            do {
+                _ = try await vm.prepareHandoffToNewTab(
+                    upToItemID: cutoffItemID,
+                    destinationAgent: fixture.sourceSession.selectedAgent,
+                    destinationModelRaw: fixture.sourceSession.selectedModelRaw,
+                    destinationReasoningEffortRaw: fixture.sourceSession.selectedReasoningEffortRaw
+                )
+                XCTFail("Failed first save must not complete canonical Handoff")
+            } catch let failure as SessionAdminPartialForkError {
+                partialFailure = failure
+            }
+            let failure = try XCTUnwrap(partialFailure)
+            XCTAssertEqual(failure.code, "persist_failed")
+            XCTAssertFalse(inheritanceCalled)
+            let failedDestination = try XCTUnwrap(fixture.host.scope.sessions.values.first {
+                $0.activeAgentSessionID == failure.sessionID
+            })
+            let retry = try XCTUnwrap(vm.captureSessionCreationRetry(for: failedDestination))
+            fixture.host.scope.persistence.saver = originalSaver
+            let retried = await vm.retrySessionInitialSave(retry)
+            XCTAssertTrue(retried, "Explicit retry on canonical host must complete first durable save")
+            XCTAssertEqual(
+                failedDestination.qualifiedRestorationReadiness,
+                .authoritative(retry.bindingToken, .freshBindingDurablyCreated)
+            )
+
+            // 2. Normal canonical Handoff persists before inheritance and activates the new child tab.
+            fixture.host.scope.persistence.saver = { payload, workspace, count in
+                if payload.id != fixture.sourceSession.activeAgentSessionID {
+                    XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
+                    events.append("save")
+                }
+                return try await originalSaver(payload, workspace, count)
+            }
+            vm.test_setAgentSessionLinkInheritanceHandler { parent, child in
+                XCTAssertEqual(parent, parentEndpoint)
+                XCTAssertNotEqual(child, parent)
+                XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, fixture.sourceTabID)
+                events.append("inherit")
+                return .empty
+            }
+            let destinationTabID = try await vm.prepareHandoffToNewTab(
+                upToItemID: cutoffItemID,
+                destinationAgent: fixture.sourceSession.selectedAgent,
+                destinationModelRaw: fixture.sourceSession.selectedModelRaw,
+                destinationReasoningEffortRaw: fixture.sourceSession.selectedReasoningEffortRaw
+            )
+            XCTAssertEqual(events, ["save", "inherit"])
+            XCTAssertEqual(fixture.window.promptManager.activeComposeTabID, destinationTabID)
+            XCTAssertNotNil(fixture.host.scope.sessions[destinationTabID])
+            XCTAssertEqual(fixture.host.route.identity.kind, .independent)
+        }
+
+        func testCanonicalHostSummaryGenerationWithoutDebugShortcutSettlesAcrossPresenterSwitch() async throws {
+            let reply = "Canonical runtime summary completed without presenter."
+            let fixture = try await makeCanonicalWindowHostFixture(assistantReply: reply)
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+
+            // Explicitly prove zero DEBUG summary shortcuts are installed.
+            XCTAssertNil(vm.test_providerSwitchGeneration)
+            XCTAssertNil(vm.test_providerSwitchGenerationStart)
+
+            await vm.openProviderSwitchPreview(agent: .codexExec, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(preview.building)
+            XCTAssertNil(preview.failure, "Summary preview failure: \(preview.failure ?? "nil")")
+            XCTAssertNotNil(preview.wordLimit, "Summary preview wordLimit nil; choices: \(preview.choices.map { "\($0.mode):unavailable=\($0.unavailable ?? "nil")" })")
+            XCTAssertNil(vm.providerSwitchPreviewBlocker(preview), "Summary preview blocker: \(vm.providerSwitchPreviewBlocker(preview) ?? "nil")")
+            let previewID = preview.id
+            let generationTask = Task { @MainActor in
+                await vm.generateProviderSwitchHandover(previewID)
+            }
+            try await AsyncTestWait.waitUntil("canonical summary launches scripted ACP provider") {
+                session.agentTask != nil && session.acpController != nil && session.runID != nil
+            }
+            let producer = try XCTUnwrap(session.agentTask)
+            try await routeCanonicalScriptedACPProvider(session)
+            try await fixture.responseGate.waitUntilEntered()
+            await generationTask.value
+
+            // Switch the window to workspace B while generation is held in flight: zero presenter on A.
+            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
+            XCTAssertFalse(vm.runtimeHost === fixture.host)
+            XCTAssertFalse(fixture.host.scope.presentation.hasPresenter(for: session))
+            XCTAssertNil(vm.providerSwitchPreview, "Replacing the presenter must clear the outgoing preview")
+
+            // Release the scripted ACP turn and wait for canonical runtime settlement with no presenter.
+            fixture.responseGate.release()
+            await producer.value
+            let summaryReceipt = fixture.host.scope.handoff.providerSwitchSummary(for: session)
+            guard case let .generated(settledText, _)? = summaryReceipt?.outcome else {
+                let terminal = session.lastTerminalCommitRevision?.terminalState.rawValue ?? "nil"
+                let itemsSummary = session.items.map { "\($0.kind.rawValue):\($0.text.prefix(40))" }
+                return XCTFail("Expected canonical Summary outcome on detached host. receipt=\(String(describing: summaryReceipt)) terminal=\(terminal) model=\(session.selectedModelRaw) prompted=\(fixture.provider.promptedMessages.count) items=\(itemsSummary)")
+            }
+            XCTAssertEqual(settledText, reply)
+            XCTAssertNil(vm.providerSwitchPreview, "Workspace B presenter must not receive workspace A's settled preview")
+            XCTAssertEqual(fixture.provider.promptedMessages.count, 1)
+
+            // Switch back to workspace A and reopen preview: completed summary is immediately reused.
+            try await activateCanonicalHandoffWorkspace(fixture.workspace, in: fixture.window)
+            XCTAssertTrue(vm.runtimeHost === fixture.host, "Returning to workspace A must reattach the retained canonical host")
+            await vm.openProviderSwitchPreview(agent: .codexExec, model: "destination-model", tabID: session.tabID)
+            let reopened = try XCTUnwrap(vm.providerSwitchPreview)
+            XCTAssertFalse(reopened.building)
+            XCTAssertEqual(reopened.generatedSummary?.text, reply)
         }
 
         func testProviderSwitchScaleThreeHundredSavedChatsThreeWindowsTenLinks() async throws {

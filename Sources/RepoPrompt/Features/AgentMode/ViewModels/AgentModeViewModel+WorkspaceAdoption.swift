@@ -545,6 +545,10 @@ extension AgentModeViewModel {
             }
             destination.scope.retainExecutableHost()
             workspaceHostBinding.host = destination
+            if destination !== outgoing {
+                providerSwitchPreview = nil
+                providerSwitchBackgroundOutcome = nil
+            }
             if preservesOrigin, outgoing !== destination { retireEmptyDetachedHost(outgoing) }
             finishDestructiveWorkspaceAdoption(owner)
             synchronizeRunPresentationAttachments(previous: [:])

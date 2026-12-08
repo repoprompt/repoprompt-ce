@@ -1377,16 +1377,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
         installAdministrationComposition(runtimeSessionStore.administration)
         installWorktreeComposition(runtimeSessionStore.worktrees)
-        if canonicalWorkspaceHostPreparation != nil {
+        #if DEBUG
+            if canonicalWorkspaceHostPreparation != nil {
+                installBootstrapPlaceholderLinkExecution()
+            } else {
+                installLegacyLinkExecution()
+                configureCodexRuntime(codexCoordinator)
+                claudeCoordinator.installHostCapabilities(
+                    makeClaudeCoordinatorHostCapabilities(),
+                    providerBindingService: providerBindingService
+                )
+            }
+        #else
             installBootstrapPlaceholderLinkExecution()
-        } else {
-            installLegacyLinkExecution()
-            configureCodexRuntime(codexCoordinator)
-            claudeCoordinator.installHostCapabilities(
-                makeClaudeCoordinatorHostCapabilities(),
-                providerBindingService: providerBindingService
-            )
-        }
+        #endif
         observeCodexComputerUseSetting()
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
@@ -1423,9 +1427,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduleInitialSkillCatalogRefresh()
         sessionIndexStore.delegate = self
         workspaceSwitchProvider.delegate = self
-        if canonicalWorkspaceHostPreparation == nil {
-            _ = runService
-        }
+        #if DEBUG
+            if canonicalWorkspaceHostPreparation == nil {
+                _ = runService
+            }
+        #endif
     }
 
     #if DEBUG

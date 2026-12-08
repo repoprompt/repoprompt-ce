@@ -1,11 +1,13 @@
 import Combine
 import Foundation
+import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
 import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
 import RepoPromptDomainRuntime
+@testable import RepoPromptMCPServer
 import RepoPromptProviderQuota
 import RepoPromptSecureStorage
 import RepoPromptSettingsCore
@@ -2567,6 +2569,172 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         await retryTask.value
 
         await vm.test_retireAndCancelFixture()
+    }
+
+    func testCanonicalWindowPreAdoptionBootstrapRefusesLegacyStartAndPostAdoptionSubmitsThroughIndependentHost() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalComposerSubmit-\(UUID().uuidString)", isDirectory: true)
+        let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-composer-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let reply = "Canonical composer reply."
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .openCode,
+            commandPath: script.path,
+            environment: ["ACP_ASSISTANT_TEXT_ON_PROMPT": reply]
+        )
+        provider.usesDefaultNormalizer = true
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("Canonical composer test only launches ACP") },
+            acp: { _, _ in provider },
+            controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+        )
+
+        let window = WindowState(
+            domainRuntime: runtime,
+            visibleAgentProviderResources: providerResources,
+            mcpTransport: transport
+        )
+        window.apiSettingsViewModel.isOpenCodeConnected = true
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+        let agent = window.agentModeViewModel
+        let bootstrapHost = agent.runtimeHost
+
+        // 1. Pre-adoption canonical window refuses legacy startAgentRun without spawning a provider.
+        XCTAssertNotNil(agent.canonicalWorkspaceHostPreparation)
+        let preAdoptionOutcome = AgentRunStartOutcomeRecorder()
+        let preAdoptionResult = await agent.startAgentRun(
+            tabID: UUID(),
+            initialMessage: "Should refuse pre-adoption",
+            startOutcome: preAdoptionOutcome
+        )
+        XCTAssertEqual(preAdoptionResult, .preDispatchRejected(message: AgentModeViewModel.staleComposerSubmitTargetMessage))
+        XCTAssertFalse(preAdoptionOutcome.outcome.didStart)
+        XCTAssertTrue(provider.promptedMessages.isEmpty)
+
+        // 2. Adopt canonical workspace via DomainWorkspaceAuthorityClient -> independent AgentSessionRuntimeHost.
+        let sourceTab = ComposeTabState(name: "Canonical Composer")
+        var workspace = WorkspaceModel(
+            name: "Canonical Composer Workspace",
+            repoPaths: [repoURL.path],
+            customStoragePath: directory.appendingPathComponent("sessions", isDirectory: true)
+        )
+        workspace.composeTabs = [sourceTab]
+        workspace.activeComposeTabID = sourceTab.id
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let created = try await authority.create(
+            workspace,
+            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        )
+        XCTAssertEqual(created.disposition, .applied)
+
+        try await AsyncTestWait.waitUntil("project canonical composer workspace") {
+            window.workspaceManager.workspace(withID: workspace.id) != nil
+        }
+        let switched = await window.workspaceManager.requestWorkspaceSwitch(
+            to: workspace, reason: "canonicalComposerWitness", silent: true
+        )
+        XCTAssertTrue(switched.didSwitch)
+        let adopted = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+        XCTAssertTrue(adopted)
+
+        let host = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !host.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+            }
+        }
+        XCTAssertFalse(host === bootstrapHost)
+        XCTAssertEqual(host.route.identity.kind, .independent)
+        XCTAssertEqual(host.workspaceActivation?.key.owner.workspaceID, workspace.id)
+        XCTAssertTrue(host.workspaceActivation?.isCurrent == true)
+
+        // 3. Submit through real composer projection + claim + executePresentedComposerSubmitAttempt on the canonical host.
+        let navigation = AgentModeNavigationController(isSystemWorkspaceMode: workspace.isSystemWorkspace)
+        navigation.onAppear(isSystem: workspace.isSystemWorkspace, windowState: window, agentModeVM: agent)
+        let editorTabID = try XCTUnwrap(agent.currentTabID)
+        let editorSession = await agent.ensureSessionReady(tabID: editorTabID)
+        editorSession.selectedAgent = .openCode
+        var presentedTarget: AgentComposerSubmitTarget?
+        try await AsyncTestWait.waitUntil("canonical composer publishes submit target") {
+            presentedTarget = AgentComposerProjection.props(vm: agent, subject: .currentTab).submitTarget
+            return presentedTarget != nil
+        }
+        let target = try XCTUnwrap(presentedTarget)
+        let prompt = "Submit through canonical independent runtime host"
+        let attempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: prompt
+        )
+        guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
+            return XCTFail("Canonical composer failed to claim input")
+        }
+        let sendTask = Task { @MainActor in
+            await agent.executePresentedComposerSubmitAttempt(text: prompt, claim: claim)
+        }
+        var activeSession: AgentTabSession?
+        try await AsyncTestWait.waitUntil("canonical composer launches scripted ACP provider") {
+            guard let destinationTabID = agent.currentTabID,
+                  let candidate = host.scope.sessions[destinationTabID],
+                  candidate.acpController != nil, candidate.runID != nil else { return false }
+            activeSession = candidate
+            return true
+        }
+        let session = try XCTUnwrap(activeSession)
+        let runID = try XCTUnwrap(session.runID)
+        let controller = try XCTUnwrap(session.acpController)
+        let controllerHost = await controller.hostForRoutingHandoff(expectedRunID: runID)
+        let appHost = try XCTUnwrap(controllerHost as? ACPAgentSessionAppHost)
+        var captured: MCPRunRoutingCleanupReceipt?
+        try await AsyncTestWait.waitUntil("canonical composer routing receipt") {
+            captured = appHost.test_originatingRoutingCleanupReceipt()
+            return captured != nil
+        }
+        let receipt = try XCTUnwrap(captured)
+        let generation = try XCTUnwrap(receipt.routingWaitGeneration)
+        await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
+        await sendTask.value
+        if let producer = session.agentTask { await producer.value }
+
+        try await AsyncTestWait.waitUntil("canonical composer turn settles and saves") {
+            !session.runState.isActive && session.lastTerminalCommitRevision?.terminalState == .completed
+        }
+        XCTAssertEqual(provider.promptedMessages.count, 1)
+        XCTAssertTrue(session.items.contains(where: { $0.kind == .assistant && $0.text.contains(reply) }))
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        let stored = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+        XCTAssertNotNil(stored, "Canonical composer turn must durably persist under the workspace store")
     }
 }
 
