@@ -523,10 +523,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.sessions
     }
 
-    private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, _ mutate: () -> Void) {
+    private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, keepsOversight: Bool = false, publishWillChange: Bool = true, _ mutate: () -> Void) {
         let previous = runtimeSessionStore.sessions
         // Preserve @Published's will-change ordering without a second stored dictionary.
-        objectWillChange.send()
+        if publishWillChange {
+            objectWillChange.send()
+        }
         mutate()
         // Reset the presentation for the requested removal even while its writer drains.
         if let shouldClearDisclosure {
@@ -539,7 +541,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         syncSidebarUIState(refresh: true, reason: .sessionList)
         // One eager revocation hook covering every live-session removal path (tab close, stash,
         // delete, MCP control teardown) instead of five separate call sites that could drift.
-        notifyAgentSessionLinkBindingsChanged(previous: previous)
+        if keepsOversight {
+            AgentSessionLinkRuntimeBridge.shared.noteCandidateReadinessChanged()
+            agentSessionLinkPruneProjections()
+        } else {
+            notifyAgentSessionLinkBindingsChanged(previous: previous)
+        }
         syncAttentionNotificationObservers()
     }
 
@@ -558,6 +565,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func clearRuntimeSessions() {
         applyRuntimeSessionMutation(removing: { _ in true }) {
             runtimeSessionStore.removeAllSessions()
+        }
+    }
+
+    func detachUnavailableRuntimeSession(tabID: UUID) {
+        applyRuntimeSessionMutation(removing: { $0 == tabID }, keepsOversight: true, publishWillChange: false) {
+            runtimeSessionStore.removeSession(tabID: tabID)
         }
     }
 
@@ -1475,6 +1488,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testWorkspaceFileContextStore: WorkspaceFileContextStore? = nil,
             testPromptManager: PromptViewModel? = nil,
             testWorkspaceManager: WorkspaceManagerViewModel? = nil,
+            testOracleViewModel: OracleViewModel? = nil,
             testCodexActiveToolQuery: CodexActiveToolQuery? = nil,
             testCodexManagedAuthRecovery: (any CodexManagedAuthRecovering)? = nil,
             testCodexHookApprovalSettingsProvider: (any CodexHookApprovalSettingsProviding)? = nil,
@@ -1504,6 +1518,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             promptManager = testPromptManager
             workspaceFileContextStore = testWorkspaceFileContextStore
             workspaceManager = testWorkspaceManager
+            oracleViewModel = testOracleViewModel
             mcpServer = testMCPServer
             self.attachmentPersistenceIsSuppressed = attachmentPersistenceIsSuppressed
             modelRouterSettingsStore = testModelRouterSettingsStore

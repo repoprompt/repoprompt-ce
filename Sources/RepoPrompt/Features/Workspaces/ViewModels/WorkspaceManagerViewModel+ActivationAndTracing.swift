@@ -1098,6 +1098,21 @@ extension WorkspaceManagerViewModel {
         return workspaceFileURL(for: workspace, baseRoot: currentBaseRoot)
     }
 
+    /// A projection-only removal must use the accepted document witness, not a synthesized
+    /// filename when the authority-backed catalog has lost its registration.
+    func qualifiedUnavailableTabDocument(for workspace: WorkspaceModel) -> URL? {
+        if workspace.isEphemeral { return workspaceFileURL(for: workspace).standardizedFileURL }
+        guard workspace.consolidatedIntoWorkspaceID == nil else { return nil }
+        if domainWorkspaceAuthorityClient != nil {
+            guard let document = domainWorkspaceFileURLsByID[workspace.id]?.standardizedFileURL,
+                  domainWorkspaceHealthByID[workspace.id]?.acceptsMutations != false,
+                  workspace.customStoragePath.map({ $0.standardizedFileURL.path == document.deletingLastPathComponent().path }) != false
+            else { return nil }
+            return document
+        }
+        return workspaceFileURL(for: workspace).standardizedFileURL
+    }
+
     nonisolated func workspaceFileURL(for workspace: WorkspaceModel, baseRoot: URL) -> URL {
         // Keep document identity separate from transient sidecars, including read-only lookup
         // of legacy ephemeral documents. Save admission still rejects ephemeral workspaces.

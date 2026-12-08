@@ -1162,6 +1162,16 @@ extension OracleViewModel {
     /// to avoid overwriting disk content with empty messages.
     @discardableResult
     func autosaveSession(_ session: ChatSession) async throws -> URL {
+        // Every app-managed Chat file save enters through this MainActor owner. Register
+        // before hopping to storage so projection admission cannot race its submission.
+        if let tabID = session.composeTabID {
+            beginTabChatWork(for: tabID)
+        }
+        defer {
+            if let tabID = session.composeTabID {
+                endTabChatWork(for: tabID)
+            }
+        }
         // Must have a workspace
         guard let wsId = session.workspaceID,
               let ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
@@ -1213,7 +1223,15 @@ extension OracleViewModel {
     ) {
         guard let workspaceID = session.workspaceID else { return }
         let taskID = UUID()
+        if let tabID = session.composeTabID {
+            beginTabChatWork(for: tabID)
+        }
         let task = Task { @MainActor [weak self] in
+            defer {
+                if let tabID = session.composeTabID {
+                    OracleHistoryAdmission.shared.endTabWork(tabID)
+                }
+            }
             await operation()
             self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
         }

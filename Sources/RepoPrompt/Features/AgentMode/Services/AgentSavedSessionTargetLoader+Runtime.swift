@@ -248,7 +248,7 @@ extension AgentSavedSessionTargetLoader {
         }
     }
 
-    private static func sameStorage(_ lhs: any AgentSessionWorkspaceTarget, _ rhs: any AgentSessionWorkspaceTarget) -> Bool {
+    static func sameStorage(_ lhs: any AgentSessionWorkspaceTarget, _ rhs: any AgentSessionWorkspaceTarget) -> Bool {
         lhs.id == rhs.id && WorkspaceSessionSidecarMigration.workspaceDirectory(
             for: lhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
         ).standardizedFileURL == WorkspaceSessionSidecarMigration.workspaceDirectory(
