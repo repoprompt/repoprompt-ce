@@ -217,11 +217,13 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
 
     // MARK: Shared window primitives (also used by the sidebar bulk dispatcher)
 
-    /// An unavailable carrier may be detached only when no other window holds its tab or Chat work.
+    /// An unavailable carrier may be detached only when no other window holds its tab or associated work.
     static func hasOtherWindowClaim(carrier: ComposeTabState, workspace: WorkspaceModel, excludingWindowID: Int) -> Bool {
         WindowStatesManager.shared.allWindows.contains { window in
             guard window.windowID != excludingWindowID else { return false }
-            if !window.oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id) {
+            if window.promptManager.hasActiveContextBuilderWorkForTab?(carrier.id) == true
+                || !window.oracleViewModel.confirmsNoResidentChat(for: carrier, workspaceID: workspace.id)
+            {
                 return true
             }
             guard let other = window.workspaceManager.activeWorkspace,

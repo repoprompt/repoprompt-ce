@@ -1162,6 +1162,62 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
     }
 
+    func testUnavailableRemovalRefusesContextBuilderWorkAdmittedDuringCommitValidation() async throws {
+        let root = try makeRoot()
+        let tabID = UUID()
+        let workspace = makeWorkspace(root: root, tabID: tabID, sessionID: UUID())
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        let oracle = try XCTUnwrap(fixture.oracle)
+        let builder = ContextBuilderAgentViewModel(
+            promptManager: fixture.prompt,
+            workspaceManager: fixture.manager,
+            mcpServer: MCPServerViewModel(
+                service: MCPService(
+                    hostBootstrapOperation: {},
+                    controllerStartOperation: {},
+                    controllerFullShutdownOperation: {}
+                ),
+                promptVM: fixture.prompt,
+                oracleVM: oracle,
+                workspaceManager: fixture.manager,
+                windowID: fixture.vm.windowID,
+                workspaceSearch: { _, _, _, _, _, _, _, _, _, _, _, _, _, _ in throw CocoaError(.featureUnsupported) },
+                ensureGitDataRootLoaded: { _, _ in throw CocoaError(.featureUnsupported) }
+            ),
+            oracleViewModel: oracle,
+            automaticModelPollingEnabled: false
+        )
+        defer { builder.prepareForWindowClose() }
+        let session = await fixture.vm.ensureSessionReady(tabID: tabID)
+        let target = try XCTUnwrap(fixture.vm.captureUnavailableTabRemoval(for: session))
+        XCTAssertFalse(builder.hasActiveWork(forTabID: tabID))
+
+        let controlToken = try builder.beginMCPControlledRun(forTabID: tabID, responseType: nil, planModelName: nil)
+        let pendingResult = await fixture.vm.removeUnavailableTab(target)
+        builder.clearMCPControlledRun(forTabID: tabID, controlToken: controlToken)
+        XCTAssertEqual(pendingResult, .refused)
+
+        let builderSession = builder.session(for: tabID)
+        let record = ContextBuilderRunRecord(
+            runID: UUID(), tabID: tabID, session: builderSession,
+            ownership: builderSession.beginRunAttempt(source: "unavailable-tab-removal-test"),
+            origin: .ui, agentKind: .claudeCode, modelRaw: AgentModel.defaultModel.rawValue
+        )
+        defer { builder.cancelRunForTesting(record) }
+        var didRegister = false
+        let observation = fixture.vm.objectWillChange.sink {
+            guard !didRegister else { return }
+            didRegister = builder.registerRunRecordForTesting(record, makeCurrent: true)
+        }
+        defer { observation.cancel() }
+        let activeResult = await fixture.vm.removeUnavailableTab(target)
+        XCTAssertTrue(didRegister)
+        XCTAssertEqual(activeResult, .refused)
+        XCTAssertTrue(builder.hasActiveWork(forTabID: tabID))
+        XCTAssertTrue(fixture.vm.sessions[tabID] === session)
+        XCTAssertEqual(fixture.manager.composeTab(with: tabID), target.carrier)
+    }
+
     func testSidebarDeleteUnvisitedMissingPayload() async throws {
         let root = try makeRoot()
         var workspace = makeWorkspace(root: root)

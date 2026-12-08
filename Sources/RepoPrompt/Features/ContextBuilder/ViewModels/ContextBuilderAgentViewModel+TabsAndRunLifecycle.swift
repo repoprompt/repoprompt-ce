@@ -83,7 +83,9 @@ extension ContextBuilderAgentViewModel {
     // MARK: - Tab Close Cleanup
 
     func hasActiveWork(forTabID tabID: UUID) -> Bool {
-        sessions[tabID]?.isBackgroundPlanGenerating == true
+        let session = sessions[tabID]
+        return session?.isMCPControlledRun == true
+            || session?.isBackgroundPlanGenerating == true
             || runRegistry.records(tabID: tabID).contains { !$0.isTerminal }
     }
 

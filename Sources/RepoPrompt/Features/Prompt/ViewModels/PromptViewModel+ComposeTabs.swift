@@ -1414,6 +1414,7 @@ extension PromptViewModel {
             },
             postPreflightValidation: {
                 guard !Task.isCancelled, validate(), manager.activeWorkspaceID == workspaceID,
+                      self.hasActiveContextBuilderWorkForTab?(carrier.id) != true,
                       self.activeComposeTabID == activeID, !self.dirtyTabIDs.contains(carrier.id),
                       manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace == workspace
                 else { return false }
