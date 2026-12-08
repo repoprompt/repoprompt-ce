@@ -905,8 +905,14 @@ extension ServerNetworkManager {
         saveRoutingState()
     }
 
+    private func advanceCatalogWatermarkForConnectionPolicyChange(_ connectionID: UUID) {
+        guard !connectionsBeingRemoved.contains(connectionID), let runID = runIDByConnectionID[connectionID] else { return }
+        advanceRunCatalogCausalWatermark(for: runID)
+    }
+
     func setConnectionRestrictedTools(_ tools: Set<String>?, for connectionID: UUID) {
         if (restrictedToolsByConnection[connectionID] ?? []) != (tools ?? []) {
+            advanceCatalogWatermarkForConnectionPolicyChange(connectionID)
             policyGenerationByConnectionID[connectionID, default: 0] &+= 1
         }
         restrictedToolsByConnection[connectionID] = tools
@@ -914,6 +920,7 @@ extension ServerNetworkManager {
 
     func setConnectionAdditionalTools(_ tools: Set<String>?, for connectionID: UUID) {
         if (additionalToolsByConnection[connectionID] ?? []) != (tools ?? []) {
+            advanceCatalogWatermarkForConnectionPolicyChange(connectionID)
             policyGenerationByConnectionID[connectionID, default: 0] &+= 1
         }
         additionalToolsByConnection[connectionID] = tools
@@ -921,6 +928,7 @@ extension ServerNetworkManager {
 
     func setConnectionRunPurpose(_ purpose: MCPRunPurpose?, for connectionID: UUID) {
         if (runPurposeByConnection[connectionID] ?? .unknown) != (purpose ?? .unknown) {
+            advanceCatalogWatermarkForConnectionPolicyChange(connectionID)
             policyGenerationByConnectionID[connectionID, default: 0] &+= 1
         }
         runPurposeByConnection[connectionID] = purpose
@@ -928,6 +936,10 @@ extension ServerNetworkManager {
 
     func setConnectionRunID(_ runID: UUID?, for connectionID: UUID) {
         if runIDByConnectionID[connectionID] != runID {
+            if !connectionsBeingRemoved.contains(connectionID), let previous = runIDByConnectionID[connectionID] {
+                advanceRunCatalogCausalWatermark(for: previous)
+            }
+            if let runID { advanceRunCatalogCausalWatermark(for: runID) }
             policyGenerationByConnectionID[connectionID, default: 0] &+= 1
             runCleanupOwnershipByConnectionID.removeValue(forKey: connectionID)
         }
@@ -937,6 +949,7 @@ extension ServerNetworkManager {
 
     func setConnectionPreassigned(_ preassigned: Bool, for connectionID: UUID) {
         if preassignedConnections.contains(connectionID) != preassigned {
+            advanceCatalogWatermarkForConnectionPolicyChange(connectionID)
             policyGenerationByConnectionID[connectionID, default: 0] &+= 1
         }
         if preassigned { preassignedConnections.insert(connectionID) }
@@ -1079,8 +1092,15 @@ extension ServerNetworkManager {
         #endif
     }
 
+    @MainActor
+    static func runCatalogScopeOfferExpiry(grantedTo sessionID: UUID) -> Date? {
+        AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: sessionID)
+    }
+
     private func readLiveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool) async -> LiveSessionLinkGrantSnapshot? {
-        guard let runID = runIDByConnectionID[connectionID],
+        let advertisementRevision = Self.catalogAdvertisementRevision
+        guard let incarnation = runCatalogSocketIncarnation(for: connectionID),
+              let runID = runIDByConnectionID[connectionID],
               let runState = runPolicyStateByRunID[runID],
               runState.purpose == .agentModeRun,
               let tabID = runState.tabID,
@@ -1096,6 +1116,8 @@ extension ServerNetworkManager {
         // The bridge's two predicates only forward to this exact canonical authority.
         // Read it directly: no presentation/MainActor state participates in membership.
         let linkAuthority = AgentSessionLinkRuntimeBridge.sharedLinkAuthority
+        let outboundRevision = await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID)
+        let inboundRevision = await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID)
         let hasAnyActiveLink: Bool
         let hasActiveOutboundLink: Bool
         #if DEBUG
@@ -1124,10 +1146,11 @@ extension ServerNetworkManager {
         // One immutable, request-local sample from the owning actor; never a capability cache.
         // Scope discovery is read-only. Collecting it alongside the other role facts removes
         // an intermediate route fence, not the final fence after all owner reads below.
-        let (bootstrapState, oversightEnabled, globalOverseer, holdsLiveScope) = await MainActor.run {
+        let (bootstrapState, transientRefusal, oversightEnabled, globalOverseer, holdsLiveScope) = await MainActor.run {
             let bridge = AgentSessionLinkRuntimeBridge.shared
             return (
                 bridge.overseerBootstrapState(for: routeToken.observerEndpoint),
+                bridge.overseerBootstrapRefusal(for: routeToken.observerEndpoint)?.isPermanent == false,
                 ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.agentSessionLink),
                 OverseerAuthorizationEngine.current.listsFullOversightSurface,
                 bridge.delegationScopes.hasLiveScopeForCatalog(grantedTo: routeToken.observerEndpoint.sessionID)
@@ -1140,18 +1163,20 @@ extension ServerNetworkManager {
                 ? cachedModelCatalogRouteToken(connectionID: connectionID)
                 : authoritativeRunCatalogRouteToken(runID: routeToken.runID, windowID: runState.windowID, tabID: tabID)
         ), revalidatedRouteToken == routeToken,
-        await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == bootstrapState else {
+        await AgentSessionLinkRuntimeBridge.shared.overseerBootstrapState(for: routeToken.observerEndpoint) == bootstrapState,
+        await linkAuthority.observerLinkSetRevision(routeToken.observerEndpoint.sessionID) == outboundRevision,
+        await linkAuthority.targetLinkSetRevision(routeToken.observerEndpoint.sessionID) == inboundRevision,
+        Self.catalogAdvertisementRevision == advertisementRevision,
+        runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
+        runPolicyStateByRunID[runID]?.admissionRevision == runState.admissionRevision,
+        pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
+        isCurrentCatalogRouteToken(routeToken) else {
             return nil
         }
         // Global Overseer full access (read above) lists the full oversight surface for every eligible
         // session from its first turn, as if activated; each operation still authorizes when it runs.
         let eligible = runState.taskLabelKind != .explore && bootstrapState != nil
-        let transientlyIneligible: Bool = if runState.taskLabelKind != .explore, bootstrapState == nil {
-            await AgentSessionLinkRuntimeBridge.shared
-                .overseerBootstrapRefusal(for: routeToken.observerEndpoint)?.isPermanent == false
-        } else {
-            false
-        }
+        let transientlyIneligible = runState.taskLabelKind != .explore && bootstrapState == nil && transientRefusal
         let activated = eligible && (bootstrapState?.activation != nil || (globalOverseer && oversightEnabled))
         var snapshot = LiveSessionLinkGrantSnapshot(
             routeToken: routeToken,

@@ -77,7 +77,10 @@ class HostContextBuilderRun {
     }
 
     func detach(connectionID: UUID, close: MCPConnectionCloseContext, delivery: MCPResponseDeliverySnapshot?) -> Bool {
-        guard accepts(connectionID) else { return false }
+        guard accepts(connectionID) else {
+            teardown.publish(.resolvedWithoutPeerEOFDetachment(reason: close.reason), runID: id, connectionID: connectionID)
+            return false
+        }
         detachedConnectionID = connectionID
         let outcome: ContextBuilderTeardownPublicationOutcome = if close.initiator == .peer, close.reason == MCPTransportTerminalCause.peerEOF.rawValue { .peerEOFDetached }
         else if delivery?.acceptedRequestsFullyResponded == true { .detachedAfterResponseDeliveryDrained(reason: close.reason) }

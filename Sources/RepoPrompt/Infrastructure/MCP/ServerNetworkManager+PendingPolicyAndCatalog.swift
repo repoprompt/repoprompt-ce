@@ -142,7 +142,8 @@ extension ServerNetworkManager {
     }
 
     func notifyToolListChanged(connectionID: UUID) async {
-        if let mgr = connections[connectionID] {
+        guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return }
+        if runCatalogSocketIsCurrent(incarnation), let mgr = connections[connectionID] {
             await mgr.notifyToolListChanged()
         }
     }
@@ -211,8 +212,10 @@ extension ServerNetworkManager {
     @discardableResult
     func hydratePersistedAgentModePolicyForConnectionIfNeeded(
         connectionID: UUID,
-        reason: String
+        reason: String,
+        deferRelist: Bool = false
     ) async -> Bool {
+        guard let incarnation = runCatalogSocketIncarnation(for: connectionID) else { return false }
         let existingRestricted = restrictedToolsByConnection[connectionID] ?? []
         let existingAdditional = additionalToolsByConnection[connectionID] ?? []
         let existingPurpose = runPurposeByConnection[connectionID] ?? .unknown
@@ -236,8 +239,10 @@ extension ServerNetworkManager {
                 windowID: liveAffinity.windowID
             )
             if restored {
+                guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == liveAffinity.runID else { return false }
                 await updateRoutingRecordForConnection(connectionID, clientID: clientName)
-                await notifyToolListChanged(connectionID: connectionID)
+                guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == liveAffinity.runID else { return false }
+                if !deferRelist { await notifyToolListChanged(connectionID: connectionID) }
                 mcpPolicyLog(
                     "hydrated live run affinity reason=\(reason) client=\(clientName) connection=\(connectionID) window=\(liveAffinity.windowID) runID=\(liveAffinity.runID.uuidString)"
                 )
@@ -246,7 +251,9 @@ extension ServerNetworkManager {
         }
 
         if let preferredWindowID = await preferredWindowID(for: clientName, sessionKey: sessionKey),
-           await setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID)
+           runCatalogSocketIsCurrent(incarnation),
+           await setAutomaticConnectionWindowMapping(connectionID, windowID: preferredWindowID),
+           runCatalogSocketIsCurrent(incarnation)
         {
             await updateRoutingRecordForConnection(connectionID, clientID: clientName)
         }
@@ -1014,9 +1021,21 @@ extension ServerNetworkManager {
                 registration: policy.cleanupReceipt
             )
         }
+        let committedSocket = runCatalogSocketIncarnation(for: connectionID)
+        let committedRoutingGeneration = policy.runID.flatMap { runRoutingAuthorityGenerationByRunID[$0] }
+        let committedRegistration = policy.runID.flatMap { runPolicyStateByRunID[$0]?.cleanupReceipt }
+        func committedPolicyIsCurrent() -> Bool {
+            guard runIDByConnectionID[connectionID] == policy.runID,
+                  policy.runID.flatMap({ runRoutingAuthorityGenerationByRunID[$0] }) == committedRoutingGeneration,
+                  policy.runID.flatMap({ runPolicyStateByRunID[$0]?.cleanupReceipt }) == committedRegistration
+            else { return false }
+            if let committedSocket { return runCatalogSocketIsCurrent(committedSocket) }
+            return expectedLifecycleGeneration == nil
+        }
         if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
             await MCPRoutingWaiter.notifyRouted(runID: runID, generation: routingWaitGeneration)
         }
+        guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")
         }
@@ -1080,10 +1099,12 @@ extension ServerNetworkManager {
         mcpRoutingLog("Set window mapping connectionID=\(connectionID) → window=\(policy.windowID)")
 
         await updateRoutingRecordForConnection(connectionID, clientID: clientName)
+        guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")
         }
         await notifyToolListChanged(connectionID: connectionID)
+        guard committedPolicyIsCurrent() else { return .rejected(runID: policy.runID, reason: "stale_connection") }
         if let receipt = policy.cleanupReceipt, receipt.routeOwner != nil, !ownsRunRegistration(receipt) {
             return .rejected(runID: policy.runID, reason: "stale_connection")
         }
@@ -1252,6 +1273,7 @@ extension ServerNetworkManager {
         }
 
         guard restoreRunScopedState, let policyRunID else { return }
+        advanceRunCatalogCausalWatermark(for: policyRunID)
         let registrationWasRetired = restorePoint.runPolicyState?.cleanupReceipt?.isConsumed == true
         if restorePoint.wasRunAdmitted, !registrationWasRetired {
             admittedPolicyRunIDs.insert(policyRunID)
@@ -1262,6 +1284,7 @@ extension ServerNetworkManager {
             setRunPolicyState(runPolicyState, for: policyRunID)
         } else {
             runPolicyStateByRunID.removeValue(forKey: policyRunID)
+            runCatalogCausalWatermarkByRunID.removeValue(forKey: policyRunID)
         }
         if let runWindowID = restorePoint.runWindowID, !registrationWasRetired {
             presentationWindowByRun[policyRunID] = runWindowID

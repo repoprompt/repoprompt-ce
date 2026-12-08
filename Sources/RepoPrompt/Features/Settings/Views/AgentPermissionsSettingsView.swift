@@ -199,8 +199,10 @@ struct AgentPermissionsSettingsView: View {
             Text("Overseer")
                 .font(.headline)
             Toggle(isOn: Binding(get: { autoApproveDelegationRequests }, set: { enabled in
-                if autoApproveDelegationRequests != enabled { ServerNetworkManager.catalogAdvertisementDidChange() }
+                guard autoApproveDelegationRequests != enabled else { return }
+                ServerNetworkManager.catalogAdvertisementDidChange()
                 autoApproveDelegationRequests = enabled
+                Task { await ServerNetworkManager.shared.broadcastToolListChanged() }
             })) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Overseer full access (no approvals)")

@@ -26,12 +26,12 @@
     "app_shared_accessor_uses": 1218,
     "app_static_shared_declarations": 71,
     "app_target_swift_files": 1126,
-    "app_target_swift_lines": 491943,
+    "app_target_swift_lines": 492510,
     "app_userdefaults_standard_uses": 234,
-    "app_wrong_way_file_edges": 629,
-    "first_party_swift_lines": 933343,
+    "app_wrong_way_file_edges": 628,
+    "first_party_swift_lines": 933910,
     "tests_app_target_swift_files": 351,
-    "tests_app_target_swift_lines": 331375,
+    "tests_app_target_swift_lines": 331742,
     "tests_sleep_calls": 59,
     "tests_testable_import_app_files": 338
   }
