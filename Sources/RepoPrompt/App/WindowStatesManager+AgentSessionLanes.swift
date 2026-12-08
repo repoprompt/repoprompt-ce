@@ -44,6 +44,11 @@ private struct AgentSessionLaneBindingCensus {
 extension WindowStatesManager {
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool {
         guard !isTerminating else { return false }
+        if case let .unique(writer) = agentRuntimeStore.resolveWriter(sessionID: sessionID),
+           writer.session.createdByOverseerSessionID == creatorSessionID
+        {
+            return true
+        }
         return allWindows.contains { window in
             !window.isClosing && window.agentModeViewModel.agentSessionLinkWasCreatedBy(
                 sessionID: sessionID, creatorSessionID: creatorSessionID
@@ -157,7 +162,11 @@ extension WindowStatesManager {
 
     func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if canonicalLaneRetirement(for: endpoint) != nil { return true }
-        return agentSessionLinkBindingCount(sessionID: endpoint.sessionID) == 1
+        #if DEBUG
+            return agentSessionLinkBindingCount(sessionID: endpoint.sessionID) == 1
+        #else
+            return false
+        #endif
     }
 
     func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
@@ -166,14 +175,22 @@ extension WindowStatesManager {
                 of: endpoint.sessionID, in: agentRuntimeStore.liveLaneChildRetirementRecords()
             )
         }
-        return agentSessionLinkHasActiveChildSessions(parentSessionID: endpoint.sessionID)
+        #if DEBUG
+            return agentSessionLinkHasActiveChildSessions(parentSessionID: endpoint.sessionID)
+        #else
+            return true
+        #endif
     }
 
     func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool {
         if let retirement = canonicalLaneRetirement(for: endpoint) {
             return await retirement.hasBlockingPersistedDescendant(live: agentRuntimeStore.liveLaneChildRetirementRecords)
         }
-        return await agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: endpoint.sessionID)
+        #if DEBUG
+            return await agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: endpoint.sessionID)
+        #else
+            return true
+        #endif
     }
 
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID? {
@@ -183,13 +200,17 @@ extension WindowStatesManager {
             ) else { return nil }
             return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
         }
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing,
-              window.workspaceManager.activeWorkspace?.id == endpoint.workspaceID,
-              window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
-        else { return nil }
-        return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
+        #if DEBUG
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing,
+                  window.workspaceManager.activeWorkspace?.id == endpoint.workspaceID,
+                  window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: endpoint.tabID) == endpoint
+            else { return nil }
+            return workspaceActivityCoordinator.claimLaneRetirement(workspaceID: endpoint.workspaceID)
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkReleaseLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity, claimID: UUID) {
@@ -383,11 +404,15 @@ extension WindowStatesManager {
 
     func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         if let retirement = canonicalLaneRetirement(for: endpoint) { return retirement.isReady }
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing
-        else { return false }
-        return window.agentModeViewModel.agentSessionLinkRetirementReadiness(endpoint: endpoint)
+        #if DEBUG
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing
+            else { return false }
+            return window.agentModeViewModel.agentSessionLinkRetirementReadiness(endpoint: endpoint)
+        #else
+            return false
+        #endif
     }
 
     func agentSessionLinkLaneProvenance(
@@ -396,11 +421,15 @@ extension WindowStatesManager {
         if let runtime = independentLinkRuntime(for: endpoint) {
             return runtime.sessions[endpoint.tabID]?.createdByOverseerSessionID
         }
-        guard !isTerminating,
-              let window = window(withID: endpoint.windowID),
-              !window.isClosing
-        else { return nil }
-        return window.agentModeViewModel.agentSessionLinkLaneProvenance(for: endpoint)
+        #if DEBUG
+            guard !isTerminating,
+                  let window = window(withID: endpoint.windowID),
+                  !window.isClosing
+            else { return nil }
+            return window.agentModeViewModel.agentSessionLinkLaneProvenance(for: endpoint)
+        #else
+            return nil
+        #endif
     }
 
     func agentSessionLinkLaneCreatorLabel(

@@ -223,40 +223,7 @@ final class AgentSessionLinkRuntimeBridge {
         case available(AgentSessionOversightIntentStore)
     }
 
-    /// What one fresh establishment attempt produced.
-    ///
-    /// Richer than the popover outcome on purpose: the launch coordinator has to remember the exact
-    /// incarnations and grant reference it was activated against, or it can never audit an active
-    /// entry for a late duplicate, a permanent ineligibility, or observed binding drift.
-    struct EstablishmentResult {
-        let outcome: AgentMonitorAddOutcome
-        var observerEndpoint: DomainAgentSessionLinkEndpointIdentity?
-        var targetEndpoint: DomainAgentSessionLinkEndpointIdentity?
-        var reference: DomainAgentSessionLinkReference?
-        /// An exact-endpoint inheritance attempt can discover a pre-existing grant owned by a
-        /// different incarnation. That grant and its durable intent belong to earlier work, so the
-        /// mismatch must fail without compensating or revoking either one.
-        var preservesDurableIntentOnFailure: Bool
-
-        init(
-            outcome: AgentMonitorAddOutcome,
-            observerEndpoint: DomainAgentSessionLinkEndpointIdentity? = nil,
-            targetEndpoint: DomainAgentSessionLinkEndpointIdentity? = nil,
-            reference: DomainAgentSessionLinkReference? = nil,
-            preservesDurableIntentOnFailure: Bool = false
-        ) {
-            self.outcome = outcome
-            self.observerEndpoint = observerEndpoint
-            self.targetEndpoint = targetEndpoint
-            self.reference = reference
-            self.preservesDurableIntentOnFailure = preservesDurableIntentOnFailure
-        }
-
-        var isAlreadyLinked: Bool {
-            if case .alreadyLinked = outcome { return true }
-            return false
-        }
-    }
+    typealias EstablishmentResult = AgentSessionLinkEstablishmentResult
 
     /// One pair-exclusive durable retirement in flight.
     ///

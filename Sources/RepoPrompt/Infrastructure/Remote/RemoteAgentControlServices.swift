@@ -965,7 +965,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             sessionID: sessionID, expectedWorkspaceID: workspaceID
         ), writer.isCurrent, let window = manager.allWindows.first(where: {
             !$0.isClosing && $0.workspaceManager.activeWorkspaceID == writer.identity.workspaceID
-                && $0.agentModeViewModel.runtimeSessionStore === writer.scope
+                && $0.agentModeViewModel.presentsRuntimeScope(writer.scope)
                 && !$0.agentModeViewModel.isAwaitingWorkspaceAdoption
         }) {
             return WindowContext(window: window)

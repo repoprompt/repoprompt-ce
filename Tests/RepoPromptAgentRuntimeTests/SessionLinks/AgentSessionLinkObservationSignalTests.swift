@@ -1,7 +1,6 @@
 import Combine
 import Foundation
 import RepoPromptAgentRuntime
-@testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
@@ -12,8 +11,8 @@ import XCTest
 /// turn, draining a steering queue, mid-submission, rebinding, or not yet hydrated.
 @MainActor
 final class AgentSessionLinkObservationSignalTests: XCTestCase {
-    private func makeSession() -> (AgentModeViewModel.TabSession, () -> Int, AnyCancellable) {
-        let session = AgentModeViewModel.TabSession(tabID: UUID())
+    private func makeSession() -> (AgentTabSession, () -> Int, AnyCancellable) {
+        let session = AgentTabSession(tabID: UUID())
         let counter = Counter()
         let cancellable = session.monitorObservationSignal.sink { _ in counter.value += 1 }
         return (session, { counter.value }, cancellable)
@@ -23,7 +22,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         var value = 0
     }
 
-    private func makeSubmitAttempt(for session: AgentModeViewModel.TabSession) -> AgentComposerSubmitAttempt {
+    private func makeSubmitAttempt(for session: AgentTabSession) -> AgentComposerSubmitAttempt {
         AgentComposerSubmitAttempt(
             id: UUID(),
             target: AgentComposerSubmitTarget(
@@ -48,7 +47,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
     // MARK: - Non-replaying contract
 
     func testSignalDoesNotReplayToNewSubscribers() {
-        let session = AgentModeViewModel.TabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID())
         XCTAssertTrue(session.runLifecycle.beginTerminalCommit())
 
         // A `PassthroughSubject` was chosen over an `@Published` counter precisely so a late
@@ -123,7 +122,7 @@ final class AgentSessionLinkObservationSignalTests: XCTestCase {
         let (session, count, cancellable) = makeSession()
         defer { cancellable.cancel() }
         session.pendingClaudeSteeringInstructions.append(
-            AgentModeViewModel.TabSession.ClaudeSteeringInstruction(
+            AgentTabSession.ClaudeSteeringInstruction(
                 id: UUID(),
                 targetRunID: nil,
                 targetRunAttemptID: nil,

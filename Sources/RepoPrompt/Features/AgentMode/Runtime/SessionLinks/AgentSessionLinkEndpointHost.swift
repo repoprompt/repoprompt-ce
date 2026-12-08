@@ -161,60 +161,20 @@ extension PreparedAgentSessionRuntimeRegistry {
     }
 }
 
+/// Minimal presentation, sheet-window, prepared-runtime, and launch-restoration topology host.
+/// Separates window/UI ownership from runtime-store command execution (`AgentSessionLinkRuntimeHost`).
 @MainActor
-protocol AgentSessionLinkEndpointHost: AnyObject {
+protocol AgentSessionLinkPresentationHost: AgentSessionOversightLaunchHost {
     func retryRetainedAgentHostDrain(warningID: String) async
 
-    /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
-    func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
-
     var preparedSessionRuntimes: (any PreparedAgentSessionRuntimeRegistry)? { get }
-    /// All live compose-tab/session bindings across every non-closing window.
-    func agentSessionLinkCandidates(includeLocation: Bool) -> [AgentSessionLinkEndpointCandidate]
 
     /// The `NSWindow` hosting a logical window ID, for alerts that should present as a sheet.
     /// Lets Feature-layer UI reach a concrete window without touching App-layer types directly.
     /// Default `nil` — hosts that do not own real windows present app-modally instead.
     func agentSessionLinkSheetWindow(windowID: Int) -> NSWindow?
 
-    /// Fresh MainActor reads, without hydration, focus changes, or full candidate discovery.
-    func agentSessionLinkCandidate(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
-    ) -> AgentSessionLinkEndpointCandidate?
-
-    /// Retains every live incarnation and includes an empty array for each known-absent UUID.
-    func agentSessionLinkCandidates(
-        forSessionIDs sessionIDs: Set<UUID>, includeLocation: Bool
-    ) -> [UUID: [AgentSessionLinkEndpointCandidate]]
-
     func agentSessionLinkModelAvailability(windowID: Int) -> AgentModelCatalog.AvailabilityContext
-
-    /// Exact memory-only lookup; must not sweep sessions or resolve execution locations.
-    func agentSessionLinkModelCandidate(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> AgentSessionLinkEndpointCandidate?
-
-    func agentSessionLinkPerformSetModel(
-        to candidate: AgentSessionLinkEndpointCandidate,
-        modelID: String,
-        liveness: @escaping AgentSessionLinkSendLivenessProbe,
-        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
-    ) async -> AgentSessionLinkModelOutcome
-
-    /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.
-    func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState?
-    /// nil when bootstrap would admit the endpoint now; otherwise a classified, actionable refusal.
-    func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal?
-    func agentSessionLinkActivateOverseer(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
-    ) -> Bool
-
-    /// Count independent compose-tab bindings without hydration.
-    func agentSessionLinkBindingCount(sessionID: UUID) -> Int
-
-    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
-    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
-    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool
 
     /// Fence workspace activation while an exact lane retirement may stash its binding.
     func agentSessionLinkClaimLaneRetirement(endpoint: DomainAgentSessionLinkEndpointIdentity) -> UUID?
@@ -247,20 +207,7 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         isStillRetirable: @escaping @MainActor () -> Bool
     ) async -> Bool
 
-    /// The synchronous slice of retirement readiness run immediately before unlinking: endpoint
-    /// currentness, target quiescence, live subtree settlement, and save admission.
-    func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
-
-    func agentSessionLinkLaneProvenance(
-        for endpoint: DomainAgentSessionLinkEndpointIdentity
-    ) -> UUID?
-
     func agentSessionLinkWasCreatedBy(sessionID: UUID, creatorSessionID: UUID) -> Bool
-
-    func agentSessionLinkHasActiveChildSessions(parentSessionID: UUID) -> Bool
-
-    /// Active descendants across all workspace scopes; uncertain disk state blocks retirement.
-    func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool
 
     /// Publishes settled UI names, independently of exact endpoint props and authority events.
     func agentSessionLinkPublishCreatorNames(_ names: [UUID: String])
@@ -269,6 +216,73 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     func agentSessionLinkLaneCreatorLabel(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> String?
+
+    /// Batch-refreshes durable child metadata without doing a registry scan for each target.
+    func agentSessionLinkRefreshSubagentCensus(
+        for candidates: [AgentSessionLinkEndpointCandidate]
+    ) async
+
+    /// Removes one committed deletion from every live board cache before tab teardown finishes.
+    func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID)
+
+    /// Broadcasts the process-wide durable-oversight level to every non-closing window, including
+    /// tabs that hold no links at all.
+    func agentSessionLinkPublishPersistencePresentation(
+        _ presentation: AgentSessionOversightPersistencePresentation
+    )
+}
+
+/// Process-owned runtime command, query, and publication surface backed by `AgentSessionRuntimeStore`
+/// and `AgentSessionLinkExecutionRuntime` (independent of window presentation in production).
+@MainActor
+protocol AgentSessionLinkRuntimeHost: AnyObject {
+    /// Exact bounded retained-input lookup. Metadata-only lifecycle calls never copy text.
+    func agentSessionLinkLocalInputSnapshot(for endpoint: DomainAgentSessionLinkEndpointIdentity, includeRecords: Bool) -> AgentSessionLinkRetainedLocalInputIndex.Snapshot?
+
+    /// Fresh MainActor reads, without hydration, focus changes, or full candidate discovery.
+    func agentSessionLinkCandidate(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, includeLocation: Bool
+    ) -> AgentSessionLinkEndpointCandidate?
+
+    /// Exact memory-only lookup; must not sweep sessions or resolve execution locations.
+    func agentSessionLinkModelCandidate(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> AgentSessionLinkEndpointCandidate?
+
+    func agentSessionLinkPerformSetModel(
+        to candidate: AgentSessionLinkEndpointCandidate,
+        modelID: String,
+        liveness: @escaping AgentSessionLinkSendLivenessProbe,
+        reauthorize: @MainActor () async -> AgentSessionLinkSendCommitOutcome
+    ) async -> AgentSessionLinkModelOutcome
+
+    /// Exact session-incarnation opt-in; default hosts fail closed. Neither method creates grants.
+    func agentSessionLinkBootstrapState(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapState?
+    /// nil when bootstrap would admit the endpoint now; otherwise a classified, actionable refusal.
+    func agentSessionLinkBootstrapRefusal(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentSessionOverseerBootstrapRefusal?
+    func agentSessionLinkActivateOverseer(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity, expected: AgentSessionOverseerBootstrapState
+    ) -> Bool
+
+    /// Count independent compose-tab bindings without hydration.
+    func agentSessionLinkBindingCount(sessionID: UUID) -> Int
+
+    func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+    func agentSessionLinkHasBlockingLiveLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+    func agentSessionLinkHasBlockingPersistedLaneDescendants(endpoint: DomainAgentSessionLinkEndpointIdentity) async -> Bool
+
+    /// The synchronous slice of retirement readiness run immediately before unlinking: endpoint
+    /// currentness, target quiescence, live subtree settlement, and save admission.
+    func agentSessionLinkRetirementReadiness(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool
+
+    func agentSessionLinkLaneProvenance(
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
+    ) -> UUID?
+
+    func agentSessionLinkHasActiveChildSessions(parentSessionID: UUID) -> Bool
+
+    /// Active descendants across all workspace scopes; uncertain disk state blocks retirement.
+    func agentSessionLinkHasPersistedActiveChildSessions(parentSessionID: UUID) async -> Bool
 
     /// Pure exact-binding lookup paired synchronously with the snapshot's own captured status.
     func agentSessionLinkRunFacts(
@@ -280,14 +294,6 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
     func agentSessionLinkObservationSnapshot(
         for candidate: AgentSessionLinkEndpointCandidate
     ) -> DomainAgentSessionObservationSnapshot
-
-    /// Batch-refreshes durable child metadata without doing a registry scan for each target.
-    func agentSessionLinkRefreshSubagentCensus(
-        for candidates: [AgentSessionLinkEndpointCandidate]
-    ) async
-
-    /// Removes one committed deletion from every live board cache before tab teardown finishes.
-    func agentSessionLinkForgetDeletedSubagent(_ sessionID: UUID)
 
     /// Status/activity-only projection for one exact live candidate.
     ///
@@ -563,39 +569,11 @@ protocol AgentSessionLinkEndpointHost: AnyObject {
         request: AgentSessionLinkInteractionResponseRequest,
         authorize: @escaping @MainActor @Sendable () async -> Bool
     ) async -> AgentSessionLinkInteractionResponseOutcome
-
-    // MARK: Launch restoration inputs
-
-    /// Identity-only descriptors for every compose-tab binding in every active workspace.
-    ///
-    /// This is what lets a launch-loaded intent tell "that session is present but its background tab
-    /// has not been visited" apart from "that session is not open anywhere". Reading it must hydrate
-    /// nothing.
-    func agentSessionLinkComposeTabDescriptors() -> [AgentSessionLinkComposeTabDescriptor]
-
-    /// Current discovery level of every registered window.
-    ///
-    /// An empty result means no window has described its bindings yet, which is "not described" —
-    /// never "nothing to describe".
-    func agentSessionLinkDiscoveryStates() -> [AgentSessionLinkDiscoveryState]
-
-    /// Why the outer window-restore gate became idle.
-    func agentSessionLinkRestoreTopologyState() -> AgentSessionOversightRestoreTopologyState
-
-    /// Broadcasts the process-wide durable-oversight level to every non-closing window, including
-    /// tabs that hold no links at all.
-    func agentSessionLinkPublishPersistencePresentation(
-        _ presentation: AgentSessionOversightPersistencePresentation
-    )
-
-    /// Passively loads the persisted state of the described compose tabs bound to these sessions.
-    ///
-    /// Used only by launch restoration for the endpoints of saved oversight pairs. A conforming host
-    /// must load in the background without selecting, focusing, or activating any tab or window, and
-    /// without starting or reconnecting any provider; readiness then re-enters restoration through
-    /// the ordinary candidate-readiness signal.
-    func agentSessionLinkRequestRestorationHydration(sessionIDs: Set<UUID>)
 }
+
+/// Composed host surface for `AgentSessionLinkRuntimeBridge` and test doubles.
+@MainActor
+protocol AgentSessionLinkEndpointHost: AgentSessionLinkPresentationHost, AgentSessionLinkRuntimeHost {}
 
 /// Defaults for the launch-restoration surface.
 ///
@@ -607,11 +585,6 @@ extension AgentSessionLinkEndpointHost {
     func retryRetainedAgentHostDrain(warningID _: String) async {}
 
     func agentSessionLinkWillActivate(_: DomainAgentSessionLinkEndpointIdentity) async {}
-
-    /// Full choice discovery remains rich by default; cheap topology discovery is explicit.
-    func agentSessionLinkCandidates() -> [AgentSessionLinkEndpointCandidate] {
-        agentSessionLinkCandidates(includeLocation: true)
-    }
 
     func agentSessionLinkRetirementBindingIsUnique(endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {
         agentSessionLinkBindingCount(sessionID: endpoint.sessionID) == 1

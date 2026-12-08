@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -259,7 +260,7 @@ final class AgentSessionOversightLaunchCoordinatorTests: XCTestCase {
         // The real pass owns this bracket: releasing immediately after hydration lets asynchronous
         // owner cleanup win before the restored link's actor transaction can commit.
         final class PreparationDelegate: AgentSessionOversightLaunchCoordinatorDelegate {
-            let launchCoordinatorHost: AgentSessionLinkEndpointHost?
+            let launchCoordinatorHost: (any AgentSessionOversightLaunchHost)?
             var launchCoordinatorIsFrozen = false
             var freezeDuringPreparation = false
             var events: [String] = []

@@ -1579,6 +1579,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var oracleBackgroundOwner: OracleBackgroundInvocationRegistry.Owner?
     package var oracleBackgroundDrain: Task<Void, Never>?
     package var oracleBackgroundAwareness = OracleBackgroundAwareness()
+
+    package func installOracleBackgroundOwnerIfDrained(_ owner: OracleBackgroundInvocationRegistry.Owner) -> Bool {
+        if let previous = oracleBackgroundOwner, previous != owner,
+           !OracleBackgroundInvocationRegistry.shared.isDrained(previous) { return false }
+        oracleBackgroundOwner = owner
+        return true
+    }
+
     package var bindingRestoration = AgentTabSessionRestorationState()
     package var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID

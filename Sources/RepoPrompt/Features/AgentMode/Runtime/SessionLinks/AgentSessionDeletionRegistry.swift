@@ -29,6 +29,12 @@ final class AgentSessionDeletionRegistry {
                 registry?.isPermanentlyDeleted(sessionID: sessionID) ?? false
             }
         )
+        AgentSessionDeletionFence.isDeletionInProgress = { [weak registry] sessionID in
+            registry?.isDeletionInProgress(sessionID: sessionID) ?? false
+        }
+        AgentSessionDeletionFence.isPermanentlyDeleted = { [weak registry] sessionID in
+            registry?.isPermanentlyDeleted(sessionID: sessionID) ?? false
+        }
         return registry
     }()
 

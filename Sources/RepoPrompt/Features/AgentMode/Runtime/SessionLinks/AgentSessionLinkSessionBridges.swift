@@ -3,26 +3,6 @@ import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
-extension AgentSessionLinkDispatchContext {
-    @MainActor
-    init(session: AgentTabSession, dispatchID: AgentSessionLinkPromptDispatchID) {
-        if var attempt = session.oversight.pendingAutoWake,
-           attempt.phase.ownsTransportBoundary,
-           !dispatchID.isAutoWakeFamily || dispatchID.autoWakeID == attempt.wakeID
-        {
-            self.init(dispatchID: .autoWake(wakeID: attempt.wakeID), isPeriodic: attempt.isPeriodic)
-            if attempt.isPeriodic, attempt.phase == .preparingDispatch,
-               attempt.periodicProducerDispatchID == nil, !dispatchID.isAutoWakeFamily
-            {
-                attempt.periodicProducerDispatchID = dispatchID
-                session.oversight.pendingAutoWake = attempt
-            }
-        } else {
-            self.init(dispatchID: dispatchID, isPeriodic: false)
-        }
-    }
-}
-
 extension AgentSessionLinkExecutionRuntime {
     /// nil when `agentSessionLinkBootstrapState(for:)` would admit this endpoint now.
     func agentSessionLinkBootstrapRefusal(

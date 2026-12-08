@@ -865,13 +865,13 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
                 guard let self, !Task.isCancelled, isStillAuthorized(),
                       let current = captureRunStopTarget(sessionID)
                 else { return false }
-                return current.window === target.window && current.session === target.session
+                return current.scope === target.scope && current.session === target.session
                     && current.workspaceID == target.workspaceID && current.tabID == target.tabID
                     && current.binding == target.binding && current.ownership == target.ownership
                     && current.runID == target.runID && current.cancellationGeneration == target.cancellationGeneration
             }
         )
-        _ = await target.window.agentModeViewModel.linkExecutionRuntime.cancelAgentRunForSessionLink(
+        _ = await target.linkExecution.cancelAgentRunForSessionLink(
             session: target.session, admission: admission, outcomeRecorder: recorder,
             completion: .terminalPublished
         )
@@ -879,7 +879,8 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     }
 
     private struct RunStopTarget {
-        let window: WindowState
+        let scope: AgentSessionRuntimeStore.Scope
+        let linkExecution: AgentSessionLinkExecutionRuntime
         let workspaceID: UUID
         let tabID: UUID
         let session: AgentModeViewModel.TabSession
@@ -894,6 +895,28 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
     private func captureRunStopTarget(_ sessionID: UUID) -> RunStopTarget? {
         let windows = liveWindows()
         let capture = AgentSessionCarrierResolver.capture(windows: windows, sessionIDs: [sessionID])
+        guard !capture.ambiguousSessionIDs.contains(sessionID) else { return nil }
+        if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
+           writer.isCurrent,
+           let host = writer.scope.executableHost,
+           host.route.identity.kind == .independent,
+           host.workspaceActivation?.isCurrent == true,
+           let linkExecution = writer.scope.linkExecution
+        {
+            let session = writer.session
+            guard session.runState.isActive,
+                  !session.terminalCommitInProgress,
+                  let binding = session.persistentSessionBindingIdentity,
+                  let ownership = session.activeRunOwnership,
+                  let runID = session.runID
+            else { return nil }
+            return RunStopTarget(
+                scope: writer.scope, linkExecution: linkExecution, workspaceID: writer.identity.workspaceID,
+                tabID: session.tabID, session: session, binding: binding,
+                ownership: ownership, runID: runID,
+                cancellationGeneration: session.stopState.cancellationGeneration
+            )
+        }
         guard let location = capture.uniqueLocations[sessionID], location.stashedTabID == nil else { return nil }
         var candidate: (row: AgentSessionCarrierResolver.Observation, session: AgentModeViewModel.TabSession)?
         for window in windows {
@@ -919,8 +942,10 @@ final class OpenWindowsAgentSessionOrganizer: AgentSessionOrganizingBackend {
               let ownership = candidate.session.activeRunOwnership,
               let runID = candidate.session.runID
         else { return nil }
+        let viewModel = candidate.row.window.agentModeViewModel
         return RunStopTarget(
-            window: candidate.row.window, workspaceID: candidate.row.workspaceID,
+            scope: viewModel.runtimeSessionStore, linkExecution: viewModel.linkExecutionRuntime,
+            workspaceID: candidate.row.workspaceID,
             tabID: candidate.row.tab.id, session: candidate.session, binding: binding,
             ownership: ownership, runID: runID,
             cancellationGeneration: candidate.session.stopState.cancellationGeneration

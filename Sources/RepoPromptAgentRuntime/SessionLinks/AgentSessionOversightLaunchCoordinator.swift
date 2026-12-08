@@ -15,91 +15,6 @@ import RepoPromptInstrumentation
 // is actually waiting on, so saved oversight comes back at launch instead of only after the user
 // happens to open every endpoint's tab.
 
-// MARK: - Restore topology
-
-/// Why the window-restore gate became idle.
-///
-/// The gate's idle edge is ambiguous by construction: it can mean *every* restore entry was claimed
-/// by a window, or that leftover entries were abandoned after the grace period because their windows
-/// never re-registered. Only the first proves the expected window topology was actually observed, so
-/// only the first lets an absent session be classified as permanently gone.
-enum AgentSessionOversightRestoreTopologyState: Equatable {
-    /// Restore is still loading or applying.
-    case pending
-    /// Every restore entry was claimed. Absence after discovery settles is a fact.
-    case completeAllEntriesConsumed
-    /// Leftover entries were abandoned. Absence is uncertain and must not terminate an intent.
-    case incompleteLeftoversAbandoned(count: Int)
-    /// Window restoration is turned off. The manifest still loads; no automatic epoch starts.
-    case dormantAutoRestoreDisabled
-    /// Deterministic or persistence-suppressed launch.
-    case suppressed
-
-    /// Whether an automatic launch pass may run at all.
-    var admitsAutomaticRestore: Bool {
-        switch self {
-        case .completeAllEntriesConsumed, .incompleteLeftoversAbandoned:
-            true
-        case .pending, .dormantAutoRestoreDisabled, .suppressed:
-            false
-        }
-    }
-
-    /// Whether a missing descriptor is a *definitive* fact rather than a window that never came back.
-    var provesAbsence: Bool {
-        self == .completeAllEntriesConsumed
-    }
-
-    /// Enum-like label for diagnostics. The abandoned count travels as its own numeric field.
-    var diagnosticLabel: String {
-        switch self {
-        case .pending: "pending"
-        case .completeAllEntriesConsumed: "all_consumed"
-        case .incompleteLeftoversAbandoned: "leftovers_abandoned"
-        case .dormantAutoRestoreDisabled: "dormant"
-        case .suppressed: "suppressed"
-        }
-    }
-
-    /// How many restore entries the grace valve gave up on, for diagnostics only.
-    var abandonedEntryCount: Int {
-        if case let .incompleteLeftoversAbandoned(count) = self { return count }
-        return 0
-    }
-}
-
-// MARK: - Terminal reasons
-
-/// Why one automatic launch entry stopped being reauthorizable this launch.
-///
-/// Diagnostics only: these are enum-like outcome labels, never rendered with a session name or UUID.
-enum AgentSessionOversightLaunchTerminalReason: String, Equatable {
-    /// A previously granted UUID resolves to multiple live incarnations; its exact grant is revoked.
-    case ambiguousDuplicate = "ambiguous_duplicate"
-    /// No descriptor and no candidate, under a topology that proves absence.
-    case missing
-    /// Binding-qualified hydration proof came back terminal.
-    case hydrationFailed = "hydration_failed"
-    /// Child session, closing endpoint, or permanent observer policy denial.
-    case ineligible
-    /// The endpoint incarnation this entry was granted against no longer exists.
-    case bindingDrift = "binding_drift"
-    /// A committed deletion tombstone covers one of the endpoints.
-    case deleted
-    /// Retained for diagnostics compatibility. Launch restoration no longer ends an entry with this
-    /// reason: a refused establishment is never proof the saved pair is gone (see `establish`).
-    case activationFailed = "activation_failed"
-    /// Lifecycle revoked the restored grant; only exact captured window-close ownership may requeue.
-    case lifecycleRevoked = "lifecycle_revoked"
-
-    /// Whether ending the launch entry may also remove the saved row. Only a committed deletion is a
-    /// proven-permanent fact; every other reason ends the entry for this launch and keeps the intent
-    /// dormant for the next one (no data loss on transient or environmental conditions).
-    var removesDurableIntent: Bool {
-        self == .deleted
-    }
-}
-
 // MARK: - Delegate
 
 /// The narrow slice of the bridge the coordinator drives.
@@ -108,8 +23,8 @@ enum AgentSessionOversightLaunchTerminalReason: String, Equatable {
 /// a store, or a window — and so the coordinator can never reach past these five operations into
 /// authority state it has no business touching.
 @MainActor
-protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
-    var launchCoordinatorHost: AgentSessionLinkEndpointHost? { get }
+package protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
+    var launchCoordinatorHost: (any AgentSessionOversightLaunchHost)? { get }
     /// Termination freeze. A frozen process makes no new missing classification and performs no
     /// cleanup, so grace-uncertain and lazy entries stay durable for the next launch.
     var launchCoordinatorIsFrozen: Bool { get }
@@ -125,7 +40,7 @@ protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
         token: AgentSessionOversightIntentToken?,
         assertedAt generation: UInt64?,
         proof: AgentSessionOversightRestorationProof?
-    ) async -> AgentSessionLinkRuntimeBridge.EstablishmentResult
+    ) async -> AgentSessionLinkEstablishmentResult
 
     /// Expected-token removal, taken in the pair's retirement lane.
     ///
@@ -159,7 +74,7 @@ protocol AgentSessionOversightLaunchCoordinatorDelegate: AnyObject {
     func launchCoordinatorFinishSavedTargetPreparation()
 }
 
-extension AgentSessionOversightLaunchCoordinatorDelegate {
+package extension AgentSessionOversightLaunchCoordinatorDelegate {
     func launchCoordinatorTargetFailure(for candidate: AgentSessionLinkEndpointCandidate, observerSessionID: UUID) -> AgentSessionLinkResolveFailure? {
         AgentSessionLinkEndpointEligibility.targetResolveFailure(for: candidate, observerSessionID: observerSessionID)
     }
@@ -187,16 +102,16 @@ extension AgentSessionOversightLaunchCoordinatorDelegate {
 /// Each automatic entry may reserve once, with one fresh allowance per exact captured window close.
 /// Other lifecycle revocation ends the entry permanently; no-reference waiting pairs are not rearmed.
 @MainActor
-final class AgentSessionOversightLaunchCoordinator {
+package final class AgentSessionOversightLaunchCoordinator {
     private var restorePerfRecorder: any WorkspaceRestorePerfRecording
 
-    func installRestorePerfRecorder(_ recorder: any WorkspaceRestorePerfRecording) {
+    package func installRestorePerfRecorder(_ recorder: any WorkspaceRestorePerfRecording) {
         restorePerfRecorder = recorder
     }
 
     // MARK: Entry state
 
-    enum EntryState: Equatable {
+    package enum EntryState: Equatable {
         /// Waiting on topology, discovery, lazy binding hydration, or readiness.
         case waiting
         /// Inside the shared establishment path.
@@ -275,7 +190,7 @@ final class AgentSessionOversightLaunchCoordinator {
     private var isDirty = false
     private var drainTask: Task<Void, Never>?
 
-    init(
+    package init(
         delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)? = nil,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
@@ -283,7 +198,7 @@ final class AgentSessionOversightLaunchCoordinator {
         self.restorePerfRecorder = restorePerfRecorder
     }
 
-    func attach(delegate: any AgentSessionOversightLaunchCoordinatorDelegate) {
+    package func attach(delegate: any AgentSessionOversightLaunchCoordinatorDelegate) {
         self.delegate = delegate
     }
 
@@ -293,7 +208,7 @@ final class AgentSessionOversightLaunchCoordinator {
     ///
     /// Idempotent: a second load (a repeated bootstrap, an attach after the first) must not resurrect
     /// entries this launch already terminalized.
-    func loadLaunchEntries(
+    package func loadLaunchEntries(
         _ load: AgentSessionOversightIntentReadyLoad,
         automaticRestoreEnabled: Bool
     ) {
@@ -322,7 +237,7 @@ final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
-    func updateTopologyState(_ state: AgentSessionOversightRestoreTopologyState) {
+    package func updateTopologyState(_ state: AgentSessionOversightRestoreTopologyState) {
         guard topology != state else { return }
         topology = state
         restorePerfRecorder.startupPhase(.oversightRestoreAdmission, fields: [
@@ -342,12 +257,12 @@ final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
-    var currentTopologyState: AgentSessionOversightRestoreTopologyState {
+    package var currentTopologyState: AgentSessionOversightRestoreTopologyState {
         topology
     }
 
     /// The one reconciliation trigger. Every event funnels here; none of them carries authority.
-    func markDirty() {
+    package func markDirty() {
         guard !isFrozen else { return }
         isDirty = true
         guard drainTask == nil else { return }
@@ -361,7 +276,7 @@ final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// Waits for the currently queued reconciliation to settle. Test and shutdown seam only.
-    func settle() async {
+    package func settle() async {
         while let task = drainTask {
             await task.value
             if drainTask == task { break }
@@ -378,7 +293,7 @@ final class AgentSessionOversightLaunchCoordinator {
     /// Crucially this also *retires any pending cleanup* for the pair. A user who explicitly re-adds
     /// a pair whose automatic cleanup failed has reasserted it; leaving the failed cleanup queued
     /// would let **Retry saving** later delete the intent they just recreated.
-    func noteInteractiveTokenChange(
+    package func noteInteractiveTokenChange(
         pair: AgentSessionOversightIntent,
         token: AgentSessionOversightIntentToken?,
         assertedAt generation: UInt64?
@@ -405,7 +320,7 @@ final class AgentSessionOversightLaunchCoordinator {
     /// Durable removal is the bridge's job — it captured `(reference, pair, token)` before the
     /// authority call and can compare-remove exactly its own token. This only records that the entry
     /// is finished for the rest of the launch.
-    func noteRevocation(
+    package func noteRevocation(
         pair: AgentSessionOversightIntent,
         assertedAt generation: UInt64?,
         preservesIntent: Bool
@@ -430,7 +345,7 @@ final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// Capture exact saved ownership synchronously, before close hides either endpoint.
-    func noteWindowClose(
+    package func noteWindowClose(
         pair: AgentSessionOversightIntent,
         token: AgentSessionOversightIntentToken,
         assertedAt generation: UInt64,
@@ -457,7 +372,7 @@ final class AgentSessionOversightLaunchCoordinator {
         markDirty()
     }
 
-    func permitsCloseRetirement(
+    package func permitsCloseRetirement(
         _ reference: DomainAgentSessionLinkReference,
         pair: AgentSessionOversightIntent,
         token: AgentSessionOversightIntentToken?,
@@ -467,7 +382,7 @@ final class AgentSessionOversightLaunchCoordinator {
             && preservesClosedReference(reference, pair: pair, token: token, assertedAt: generation)
     }
 
-    func preservesClosedReference(
+    package func preservesClosedReference(
         _ reference: DomainAgentSessionLinkReference,
         pair: AgentSessionOversightIntent,
         token: AgentSessionOversightIntentToken?,
@@ -478,7 +393,7 @@ final class AgentSessionOversightLaunchCoordinator {
             && entry.closedReferences.contains(reference)
     }
 
-    func permitsRemoval(pair: AgentSessionOversightIntent, token: AgentSessionOversightIntentToken) -> Bool {
+    package func permitsRemoval(pair: AgentSessionOversightIntent, token: AgentSessionOversightIntentToken) -> Bool {
         guard let entry = entries[pair], entry.token == token, entry.parkedReference == nil else { return false }
         switch entry.state {
         case .terminal, .cleanupPending: return true
@@ -492,7 +407,7 @@ final class AgentSessionOversightLaunchCoordinator {
     /// mentions it and `settleDurableIntent` has nothing to remove — but only the reconciliation
     /// pass can read the resulting descriptor/candidate topology and tell an ordinary close apart
     /// from an in-place rebind, so the decision stays there.
-    func noteLifecycleEnded(sessionIDs: Set<UUID>) {
+    package func noteLifecycleEnded(sessionIDs: Set<UUID>) {
         guard !isFrozen, !sessionIDs.isEmpty else { return }
         guard launchPairOrder.contains(where: {
             sessionIDs.contains($0.observerSessionID) || sessionIDs.contains($0.targetSessionID)
@@ -503,7 +418,7 @@ final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// Records a cleanup whose durable removal could not be written.
-    func noteCleanupPending(
+    package func noteCleanupPending(
         pair: AgentSessionOversightIntent,
         token: AgentSessionOversightIntentToken,
         assertedAt generation: UInt64?
@@ -521,11 +436,11 @@ final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// The token a still-owed cleanup for `pair` would remove, if any.
-    func pendingCleanupToken(for pair: AgentSessionOversightIntent) -> AgentSessionOversightIntentToken? {
+    package func pendingCleanupToken(for pair: AgentSessionOversightIntent) -> AgentSessionOversightIntentToken? {
         if case let .cleanupPending(token) = entries[pair]?.state { token } else { nil }
     }
 
-    var hasPendingCleanup: Bool {
+    package var hasPendingCleanup: Bool {
         entries.values.contains { if case .cleanupPending = $0.state { true } else { false } }
     }
 
@@ -534,7 +449,7 @@ final class AgentSessionOversightLaunchCoordinator {
     /// - Parameter ignoringFreeze: `true` only for the single bounded retry the termination sequence
     ///   performs inside its total deadline. It admits no new work: every entry it walks already owed
     ///   this exact expected-token write before the freeze.
-    func retryPendingCleanup(ignoringFreeze: Bool = false) async {
+    package func retryPendingCleanup(ignoringFreeze: Bool = false) async {
         guard let delegate else { return }
         guard ignoringFreeze || (!isFrozen && !delegate.launchCoordinatorIsFrozen) else { return }
         #if DEBUG
@@ -592,7 +507,7 @@ final class AgentSessionOversightLaunchCoordinator {
     }
 
     /// Synchronous termination freeze: no new classification, no cleanup, no reservation.
-    func freeze() {
+    package func freeze() {
         isFrozen = true
         isDirty = false
         drainTask?.cancel()
@@ -704,16 +619,16 @@ final class AgentSessionOversightLaunchCoordinator {
 
     // MARK: Introspection (diagnostics and tests)
 
-    func state(for pair: AgentSessionOversightIntent) -> EntryState? {
+    package func state(for pair: AgentSessionOversightIntent) -> EntryState? {
         entries[pair]?.state
     }
 
-    var reservationStartCount: Int {
+    package var reservationStartCount: Int {
         entries.values.count { $0.didStartReservation }
     }
 
     #if DEBUG
-        func refusedEstablishmentCount(for pair: AgentSessionOversightIntent) -> Int {
+        package func refusedEstablishmentCount(for pair: AgentSessionOversightIntent) -> Int {
             entries[pair]?.refusedEstablishmentCount ?? 0
         }
     #endif
@@ -803,7 +718,7 @@ final class AgentSessionOversightLaunchCoordinator {
                     (descriptorCounts[sessionID] ?? 0) == 1
                         && (candidatesBySession[sessionID] ?? []).count == 1
                         && candidatesBySession[sessionID]?.first?.isClosing == false
-                        && !AgentSessionDeletionRegistry.shared.blocksNewOversight(sessionID: sessionID)
+                        && !AgentSessionDeletionFence.blocksSession(sessionID)
                 }) else { continue }
                 // Classify without consuming parking: a present candidate may still be hydrating.
                 entry.state = .waiting
@@ -869,13 +784,11 @@ final class AgentSessionOversightLaunchCoordinator {
         candidatesBySession: [UUID: [AgentSessionLinkEndpointCandidate]]
     ) {
         guard let delegate else { return }
-        let registry = AgentSessionDeletionRegistry.shared
         var requested: Set<UUID> = []
         for pair in launchPairOrder {
             guard entries[pair]?.state == .waiting || entries[pair]?.parkedReference != nil else { continue }
             for sessionID in [pair.observerSessionID, pair.targetSessionID] {
-                guard !registry.isPermanentlyDeleted(sessionID: sessionID),
-                      !registry.isDeletionInProgress(sessionID: sessionID),
+                guard !AgentSessionDeletionFence.blocksSession(sessionID),
                       (descriptorCounts[sessionID] ?? 0) == 1
                 else {
                     continue
@@ -940,10 +853,10 @@ final class AgentSessionOversightLaunchCoordinator {
             // Deletion state outranks topology. A committed tombstone is permanent even after its
             // candidate disappeared; an in-progress attempt is reversible and therefore waits even
             // when the ordinary topology would otherwise prove absence.
-            if AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID) {
+            if AgentSessionDeletionFence.isPermanentlyDeleted?(sessionID) == true {
                 return .terminal(.deleted)
             }
-            if AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID) {
+            if AgentSessionDeletionFence.isDeletionInProgress?(sessionID) == true {
                 return .wait
             }
 
@@ -1032,12 +945,12 @@ final class AgentSessionOversightLaunchCoordinator {
         // Committed wins even when the other endpoint is transiently deleting. Returning early for
         // `.inProgress` would otherwise skip a committed tombstone on the second endpoint.
         for sessionID in [pair.observerSessionID, pair.targetSessionID]
-            where AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
+            where AgentSessionDeletionFence.isPermanentlyDeleted?(sessionID) == true
         {
             return .deleted
         }
         if [pair.observerSessionID, pair.targetSessionID].contains(where: {
-            AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: $0)
+            AgentSessionDeletionFence.isDeletionInProgress?($0) == true
         }) {
             return nil
         }
@@ -1195,7 +1108,7 @@ final class AgentSessionOversightLaunchCoordinator {
 
     /// Automatic establishment attempts per launch entry. Bounded so a persistently refusing path
     /// cannot spin; exhaustion preserves intent rather than deleting it.
-    static let maxAutomaticEstablishmentAttempts = 3
+    package static let maxAutomaticEstablishmentAttempts = 3
 
     /// Terminalizes one entry, removing exactly its own durable token only for committed deletion.
     private func retire(
