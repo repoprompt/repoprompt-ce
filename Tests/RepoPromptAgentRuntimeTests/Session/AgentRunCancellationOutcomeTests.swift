@@ -14,7 +14,7 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
 
     @MainActor
     func testStartFenceRejectsOldGenerationAndOldBindingButAllowsNewWork() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let firstBinding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(firstBinding)
         let scheduled = AgentRunStartStopFence(session: session)
@@ -50,7 +50,7 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
 
     @MainActor
     func testTimedOutStopGateExpiresOnInPlaceRebindWithoutReleasingSuccessor() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let oldBinding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(oldBinding)
         let oldStopID = UUID()
@@ -70,7 +70,7 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
 
     @MainActor
     func testPublicationTimeRebindRetainsCausalResultWithoutAttribution() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(binding)
         let ownership = session.beginRunAttempt(source: "publication-rebind")
@@ -98,7 +98,7 @@ final class AgentRunCancellationOutcomeTests: XCTestCase {
 
     @MainActor
     func testRecorderOnlyAttributesPrimaryAcceptedCancellationForExactOwnership() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: UUID())
         session.installPersistentSessionBinding(binding)
         let ownership = session.beginRunAttempt(source: "stop-test")

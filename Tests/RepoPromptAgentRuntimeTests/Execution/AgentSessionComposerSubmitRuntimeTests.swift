@@ -6,8 +6,8 @@ import XCTest
 @MainActor
 final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
     private func boundFixture() -> (AgentSessionRuntimeStore.Scope, AgentTabSession, AgentSessionRuntimeStore.Command) {
-        let scope = AgentSessionRuntimeStore().makeScope()
-        let session = AgentTabSession(tabID: UUID())
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         scope.replaceSessions([session.tabID: session])
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: UUID()))
         session.hasLoadedPersistedState = true
@@ -245,9 +245,9 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
     }
 
     func testDestinationAliasWithdrawsSourceAndRebindingFailsClosed() throws {
-        let scope = AgentSessionRuntimeStore().makeScope()
-        let source = AgentTabSession(tabID: UUID())
-        let destination = AgentTabSession(tabID: UUID())
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+        let source = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let destination = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         scope.replaceSessions([source.tabID: source, destination.tabID: destination])
         destination.installPersistentSessionBinding(.init(tabID: destination.tabID, sessionID: UUID(), workspaceID: UUID()))
         destination.hasLoadedPersistedState = true
@@ -356,9 +356,9 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
 
     func testDestinationCapabilitySurvivesSourceRemovalThenCleansUpIndependently() throws {
         func prepare() throws -> (AgentSessionRuntimeStore.Scope, AgentTabSession, AgentComposerStartCancellation) {
-            let scope = AgentSessionRuntimeStore().makeScope()
-            let source = AgentTabSession(tabID: UUID())
-            let destination = AgentTabSession(tabID: UUID())
+            let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+            let source = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+            let destination = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             scope.replaceSessions([source.tabID: source, destination.tabID: destination])
             destination.installPersistentSessionBinding(.init(tabID: destination.tabID, sessionID: UUID(), workspaceID: UUID()))
             destination.hasLoadedPersistedState = true
@@ -430,7 +430,7 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
               let newTarget = scope.submissions.programmaticTarget(current),
               case let .claimed(claim) = scope.submissions.claim(attempt(newTarget), command: current)
         else { return XCTFail("Expected reacquired writer") }
-        let replacement = AgentTabSession(tabID: session.tabID)
+        let replacement = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
         let replacementAttempt = attempt(newTarget)
         replacement.activeComposerSubmitAttempt = replacementAttempt
         scope.replaceSessions([replacement.tabID: replacement])
@@ -442,8 +442,8 @@ final class AgentSessionComposerSubmitRuntimeTests: XCTestCase {
     }
 
     func testLocalUnboundClaimFollowsOnlyItsAdmittedCreationWriter() throws {
-        let scope = AgentSessionRuntimeStore().makeScope()
-        let session = AgentTabSession(tabID: UUID())
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         scope.replaceSessions([session.tabID: session])
         session.initializeUnboundConversation()
         guard case let .claimed(claim) = scope.submissions.claim(attempt(firstSendTarget(session))) else {

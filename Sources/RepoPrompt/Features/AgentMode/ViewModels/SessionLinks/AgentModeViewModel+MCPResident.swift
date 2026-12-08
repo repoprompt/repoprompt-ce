@@ -184,7 +184,7 @@ extension AgentModeViewModel {
     func mcpResidentOverseerValue(_ target: MCPResidentTarget, hasOutboundLinks: Bool) throws -> Value {
         guard mcpResidentTargetIsCurrent(target) else { throw MCPError.invalidParams(Self.mcpResidentTargetError) }
         let counts = try linkExecutionRuntime.mcpResidentLaneStateCounts(
-            for: target.endpoint, hasOutboundLinks: hasOutboundLinks, props: monitorPillPropsByEndpoint[target.endpoint]
+            for: target.endpoint, hasOutboundLinks: hasOutboundLinks, props: monitorPillProps(for: target.endpoint)
         )
         return Self.mcpResidentOverseerValue(session: target.session, endpoint: target.endpoint, counts: counts)
     }

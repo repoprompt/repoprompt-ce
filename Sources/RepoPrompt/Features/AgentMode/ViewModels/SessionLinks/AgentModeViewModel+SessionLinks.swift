@@ -793,6 +793,10 @@ extension AgentModeViewModel {
         )
     }
 
+    func monitorPillProps(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> AgentMonitorPillProps? {
+        runtimeSessionStore.presentation.monitorProps(for: endpoint)
+    }
+
     /// Whether the tab's exact current incarnation is presently overseeing at least one target.
     ///
     /// A session UUID match is insufficient: an in-place rebind advances the endpoint generations,
@@ -860,7 +864,7 @@ extension AgentModeViewModel {
     ) -> (overseeingCount: Int, isOverseen: Bool) {
         guard sessions[tabID]?.activeAgentSessionID == expectedSessionID,
               let endpoint,
-              let props = monitorPillPropsByEndpoint[endpoint],
+              let props = monitorPillProps(for: endpoint),
               props.endpoint == endpoint
         else {
             return (0, false)
@@ -910,7 +914,7 @@ extension AgentModeViewModel {
             tabID: tabID,
             expectedSessionID: expectedSessionID
         ),
-            let props = monitorPillPropsByEndpoint[endpoint],
+            let props = monitorPillProps(for: endpoint),
             props.endpoint == endpoint
         else {
             return .none
@@ -1027,7 +1031,7 @@ extension AgentModeViewModel {
         observerEndpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Result<AgentOversightSessionIDResolution, AgentOversightResolutionMessage> {
         let existingTargetIDs = Set(
-            monitorPillPropsByEndpoint[observerEndpoint]?.outbound.map(\.targetSessionID) ?? []
+            monitorPillProps(for: observerEndpoint)?.outbound.map(\.targetSessionID) ?? []
         )
         switch AgentSessionLinkRuntimeBridge.shared
             .resolveTargetCandidate(
@@ -1258,7 +1262,7 @@ extension AgentModeViewModel {
         // republished therefore renders eligibility-only props instead of the previous incarnation's
         // links and notices.
         let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: tabID)
-        let published = endpoint.flatMap { monitorPillPropsByEndpoint[$0] }
+        let published = endpoint.flatMap { monitorPillProps(for: $0) }
         var props = Self.monitorPillProps(
             sessionID: sessionID,
             published: published,

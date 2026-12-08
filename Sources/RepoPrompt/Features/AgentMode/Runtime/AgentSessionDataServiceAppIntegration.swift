@@ -51,31 +51,5 @@ enum AgentSessionDataServiceAppIntegration {
                 ServerNetworkManager.catalogAdvertisementDidChange()
             }
         }
-        if AgentSessionDeletionFence.isPermanentlyDeleted == nil {
-            AgentSessionDeletionFence.isPermanentlyDeleted = { sessionID in
-                AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: sessionID)
-            }
-        }
-        if AgentSessionDeletionFence.isDeletionInProgress == nil {
-            AgentSessionDeletionFence.isDeletionInProgress = { sessionID in
-                AgentSessionDeletionRegistry.shared.isDeletionInProgress(sessionID: sessionID)
-            }
-        }
-        if AgentTabSession.reconcileContextWindowAfterIdentityChangeHook == nil {
-            AgentTabSession.reconcileContextWindowAfterIdentityChangeHook = { session in
-                guard ClaudeContextUsageEstimator.estimatesUsage(for: session.selectedAgent) else { return }
-                ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: false)
-            }
-        }
-        if AgentSessionRuntimeStore.onInit == nil {
-            AgentSessionRuntimeStore.onInit = {
-                AgentSessionDataServiceAppIntegration.installHooks()
-            }
-        }
-        if AgentSessionRuntimeStore.onMakeScope == nil {
-            AgentSessionRuntimeStore.onMakeScope = { scope in
-                scope.installAppHooksIfNeeded()
-            }
-        }
     }
 }

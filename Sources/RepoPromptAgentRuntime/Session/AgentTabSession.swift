@@ -1078,7 +1078,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                     vouchedContextCount = nil
                     vouchedContextWindow = nil
                 }
-                reconcileContextWindowAfterIdentityChange()
+                reconcileContextWindowForIdentity(self)
             }
         }
     }
@@ -1096,20 +1096,13 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
                     vouchedContextCount = nil
                     vouchedContextWindow = nil
                 }
-                reconcileContextWindowAfterIdentityChange()
+                reconcileContextWindowForIdentity(self)
             }
         }
     }
 
-    /// Process-level hook installed by app composition to recompute Claude estimated context windows
-    /// on provider/model identity changes without coupling `AgentTabSession` to app catalogs.
-    package static var reconcileContextWindowAfterIdentityChangeHook: (@MainActor (AgentTabSession) -> Void)?
-
-    /// The effective window belongs to a provider and model, so a switch recomputes it at once
-    /// rather than leaving the previous identity's window in place until the next usage event.
-    private func reconcileContextWindowAfterIdentityChange() {
-        Self.reconcileContextWindowAfterIdentityChangeHook?(self)
-    }
+    /// Recompute an existing window immediately when its model or provider changes.
+    private let reconcileContextWindowForIdentity: @MainActor (AgentTabSession) -> Void
 
     package var selectedReasoningEffortRaw: String?
     /// Session-owned Claude effort; shared preferences only seed a missing selection.
@@ -1652,9 +1645,14 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     package var nextSequenceIndex: Int = 0
     package var hostMarkerSequenceGeneration: UInt64 = 0
 
-    package init(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) {
+    package init(
+        tabID: UUID,
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+        reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void
+    ) {
         self.tabID = tabID
         self.perfRecorder = perfRecorder
+        reconcileContextWindowForIdentity = reconcileContextWindow
         codexTurnState.onMonitorObservationInputsChanged = { [weak self] in
             self?.noteMonitorObservationInputsChanged()
         }

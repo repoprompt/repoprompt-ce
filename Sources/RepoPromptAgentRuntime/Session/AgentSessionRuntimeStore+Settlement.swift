@@ -104,7 +104,7 @@ package extension AgentSessionRuntimeStore.Scope {
         }
         if let retainedDrain { blockers.formUnion(retainedDrain.effectBlockers(for: session)) }
         let deleted = session.activeAgentSessionID.map {
-            AgentSessionDeletionFence.isPermanentlyDeleted?($0) == true
+            store.deletionStatus($0) == .deleted
         } == true
         if session.isDirty, !deleted { blockers.insert(.durability) }
         return .init(

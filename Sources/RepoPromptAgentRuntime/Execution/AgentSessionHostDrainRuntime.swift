@@ -273,7 +273,7 @@ package final class AgentSessionHostDrainRuntime {
     /// It can release effects for the original object once, without following a new claimant.
     package func settleAfterDurableDeletion(sessionID: UUID) {
         guard case .retained? = outcome,
-              AgentSessionDeletionFence.isPermanentlyDeleted?(sessionID) == true,
+              scope.store.deletionStatus(sessionID) == .deleted,
               participants.contains(where: { $0.sessionID == sessionID && $0.membership?.isCurrent == true }),
               acknowledgedDeletions.insert(sessionID).inserted else { return }
         withdrawDeferredVisit(presenterID: sessionID)
@@ -474,8 +474,10 @@ package final class AgentSessionHostDrainRuntime {
         guard current() else { return .retained("Execution changed while joining attachments.") }
         await scope.appHooks.drainInteractionEffectsForSession(session)
         guard current() else { return .retained("Execution changed while joining interactions.") }
-        await scope.appHooks.drainLinkSendAndStopEffectsForSession(session)
-        guard current() else { return .retained("Execution changed while joining sends or Stops.") }
+        await scope.appHooks.drainLinkSendEffectsForSession(session)
+        guard current() else { return .retained("Execution changed while joining sends.") }
+        await scope.appHooks.drainLinkStopEffectsForSession(session)
+        guard current() else { return .retained("Execution changed while joining Stops.") }
         // Separate from Send/Stop and terminal publication: these producers can themselves
         // await terminal settlement. Cancellation/state disappearance is not their exit.
         await managedInput.drain(session)
