@@ -1092,6 +1092,11 @@ extension ServerNetworkManager {
         #endif
     }
 
+    @MainActor
+    static func runCatalogScopeOfferExpiry(grantedTo sessionID: UUID) -> Date? {
+        AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: sessionID)
+    }
+
     private func readLiveSessionLinkGrantSnapshot(connectionID: UUID, modelOnly: Bool) async -> LiveSessionLinkGrantSnapshot? {
         let advertisementRevision = Self.catalogAdvertisementRevision
         guard let incarnation = runCatalogSocketIncarnation(for: connectionID),

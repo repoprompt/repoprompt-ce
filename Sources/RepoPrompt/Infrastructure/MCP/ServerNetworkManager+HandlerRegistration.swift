@@ -266,7 +266,7 @@ extension ServerNetworkManager {
             (
                 ToolAvailabilityStore.shared.effectiveDisabledTools,
                 offerRoute.flatMap {
-                    AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: $0.observerEndpoint.sessionID)
+                    Self.runCatalogScopeOfferExpiry(grantedTo: $0.observerEndpoint.sessionID)
                 }
             )
         }

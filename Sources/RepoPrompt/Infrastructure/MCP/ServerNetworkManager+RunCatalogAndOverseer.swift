@@ -615,9 +615,7 @@ extension ServerNetworkManager {
     private func liveSelfNoopDefinition(route: AgentSessionLinkRunCatalogRouteToken) async -> (tool: MCP.Tool, expiresAt: Date?)? {
         let connectionID = route.connectionID
         let linkExpiry = await AppDomainRuntimeComposition.shared.runtime.agentSessionLinkAuthority.catalogConsentExpiresAt(endpoint: route.observerEndpoint)
-        let scopeExpiry = await MainActor.run {
-            AgentSessionLinkRuntimeBridge.shared.delegationScopes.catalogOfferExpiresAt(grantedTo: route.observerEndpoint.sessionID)
-        }
+        let scopeExpiry = await Self.runCatalogScopeOfferExpiry(grantedTo: route.observerEndpoint.sessionID)
         let expiresAt = [scopeExpiry, linkExpiry].compactMap(\.self).min()
         guard expiresAt.map({ Date() < $0 }) ?? true,
               let grants = await liveSessionLinkGrantSnapshot(connectionID: connectionID),
