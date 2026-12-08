@@ -1070,10 +1070,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func boundWorktrees(sessionID: UUID) -> [AgentSessionWorktreeBindingSummary] {
-        if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID),
-           writer.isCurrent, writer.session.hasLoadedPersistedState
-        {
-            return writer.session.worktreeBindings.worktreeBindingSummaries
+        do {
+            if let command = try SessionAdminWindows.command(for: sessionID) {
+                return command.writer.session.worktreeBindings.worktreeBindingSummaries
+            }
+        } catch AgentSessionRuntimeStore.CommandRejection.restorationUnavailable {
+            // A cold carrier can still supply its validated persisted bindings.
+        } catch {
+            return []
         }
         return SessionAdminWindows.owningViewModel(for: sessionID)?
             .ownerValidatedSessionIndex[sessionID]?.worktreeBindingSummaries ?? []
