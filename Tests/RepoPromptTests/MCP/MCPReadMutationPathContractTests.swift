@@ -2042,6 +2042,219 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             }
             XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(followupURL.path))
         }
+
+        func testApplyEditsResolveMutationTargetTimesOutWithoutCallerCancellationDuringCleanupWait() async throws {
+            let rootURL = try makeTemporaryDirectory(name: "ApplyEditsResolveTimeoutDuringCleanupWait")
+            let targetURL = rootURL.appendingPathComponent("Target.swift")
+            try write("Target.swift\n", to: rootURL.appendingPathComponent(".repo_ignore"))
+            let store = WorkspaceFileContextStore()
+            let root = try await store.loadRoot(path: rootURL.path)
+            let fileSystemService = await store.fileSystemServiceForTesting(rootID: root.id)
+            let service = try XCTUnwrap(fileSystemService)
+            try await service.updateRespectRepoIgnore(true)
+            try await service.refreshIgnoreRules()
+            try write("let value = 1\n", to: targetURL)
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
+            let before = await store.file(rootID: root.id, relativePath: "Target.swift")
+            XCTAssertNil(before)
+            let clock = MCPExportWatchdogManualClock()
+            let call = MCPDomainMutationCall(
+                invocationID: UUID(),
+                toolName: MCPWindowToolName.applyEdits,
+                watchdogEnvironment: clock.environment
+            )
+            let cleanupWaitGate = MCPPathContractReleaseGate(name: "post-commit cleanup wait timeout gate")
+            let cleanupGate = MCPPathContractReleaseGate(name: "gated cleanup flight during timeout")
+            let targetTimeout: Duration = .seconds(5)
+            addTeardownBlock {
+                cleanupWaitGate.release()
+                cleanupGate.release()
+                await store.clearExactFileCandidateProbeGateForTesting()
+            }
+            await store.setExactFileSuspensionGateForTesting(
+                point: .codemapCleanupWait,
+                rootID: root.id
+            ) {
+                await cleanupWaitGate.enterAndWaitIgnoringCancellationUntilRelease()
+            }
+
+            let resolutionTask = Task {
+                try await MCPDomainMutationCall.$current.withValue(call) {
+                    try await MCPApplyEditsToolProvider.resolveMutationTargetAfterFreshness(
+                        WorkspaceExactFileInput.parse(targetURL.path),
+                        namespace: namespace,
+                        store: store,
+                        timeout: targetTimeout
+                    )
+                }
+            }
+            let cleanupWaitEntered = await cleanupWaitGate.waitUntilEntered()
+            XCTAssertTrue(cleanupWaitEntered)
+            let installedCleanupFlight = await store.installCodemapCleanupFlightForTesting(rootID: root.id) {
+                await cleanupGate.enterAndWait()
+            }
+            XCTAssertTrue(installedCleanupFlight)
+            let cleanupFlightEntered = await cleanupGate.waitUntilEntered()
+            XCTAssertTrue(cleanupFlightEntered)
+            cleanupWaitGate.release()
+            try await MCPPathContractAsyncWait.waitUntil("exact cleanup waiter registration", timeout: 10) {
+                await store.codemapCleanupWaiterCountForTesting(rootID: root.id) == 1
+            }
+            try await clock.waitForSleeper(expected: targetTimeout)
+            try await clock.advanceSleeper(expected: targetTimeout)
+
+            do {
+                _ = try await resolutionTask.value
+                XCTFail("Expected WorkspaceSeededAuthorityWaitTimeout when cleanup stalls past timeout")
+            } catch is WorkspaceSeededAuthorityWaitTimeout {
+                // Expected retryable pre-write timeout.
+            } catch {
+                XCTFail("Expected WorkspaceSeededAuthorityWaitTimeout, got \(error)")
+            }
+
+            let waiterCountAfterTimeout = await store.codemapCleanupWaiterCountForTesting(rootID: root.id)
+            XCTAssertEqual(waiterCountAfterTimeout, 0)
+            let cleanupStillPending = await store.codemapCleanupIsPendingForTesting(rootID: root.id)
+            XCTAssertTrue(cleanupStillPending)
+
+            cleanupGate.release()
+            try await MCPPathContractAsyncWait.waitUntil("cleanup drains after timeout", timeout: 10) {
+                await !store.codemapCleanupIsPendingForTesting(rootID: root.id)
+            }
+            let retry = try await MCPApplyEditsToolProvider.resolveMutationTargetAfterFreshness(
+                WorkspaceExactFileInput.parse(targetURL.path),
+                namespace: namespace,
+                store: store,
+                timeout: .seconds(5)
+            )
+            guard case let .matched(match) = retry else {
+                return XCTFail("Expected retry after cleanup drain to match, got \(retry)")
+            }
+            XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(targetURL.path))
+        }
+
+        func testApplyEditsResolveMutationTargetDistinguishesCallerCancellationFromTimeout() async throws {
+            let rootURL = try makeTemporaryDirectory(name: "ApplyEditsResolveCancelVsTimeout")
+            let targetURL = rootURL.appendingPathComponent("Target.swift")
+            try write("Target.swift\n", to: rootURL.appendingPathComponent(".repo_ignore"))
+            let store = WorkspaceFileContextStore()
+            let root = try await store.loadRoot(path: rootURL.path)
+            let fileSystemService = await store.fileSystemServiceForTesting(rootID: root.id)
+            let service = try XCTUnwrap(fileSystemService)
+            try await service.updateRespectRepoIgnore(true)
+            try await service.refreshIgnoreRules()
+            try write("let value = 1\n", to: targetURL)
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
+            let before = await store.file(rootID: root.id, relativePath: "Target.swift")
+            XCTAssertNil(before)
+            let clock = MCPExportWatchdogManualClock()
+            let call = MCPDomainMutationCall(
+                invocationID: UUID(),
+                toolName: MCPWindowToolName.applyEdits,
+                watchdogEnvironment: clock.environment
+            )
+            let cleanupGate = MCPPathContractReleaseGate(name: "gated cleanup flight during caller cancel")
+            addTeardownBlock {
+                cleanupGate.release()
+            }
+            let installed = await store.installCodemapCleanupFlightForTesting(rootID: root.id) {
+                await cleanupGate.enterAndWait()
+            }
+            XCTAssertTrue(installed)
+            let cleanupEntered = await cleanupGate.waitUntilEntered()
+            XCTAssertTrue(cleanupEntered)
+
+            let resolutionTask = Task {
+                try await MCPDomainMutationCall.$current.withValue(call) {
+                    try await MCPApplyEditsToolProvider.resolveMutationTargetAfterFreshness(
+                        WorkspaceExactFileInput.parse(targetURL.path),
+                        namespace: namespace,
+                        store: store,
+                        timeout: .seconds(30)
+                    )
+                }
+            }
+            try await MCPPathContractAsyncWait.waitUntil("cleanup waiter registration", timeout: 10) {
+                await store.codemapCleanupWaiterCountForTesting(rootID: root.id) == 1
+            }
+            resolutionTask.cancel()
+            do {
+                _ = try await resolutionTask.value
+                XCTFail("Expected CancellationError")
+            } catch is CancellationError {
+                // Expected cancellation, not timeout.
+            } catch {
+                XCTFail("Expected CancellationError, got \(error)")
+            }
+            let fenceHeld = await store.codemapRootMutationFenceIsHeldForTesting(rootID: root.id)
+            XCTAssertFalse(fenceHeld)
+            let waiterCount = await store.codemapCleanupWaiterCountForTesting(rootID: root.id)
+            XCTAssertEqual(waiterCount, 0)
+            cleanupGate.release()
+        }
+
+        func testMissingFilePruneFenceCancelsWhileCodemapPathInvalidationIsGated() async throws {
+            let rootURL = try makeTemporaryDirectory(name: "MissingFilePruneFenceCancellation")
+            let targetURL = rootURL.appendingPathComponent("Deleted.swift")
+            try write("let gone = 1\n", to: targetURL)
+            let store = WorkspaceFileContextStore()
+            let root = try await store.loadRoot(path: rootURL.path)
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
+            let initial = try await store.resolveExactExistingWorkspaceFile(
+                WorkspaceExactFileInput.parse(targetURL.path),
+                namespace: namespace
+            )
+            guard case .matched = initial else {
+                return XCTFail("Expected initial file to be cataloged, got \(initial)")
+            }
+            try FileManager.default.removeItem(at: targetURL)
+
+            let stageGate = MCPPathContractReleaseGate(name: "gated codemap path invalidation flight")
+            addTeardownBlock {
+                stageGate.release()
+                await store.setCodemapPathInvalidationStageHandlerForTesting(nil)
+            }
+            await store.setCodemapPathInvalidationStageHandlerForTesting { _, _, stage in
+                guard stage == .rootMutationFence else { return }
+                await stageGate.enterAndWait()
+            }
+
+            let pruneTask = Task {
+                try await store.fenceAndPruneCatalogFileMissingOnDisk(
+                    rootID: root.id,
+                    relativePath: "Deleted.swift",
+                    publishDelta: true
+                )
+            }
+            let stageEntered = await stageGate.waitUntilEntered()
+            XCTAssertTrue(stageEntered)
+            try await MCPPathContractAsyncWait.waitUntil("path invalidation waiter registration", timeout: 10) {
+                await store.codemapPathInvalidationWaiterCountForTesting(rootID: root.id) == 1
+            }
+
+            pruneTask.cancel()
+            do {
+                _ = try await pruneTask.value
+                XCTFail("Expected CancellationError while path invalidation flight is gated")
+            } catch is CancellationError {
+                // Expected immediate cancellation unwind before stageGate is released.
+            } catch {
+                XCTFail("Expected CancellationError, got \(error)")
+            }
+
+            let fenceCountAfterCancel = await store.codemapPathFenceCountForTesting(
+                rootID: root.id,
+                relativePath: "Deleted.swift"
+            )
+            XCTAssertEqual(fenceCountAfterCancel, 0)
+            let waiterCountAfterCancel = await store.codemapPathInvalidationWaiterCountForTesting(rootID: root.id)
+            XCTAssertEqual(waiterCountAfterCancel, 0)
+
+            stageGate.release()
+        }
     #endif
 
     func testQualifiedMultiRootTokensReplayOnlyToAddressedRecordAndFailClosedAcrossRootLifetime() async throws {

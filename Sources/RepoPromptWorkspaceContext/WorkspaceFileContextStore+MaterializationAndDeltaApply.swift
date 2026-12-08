@@ -1008,8 +1008,12 @@ extension WorkspaceFileContextStore {
         if capturedFile != nil {
             guard let acquired = await fenceCodemapPaths(
                 rootID: rootID,
-                commands: [.deleted([path])]
-            ) else { return false }
+                commands: [.deleted([path])],
+                cancelWaitWithCaller: true
+            ) else {
+                try Task.checkCancellation()
+                return false
+            }
             token = acquired
         } else {
             token = nil

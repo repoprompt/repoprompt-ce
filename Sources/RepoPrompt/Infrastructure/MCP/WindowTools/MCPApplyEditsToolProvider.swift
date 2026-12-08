@@ -84,16 +84,56 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
         store: WorkspaceFileContextStore,
         timeout: Duration = .seconds(MCPTimeoutPolicy.workspaceFreshnessWaitTimeoutSeconds)
     ) async throws -> WorkspaceExactExistingFileResolution {
-        _ = try await store.awaitAppliedIngressForExplicitRequest(
-            input,
-            namespace: namespace,
-            timeout: timeout
-        )
-        try Task.checkCancellation()
-        let resolution = try await WorkspaceFileMutationService(store: store)
-            .resolveExactExistingFile(input, namespace: namespace)
-        try Task.checkCancellation()
-        return resolution
+        let call = MCPDomainMutationCall.current
+        let effectiveDeadline = call?.preWriteWaitDeadline.clamped(to: timeout)
+            ?? MCPDomainAdmissionDeadline.after(timeout)
+        let span = call?.begin(.targetResolution)
+        func finish(_ outcome: MCPDomainMutationCall.Outcome) {
+            if let call, let span { call.end(span, outcome) }
+        }
+        do {
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            _ = try await store.awaitAppliedIngressForExplicitRequest(
+                input,
+                namespace: namespace,
+                timeout: effectiveDeadline.remaining()
+            )
+            try Task.checkCancellation()
+            try effectiveDeadline.check()
+            let resolution = try await withThrowingTaskGroup(
+                of: WorkspaceExactExistingFileResolution.self
+            ) { group in
+                group.addTask {
+                    try await WorkspaceFileMutationService(store: store)
+                        .resolveExactExistingFile(input, namespace: namespace)
+                }
+                group.addTask {
+                    try await effectiveDeadline.waitUntilExpired()
+                }
+                guard let resolved = try await group.next() else {
+                    throw CancellationError()
+                }
+                group.cancelAll()
+                return resolved
+            }
+            try Task.checkCancellation()
+            finish(.completed)
+            return resolution
+        } catch is MCPDomainAdmissionDeadline.Expired {
+            if Task.isCancelled {
+                finish(.cancelled)
+                throw CancellationError()
+            }
+            finish(.expired)
+            throw WorkspaceSeededAuthorityWaitTimeout()
+        } catch is CancellationError {
+            finish(.cancelled)
+            throw CancellationError()
+        } catch {
+            finish(.failed)
+            throw error
+        }
     }
 
     private func executeApplyEdits(args: [String: Value]) async throws -> EditSummary {

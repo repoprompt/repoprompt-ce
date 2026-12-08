@@ -933,6 +933,13 @@ extension WorkspaceFileContextStore {
             return codemapCleanupWaitersByCleanupID[cleanupID]?.count ?? 0
         }
 
+        func codemapPathInvalidationWaiterCountForTesting(rootID: UUID) -> Int {
+            guard let state = rootStatesByID[rootID] else { return 0 }
+            let epoch = WorkspaceCodemapRootEpoch(rootID: rootID, rootLifetimeID: state.lifetimeID)
+            guard let flightID = codemapPathInvalidationFlightsByRootEpoch[epoch]?.id else { return 0 }
+            return codemapPathInvalidationWaitersByFlightID[flightID]?.count ?? 0
+        }
+
         func awaitExactFileSuspensionGateForTesting(
             point: ExactFileSuspensionPoint,
             rootID: UUID

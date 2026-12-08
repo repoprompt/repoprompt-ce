@@ -14,6 +14,7 @@ package final class MCPDomainMutationCall: @unchecked Sendable {
         case connectionLaneQueue = "queue.connection_lane"
         case windowLeaseQueue = "queue.window_lease"
         case lease
+        case targetResolution = "target_resolution"
         case originalRead = "original_read"
         case gitSyncWait = "git_sync_wait"
         case write

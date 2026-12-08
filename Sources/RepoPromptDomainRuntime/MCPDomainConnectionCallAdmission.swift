@@ -17,6 +17,23 @@ package struct MCPDomainAdmissionDeadline: Sendable {
         sleepProvider = sleep
     }
 
+    package static func after(_ duration: Duration) -> Self {
+        let environment = MCPToolExecutionWatchdogEnvironment.continuous()
+        return Self(
+            instant: environment.now() + duration,
+            now: environment.now,
+            sleep: environment.sleep
+        )
+    }
+
+    package func clamped(to maxDuration: Duration) -> Self {
+        Self(
+            instant: min(instant, nowProvider() + maxDuration),
+            now: nowProvider,
+            sleep: sleepProvider
+        )
+    }
+
     package func remaining() -> Duration {
         max(.zero, instant - nowProvider())
     }
