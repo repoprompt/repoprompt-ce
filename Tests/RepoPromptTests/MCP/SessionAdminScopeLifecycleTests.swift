@@ -9939,7 +9939,8 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                                             label: "oversee-resumed", networkManager: network,
                                             clientName: AgentProviderKind.claudeMCPClientID,
                                             useProductionAgentAdmission: true,
-                                            requiredToolNames: [MCPWindowToolName.agentSessionLink]
+                                            requiredToolNames: [MCPWindowToolName.agentSessionLink],
+                                            retryCatalogDiscoveryForRunID: runID
                                         )
                                     } catch {
                                         let history = await network.debugRunRoutingHistoryPayload(runID: runID, limit: 20)

@@ -1702,10 +1702,9 @@ import XCTest
                     "timeout": .int(0)
                 ])
             }
+            let queuedSessionID: UUID
             do {
-                try await waitUntil("agent_run.start to queue behind the workspace holder") {
-                    coordinator.waiterCount(for: workspaceID) == 1
-                }
+                queuedSessionID = try await waitForQueuedStartReservation(in: fixture)
             } catch {
                 let queuePhaseError = error
                 startTask.cancel()
@@ -1721,6 +1720,7 @@ import XCTest
                 XCTFail("A queued cancelled start must throw CancellationError.")
             } catch is CancellationError {}
             holder.release()
+            try await waitForCancelledStartReservationRelease(workspaceID: workspaceID, sessionID: queuedSessionID)
 
             let providerCount = await providerRecorder.count()
             XCTAssertEqual(providerCount, 0)
@@ -1814,12 +1814,11 @@ import XCTest
                 }
             }
             let sentinelID = UUID()
+            var queuedSessionID: UUID?
 
             do {
                 do {
-                    try await waitUntil("agent_run.start to queue before an unexpected queue-phase failure") {
-                        coordinator.waiterCount(for: workspaceID) == 1
-                    }
+                    queuedSessionID = try await waitForQueuedStartReservation(in: fixture)
                     throw AdmissionTestError.queuePhaseSentinel(sentinelID)
                 } catch {
                     let queuePhaseError = error
@@ -1833,6 +1832,9 @@ import XCTest
             } catch let AdmissionTestError.queuePhaseSentinel(observedID) {
                 XCTAssertEqual(observedID, sentinelID)
             }
+
+            let cancelledSessionID = try XCTUnwrap(queuedSessionID)
+            try await waitForCancelledStartReservationRelease(workspaceID: workspaceID, sessionID: cancelledSessionID)
 
             let terminationCount = await terminationProbe.terminationCount()
             XCTAssertEqual(terminationCount, 1)
@@ -1850,6 +1852,28 @@ import XCTest
                 initialTabs: initialTabs,
                 acceptedPairs: []
             )
+        }
+
+        private func waitForQueuedStartReservation(in fixture: DurableAgentAdmissionFixture) async throws -> UUID {
+            let workspaceID = fixture.workspaceID
+            let coordinator = WorkspaceAgentAdmissionCoordinator.shared
+            try await waitUntil("agent_run.start to queue behind the workspace holder") {
+                coordinator.waiterCount(for: workspaceID) == 1
+            }
+            let reservations = fixture.window.agentModeViewModel.mcpSessionTargetDiscardAuthorityBySessionID
+                .filter { $0.value.workspaceID == workspaceID }
+            XCTAssertEqual(reservations.count, 1)
+            let sessionID = try XCTUnwrap(reservations.keys.first)
+            XCTAssertTrue(coordinator.hasActiveProvisionalSession(workspaceID: workspaceID, sessionID: sessionID))
+            return sessionID
+        }
+
+        private func waitForCancelledStartReservationRelease(workspaceID: UUID, sessionID: UUID) async throws {
+            // The cancelled request returns before its startup worker unwinds admission.
+            let coordinator = WorkspaceAgentAdmissionCoordinator.shared
+            try await waitUntil("the cancelled start releases its provisional session reservation") {
+                !coordinator.hasActiveProvisionalSession(workspaceID: workspaceID, sessionID: sessionID)
+            }
         }
 
         func testSameWorkspaceAdmissionsAcquireInFIFOOrderAndTeardownEmpty() async throws {

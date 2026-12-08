@@ -131,27 +131,63 @@ extension ServerNetworkManager {
 
     private static let runCatalogNotReadyDetail = "Tool catalog not ready. Please retry."
 
+    private func catalogSampleRejected(_ stage: String, incarnation: RunCatalogSocketIncarnation, runID: UUID?) -> MCPError {
+        #if DEBUG
+            if let runID {
+                let connectionID = incarnation.connectionID
+                let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+                debugRecordRunRoutingEvent(
+                    runID: runID, event: "catalog_list_sample_rejected", connectionID: connectionID,
+                    fields: [
+                        "stage": stage,
+                        "has_successful_list": String(runCatalogListSuccessByConnectionID[connectionID] == receipt)
+                    ]
+                )
+            }
+        #endif
+        return .internalError(Self.runCatalogNotReadyDetail)
+    }
+
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
         let connectionID = incarnation.connectionID
         guard let runID = runIDByConnectionID[connectionID],
-              runCatalogObservationByRunID[runID] == nil,
               let routingGeneration = runRoutingAuthorityGenerationByRunID[runID],
               let admissionRevision = runPolicyStateByRunID[runID]?.admissionRevision
         else {
             return try await listToolsOnce(incarnation: incarnation)
         }
+        let receipt = RunCatalogListReceipt(socket: incarnation, runID: runID)
+        guard runCatalogListSuccessByConnectionID[connectionID] != receipt else {
+            return try await listToolsOnce(incarnation: incarnation)
+        }
 
-        do {
-            return try await listToolsOnce(incarnation: incarnation)
-        } catch let MCPError.internalError(detail) where detail == Self.runCatalogNotReadyDetail {
-            try Task.checkCancellation()
-            // A newly routed client may race its first notification. Re-read from scratch on
-            // the same socket and admission once. Established observations still reject stale lists.
-            guard runCatalogSocketIsCurrent(incarnation), runIDByConnectionID[connectionID] == runID,
-                  runRoutingAuthorityGenerationByRunID[runID] == routingGeneration,
-                  runPolicyStateByRunID[runID]?.admissionRevision == admissionRevision
-            else { throw MCPError.internalError(detail) }
-            return try await listToolsOnce(incarnation: incarnation)
+        func canResample() -> Bool {
+            runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[connectionID] == runID
+                && runRoutingAuthorityGenerationByRunID[runID] == routingGeneration
+                && runPolicyStateByRunID[runID]?.admissionRevision == admissionRevision
+                && pendingPolicyApplicationIDByRunID[runID] == nil
+                && pendingPolicyApplicationIDByConnectionID[connectionID] == nil
+                && runCatalogListSuccessByConnectionID[connectionID] != receipt
+        }
+
+        // Approval and link activation can invalidate consecutive first-list samples. Give this
+        // exact admission a short window to settle, with a fresh, fully qualified list each time.
+        let clock = ContinuousClock()
+        let retryDeadline = clock.now.advanced(by: .milliseconds(400))
+        var retryDelays: ArraySlice<Duration> = [.zero, .milliseconds(25), .milliseconds(75), .milliseconds(150)]
+        while true {
+            do {
+                return try await listToolsOnce(incarnation: incarnation)
+            } catch let MCPError.internalError(detail) where detail == Self.runCatalogNotReadyDetail {
+                try Task.checkCancellation()
+                guard let delay = retryDelays.popFirst(), canResample() else { throw MCPError.internalError(detail) }
+                let wakeAt = clock.now.advanced(by: delay)
+                guard wakeAt < retryDeadline else { throw MCPError.internalError(detail) }
+                if delay > .zero {
+                    try await clock.sleep(until: wakeAt)
+                    guard clock.now < retryDeadline, canResample() else { throw MCPError.internalError(detail) }
+                }
+            }
         }
     }
 
@@ -166,8 +202,11 @@ extension ServerNetworkManager {
                 && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
         }
         if let commitList = completed.completion.commitList {
-            guard responseIsCurrent(), let projection = commitList(self) else {
-                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            guard responseIsCurrent() else {
+                throw catalogSampleRejected("response", incarnation: incarnation, runID: completed.runID)
+            }
+            guard let projection = commitList(self) else {
+                throw catalogSampleRejected("commit", incarnation: incarnation, runID: completed.runID)
             }
             // Commit and return without a suspension or another fallible check. Delivery is
             // revision-ordered, and post-list refreshes independently qualify current ownership.
@@ -184,8 +223,11 @@ extension ServerNetworkManager {
                 needsRelist: completed.completion.needsRelist || completed.hydrated
             )
             try Task.checkCancellation()
-            guard responseIsCurrent(), !completed.completion.requiresRetry else {
-                throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            guard responseIsCurrent() else {
+                throw catalogSampleRejected("response_after_relist", incarnation: incarnation, runID: completed.runID)
+            }
+            guard !completed.completion.requiresRetry else {
+                throw catalogSampleRejected("catalog_observation", incarnation: incarnation, runID: completed.runID)
             }
             if let retained = completed.completion.retainedReadyCatalog {
                 let runID = retained.projection.runID
@@ -193,7 +235,7 @@ extension ServerNetworkManager {
                       runCatalogCausalWatermarkByRunID[runID] == retained.watermark, Self.catalogAdvertisementRevision == retained.advertisementRevision,
                       pendingPolicyApplicationIDByRunID[runID] == nil, pendingPolicyApplicationIDByConnectionID[incarnation.connectionID] == nil
                 else {
-                    throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+                    throw catalogSampleRejected("retained_catalog", incarnation: incarnation, runID: completed.runID)
                 }
             }
             // Follow-up crosses actors. A new list may have installed evidence while this
@@ -205,6 +247,9 @@ extension ServerNetworkManager {
             {
                 throw MCPError.internalError(Self.runCatalogNotReadyDetail)
             }
+        }
+        if let route = completed.shapingRoute {
+            runCatalogListSuccessByConnectionID[incarnation.connectionID] = .init(socket: incarnation, runID: route.runID)
         }
         return completed.result
     }
@@ -302,7 +347,7 @@ extension ServerNetworkManager {
         // Sample expiry and revision barriers before any grant/role facts used for shaping.
         let sessionLinkGrantSnapshot = await liveSessionLinkGrantSnapshot(connectionID: connectionID)
         guard listOwnerIsCurrent(), resolvedOfferRoute == nil || sessionLinkGrantSnapshot?.routeToken == resolvedOfferRoute else {
-            throw MCPError.internalError(Self.runCatalogNotReadyDetail)
+            throw catalogSampleRejected("grant_snapshot", incarnation: incarnation, runID: offerRunID)
         }
         let policy = effectivePolicyState(for: connectionID)
         let domainPolicy = MCPToolAdmissionPolicy.clientPolicySnapshot(
