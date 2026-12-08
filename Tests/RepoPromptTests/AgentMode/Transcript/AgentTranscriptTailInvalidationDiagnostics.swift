@@ -588,9 +588,11 @@
             until ready: () -> Bool
         ) async throws {
             let deadline = ProcessInfo.processInfo.systemUptime + seconds
-            while ProcessInfo.processInfo.systemUptime < deadline {
+            while true {
                 fixture.host.layoutSubtreeIfNeeded()
                 if ready() { return }
+                // Check readiness once after a scheduler delay crosses the deadline.
+                guard ProcessInfo.processInfo.systemUptime < deadline else { break }
                 // A scheduler/coalescer servicing interval, never a substitute for the readiness oracle.
                 try await Task.sleep(for: .milliseconds(20))
             }

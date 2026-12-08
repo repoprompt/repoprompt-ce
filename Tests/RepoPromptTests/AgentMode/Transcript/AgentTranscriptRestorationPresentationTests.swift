@@ -4302,22 +4302,31 @@ extension AgentTranscriptRestorationLifecycleTests {
         // Genuinely superseded by a newer binding exits quietly without disturbing the successor.
         try await withSavedSelectedTab { fixture in
             let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+            let dataService = AgentSessionDataService.shared
             let replacementID = UUID()
-            _ = try await AgentSessionDataService.shared.saveAgentSession(
+            _ = try await dataService.saveAgentSession(
                 AgentSession(id: replacementID, name: "Replacement", savedAt: Date()),
                 for: workspace
             )
+            let originalID = fixture.sessionID
+            let gate = fixture.gate
+            await dataService.test_setAfterHydrationPrepareHook { preparedSessionID in
+                guard preparedSessionID == originalID || preparedSessionID == replacementID else { return }
+                try await gate.hold()
+            }
+
             fixture.viewModel.setAgentModeActive(true)
-            await fixture.gate.waitUntilEntered()
+            await gate.waitUntilEntered()
             let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
             let oldTask = try XCTUnwrap(session.persistedLoadTask)
 
-            _ = try XCTUnwrap(fixture.viewModel.test_installPersistentSessionBinding(
+            let replacementBinding = try XCTUnwrap(fixture.viewModel.test_installPersistentSessionBinding(
                 sessionID: replacementID,
                 on: session,
                 updateWorkspaceMetadata: true
             ))
-            await fixture.gate.open()
+            // Let the old preparation unwind while any legitimate successor remains held.
+            await gate.releaseNext()
             await oldTask.value
 
             XCTAssertEqual(session.activeAgentSessionID, replacementID)
@@ -4326,7 +4335,9 @@ extension AgentTranscriptRestorationLifecycleTests {
                 return XCTFail("old task must not settle successor readiness, got \(session.qualifiedRestorationReadiness)")
             }
 
+            await gate.open()
             let ensured = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
+            XCTAssertEqual(ensured.persistentSessionBindingIdentity, replacementBinding)
             XCTAssertTrue(ensured.qualifiedRestorationReadiness.isAuthoritative)
         }
     }
