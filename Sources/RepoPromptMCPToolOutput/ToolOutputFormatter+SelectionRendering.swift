@@ -420,14 +420,14 @@ package extension ToolOutputFormatter {
                 let argsWindowID = args["window_id"]?.intValue
 
                 if openedNewWindow, let newWindowID = responseWindowID {
-                    out.append("## Workspace Opened in New Window ✅")
+                    out.append("## Workspace Opened ✅")
                     if let wsName = args["workspace"]?.stringValue {
                         out.append("- **Workspace**: \(wsName)")
                     }
-                    out.append("- **New Window ID**: `\(newWindowID)`")
+                    out.append("- **Window ID**: `\(newWindowID)`")
                     out.append("")
                     out.append("### Connection Binding")
-                    out.append("Your connection has been automatically bound to the new window (ID: \(newWindowID)).")
+                    out.append("Your connection has been automatically bound to this window (ID: \(newWindowID)).")
                     out.append("All subsequent tool calls will target this window.")
                     out.append("")
                     out.append("### Next Steps")
