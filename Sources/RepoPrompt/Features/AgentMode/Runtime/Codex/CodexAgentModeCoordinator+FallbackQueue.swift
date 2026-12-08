@@ -294,11 +294,12 @@ extension CodexAgentModeCoordinator {
 
     @discardableResult
     private func dispatchClaimedCodexFallback(
-        _ head: AgentTabSession.CodexFallbackQueueEntry,
+        _ initialHead: AgentTabSession.CodexFallbackQueueEntry,
         session: AgentTabSession
     ) async -> Bool {
+        var head = initialHead
         guard session.codexFallbackDispatchInFlight?.id == head.id else { return false }
-        guard let controller = session.codexController,
+        guard var controller = session.codexController,
               ObjectIdentifier(controller) == head.originControllerInstanceID
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
@@ -328,6 +329,86 @@ extension CodexAgentModeCoordinator {
                 && session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
                 && session.codexControllerGeneration == head.originControllerGeneration
                 && session.codexConversationID == head.originThreadID
+        }
+        if session.codexNeedsReconnect {
+            guard ownsFallbackDispatch() else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                return false
+            }
+            guard !Task.isCancelled,
+                  head.stopFence?.permitsStart(of: session) ?? true
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+                return false
+            }
+            let oldControllerID = head.originControllerInstanceID
+            let oldThreadID = head.originThreadID
+            await ensureCodexNativeSession(
+                session: session,
+                allowMissingRolloutFallback: false,
+                deferReconnectForCurrentActiveTurn: false,
+                preserveFallbackQueueForReconnect: true
+            )
+            guard session.codexFallbackDispatchInFlight?.id == head.id,
+                  session.activeRunAttemptID == dispatchAttemptID,
+                  session.persistentSessionBindingIdentity == dispatchBinding,
+                  session.bindingTransitionGeneration == dispatchBindingGeneration
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                return false
+            }
+            guard !Task.isCancelled,
+                  head.stopFence?.permitsStart(of: session) ?? true,
+                  !session.codexNeedsReconnect,
+                  let reconnectedController = session.codexController,
+                  reconnectedController.hasActiveThread,
+                  let reconnectedRunID = session.runID,
+                  session.codexConversationID == oldThreadID
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                await failCodexFallbackDispatch(
+                    session: session,
+                    entry: head,
+                    message: Task.isCancelled || !(head.stopFence?.permitsStart(of: session) ?? true)
+                        ? nil
+                        : "Codex queued follow-up could not restore its RepoPrompt MCP session before dispatch."
+                )
+                abandonCodexFallbackQueue(
+                    session: session,
+                    reason: "Codex queued follow-up was cancelled because the session could not reconnect."
+                )
+                return false
+            }
+            let newControllerID = ObjectIdentifier(reconnectedController)
+            let newControllerGeneration = session.codexControllerGeneration
+            controller = reconnectedController
+            head = head.rebindingControllerLineage(
+                controllerInstanceID: newControllerID,
+                controllerGeneration: newControllerGeneration,
+                runID: reconnectedRunID
+            )
+            session.codexFallbackDispatchInFlight = head
+            rebindQueuedCodexFallbackEntriesAfterReconnect(
+                session: session,
+                fromControllerID: oldControllerID,
+                expectedThreadID: oldThreadID,
+                toControllerID: newControllerID,
+                controllerGeneration: newControllerGeneration,
+                runID: reconnectedRunID
+            )
         }
         // A fallback successor bypasses normal session readiness, including its attempt-scoped observer registration.
         await ensureCodexToolTrackingForReadySessionIfNeeded(for: session, runID: head.originRunID)
@@ -488,6 +569,29 @@ extension CodexAgentModeCoordinator {
                 restoreUnsentInput: false
             )
             return false
+        }
+    }
+
+    private func rebindQueuedCodexFallbackEntriesAfterReconnect(
+        session: AgentTabSession,
+        fromControllerID: ObjectIdentifier,
+        expectedThreadID: String,
+        toControllerID: ObjectIdentifier,
+        controllerGeneration: UUID,
+        runID: UUID
+    ) {
+        guard !session.codexFallbackQueue.isEmpty else { return }
+        session.codexFallbackQueue = session.codexFallbackQueue.map { entry in
+            guard entry.originControllerInstanceID == fromControllerID,
+                  entry.originThreadID == expectedThreadID
+            else {
+                return entry
+            }
+            return entry.rebindingControllerLineage(
+                controllerInstanceID: toControllerID,
+                controllerGeneration: controllerGeneration,
+                runID: runID
+            )
         }
     }
 

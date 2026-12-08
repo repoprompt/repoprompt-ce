@@ -1663,6 +1663,39 @@ final class AgentSessionLinkCompactTransactionTests: XCTestCase {
         XCTAssertEqual(fixture.session.items.last?.text, AgentChatItem.overseerCompactionRequestText)
     }
 
+    func testManagedCodexOverseerCompactionCompletionMarksReconnectForNextTurn() async throws {
+        for shouldManage in [true, false] {
+            let fixture = try makeFixture(agent: .codexExec, shouldManageCodexTooling: shouldManage)
+            fixture.session.codexConversationID = "lifecycle"
+
+            let outcome = await compact(fixture)
+            guard case let .delivered(delivery) = outcome else {
+                return XCTFail("shouldManage=\(shouldManage): expected delivered compact, got \(outcome)")
+            }
+            XCTAssertEqual(delivery.deliveryState, .runStarted)
+            let controller = try XCTUnwrap(fixture.session.codexController)
+
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "overseer-compact-1"),
+                session: fixture.session,
+                sourceController: controller
+            )
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "overseer-compact-1", status: .completed),
+                session: fixture.session,
+                sourceController: controller
+            )
+
+            XCTAssertNotNil(fixture.session.contextCompactedAt, "shouldManage=\(shouldManage)")
+            XCTAssertEqual(
+                fixture.session.codexNeedsReconnect,
+                shouldManage,
+                "Managed Codex sessions must reconnect after overseer compaction to re-apply MCP overrides"
+            )
+            await fixture.viewModel.test_codexCoordinator.shutdownCodexSession(fixture.session)
+        }
+    }
+
     /// Regression: a dispatched compaction whose provider lifecycle events never arrive must
     /// still settle — the stall watchdog reconciles through `thread/read` instead of leaving
     /// the lane `running` forever (cold Codex compact hang, 2026-10-01).

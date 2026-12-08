@@ -825,6 +825,12 @@ extension CodexAgentModeCoordinator {
     func markCodexContextCompacted(_ session: AgentTabSession) {
         session.contextCompactedAt = Date()
         usageRuntime.refreshCodexContextUsageSnapshot(for: session)
+        if shouldManageCodexTooling {
+            // `thread/compact/start` and subsequent `turn/start` calls do not carry RepoPrompt's
+            // per-thread MCP config overrides; force a `thread/resume` reconnect before the next
+            // turn so RepoPrompt MCP tools remain active after compaction.
+            markCodexReconnectNeeded(for: session, source: "context-compacted", scheduleSave: false)
+        }
         session.isDirty = true
         presentationRuntime.requestUIRefresh(for: session)
         persistenceRuntime?.scheduleSave(for: session)

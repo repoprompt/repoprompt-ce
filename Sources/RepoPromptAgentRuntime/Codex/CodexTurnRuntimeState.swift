@@ -197,6 +197,37 @@ package final class CodexTurnRuntimeState {
             self.monitoringDispatchContext = monitoringDispatchContext
             self.stopFence = stopFence
         }
+
+        package func rebindingControllerLineage(
+            controllerInstanceID: ObjectIdentifier,
+            controllerGeneration: UUID,
+            runID: UUID
+        ) -> Self {
+            Self(
+                id: id,
+                providerText: providerText,
+                attachments: attachments,
+                taggedFileAttachments: taggedFileAttachments,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                serviceTier: serviceTier,
+                autoEffortApplied: autoEffortApplied,
+                attachmentReservationID: attachmentReservationID,
+                optimisticUserItemID: optimisticUserItemID,
+                draftText: draftText,
+                origin: origin,
+                fallbackReason: fallbackReason,
+                originThreadID: originThreadID,
+                originControllerInstanceID: controllerInstanceID,
+                originControllerGeneration: controllerGeneration,
+                originRunID: runID,
+                originRunAttemptID: originRunAttemptID,
+                blockingTurn: blockingTurn,
+                state: state,
+                monitoringDispatchContext: monitoringDispatchContext,
+                stopFence: stopFence
+            )
+        }
     }
 
     package var pendingTurnKind: TurnKind?
