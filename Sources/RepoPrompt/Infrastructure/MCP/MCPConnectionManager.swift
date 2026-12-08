@@ -1184,6 +1184,7 @@ actor ServerNetworkManager: MCPServerConnectionHost {
     }
 
     var runCleanupOwnershipByConnectionID: [UUID: MCPRunRoutingCleanupReceipt.MappingOwnership] = [:]
+    var displacedRunTeardownByConnectionID: [UUID: DisplacedRunTeardownReceipt] = [:]
 
     // Connection-lane ownership lives in RepoPromptDomainRuntime.
 

@@ -938,6 +938,7 @@ extension ServerNetworkManager {
         presentationWindowByConnection.removeAll()
         runIDByConnectionID.removeAll()
         runCleanupOwnershipByConnectionID.removeAll()
+        displacedRunTeardownByConnectionID.removeAll()
         resolvedPresentationWindowByConnection.removeAll()
         restrictedToolsByConnection.removeAll()
         additionalToolsByConnection.removeAll()
