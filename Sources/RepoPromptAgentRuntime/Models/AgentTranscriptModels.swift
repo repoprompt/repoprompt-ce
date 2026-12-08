@@ -1782,7 +1782,7 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
     package let estimatedTranscriptTokens: Int?
     package var selectedAgent: AgentProviderKind?
     /// Exact input to the estimate, available when built from a transcript.
-    let transcriptUTF8ByteCount: Int?
+    let transcriptCharacterCount: Int?
 
     package init(
         observedReadFiles: Set<String> = [],
@@ -1791,18 +1791,18 @@ package struct AgentTranscriptAnalyticsSnapshot: Equatable {
         latestContextBuilderItem: AgentChatItem? = nil,
         estimatedTranscriptTokens: Int? = nil,
         selectedAgent: AgentProviderKind? = nil,
-        transcriptUTF8ByteCount: Int? = nil
+        transcriptCharacterCount: Int? = nil
     ) {
         self.observedReadFiles = observedReadFiles
         self.latestWorkspaceContextItem = latestWorkspaceContextItem
         self.latestManageSelectionItem = latestManageSelectionItem
         self.latestContextBuilderItem = latestContextBuilderItem
-        self.estimatedTranscriptTokens = if let transcriptUTF8ByteCount {
-            transcriptUTF8ByteCount > 0 ? transcriptUTF8ByteCount / 4 : nil
+        self.estimatedTranscriptTokens = if let transcriptCharacterCount {
+            transcriptCharacterCount > 0 ? transcriptCharacterCount / 4 : nil
         } else {
             estimatedTranscriptTokens
         }
         self.selectedAgent = selectedAgent
-        self.transcriptUTF8ByteCount = transcriptUTF8ByteCount
+        self.transcriptCharacterCount = transcriptCharacterCount
     }
 }

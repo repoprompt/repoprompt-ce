@@ -179,7 +179,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         XCTAssertEqual(fast.workingProjection, AgentTranscriptProjectionBuilder.workingProjection(from: full))
     }
 
-    func testIncrementalAnalyticsPreservesUTF8RemaindersOnRepeatedShortAppends() throws {
+    func testIncrementalAnalyticsPreservesCharacterRemaindersOnShortAppends() throws {
         let initialItems = [
             AgentChatItem.user("x", sequenceIndex: 0),
             AgentChatItem.assistant("oo", sequenceIndex: 1)
@@ -188,7 +188,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         var previousAnalytics = AgentTranscriptAnalyticsBuilder.build(from: previousTranscript, selectedAgent: .claudeCode)
         XCTAssertEqual(previousAnalytics.estimatedTranscriptTokens, 0)
 
-        for delta in ["a", "b", "é", "語", "z"] {
+        for delta in ["a", "b", "é", "語", "z", "\u{0301}"] {
             var updatedTranscript = previousTranscript
             updatedTranscript.turns[0].responseSpans[0].activities[0].text += delta
             let fullAnalytics = AgentTranscriptAnalyticsBuilder.build(from: updatedTranscript, selectedAgent: .claudeCode)
@@ -199,12 +199,15 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
                 selectedAgent: .claudeCode
             ))
             XCTAssertEqual(incrementalAnalytics, fullAnalytics)
+            let requestLength = initialItems[0].text.count
+            let responseLength = updatedTranscript.turns[0].responseSpans[0].activities[0].text.count
+            XCTAssertEqual(incrementalAnalytics.estimatedTranscriptTokens, (requestLength + responseLength) / 4)
             XCTAssertNil(AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
                 from: updatedTranscript,
                 previousTranscript: previousTranscript,
                 previousSnapshot: AgentTranscriptAnalyticsSnapshot(selectedAgent: .claudeCode),
                 selectedAgent: .claudeCode
-            ), "A reset snapshot does not have exact byte evidence")
+            ), "A reset snapshot does not have an exact character count")
             previousTranscript = updatedTranscript
             previousAnalytics = incrementalAnalytics
         }
