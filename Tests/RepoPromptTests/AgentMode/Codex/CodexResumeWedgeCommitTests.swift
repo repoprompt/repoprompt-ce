@@ -2011,6 +2011,29 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    private func routePendingReplacement(
+        _ fixture: Fixture,
+        replacing previousRunID: UUID,
+        prepare: (WedgeFakeCodexController) -> Void = { _ in }
+    ) async throws -> WedgeFakeCodexController {
+        // Controller construction precedes lease acquisition. Wait for the staged resume so the
+        // exact replacement's routing waiter already exists before publishing the fixture signal.
+        try await waitForPendingStart(fixture, description: "Replacement Codex resume staged")
+        let pending = try XCTUnwrap(fixture.coordinator.pendingCodexStartsByTabID[fixture.session.tabID])
+        let controller = try XCTUnwrap(fixture.factory.controllers.last)
+        XCTAssertEqual(fixture.factory.controllers.count, 2)
+        XCTAssertNotEqual(pending.runID, previousRunID)
+        XCTAssertEqual(pending.runID, fixture.session.runID)
+        XCTAssertEqual(pending.runAttemptID, fixture.session.activeRunAttemptID)
+        XCTAssertEqual(pending.controllerID, ObjectIdentifier(controller))
+        XCTAssertEqual(pending.controllerGeneration, fixture.session.codexControllerGeneration)
+        let generation = await MCPRoutingWaiter.generation(runID: pending.runID)
+        let activeGeneration = try XCTUnwrap(generation)
+        prepare(controller)
+        await MCPRoutingWaiter.notifyRouted(runID: pending.runID, generation: activeGeneration)
+        return controller
+    }
+
     private func assertOldTuple(_ session: AgentTabSession, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(session.codexConversationID, Self.oldThreadID, file: file, line: line)
         XCTAssertEqual(session.codexRolloutPath, Self.oldRolloutPath, file: file, line: line)
@@ -5456,17 +5479,14 @@ extension CodexResumeWedgeCommitTests {
         _ = fixture.session.beginRunAttempt(source: "post-compaction-next-turn")
         let reconnectStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { reconnectStartup.cancel() }
-        try await AsyncTestWait.waitUntil("post-compaction reconnect creates replacement controller", timeout: 5) {
-            fixture.factory.controllers.count == 2 && fixture.session.runID != nil && fixture.session.runID != firstRunID
-        }
-        let secondRunID = try XCTUnwrap(fixture.session.runID)
-        await MCPRoutingWaiter.shared.notifyRouted(runID: secondRunID)
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID)
         await reconnectStartup.value
 
         XCTAssertEqual(controller0.shutdownCount, 1)
-        XCTAssertEqual(fixture.factory.controllers.count, 2)
-        let controller1 = fixture.factory.controllers[1]
+        XCTAssertTrue(fixture.session.codexController === controller1)
+        XCTAssertTrue(controller1.hasActiveThread)
         XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(fixture.session.codexNativeStartupDisposition, .resumed)
         XCTAssertFalse(fixture.session.codexNeedsReconnect)
         XCTAssertNil(fixture.session.codexTurnState.compactionReconnect)
         XCTAssertEqual(fixture.session.codexConversationID, Self.oldThreadID)
@@ -5559,15 +5579,12 @@ extension CodexResumeWedgeCommitTests {
         _ = fixture.session.beginRunAttempt(source: "after-mid-turn-compaction")
         let reconnectStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         defer { reconnectStartup.cancel() }
-        try await AsyncTestWait.waitUntil("post-mid-turn-compaction reconnect creates replacement controller", timeout: 5) {
-            fixture.factory.controllers.count == 2 && fixture.session.runID != nil && fixture.session.runID != firstRunID
-        }
-        let secondRunID = try XCTUnwrap(fixture.session.runID)
-        await MCPRoutingWaiter.shared.notifyRouted(runID: secondRunID)
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID)
         await reconnectStartup.value
 
         XCTAssertEqual(controller0.shutdownCount, 1)
-        XCTAssertEqual(fixture.factory.controllers[1].receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertTrue(fixture.session.codexController === controller1)
+        XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
         XCTAssertFalse(fixture.session.codexNeedsReconnect)
         await fixture.coordinator.shutdownCodexSession(fixture.session)
     }
@@ -5596,16 +5613,12 @@ extension CodexResumeWedgeCommitTests {
             )
         }
         defer { compactStartup.cancel() }
-        try await AsyncTestWait.waitUntil("warm idle compact reconnect creates replacement controller", timeout: 5) {
-            fixture.factory.controllers.count == 2 && fixture.session.runID != nil && fixture.session.runID != firstRunID
-        }
-        let secondRunID = try XCTUnwrap(fixture.session.runID)
-        await MCPRoutingWaiter.shared.notifyRouted(runID: secondRunID)
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID)
         await compactStartup.value
 
         XCTAssertEqual(controller0.shutdownCount, 1)
-        XCTAssertEqual(fixture.factory.controllers.count, 2)
-        XCTAssertEqual(fixture.factory.controllers[1].receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertTrue(fixture.session.codexController === controller1)
+        XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
         XCTAssertFalse(fixture.session.codexNeedsReconnect)
         await fixture.coordinator.shutdownCodexSession(fixture.session)
     }
@@ -5691,13 +5704,9 @@ extension CodexResumeWedgeCommitTests {
         }
         defer { dispatchTask.cancel() }
 
-        try await AsyncTestWait.waitUntil("fallback dispatch reconnects Codex controller", timeout: 5) {
-            fixture.factory.controllers.count == 2 && fixture.session.runID != nil && fixture.session.runID != firstRunID
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID) {
+            $0.requireProjectHookReview()
         }
-        let secondRunID = try XCTUnwrap(fixture.session.runID)
-        let controller1 = fixture.factory.controllers[1]
-        controller1.requireProjectHookReview()
-        await MCPRoutingWaiter.shared.notifyRouted(runID: secondRunID)
         try await AsyncTestWait.waitUntil("replacement controller requires project hook review", timeout: 5) {
             fixture.session.pendingCodexHookReview != nil
         }
@@ -5722,7 +5731,7 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(fixture.session.codexFallbackQueue.count, 1)
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.id, secondQueued.id)
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originControllerInstanceID, ObjectIdentifier(controller1))
-        XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originRunID, secondRunID)
+        XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originRunID, controller1.runID)
         await fixture.coordinator.shutdownCodexSession(fixture.session)
     }
 }
