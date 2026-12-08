@@ -33,6 +33,7 @@ extension CodexAgentModeCoordinator {
         reasoningEffort: String?,
         serviceTier: String?,
         allowMissingRolloutFallback: Bool,
+        requiredResumeThreadID: String? = nil,
         beforeStart: (() async -> Bool)? = nil
     ) async throws -> CodexNativeSessionStartResult {
         guard let controller else {
@@ -41,6 +42,9 @@ extension CodexAgentModeCoordinator {
                 fallbackReason: nil,
                 disposition: nil
             )
+        }
+        guard requiredResumeThreadID.map({ $0 == existingRef?.conversationID }) != false else {
+            throw CodexAppServerClient.ClientError.invalidResponse
         }
         do {
             guard await beforeStart?() ?? true else { throw CancellationError() }
@@ -52,6 +56,9 @@ extension CodexAgentModeCoordinator {
                 reasoningEffort: reasoningEffort,
                 serviceTier: serviceTier
             )
+            guard requiredResumeThreadID.map({ $0 == ref.conversationID }) != false else {
+                throw CodexAppServerClient.ClientError.invalidResponse
+            }
             return CodexNativeSessionStartResult(
                 sessionRef: ref,
                 fallbackReason: nil,
@@ -697,6 +704,9 @@ extension CodexAgentModeCoordinator {
         }
         if let ref = startResult.sessionRef {
             cancelCodexTransportClosedFallback(for: session.tabID)
+            if startResult.disposition == .resumed, session.codexTurnState.compactionReconnect?.threadID == ref.conversationID {
+                session.codexTurnState.compactionReconnect = nil
+            }
             session.codexConversationID = ref.conversationID
             session.codexRolloutPath = ref.rolloutPath
             session.codexInstructionMode = ref.instructionMode

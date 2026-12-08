@@ -294,11 +294,12 @@ extension CodexAgentModeCoordinator {
 
     @discardableResult
     private func dispatchClaimedCodexFallback(
-        _ head: AgentTabSession.CodexFallbackQueueEntry,
+        _ initialHead: AgentTabSession.CodexFallbackQueueEntry,
         session: AgentTabSession
     ) async -> Bool {
+        var head = initialHead
         guard session.codexFallbackDispatchInFlight?.id == head.id else { return false }
-        guard let controller = session.codexController,
+        guard var controller = session.codexController,
               ObjectIdentifier(controller) == head.originControllerInstanceID
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
@@ -319,6 +320,14 @@ extension CodexAgentModeCoordinator {
         let dispatchAttemptID = session.activeRunAttemptID
         let dispatchBinding = session.persistentSessionBindingIdentity
         let dispatchBindingGeneration = session.bindingTransitionGeneration
+        var reconnectLaunchInput: AgentProviderLaunchInput?
+        var reconnectHookGateToken: UUID?
+        var reconnectDispatchAccepted = false
+        defer {
+            if let reconnectHookGateToken {
+                session.finishCodexHookGateOwnerDispatch(token: reconnectHookGateToken, succeeded: reconnectDispatchAccepted)
+            }
+        }
         func ownsFallbackDispatch() -> Bool {
             session.codexFallbackDispatchInFlight?.id == head.id
                 && session.activeRunAttemptID == dispatchAttemptID
@@ -329,9 +338,111 @@ extension CodexAgentModeCoordinator {
                 && session.codexControllerGeneration == head.originControllerGeneration
                 && session.codexConversationID == head.originThreadID
         }
+        if session.codexNeedsReconnect || compactedCodexThread(for: session) != nil {
+            guard ownsFallbackDispatch() else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                return false
+            }
+            guard !Task.isCancelled,
+                  head.stopFence?.permitsStart(of: session) ?? true
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+                return false
+            }
+            do {
+                reconnectLaunchInput = try await captureCodexLaunchInput(for: session)
+            } catch {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                if ownsFallbackDispatch() {
+                    await failCodexFallbackDispatch(
+                        session: session, entry: head,
+                        message: error is CancellationError ? nil : "Codex queued follow-up lost its workspace before reconnecting."
+                    )
+                }
+                return false
+            }
+            guard ownsFallbackDispatch() else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                return false
+            }
+            guard !Task.isCancelled, head.stopFence?.permitsStart(of: session) ?? true else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                await failCodexFallbackDispatch(session: session, entry: head, message: nil)
+                return false
+            }
+            await ensureCodexNativeSession(
+                session: session,
+                allowMissingRolloutFallback: false,
+                preserveFallbackQueueForReconnect: true,
+                providerLaunchInput: reconnectLaunchInput
+            )
+            guard session.codexFallbackDispatchInFlight?.id == head.id,
+                  session.activeRunAttemptID == dispatchAttemptID,
+                  session.persistentSessionBindingIdentity == dispatchBinding,
+                  session.bindingTransitionGeneration == dispatchBindingGeneration
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                return false
+            }
+            guard !Task.isCancelled,
+                  head.stopFence?.permitsStart(of: session) ?? true,
+                  !session.codexNeedsReconnect,
+                  compactedCodexThread(for: session) == nil,
+                  let reconnectedController = session.codexController,
+                  reconnectedController.hasActiveThread,
+                  let reconnectedRunID = session.runID,
+                  session.codexConversationID == head.originThreadID
+            else {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(
+                    for: session,
+                    dispatchID: promptDispatchID
+                )
+                await failCodexFallbackDispatch(
+                    session: session,
+                    entry: head,
+                    message: Task.isCancelled || !(head.stopFence?.permitsStart(of: session) ?? true)
+                        ? nil
+                        : "Codex queued follow-up could not restore its RepoPrompt MCP session before dispatch."
+                )
+                return false
+            }
+            let predecessor = head
+            controller = reconnectedController
+            head = head.rebindingControllerLineage(
+                controllerInstanceID: ObjectIdentifier(reconnectedController),
+                controllerGeneration: session.codexControllerGeneration,
+                runID: reconnectedRunID
+            )
+            session.codexFallbackDispatchInFlight = head
+            rebindQueuedCodexFallbackEntriesAfterReconnect(session: session, from: predecessor, to: head)
+            do {
+                // Approval belongs to the controller that is about to execute the first turn.
+                reconnectHookGateToken = try await gateFirstTurnForProjectHooks(session: session, controller: controller)
+            } catch {
+                linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
+                if ownsFallbackDispatch() {
+                    await failCodexFallbackDispatch(
+                        session: session, entry: head,
+                        message: error is CancellationError ? nil : "Codex queued follow-up could not finish project hook review."
+                    )
+                }
+                return false
+            }
+        }
         // A fallback successor bypasses normal session readiness, including its attempt-scoped observer registration.
         await ensureCodexToolTrackingForReadySessionIfNeeded(for: session, runID: head.originRunID)
         let qualification = await linkExecutionRuntime?.qualifyProviderInputRoute(for: session) ?? .unavailable
+        let workspaceIsCurrent = await reconnectLaunchInput?.validate(for: session) ?? true
         // Qualification suspends. A replaced run/head/controller may not spend this old entry or
         // terminalize its successor; the queue's exact owner handles its own cancellation.
         guard ownsFallbackDispatch()
@@ -341,6 +452,7 @@ extension CodexAgentModeCoordinator {
         }
         guard !Task.isCancelled,
               head.stopFence?.permitsStart(of: session) ?? true,
+              workspaceIsCurrent, reconnectLaunchInput?.isCurrent(for: session) != false,
               qualification.allowsDispatch,
               linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification) == true
         else {
@@ -383,6 +495,7 @@ extension CodexAgentModeCoordinator {
             return false
         }
         guard !Task.isCancelled, head.stopFence?.permitsStart(of: session) ?? true,
+              reconnectLaunchInput?.isCurrent(for: session) != false,
               linkExecutionRuntime?.agentSessionLinkHasCurrentProviderInputRoute(for: session, qualification: qualification) == true
         else {
             linkExecutionRuntime?.agentSessionLinkRecordPhysicalDispatchNotAttempted(for: session, dispatchID: promptDispatchID)
@@ -430,13 +543,16 @@ extension CodexAgentModeCoordinator {
             let oracle = session.oracleBackgroundAwareness.reserve(session: session, providerID: ObjectIdentifier(controller))
             defer { session.oracleBackgroundAwareness.release(oracle) }
             let ordinaryText = released?.text(head.providerText) ?? monitoring?.text ?? head.providerText
-            _ = try await controller.startUserTurnWithPreparedPermissions(
-                text: oracle?.decorating(ordinaryText) ?? ordinaryText,
-                attachments: head.attachments,
-                model: head.model,
-                reasoningEffort: head.reasoningEffort,
-                serviceTier: head.serviceTier
-            )
+            try await startCodexHookGateOwnerTurn(ownerToken: reconnectHookGateToken, controller: controller, session: session) {
+                try await controller.startUserTurnWithPreparedPermissions(
+                    text: oracle?.decorating(ordinaryText) ?? ordinaryText,
+                    attachments: head.attachments,
+                    model: head.model,
+                    reasoningEffort: head.reasoningEffort,
+                    serviceTier: head.serviceTier
+                )
+            }
+            reconnectDispatchAccepted = true
             session.oracleBackgroundAwareness.accept(oracle)
             // Acceptance is the non-throwing `startUserTurn` return that produces the enclosing `.sent`
             // path; the in-flight bookkeeping below is local state, not provider acceptance.
@@ -488,6 +604,28 @@ extension CodexAgentModeCoordinator {
                 restoreUnsentInput: false
             )
             return false
+        }
+    }
+
+    private func rebindQueuedCodexFallbackEntriesAfterReconnect(
+        session: AgentTabSession,
+        from predecessor: AgentTabSession.CodexFallbackQueueEntry,
+        to successor: AgentTabSession.CodexFallbackQueueEntry
+    ) {
+        guard !session.codexFallbackQueue.isEmpty else { return }
+        session.codexFallbackQueue = session.codexFallbackQueue.map { entry in
+            guard entry.originControllerInstanceID == predecessor.originControllerInstanceID,
+                  entry.originControllerGeneration == predecessor.originControllerGeneration,
+                  entry.originRunID == predecessor.originRunID,
+                  entry.originThreadID == predecessor.originThreadID
+            else {
+                return entry
+            }
+            return entry.rebindingControllerLineage(
+                controllerInstanceID: successor.originControllerInstanceID,
+                controllerGeneration: successor.originControllerGeneration,
+                runID: successor.originRunID
+            )
         }
     }
 

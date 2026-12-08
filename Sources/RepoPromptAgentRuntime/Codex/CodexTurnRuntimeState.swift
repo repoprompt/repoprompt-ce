@@ -197,8 +197,50 @@ package final class CodexTurnRuntimeState {
             self.monitoringDispatchContext = monitoringDispatchContext
             self.stopFence = stopFence
         }
+
+        package func rebindingControllerLineage(
+            controllerInstanceID: ObjectIdentifier,
+            controllerGeneration: UUID,
+            runID: UUID
+        ) -> Self {
+            Self(
+                id: id,
+                providerText: providerText,
+                attachments: attachments,
+                taggedFileAttachments: taggedFileAttachments,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                serviceTier: serviceTier,
+                autoEffortApplied: autoEffortApplied,
+                attachmentReservationID: attachmentReservationID,
+                optimisticUserItemID: optimisticUserItemID,
+                draftText: draftText,
+                origin: origin,
+                fallbackReason: fallbackReason,
+                originThreadID: originThreadID,
+                originControllerInstanceID: controllerInstanceID,
+                originControllerGeneration: controllerGeneration,
+                originRunID: runID,
+                originRunAttemptID: originRunAttemptID,
+                blockingTurn: blockingTurn,
+                state: state,
+                monitoringDispatchContext: monitoringDispatchContext,
+                stopFence: stopFence
+            )
+        }
     }
 
+    package struct CompactionReconnect {
+        package let threadID: String
+        package let attemptID: UUID?
+
+        package init(threadID: String, attemptID: UUID?) {
+            self.threadID = threadID
+            self.attemptID = attemptID
+        }
+    }
+
+    package var compactionReconnect: CompactionReconnect?
     package var pendingTurnKind: TurnKind?
     package var pendingAuthRetryTurn: PendingAuthRetryTurn?
     package var authoritativeActiveTurn: AuthoritativeTurnIdentity?

@@ -236,15 +236,24 @@ extension CodexAgentModeCoordinator {
         if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
             return .failed(message)
         }
+        let launchInput: AgentProviderLaunchInput?
+        do {
+            launchInput = try await captureCodexLaunchInput(for: session)
+        } catch {
+            return .failed("Codex context compaction could not prepare its workspace.")
+        }
         if session.codexController == nil, hasPersistedCodexThreadMetadata(session) {
             session.codexNeedsReconnect = true
         }
         await ensureCodexNativeSession(
             session: session,
             allowMissingRolloutFallback: false,
-            forIdleNativeCompact: true
+            forIdleNativeCompact: true,
+            providerLaunchInput: launchInput
         )
-        guard !hasCodexStartupClaim(for: session),
+        let workspaceIsCurrent = await launchInput?.validate(for: session) ?? true
+        guard workspaceIsCurrent, launchInput?.isCurrent(for: session) != false,
+              nativeSlashCommandAvailabilityMessage(.compact, session: session) == nil,
               let controller = session.codexController,
               controller.hasActiveThread
         else {
@@ -301,6 +310,15 @@ extension CodexAgentModeCoordinator {
         else {
             return .notStarted
         }
+        let launchInput: AgentProviderLaunchInput?
+        do {
+            launchInput = try await captureCodexLaunchInput(for: session)
+        } catch {
+            return .notStarted
+        }
+        guard isStillAdmissible(), session.codexConversationID == expectedThreadID else {
+            return .notStarted
+        }
         if session.codexController == nil, hasPersistedCodexThreadMetadata(session) {
             session.codexNeedsReconnect = true
         }
@@ -309,9 +327,12 @@ extension CodexAgentModeCoordinator {
         await ensureCodexNativeSession(
             session: session,
             allowMissingRolloutFallback: false,
-            forIdleNativeCompact: true
+            forIdleNativeCompact: true,
+            providerLaunchInput: launchInput
         )
-        guard isStillAdmissible(),
+        let workspaceIsCurrent = await launchInput?.validate(for: session) ?? true
+        guard workspaceIsCurrent, launchInput?.isCurrent(for: session) != false,
+              isStillAdmissible(),
               session.codexConversationID == expectedThreadID,
               nativeSlashCommandAvailabilityMessage(.compact, session: session) == nil,
               let controller = session.codexController,
@@ -825,9 +846,23 @@ extension CodexAgentModeCoordinator {
     func markCodexContextCompacted(_ session: AgentTabSession) {
         session.contextCompactedAt = Date()
         usageRuntime.refreshCodexContextUsageSnapshot(for: session)
+        if shouldManageCodexTooling, let threadID = session.codexConversationID,
+           compactedCodexThread(for: session) == nil
+        {
+            // `thread/compact/start` and subsequent `turn/start` calls do not carry RepoPrompt's
+            // per-thread MCP config. Keep this separate from transport failure while the compacted
+            // turn and any pending interactions still belong to the existing controller.
+            session.codexTurnState.compactionReconnect = .init(threadID: threadID, attemptID: session.activeRunAttemptID)
+        }
         session.isDirty = true
         presentationRuntime.requestUIRefresh(for: session)
         persistenceRuntime?.scheduleSave(for: session)
+    }
+
+    func compactedCodexThread(for session: AgentTabSession) -> CodexTurnRuntimeState.CompactionReconnect? {
+        guard let intent = session.codexTurnState.compactionReconnect,
+              intent.threadID == session.codexConversationID else { return nil }
+        return intent
     }
 
     func resetTrackedCodexTurns(_ session: AgentTabSession) {

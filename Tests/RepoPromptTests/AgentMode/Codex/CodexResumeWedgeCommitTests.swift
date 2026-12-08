@@ -2011,6 +2011,29 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         }
     }
 
+    private func routePendingReplacement(
+        _ fixture: Fixture,
+        replacing previousRunID: UUID,
+        prepare: (WedgeFakeCodexController) -> Void = { _ in }
+    ) async throws -> WedgeFakeCodexController {
+        // Controller construction precedes lease acquisition. Wait for the staged resume so the
+        // exact replacement's routing waiter already exists before publishing the fixture signal.
+        try await waitForPendingStart(fixture, description: "Replacement Codex resume staged")
+        let pending = try XCTUnwrap(fixture.coordinator.pendingCodexStartsByTabID[fixture.session.tabID])
+        let controller = try XCTUnwrap(fixture.factory.controllers.last)
+        XCTAssertEqual(fixture.factory.controllers.count, 2)
+        XCTAssertNotEqual(pending.runID, previousRunID)
+        XCTAssertEqual(pending.runID, fixture.session.runID)
+        XCTAssertEqual(pending.runAttemptID, fixture.session.activeRunAttemptID)
+        XCTAssertEqual(pending.controllerID, ObjectIdentifier(controller))
+        XCTAssertEqual(pending.controllerGeneration, fixture.session.codexControllerGeneration)
+        let generation = await MCPRoutingWaiter.generation(runID: pending.runID)
+        let activeGeneration = try XCTUnwrap(generation)
+        prepare(controller)
+        await MCPRoutingWaiter.notifyRouted(runID: pending.runID, generation: activeGeneration)
+        return controller
+    }
+
     private func assertOldTuple(_ session: AgentTabSession, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertEqual(session.codexConversationID, Self.oldThreadID, file: file, line: line)
         XCTAssertEqual(session.codexRolloutPath, Self.oldRolloutPath, file: file, line: line)
@@ -2958,6 +2981,7 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     private var steers: [String] = []
     private var interrupts: [String] = []
     private var shutdowns = 0
+    private var projectHookTrust: CodexHookTrustStatus?
     private var routingCleanup: MCPRunRoutingCleanupReceipt?
     private var startupRoutingPolicies: [UUID?] = []
 
@@ -3086,6 +3110,34 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
 
     var shutdownCount: Int {
         lock.withLock { shutdowns }
+    }
+
+    func requireProjectHookReview() {
+        lock.withLock { projectHookTrust = .untrusted }
+    }
+
+    func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
+        let trust = lock.withLock { projectHookTrust }
+        let hooks = try trust.map {
+            try [CodexHookMetadata(
+                eventName: "Stop", source: "project", sourcePath: "/tmp/.codex/config.toml",
+                key: "fixture-hook", currentHash: "fixture-hash", enabled: true,
+                handlerType: "command", trustStatus: $0, commandOrHandler: "fixture hook"
+            )]
+        } ?? []
+        return try CodexHookInventory(executionCWD: "/tmp", hooks: hooks)
+    }
+
+    func trustHooksForCurrentWorkspace(
+        expectedCandidates: [CodexHookTrustCandidate], expectedInventoryFingerprint: String
+    ) async throws -> CodexHookInventory {
+        let inventory = try await listHooksForCurrentWorkspace()
+        XCTAssertEqual(expectedInventoryFingerprint, inventory.fingerprint)
+        XCTAssertEqual(expectedCandidates, inventory.unresolvedProjectHooks.map {
+            .init(key: $0.key, currentHash: $0.currentHash)
+        })
+        lock.withLock { projectHookTrust = .trusted }
+        return try await listHooksForCurrentWorkspace()
     }
 
     func startOrResume(
@@ -5388,5 +5440,298 @@ extension CodexResumeWedgeCommitTests {
             startup.release()
             _ = await recovery.value
         }
+    }
+
+    func testCodexCompactionCompletionMarksReconnectAndNextTurnResumesExactThreadWithFreshController() async throws {
+        let fixture = makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        fixture.session.codexInstructionMode = .native
+
+        let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { initialStartup.cancel() }
+        try await waitForPendingStart(fixture)
+        let firstRunID = try XCTUnwrap(fixture.session.runID)
+        await MCPRoutingWaiter.shared.notifyRouted(runID: firstRunID)
+        await initialStartup.value
+
+        let controller0 = try XCTUnwrap(fixture.factory.controllers.first)
+        XCTAssertFalse(fixture.session.codexNeedsReconnect)
+        XCTAssertEqual(controller0.receivedExistingIDs, [Self.oldThreadID])
+
+        // Simulate native thread compaction completing on the live controller.
+        fixture.session.codexPendingTurnKind = .compact
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "compact-1"),
+            session: fixture.session,
+            sourceController: controller0
+        )
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "compact-1", status: .completed),
+            session: fixture.session,
+            sourceController: controller0
+        )
+
+        XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.threadID, Self.oldThreadID)
+        XCTAssertNotNil(fixture.session.contextCompactedAt)
+        XCTAssertEqual(fixture.session.runState, .completed)
+
+        // Starting the next turn must retire the pre-compaction controller and resume the exact same thread.
+        fixture.session.runState = .running
+        _ = fixture.session.beginRunAttempt(source: "post-compaction-next-turn")
+        let reconnectStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { reconnectStartup.cancel() }
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID)
+        await reconnectStartup.value
+
+        XCTAssertEqual(controller0.shutdownCount, 1)
+        XCTAssertTrue(fixture.session.codexController === controller1)
+        XCTAssertTrue(controller1.hasActiveThread)
+        XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(fixture.session.codexNativeStartupDisposition, .resumed)
+        XCTAssertFalse(fixture.session.codexNeedsReconnect)
+        XCTAssertNil(fixture.session.codexTurnState.compactionReconnect)
+        XCTAssertEqual(fixture.session.codexConversationID, Self.oldThreadID)
+        XCTAssertEqual(fixture.session.codexInstructionMode, .native)
+        await fixture.coordinator.shutdownCodexSession(fixture.session)
+    }
+
+    func testPostCompactionReconnectKeepsOriginalThreadWhenRolloutIsMissing() async throws {
+        let fixture = makeFixture([
+            [.success(Self.oldThreadID)],
+            [.missingRollout, .success("unexpected-fresh-thread")]
+        ])
+        let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { initialStartup.cancel() }
+        try await waitForPendingStart(fixture)
+        let originalRun = try XCTUnwrap(fixture.session.runID)
+        await MCPRoutingWaiter.shared.notifyRouted(runID: originalRun)
+        await initialStartup.value
+        // The fixture returns only the thread ID. Preserve the known rollout path so its typed
+        // missing-rollout response is eligible for the ordinary fresh-thread recovery.
+        fixture.session.codexRolloutPath = Self.oldRolloutPath
+        let originalController = try XCTUnwrap(fixture.factory.controllers.first)
+        fixture.session.codexPendingTurnKind = .compact
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "compact-1"), session: fixture.session, sourceController: originalController
+        )
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "compact-1", status: .completed), session: fixture.session, sourceController: originalController
+        )
+
+        fixture.session.runState = .running
+        _ = fixture.session.beginRunAttempt(source: "post-compaction-missing-rollout")
+        await fixture.coordinator.ensureCodexNativeSession(
+            session: fixture.session,
+            allowMissingRolloutFallback: true,
+            skipResumeWhenNoPriorCodexHistory: true
+        )
+
+        XCTAssertEqual(fixture.factory.controllers.count, 2)
+        let replacement = try XCTUnwrap(fixture.factory.controllers.last)
+        XCTAssertEqual(replacement.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(replacement.startedTurnCount, 0)
+        XCTAssertEqual(fixture.session.codexConversationID, Self.oldThreadID)
+        XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.threadID, Self.oldThreadID)
+        await fixture.coordinator.shutdownCodexSession(fixture.session)
+    }
+
+    func testMidTurnContextCompactedDefersReconnectUntilActiveTurnFinishes() async throws {
+        let fixture = makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+
+        let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { initialStartup.cancel() }
+        try await waitForPendingStart(fixture)
+        let firstRunID = try XCTUnwrap(fixture.session.runID)
+        await MCPRoutingWaiter.shared.notifyRouted(runID: firstRunID)
+        await initialStartup.value
+
+        let controller0 = try XCTUnwrap(fixture.factory.controllers.first)
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "active-turn-1"),
+            session: fixture.session,
+            sourceController: controller0
+        )
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .contextCompacted(turnID: "active-turn-1"),
+            session: fixture.session,
+            sourceController: controller0
+        )
+        XCTAssertFalse(fixture.session.codexNeedsReconnect, "Compaction is not a transport failure")
+        XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.attemptID, fixture.session.activeRunAttemptID)
+
+        // Tab re-adoption and pending-interaction stream recovery both use ordinary readiness.
+        fixture.session.codexEventTask?.cancel()
+        fixture.session.codexEventTask = nil
+        fixture.session.codexEventTaskRunID = nil
+        await fixture.coordinator.ensureCodexNativeSession(session: fixture.session)
+        XCTAssertEqual(controller0.shutdownCount, 0)
+        XCTAssertEqual(fixture.factory.controllers.count, 1)
+        XCTAssertEqual(fixture.session.codexEventTaskRunID, firstRunID)
+        XCTAssertEqual(fixture.session.codexAuthoritativeActiveTurn?.turnID, "active-turn-1")
+        XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.threadID, Self.oldThreadID)
+
+        // Once the active turn completes, the next turn reconnects cleanly.
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "active-turn-1", status: .completed),
+            session: fixture.session,
+            sourceController: controller0
+        )
+        fixture.session.runState = .running
+        _ = fixture.session.beginRunAttempt(source: "after-mid-turn-compaction")
+        let reconnectStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { reconnectStartup.cancel() }
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID)
+        await reconnectStartup.value
+
+        XCTAssertEqual(controller0.shutdownCount, 1)
+        XCTAssertTrue(fixture.session.codexController === controller1)
+        XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertFalse(fixture.session.codexNeedsReconnect)
+        await fixture.coordinator.shutdownCodexSession(fixture.session)
+    }
+
+    func testWarmIdleNativeCompactWithMissingLiveRouteForcesReconnect() async throws {
+        let fixture = makeFixture([[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+
+        let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { initialStartup.cancel() }
+        try await waitForPendingStart(fixture)
+        let firstRunID = try XCTUnwrap(fixture.session.runID)
+        await MCPRoutingWaiter.shared.notifyRouted(runID: firstRunID)
+        await initialStartup.value
+
+        let controller0 = try XCTUnwrap(fixture.factory.controllers.first)
+        XCTAssertFalse(fixture.session.codexNeedsReconnect)
+        fixture.session.runState = .idle
+
+        // No live MCP route is registered in ServerNetworkManager for `firstRunID`; warm idle native
+        // compact must force a reconnect rather than bypassing `shouldForceReconnectForMissingLiveRoute`.
+        let compactStartup = Task {
+            await fixture.coordinator.ensureCodexNativeSession(
+                session: fixture.session,
+                allowMissingRolloutFallback: false,
+                forIdleNativeCompact: true
+            )
+        }
+        defer { compactStartup.cancel() }
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID)
+        await compactStartup.value
+
+        XCTAssertEqual(controller0.shutdownCount, 1)
+        XCTAssertTrue(fixture.session.codexController === controller1)
+        XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertFalse(fixture.session.codexNeedsReconnect)
+        await fixture.coordinator.shutdownCodexSession(fixture.session)
+    }
+
+    func testQueuedFallbackFollowUpAfterCompactionReconnectsBeforeStartingTurn() async throws {
+        let fixture = makeFixture(restored: true, [[.success(Self.oldThreadID)], [.success(Self.oldThreadID)]])
+        let initialStartup = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
+        defer { initialStartup.cancel() }
+        try await waitForPendingStart(fixture)
+        let firstRunID = try XCTUnwrap(fixture.session.runID)
+        await MCPRoutingWaiter.shared.notifyRouted(runID: firstRunID)
+        await initialStartup.value
+
+        let controller0 = try XCTUnwrap(fixture.factory.controllers.first)
+        let compactAttemptID = try XCTUnwrap(fixture.session.activeRunAttemptID)
+        fixture.session.codexPendingTurnKind = .compact
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnStarted(turnID: "compact-1"),
+            session: fixture.session,
+            sourceController: controller0
+        )
+
+        let firstQueued = AgentTabSession.CodexFallbackQueueEntry(
+            id: UUID(),
+            providerText: "Follow up after compaction",
+            attachments: [],
+            taggedFileAttachments: [],
+            model: nil,
+            reasoningEffort: nil,
+            serviceTier: nil,
+            attachmentReservationID: nil,
+            optimisticUserItemID: nil,
+            draftText: "Follow up after compaction",
+            origin: .manual,
+            fallbackReason: .staleAuthoritativeIdentity,
+            originThreadID: Self.oldThreadID,
+            originControllerInstanceID: ObjectIdentifier(controller0),
+            originControllerGeneration: fixture.session.codexControllerGeneration,
+            originRunID: firstRunID,
+            originRunAttemptID: compactAttemptID,
+            blockingTurn: nil,
+            state: .queued
+        )
+        let secondQueued = AgentTabSession.CodexFallbackQueueEntry(
+            id: UUID(),
+            providerText: "Second queued message",
+            attachments: [],
+            taggedFileAttachments: [],
+            model: nil,
+            reasoningEffort: nil,
+            serviceTier: nil,
+            attachmentReservationID: nil,
+            optimisticUserItemID: nil,
+            draftText: "Second queued message",
+            origin: .manual,
+            fallbackReason: .staleAuthoritativeIdentity,
+            originThreadID: Self.oldThreadID,
+            originControllerInstanceID: ObjectIdentifier(controller0),
+            originControllerGeneration: fixture.session.codexControllerGeneration,
+            originRunID: firstRunID,
+            originRunAttemptID: compactAttemptID,
+            blockingTurn: nil,
+            state: .queued
+        )
+        fixture.session.codexFallbackQueue = [firstQueued, secondQueued]
+
+        // Completing the compact turn marks reconnect needed; dispatching the queued fallback
+        // successor must reconnect before starting the user turn so RepoPrompt MCP tools return.
+        await fixture.coordinator.test_handleCodexNativeEvent(
+            .turnCompleted(turnID: "compact-1", status: .completed),
+            session: fixture.session,
+            sourceController: controller0
+        )
+        XCTAssertEqual(fixture.session.codexTurnState.compactionReconnect?.threadID, Self.oldThreadID)
+        XCTAssertEqual(fixture.session.runState, .completed)
+
+        let dispatchTask = Task { @MainActor in
+            await fixture.coordinator.test_dispatchCodexFallbackHead(
+                session: fixture.session,
+                expectedQueueID: firstQueued.id,
+                beginsSuccessorAttempt: true
+            )
+        }
+        defer { dispatchTask.cancel() }
+
+        let controller1 = try await routePendingReplacement(fixture, replacing: firstRunID) {
+            $0.requireProjectHookReview()
+        }
+        try await AsyncTestWait.waitUntil("replacement controller requires project hook review", timeout: 5) {
+            fixture.session.pendingCodexHookReview != nil
+        }
+        XCTAssertEqual(controller0.startedTurnCount, 0)
+        XCTAssertEqual(controller1.startedTurnCount, 0)
+        XCTAssertEqual(fixture.session.codexFallbackDispatchInFlight?.id, firstQueued.id)
+        let review = try XCTUnwrap(fixture.session.pendingCodexHookReview)
+        let sessionID = try XCTUnwrap(fixture.session.activeAgentSessionID)
+        let command = try XCTUnwrap(fixture.viewModel.runtimeCommand(sessionID: sessionID))
+        try await fixture.viewModel.interactionRuntime.submitCodexHookReviewDecision(
+            command: command, requestID: review.id, decision: .approveAll
+        )
+        let dispatched = await dispatchTask.value
+        XCTAssertTrue(dispatched)
+
+        XCTAssertEqual(controller0.startedTurnCount, 0, "Queued follow-up must never start on the pre-compaction controller")
+        XCTAssertEqual(controller0.shutdownCount, 1)
+        XCTAssertEqual(controller1.receivedExistingIDs, [Self.oldThreadID])
+        XCTAssertEqual(controller1.startedTurnCount, 1)
+        XCTAssertNil(fixture.session.codexHookGateDispatchOwnerToken)
+        XCTAssertFalse(fixture.session.codexNeedsReconnect)
+        XCTAssertEqual(fixture.session.codexFallbackQueue.count, 1)
+        XCTAssertEqual(fixture.session.codexFallbackQueue.first?.id, secondQueued.id)
+        XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originControllerInstanceID, ObjectIdentifier(controller1))
+        XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originRunID, controller1.runID)
+        await fixture.coordinator.shutdownCodexSession(fixture.session)
     }
 }
