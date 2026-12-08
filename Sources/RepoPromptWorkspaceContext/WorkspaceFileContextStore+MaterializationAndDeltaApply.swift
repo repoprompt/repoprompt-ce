@@ -1433,19 +1433,9 @@ extension WorkspaceFileContextStore {
                 // Only ancestor membership can affect newly indexed parents.
                 // Read it from the canonical index before this add, avoiding both
                 // per-add root scans and a second inventory to maintain on removal.
-                var existingParentPaths = Set<String>()
-                if !existed {
-                    var parentPath = (relativePath as NSString).deletingLastPathComponent
-                    while !parentPath.isEmpty, parentPath != "." {
-                        #if DEBUG
-                            indexDeltaPublicationWorkForTesting?.ancestorMembershipProbes += 1
-                        #endif
-                        if rootStatesByID[rootID]?.folderIDsByRelativePath[parentPath] != nil {
-                            existingParentPaths.insert(parentPath)
-                        }
-                        parentPath = (parentPath as NSString).deletingLastPathComponent
-                    }
-                }
+                let existingParentPaths = existed
+                    ? Set<String>()
+                    : existingAncestorFolderPaths(for: relativePath, rootID: rootID)
                 indexFile(relativePath: relativePath, root: root)
                 if let file = file(rootID: rootID, relativePath: relativePath) {
                     // Publish existing records too: file-system deltas may have already
