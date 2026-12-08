@@ -11,13 +11,11 @@ final class AgentSessionAppScopeServices {
     private unowned let scope: AgentSessionRuntimeStore.Scope
 
     let usage = AgentSessionUsageRuntime()
-    lazy var submissions = AgentSessionComposerSubmitRuntime(scope: scope)
     var interactionRuntime: AgentSessionInteractionRuntime?
     var execution: AgentModeRunService?
     var linkExecution: AgentSessionLinkExecutionRuntime?
     var providerInputRuntime: AgentSessionProviderInputRuntime?
     lazy var startup = AgentSessionRunStartRuntime(scope: scope)
-    lazy var continuation = AgentSessionRunContinuationRuntime(scope: scope)
     lazy var stream = AgentSessionStreamRuntime(scope: scope)
     lazy var mcp = AgentSessionMCPRuntime(scope: scope)
     lazy var attachments = AgentSessionAttachmentRuntime(scope: scope)
@@ -27,16 +25,6 @@ final class AgentSessionAppScopeServices {
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
-    }
-}
-
-extension AgentSessionHostDrainRuntime: AgentSessionDrainTracking {
-    var isReleased: Bool {
-        outcome == .released
-    }
-
-    var sessionRemovalReason: AgentSessionRemovalReason? {
-        sessionRemoval
     }
 }
 
@@ -65,24 +53,8 @@ extension AgentSessionRuntimeStore {
         )
     }
 
-    func retainDrain(_ drain: AgentSessionHostDrainRuntime, for scope: Scope) {
-        retainDrainStorage(drain, for: scope)
-    }
-
-    func retainedDrain(for scope: Scope) -> AgentSessionHostDrainRuntime? {
-        retainedDrainStorage(for: scope) as? AgentSessionHostDrainRuntime
-    }
-
     var retainedExecutionHosts: [AgentSessionRuntimeHost] {
         retainedExecutionHostStorage.compactMap { $0 as? AgentSessionRuntimeHost }
-    }
-
-    var retainedDrains: [AgentSessionHostDrainRuntime] {
-        retainedDrainStorageValues.compactMap { $0 as? AgentSessionHostDrainRuntime }
-    }
-
-    var retainedSessionRemovalDrains: [AgentSessionHostDrainRuntime] {
-        retainedExecutionHosts.flatMap(\.scope.sessionRemovalDrains.values)
     }
 }
 
@@ -135,12 +107,6 @@ extension AgentSessionRuntimeStore.Scope {
         appHooks.hasPendingWorktreeTransitions = { [weak resolved] in
             (resolved?.worktrees.pendingTransitions ?? 0) != 0
         }
-        appHooks.hasPendingContinuationStarts = { [weak resolved] in
-            resolved?.continuation.hasPendingStarts == true
-        }
-        appHooks.hasPendingContinuationStartsForSession = { [weak resolved] session in
-            resolved?.continuation.hasPendingStarts(for: session) == true
-        }
         appHooks.hasPendingInteractionEffects = { [weak resolved] in
             resolved?.interactionRuntime?.hasPendingEffects == true
         }
@@ -171,6 +137,37 @@ extension AgentSessionRuntimeStore.Scope {
             guard let activation = self?.executableHost?.workspaceActivation else { return false }
             return activation.savedCarrierSessionID == nil
         }
+        appHooks.onObservedMCPStateChange = { [weak resolved] session in
+            resolved?.mcp.handleObservedMCPStateChange(for: session)
+        }
+        appHooks.onSignalMCPInstructionDelivered = { [weak resolved] session in
+            await resolved?.mcp.signalMCPInstructionDelivered(for: session)
+        }
+        appHooks.drainAttachmentRetention = { [weak resolved] in
+            await resolved?.attachments.waitForRetention()
+        }
+        appHooks.drainAttachmentRetentionForSession = { [weak resolved] session in
+            await resolved?.attachments.waitForRetention(for: session)
+        }
+        appHooks.drainInteractionEffects = { [weak resolved] in
+            await resolved?.interactionRuntime?.drainPendingEffects()
+        }
+        appHooks.drainInteractionEffectsForSession = { [weak resolved] session in
+            await resolved?.interactionRuntime?.drainPendingEffects(for: session)
+        }
+        appHooks.drainLinkSendAndStopEffects = { [weak resolved] in
+            await resolved?.linkExecution?.drainPendingSendEffects()
+            await resolved?.linkExecution?.drainPendingStopEffects()
+        }
+        appHooks.drainLinkSendEffectsForSession = { [weak resolved] session in
+            await resolved?.linkExecution?.drainPendingSendEffects(for: session)
+        }
+        appHooks.drainLinkStopEffectsForSession = { [weak resolved] session in
+            await resolved?.linkExecution?.drainPendingStopEffects(for: session)
+        }
+        appHooks.drainWorktreeTransitions = { [weak resolved] in
+            await resolved?.worktrees.waitForTransitions()
+        }
     }
 
     var executableHost: AgentSessionRuntimeHost? {
@@ -183,33 +180,8 @@ extension AgentSessionRuntimeStore.Scope {
         installExecutableHostStorage(host)
     }
 
-    var retainedDrain: AgentSessionHostDrainRuntime? {
-        retainedDrainStorage as? AgentSessionHostDrainRuntime
-    }
-
-    func retainDrain(_ drain: AgentSessionHostDrainRuntime) {
-        retainDrainStorage(drain)
-    }
-
-    var sessionRemovalDrains: [ObjectIdentifier: AgentSessionHostDrainRuntime] {
-        get {
-            sessionRemovalDrainStorage.compactMapValues { $0 as? AgentSessionHostDrainRuntime }
-        }
-        set {
-            var mapped: [ObjectIdentifier: any AgentSessionDrainTracking] = [:]
-            for (key, value) in newValue {
-                mapped[key] = value
-            }
-            sessionRemovalDrainStorage = mapped
-        }
-    }
-
     var usage: AgentSessionUsageRuntime {
         appServices.usage
-    }
-
-    var submissions: AgentSessionComposerSubmitRuntime {
-        appServices.submissions
     }
 
     var installedInteractions: AgentSessionInteractionRuntime? {
@@ -230,10 +202,6 @@ extension AgentSessionRuntimeStore.Scope {
 
     var startup: AgentSessionRunStartRuntime {
         appServices.startup
-    }
-
-    var continuation: AgentSessionRunContinuationRuntime {
-        appServices.continuation
     }
 
     var stream: AgentSessionStreamRuntime {

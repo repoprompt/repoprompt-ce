@@ -139,7 +139,7 @@ package extension AgentTabSession {
     }
 
     var isComposerStartPending: Bool {
-        guard let receipt = composerStartCancellationStorage else { return false }
+        guard let receipt = composerStartCancellation else { return false }
         return !receipt.isWithdrawn && !receipt.isFinalized
     }
 

@@ -30,11 +30,6 @@ extension AgentTabSession {
         set { codexControllerStorage = newValue }
     }
 
-    var composerStartCancellation: AgentComposerStartCancellation? {
-        get { composerStartCancellationStorage as? AgentComposerStartCancellation }
-        set { composerStartCancellationStorage = newValue }
-    }
-
     var permissionProfile: AgentProviderPermissionProfile {
         get { (permissionProfileStorage?.base as? AgentProviderPermissionProfile) ?? .userConfigured }
         set {

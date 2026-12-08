@@ -69,7 +69,7 @@ package extension AgentSessionRuntimeStore.Scope {
         if session.lastTerminalCommitRevision != nil, !appHooks.providerSwitchTerminalIsSettled(session) {
             blockers.insert(.terminalTeardown)
         }
-        if session.isComposerSubmissionInFlight || appHooks.hasPendingContinuationStartsForSession(session)
+        if session.isComposerSubmissionInFlight || continuation.hasPendingStarts(for: session)
             || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
             || !session.pendingInstructions.isEmpty || session.selfCompactAdmissionPendingID != nil
             || session.bindingTransitionInProgress || session.isPreparingInitialWorktree || session.isChangingExecutionLocation
@@ -102,7 +102,7 @@ package extension AgentSessionRuntimeStore.Scope {
         {
             blockers.insert(.effects)
         }
-        if let retainedDrainStorage { blockers.formUnion(retainedDrainStorage.effectBlockers(for: session)) }
+        if let retainedDrain { blockers.formUnion(retainedDrain.effectBlockers(for: session)) }
         let deleted = session.activeAgentSessionID.map {
             store.deletionStatus($0) == .deleted
         } == true

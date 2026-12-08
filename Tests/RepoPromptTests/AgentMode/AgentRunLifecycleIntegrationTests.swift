@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp
 

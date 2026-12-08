@@ -334,7 +334,7 @@ final class AgentSessionHandoffRuntime {
         return generation
     }
 
-    private weak var scope: AgentSessionRuntimeStore.Scope?
+    weak var scope: AgentSessionRuntimeStore.Scope?
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope

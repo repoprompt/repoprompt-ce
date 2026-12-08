@@ -15,7 +15,7 @@ extension AgentModeViewModel {
         let activeSession = currentTabID.flatMap { sessions[$0] }
         let configuration = modelRouterSettingsStore.modelRouterConfiguration()
         let available = modelRouterCanRoutePrimarySession(configuration)
-        let isRouting = currentTabID.map { freshTaskRoutingByTabID[$0] != nil } ?? false
+        let isRouting = currentTabID.map { composerSubmitRuntime[freshTaskRouting: $0] != nil } ?? false
         let disabledReason: String? = if configuration.enabled, !available {
             "Router is enabled but paused until its routing service and provider targets are available. Click to turn it off."
         } else if !available {
@@ -138,7 +138,7 @@ extension AgentModeViewModel {
 
     func cancelFreshTaskRouting(tabID: UUID) async {
         guard let runtime = modelRouterRuntime,
-              let owned = freshTaskRoutingByTabID[tabID]
+              let owned = composerSubmitRuntime[freshTaskRouting: tabID]
         else { return }
         // Withdraw ownership before backend cancellation suspends, so a cancelled route cannot
         // dispatch or block a fresh local send while the coordinator settles.
@@ -238,15 +238,15 @@ extension AgentModeViewModel {
                 task: routeTask,
                 cancellationRequestID: reusable?.requestID
             )
-            guard submissions.freshTaskRoutingByTabID[ownership.sourceTabID] == nil,
-                  submissions.freshTaskRoutingByTabID[ownership.destinationTabID] == nil
+            guard submissions[freshTaskRouting: ownership.sourceTabID] == nil,
+                  submissions[freshTaskRouting: ownership.destinationTabID] == nil
             else {
                 routeTask.cancel()
                 await runtime.coordinator.cancel(requestID: reusable?.requestID ?? claim.attempt.id)
                 return .blocked(message: "Model routing is already in progress for this task.")
             }
-            submissions.freshTaskRoutingByTabID[ownership.sourceTabID] = ownership
-            submissions.freshTaskRoutingByTabID[ownership.destinationTabID] = ownership
+            submissions[freshTaskRouting: ownership.sourceTabID] = ownership
+            submissions[freshTaskRouting: ownership.destinationTabID] = ownership
             syncComposerUIState()
             ui.statusPills.update(makeStatusPillsSnapshot())
             stagedResult = await routeTask.value
@@ -586,16 +586,16 @@ extension AgentModeViewModel {
     }
 
     private func ownsFreshTaskRouting(_ ownership: FreshTaskRoutingOwnership, submissions: AgentSessionComposerSubmitRuntime) -> Bool {
-        submissions.freshTaskRoutingByTabID[ownership.sourceTabID]?.requestID == ownership.requestID
-            && submissions.freshTaskRoutingByTabID[ownership.destinationTabID]?.requestID == ownership.requestID
+        submissions[freshTaskRouting: ownership.sourceTabID]?.requestID == ownership.requestID
+            && submissions[freshTaskRouting: ownership.destinationTabID]?.requestID == ownership.requestID
     }
 
     private func clearFreshTaskRoutingOwnership(_ ownership: FreshTaskRoutingOwnership, submissions: AgentSessionComposerSubmitRuntime) {
-        if submissions.freshTaskRoutingByTabID[ownership.sourceTabID]?.requestID == ownership.requestID {
-            submissions.freshTaskRoutingByTabID.removeValue(forKey: ownership.sourceTabID)
+        if submissions[freshTaskRouting: ownership.sourceTabID]?.requestID == ownership.requestID {
+            submissions[freshTaskRouting: ownership.sourceTabID] = nil
         }
-        if submissions.freshTaskRoutingByTabID[ownership.destinationTabID]?.requestID == ownership.requestID {
-            submissions.freshTaskRoutingByTabID.removeValue(forKey: ownership.destinationTabID)
+        if submissions[freshTaskRouting: ownership.destinationTabID]?.requestID == ownership.requestID {
+            submissions[freshTaskRouting: ownership.destinationTabID] = nil
         }
         guard submissions === composerSubmitRuntime else { return }
         syncComposerUIState()

@@ -935,7 +935,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     let applyEditsApprovalStore: ApplyEditsApprovalStore
     var runService: AgentModeRunService {
         if let execution = runtimeSessionStore.execution { return execution }
-        precondition(runtimeHost.workspaceActivation == nil, "Compose canonical execution before attaching presentation.")
+        precondition(
+            canonicalWorkspaceHostPreparation == nil && runtimeHost.workspaceActivation == nil,
+            "Compose canonical execution before attaching presentation."
+        )
         let execution = makeRunService()
         runtimeSessionStore.installExecution(execution)
         return execution
@@ -985,6 +988,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
     var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
     var uiRefreshTask: Task<Void, Never>?
+    var codexModelsSubscriptionTask: Task<Void, Never>?
     var openCodeModelsSubscriptionTask: Task<Void, Never>?
     /// Latest demand-scoped OpenCode model-parameter observation for the composer's current
     /// target. Owned by the view model (not the polling actor); accepted deliveries are gated
@@ -1326,10 +1330,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         usesProductionAgentDefaultsAndModelPolling: Bool = true,
         catalogDiagnosticsSink: any AgentSessionLinkCatalogEventSink = NoopAgentSessionLinkCatalogEventSink(),
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder(),
-        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()
+        perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder(),
+        canonicalWorkspaceHostPreparation: CanonicalWorkspaceHostPreparation? = nil
     ) {
         self.windowID = windowID
         workspaceHostBinding = WorkspaceHostBinding(runtimeHost)
+        self.canonicalWorkspaceHostPreparation = canonicalWorkspaceHostPreparation
         self.promptManager = promptManager
         workspaceFileContextStore = promptManager.workspaceFileContextStore
         self.workspaceManager = workspaceManager
@@ -1370,13 +1376,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         self.clearConsumedAttachmentsAfterProviderConsumption = clearConsumedAttachmentsAfterProviderConsumption
         installAdministrationComposition(runtimeSessionStore.administration)
         installWorktreeComposition(runtimeSessionStore.worktrees)
-        installLegacyLinkExecution()
-        configureCodexRuntime(codexCoordinator)
+        if canonicalWorkspaceHostPreparation != nil {
+            installBootstrapPlaceholderLinkExecution()
+        } else {
+            installLegacyLinkExecution()
+            configureCodexRuntime(codexCoordinator)
+            claudeCoordinator.installHostCapabilities(
+                makeClaudeCoordinatorHostCapabilities(),
+                providerBindingService: providerBindingService
+            )
+        }
         observeCodexComputerUseSetting()
-        claudeCoordinator.installHostCapabilities(
-            makeClaudeCoordinatorHostCapabilities(),
-            providerBindingService: providerBindingService
-        )
         mcpServer.registerAgentWorktreeBindingsProvider { [weak self] sessionID, tabID in
             guard let self else { return .unavailable }
             return worktreeBindingState(forAgentSessionID: sessionID, tabID: tabID)
@@ -1412,7 +1422,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduleInitialSkillCatalogRefresh()
         sessionIndexStore.delegate = self
         workspaceSwitchProvider.delegate = self
-        _ = runService
+        if canonicalWorkspaceHostPreparation == nil {
+            _ = runService
+        }
     }
 
     #if DEBUG
@@ -1628,6 +1640,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // `WindowState` (deinit skips MainActor work).
         cancellables.removeAll()
         uiRefreshTask?.cancel()
+        codexModelsSubscriptionTask?.cancel()
         openCodeModelsSubscriptionTask?.cancel()
         cursorModelsSubscriptionTask?.cancel()
         skillCatalogDeltaObservationTask?.cancel()

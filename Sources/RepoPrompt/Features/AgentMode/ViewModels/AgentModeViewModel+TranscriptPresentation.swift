@@ -1455,7 +1455,8 @@ extension AgentModeViewModel {
         let host = runtimeHost
         // Originating controllers or bootstrap rollback consume independent registrations. A late
         // presenter discard carries only a run ID and cannot clean an independent host or successor.
-        guard host.route.identity.kind == .legacyWindow,
+        guard canonicalWorkspaceHostPreparation == nil,
+              host.route.identity.kind == .legacyWindow,
               let runID = explicitRunID ?? liveSession?.runID else { return }
         await host.cleanupRunRouting(.legacyWindow(runID: runID), reason: reason)
     }

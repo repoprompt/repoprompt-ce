@@ -118,12 +118,80 @@ extension AgentSessionHandoffRuntime {
         }
     }
 
+    /// Prepare the next *user* message to start a new provider conversation after Claude context
+    /// overflow. This action sends nothing and commits the cleared resumable ID and staged handoff
+    /// under one composer claim.
+    func continueFreshAfterClaudeOverflow(
+        _ session: AgentTabSession,
+        expectedHoldID: UUID,
+        claudeCoordinator: ClaudeAgentModeCoordinator,
+        onBindingsChanged: @MainActor (AgentTabSession) -> Void
+    ) async -> Bool {
+        guard let owner = scope, let links = owner.linkExecution,
+              let hold = session.activeClaudeContextAutoWakeHold, hold.id == expectedHoldID,
+              let conversation = session.providerSessionID,
+              session.selfCompactState.active == nil, !links.hasPendingSelfCompactEffects(for: session),
+              let target = links.makeComposerSubmitTarget(tabID: session.tabID, session: session),
+              let claim = links.claimComposerSubmitAttempt(.init(
+                  id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: ""
+              ))
+        else { return false }
+        defer { links.releaseComposerSubmitClaim(claim) }
+        guard let command = claim.command, links.composerSubmitClaimIsCurrent(claim) else { return false }
+        let readiness = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+            session: session, endpointMatchesGrant: command.isCurrent, isClosing: false,
+            ignoresComposerSubmissionInFlight: true
+        )
+        guard AgentSessionLinkDeliveryReadiness.evaluate(snapshot: readiness) == .ready,
+              !AgentSessionLinkExecutionRuntime.agentSessionLinkCompactHasQueuedProviderWork(session),
+              let preparation = prepareRecovery(for: session, sourceTabName: "", transcriptXML: "")
+        else { return false }
+
+        let priorHandoff = session.pendingHandoff
+        let oldCleanup = session.providerCleanupHandle
+        let fence = AgentRunStartStopFence(session: session)
+        guard let staged = stageRecovery(preparation, initialThreadContextBlock: nil, overflowRecovery: true)
+        else { return false }
+        // Commit the resumable ID and staged handoff in the same save, under the same composer
+        // claim. Detached shutdown cannot restore the old ID or capture the replacement process.
+        claudeCoordinator.prepareFreshConversationAfterOverflow(session)
+        let row = AgentChatItem.system("Fresh Claude conversation prepared. Send a new message to continue in this session.", sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(row)
+        let saved = await links.flushSaveRequired(writer: command.writer)
+        guard command.isCurrent, links.composerSubmitClaimIsCurrent(claim),
+              !session.runState.isActive, session.providerSessionID == nil, session.pendingHandoff == staged
+        else { return false }
+        switch saved {
+        case .success:
+            session.clearClaudeContextAutoWakeHold(matching: hold)
+            session.contextUsageSnapshot = nil
+            session.contextCompactedAt = nil
+            session.noteLiveContextUsageReport(contextUsedTokens: nil, promptTokens: nil, modelContextWindow: 0)
+            onBindingsChanged(session)
+            return fence.permitsStart(of: session)
+        case .failure:
+            session.providerSessionID = conversation
+            session.providerCleanupHandle = oldCleanup
+            session.pendingHandoff = priorHandoff
+            if let index = session.items.firstIndex(where: { $0.id == row.id }) {
+                _ = session.removeItem(at: index)
+            }
+            _ = await links.flushSaveRequired(writer: command.writer)
+            onBindingsChanged(session)
+            return false
+        }
+    }
+
     private func switchWriterIsCurrent(_ claim: AgentSessionComposerSubmitClaim, mutationID: UUID) -> Bool {
         guard let command = claim.command, let mutation = providerSwitchMutation, mutation.id == mutationID,
               mutation.writer == command.identity, claim.scope.handoff === self,
               claim.scope.submissions.isCurrent(claim), command.isCurrent,
               let host = claim.scope.executableHost else { return false }
-        return host.workspaceActivation?.owns(scope: claim.scope, route: host.route) ?? true
+        #if DEBUG
+            return host.workspaceActivation?.owns(scope: claim.scope, route: host.route) ?? true
+        #else
+            return host.workspaceActivation?.owns(scope: claim.scope, route: host.route) ?? false
+        #endif
     }
 
     private func removeProviderSwitchNotice(noticeID: UUID, from session: AgentTabSession) {

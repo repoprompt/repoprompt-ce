@@ -57,10 +57,7 @@ final class AgentModeRunService {
     /// Who asked for a cancellation. Only an explicit user or managed Stop withdraws queued
     /// cross-session work, retracts auto-wake, or invalidates queued inbound sends; internal
     /// lifecycle cancellations (instruction timeout, attachment restart, teardown) do not.
-    enum CancellationOrigin: Equatable {
-        case explicitStop
-        case internalLifecycle
-    }
+    typealias CancellationOrigin = AgentRunCancellationOrigin
 
     /// Strategy for restoring draft text back to the composer.
     typealias DraftRestorationStrategy = AgentDraftRestorationStrategy

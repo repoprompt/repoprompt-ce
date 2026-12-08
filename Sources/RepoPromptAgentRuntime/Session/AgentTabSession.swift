@@ -416,7 +416,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     /// Exact pending-start capability; runtime-only and never persisted.
-    package var composerStartCancellationStorage: (any AgentComposerStartCancelling)?
+    package var composerStartCancellation: AgentComposerStartCancellation?
     package var activeComposerSubmitAttempt: AgentComposerSubmitAttempt? {
         didSet {
             // Only the in-flight transition matters to an observer; attempt-internal churn does
@@ -428,7 +428,7 @@ package final class AgentTabSession: ObservableObject, ClaudeCoordinatorSession 
     }
 
     package var isComposerSubmissionInFlight: Bool {
-        activeComposerSubmitAttempt != nil || composerStartCancellationStorage != nil
+        activeComposerSubmitAttempt != nil || composerStartCancellation != nil
     }
 
     /// These gate delivery readiness and published `idle_for_send`, so wake observers when either
