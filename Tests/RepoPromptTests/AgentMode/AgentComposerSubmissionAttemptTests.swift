@@ -2634,14 +2634,19 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
 
         // 1. Pre-adoption canonical window refuses legacy startAgentRun without spawning a provider.
         XCTAssertNotNil(agent.canonicalWorkspaceHostPreparation)
+        XCTAssertNil(bootstrapHost.workspaceActivation)
+        XCTAssertNil(bootstrapHost.scope.execution)
+        let preAdoptionTabID = UUID()
         let preAdoptionOutcome = AgentRunStartOutcomeRecorder()
         let preAdoptionResult = await agent.startAgentRun(
-            tabID: UUID(),
+            tabID: preAdoptionTabID,
             initialMessage: "Should refuse pre-adoption",
             startOutcome: preAdoptionOutcome
         )
         XCTAssertEqual(preAdoptionResult, .preDispatchRejected(message: AgentModeViewModel.staleComposerSubmitTargetMessage))
         XCTAssertFalse(preAdoptionOutcome.outcome.didStart)
+        XCTAssertNil(bootstrapHost.scope.sessions[preAdoptionTabID])
+        XCTAssertEqual(provider.supportCallCount, 0)
         XCTAssertTrue(provider.promptedMessages.isEmpty)
 
         // 2. Adopt canonical workspace via DomainWorkspaceAuthorityClient -> independent AgentSessionRuntimeHost.
@@ -2724,17 +2729,29 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let receipt = try XCTUnwrap(captured)
         let generation = try XCTUnwrap(receipt.routingWaitGeneration)
         await MCPRoutingWaiter.notifyRouted(runID: runID, generation: generation)
-        await sendTask.value
+        let submission = await sendTask.value
+        XCTAssertEqual(submission, .submitted)
+        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+        guard case let .unique(writer) = host.scope.resolveWriter(sessionID: sessionID, expectedWorkspaceID: workspace.id),
+              writer.scope === host.scope, writer.session === session, writer.isCurrent
+        else {
+            return XCTFail("The submitted turn must retain its exact canonical writer")
+        }
         if let producer = session.agentTask { await producer.value }
 
-        try await AsyncTestWait.waitUntil("canonical composer turn settles and saves") {
-            !session.runState.isActive && session.lastTerminalCommitRevision?.terminalState == .completed
+        var loaded: AgentSession?
+        try await AsyncTestWait.waitUntil("canonical composer turn settles and automatically saves") {
+            guard writer.isCurrent, !session.runState.isActive,
+                  session.lastTerminalCommitRevision?.terminalState == .completed,
+                  !session.isDirty, !host.scope.saveQueue.hasPendingSave(sessionID: sessionID)
+            else { return false }
+            loaded = try? await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+            return writer.isCurrent && loaded != nil
         }
         XCTAssertEqual(provider.promptedMessages.count, 1)
-        XCTAssertTrue(session.items.contains(where: { $0.kind == .assistant && $0.text.contains(reply) }))
-        let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-        let stored = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
-        XCTAssertNotNil(stored, "Canonical composer turn must durably persist under the workspace store")
+        let stored = try XCTUnwrap(loaded)
+        XCTAssertEqual(stored.transcript?.turns.compactMap { $0.request?.text }, [prompt])
+        XCTAssertTrue(stored.toLiveItems().contains { $0.kind == .assistant && $0.text == reply })
     }
 }
 
