@@ -1262,7 +1262,9 @@ extension PromptViewModel {
 
         // A sidebar target rejected by projection-only admission must not enter destructive
         // removal indirectly via a healthy target's cascade.
-        guard resolvedComposeTabIDs.isDisjoint(with: protectedComposeTabIDs) else {
+        guard resolvedComposeTabIDs.isDisjoint(with: protectedComposeTabIDs),
+              allArchivedTargets.allSatisfy({ !protectedComposeTabIDs.contains($0.tabID) })
+        else {
             return ComposeTabMutationReport(rejections: [.init(
                 kind: .close, reason: .requiredSessionPreflight, tabID: nil,
                 message: "A related unavailable chat could not be safely removed."

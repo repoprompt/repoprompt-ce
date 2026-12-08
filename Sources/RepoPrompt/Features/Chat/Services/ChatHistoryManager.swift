@@ -353,7 +353,7 @@ actor ChatDataService {
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
-        let keys = Self.beginFileMutation(folders: [Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")])
+        let keys = Self.beginFileMutation(folders: [workspaceFolder(for: workspace).appendingPathComponent("Chats")])
         defer { Self.endFileMutation(keys) }
         let folder = try ensureChatsFolder(for: workspace)
         let destination = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
@@ -415,7 +415,7 @@ actor ChatDataService {
         for workspace: WorkspaceModel
     ) async throws -> URL {
         // 1) Get "Chats" folder
-        let keys = Self.beginFileMutation(folders: [Self.resolvedWorkspaceFolderURL(for: workspace).appendingPathComponent("Chats")])
+        let keys = Self.beginFileMutation(folders: [workspaceFolder(for: workspace).appendingPathComponent("Chats")])
         defer { Self.endFileMutation(keys) }
         let chatsFolder = try ensureChatsFolder(for: workspace)
 

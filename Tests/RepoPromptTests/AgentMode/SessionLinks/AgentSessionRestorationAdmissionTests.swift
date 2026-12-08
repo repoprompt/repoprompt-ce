@@ -999,6 +999,120 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testUnavailableRemovalRefusesDefaultWorkspaceWithMismatchedRegisteredDocument() async throws {
+        let registeredRoot = try makeRoot()
+        let tabID = UUID(), sessionID = UUID()
+        var workspace = makeWorkspace(root: registeredRoot, tabID: tabID, sessionID: sessionID)
+        workspace.customStoragePath = nil
+        workspace.name = "Optimistically renamed"
+        let computedRoot = WorkspaceSessionSidecarMigration.workspaceDirectory(
+            for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
+        )
+        try FileManager.default.createDirectory(at: computedRoot, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: computedRoot) }
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "unavailable-removal-\(UUID())",
+            storageDirectory: registeredRoot.appendingPathComponent("state"),
+            workspaceStorageDirectory: registeredRoot,
+            eventDirectory: registeredRoot.appendingPathComponent("events"),
+            temporaryDirectory: registeredRoot.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        addTeardownBlock { _ = await runtime.shutdown() }
+        let fixture = try await makeUnavailableTabFixture(
+            root: computedRoot, workspace: workspace,
+            authority: DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1)
+        )
+        let document = registeredRoot.appendingPathComponent("workspace.json")
+        try JSONEncoder().encode(workspace).write(to: document)
+        fixture.manager.domainWorkspaceFileURLsByID[workspace.id] = document
+
+        var storedWorkspace = workspace
+        storedWorkspace.customStoragePath = registeredRoot
+        var saved = AgentSession(id: sessionID, workspaceID: workspace.id, name: "Registered conversation", items: [], autoEditEnabled: false)
+        saved.composeTabID = tabID
+        let file = try await fixture.writer.saveAgentSession(saved, for: storedWorkspace)
+        let bytes = try Data(contentsOf: file)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: computedRoot.path).isEmpty)
+        XCTAssertNil(fixture.manager.qualifiedUnavailableTabDocument(for: workspace))
+        let missing = await fixture.vm.ensureSessionReady(tabID: tabID)
+        XCTAssertEqual(missing.qualifiedRestorationReadiness.terminalFailure, .missingPayload)
+        XCTAssertNil(fixture.vm.captureUnavailableTabRemoval(for: missing))
+        XCTAssertTrue(fixture.prompt.currentComposeTabs.contains(where: { $0.id == tabID }))
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testSavedChatAbsenceRefusesWhileInjectedRootWriteIsPending() async throws {
+        let injectedRoot = try makeRoot()
+        var workspace = makeWorkspace(root: injectedRoot)
+        workspace.customStoragePath = nil
+        let actualRoot = WorkspaceSessionSidecarMigration.workspaceDirectory(for: workspace, root: injectedRoot)
+        var proofWorkspace = workspace
+        proofWorkspace.customStoragePath = actualRoot
+        let data = ChatDataService(workspaceStorageDirectory: injectedRoot)
+        let session = ChatSession(workspaceID: workspace.id, composeTabID: workspace.activeComposeTabID)
+        let gate = TestReleaseFence(name: "injected-root Oracle write")
+        let writeWorkspace = workspace
+        let write = Task {
+            try await data.saveOracleSession(session, for: writeWorkspace, requireCurrent: {
+                await gate.enterAndWait()
+            })
+        }
+        defer { gate.release()
+            write.cancel()
+        }
+        guard await gate.waitUntilEntered() else { return }
+        let pending = await ChatDataService.savedChatAbsenceProof(workspace: proofWorkspace)
+        XCTAssertNil(pending, "A proof must not be issued while a write to the same physical folder is pending")
+        gate.release()
+        let saved = try await write.value
+        XCTAssertEqual(saved.fileURL?.deletingLastPathComponent().standardizedFileURL.path, actualRoot.appendingPathComponent("Chats").standardizedFileURL.path)
+        let refreshed = await ChatDataService.savedChatAbsenceProof(workspace: proofWorkspace)
+        let carrier = try XCTUnwrap(workspace.composeTabs.first)
+        XCTAssertFalse(try ChatDataService.confirmsNoSavedChat(XCTUnwrap(refreshed), for: carrier, workspace: proofWorkspace))
+    }
+
+    func testProtectedDeleteTargetCannotEscapeViaArchivedCascade() async throws {
+        let root = try makeRoot()
+        var workspace = makeWorkspace(root: root, sessionID: UUID())
+        let parentID = try XCTUnwrap(workspace.activeComposeTabID)
+        let childSessionID = UUID()
+        let child = ComposeTabState(name: "Protected child", activeAgentSessionID: childSessionID)
+        workspace.composeTabs.append(child)
+        let fixture = try await makeUnavailableTabFixture(root: root, workspace: workspace)
+        var saved = AgentSession(id: childSessionID, workspaceID: workspace.id, name: child.name, items: [], autoEditEnabled: false)
+        saved.composeTabID = child.id
+        _ = try await fixture.writer.saveAgentSession(saved, for: workspace)
+        let file = sessionFile(root: root, sessionID: childSessionID)
+        let bytes = try Data(contentsOf: file)
+        let stashed = StashedTab(tab: child)
+        let archived = PromptViewModel.ArchivedTabMutationTarget(stashedTabID: stashed.id, tabID: child.id)
+        let plan = PromptViewModel.AgentSessionCascadePlan(archivedTargets: [archived])
+        fixture.prompt.composeTabCascadeResolver = { _, _ in
+            await MainActor.run {
+                guard let current = fixture.manager.activeWorkspace else { return }
+                XCTAssertTrue(fixture.manager.replaceComposeTabCarriers(
+                    workspaceID: current.id, composeTabs: current.composeTabs.filter { $0.id != child.id },
+                    stashedTabs: current.stashedTabs + [stashed]
+                ))
+            }
+            return plan
+        }
+        fixture.prompt.agentSessionCascadeSnapshotResolver = { _, _, _ in plan }
+        defer {
+            fixture.prompt.composeTabCascadeResolver = nil
+            fixture.prompt.agentSessionCascadeSnapshotResolver = nil
+        }
+        let result = await fixture.prompt.deleteComposeAndStashedTabs(
+            composeTabIDs: [parentID], archivedTargets: [], protectedComposeTabIDs: [child.id]
+        )
+        XCTAssertEqual(result.rejections.first?.reason, .requiredSessionPreflight)
+        XCTAssertFalse(result.didMutateProjection)
+        XCTAssertTrue(fixture.manager.activeWorkspace?.composeTabs.contains(where: { $0.id == parentID }) == true)
+        XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [stashed])
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
     func testSavedChatAbsenceProofInvalidatedByLaterWrite() async throws {
         let root = try makeRoot()
         let tabID = UUID()
@@ -1470,8 +1584,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         XCTAssertTrue(missing.qualifiedRestorationReadiness.isAuthoritative)
     }
 
-    private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel, withOracle: Bool = true, windowID: Int = 1) async throws -> Fixture {
-        let fixture = try await makeFixture(root: root, workspace: workspace, withOracle: withOracle, windowID: windowID)
+    private func makeUnavailableTabFixture(root: URL, workspace: WorkspaceModel, withOracle: Bool = true, windowID: Int = 1, authority: DomainWorkspaceAuthorityClient? = nil) async throws -> Fixture {
+        let fixture = try await makeFixture(root: root, workspace: workspace, withOracle: withOracle, windowID: windowID, authority: authority)
         // The lightweight fixture has no window to adopt the sidebar index owner. The real
         // loader still owns and settles the saved attempt under the installed workspace owner.
         let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
@@ -2530,7 +2644,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         )
     }
 
-    private func makeFixture(root suppliedRoot: URL? = nil, workspace suppliedWorkspace: WorkspaceModel? = nil, withOracle: Bool = false, windowID: Int = 1) async throws -> Fixture {
+    private func makeFixture(root suppliedRoot: URL? = nil, workspace suppliedWorkspace: WorkspaceModel? = nil, withOracle: Bool = false, windowID: Int = 1, authority: DomainWorkspaceAuthorityClient? = nil) async throws -> Fixture {
         let root = try suppliedRoot ?? makeRoot()
         let workspace = suppliedWorkspace ?? makeWorkspace(root: root)
         let files = WorkspaceFilesViewModel()
@@ -2538,7 +2652,7 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let queries = AIQueriesService(keyManager: keys)
         let api = APISettingsViewModel(aiQueriesService: queries, keyManager: keys, loadStoredDataOnInit: false)
         let prompt = PromptViewModel(fileManager: files, apiSettingsViewModel: api, windowID: -1, settingsManager: WindowSettingsManager(windowID: -1))
-        let manager = WorkspaceManagerViewModel(fileManager: files, promptViewModel: prompt, performInitialWorkspaceActivation: false)
+        let manager = WorkspaceManagerViewModel(fileManager: files, promptViewModel: prompt, domainWorkspaceAuthorityClient: authority, performInitialWorkspaceActivation: false)
         await manager.awaitInitialized()
         manager.workspaces = [workspace]
         manager.activeWorkspace = workspace

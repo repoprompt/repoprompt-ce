@@ -1106,7 +1106,8 @@ extension WorkspaceManagerViewModel {
         if domainWorkspaceAuthorityClient != nil {
             guard let document = domainWorkspaceFileURLsByID[workspace.id]?.standardizedFileURL,
                   domainWorkspaceHealthByID[workspace.id]?.acceptsMutations != false,
-                  workspace.customStoragePath.map({ $0.standardizedFileURL.path == document.deletingLastPathComponent().path }) != false
+                  workspaceDirectory(for: workspace, baseRoot: AgentSessionDataService.defaultWorkspaceRootURL()).standardizedFileURL.path
+                  == document.deletingLastPathComponent().path
             else { return nil }
             return document
         }
