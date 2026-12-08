@@ -46,6 +46,25 @@ final class OracleHistoryAdmission {
 
     private var turns: [UUID: Turn] = [:]
 
+    /// Tab-qualified admission covers work before a conversation UUID is resolved.
+    private var tabWorkCounts: [UUID: Int] = [:]
+
+    func beginTabWork(_ tabID: UUID) {
+        tabWorkCounts[tabID, default: 0] += 1
+    }
+
+    func endTabWork(_ tabID: UUID) {
+        if tabWorkCounts[tabID, default: 0] <= 1 {
+            tabWorkCounts.removeValue(forKey: tabID)
+        } else {
+            tabWorkCounts[tabID, default: 0] -= 1
+        }
+    }
+
+    func hasTabWork(_ tabID: UUID) -> Bool {
+        tabWorkCounts[tabID] != nil
+    }
+
     func activeTurn(for sessionID: UUID) -> Turn? {
         turns[sessionID]
     }

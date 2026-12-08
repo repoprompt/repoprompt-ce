@@ -693,10 +693,42 @@ struct AgentModeChatDetailView: View {
         }
     #endif
 
+    @State private var unavailableRemovalTarget: AgentUnavailableTabRemovalTarget?
+    @State private var showsUnavailableRemovalConfirmation = false
+    @State private var unavailableRemovalNotice = ""
+    @State private var showsUnavailableRemovalNotice = false
+
+    private func requestUnavailableTabRemoval(_ session: AgentTabSession) {
+        guard let target = agentModeVM.captureUnavailableTabRemoval(for: session) else {
+            unavailableRemovalNotice = "The tab changed or has work that would be lost. Review it before removing it."
+            showsUnavailableRemovalNotice = true
+            return
+        }
+        unavailableRemovalTarget = target
+        showsUnavailableRemovalConfirmation = true
+    }
+
+    private func confirmUnavailableTabRemoval(_ target: AgentUnavailableTabRemovalTarget) {
+        unavailableRemovalTarget = nil
+        Task {
+            switch await agentModeVM.removeUnavailableTab(target) {
+            case .removed:
+                return
+            case .refused:
+                unavailableRemovalNotice = "The tab changed or has work that would be lost. Review it before removing it."
+            case .workspaceSaveUnconfirmed:
+                unavailableRemovalNotice = "The workspace save could not be confirmed. Check whether the tab is still present."
+            }
+            showsUnavailableRemovalNotice = true
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let currentTabID, let session = agentModeVM.sessions[currentTabID] {
-                AgentSessionRestorationRecoveryView(session: session, viewModel: agentModeVM)
+                AgentSessionRestorationRecoveryView(
+                    session: session, viewModel: agentModeVM, onRemove: { requestUnavailableTabRemoval(session) }
+                )
             }
             // Main content area with floating input bar
             ZStack(alignment: .bottom) {
@@ -740,6 +772,21 @@ struct AgentModeChatDetailView: View {
             .environment(\.agentAttachmentDropController, attachmentDropController)
             .environment(\.agentAttachmentDropHandler, attachmentPaneDropDelegate.performDrop(pasteboard:))
         }
+        .alert(
+            "Remove this tab from the workspace?",
+            isPresented: $showsUnavailableRemovalConfirmation,
+            presenting: unavailableRemovalTarget
+        ) { target in
+            Button("Cancel", role: .cancel) { unavailableRemovalTarget = nil }
+            Button("Remove Tab") { confirmUnavailableTabRemoval(target) }
+        } message: { _ in
+            Text("This won't delete any saved conversation files or revoke oversight links.")
+        }
+        .alert("Remove Unavailable Tab", isPresented: $showsUnavailableRemovalNotice) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(unavailableRemovalNotice)
+        }
     }
 
     var attachmentPaneDropDelegate: AgentAttachmentPaneDropDelegate {
@@ -761,6 +808,7 @@ struct AgentModeChatDetailView: View {
 private struct AgentSessionRestorationRecoveryView: View {
     @ObservedObject var session: AgentTabSession
     let viewModel: AgentModeViewModel
+    let onRemove: () -> Void
 
     var body: some View {
         let terminalFailure = session.qualifiedRestorationReadiness.terminalFailure
@@ -779,6 +827,9 @@ private struct AgentSessionRestorationRecoveryView: View {
                 Button("Retry Loading") {
                     let expectedSession = session
                     Task { await viewModel.retrySessionRestoration(tabID: expectedSession.tabID, expectedSession: expectedSession) }
+                }
+                if terminalFailure == .missingPayload {
+                    Button("Remove Unavailable Tab…", action: onRemove)
                 }
                 Button("New Session") {
                     Task { await viewModel.openNewAgentComposer() }

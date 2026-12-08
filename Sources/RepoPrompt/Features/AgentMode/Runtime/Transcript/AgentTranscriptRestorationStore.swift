@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Qualifies transcript presentation facts by owner, tab, session object, binding
 /// incarnation and transition. Presentation-only; never an authorization token.
@@ -43,6 +44,21 @@ enum AgentPersistedLoadExit: Equatable {
     case persistenceSuppressed
 }
 
+struct AgentMissingPayloadOrigin: Equatable {
+    let writer: AgentSessionRuntimeStore.WriterIdentity
+    let directory: URL
+    let document: URL
+
+    @MainActor
+    init(writer: AgentSessionRuntimeStore.WriterIdentity, workspace: some AgentSessionWorkspaceTarget, document: URL) {
+        self.writer = writer
+        directory = WorkspaceSessionSidecarMigration.workspaceDirectory(
+            for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL()
+        ).standardizedFileURL
+        self.document = document.standardizedFileURL
+    }
+}
+
 struct AgentSessionPresentationRecord: Equatable {
     enum Phase: Equatable {
         case notStarted
@@ -52,6 +68,7 @@ struct AgentSessionPresentationRecord: Equatable {
 
     let scope: AgentSessionPresentationScope
     let phase: Phase
+    var missingOrigin: AgentMissingPayloadOrigin?
 
     var attempt: AgentPersistedLoadAttempt? {
         switch phase {
@@ -109,10 +126,10 @@ final class AgentTranscriptRestorationStore {
     }
 
     @discardableResult
-    func settle(_ attempt: AgentPersistedLoadAttempt, exit: AgentPersistedLoadExit) -> Bool {
+    func settle(_ attempt: AgentPersistedLoadAttempt, exit: AgentPersistedLoadExit, missingOrigin: AgentMissingPayloadOrigin? = nil) -> Bool {
         let scope = attempt.scope
         guard records[scope.tabID]?.phase == .loading(attempt) else { return false }
-        records[scope.tabID] = .init(scope: scope, phase: .settled(attempt, exit))
+        records[scope.tabID] = .init(scope: scope, phase: .settled(attempt, exit), missingOrigin: missingOrigin)
         return true
     }
 

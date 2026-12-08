@@ -1150,6 +1150,7 @@ extension PromptViewModel {
     func deleteComposeAndStashedTabs(
         composeTabIDs: Set<UUID>,
         archivedTargets: Set<ArchivedTabMutationTarget>,
+        protectedComposeTabIDs: Set<UUID> = [],
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil
     ) async -> ComposeTabMutationReport {
@@ -1259,6 +1260,16 @@ extension PromptViewModel {
             )])
         }
 
+        // A sidebar target rejected by projection-only admission must not enter destructive
+        // removal indirectly via a healthy target's cascade.
+        guard resolvedComposeTabIDs.isDisjoint(with: protectedComposeTabIDs),
+              allArchivedTargets.allSatisfy({ !protectedComposeTabIDs.contains($0.tabID) })
+        else {
+            return ComposeTabMutationReport(rejections: [.init(
+                kind: .close, reason: .requiredSessionPreflight, tabID: nil,
+                message: "A related unavailable chat could not be safely removed."
+            )])
+        }
         let expectedComposeTabIDs = resolvedComposeTabIDs
         let expectedArchivedTargets = allArchivedTargets
         let cascadeIsCurrentAfterPreflight: @MainActor () -> Bool = {
@@ -1349,6 +1360,74 @@ extension PromptViewModel {
 
         let idsToClose = Set(tabs[..<targetIndex].map(\.id))
         await removeComposeTabs(withIDs: idsToClose, preferredActiveID: id)
+    }
+
+    enum UnavailableTabRemovalOutcome: Equatable {
+        case refused
+        case removed
+        case workspaceSaveUnconfirmed
+    }
+
+    /// Remove a carrier, not its sessions. This path must never call removal preflight or listeners:
+    /// those can save, cascade, or delete conversations (including history owned by this tab ID).
+    @MainActor
+    func removeUnavailableComposeTab(
+        _ carrier: ComposeTabState,
+        workspaceID: UUID,
+        isMutationContextCurrent: @escaping @MainActor () -> Bool = { true },
+        onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil,
+        validate: @escaping () -> Bool,
+        detach: @escaping () -> Bool
+    ) async -> UnavailableTabRemovalOutcome {
+        guard let manager = workspaceManager, manager.activeWorkspaceID == workspaceID,
+              isMutationContextCurrent(), !isSwitchingComposeTab,
+              !manager.isSwitchingWorkspace, !manager.isPreparingForWindowClose,
+              !dirtyTabIDs.contains(carrier.id),
+              activeComposeTabID != carrier.id || promptText.isEmpty,
+              carrier.promptText.isEmpty,
+              carrier.contextBuilder.instructions.isEmpty, carrier.contextOverrides.overridePromptText.isEmpty,
+              let owner = manager.composeTabCarrierWorkspace(workspaceID: workspaceID),
+              owner.workspace.activeComposeTabID == activeComposeTabID,
+              owner.workspace.composeTabs.filter({ $0.id == carrier.id }) == [carrier],
+              !owner.workspace.stashedTabs.contains(where: { $0.tab.id == carrier.id })
+        else { return .refused }
+
+        let workspace = owner.workspace
+        // Context Builder keeps an editor buffer before it writes back to the carrier. Flush
+        // that buffer while this tab still owns it, then refuse rather than discard the edit.
+        let activeID = activeComposeTabID
+        if activeID == carrier.id {
+            NotificationCenter.default.post(
+                name: .willSwitchComposeTab, object: nil, userInfo: ["windowID": windowID]
+            )
+        }
+        guard activeComposeTabID == activeID,
+              manager.activeWorkspaceID == workspaceID,
+              manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace == workspace
+        else { return .refused }
+        let report = await removeComposeTabs(
+            withIDs: [carrier.id],
+            expandCascade: false,
+            isMutationContextCurrent: {
+                isMutationContextCurrent() && self.activeComposeTabID == activeID && !self.isSwitchingComposeTab
+                    && !manager.isSwitchingWorkspace && !manager.isPreparingForWindowClose
+            },
+            postPreflightValidation: {
+                guard !Task.isCancelled, validate(), manager.activeWorkspaceID == workspaceID,
+                      self.hasActiveContextBuilderWorkForTab?(carrier.id) != true,
+                      self.activeComposeTabID == activeID, !self.dirtyTabIDs.contains(carrier.id),
+                      manager.composeTabCarrierWorkspace(workspaceID: workspaceID)?.workspace == workspace
+                else { return false }
+                guard activeID == carrier.id else { return true }
+                var live = manager.collectComposeTabSnapshot(name: carrier.name, base: carrier)
+                live.lastModified = carrier.lastModified
+                return live == carrier
+            },
+            onProjectionRemovalCommitted: onProjectionRemovalCommitted,
+            detachProjectionOnly: detach
+        )
+        guard report.didMutateProjection else { return .refused }
+        return report.cleanupIssues.isEmpty ? .removed : .workspaceSaveUnconfirmed
     }
 
     @MainActor

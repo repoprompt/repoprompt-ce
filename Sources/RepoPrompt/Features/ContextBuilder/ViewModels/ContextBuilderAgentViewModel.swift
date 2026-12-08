@@ -792,6 +792,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        // Projection-only removal leaves Context Builder state intact, so admit only idle tabs.
+        promptManager.hasActiveContextBuilderWorkForTab = { [weak self] tabID in
+            self?.hasActiveWork(forTabID: tabID) == true
+        }
+
         // Register for tab-close events to cancel running tasks before tabs are removed
         tabCloseListenerToken = promptManager.addComposeTabsWillCloseListener { [weak self] tabIDs in
             guard let self else { return }

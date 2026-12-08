@@ -138,6 +138,8 @@ struct OracleConversationExecution {
     }
 
     func prepareBackground(_ args: [String: Value], context: Context, worker: Self) async throws -> OracleBackgroundControl.Prepared {
+        OracleHistoryAdmission.shared.beginTabWork(history.tabID)
+        defer { OracleHistoryAdmission.shared.endTabWork(history.tabID) }
         let prepared = try await prepare(args, context: context)
         let existingGroup: OracleGroupID? = if case let .continuation(target)? = prepared.group { target.group.id } else { nil }
         return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
@@ -146,11 +148,15 @@ struct OracleConversationExecution {
     }
 
     func send(_ args: [String: Value], context: Context) async throws -> [String: Value] {
+        OracleHistoryAdmission.shared.beginTabWork(history.tabID)
+        defer { OracleHistoryAdmission.shared.endTabWork(history.tabID) }
         let prepared = try await prepare(args, context: context)
         return try await execute(prepared, args: args, context: context).fields
     }
 
     func sendContextBuilder(_ execution: ResolvedOracleExecution, mode: HeadlessMode, context: Context) async throws -> ChatSendReply {
+        OracleHistoryAdmission.shared.beginTabWork(history.tabID)
+        defer { OracleHistoryAdmission.shared.endTabWork(history.tabID) }
         let args: [String: Value] = ["mode": .string(mode.mcpModeName), "message": .string(context.packaging.promptText), "chat_name": .string("Context Builder")]
         var prepared = try await resolvePreparation(args, context: context, resolvedExecution: execution)
         guard prepared.group != nil else { return try await execute(prepared, args: args, context: context).reply }

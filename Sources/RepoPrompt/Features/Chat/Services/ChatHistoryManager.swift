@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem
@@ -106,6 +107,45 @@ actor ChatDataService {
     }
 
     private static let fileSaveQueue = DispatchQueue(label: "com.repoprompt.chatDataServiceFileSaveQueue")
+    private struct FileMutationState {
+        var revision: UInt64 = 0
+        var pending = 0
+    }
+
+    private static let fileMutationStates = OSAllocatedUnfairLock(initialState: [String: FileMutationState]())
+
+    private nonisolated static func mutationKey(_ folder: URL) -> String {
+        folder.deletingLastPathComponent().resolvingSymlinksInPath()
+            .appendingPathComponent(folder.lastPathComponent).standardizedFileURL.path
+    }
+
+    private nonisolated static func beginFileMutation(folders: [URL]) -> Set<String> {
+        let keys = Set(folders.map(mutationKey))
+        fileMutationStates.withLock { states in
+            for path in keys {
+                states[path, default: FileMutationState()].revision &+= 1
+                states[path, default: FileMutationState()].pending += 1
+            }
+        }
+        return keys
+    }
+
+    private nonisolated static func endFileMutation(_ keys: Set<String>) {
+        fileMutationStates.withLock { states in
+            for path in keys {
+                states[path, default: FileMutationState()].revision &+= 1
+                states[path, default: FileMutationState()].pending -= 1
+            }
+        }
+    }
+
+    private nonisolated static func settledFileRevision(folder: URL) -> UInt64? {
+        let key = mutationKey(folder)
+        return fileMutationStates.withLock { states in
+            let state = states[key] ?? FileMutationState()
+            return state.pending == 0 ? state.revision : nil
+        }
+    }
 
     #if DEBUG
         private static let workspaceRootOverride = ChatWorkspaceRootOverride()
@@ -131,16 +171,16 @@ actor ChatDataService {
     }
 
     private nonisolated static func removeItem(at url: URL) async throws {
+        let keys = beginFileMutation(folders: [url.deletingLastPathComponent()])
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
             fileSaveQueue.async {
-                do {
+                let outcome = Result {
                     try AppProfileLocations.current.validateMetadataFile(url)
                     try FileManager.default.removeItem(at: url)
-                    continuation.resume(returning: ())
-                } catch {
-                    continuation.resume(throwing: error)
                 }
+                endFileMutation(keys)
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -257,14 +297,12 @@ actor ChatDataService {
     nonisolated static func commitWorkspaceSessionRehome(
         _ batch: WorkspaceSessionSidecarPreparedBatch
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        let keys = beginFileMutation(folders: [batch.sourceFolder, batch.destinationFolder])
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             fileSaveQueue.async {
-                do {
-                    try WorkspaceSessionSidecarMigration.commitPreparedBatch(batch)
-                    continuation.resume(returning: ())
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+                let outcome = Result { try WorkspaceSessionSidecarMigration.commitPreparedBatch(batch) }
+                endFileMutation(keys)
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -315,6 +353,8 @@ actor ChatDataService {
         requireCurrent: @MainActor @Sendable () async throws -> Void,
         requireHistory: @MainActor @Sendable () throws -> Void = {}
     ) async throws -> ChatSession {
+        let keys = Self.beginFileMutation(folders: [workspaceFolder(for: workspace).appendingPathComponent("Chats")])
+        defer { Self.endFileMutation(keys) }
         let folder = try ensureChatsFolder(for: workspace)
         let destination = folder.appendingPathComponent("ChatSession-\(session.id.uuidString).json")
         let staged = folder.appendingPathComponent(".Oracle-\(UUID().uuidString).tmp")
@@ -375,6 +415,8 @@ actor ChatDataService {
         for workspace: WorkspaceModel
     ) async throws -> URL {
         // 1) Get "Chats" folder
+        let keys = Self.beginFileMutation(folders: [workspaceFolder(for: workspace).appendingPathComponent("Chats")])
+        defer { Self.endFileMutation(keys) }
         let chatsFolder = try ensureChatsFolder(for: workspace)
 
         // 2) Build file URL
@@ -390,15 +432,14 @@ actor ChatDataService {
         // 4) Encode & write using a fresh encoder inside the shared static queue
         return try await withCheckedThrowingContinuation { continuation in
             Self.fileSaveQueue.async {
-                do {
-                    let freshEncoder = JSONEncoder() // Use a fresh encoder
+                let outcome = Result {
+                    let freshEncoder = JSONEncoder()
                     let data = try freshEncoder.encode(sessionCopy)
                     try AppProfileLocations.current.validateMetadataFile(fileURL)
                     try data.write(to: fileURL, options: .atomic)
-                    continuation.resume(returning: fileURL)
-                } catch {
-                    continuation.resume(throwing: error)
+                    return fileURL
                 }
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -541,6 +582,123 @@ actor ChatDataService {
         } catch {
             throw ChatDataError.loadFailed(error)
         }
+    }
+
+    struct SavedChatAbsenceProof {
+        fileprivate let workspaceID: UUID
+        fileprivate let root: URL
+        fileprivate let rootStamp: DirectoryStamp
+        fileprivate let chatFolderStamp: DirectoryStamp?
+        fileprivate let revision: UInt64
+        fileprivate let tabIDs: Set<UUID>
+        fileprivate let chatIDs: Set<UUID>
+    }
+
+    fileprivate struct DirectoryStamp: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        let modified: Date
+
+        func sameIdentity(as other: Self) -> Bool {
+            device == other.device && inode == other.inode
+        }
+    }
+
+    private nonisolated static func directoryStamp(_ url: URL) throws -> DirectoryStamp {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+              let device = attributes[.systemNumber] as? NSNumber,
+              let inode = attributes[.systemFileNumber] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date
+        else { throw CocoaError(.fileReadUnknown) }
+        return DirectoryStamp(device: device.uint64Value, inode: inode.uint64Value, modified: modified)
+    }
+
+    private nonisolated static func confirmsMissingDirectory(_ url: URL) -> Bool {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            return false
+        } catch let error as CocoaError {
+            return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+        } catch {
+            return false
+        }
+    }
+
+    /// One strict read-only catalog scan for an explicit removal action, serialized with Chat
+    /// persistence. The ordinary catalog listing can prune history and is not an absence proof.
+    nonisolated static func savedChatAbsenceProof(workspace: WorkspaceModel) async -> SavedChatAbsenceProof? {
+        await withCheckedContinuation { continuation in
+            fileSaveQueue.async {
+                let proof: SavedChatAbsenceProof? = try? scanSavedChatAbsence(workspace: workspace)
+                continuation.resume(returning: proof)
+            }
+        }
+    }
+
+    private nonisolated static func scanSavedChatAbsence(workspace: WorkspaceModel) throws -> SavedChatAbsenceProof? {
+        let root = resolvedWorkspaceFolderURL(for: workspace).standardizedFileURL
+        let folder = root.appendingPathComponent("Chats")
+        guard let revision = settledFileRevision(folder: folder) else { return nil }
+        try AppProfileLocations.current.validateMetadataFile(folder)
+        let files = FileManager.default
+        let rootStamp = try directoryStamp(root)
+        let children = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let hasFolder = children.contains { $0.lastPathComponent.caseInsensitiveCompare("Chats") == .orderedSame }
+        let stamp = try hasFolder ? directoryStamp(folder) : nil
+        var tabIDs = Set<UUID>()
+        var chatIDs = Set<UUID>()
+        if hasFolder {
+            for url in try files.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+                guard url.lastPathComponent.hasPrefix("ChatSession-"), url.pathExtension.lowercased() == "json" else { continue }
+                try AppProfileLocations.current.validateMetadataFile(url)
+                let session = try loadChatSessionStubFromDisk(from: url)
+                if let tabID = session.composeTabID {
+                    tabIDs.insert(tabID)
+                }
+                chatIDs.insert(session.id)
+                let filenameID = url.deletingPathExtension().lastPathComponent.dropFirst("ChatSession-".count)
+                if let id = UUID(uuidString: String(filenameID)) {
+                    chatIDs.insert(id)
+                }
+            }
+        }
+        let proof = SavedChatAbsenceProof(
+            workspaceID: workspace.id,
+            root: root,
+            rootStamp: rootStamp,
+            chatFolderStamp: stamp,
+            revision: revision,
+            tabIDs: tabIDs,
+            chatIDs: chatIDs
+        )
+        return isSavedChatAbsenceProofCurrent(proof, workspace: workspace) ? proof : nil
+    }
+
+    /// Constant-time storage freshness fence. Submitted/completed writes invalidate the proof;
+    /// directory identity/mtime catches out-of-band atomic creation or replacement. This is
+    /// not a filesystem lock: the MainActor tab-work admission at the sole app save ingress
+    /// (OracleViewModel.autosaveSession) excludes target writes through carrier publication.
+    nonisolated static func confirmsNoSavedChat(_ proof: SavedChatAbsenceProof, for carrier: ComposeTabState, workspace: WorkspaceModel) -> Bool {
+        !proof.tabIDs.contains(carrier.id) && carrier.activeChatSessionID.map(proof.chatIDs.contains) != true
+            && isSavedChatAbsenceProofCurrent(proof, workspace: workspace)
+    }
+
+    nonisolated static func isSavedChatAbsenceProofCurrent(_ proof: SavedChatAbsenceProof, workspace: WorkspaceModel) -> Bool {
+        guard proof.workspaceID == workspace.id,
+              resolvedWorkspaceFolderURL(for: workspace).standardizedFileURL == proof.root,
+              let currentRoot = try? directoryStamp(proof.root), currentRoot.sameIdentity(as: proof.rootStamp)
+        else { return false }
+        let folder = proof.root.appendingPathComponent("Chats")
+        guard settledFileRevision(folder: folder) == proof.revision else { return false }
+        if let stamp = proof.chatFolderStamp {
+            guard (try? directoryStamp(folder)) == stamp else { return false }
+        } else {
+            // Workspace metadata saves also change root mtime. They cannot create a Chat
+            // sidecar without creating Chats, so check that exact directory instead.
+            guard confirmsMissingDirectory(folder) else { return false }
+        }
+        return settledFileRevision(folder: folder) == proof.revision
     }
 
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
