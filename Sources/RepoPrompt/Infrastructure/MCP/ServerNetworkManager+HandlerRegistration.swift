@@ -370,7 +370,7 @@ extension ServerNetworkManager {
         }
 
         #if DEBUG
-            await debugPolicyDiagnostic("toolsList", connectionID: connectionID, policy: policy, extra: [
+            debugPolicyDiagnostic("toolsList", connectionID: connectionID, policy: policy, extra: [
                 "advertisedToolCount": String(tools.count),
                 "hiddenReasons": hiddenToolReasons.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ","),
                 "hiddenSamples": hiddenToolSamples.joined(separator: ",")
