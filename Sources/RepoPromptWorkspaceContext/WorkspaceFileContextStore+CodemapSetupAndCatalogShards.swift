@@ -495,6 +495,14 @@ extension WorkspaceFileContextStore {
             filesInRootRequestCountForTesting
         }
 
+        func resetFileTreeFolderSnapshotVisitCountForTesting() {
+            fileTreeFolderSnapshotVisitCountForTesting = 0
+        }
+
+        func fileTreeFolderSnapshotVisitCountValueForTesting() -> Int {
+            fileTreeFolderSnapshotVisitCountForTesting
+        }
+
         func resetAppliedIndexRecordLookupDiagnosticsForTesting() {
             appliedIndexRecordLookupRequestCountForTesting = 0
             appliedIndexRecordLookupRequestedRecordCountForTesting = 0

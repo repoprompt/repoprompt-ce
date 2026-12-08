@@ -54,13 +54,13 @@ extension WorkspaceFileContextStore {
             }
         #endif
         let unmarkedSnapshot = await makeFileTreeSelectionSnapshot(
-            selection: selection,
+            selection: request.mode == .none ? StoredSelection() : selection,
             request: request,
             renderableCodemapFileIDs: [],
             profile: profile
         )
         let rootDisplayNames = await lookupContext.logicalRootDisplayNamesByRootID(store: self)
-        let renderableCodemapFileIDs = request.showCodeMapMarkers
+        let renderableCodemapFileIDs = request.showCodeMapMarkers && !Task.isCancelled
             ? currentRenderableCodemapFileIDs(rootScope: request.rootScope)
             : Set<UUID>()
         let snapshot = fileTreeSnapshot(
@@ -74,7 +74,7 @@ extension WorkspaceFileContextStore {
         )
         return WorkspaceFileTreePresentation(
             content: WorkspaceFileTreePresentationRenderer.render(logicalSnapshot),
-            rootCount: logicalSnapshot.roots.count,
+            rootCount: logicalSnapshot.candidateRootCount,
             usesLegend: logicalSnapshot.includeLegend,
             codemapCoverage: .complete,
             codemapIssues: []
@@ -91,7 +91,7 @@ extension WorkspaceFileContextStore {
         profile: PathLocateProfile
     ) async -> WorkspaceFileTreePresentation {
         let snapshot = await makeFileTreeSelectionSnapshot(
-            selection: selection,
+            selection: request.mode == .none ? StoredSelection() : selection,
             request: request,
             renderableCodemapFileIDs: renderableCodemapFileIDs,
             profile: profile
@@ -104,7 +104,7 @@ extension WorkspaceFileContextStore {
         )
         return WorkspaceFileTreePresentation(
             content: WorkspaceFileTreePresentationRenderer.render(logicalSnapshot),
-            rootCount: logicalSnapshot.roots.count,
+            rootCount: logicalSnapshot.candidateRootCount,
             usesLegend: logicalSnapshot.includeLegend,
             codemapCoverage: codemapCoverage,
             codemapIssues: codemapIssues
@@ -134,49 +134,60 @@ extension WorkspaceFileContextStore {
         renderableCodemapFileIDs: Set<UUID>,
         showCodeMapMarkers: Bool
     ) -> FileTreeSelectionSnapshot {
-        FileTreeSelectionSnapshot(
-            roots: snapshot.roots.map {
-                fileTreeFolderSnapshot(
-                    $0,
-                    renderableCodemapFileIDs: renderableCodemapFileIDs
-                )
-            },
-            selectedFileIDs: snapshot.selectedFileIDs,
+        let roots: [FileTreeFolderSnapshot] = if Task.isCancelled {
+            []
+        } else {
+            snapshot.roots.compactMap {
+                fileTreeFolderSnapshot($0, renderableCodemapFileIDs: renderableCodemapFileIDs)
+            }
+        }
+        // A later root can be interrupted after earlier roots were mapped.
+        let isCancelled = Task.isCancelled
+        return FileTreeSelectionSnapshot(
+            roots: isCancelled ? [] : roots,
+            selectedFileIDs: isCancelled ? [] : snapshot.selectedFileIDs,
             mode: snapshot.mode,
             showFullPaths: snapshot.showFullPaths,
             onlyIncludeRootsWithSelectedFiles: snapshot.onlyIncludeRootsWithSelectedFiles,
             includeLegend: snapshot.includeLegend,
             showCodeMapMarkers: showCodeMapMarkers,
-            maxDepth: snapshot.maxDepth
+            maxDepth: snapshot.maxDepth,
+            candidateRootCount: isCancelled ? 0 : snapshot.candidateRootCount
         )
     }
 
     func fileTreeFolderSnapshot(
         _ folder: FileTreeFolderSnapshot,
         renderableCodemapFileIDs: Set<UUID>
-    ) -> FileTreeFolderSnapshot {
-        FileTreeFolderSnapshot(
+    ) -> FileTreeFolderSnapshot? {
+        guard !Task.isCancelled else { return nil }
+        var mappedChildren: [FileTreeNodeSnapshot] = []
+        mappedChildren.reserveCapacity(folder.children.count)
+        for child in folder.children {
+            guard !Task.isCancelled else { return nil }
+            switch child {
+            case let .folder(childFolder):
+                guard let mappedFolder = fileTreeFolderSnapshot(
+                    childFolder,
+                    renderableCodemapFileIDs: renderableCodemapFileIDs
+                ) else { return nil }
+                mappedChildren.append(.folder(mappedFolder))
+            case let .file(file):
+                mappedChildren.append(.file(FileTreeFileSnapshot(
+                    id: file.id,
+                    name: file.name,
+                    fileExtension: file.fileExtension,
+                    hasCodeMap: renderableCodemapFileIDs.contains(file.id)
+                )))
+            }
+        }
+        return FileTreeFolderSnapshot(
             id: folder.id,
             name: folder.name,
             fullPath: folder.fullPath,
             standardizedFullPath: folder.standardizedFullPath,
             standardizedRootPath: folder.standardizedRootPath,
-            children: folder.children.map { child in
-                switch child {
-                case let .folder(childFolder):
-                    .folder(fileTreeFolderSnapshot(
-                        childFolder,
-                        renderableCodemapFileIDs: renderableCodemapFileIDs
-                    ))
-                case let .file(file):
-                    .file(FileTreeFileSnapshot(
-                        id: file.id,
-                        name: file.name,
-                        fileExtension: file.fileExtension,
-                        hasCodeMap: renderableCodemapFileIDs.contains(file.id)
-                    ))
-                }
-            }
+            children: mappedChildren
         )
     }
 
@@ -202,17 +213,20 @@ extension WorkspaceFileContextStore {
     ) async -> FileTreeSelectionSnapshot {
         var selectedStoreFileIDs = Set<UUID>()
         for path in selection.selectedPaths {
+            if Task.isCancelled { break }
             guard let result = await lookupSelectionPath(path, profile: profile, rootScope: request.rootScope) else { continue }
+            if Task.isCancelled { break }
             if let file = result.file {
                 selectedStoreFileIDs.insert(file.id)
             }
             if let folder = result.folder,
                let state = rootStatesByID[folder.rootID]
             {
-                selectedStoreFileIDs.formUnion(descendantFileIDs(in: folder.id, state: state))
+                selectedStoreFileIDs.formUnion(descendantFileIDs(in: folder.id, state: state, checksCancellation: true))
             }
         }
         for (path, _) in selection.slices {
+            if Task.isCancelled { break }
             guard let result = await lookupSelectionPath(path, profile: profile, rootScope: request.rootScope),
                   let file = result.file
             else { continue }
@@ -308,12 +322,15 @@ extension WorkspaceFileContextStore {
         return true
     }
 
-    func descendantFileIDs(in folderID: UUID, state: RootState) -> Set<UUID> {
+    /// Directory expansion promises a complete result. Only a speculative tree walk can bail out.
+    func descendantFileIDs(in folderID: UUID, state: RootState, checksCancellation: Bool = false) -> Set<UUID> {
+        if checksCancellation, Task.isCancelled { return [] }
         var fileIDs = Set((state.childFileIDsByFolderID[folderID] ?? []).filter(isDiscoverableFileID))
         for childFolderID in (state.childFolderIDsByFolderID[folderID] ?? []).filter(isDiscoverableFolderID) {
-            fileIDs.formUnion(descendantFileIDs(in: childFolderID, state: state))
+            if checksCancellation, Task.isCancelled { return [] }
+            fileIDs.formUnion(descendantFileIDs(in: childFolderID, state: state, checksCancellation: checksCancellation))
         }
-        return fileIDs
+        return checksCancellation && Task.isCancelled ? [] : fileIDs
     }
 
     func makeFileTreeSelectionSnapshot(
@@ -335,6 +352,7 @@ extension WorkspaceFileContextStore {
         renderableCodemapFileIDs: Set<UUID>,
         profile: PathLocateProfile
     ) async -> FileTreeSelectionSnapshot {
+        if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
         let trimmedStartPath = request.startPath?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let trimmedStartPath, !trimmedStartPath.isEmpty else {
             return makeFileTreeSelectionSnapshot(
@@ -380,47 +398,94 @@ extension WorkspaceFileContextStore {
         renderableCodemapFileIDs: Set<UUID>,
         startFolder: WorkspaceFolderRecord?
     ) -> FileTreeSelectionSnapshot {
+        if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
         let selectedFileIDs = selectedStoreFileIDs
         let explicitlyIncludedManagedOnlyFileIDs = request.mode == .selected
             ? Set(selectedFileIDs.filter { managedOnlyFileIDs.contains($0) })
             : []
         let explicitlyIncludedManagedOnlyFolderIDs = managedOnlyAncestorFolderIDs(for: explicitlyIncludedManagedOnlyFileIDs)
+        // Mirror WorkspaceFileTreePresentationRenderer.render so roots that the renderer
+        // will immediately discard are never walked or sorted on the store actor.
+        let shouldFilterRootsToSelection = request.onlyIncludeRootsWithSelectedFiles
+            && (request.mode != .full || !selectedFileIDs.isEmpty)
+        let selectedOnlyBranchPrune = request.mode == .selected
+        let includedSelectedAncestorFolderIDs: Set<UUID> = if shouldFilterRootsToSelection || selectedOnlyBranchPrune {
+            selectedAncestorFolderIDs(
+                for: selectedFileIDs,
+                explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
+                explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs
+            )
+        } else {
+            []
+        }
+        let allowedFolderIDs: Set<UUID>? = selectedOnlyBranchPrune ? includedSelectedAncestorFolderIDs : nil
+        let allowedFileIDs: Set<UUID>? = selectedOnlyBranchPrune ? selectedFileIDs : nil
+        let candidateRootCount: Int
         let roots: [FileTreeFolderSnapshot]
         if let startFolder,
            let state = rootStatesByID[startFolder.rootID],
            let root = rootStatesByID[startFolder.rootID]?.root
         {
-            var visited = Set<UUID>()
-            roots = makeFileTreeFolderSnapshot(
-                startFolder,
-                rootStandardizedPath: root.standardizedFullPath,
-                state: state,
-                visited: &visited,
-                renderableCodemapFileIDs: renderableCodemapFileIDs,
-                explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
-                explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs
-            ).map { [$0] } ?? []
-        } else if request.startPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
-            roots = []
-        } else {
-            roots = rootsForPathLookup(scope: request.rootScope).compactMap { root -> FileTreeFolderSnapshot? in
-                guard let state = rootStatesByID[root.id],
-                      let rootFolderID = state.folderIDsByRelativePath[""],
-                      let rootFolder = foldersByID[rootFolderID]
-                else { return nil }
+            candidateRootCount = 1
+            if request.mode == .none || (shouldFilterRootsToSelection && !includedSelectedAncestorFolderIDs.contains(startFolder.id)) {
+                roots = []
+            } else {
                 var visited = Set<UUID>()
-                return makeFileTreeFolderSnapshot(
-                    rootFolder,
+                roots = makeFileTreeFolderSnapshot(
+                    startFolder,
                     rootStandardizedPath: root.standardizedFullPath,
                     state: state,
                     visited: &visited,
                     renderableCodemapFileIDs: renderableCodemapFileIDs,
                     explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
-                    explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs
-                )
+                    explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs,
+                    allowedFolderIDs: allowedFolderIDs,
+                    allowedFileIDs: allowedFileIDs
+                ).map { [$0] } ?? []
+            }
+        } else if request.startPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+            candidateRootCount = 0
+            roots = []
+        } else {
+            let candidateRoots: [(root: WorkspaceRootRecord, state: RootState, folder: WorkspaceFolderRecord)] =
+                rootsForPathLookup(scope: request.rootScope).compactMap { root in
+                    guard let state = rootStatesByID[root.id],
+                          let rootFolderID = state.folderIDsByRelativePath[""],
+                          let rootFolder = foldersByID[rootFolderID]
+                    else { return nil }
+                    return (root, state, rootFolder)
+                }
+            candidateRootCount = candidateRoots.count
+            if request.mode == .none {
+                roots = []
+            } else {
+                var builtRoots: [FileTreeFolderSnapshot] = []
+                builtRoots.reserveCapacity(candidateRoots.count)
+                for candidate in candidateRoots {
+                    if Task.isCancelled { break }
+                    if shouldFilterRootsToSelection, !includedSelectedAncestorFolderIDs.contains(candidate.folder.id) {
+                        continue
+                    }
+                    var visited = Set<UUID>()
+                    if let snapshot = makeFileTreeFolderSnapshot(
+                        candidate.folder,
+                        rootStandardizedPath: candidate.root.standardizedFullPath,
+                        state: candidate.state,
+                        visited: &visited,
+                        renderableCodemapFileIDs: renderableCodemapFileIDs,
+                        explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
+                        explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs,
+                        allowedFolderIDs: allowedFolderIDs,
+                        allowedFileIDs: allowedFileIDs
+                    ) {
+                        builtRoots.append(snapshot)
+                    }
+                }
+                roots = builtRoots
             }
         }
 
+        if Task.isCancelled { return cancelledFileTreeSnapshot(for: request) }
         return FileTreeSelectionSnapshot(
             roots: roots,
             selectedFileIDs: selectedFileIDs,
@@ -429,8 +494,48 @@ extension WorkspaceFileContextStore {
             onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
             includeLegend: request.includeLegend,
             showCodeMapMarkers: request.showCodeMapMarkers,
-            maxDepth: request.maxDepth
+            maxDepth: request.maxDepth,
+            candidateRootCount: candidateRootCount
         )
+    }
+
+    private func cancelledFileTreeSnapshot(for request: WorkspaceFileTreeSnapshotRequest) -> FileTreeSelectionSnapshot {
+        FileTreeSelectionSnapshot(
+            roots: [],
+            selectedFileIDs: [],
+            mode: request.mode.rawValue,
+            showFullPaths: request.filePathDisplay == .full,
+            onlyIncludeRootsWithSelectedFiles: request.onlyIncludeRootsWithSelectedFiles,
+            includeLegend: request.includeLegend,
+            showCodeMapMarkers: request.showCodeMapMarkers,
+            maxDepth: request.maxDepth,
+            candidateRootCount: 0
+        )
+    }
+
+    private func selectedAncestorFolderIDs(
+        for selectedFileIDs: Set<UUID>,
+        explicitlyIncludedManagedOnlyFileIDs: Set<UUID>,
+        explicitlyIncludedManagedOnlyFolderIDs: Set<UUID>
+    ) -> Set<UUID> {
+        guard !selectedFileIDs.isEmpty else { return [] }
+        var ancestorFolderIDs = Set<UUID>()
+        for fileID in selectedFileIDs {
+            if Task.isCancelled { return [] }
+            guard isDiscoverableFileID(fileID) || explicitlyIncludedManagedOnlyFileIDs.contains(fileID),
+                  let file = filesByID[fileID]
+            else { continue }
+            var currentFolderID = file.parentFolderID
+            var seen = Set<UUID>()
+            while let folderID = currentFolderID, seen.insert(folderID).inserted {
+                guard isDiscoverableFolderID(folderID) || explicitlyIncludedManagedOnlyFolderIDs.contains(folderID) else {
+                    break
+                }
+                ancestorFolderIDs.insert(folderID)
+                currentFolderID = foldersByID[folderID]?.parentFolderID
+            }
+        }
+        return ancestorFolderIDs
     }
 
     package func codemapMarkerReadinessUpdates() -> AsyncStream<WorkspaceCodemapMarkerReadinessEvent> {

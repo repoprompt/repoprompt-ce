@@ -10,6 +10,7 @@ package struct WorkspaceFileTreePresentationSnapshot {
     let includeLegend: Bool
     let showCodeMapMarkers: Bool
     let maxDepth: Int?
+    let candidateRootCount: Int
 
     init(
         roots: [WorkspaceFileTreeFolderPresentation],
@@ -19,7 +20,8 @@ package struct WorkspaceFileTreePresentationSnapshot {
         onlyIncludeRootsWithSelectedFiles: Bool,
         includeLegend: Bool,
         showCodeMapMarkers: Bool = true,
-        maxDepth: Int? = nil
+        maxDepth: Int? = nil,
+        candidateRootCount: Int? = nil
     ) {
         self.roots = roots
         self.selectedFileIDs = selectedFileIDs
@@ -29,6 +31,7 @@ package struct WorkspaceFileTreePresentationSnapshot {
         self.includeLegend = includeLegend
         self.showCodeMapMarkers = showCodeMapMarkers
         self.maxDepth = maxDepth
+        self.candidateRootCount = candidateRootCount ?? roots.count
     }
 }
 
@@ -106,7 +109,8 @@ extension WorkspaceFileTreePresentationSnapshot {
             onlyIncludeRootsWithSelectedFiles: onlyIncludeRootsWithSelectedFiles,
             includeLegend: includeLegend,
             showCodeMapMarkers: showCodeMapMarkers,
-            maxDepth: maxDepth
+            maxDepth: maxDepth,
+            candidateRootCount: candidateRootCount
         )
     }
 }

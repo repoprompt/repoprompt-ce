@@ -519,12 +519,26 @@ extension WorkspaceFileContextStore {
         Task { await pathMatchWorker.invalidateCache(snapshotIdentities: snapshotIdentities) }
     }
 
+    func existingAncestorFolderPaths(for relativePath: String, rootID: UUID) -> Set<String> {
+        var existingParentPaths = Set<String>()
+        var parentPath = (relativePath as NSString).deletingLastPathComponent
+        while !parentPath.isEmpty, parentPath != "." {
+            #if DEBUG
+                indexDeltaPublicationWorkForTesting?.ancestorMembershipProbes += 1
+            #endif
+            if rootStatesByID[rootID]?.folderIDsByRelativePath[parentPath] != nil {
+                existingParentPaths.insert(parentPath)
+            }
+            parentPath = (parentPath as NSString).deletingLastPathComponent
+        }
+        return existingParentPaths
+    }
+
     func indexFolder(relativePath: String, root: WorkspaceRootRecord) {
-        guard var state = rootStatesByID[root.id] else { return }
+        guard rootStatesByID[root.id] != nil else { return }
         var stagedIndexes = RootIndexBuffers()
-        indexFolders([FSItemDTO(relativePath: relativePath, isDirectory: true, hierarchy: relativePath.split(separator: "/").count)], root: root, state: &state, indexes: &stagedIndexes)
+        indexFolders([FSItemDTO(relativePath: relativePath, isDirectory: true, hierarchy: relativePath.split(separator: "/").count)], root: root, state: &rootStatesByID[root.id]!, indexes: &stagedIndexes)
         commit(stagedIndexes)
-        rootStatesByID[root.id] = state
         if let folder = folder(rootID: root.id, relativePath: relativePath) {
             promoteFolderToDiscoverable(folder)
         }
@@ -534,7 +548,7 @@ extension WorkspaceFileContextStore {
     func indexFile(relativePath: String, root: WorkspaceRootRecord, managedOnly: Bool = false) {
         guard rootStatesByID[root.id] != nil else { return }
         let existingFolderPaths = managedOnly
-            ? Set(rootStatesByID[root.id]!.folderIDsByRelativePath.keys)
+            ? existingAncestorFolderPaths(for: relativePath, rootID: root.id)
             : Set<String>()
         var stagedIndexes = RootIndexBuffers()
         indexFiles([FSItemDTO(relativePath: relativePath, isDirectory: false, hierarchy: relativePath.split(separator: "/").count)], root: root, state: &rootStatesByID[root.id]!, indexes: &stagedIndexes)
@@ -668,11 +682,10 @@ extension WorkspaceFileContextStore {
     }
 
     func removeFile(relativePath: String, rootID: UUID) {
-        guard var state = rootStatesByID[rootID] else { return }
-        let removedFileID = removeFile(relativePath: relativePath, state: &state)
-        rootStatesByID[rootID] = state
+        guard let root = rootStatesByID[rootID]?.root else { return }
+        let removedFileID = removeFile(relativePath: relativePath, state: &rootStatesByID[rootID]!)
         if removedFileID != nil {
-            invalidatePathMatchSnapshot(affectedRootKinds: [state.root.kind], affectedRootIDs: [state.root.id])
+            invalidatePathMatchSnapshot(affectedRootKinds: [root.kind], affectedRootIDs: [root.id])
         }
     }
 
@@ -696,32 +709,32 @@ extension WorkspaceFileContextStore {
     }
 
     func removeFolderTree(relativePath: String, rootID: UUID) -> (fileIDs: [UUID], folderIDs: [UUID], filePaths: [String], folderPaths: [String]) {
-        guard var state = rootStatesByID[rootID] else { return ([], [], [], []) }
+        guard let root = rootStatesByID[rootID]?.root else { return ([], [], [], []) }
         let key = StandardizedPath.relative(relativePath)
         guard !key.isEmpty,
-              let folderID = state.folderIDsByRelativePath[key],
+              let folderID = rootStatesByID[rootID]?.folderIDsByRelativePath[key],
               let folder = foldersByID[folderID]
         else { return ([], [], [], []) }
 
-        let filePaths = state.fileIDsByRelativePath.keys
+        let filePaths = rootStatesByID[rootID]!.fileIDsByRelativePath.keys
             .filter { $0 == key || $0.hasPrefix(key + "/") }
         var removedFileIDs: [UUID] = []
         var removedFilePaths: [String] = []
         for path in filePaths {
-            let wasDiscoverable = state.fileIDsByRelativePath[path].map(isDiscoverableFileID) ?? false
-            if let removedFileID = removeFile(relativePath: path, state: &state), wasDiscoverable {
+            let wasDiscoverable = rootStatesByID[rootID]?.fileIDsByRelativePath[path].map(isDiscoverableFileID) ?? false
+            if let removedFileID = removeFile(relativePath: path, state: &rootStatesByID[rootID]!), wasDiscoverable {
                 removedFileIDs.append(removedFileID)
                 removedFilePaths.append(path)
             }
         }
 
-        let folderPaths = state.folderIDsByRelativePath.keys
+        let folderPaths = rootStatesByID[rootID]!.folderIDsByRelativePath.keys
             .filter { $0 == key || $0.hasPrefix(key + "/") }
             .sorted { $0.count > $1.count }
         var removedFolderIDs: [UUID] = []
         var removedFolderPaths: [String] = []
         for path in folderPaths {
-            guard let id = state.folderIDsByRelativePath.removeValue(forKey: path),
+            guard let id = rootStatesByID[rootID]!.folderIDsByRelativePath.removeValue(forKey: path),
                   let removed = foldersByID.removeValue(forKey: id)
             else { continue }
             let wasDiscoverable = isDiscoverableFolderID(id)
@@ -732,17 +745,16 @@ extension WorkspaceFileContextStore {
             managedOnlyFolderIDs.remove(id)
             folderIDsByStandardizedFullPath.removeValue(forKey: removed.standardizedFullPath)
             if let parentID = removed.parentFolderID {
-                state.childFolderIDsByFolderID[parentID]?.removeAll { $0 == id }
+                rootStatesByID[rootID]!.childFolderIDsByFolderID[parentID]?.removeAll { $0 == id }
             }
-            state.childFolderIDsByFolderID.removeValue(forKey: id)
-            state.childFileIDsByFolderID.removeValue(forKey: id)
+            rootStatesByID[rootID]!.childFolderIDsByFolderID.removeValue(forKey: id)
+            rootStatesByID[rootID]!.childFileIDsByFolderID.removeValue(forKey: id)
         }
 
         if let parentID = folder.parentFolderID {
-            state.childFolderIDsByFolderID[parentID]?.removeAll { $0 == folderID }
+            rootStatesByID[rootID]!.childFolderIDsByFolderID[parentID]?.removeAll { $0 == folderID }
         }
-        rootStatesByID[rootID] = state
-        invalidatePathMatchSnapshot(affectedRootKinds: [state.root.kind], affectedRootIDs: [state.root.id])
+        invalidatePathMatchSnapshot(affectedRootKinds: [root.kind], affectedRootIDs: [root.id])
         return (removedFileIDs, removedFolderIDs, removedFilePaths, removedFolderPaths)
     }
 
@@ -820,22 +832,45 @@ extension WorkspaceFileContextStore {
         visited: inout Set<UUID>,
         renderableCodemapFileIDs: Set<UUID>,
         explicitlyIncludedManagedOnlyFileIDs: Set<UUID> = [],
-        explicitlyIncludedManagedOnlyFolderIDs: Set<UUID> = []
+        explicitlyIncludedManagedOnlyFolderIDs: Set<UUID> = [],
+        allowedFolderIDs: Set<UUID>? = nil,
+        allowedFileIDs: Set<UUID>? = nil
     ) -> FileTreeFolderSnapshot? {
+        guard !Task.isCancelled else { return nil }
         guard visited.insert(folder.id).inserted else { return nil }
+        #if DEBUG
+            fileTreeFolderSnapshotVisitCountForTesting += 1
+        #endif
 
         let childFolders = (state.childFolderIDsByFolderID[folder.id] ?? [])
-            .filter { isDiscoverableFolderID($0) || explicitlyIncludedManagedOnlyFolderIDs.contains($0) }
+            .filter { childFolderID in
+                guard isDiscoverableFolderID(childFolderID) || explicitlyIncludedManagedOnlyFolderIDs.contains(childFolderID) else {
+                    return false
+                }
+                if let allowedFolderIDs {
+                    return allowedFolderIDs.contains(childFolderID)
+                }
+                return true
+            }
             .compactMap { foldersByID[$0] }
             .sorted { $0.name < $1.name }
         let childFiles = (state.childFileIDsByFolderID[folder.id] ?? [])
-            .filter { isDiscoverableFileID($0) || explicitlyIncludedManagedOnlyFileIDs.contains($0) }
+            .filter { childFileID in
+                guard isDiscoverableFileID(childFileID) || explicitlyIncludedManagedOnlyFileIDs.contains(childFileID) else {
+                    return false
+                }
+                if let allowedFileIDs {
+                    return allowedFileIDs.contains(childFileID)
+                }
+                return true
+            }
             .compactMap { filesByID[$0] }
             .sorted { $0.name < $1.name }
 
         var children: [FileTreeNodeSnapshot] = []
         children.reserveCapacity(childFolders.count + childFiles.count)
         for childFolder in childFolders {
+            guard !Task.isCancelled else { return nil }
             if let snapshot = makeFileTreeFolderSnapshot(
                 childFolder,
                 rootStandardizedPath: rootStandardizedPath,
@@ -843,12 +878,15 @@ extension WorkspaceFileContextStore {
                 visited: &visited,
                 renderableCodemapFileIDs: renderableCodemapFileIDs,
                 explicitlyIncludedManagedOnlyFileIDs: explicitlyIncludedManagedOnlyFileIDs,
-                explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs
+                explicitlyIncludedManagedOnlyFolderIDs: explicitlyIncludedManagedOnlyFolderIDs,
+                allowedFolderIDs: allowedFolderIDs,
+                allowedFileIDs: allowedFileIDs
             ) {
                 children.append(.folder(snapshot))
             }
         }
         for file in childFiles {
+            guard !Task.isCancelled else { return nil }
             children.append(.file(FileTreeFileSnapshot(
                 id: file.id,
                 name: file.name,

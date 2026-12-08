@@ -320,6 +320,7 @@ package actor WorkspaceFileContextStore {
         var codemapTargetedReadyFreezeCountForTesting = 0
         var codemapFullRootGraphFreezeCountForTesting = 0
         var filesInRootRequestCountForTesting = 0
+        var fileTreeFolderSnapshotVisitCountForTesting = 0
         var indexDeltaPathsExistForTesting = false
         struct IndexDeltaPublicationWork {
             var ancestorMembershipProbes = 0

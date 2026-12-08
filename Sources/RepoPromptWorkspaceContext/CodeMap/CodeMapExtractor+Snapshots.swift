@@ -101,6 +101,7 @@ enum WorkspaceFileTreePresentationRenderer {
 
         if normalizedMode != "auto" {
             let built = buildOnce(mode: snapshot.mode, depthLimit: snapshot.maxDepth, tokenBudget: nil, siblingCap: nil)
+            if Task.isCancelled { return "" }
             return finalizeSnapshotTree(
                 tree: built.tree,
                 includeLegend: snapshot.includeLegend,
@@ -138,6 +139,7 @@ enum WorkspaceFileTreePresentationRenderer {
                 tokenBudget: snapshotAutoTokenBudget,
                 siblingCap: snapshotMaxChildrenPerFolderAutoCap
             )
+            if Task.isCancelled { return "" }
             guard !built.tree.isEmpty else { continue }
             guard !built.truncated else { continue }
 
@@ -159,6 +161,7 @@ enum WorkspaceFileTreePresentationRenderer {
             }
         }
 
+        if Task.isCancelled { return "" }
         return effectiveRoots
             .map { snapshot.showFullPaths ? $0.fullPath : $0.name }
             .joined(separator: "\n")

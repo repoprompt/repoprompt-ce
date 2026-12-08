@@ -430,10 +430,13 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     static func executeDomainRead(args: [String: Value], tree authority: FileTreeAuthority) async throws -> Value {
         do {
             try await authority.validate()
-            return try await executeGetFileTree(args: args, authority: authority)
+            let result = try await executeGetFileTree(args: args, authority: authority)
+            try Task.checkCancellation()
+            return result
         } catch is CancellationError {
             throw CancellationError()
         } catch let failure as MCPFileToolAuthorityFailure {
+            try Task.checkCancellation()
             return try authorityFailureValue(toolName: MCPWindowToolName.getFileTree, args: args, failure: failure)
         }
     }
