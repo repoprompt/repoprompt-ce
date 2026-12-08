@@ -194,8 +194,8 @@ package enum WorkspaceAppliedIngressWaitError: Error, Equatable {
     case timedOut
 }
 
-/// An edit's original-file read reached its pre-write deadline while checking root freshness.
-/// Thrown only from that read, so no mutation can have started.
+/// An edit's target resolution or original-file read reached the pre-write deadline.
+/// Thrown before the edit can start writing.
 package struct WorkspaceSeededAuthorityWaitTimeout: Error, Equatable {
     package init() {}
 }

@@ -2092,7 +2092,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let cleanupWaitEntered = await cleanupWaitGate.waitUntilEntered()
             XCTAssertTrue(cleanupWaitEntered)
             let installedCleanupFlight = await store.installCodemapCleanupFlightForTesting(rootID: root.id) {
-                await cleanupGate.enterAndWait()
+                await cleanupGate.enterAndWaitIgnoringCancellationUntilRelease()
             }
             XCTAssertTrue(installedCleanupFlight)
             let cleanupFlightEntered = await cleanupGate.waitUntilEntered()
@@ -2134,6 +2134,58 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(targetURL.path))
         }
 
+        func testApplyEditsRejectsTargetResolvedAfterDeadlineWhileTimerSleeps() async throws {
+            let rootURL = try makeTemporaryDirectory(name: "ApplyEditsResolveAfterDeadline")
+            let targetURL = rootURL.appendingPathComponent("Target.swift")
+            try write("let value = 1\n", to: targetURL)
+            let store = WorkspaceFileContextStore()
+            let root = try await store.loadRoot(path: rootURL.path)
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
+            let clock = MCPExportWatchdogManualClock()
+            let call = MCPDomainMutationCall(
+                invocationID: UUID(),
+                toolName: MCPWindowToolName.applyEdits,
+                watchdogEnvironment: clock.environment
+            )
+            let validationGate = MCPPathContractReleaseGate(name: "tracked target validation")
+            defer { validationGate.release() }
+            addTeardownBlock {
+                await store.clearExactFileCandidateProbeGateForTesting()
+            }
+            await store.setExactFileSuspensionGateForTesting(point: .catalogValidationResult, rootID: root.id) {
+                await validationGate.enterAndWaitIgnoringCancellationUntilRelease()
+            }
+
+            let targetTimeout: Duration = .seconds(5)
+            let resolutionTask = Task {
+                try await MCPDomainMutationCall.$current.withValue(call) {
+                    try await MCPApplyEditsToolProvider.resolveMutationTargetAfterFreshness(
+                        WorkspaceExactFileInput.parse(targetURL.path),
+                        namespace: namespace,
+                        store: store,
+                        timeout: targetTimeout
+                    )
+                }
+            }
+            guard await validationGate.waitUntilEntered() else {
+                resolutionTask.cancel()
+                return XCTFail("Expected tracked target validation before advancing the clock")
+            }
+            try await clock.waitForSleeper(expected: targetTimeout)
+            try await clock.advanceWithoutWakingSleepers(by: targetTimeout)
+            validationGate.release()
+
+            do {
+                let result = try await resolutionTask.value
+                XCTFail("Expected WorkspaceSeededAuthorityWaitTimeout, got \(result)")
+            } catch is WorkspaceSeededAuthorityWaitTimeout {
+                // Expected even when the timer is still asleep at resolver completion.
+            } catch {
+                XCTFail("Expected WorkspaceSeededAuthorityWaitTimeout, got \(error)")
+            }
+        }
+
         func testApplyEditsResolveMutationTargetDistinguishesCallerCancellationFromTimeout() async throws {
             let rootURL = try makeTemporaryDirectory(name: "ApplyEditsResolveCancelVsTimeout")
             let targetURL = rootURL.appendingPathComponent("Target.swift")
@@ -2160,7 +2212,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
                 cleanupGate.release()
             }
             let installed = await store.installCodemapCleanupFlightForTesting(rootID: root.id) {
-                await cleanupGate.enterAndWait()
+                await cleanupGate.enterAndWaitIgnoringCancellationUntilRelease()
             }
             XCTAssertTrue(installed)
             let cleanupEntered = await cleanupGate.waitUntilEntered()
@@ -2219,7 +2271,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             }
             await store.setCodemapPathInvalidationStageHandlerForTesting { _, _, stage in
                 guard stage == .rootMutationFence else { return }
-                await stageGate.enterAndWait()
+                await stageGate.enterAndWaitIgnoringCancellationUntilRelease()
             }
 
             let pruneTask = Task {

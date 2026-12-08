@@ -118,6 +118,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                 return resolved
             }
             try Task.checkCancellation()
+            try effectiveDeadline.check()
             finish(.completed)
             return resolution
         } catch is MCPDomainAdmissionDeadline.Expired {
