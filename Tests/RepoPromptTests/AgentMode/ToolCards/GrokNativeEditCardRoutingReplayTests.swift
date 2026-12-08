@@ -1,6 +1,7 @@
 #if DEBUG
     import Foundation
     import RepoPromptACPProviders
+    import RepoPromptAgentRuntime
     @testable import RepoPromptApp
     import XCTest
 
@@ -161,7 +162,7 @@
             let label = "\(expected.name) \(phase)"
             // This is the selector used by ToolCardRouter.resultView, paired with
             // the edit card's production presentation (not private AnyView storage).
-            XCTAssertEqual(normalizedToolCardName(row.toolName), "edit", "\(label): route must select the edit card")
+            XCTAssertEqual(RepoPromptApp.normalizedToolCardName(row.toolName), "edit", "\(label): route must select the edit card")
             XCTAssertEqual(row.toolIsError, expected.failed, "\(label): preserve terminal failure")
             let presentation = CursorNativeEditResultPresentation.build(for: row)
             XCTAssertEqual(presentation.status, expected.failed ? .failure : .success, label)

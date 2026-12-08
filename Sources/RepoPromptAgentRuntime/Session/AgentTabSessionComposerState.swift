@@ -1,41 +1,40 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Owned composer draft, workflow, and pending-attachment state for an `AgentTabSession`.
 /// Kept explicitly separate from authoritative run/persistence/oversight state, and intentionally
 /// NOT `@Published` as a whole so `draftText` keystrokes do not emit `session.objectWillChange`.
 @MainActor
-struct AgentTabSessionComposerState {
-    var draftText: String = "" {
+package struct AgentTabSessionComposerState {
+    package var draftText: String = "" {
         didSet {
             guard draftText != oldValue else { return }
             draftMutationGeneration &+= 1
         }
     }
 
-    private(set) var draftMutationGeneration: UInt64 = 0
+    package private(set) var draftMutationGeneration: UInt64 = 0
 
     /// Selected workflow template for next message.
-    var selectedWorkflow: AgentWorkflowDefinition?
-    var userWorkflowSelectionMutationGeneration: UInt64 = 0
+    package var selectedWorkflow: AgentWorkflowDefinition?
+    package var userWorkflowSelectionMutationGeneration: UInt64 = 0
 
     /// Pending image and tagged-file attachments for the next user turn.
-    var pendingFileAttachments: [AgentFileAttachment] = []
-    var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
-    var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
-    var attachmentTurnState: AgentAttachmentTurnState = .idle
+    package var pendingFileAttachments: [AgentFileAttachment] = []
+    package var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
+    package var attachmentsPendingProviderConsumptionCleanup: [AgentFileAttachment] = []
+    package var attachmentTurnState: AgentAttachmentTurnState = .idle
     /// `AgentSessions/attachments` of the workspace this turn was sent from, captured when its
     /// images are reserved so a mid-turn workspace switch cannot retain them elsewhere.
-    var attachmentRetentionPlacement: AgentSessionAttachmentPlacement?
+    package var attachmentRetentionPlacement: AgentSessionAttachmentPlacement?
 
     /// Ephemeral location intent for a new manual thread. Consumed on first send and never persisted.
-    var pendingInitialStartLocation: AgentInitialStartLocation = .local
-    var composerSubmissionToken = UUID()
+    package var pendingInitialStartLocation: AgentInitialStartLocation = .local
+    package var composerSubmissionToken = UUID()
 }
 
 @MainActor
-extension AgentTabSession {
+package extension AgentTabSession {
     /// Draft text for input field.
     var draftText: String {
         get { composerState.draftText }

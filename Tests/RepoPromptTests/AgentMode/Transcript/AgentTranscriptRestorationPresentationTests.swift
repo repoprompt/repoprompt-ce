@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest

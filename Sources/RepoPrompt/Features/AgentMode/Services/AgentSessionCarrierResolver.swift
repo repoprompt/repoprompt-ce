@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// One synchronous view of presented identities and every physical claim touching them. This is

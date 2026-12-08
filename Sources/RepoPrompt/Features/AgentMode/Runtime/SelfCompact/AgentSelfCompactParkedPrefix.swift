@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Ordinary sends may carry a parked continuation. Reading the frame does not consume it;
 /// only the provider-acceptance helpers below do.

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Borrowed storage inputs; composition may use canonical async point reads for persistence.
 /// Synchronous reads remain the legacy/attachment adapter, not a cached replacement catalog.
@@ -98,7 +99,7 @@ struct AgentSessionStorageInputs {
         }, requiresCurrentLocationBeforeIO: true)
     }
 
-    static func retainedAttachmentsRoot(workspace: WorkspaceModel?, isSuppressed: Bool) -> URL? {
+    static func retainedAttachmentsRoot(workspace: (any AgentSessionWorkspaceTarget)?, isSuppressed: Bool) -> URL? {
         guard !isSuppressed, let workspace else { return nil }
         let folder = WorkspaceSessionSidecarMigration
             .workspaceDirectory(for: workspace, root: AgentSessionDataService.defaultWorkspaceRootURL())

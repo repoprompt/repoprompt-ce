@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import XCTest
@@ -14,7 +14,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let service = AgentSessionDataService()
         var phases: [AgentSessionRequiredSavePhase] = []
         let result = try await f.commit(prepared, phases: { phases.append($0) }) { payload, workspace, count in
-            try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+            try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
         }
         guard case let .committed(receipt) = result else { return XCTFail("Configured payload must earn acknowledgment") }
         let saved = try await service.loadAgentSession(from: XCTUnwrap(receipt.payload.fileURL))
@@ -44,7 +44,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         let prepared = try AgentSessionSaveRuntime.prepare(payload: f.payload, session: f.session, creation: .configured(f.creation))
         let service = AgentSessionDataService()
         let result = try await f.commit(prepared) { payload, workspace, count in
-            try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+            try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
         }
         guard case let .committed(receipt) = result else { return XCTFail("Expected durable acknowledgement") }
         let command = try f.writer.admitCommand().get()
@@ -70,7 +70,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
             let service = AgentSessionDataService()
             let work = Task { @MainActor in
                 try await f.commit(prepared, name: { currentName }) { payload, workspace, count in
-                    savedURL = try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+                    savedURL = try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
                     await withCheckedContinuation { release = $0
                         entered.fulfill()
                     }
@@ -106,7 +106,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
         var phases: [AgentSessionRequiredSavePhase] = []
         do {
             _ = try await f.commit(prepared, phases: { phases.append($0) }) { payload, workspace, count in
-                savedURL = try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+                savedURL = try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
                 throw CancellationError()
             }
             XCTFail("Cancellation must propagate")
@@ -119,7 +119,7 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     }
 
     func testSaveQueueCoalescesAndDrainsIndependentlyOfPresentation() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let queue = scope.saveQueue
         let id = UUID()
@@ -155,17 +155,17 @@ final class AgentSessionSaveRuntimeTests: XCTestCase {
     @MainActor
     private struct Fixture {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("M9SaveRuntime-\(UUID())")
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope: AgentSessionRuntimeStore.Scope
-        let workspace: WorkspaceModel
-        let session = AgentTabSession(tabID: UUID())
+        let workspace: AgentSessionWorkspaceDescriptor
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let creation: AgentSessionCreationHandle
         let writer: AgentSessionRuntimeStore.Writer
         let payload: AgentSession
         let token: AgentSessionSaveCommitToken
 
         init() throws {
-            workspace = WorkspaceModel(name: "Runtime save", repoPaths: [], customStoragePath: root)
+            workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Runtime save", customStoragePath: root)
             scope = store.makeScope()
             let claim = AgentSessionCreationClaim(workspaceID: workspace.id)
             session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: claim.sessionID, workspaceID: workspace.id))

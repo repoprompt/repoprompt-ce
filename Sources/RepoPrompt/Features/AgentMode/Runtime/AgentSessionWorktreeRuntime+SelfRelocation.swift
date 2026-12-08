@@ -2,39 +2,6 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 
-/// One execution-worktree change a session requested for itself, owned by the exact run attempt
-/// whose `manage_worktree` call asked for it.
-///
-/// A session's own `manage_worktree` mutation always arrives while that session's turn is active,
-/// and that turn's native provider process cannot move to another cwd. Rerouting MCP tools beneath
-/// it would split provider execution and tool authority across two checkouts, so the request is
-/// recorded here instead. At the origin turn's completed terminal boundary the ordinary idle
-/// `transitionWorktreeBindings(.externalManagement)` path applies it (provider retirement, staged
-/// handoff, root ownership, durable save), and the session then starts one automatic continuation
-/// turn in the new location. Nobody has to stop, rebind, or resume the session by hand.
-///
-/// Runtime-only: a relaunch drops it, exactly as it drops the origin turn it belongs to.
-struct AgentSelfWorktreeRelocation: Equatable {
-    enum Phase: Equatable {
-        /// Recorded during the origin turn; nothing about execution has changed yet.
-        case scheduled
-        /// The origin turn completed; the idle transition and continuation are in progress.
-        case applying
-    }
-
-    let id: UUID
-    let writer: AgentSessionRuntimeStore.WriterIdentity
-    let originRunID: UUID
-    let originRunAttemptID: UUID
-    let previousBindings: [AgentSessionWorktreeBinding]
-    let desiredBindings: [AgentSessionWorktreeBinding]
-    /// Captured when the request is recorded. Only an explicit Stop (or a rebind) withdraws it
-    /// (`permitsQueuedDelivery`); the switch's own provider retirement is an internal lifecycle
-    /// cancellation and must not withdraw the continuation.
-    let stopFence: AgentRunStartStopFence
-    var phase: Phase = .scheduled
-}
-
 /// The originating writer owns relocation through terminal drain, binding publication and launch.
 extension AgentSessionWorktreeRuntime {
     static let selfWorktreeRelocationIdleBudget: Duration = .seconds(30)

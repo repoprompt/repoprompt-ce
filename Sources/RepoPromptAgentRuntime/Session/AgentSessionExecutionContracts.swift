@@ -64,10 +64,20 @@ package final class AgentProviderInputAdmission: Equatable {
     }
 }
 
+/// The deletion owner's current disposition for a live session identity.
+package enum AgentSessionDeletionStatus: Equatable {
+    case live
+    case deleting
+    case deleted
+}
+
 /// Narrow runtime contract for an in-flight composer submit cancellation held on a session.
 @MainActor
 package protocol AgentComposerStartCancelling: AnyObject {
+    var attemptID: UUID { get }
     var isWithdrawn: Bool { get }
     var isFinalized: Bool { get }
     var allowsActiveRunStopClassification: Bool { get }
+    func runAttemptBegan(on session: AgentTabSession)
+    func canWithdraw(on session: AgentTabSession) -> Bool
 }

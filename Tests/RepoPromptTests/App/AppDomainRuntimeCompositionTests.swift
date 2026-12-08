@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -2786,8 +2787,10 @@ extension DebugStateBootstrapTests {
         _ = try DebugStateBootstrap.seed(locations: f.debug, cleanSlate: false, releasePreferences: [:])
         let copied = try f.object(f.debug.workspaceRoot.appendingPathComponent(folder + "/" + file))
         try FileManager.default.removeItem(at: source)
-        let copiedItems = try JSONDecoder().decode([AgentChatItem].self, from: JSONSerialization.data(withJSONObject: XCTUnwrap(copied["items"])))
-        let copiedTranscript = try JSONDecoder().decode(AgentTranscript.self, from: JSONSerialization.data(withJSONObject: XCTUnwrap(copied["transcript"])))
+        let copiedItemsData = try JSONSerialization.data(withJSONObject: XCTUnwrap(copied["items"]))
+        let copiedItems = try JSONDecoder().decode([RepoPromptAgentRuntime.AgentChatItem].self, from: copiedItemsData)
+        let copiedTranscriptData = try JSONSerialization.data(withJSONObject: XCTUnwrap(copied["transcript"]))
+        let copiedTranscript = try JSONDecoder().decode(RepoPromptAgentRuntime.AgentTranscript.self, from: copiedTranscriptData)
         let expected = f.debug.workspaceRoot.appendingPathComponent(folder + "/agent_attachments/" + imported.fileURL.lastPathComponent)
         for attachment in try [copiedItems[0].attachments[0], XCTUnwrap(copiedTranscript.turns[0].request).attachments[0], copiedTranscript.turns[0].responseSpans[0].activities[0].attachments[0]] {
             XCTAssertEqual(attachment.source, .localFile(path: expected.path))

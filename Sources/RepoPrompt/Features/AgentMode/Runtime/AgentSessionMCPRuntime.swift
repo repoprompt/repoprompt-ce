@@ -8,50 +8,6 @@ import RepoPromptMCPServer
 import RepoPromptShared
 import RepoPromptWorkspaceCore
 
-struct AgentRunEpochTransitionIntent: Equatable {
-    let token: UUID
-    let kind: AgentRunEpochTransitionKind
-    let expectedCurrentEpoch: AgentRunTurnEpoch?
-}
-
-struct AgentMCPControlContext: Equatable {
-    let sessionID: UUID
-    let activationID: UUID
-    let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
-    let registration: AgentRunSessionStore.Registration
-    var currentEpoch: AgentRunTurnEpoch?
-    var preparedEpoch: AgentRunTurnEpoch?
-    var pendingEpochTransition: AgentRunEpochTransitionIntent?
-    let originatingConnectionID: UUID?
-    let interactionTransport: AgentRunInteractionTransport
-    let suppressUserNotifications: Bool
-    let forceAutoEditEnabled: Bool
-    let autoEditEnabledBeforeOverride: Bool
-    /// The task label kind for this MCP-controlled run (e.g. explore, engineer).
-    /// Used to customize tool advertisement and system prompts for role-specific behavior.
-    let taskLabelKind: AgentModelCatalog.TaskLabelKind?
-    let autoEditOverride: ApplyEditsApprovalStore.AutoEditOverride?
-
-    func replacingRegistration(_ registration: AgentRunSessionStore.Registration) -> Self {
-        Self(
-            sessionID: sessionID,
-            activationID: activationID,
-            writerIdentity: writerIdentity,
-            registration: registration,
-            currentEpoch: currentEpoch,
-            preparedEpoch: preparedEpoch,
-            pendingEpochTransition: pendingEpochTransition,
-            originatingConnectionID: originatingConnectionID,
-            interactionTransport: interactionTransport,
-            suppressUserNotifications: suppressUserNotifications,
-            forceAutoEditEnabled: forceAutoEditEnabled,
-            autoEditEnabledBeforeOverride: autoEditEnabledBeforeOverride,
-            taskLabelKind: taskLabelKind,
-            autoEditOverride: autoEditOverride
-        )
-    }
-}
-
 /// Runtime-owned remote projections and publication. DomainAgentRunSessionStore and the
 /// terminal commit barrier remain the only lifecycle/terminal authorities. Presentation
 /// attachment is not required to build snapshots, wake waiters or publish a committed turn.

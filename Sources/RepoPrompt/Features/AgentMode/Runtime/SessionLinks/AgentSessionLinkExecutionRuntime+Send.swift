@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
@@ -871,18 +872,7 @@ extension AgentSessionLinkExecutionRuntime {
         ))
     }
 
-    @MainActor
-    final class LinkStartedAttempt {
-        let reference: DomainAgentSessionLinkReference
-        let writer: AgentSessionRuntimeStore.WriterIdentity
-        var ownership: AgentRunOwnership?
-        var isRevoked = false
-
-        init(reference: DomainAgentSessionLinkReference, writer: AgentSessionRuntimeStore.WriterIdentity) {
-            self.reference = reference
-            self.writer = writer
-        }
-    }
+    typealias LinkStartedAttempt = AgentSessionLinkStartedAttempt
 
     /// The authority has already withdrawn this link generation. Cancel only a turn that it
     /// started, not a local run it observed or steered. The cleanup effect outlives the caller.

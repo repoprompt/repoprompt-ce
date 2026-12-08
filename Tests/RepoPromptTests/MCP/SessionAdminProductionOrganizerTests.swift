@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage

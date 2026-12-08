@@ -4,6 +4,7 @@ import Foundation
 import MCP
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime

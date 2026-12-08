@@ -1,27 +1,6 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
-
-/// Storage selected for a turn, not the window's workspace when the provider finishes.
-struct AgentSessionAttachmentLocation: Equatable {
-    let workspaceDirectory: URL
-    let retainedRoot: URL?
-
-    init(workspaceDirectory: URL, retainedRoot: URL?) {
-        // URL's inferred directory flag can change when the first retention creates a folder.
-        // These are directory capabilities even before they exist; freeze that representation
-        // rather than treating creation of the same path as a storage-location change.
-        self.workspaceDirectory = URL(fileURLWithPath: workspaceDirectory.standardizedFileURL.path, isDirectory: true)
-        self.retainedRoot = retainedRoot.map { URL(fileURLWithPath: $0.standardizedFileURL.path, isDirectory: true) }
-    }
-}
-
-struct AgentSessionAttachmentPlacement {
-    let location: AgentSessionAttachmentLocation
-    let binding: AgentPersistentSessionBindingIdentity?
-    /// The storage owner selected at reservation, not a replacement configuration at completion.
-    let validateLocation: @MainActor (AgentTabSession) async -> Bool
-    let requiresCurrentLocationBeforeIO: Bool
-}
 
 /// Owns provider consumption, retention and canonical-path repair independently of presentation.
 /// File admission/deletion remains with AgentSessionDataService; this owner joins those operations

@@ -258,7 +258,7 @@ extension AgentModeViewModel {
         }
 
         func test_installLiveSession(_ session: TabSession) {
-            sessions[session.tabID] = session
+            installRuntimeSession(session)
         }
 
         func test_installPersistentSessionBinding(
@@ -314,7 +314,7 @@ extension AgentModeViewModel {
         /// Removes one live tab session through the same `sessions` mutation every real teardown path
         /// uses, so its `didSet` lifecycle hooks fire exactly as they do in production.
         func test_removeSession(tabID: UUID) {
-            sessions.removeValue(forKey: tabID)
+            removeRuntimeSession(tabID: tabID)
         }
 
         func test_bindingResolution(sessionID: UUID) -> PersistentBindingResolution {

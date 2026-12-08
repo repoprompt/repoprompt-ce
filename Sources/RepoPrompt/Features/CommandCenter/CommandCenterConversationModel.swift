@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 
 /// A secondary presentation, never a session runtime or persistence owner. Selection and drafts

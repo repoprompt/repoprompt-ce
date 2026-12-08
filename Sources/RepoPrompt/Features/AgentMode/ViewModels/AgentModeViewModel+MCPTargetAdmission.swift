@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime
@@ -791,7 +792,7 @@ extension AgentModeViewModel {
                 creation.session.saveDebounceTask?.cancel()
                 creation.session.saveDebounceTask = nil
                 creation.session.cancelEphemeralRuntimeState()
-                sessions.removeValue(forKey: creation.session.tabID)
+                removeRuntimeSession(tabID: creation.session.tabID)
                 transcriptRestoration.removeTab(creation.session.tabID)
                 removePendingUIRefresh(for: creation.session.tabID)
             }
@@ -1537,7 +1538,7 @@ extension AgentModeViewModel {
             reason: "provisional_admission_recovery"
         )
         guard stillOwnsRuntime() else { return }
-        sessions.removeValue(forKey: target.tabID)
+        removeRuntimeSession(tabID: target.tabID)
         guard runtimeSessionStore === originatingScope, sessions[target.tabID] == nil else { return }
         if pendingTabIDForLoad == target.tabID {
             pendingTabIDForLoad = nil
@@ -1667,7 +1668,7 @@ extension AgentModeViewModel {
                 }
             }
         }
-        sessions.removeValue(forKey: target.tabID)
+        removeRuntimeSession(tabID: target.tabID)
         tabsWithActiveAgentRun.remove(target.tabID)
         mcpControlledTabIDs.remove(target.tabID)
         await AgentSessionDeletionOrigin.currentTaskLocal.withValue(.automaticDiscard) {

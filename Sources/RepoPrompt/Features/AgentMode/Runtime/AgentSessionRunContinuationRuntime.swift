@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
 /// Owns follow-up producers and recovery, not a second run lifecycle. Each admitted producer

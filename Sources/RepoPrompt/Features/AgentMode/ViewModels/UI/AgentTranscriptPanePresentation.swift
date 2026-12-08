@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// What the Agent transcript pane should present for its current target.
 enum AgentTranscriptPanePresentation: Equatable {

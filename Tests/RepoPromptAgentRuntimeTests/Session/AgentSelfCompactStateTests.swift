@@ -1,5 +1,5 @@
 import CryptoKit
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import XCTest
 
 final class AgentSelfCompactStateTests: XCTestCase {
@@ -36,7 +36,7 @@ final class AgentSelfCompactStateTests: XCTestCase {
     @MainActor
     func testRuntimeTeardownSettlesOrParksEveryWorkerOwnedHold() {
         for phase in [AgentSelfCompactAttempt.Phase.scheduled, .compactDispatchPending] {
-            let session = AgentTabSession(tabID: UUID())
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             session.selfCompactState = Self.holding(phase)
             session.cancelEphemeralRuntimeState()
             XCTAssertNil(session.selfCompactState.active, phase.rawValue)
@@ -49,7 +49,7 @@ final class AgentSelfCompactStateTests: XCTestCase {
         let unproven: [AgentSelfCompactAttempt.Phase] = [.dispatchingCompact, .awaitingCompactTurn, .acpSettling]
         let proven: [AgentSelfCompactAttempt.Phase] = [.awaitingNoteBoundary, .noteDispatchPending, .dispatchingNote]
         for (phase, verified) in unproven.map({ ($0, false) }) + proven.map({ ($0, true) }) {
-            let session = AgentTabSession(tabID: UUID())
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             session.selfCompactState = Self.holding(phase, verified: verified)
             session.selfCompactACPCommandItemIDs = [UUID()]
             session.isDirty = false
@@ -69,7 +69,7 @@ final class AgentSelfCompactStateTests: XCTestCase {
         // A started send is owned by its provider seam, which always settles it; a parked note is
         // already free of every hold except Auto-wake, which the next ordinary send clears.
         for untouched in [Self.holding(.dispatchingNote, verified: true, noteStarted: true), Self.holding(.parked)] {
-            let session = AgentTabSession(tabID: UUID())
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             session.selfCompactState = untouched
             session.cancelEphemeralRuntimeState()
             XCTAssertEqual(session.selfCompactState, untouched)

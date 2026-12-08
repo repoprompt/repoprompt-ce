@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptInstrumentation
 
 enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {

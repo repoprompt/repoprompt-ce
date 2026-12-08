@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptClaudeProvider
@@ -637,7 +638,8 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
             XCTAssertEqual(sidebar.snapshot.displayUsageLabel, "Estimated")
             let fence = AgentTokenUsagePersist(promptTokens: 0, completionTokens: 0, contextCompacted: true)
             let unmeasured = AgentTokenUsagePersist(promptTokens: 42, completionTokens: 5)
-            let rows = try JSONDecoder().decode([AgentTokenUsagePersist].self, from: JSONEncoder().encode([old, fence, unmeasured]))
+            let rowsData = try JSONEncoder().encode([old, fence, unmeasured])
+            let rows = try JSONDecoder().decode([RepoPromptAgentRuntime.AgentTokenUsagePersist].self, from: rowsData)
             XCTAssertEqual(rows, [old, fence, unmeasured])
             XCTAssertEqual(rows.map(\.providerTotalTokens).reduce(0, +), 150_057, "A compaction fence is not billable usage")
             let pending = AgentSessionUsageRuntime.contextUsageFromClaudeProviderTokens(rows, modelContextWindow: nil)

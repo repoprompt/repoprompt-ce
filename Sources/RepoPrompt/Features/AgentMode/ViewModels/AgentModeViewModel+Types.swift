@@ -315,8 +315,8 @@ extension AgentModeViewModel {
     /// provider binding layer's top-level permission profile model.
     typealias AgentPermissionProfile = AgentProviderPermissionProfile
 
-    typealias AgentRunEpochTransitionIntent = RepoPromptApp.AgentRunEpochTransitionIntent
-    typealias AgentMCPControlContext = RepoPromptApp.AgentMCPControlContext
+    typealias AgentRunEpochTransitionIntent = RepoPromptAgentRuntime.AgentRunEpochTransitionIntent
+    typealias AgentMCPControlContext = RepoPromptAgentRuntime.AgentMCPControlContext
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.
     enum MCPActiveInstructionDeliverySignalTiming: Equatable {

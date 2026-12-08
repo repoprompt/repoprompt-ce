@@ -1,20 +1,13 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentSessionLinkExecutionRuntime {
     static let periodicWakeMessage = "[Periodic wake-up. Perform only checks or follow-ups previously requested by the user. If none are due, take no action and return to idle.]"
 
     static func agentSessionLinkPeriodicWakeSessionIsIdle(_ session: TabSession) -> Bool {
-        AgentSessionLinkDeliveryReadiness.evaluate(snapshot: agentSessionLinkDeliveryReadinessSnapshot(
-            session: session, endpointMatchesGrant: true, isClosing: false
-        )).isReady
-            && session.runState != .waitingForUser
-            && session.instructionContinuation == nil
-            && !session.hasActiveCodexHookGateOperation
-            && session.codexFallbackQueue.isEmpty
-            && session.codexFallbackDispatchInFlight == nil
-            && session.codexFallbackHookGateOwnerBlocker == nil
+        AgentSessionLinkDeliveryReadiness.periodicWakeSessionIsIdle(session)
     }
 
     func agentSessionLinkPeriodicWakeIsEligible(

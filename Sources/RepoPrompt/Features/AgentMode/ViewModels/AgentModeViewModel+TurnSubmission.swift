@@ -675,7 +675,7 @@ extension AgentModeViewModel {
         if promptManager?.currentComposeTabs.contains(where: { $0.id == tabID }) == true {
             await promptManager?.closeComposeTab(tabID, deletionOrigin: .automaticDiscard, isMutationContextCurrent: ownsDiscard)
         } else {
-            sessions.removeValue(forKey: tabID)
+            removeRuntimeSession(tabID: tabID)
             sessionIndexStore.removeSortDate(forTabID: tabID)
             removePendingUIRefresh(for: tabID)
         }
@@ -943,7 +943,8 @@ extension AgentModeViewModel {
 
     #if DEBUG
         func test_replaceSessionForDeferredHydration(tabID: UUID, with replacement: TabSession) {
-            sessions[tabID] = replacement
+            precondition(replacement.tabID == tabID)
+            installRuntimeSession(replacement)
         }
     #endif
 

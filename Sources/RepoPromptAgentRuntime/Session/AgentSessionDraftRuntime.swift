@@ -1,19 +1,19 @@
 import Foundation
-import RepoPromptAgentRuntime
+import RepoPromptDomainRuntime
 
 /// User work belongs to the runtime, not the lifetime of its composer. The existing
 /// fragment ledger remains the one acknowledgement authority; presentation only observes.
 @MainActor
-final class AgentSessionDraftRuntime {
+package final class AgentSessionDraftRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    var pendingTabDrafts: [UUID: String] = [:]
-    var ledger = AgentComposerDraftRestorationLedger()
+    package var pendingTabDrafts: [UUID: String] = [:]
+    package var ledger = AgentComposerDraftRestorationLedger()
 
-    init(scope: AgentSessionRuntimeStore.Scope) {
+    package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
     }
 
-    func makeRunHooks() -> AgentModeRunService.QueuedWorkRecoveryHooks {
+    package func makeRunHooks() -> AgentQueuedWorkRecoveryHooks {
         .init(
             restoreDraftText: { [self] session, text, message, strategy in
                 guard let scope, !scope.hasReleasedWriterClaims else { return }
@@ -36,7 +36,7 @@ final class AgentSessionDraftRuntime {
     /// Recovery belongs to the original runtime, even with no attached composer. A recycled tab
     /// object must never receive the rejected input's draft, attachments, or workflow.
     @discardableResult
-    func restoreRejectedSubmission(
+    package func restoreRejectedSubmission(
         session: AgentTabSession, draftText: String,
         attachments: [AgentFileAttachment], taggedFiles: [AgentTaggedFileAttachment],
         workflow: AgentWorkflowDefinition?, workflowMutationGeneration: UInt64?, message: String
@@ -89,11 +89,11 @@ final class AgentSessionDraftRuntime {
             && session.userWorkflowSelectionMutationGeneration == originalWorkflowGeneration
     }
 
-    func text(for tabID: UUID) -> String {
+    package func text(for tabID: UUID) -> String {
         scope?.sessions[tabID]?.draftText ?? pendingTabDrafts[tabID] ?? ""
     }
 
-    func write(tabID: UUID, text: String) {
+    package func write(tabID: UUID, text: String) {
         if let scope, let session = scope.sessions[tabID] {
             let previous = session.draftText
             if previous != text { session.draftText = text }
@@ -106,16 +106,16 @@ final class AgentSessionDraftRuntime {
     }
 
     @discardableResult
-    func restore(
+    package func restore(
         tabID: UUID,
         text: String,
         message: String,
-        strategy: AgentModeRunService.DraftRestorationStrategy,
+        strategy: AgentDraftRestorationStrategy,
         operation: AgentComposerDraftRestorationOperation? = nil
     ) -> AgentComposerDraftRestorationEvent {
         let receivingSession = scope?.sessions[tabID]
         let restoredText: String
-        let restoredStrategy: AgentModeRunService.DraftRestorationStrategy
+        let restoredStrategy: AgentDraftRestorationStrategy
         let baseOperation: AgentComposerDraftRestorationOperation?
         if case .prependAlways = strategy, operation == nil {
             let existingDraft = self.text(for: tabID)
@@ -151,7 +151,7 @@ final class AgentSessionDraftRuntime {
         return event
     }
 
-    func store(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64 = 0) {
+    package func store(tabID: UUID, text: String, acknowledgingThrough sequence: UInt64 = 0) {
         ledger.acknowledge(tabID: tabID, through: sequence)
         let pending = ledger.tabs[tabID]?.pendingFragments ?? []
         let storedText = pending.reduce(text) { result, fragment in
@@ -161,7 +161,7 @@ final class AgentSessionDraftRuntime {
         write(tabID: tabID, text: storedText)
     }
 
-    func loadSnapshot(tabID: UUID) -> AgentComposerDraftSnapshot {
+    package func loadSnapshot(tabID: UUID) -> AgentComposerDraftSnapshot {
         let snapshot = AgentComposerDraftSnapshot(
             text: text(for: tabID), restorationSequence: ledger.tabs[tabID]?.storedDraftSequence ?? 0
         )
@@ -171,7 +171,7 @@ final class AgentSessionDraftRuntime {
 
     /// A recycled tab ID cannot redirect the originating runner's refusal into a successor.
     @discardableResult
-    func restoreRouteRefusedUnsentTurn(session: AgentTabSession, userItemID: UUID, message: String) -> Bool {
+    package func restoreRouteRefusedUnsentTurn(session: AgentTabSession, userItemID: UUID, message: String) -> Bool {
         guard let scope, scope.sessions[session.tabID] === session,
               let index = session.items.firstIndex(where: { $0.id == userItemID })
         else { return false }
@@ -193,11 +193,27 @@ final class AgentSessionDraftRuntime {
     }
 }
 
-struct AgentComposerDraftRestorationEvent: Equatable, Identifiable {
-    let id: UUID
-    let tabID: UUID
-    let text: String
-    let message: String
-    let strategy: AgentModeRunService.DraftRestorationStrategy
-    let operation: AgentComposerDraftRestorationOperation?
+package struct AgentComposerDraftRestorationEvent: Equatable, Identifiable {
+    package let id: UUID
+    package let tabID: UUID
+    package let text: String
+    package let message: String
+    package let strategy: AgentDraftRestorationStrategy
+    package let operation: AgentComposerDraftRestorationOperation?
+
+    package init(
+        id: UUID,
+        tabID: UUID,
+        text: String,
+        message: String,
+        strategy: AgentDraftRestorationStrategy,
+        operation: AgentComposerDraftRestorationOperation? = nil
+    ) {
+        self.id = id
+        self.tabID = tabID
+        self.text = text
+        self.message = message
+        self.strategy = strategy
+        self.operation = operation
+    }
 }

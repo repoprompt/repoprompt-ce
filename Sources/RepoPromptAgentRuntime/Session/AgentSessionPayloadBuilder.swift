@@ -1,14 +1,24 @@
 import CryptoKit
 import Foundation
-import MCP
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 
 /// Frozen payload construction and configured-creation stamps. Provider coordinators and
 /// presentation objects do not participate in serializing a session's owned state.
 @MainActor
-enum AgentSessionPayloadBuilder {
-    static func makePayload(
+package enum AgentSessionPayloadBuilder {
+    package enum ConfigurationEncodingError: LocalizedError {
+        case invalidJSONObject
+
+        package var errorDescription: String? {
+            switch self {
+            case .invalidJSONObject:
+                "The prepared session could not be encoded as a configuration object."
+            }
+        }
+    }
+
+    package static func makePayload(
         session: AgentTabSession, sessionID: UUID, workspaceID: UUID,
         name: String, snapshot: AgentPersistableTranscriptSnapshot
     ) -> AgentSession {
@@ -81,11 +91,11 @@ enum AgentSessionPayloadBuilder {
     /// Freeze the actual initial payload. Write bookkeeping is excluded; unordered UUID targets
     /// are normalized. The receipt pins this payload; post-write checks separately cover runtime
     /// configuration and the existing transcript/persistence source revisions.
-    static func creationConfigurationStamp(for payload: AgentSession) throws -> Data {
+    package static func creationConfigurationStamp(for payload: AgentSession) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard var object = try JSONSerialization.jsonObject(with: encoder.encode(payload)) as? [String: Any] else {
-            throw MCPError.internalError("The prepared session could not be encoded as a configuration object.")
+            throw ConfigurationEncodingError.invalidJSONObject
         }
         object.removeValue(forKey: "savedAt")
         object.removeValue(forKey: "fileURL")
@@ -98,7 +108,7 @@ enum AgentSessionPayloadBuilder {
 
     /// Source revision fences protect the transcript. Explicitly reread persisted configuration
     /// after the writer awaits, since ordinary UI property setters do not all advance that revision.
-    static func refreshCreationConfiguration(from session: AgentTabSession, name: String, payload: inout AgentSession) {
+    package static func refreshCreationConfiguration(from session: AgentTabSession, name: String, payload: inout AgentSession) {
         payload.name = name
         payload.agentKind = session.selectedAgent.rawValue
         payload.agentModel = session.selectedModelRaw
@@ -139,7 +149,7 @@ enum AgentSessionPayloadBuilder {
         applyCodexPersistence(from: session, to: &payload)
     }
 
-    static func applyCodexPersistence(
+    package static func applyCodexPersistence(
         from session: AgentTabSession,
         to agentSession: inout AgentSession
     ) {
@@ -163,9 +173,21 @@ enum AgentSessionPayloadBuilder {
     }
 }
 
-struct AgentPersistableTranscriptSnapshot {
-    let transcript: AgentTranscript
-    let projectionCounts: AgentTranscriptProjectionCounts
-    let canonicalVisibleRowCount: Int
-    let lastUserMessageAt: Date?
+package struct AgentPersistableTranscriptSnapshot {
+    package let transcript: AgentTranscript
+    package let projectionCounts: AgentTranscriptProjectionCounts
+    package let canonicalVisibleRowCount: Int
+    package let lastUserMessageAt: Date?
+
+    package init(
+        transcript: AgentTranscript,
+        projectionCounts: AgentTranscriptProjectionCounts,
+        canonicalVisibleRowCount: Int,
+        lastUserMessageAt: Date?
+    ) {
+        self.transcript = transcript
+        self.projectionCounts = projectionCounts
+        self.canonicalVisibleRowCount = canonicalVisibleRowCount
+        self.lastUserMessageAt = lastUserMessageAt
+    }
 }

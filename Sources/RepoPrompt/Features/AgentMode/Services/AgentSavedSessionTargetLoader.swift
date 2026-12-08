@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 
 /// Exact saved-carrier lookup, independent of window/prompt/workspace view models.

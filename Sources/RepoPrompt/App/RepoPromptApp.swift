@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Logging
+import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptFileSystem
 import RepoPromptProcess

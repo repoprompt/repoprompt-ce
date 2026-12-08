@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// App-side adapter for the domain-owned `DomainAgentSessionOperationAuthorizer`.

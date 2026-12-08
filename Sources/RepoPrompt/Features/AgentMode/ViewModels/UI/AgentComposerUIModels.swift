@@ -65,51 +65,6 @@ struct AgentRunCancelTarget: Equatable {
     var expectedPendingComposerSession: ObjectIdentifier?
 }
 
-struct AgentComposerSubmitTarget: Equatable {
-    enum Route: String, Equatable {
-        case existingAgentSession
-        case createAgentSessionFromSourceTab
-    }
-
-    let tabID: UUID
-    let route: Route
-    let expectedSourceTabSessionIdentity: ObjectIdentifier
-    let expectedSourceAgentSessionID: UUID?
-    let expectedPersistentBindingIdentity: AgentPersistentSessionBindingIdentity?
-    let expectedBindingTransitionGeneration: UInt64
-    // Exact freshness guards for unlinked first-send targets. For an existing
-    // persistent session, these remain render-time diagnostics while live routing
-    // selects the current run and attempt at send time.
-    let expectedRunState: AgentSessionRunState
-    let expectedRunID: UUID?
-    let expectedRunAttemptID: UUID?
-    /// One-shot render identity claimed before submission performs any async work.
-    let expectedSubmissionToken: UUID
-    let expectedInitialStartLocation: AgentModeViewModel.InitialStartLocation?
-    /// Persistent targets capture the writer incarnation as well as the binding generation.
-    var expectedWriterIdentity: AgentSessionRuntimeStore.WriterIdentity?
-}
-
-struct AgentComposerSubmitAttempt: Equatable {
-    let id: UUID
-    let target: AgentComposerSubmitTarget
-    let inputRevision: UInt64
-    let noticeRevision: UInt64
-    let rawDraftSnapshot: String
-
-    var sourceTabID: UUID {
-        target.tabID
-    }
-
-    var sourceTabSessionIdentity: ObjectIdentifier {
-        target.expectedSourceTabSessionIdentity
-    }
-
-    var capturedSubmissionToken: UUID {
-        target.expectedSubmissionToken
-    }
-}
-
 /// A locally admitted message waiting for routing/session preparation, not yet provider-dispatched.
 /// Kept out of chatItems so it cannot change fresh-task routing eligibility or be persisted as sent.
 struct AgentComposerPendingSubmission: Equatable, Identifiable {

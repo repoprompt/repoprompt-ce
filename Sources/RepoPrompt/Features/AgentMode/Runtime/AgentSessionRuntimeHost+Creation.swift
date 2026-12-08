@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 private let firstSendLog = Logger(subsystem: "com.repoprompt.agents", category: "FirstSend")

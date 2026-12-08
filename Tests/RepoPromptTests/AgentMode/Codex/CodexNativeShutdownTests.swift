@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
 import RepoPromptSettingsCore
 @_spi(TestSupport) @testable import RepoPromptApp

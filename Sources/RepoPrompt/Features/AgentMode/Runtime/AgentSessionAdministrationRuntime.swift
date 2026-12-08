@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Commands over the canonical session writer. Composition supplies the existing destination
 /// creation owner, not a window/session selector. The runtime never manufactures a writer.

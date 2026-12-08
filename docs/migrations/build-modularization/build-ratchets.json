@@ -1,7 +1,7 @@
 {
-  "description": "Build-produced index, type-check, and first-party warning ceilings from verified builds. Track A1 records 1,210 compiler index wrong-way file edges. Lower after verified improvements.",
+  "description": "Build-produced index, type-check, and first-party warning ceilings from verified builds. Track A2b records 1,168 compiler index wrong-way file edges. Lower after verified improvements.",
   "index": {
-    "wrong_way_file_edges": 1210,
+    "wrong_way_file_edges": 1168,
     "largest_cycle_components": 50
   },
   "typecheck": {

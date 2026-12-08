@@ -516,22 +516,44 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
     var sessions: [UUID: TabSession] {
-        get { runtimeSessionStore.sessions }
-        set {
-            let previous = runtimeSessionStore.sessions
-            // Preserve @Published's will-change ordering without a second stored dictionary.
-            objectWillChange.send()
-            runtimeSessionStore.replaceSessions(newValue)
-            for tabID in previous.keys where newValue[tabID] == nil {
+        runtimeSessionStore.sessions
+    }
+
+    private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, _ mutate: () -> Void) {
+        let previous = runtimeSessionStore.sessions
+        // Preserve @Published's will-change ordering without a second stored dictionary.
+        objectWillChange.send()
+        mutate()
+        // Reset the presentation for the requested removal even while its writer drains.
+        if let shouldClearDisclosure {
+            for tabID in previous.keys where shouldClearDisclosure(tabID) {
                 ui.transcript.clearDisclosureChoices(for: tabID)
             }
-            synchronizeRunPresentationAttachments(previous: previous)
-            rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
-            syncSidebarUIState(refresh: true, reason: .sessionList)
-            // One eager revocation hook covering every live-session removal path (tab close, stash,
-            // delete, MCP control teardown) instead of five separate call sites that could drift.
-            notifyAgentSessionLinkBindingsChanged(previous: previous)
-            syncAttentionNotificationObservers()
+        }
+        synchronizeRunPresentationAttachments(previous: previous)
+        rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
+        syncSidebarUIState(refresh: true, reason: .sessionList)
+        // One eager revocation hook covering every live-session removal path (tab close, stash,
+        // delete, MCP control teardown) instead of five separate call sites that could drift.
+        notifyAgentSessionLinkBindingsChanged(previous: previous)
+        syncAttentionNotificationObservers()
+    }
+
+    func installRuntimeSession(_ session: TabSession) {
+        applyRuntimeSessionMutation {
+            runtimeSessionStore.installSession(session)
+        }
+    }
+
+    func removeRuntimeSession(tabID: UUID) {
+        applyRuntimeSessionMutation(removing: { $0 == tabID }) {
+            runtimeSessionStore.removeSession(tabID: tabID)
+        }
+    }
+
+    func clearRuntimeSessions() {
+        applyRuntimeSessionMutation(removing: { _ in true }) {
+            runtimeSessionStore.removeAllSessions()
         }
     }
 
@@ -992,11 +1014,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var activeSessionIndexRefreshPrioritizedEntries: [UUID: AgentSessionIndexEntry] = [:]
     var activeSessionIndexRefreshFullEntries: [UUID: AgentSessionIndexEntry] = [:]
     var activeSessionIndexRefreshHasPublishedFullBatch = false
-    typealias AgentSessionPersistenceFailure = RepoPromptApp.AgentSessionPersistenceFailure
+    typealias AgentSessionPersistenceFailure = RepoPromptAgentRuntime.AgentSessionPersistenceFailure
 
     typealias AgentSessionSaver = @MainActor (
         _ session: AgentSession,
-        _ workspace: WorkspaceModel,
+        _ workspace: any AgentSessionWorkspaceTarget,
         _ canonicalItemCount: Int
     ) async throws -> URL
     typealias AgentSessionsDeleter = @MainActor (_ tabID: UUID, _ workspace: WorkspaceModel) async throws -> Void
@@ -1021,7 +1043,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private(set) var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
         try await AgentSessionDataService.shared.saveAgentSession(
             session,
-            for: workspace,
+            for: AgentSessionWorkspaceDescriptor(workspace),
             preparation: .alreadyCanonicalTranscript,
             trustedCanonicalItemCount: canonicalItemCount
         )

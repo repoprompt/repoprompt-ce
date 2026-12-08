@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import SwiftUI

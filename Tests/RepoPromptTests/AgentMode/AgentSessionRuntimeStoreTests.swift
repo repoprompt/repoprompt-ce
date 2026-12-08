@@ -1,5 +1,6 @@
 import Combine
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 @testable import RepoPromptSecureStorage
@@ -1252,6 +1253,28 @@ final class AgentSessionRuntimePermissionPreferencesTests: XCTestCase {
         defer { observeRetirement.cancel() }
         changePermission(secureStore, session)
         await fulfillment(of: [retired], timeout: 5)
+    }
+
+    func testViewModelReplacementDetachesOldObjectAndCloseDrainsBeforeDetach() async throws {
+        var vm: AgentModeViewModel? = AgentModeViewModel(
+            testWindowID: -1406,
+            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Presentation attachment cannot launch providers") }
+        )
+        let first = AgentTabSession(tabID: UUID())
+        vm?.test_installLiveSession(first)
+        let hooks = try XCTUnwrap(vm?.runtimeSessionStore.presentation.makeRunHooks())
+        hooks.setAgentRunActive(first, true)
+        XCTAssertEqual(vm?.tabsWithActiveAgentRun, [first.tabID])
+        let replacement = AgentTabSession(tabID: first.tabID)
+        vm?.test_installLiveSession(replacement)
+        hooks.setAgentRunActive(replacement, true)
+        hooks.setAgentRunActive(first, false)
+        XCTAssertEqual(vm?.tabsWithActiveAgentRun, [replacement.tabID], "Late predecessor settlement cannot clear a successor's activity")
+        XCTAssertNotNil(replacement.activeAgentRunStartedAt)
+        await vm?.prepareForWindowClose()
+        vm = nil
+        hooks.setAgentRunActive(replacement, false)
+        XCTAssertNil(replacement.activeAgentRunStartedAt)
     }
 
     private func makeAntigravityController() throws -> ACPAgentSessionController {

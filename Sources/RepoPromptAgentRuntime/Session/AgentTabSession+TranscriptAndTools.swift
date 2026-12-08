@@ -1,11 +1,9 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
-import RepoPromptMCPServer
 
 @MainActor
-extension AgentTabSession {
+package extension AgentTabSession {
     typealias ToolCorrelationScanResult = AgentToolCorrelationScanResult
     typealias ToolCorrelationBoundary = AgentToolCorrelationBoundary
     typealias ToolCorrelationIndexes = AgentToolCorrelationIndexes
@@ -77,8 +75,8 @@ extension AgentTabSession {
         let revision = quietLedger.displayMaskRevision
         quietLedger.retireSourceIDs([sourceID])
         quietDisplayMaskDidChange(since: revision)
-        quietTranscriptDisplayCache = nil
-        quietTranscriptArchiveDisplayCache = nil
+        uiState.quietTranscriptDisplayCacheStorage = nil
+        uiState.quietTranscriptArchiveDisplayCacheStorage = nil
         // The normal turn cache token intentionally omits source payloads. A changed
         // formerly hidden row can leave conclusion/date/count unchanged, so evict its
         // exact turn through the existing source-anchor index as well.
@@ -347,8 +345,8 @@ extension AgentTabSession {
         transcript.turns[turnIndex].quietLocal = AgentTranscriptQuietLocalTurn(
             summary: nil, conclusionActivityID: baseline.conclusionActivityID, completedAt: baseline.completedAt
         )
-        quietTranscriptDisplayCache = nil
-        quietTranscriptArchiveDisplayCache = nil
+        uiState.quietTranscriptDisplayCacheStorage = nil
+        uiState.quietTranscriptArchiveDisplayCacheStorage = nil
         turnProjectionCaches.removeValue(forKey: turnID)
         isDirty = true
         finishIncrementalSourceItemsMutation(.metadataRange(indices.min()! ... indices.max()!))

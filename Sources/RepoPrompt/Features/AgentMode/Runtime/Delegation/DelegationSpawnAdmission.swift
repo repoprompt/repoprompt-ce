@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Spawn under scope for the existing session-creating surfaces (`agent_run start`, including an

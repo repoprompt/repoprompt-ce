@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptPersistence
 import RepoPromptSettingsCore
@@ -213,6 +214,7 @@ enum WindowStateCompositionFactory {
             }
         )
         persistence.canonicalDisplayName = { workspace, tabID in
+            guard let workspace = workspace as? WorkspaceModel else { return nil }
             let tab = workspace.composeTabs.first { $0.id == tabID }
                 ?? workspace.stashedTabs.first { $0.tab.id == tabID }?.tab
             return tab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) }

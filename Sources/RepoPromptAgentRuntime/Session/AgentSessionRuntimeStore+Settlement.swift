@@ -1,7 +1,6 @@
 import Foundation
-import RepoPromptAgentRuntime
 
-extension AgentSessionRuntimeStore.Scope {
+package extension AgentSessionRuntimeStore.Scope {
     /// Subscribe before checking settlement. Buffered invalidations cannot be lost between a
     /// producer finalizer and the next await. This is scope-local, not link candidate readiness.
     func observeSettlement() -> (UUID, AsyncStream<Void>) {
@@ -20,7 +19,7 @@ extension AgentSessionRuntimeStore.Scope {
         for observer in settlementObservers.values {
             observer.yield(())
         }
-        if let activation = executableHost?.workspaceActivation, activation.savedCarrierSessionID == nil {
+        if appHooks.shouldCheckDetachedFinalSaveFailureOnSettlement() {
             persistence.retainDetachedFinalSaveFailureIfReady()
         }
     }
@@ -29,28 +28,33 @@ extension AgentSessionRuntimeStore.Scope {
     /// with the prepared owner and must be revalidated across their awaits. This query creates
     /// no admission or save receipt; a clean payload is meaningful only after its owner's save.
     struct Settlement: Equatable {
-        enum Blocker: Hashable {
+        package enum Blocker: Hashable {
             case notInstalled, run, pendingStart, provider, effects, durability, worktree, terminalTeardown, drainCapability
         }
 
-        let blockers: Set<Blocker>
+        package let blockers: Set<Blocker>
         // Phase-0 compatibility projection retained while `releaseWriterClaimsAfterDrain()`
         // still owns legacy retirement; retire once all test fixtures use host-owned drains.
-        var legacyDrainCanRelease = false
-        var isSettled: Bool {
+        package var legacyDrainCanRelease = false
+        package var isSettled: Bool {
             blockers.isEmpty
         }
 
         /// Existing handoff preparation may join effects and flush a dirty payload. Neither is
         /// permission to hand off: the final synchronous check must require `isSettled`.
-        var isQuiescent: Bool {
+        package var isQuiescent: Bool {
             blockers.subtracting([.effects, .durability]).isEmpty
         }
 
         /// Teardown has its own existing join, not a readiness signal. A host may join it
         /// once run/attempt publication is complete, but must still require full settlement.
-        var canJoinHostDrain: Bool {
+        package var canJoinHostDrain: Bool {
             blockers.subtracting([.effects, .durability, .terminalTeardown]).isEmpty
+        }
+
+        package init(blockers: Set<Blocker>, legacyDrainCanRelease: Bool = false) {
+            self.blockers = blockers
+            self.legacyDrainCanRelease = legacyDrainCanRelease
         }
     }
 
@@ -62,10 +66,10 @@ extension AgentSessionRuntimeStore.Scope {
         {
             blockers.insert(.run)
         }
-        if session.lastTerminalCommitRevision != nil, execution?.providerSwitchTerminalIsSettled(session) != true {
+        if session.lastTerminalCommitRevision != nil, !appHooks.providerSwitchTerminalIsSettled(session) {
             blockers.insert(.terminalTeardown)
         }
-        if session.isComposerSubmissionInFlight || continuation.hasPendingStarts(for: session)
+        if session.isComposerSubmissionInFlight || appHooks.hasPendingContinuationStartsForSession(session)
             || session.mcpFollowUpRunPending || session.scheduledACPFollowUp != nil
             || !session.pendingInstructions.isEmpty || session.selfCompactAdmissionPendingID != nil
             || session.bindingTransitionInProgress || session.isPreparingInitialWorktree || session.isChangingExecutionLocation
@@ -87,20 +91,20 @@ extension AgentSessionRuntimeStore.Scope {
         if let owner = session.oracleBackgroundOwner, OracleBackgroundInvocationRegistry.shared.hasLiveOwner(owner) {
             blockers.insert(.provider)
         }
-        if executableHost?.route.contextBuilderRuns.values.contains(where: { $0.blocksSettlement(of: ObjectIdentifier(session)) }) == true { blockers.insert(.provider) }
-        if worktrees.pendingTransitions != 0 { blockers.insert(.worktree) }
         let identity = ObjectIdentifier(session)
+        if appHooks.hasBlockingContextBuilderRun(identity) { blockers.insert(.provider) }
+        if appHooks.hasPendingWorktreeTransitions() { blockers.insert(.worktree) }
         if session.activeAgentSessionID.map({ saveQueue.inFlightSessionIDs.contains($0) }) == true
-            || attachments.hasPendingRetention(for: session) || installedInteractions?.hasPendingEffects(for: session) == true
-            || linkExecution?.pendingSendEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
+            || appHooks.hasPendingAttachmentRetentionForSession(session)
+            || appHooks.hasPendingInteractionEffectsForSession(session)
+            || appHooks.hasPendingLinkEffectsForSession(identity)
             || messageDelivery.hasPending(for: identity)
-            || linkExecution?.pendingStopEffects.values.contains(where: { $0.sessionIdentity == identity }) == true
         {
             blockers.insert(.effects)
         }
-        if let retainedDrain { blockers.formUnion(retainedDrain.effectBlockers(for: session)) }
+        if let retainedDrainStorage { blockers.formUnion(retainedDrainStorage.effectBlockers(for: session)) }
         let deleted = session.activeAgentSessionID.map {
-            AgentSessionDeletionRegistry.shared.isPermanentlyDeleted(sessionID: $0)
+            store.deletionStatus($0) == .deleted
         } == true
         if session.isDirty, !deleted { blockers.insert(.durability) }
         return .init(
@@ -111,7 +115,7 @@ extension AgentSessionRuntimeStore.Scope {
     }
 }
 
-extension AgentSessionRuntimeStore.Scope {
+package extension AgentSessionRuntimeStore.Scope {
     /// The producer retains the exact session and scope while the headless delivery owner
     /// tracks its join, even when the session is no longer in the live map.
     @discardableResult

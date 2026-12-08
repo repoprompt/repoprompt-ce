@@ -58,14 +58,7 @@ struct AgentSessionLaneRetirement {
     }
 
     static func liveChildRecords(in scope: AgentSessionRuntimeStore.Scope) -> [AgentSessionLaneChildRetirementRecord] {
-        scope.sessions.values.compactMap { session in
-            guard let id = session.activeAgentSessionID else { return nil }
-            return .init(
-                sessionID: id, parentSessionID: session.parentSessionID,
-                blocksRetirement: !isQuiescent(session, in: scope),
-                source: session.hasLoadedPersistedState ? .hydratedSession : .unhydratedSession
-            )
-        }
+        scope.liveLaneChildRetirementRecords()
     }
 
     func hasBlockingPersistedDescendant(live: @MainActor () -> [AgentSessionLaneChildRetirementRecord]) async -> Bool {

@@ -1,10 +1,9 @@
 import Combine
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 @MainActor
-extension AgentTabSession {
+package extension AgentTabSession {
     var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity? {
         bindingRestoration.persistentSessionBindingIdentity
     }
@@ -140,7 +139,7 @@ extension AgentTabSession {
     }
 
     var isComposerStartPending: Bool {
-        guard let receipt = composerStartCancellation else { return false }
+        guard let receipt = composerStartCancellationStorage else { return false }
         return !receipt.isWithdrawn && !receipt.isFinalized
     }
 
@@ -333,14 +332,14 @@ extension AgentTabSession {
 }
 
 /// A captured creation owner. Construction stays with allocation consumption or an exact ready retry.
-struct AgentSessionCreationHandle: Equatable {
-    let workspaceID: UUID
-    let session: AgentTabSession
-    let bindingToken: AgentSessionRestorationBindingToken
-    let ownerID: UUID
-    let expectedConfigurationStamp: Data?
+package struct AgentSessionCreationHandle: Equatable {
+    package let workspaceID: UUID
+    package let session: AgentTabSession
+    package let bindingToken: AgentSessionRestorationBindingToken
+    package let ownerID: UUID
+    package let expectedConfigurationStamp: Data?
 
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    package nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.workspaceID == rhs.workspaceID
             && lhs.session === rhs.session
             && lhs.bindingToken == rhs.bindingToken
@@ -365,14 +364,14 @@ struct AgentSessionCreationHandle: Equatable {
 
 /// A single-use proof from the owner that actually allocates the new session and creation owner IDs.
 @MainActor
-final class AgentSessionCreationClaim {
-    let workspaceID: UUID
-    let sessionID = UUID()
-    let ownerID = UUID()
-    fileprivate(set) var creationHandle: AgentSessionCreationHandle?
+package final class AgentSessionCreationClaim {
+    package nonisolated let workspaceID: UUID
+    package nonisolated let sessionID = UUID()
+    package nonisolated let ownerID = UUID()
+    package fileprivate(set) var creationHandle: AgentSessionCreationHandle?
     private var wasConsumed = false
 
-    init(workspaceID: UUID) {
+    package init(workspaceID: UUID) {
         self.workspaceID = workspaceID
     }
 

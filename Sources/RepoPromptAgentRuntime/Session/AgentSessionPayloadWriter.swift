@@ -3,19 +3,41 @@ import RepoPromptDomainRuntime
 
 /// The exact source revision whose immutable payload is offered to storage. Presentation
 /// selection is deliberately absent; storage placement is supplied by the workspace owner.
-struct AgentSessionSaveCommitToken: Equatable {
-    let tabID: UUID
-    let sessionIdentity: ObjectIdentifier
-    let workspaceID: UUID
-    let workspaceDirectoryPath: String
-    let binding: AgentPersistentSessionBindingIdentity
-    let bindingTransitionGeneration: UInt64
-    let sourceItemsRevision: Int
-    let persistenceMutationGeneration: UInt64
-    let saveRequestGeneration: UInt64
+package struct AgentSessionSaveCommitToken: Equatable {
+    package let tabID: UUID
+    package let sessionIdentity: ObjectIdentifier
+    package let workspaceID: UUID
+    package let workspaceDirectoryPath: String
+    package let binding: AgentPersistentSessionBindingIdentity
+    package let bindingTransitionGeneration: UInt64
+    package let sourceItemsRevision: Int
+    package let persistenceMutationGeneration: UInt64
+    package let saveRequestGeneration: UInt64
+
+    package init(
+        tabID: UUID,
+        sessionIdentity: ObjectIdentifier,
+        workspaceID: UUID,
+        workspaceDirectoryPath: String,
+        binding: AgentPersistentSessionBindingIdentity,
+        bindingTransitionGeneration: UInt64,
+        sourceItemsRevision: Int,
+        persistenceMutationGeneration: UInt64,
+        saveRequestGeneration: UInt64
+    ) {
+        self.tabID = tabID
+        self.sessionIdentity = sessionIdentity
+        self.workspaceID = workspaceID
+        self.workspaceDirectoryPath = workspaceDirectoryPath
+        self.binding = binding
+        self.bindingTransitionGeneration = bindingTransitionGeneration
+        self.sourceItemsRevision = sourceItemsRevision
+        self.persistenceMutationGeneration = persistenceMutationGeneration
+        self.saveRequestGeneration = saveRequestGeneration
+    }
 
     @MainActor
-    func matches(_ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil) -> Bool {
+    package func matches(_ session: AgentTabSession, creationHandle: AgentSessionCreationHandle? = nil) -> Bool {
         ObjectIdentifier(session) == sessionIdentity
             && session.tabID == tabID
             && session.persistentSessionBindingIdentity == binding
@@ -32,7 +54,7 @@ struct AgentSessionSaveCommitToken: Equatable {
 
 /// Request-local effect evidence. A thrown saver or a stale owner after suspension is not
 /// proof of no write. Only the existing configured-save/terminal authorities acknowledge it.
-enum AgentSessionRequiredSavePhase: Equatable {
+package enum AgentSessionRequiredSavePhase: Equatable {
     case beforeWrite
     case writeMayHaveCommitted
     case writeReturned
@@ -43,18 +65,18 @@ enum AgentSessionRequiredSavePhase: Equatable {
 /// selected tab, or provider factory. Transcript preparation and configured-creation readiness
 /// stay with their existing authorities. A returned URL alone is never a durable acknowledgment.
 @MainActor
-enum AgentSessionPayloadWriter {
-    typealias Saver = @MainActor (AgentSession, WorkspaceModel, Int) async throws -> URL
+package enum AgentSessionPayloadWriter {
+    package typealias Saver = @MainActor (AgentSession, any AgentSessionWorkspaceTarget, Int) async throws -> URL
 
-    enum Outcome {
+    package enum Outcome {
         case rejectedBeforeWrite
         case supersededAfterWrite(URL)
         case written(URL)
     }
 
-    static func write(
+    package static func write(
         _ payload: AgentSession,
-        workspace: WorkspaceModel,
+        workspace: any AgentSessionWorkspaceTarget,
         canonicalItemCount: Int,
         writer: AgentSessionRuntimeStore.Writer,
         token: AgentSessionSaveCommitToken,
