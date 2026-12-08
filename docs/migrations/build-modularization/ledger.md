@@ -9075,7 +9075,9 @@ recorded 121 ACP/Codex passes. These tests invoke assembled app entry points wit
 providers. The [integration PR](https://github.com/repoprompt/repoprompt-ce/pull/1828) carries
 the final candidate's hosted run and merge status. M10 owns the app-free module move.
 
-## M10-D — Local responsiveness budgets and runtime delivery closeout (2026-12-09, refs #1809, #1407, #1401)
+## M10-D — Local responsiveness improvements and measurement receipt (2026-12-09, refs #1809, #1407, #1401)
+
+M10-D remains open. The paired S1 restore/close/reattach runs measured median peak RSS of 97.2 MiB versus 62.6 MiB at baseline (1.55×), above the 1.10× budget. The separate VM-drain measurement used a different protocol. Before closure, repeat the paired resource measurements for the integrated candidate and its baseline using the same protocol. The visible-response budget also needs a hosted view with a commit witness for the relevant input or event watermark.
 
 ### Reference environment, build configuration, and replay commands
 
@@ -9088,13 +9090,13 @@ the final candidate's hosted run and merge status. M10 owns the app-free module 
   - Pipeline scale: `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter RepoPromptTests.AgentTranscriptProjectionTimingDiagnostics/testTranscriptPipelineTimingAcrossSessionSizes --full-log`
   - Scenario 1: `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario1LargeSavedTranscript1000Turns --full-log`
   - Scenarios 2 & 3 (paired same-process run): `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter "RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario2SingleActiveStream300Turns30s|RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests/testScenario3ConcurrentStreamsRetainedAndLifetime" --full-log`
-- **Honest measurement boundary:** Event-to-visible and input-to-visible latencies are measured to the `MainActor` `CFRunLoop` presentation-commit boundary (`CFRunLoopPerformBlock` after `prepareQuietTranscriptDisplay()` / `assistantDeltaFlushGeneration`), **not** physical display scanout. Uninterrupted main-thread busy intervals are measured with a `CFRunLoopObserver` (`beforeTimers|beforeSources|afterWaiting` → `beforeWaiting`). Main-queue scheduler delay is measured separately with a 10 ms `DispatchSourceTimer` dispatching onto `DispatchQueue.main.async`. Peak memory is sampled with `task_vm_info.phys_footprint` (`MiB`); process CPU uses `getrusage(RUSAGE_SELF)`.
+- **Measurement boundary.** Input and event samples use the MainActor handler or source-item readback and a subsequent `CFRunLoop` callback. The probe has no hosted view or rendered watermark. Input timestamps are taken on the MainActor, after queue admission. Uninterrupted main-thread busy intervals are measured with a `CFRunLoopObserver` (`beforeTimers|beforeSources|afterWaiting` → `beforeWaiting`). Main-queue scheduler delay is measured separately with a 10 ms `DispatchSourceTimer` dispatching onto `DispatchQueue.main.async`. Peak memory is sampled with `task_vm_info.phys_footprint` (`MiB`); process CPU uses `getrusage(RUSAGE_SELF)`.
 
 ### Dominant bottlenecks fixed
 
 1. **Transcript import & compaction (`Sources/RepoPromptAgentRuntime/Transcript/`):** Replaced O(N²) `detailedToolTailLimits` rescans, O(N²) `finalizeTurn` prefix allocation, O(N) `compactConclusionText` `.count`/trim copies, and O(N²) `recomputedCompaction` cursor/pressure recomputation with linear-time passes (`1,000`-turn `compactMS`: `135,156.7 ms` → `318.5 ms`, **424× faster**; `importMS`: `18,473.7 ms` → `1,167.8 ms`, **15.8× faster**).
 2. **Per-flush streaming projection, sanitization & analytics (`AgentSessionTranscriptBuilder`, `AgentTranscriptProjectionBuilder`, `AgentToolResultPersistencePolicy`, `AgentTranscriptProjectionBuilder+BlockAssembly`):** Added O(1) `buildUpdatingFinalFullTurn` with zero-copy anchor sharing, O(1) `buildUpdatingFinalTurn` analytics reuse, trusted frozen-prefix propagation across live and `.saveSession` refreshes, conditional `archivedRows.sort`, allocation-free `tailWindowedProjection` count, and working-blocks-first ephemeral payload lookup.
-3. **Streaming mutation, presentation & UI-store equality (`AgentTabSession+TranscriptAndTools`, `AgentSessionStreamRuntime`, `AgentSessionTranscriptRuntime`, `AgentSessionTranscriptRefreshRuntime`, `AgentModeViewModel+TranscriptPresentation`, `AgentTranscriptUIStore`, `AgentTranscriptModels`):** Added `appendAssistantText(_:at:)` (avoiding pre-mutation copies, duplicate-ID rescans, and `-Onone` `String.==`), O(1) `sourceItemsRevision` guards, single-build snapshot publication, shared-storage equality fast paths for `visibleBlocks`/`visibleRows`/`archivedBlocks`, O(1) `#if DEBUG` archive-reuse assertion, 200 ms derived-refresh coalescing for non-actively-presented background tabs (`AgentSessionObservationRuntime`), and lowered `assistantFlushDelay` from `250 ms` to `55 ms` to meet the `≤ 100 ms` event-to-visible p95 budget.
+3. **Streaming mutation, presentation & UI-store equality (`AgentTabSession+TranscriptAndTools`, `AgentSessionStreamRuntime`, `AgentSessionTranscriptRuntime`, `AgentSessionTranscriptRefreshRuntime`, `AgentModeViewModel+TranscriptPresentation`, `AgentTranscriptUIStore`, `AgentTranscriptModels`):** Added `appendAssistantText(_:at:)` (avoiding pre-mutation copies, duplicate-ID rescans, and `-Onone` `String.==`), O(1) `sourceItemsRevision` guards, single-build snapshot publication, shared-storage equality fast paths for `visibleBlocks`/`visibleRows`/`archivedBlocks`, O(1) `#if DEBUG` archive-reuse assertion, 200 ms derived-refresh coalescing for non-actively-presented background tabs (`AgentSessionObservationRuntime`), and lowered `assistantFlushDelay` from `250 ms` to `55 ms` to reduce observed streaming delay.
 
 ### Baseline vs candidate measurements
 
@@ -9109,12 +9111,14 @@ the final candidate's hosted run and merge status. M10 owns the app-free module 
 
 Total test duration dropped from **174.54 s** (baseline `e513a2d0`) to **3.26 s** (candidate `b9b1fc8b`, **53.6× faster**).
 
-#### Responsiveness & resource summary (1 warmup + 5 measured runs; budgets: input p95 ≤ 100 ms, event p95 ≤ 100 ms, busy ≥ 250 ms = 0, CPU & peak RSS ≤ 1.10× baseline)
+#### Responsiveness probes and resource summary (1 warmup + 5 measured runs)
 
-| Scenario | Run set / Ticket | Pooled input p95 | Pooled event p95 | Median load | Max busy (≥250 ms count) | Max sched p95 | Median CPU s (ratio) | Median peak RSS MiB (ratio) |
+PASS and FAIL in the event probe column refer to its 100 ms diagnostic threshold. The resource budgets require CPU and peak RSS within 1.10× baseline and zero app-attributable busy intervals of 250 ms or more.
+
+| Scenario | Run set / Ticket | Pooled input probe p95 | Pooled event probe p95 | Median load | Max busy (≥250 ms count) | Max sched p95 | Median CPU s (ratio) | Median peak RSS MiB (ratio) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **S1** 1,000-turn restore/close/reattach | Baseline (`aa050d3d`) | 0.49 ms | — | 641.05 ms | 114.85 ms (0) | 73.83 ms | 1.352 s (1.00×) | 62.6 MiB (1.00×) |
-| **S1** 1,000-turn restore/close/reattach | Candidate (`8b27a134`) | **0.84 ms** | — | **573.34 ms** | **80.31 ms (0)** | **27.96 ms** | **1.173 s (0.87×)** | 97.2 MiB† |
+| **S1** 1,000-turn restore/close/reattach | Candidate (`8b27a134`) | **0.84 ms** | — | **573.34 ms** | **80.31 ms (0)** | **27.96 ms** | **1.173 s (0.87×)** | 97.2 MiB (1.55×)† |
 | **S2** 300-turn stream (3,000 deltas, 30 s) | Baseline (`09473447`) | 0.35 ms | **309.29 ms (FAIL)** | — | 134.79 ms (0) | 35.62 ms | 6.653 s (1.00×) | 54.2 MiB (1.00×) |
 | **S2** 300-turn stream (3,000 deltas, 30 s) | Candidate (`ed112abe`) | **0.65 ms** | **73.33 ms (PASS)** | — | **82.47 ms (0)** | **9.44 ms** | **7.103 s (1.07×)** | 60.3 MiB (1.11×) |
 | **S2** 300-turn stream (3,000 deltas, 30 s) | Candidate (`b156311c`) | **1.16 ms** | **73.74 ms (PASS)** | — | 416.06 ms‡ (1) | **9.54 ms** | **7.119 s (1.07×)** | **52.6 MiB (0.97×)** |
@@ -9171,7 +9175,7 @@ Retired M9/M10 machinery verified absent (`rg` zero matches across `Sources/`): 
 | **X6** | Zero SwiftPM cycles; zero moved-module → `RepoPromptApp` edges; 0 index wrong-way edges across S3–S6, S8, S9, S12, S17 | Zero target cycles & zero moved-module → app edges (compiler/guardrail-enforced); fresh index (`current: true`) still has `1,160` wrong-way edges including `WindowState` (80), `WorkspaceModel` (43), `AgentModeViewModel` (34), `MCPServerViewModel` (29), `WorkspaceManagerViewModel` (20) | **FAIL** | Remaining intra-app S2/S3/S5/S9/S17 wrong-way edges inside `RepoPromptApp` |
 | **X7** | CI `--explicit-target-dependency-import-check error`, allowed-edge matrix, placement guardrails, ratchets gated | Verified in `.github/workflows/ci.yml` (`ci-build-tests`, `make guardrails`, `modularization_index_graph.py check`) and local `make guardrails` (`exit 0`, 17 guardrail selftests + 72 module rows + ratchets ok) | **PASS** | Enforced locally and in CI |
 | **X8** | Headless seams (a)–(g) in app-free targets with contract tests; `DomainRuntime` app-free | Verified in `RepoPromptMCPServer`, `RepoPromptWorkspaceContext`, `RepoPromptVCS`, `RepoPromptFileSystem`, `RepoPromptSettingsCore` with app-free `<Module>Tests` and `DomainRuntime` dependency closure free of `RepoPromptApp` | **PASS** | Complete across (a)–(g) |
-| **X9** | No regression > 10% in release build time, launch time, peak memory, Repo Bench | Peak memory verified ≤ 1.10× on paired stream replays (`0.97×` S2, `0.28×` S3A, `0.28–0.35×` S3B; S1 `0.87×` after drain); clean release build, launch time, and Repo Bench not re-run in this slice | **NOT_RUN** | Clean release build, launch time, and Repo Bench require explicit release-lane measurement |
+| **X9** | No regression > 10% in release build time, launch time, peak memory, Repo Bench | Paired stream replays measured `0.97×` S2, `0.28×` S3A, and `0.28–0.35×` S3B. Paired S1 measured `1.55×`. Its separate VM-drain diagnostic measured `0.87×`. Clean release build, launch time, and Repo Bench remain unmeasured | **NOT_RUN** | Clean release build, launch time, and Repo Bench require explicit release-lane measurement |
 
 ### Bounded assembled validation receipts
 

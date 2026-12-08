@@ -343,14 +343,20 @@ extension AgentTranscriptIO {
             }
             endScalar = prev
         }
-        let trimmedStart = firstScalar.samePosition(in: text) ?? text.startIndex
-        let trimmedEnd = endScalar.samePosition(in: text) ?? text.endIndex
-        if let limitIndex = text.index(trimmedStart, offsetBy: 220, limitedBy: trimmedEnd),
-           limitIndex < trimmedEnd
+        let trimmed: Substring = if let start = firstScalar.samePosition(in: text),
+                                    let end = endScalar.samePosition(in: text)
         {
-            return String(text[trimmedStart ..< limitIndex]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            text[start ..< end]
+        } else {
+            // Whitespace can share a grapheme with a non-whitespace scalar.
+            String(scalars[firstScalar ..< endScalar])[...]
         }
-        return String(text[trimmedStart ..< trimmedEnd])
+        if let limitIndex = trimmed.index(trimmed.startIndex, offsetBy: 220, limitedBy: trimmed.endIndex),
+           limitIndex < trimmed.endIndex
+        {
+            return String(trimmed[..<limitIndex]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return String(trimmed)
     }
 
     static func conclusionActivity(in turn: AgentTranscriptTurn) -> AgentTranscriptActivity? {
@@ -491,7 +497,8 @@ package enum AgentTranscriptCompactor {
                 protection: protection,
                 trimStartIndex: trimStart
             )
-            let normalized: AgentTranscript = if result.preservedAllPrecedingTurns,
+            let normalized: AgentTranscript = if alreadyTrimmedPrecedingTurns,
+                                                 result.preservedAllPrecedingTurns,
                                                  result.transcript.turns.last?.retentionTier == .full
             {
                 result.transcript

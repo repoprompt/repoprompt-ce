@@ -715,15 +715,16 @@ import RepoPromptAgentRuntime
         }
     }
 
-    /// Opt-in M10-D (#1809) local responsiveness, lifetime, and resource measurement harness.
+    /// Opt-in M10-D (#1809) diagnostic for model action, source-item delivery, lifetime, and resources.
     ///
-    /// Presentation commit endpoint: MainActor RunLoop presentation/projection commit witness
-    /// (`CFRunLoopPerformBlock` after `AgentModeViewModel` publishes the updated projection, draft,
-    /// viewport, or active tab state). Does not claim physical display scanout latency.
-    /// Process set: single `xctest` host process (controlled in-process provider replay, zero network).
+    /// Input timing starts after MainActor admission. For replay events, the probe timestamps a
+    /// main-run-loop block and checks the cumulative byte count in the live source item.
+    /// The fixture exercises an AgentModeViewModel adapter without an attached view.
+    /// The measured process is the `xctest` host running the controlled in-process replay.
     ///
-    /// Run with:
-    /// `RPCE_RUN_M10D_RESPONSIVENESS=1 ./conductor test --filter RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests --full-log`
+    /// Run through conductor with its scale-test flag:
+    /// `RPCE_RUN_SCALE_TESTS=1 ./conductor test --filter RepoPromptTests.AgentM10DResponsivenessDiagnosticsTests --full-log`
+    /// Direct test execution also accepts `RPCE_RUN_M10D_RESPONSIVENESS=1`.
     @MainActor
     final class AgentM10DResponsivenessDiagnosticsTests: XCTestCase {
         private static let warmupRuns = 1
@@ -749,7 +750,7 @@ import RepoPromptAgentRuntime
             let env = ProcessInfo.processInfo.environment
             try XCTSkipUnless(
                 env["RPCE_RUN_SCALE_TESTS"] == "1" || env["RPCE_RUN_M10D_RESPONSIVENESS"] == "1",
-                "Opt-in M10-D responsiveness harness (set RPCE_RUN_SCALE_TESTS=1)"
+                "Opt-in M10-D responsiveness harness (run conductor with RPCE_RUN_SCALE_TESTS=1)"
             )
         }
 
@@ -938,8 +939,8 @@ import RepoPromptAgentRuntime
             return sorted[mid]
         }
 
-        /// Awaits the next MainActor RunLoop presentation-commit boundary after a UI/projection update.
-        private static func awaitRunLoopPresentationCommit() async {
+        /// Yields until the main run loop executes a scheduled block.
+        private static func awaitMainRunLoopProbe() async {
             await withCheckedContinuation { continuation in
                 CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
                     continuation.resume()
@@ -1087,7 +1088,7 @@ import RepoPromptAgentRuntime
             let peakMB = Double(metrics.peakFootprintBytes) / (1024.0 * 1024.0)
             print(
                 String(
-                    format: "M10D_RUN scenario=%@ run=%d warmup=%@ inputCount=%d inputP95MS=%.2f eventCount=%d eventP95MS=%.2f loadMS=%.2f maxBusyMS=%.2f busyOver250=%d schedP95MS=%.2f schedMaxMS=%.2f cpuS=%.3f peakRSSMB=%.1f",
+                    format: "M10D_RUN scenario=%@ run=%d warmup=%@ mainActorInputCount=%d mainActorInputP95MS=%.2f sourceItemEventCount=%d sourceItemEventP95MS=%.2f loadMS=%.2f maxBusyMS=%.2f busyOver250=%d schedP95MS=%.2f schedMaxMS=%.2f cpuS=%.3f peakRSSMB=%.1f",
                     scenario,
                     metrics.runIndex,
                     metrics.isWarmup ? "true" : "false",
@@ -1119,7 +1120,7 @@ import RepoPromptAgentRuntime
             let medianPeakMB = median(measured.map { Double($0.peakFootprintBytes) / (1024.0 * 1024.0) })
             print(
                 String(
-                    format: "M10D_SUMMARY scenario=%@ runs=%d pooledInputN=%d pooledInputP95MS=%.2f pooledEventN=%d pooledEventP95MS=%.2f medianLoadMS=%.2f maxBusyMS=%.2f totalBusyOver250=%d maxSchedP95MS=%.2f medianCPUS=%.3f medianPeakRSSMB=%.1f",
+                    format: "M10D_SUMMARY scenario=%@ runs=%d pooledMainActorInputN=%d pooledMainActorInputP95MS=%.2f pooledSourceItemEventN=%d pooledSourceItemEventP95MS=%.2f medianLoadMS=%.2f maxBusyMS=%.2f totalBusyOver250=%d maxSchedP95MS=%.2f medianCPUS=%.3f medianPeakRSSMB=%.1f",
                     scenario,
                     measured.count,
                     pooledInput.count,
@@ -1185,9 +1186,9 @@ import RepoPromptAgentRuntime
                             }
                             vm.prepareQuietTranscriptDisplay()
                         }
-                        await Self.awaitRunLoopPresentationCommit()
-                        let committed = DispatchTime.now().uptimeNanoseconds
-                        loopState.inputLatenciesMS.append(Double(committed &- arrival) / 1_000_000.0)
+                        await Self.awaitMainRunLoopProbe()
+                        let observedAt = DispatchTime.now().uptimeNanoseconds
+                        loopState.inputLatenciesMS.append(Double(observedAt &- arrival) / 1_000_000.0)
                         loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
                         step += 1
                         try? await Task.sleep(for: .milliseconds(20))
@@ -1197,11 +1198,11 @@ import RepoPromptAgentRuntime
                 let loadStart = DispatchTime.now().uptimeNanoseconds
                 let restored = await harness.viewModel.ensureSessionReady(tabID: harness.tabIDs[0])
                 harness.viewModel.prepareQuietTranscriptDisplay()
-                await Self.awaitRunLoopPresentationCommit()
+                await Self.awaitMainRunLoopProbe()
                 let loadEnd = DispatchTime.now().uptimeNanoseconds
                 let loadMS = Double(loadEnd &- loadStart) / 1_000_000.0
 
-                // Verify loaded completeness before close/reattach.
+                // Check the restored turn count and projection before close/reattach.
                 XCTAssertEqual(restored.transcript.turns.count, 1000)
                 XCTAssertFalse(restored.transcriptProjection.workingBlocks.isEmpty)
                 XCTAssertFalse(restored.archivedTranscriptSnapshot.blocks.isEmpty)
@@ -1222,7 +1223,7 @@ import RepoPromptAgentRuntime
                 loopState.activeTabID = reattached.tabIDs[0]
                 let reattachedSession = await reattached.viewModel.ensureSessionReady(tabID: reattached.tabIDs[0])
                 reattached.viewModel.prepareQuietTranscriptDisplay()
-                await Self.awaitRunLoopPresentationCommit()
+                await Self.awaitMainRunLoopProbe()
                 XCTAssertEqual(reattachedSession.transcript.turns.count, 1000)
                 XCTAssertFalse(reattachedSession.transcriptProjection.workingBlocks.isEmpty)
                 XCTAssertNotNil(originalBinding)
@@ -1251,7 +1252,7 @@ import RepoPromptAgentRuntime
             Self.logSummary("scenario1_large_saved_1000", measured: measured)
             let pooledInputP95 = Self.percentile(measured.flatMap(\.inputLatenciesMS), 0.95)
             let busyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
-            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "Scenario 1 input p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "Scenario 1 MainActor input probe p95 exceeded 100ms")
             XCTAssertEqual(busyOver250, 0, "Scenario 1 had uninterrupted main-thread busy interval >= 250ms")
         }
 
@@ -1311,16 +1312,16 @@ import RepoPromptAgentRuntime
                             harness.viewModel.test_setCurrentTabIDOverride(harness.tabIDs[0])
                         }
                         harness.viewModel.prepareQuietTranscriptDisplay()
-                        await Self.awaitRunLoopPresentationCommit()
-                        let committed = DispatchTime.now().uptimeNanoseconds
-                        loopState.inputLatenciesMS.append(Double(committed &- arrival) / 1_000_000.0)
+                        await Self.awaitMainRunLoopProbe()
+                        let observedAt = DispatchTime.now().uptimeNanoseconds
+                        loopState.inputLatenciesMS.append(Double(observedAt &- arrival) / 1_000_000.0)
                         loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
                         step += 1
                         try? await Task.sleep(for: .milliseconds(50))
                     }
                 }
 
-                // Presentation commit witness for provider deltas on the visible session (O(1) per delta).
+                // Probe the active session source item for the cumulative bytes of enqueued deltas.
                 let witnessTask = Task { @MainActor in
                     var lastObservedFlushGen = session.assistantDeltaFlushGeneration
                     var cursor = 0
@@ -1329,14 +1330,14 @@ import RepoPromptAgentRuntime
                         if flushed || loopState.done, cursor < loopState.pendingArrivals.count {
                             lastObservedFlushGen = session.assistantDeltaFlushGeneration
                             harness.viewModel.prepareQuietTranscriptDisplay()
-                            await Self.awaitRunLoopPresentationCommit()
-                            let committedAt = DispatchTime.now().uptimeNanoseconds
-                            let visibleText = session.items.last(where: { $0.kind == .assistant })?.text ?? ""
-                            let committedBytes = visibleText.utf8.count
+                            await Self.awaitMainRunLoopProbe()
+                            let observedAt = DispatchTime.now().uptimeNanoseconds
+                            let sourceText = session.items.last(where: { $0.kind == .assistant })?.text ?? ""
+                            let sourceByteCount = sourceText.utf8.count
                             while cursor < loopState.pendingArrivals.count {
                                 let pending = loopState.pendingArrivals[cursor]
-                                if committedBytes >= (pending.deltaIndex + 1) * Self.deltaByteLength {
-                                    loopState.eventLatenciesMS.append(Double(committedAt &- pending.arrivalNanos) / 1_000_000.0)
+                                if sourceByteCount >= (pending.deltaIndex + 1) * Self.deltaByteLength {
+                                    loopState.eventLatenciesMS.append(Double(observedAt &- pending.arrivalNanos) / 1_000_000.0)
                                     cursor += 1
                                 } else {
                                     break
@@ -1405,7 +1406,7 @@ import RepoPromptAgentRuntime
                     )
                 )
 
-                // Exact final content & durable readback verification.
+                // Check live byte totals and boundary markers, then check the durable readback byte total.
                 let expectedBytes = Self.totalDeltasPerSession * Self.deltaByteLength
                 let liveAssistantText = try XCTUnwrap(session.items.last(where: { $0.kind == .assistant })?.text)
                 XCTAssertEqual(liveAssistantText.utf8.count, expectedBytes)
@@ -1443,8 +1444,8 @@ import RepoPromptAgentRuntime
             let pooledInputP95 = Self.percentile(measured.flatMap(\.inputLatenciesMS), 0.95)
             let pooledEventP95 = Self.percentile(measured.flatMap(\.eventLatenciesMS), 0.95)
             let busyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
-            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "Scenario 2 input p95 exceeded 100ms")
-            XCTAssertLessThanOrEqual(pooledEventP95, Self.latencyBudgetMS, "Scenario 2 event p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "Scenario 2 MainActor input probe p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledEventP95, Self.latencyBudgetMS, "Scenario 2 source-item event probe p95 exceeded 100ms")
             XCTAssertEqual(busyOver250, 0, "Scenario 2 had uninterrupted main-thread busy interval >= 250ms")
         }
 
@@ -1494,27 +1495,31 @@ import RepoPromptAgentRuntime
                 // Inject a deterministic 1.0s save suspension on session #1 during the terminal save phase.
                 let delayedSessionID = runSeedIDs[1]
                 let saveDelayEntered = TestReleaseFence(name: "m10d-s3-save-delay-\(run)")
-                let otherSessionsSavedLock = NSLock()
+                let saveDelayClock = ContinuousClock()
                 var delayArmed = false
-                var otherSessionsSavedWhileDelayed = 0
+                var saveReleaseDeadline: ContinuousClock.Instant?
+                var sessionsSavedBeforeDeadline: Set<UUID> = []
                 if exerciseLifetimeAndDelay {
                     let workspace = harness.workspace
                     harness.viewModel.test_setAgentSessionSaver { sessionPayload, _, _ in
-                        let isArmed = otherSessionsSavedLock.withLock { delayArmed }
-                        if isArmed {
-                            if sessionPayload.id == delayedSessionID {
-                                await saveDelayEntered.enterAndWait()
-                            } else {
-                                otherSessionsSavedLock.withLock {
-                                    otherSessionsSavedWhileDelayed += 1
-                                }
+                        let isArmed = delayArmed
+                        if isArmed, sessionPayload.id == delayedSessionID {
+                            if saveReleaseDeadline == nil {
+                                saveReleaseDeadline = saveDelayClock.now.advanced(by: .seconds(1))
                             }
+                            await saveDelayEntered.enterAndWait()
                         }
-                        return try await AgentSessionDataService.shared.saveAgentSession(
+                        let savedURL = try await AgentSessionDataService.shared.saveAgentSession(
                             sessionPayload,
                             for: workspace,
                             preparation: .alreadyCanonicalTranscript
                         )
+                        if isArmed, sessionPayload.id != delayedSessionID,
+                           let saveReleaseDeadline, saveDelayClock.now < saveReleaseDeadline
+                        {
+                            sessionsSavedBeforeDeadline.insert(sessionPayload.id)
+                        }
+                        return savedURL
                     }
                 }
 
@@ -1559,9 +1564,9 @@ import RepoPromptAgentRuntime
                             }
                         }
                         harness.viewModel.prepareQuietTranscriptDisplay()
-                        await Self.awaitRunLoopPresentationCommit()
-                        let committed = DispatchTime.now().uptimeNanoseconds
-                        loopState.inputLatenciesMS.append(Double(committed &- arrival) / 1_000_000.0)
+                        await Self.awaitMainRunLoopProbe()
+                        let observedAt = DispatchTime.now().uptimeNanoseconds
+                        loopState.inputLatenciesMS.append(Double(observedAt &- arrival) / 1_000_000.0)
                         loopState.peakFootprint = max(loopState.peakFootprint, Self.currentProcessFootprintBytes())
                         step += 1
                         try? await Task.sleep(for: .milliseconds(50))
@@ -1583,14 +1588,14 @@ import RepoPromptAgentRuntime
                         if flushed || loopState.done, cursor < loopState.pendingArrivals.count {
                             lastFlushByIdx[idx] = visibleSession.assistantDeltaFlushGeneration
                             harness.viewModel.prepareQuietTranscriptDisplay()
-                            await Self.awaitRunLoopPresentationCommit()
-                            let committedAt = DispatchTime.now().uptimeNanoseconds
+                            await Self.awaitMainRunLoopProbe()
+                            let observedAt = DispatchTime.now().uptimeNanoseconds
                             let text = visibleSession.items.last(where: { $0.kind == .assistant })?.text ?? ""
-                            let committedBytes = text.utf8.count
+                            let sourceByteCount = text.utf8.count
                             while cursor < loopState.pendingArrivals.count, loopState.visibleIndex == idx {
                                 let pending = loopState.pendingArrivals[cursor]
-                                if committedBytes >= (pending.deltaIndex + 1) * Self.deltaByteLength {
-                                    loopState.eventLatenciesMS.append(Double(committedAt &- pending.arrivalNanos) / 1_000_000.0)
+                                if sourceByteCount >= (pending.deltaIndex + 1) * Self.deltaByteLength {
+                                    loopState.eventLatenciesMS.append(Double(observedAt &- pending.arrivalNanos) / 1_000_000.0)
                                     cursor += 1
                                 } else {
                                     break
@@ -1642,10 +1647,7 @@ import RepoPromptAgentRuntime
                 }
 
                 if exerciseLifetimeAndDelay {
-                    // Arm the 1.0s save suspension on session #1 now that streaming finished.
-                    otherSessionsSavedLock.withLock { delayArmed = true }
-                    // Start session #1's suspended save first, verify sessions 0/2/3 save independently
-                    // while session #1 is held for 1.0s and UI stays responsive, then release and verify all 4 settle.
+                    delayArmed = true
                     let delayedSaveTask = Task { @MainActor in
                         await harness.viewModel.persistenceRuntime.flushSaveRequired(
                             for: harness.tabIDs[1],
@@ -1654,29 +1656,37 @@ import RepoPromptAgentRuntime
                     }
                     let entered = await saveDelayEntered.waitUntilEntered(timeout: 5)
                     XCTAssertTrue(entered)
-                    let holdStart = DispatchTime.now().uptimeNanoseconds
-                    for idx in [0, 2, 3] {
+                    let releaseDeadline = saveReleaseDeadline
+                    // Release independently of the other writes, even if they serialize behind this save.
+                    let releaseTask = Task.detached {
+                        if let releaseDeadline {
+                            try? await saveDelayClock.sleep(until: releaseDeadline, tolerance: .zero)
+                        }
+                        saveDelayEntered.release()
+                    }
+                    let independentIndices = [0, 2, 3]
+                    for idx in independentIndices {
                         let res = await harness.viewModel.persistenceRuntime.flushSaveRequired(
                             for: harness.tabIDs[idx],
                             workspaceID: harness.workspace.id
                         )
                         if case let .failure(error) = res {
-                            saveDelayEntered.release()
+                            await releaseTask.value
+                            _ = await delayedSaveTask.value
                             loopState.done = true
                             await uiTask.value
                             await witnessTask.value
                             _ = probe.stop()
                             await harness.teardown()
-                            return XCTFail("Independent session \(idx) failed to save while session 1 suspended: \(error.message)")
+                            return XCTFail("Independent session \(idx) failed to save: \(error.message)")
                         }
                     }
-                    let savedCountWhileDelayed = otherSessionsSavedLock.withLock { otherSessionsSavedWhileDelayed }
-                    XCTAssertGreaterThanOrEqual(savedCountWhileDelayed, 3)
-                    let elapsedHoldNanos = DispatchTime.now().uptimeNanoseconds &- holdStart
-                    if elapsedHoldNanos < 1_000_000_000 {
-                        try? await Task.sleep(for: .nanoseconds(Int64(1_000_000_000 - elapsedHoldNanos)))
-                    }
-                    saveDelayEntered.release()
+                    XCTAssertEqual(
+                        sessionsSavedBeforeDeadline,
+                        Set(independentIndices.map { runSeedIDs[$0] }),
+                        "Each independent session must finish saving before the one-second suspension ends."
+                    )
+                    await releaseTask.value
                     let delayedRes = await delayedSaveTask.value
                     loopState.done = true
                     await uiTask.value
@@ -1710,7 +1720,7 @@ import RepoPromptAgentRuntime
                 let report = probe.stop()
                 let cpuSeconds = Self.currentProcessCPUSeconds() - cpuStart
 
-                // Verify all 4 sessions preserved full content and durable disk readback.
+                // Check the durable turn and byte totals and boundary markers for all four sessions.
                 let expectedBytes = Self.totalDeltasPerSession * Self.deltaByteLength
                 for idx in 0 ..< sessionCount {
                     let readBack = try await AgentSessionDataService.shared.loadAgentSession(
@@ -1746,8 +1756,8 @@ import RepoPromptAgentRuntime
             let pooledInputP95 = Self.percentile(measured.flatMap(\.inputLatenciesMS), 0.95)
             let pooledEventP95 = Self.percentile(measured.flatMap(\.eventLatenciesMS), 0.95)
             let busyOver250 = measured.reduce(0) { $0 + $1.busyReport.busyIntervalsAtOrOver250MS }
-            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "\(scenarioLabel) input p95 exceeded 100ms")
-            XCTAssertLessThanOrEqual(pooledEventP95, Self.latencyBudgetMS, "\(scenarioLabel) event p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledInputP95, Self.latencyBudgetMS, "\(scenarioLabel) MainActor input probe p95 exceeded 100ms")
+            XCTAssertLessThanOrEqual(pooledEventP95, Self.latencyBudgetMS, "\(scenarioLabel) source-item event probe p95 exceeded 100ms")
             XCTAssertEqual(busyOver250, 0, "\(scenarioLabel) had uninterrupted main-thread busy interval >= 250ms")
         }
     }

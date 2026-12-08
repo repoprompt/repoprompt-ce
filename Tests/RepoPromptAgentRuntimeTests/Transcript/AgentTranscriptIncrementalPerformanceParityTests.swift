@@ -36,6 +36,25 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         return items
     }
 
+    func testCompactConclusionTrimsAtUnicodeScalarBoundaries() {
+        for text in [" \u{0301}answer", "answer\u{0600} ", " \u{0301}" + String(repeating: "a", count: 221)] {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let expected = trimmed.count > 220
+                ? String(trimmed.prefix(220)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                : trimmed
+            XCTAssertEqual(AgentTranscriptIO.compactConclusionText(from: text), expected)
+        }
+    }
+
+    func testCompactionClearsStaleFrontierForSingleFullTurn() throws {
+        var transcript = AgentTranscriptIO.importLegacyItems(makeMultiTurnItems(turnCount: 1), terminalState: .completed)
+        let onlyTurn = try XCTUnwrap(transcript.turns.first)
+        XCTAssertEqual(onlyTurn.retentionTier, .full)
+        transcript.compactionFrontier = .init(frozenPrefixTurnCount: 1, lastFrozenTurnID: onlyTurn.id)
+
+        XCTAssertNil(AgentTranscriptCompactor.compact(transcript).compactionFrontier)
+    }
+
     func testBuildUpdatingFinalFullTurnMatchesFullBuildAcrossStreamingUpdates() throws {
         var items = makeMultiTurnItems(turnCount: 60)
         let streamingUserSeq = items.count
