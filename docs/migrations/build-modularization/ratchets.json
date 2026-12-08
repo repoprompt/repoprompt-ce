@@ -31,7 +31,7 @@
     "app_wrong_way_file_edges": 629,
     "first_party_swift_lines": 747202,
     "tests_app_target_swift_files": 351,
-    "tests_app_target_swift_lines": 330835,
+    "tests_app_target_swift_lines": 330865,
     "tests_sleep_calls": 59,
     "tests_testable_import_app_files": 338
   }
