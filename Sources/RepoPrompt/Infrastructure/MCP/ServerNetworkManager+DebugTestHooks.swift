@@ -754,8 +754,13 @@ import SwiftUI
             return await runCatalogOfferInputs(route: route)
         }
 
+        func debugSetBeforeCatalogResponseCommitForTesting(_ hook: (@Sendable () async -> Void)?) {
+            debugBeforeCatalogResponseCommitForTesting = hook
+        }
+
         func debugHasRunCatalogState(for runID: UUID) -> Bool {
             runCatalogObservationByRunID[runID] != nil || runCatalogWaitersByRunID[runID] != nil
+                || runCatalogCausalWatermarkByRunID[runID] != nil
         }
 
         func debugRunCatalogWaiterCount(for runID: UUID) -> Int {
@@ -776,7 +781,8 @@ import SwiftUI
                 hasAgentSessionLink: hasAgentSessionLink,
                 hasAnyActiveLink: hasAgentSessionLink,
                 hasActiveOutboundLink: hasAgentSessionLink,
-                supersedesWaiters: false
+                supersedesWaiters: false,
+                origin: .syntheticDebug
             )
         }
 

@@ -1528,47 +1528,53 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         let initialSelection = StoredSelection(selectedPaths: [fixture.fileA.path])
         try await fixture.seedCanonical(initialSelection)
         let server = fixture.window.mcpServer
+        let manager = ServerNetworkManager.shared
+        let baseline = await manager.debugTransportState()
+        let predecessorID = fixture.connectionID
+        let successorID = UUID()
+        let runID = fixture.runID
+        let windowID = fixture.window.windowID
+        let clientName = "discovery-handover-\(UUID())"
+        addTeardownBlock {
+            await manager.debugRemoveConnection(predecessorID)
+            await manager.debugRemoveConnection(successorID)
+            await manager.cleanupRunRoutingState(for: runID, windowID: windowID)
+            if !baseline.isRunning { await manager.stop() }
+        }
         try server.installFrozenTabContext(
             route: server.routeResources,
             clientID: nil,
-            clientName: "devin",
+            clientName: clientName,
             context: fixture.makeContext(selection: initialSelection)
         )
-        XCTAssertNotNil(server.registerPendingPolicyRunIDMapping(
-            route: server.routeResources,
-            connectionID: fixture.connectionID,
-            runID: fixture.runID,
-            windowID: fixture.window.windowID,
-            clientName: "devin"
-        ))
+        let policy = await manager.installClientConnectionPolicy(
+            for: clientName, windowID: windowID, restrictedTools: [], oneShot: false,
+            runID: runID, purpose: .discoverRun
+        )
+        _ = try XCTUnwrap(policy)
+        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: predecessorID, connection: PolicyRefreshConnection())
+        let predecessor = await manager.debugApplyPendingPolicy(clientName: clientName, connectionID: predecessorID)
+        XCTAssertEqual(predecessor.outcome, "applied")
+        XCTAssertEqual(predecessor.runID, runID)
         let discoveredSelection = StoredSelection(selectedPaths: [fixture.fileB.path])
-        server.runRouteBindings.tabContextByConnectionID[fixture.connectionID]?.selection = discoveredSelection
+        server.runRouteBindings.tabContextByConnectionID[predecessorID]?.selection = discoveredSelection
 
-        let successorID = UUID()
-        let token = try XCTUnwrap(server.registerPendingPolicyRunIDMapping(
-            route: server.routeResources,
-            connectionID: successorID,
-            runID: fixture.runID,
-            windowID: fixture.window.windowID,
-            clientName: "devin"
-        ))
-        XCTAssertEqual(token.displacedConnectionID, fixture.connectionID)
-        XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[successorID]?.runID, fixture.runID)
+        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: successorID, connection: PolicyRefreshConnection())
+        let successor = await manager.debugApplyPendingPolicy(clientName: clientName, connectionID: successorID)
+        XCTAssertEqual(successor.outcome, "applied")
+        XCTAssertEqual(successor.runID, runID)
+        let predecessorRunID = await manager.debugCachedRunID(for: predecessorID)
+        XCTAssertNil(predecessorRunID, "Commit fences predecessor admission before transport teardown")
+        XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[successorID]?.runID, runID)
         XCTAssertEqual(server.runRouteBindings.tabContextByConnectionID[successorID]?.selection, discoveredSelection)
 
-        // The displaced connection is then torn down as a replacement, not a discovery EOF.
-        XCTAssertFalse(server.detachContextBuilderTabContextForDiscoveryTeardown(
-            route: server.routeResources,
-            connectionID: fixture.connectionID,
-            runID: fixture.runID
-        ))
-        server.removeTabContext(
-            route: server.routeResources,
-            forConnectionID: fixture.connectionID,
-            clientName: "devin",
-            windowID: fixture.window.windowID,
-            runID: nil
+        let teardown = await server.contextBuilderTeardownPublicationCoordinator.wait(
+            runID: runID, connectionID: predecessorID, timeoutSeconds: 5
         )
+        XCTAssertEqual(teardown, .resolvedWithoutPeerEOFDetachment(reason: TerminationReason.connectionReplaced.rawValue))
+        XCTAssertNil(server.runRouteBindings.tabContextByConnectionID[predecessorID])
+        let successorRunID = await manager.debugCachedRunID(for: successorID)
+        XCTAssertEqual(successorRunID, runID)
 
         XCTAssertEqual(server.contextBuilderFinalContextConnectionID(route: server.routeResources, runID: fixture.runID), successorID)
         let result = await server.commitContextBuilderTabContext(

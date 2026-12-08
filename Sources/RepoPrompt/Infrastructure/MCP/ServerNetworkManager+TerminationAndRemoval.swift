@@ -445,12 +445,45 @@ extension ServerNetworkManager {
         await terminateConnection(oldID, reason: .connectionReplaced, message: message, semanticsOverride: hardSemantics)
     }
 
+    /// Captured before a committed handover removes the old socket's live run mapping.
+    /// This receipt is only read by teardown and carries no routing admission.
+    struct DisplacedRunTeardownReceipt {
+        let socket: RunCatalogSocketIncarnation
+        let runID: UUID
+        let purpose: MCPRunPurpose
+        let windowID: Int
+        let routeOwner: MCPHostRouteResources?
+    }
+
     func schedulePendingPolicyConnectionReplacement(
         _ token: MCPServerViewModel.PendingPolicyRunIDMappingToken,
         windowID: Int,
         registration: MCPRunRoutingCleanupReceipt? = nil
     ) {
         guard let displacedConnectionID = token.displacedConnectionID else { return }
+        if runIDByConnectionID[displacedConnectionID] == token.runID {
+            // The token displaces a connection on these exact route bindings. Retain the
+            // owner here so teardown never resolves it through a later policy for the run.
+            let originatingOwner = registration?.routeOwner
+            if token.displacedConnectionRunID == token.runID,
+               originatingOwner == nil || runCleanupOwnershipByConnectionID[displacedConnectionID]?.policyID == token.displacedCleanupOwnership?.policyID,
+               let connection = connections[displacedConnectionID],
+               let generation = connectionLifecycleGenerationByID[displacedConnectionID]
+            {
+                displacedRunTeardownByConnectionID[displacedConnectionID] = .init(
+                    socket: .init(
+                        connectionID: displacedConnectionID, connectionIdentity: ObjectIdentifier(connection),
+                        lifecycleGeneration: generation
+                    ),
+                    runID: token.runID,
+                    purpose: runPurposeByConnection[displacedConnectionID] ?? .unknown,
+                    windowID: windowID,
+                    routeOwner: originatingOwner
+                )
+            }
+            runIDByConnectionID.removeValue(forKey: displacedConnectionID)
+            advanceRunCatalogCausalWatermark(for: token.runID)
+        }
         #if DEBUG
             debugPendingPolicyReplacementSchedules.append((
                 existing: displacedConnectionID,
@@ -790,6 +823,7 @@ extension ServerNetworkManager {
         else {
             connectionLog("removeConnection: \(id) already removed; ignoring duplicate call")
             connectionsBeingRemoved.remove(id)
+            displacedRunTeardownByConnectionID.removeValue(forKey: id)
             #if DEBUG
                 if let committedRemoval {
                     debugFinishConnectionRemoval(id, token: committedRemoval.debugOperationToken)
@@ -828,13 +862,37 @@ extension ServerNetworkManager {
         // Preserve its final tab context for commit whenever the connection still has
         // authoritative discover-run ownership; cancellation/staleness is enforced later
         // by the commit path's isStillCurrent checks.
-        let independentOwner = ownedRunRoutingRegistration(for: id)?.routeOwner
-        let cleanupRunPurpose = runPurposeByConnection[id] ?? .unknown
-        let cleanupRunID = runIDByConnectionID[id]
+        let removedConnectionGeneration = connectionLifecycleGenerationByID[id]
+        let liveRunID = runIDByConnectionID[id]
+        let displacedRun: DisplacedRunTeardownReceipt? = if let receipt = displacedRunTeardownByConnectionID.removeValue(forKey: id),
+                                                            liveRunID == nil,
+                                                            receipt.socket.lifecycleGeneration == removedConnectionGeneration,
+                                                            receipt.socket.connectionIdentity == connections[id].map(ObjectIdentifier.init)
+        {
+            receipt
+        } else {
+            nil
+        }
+        let independentOwner = displacedRun?.routeOwner ?? ownedRunRoutingRegistration(for: id)?.routeOwner
+        let cleanupRunPurpose = displacedRun?.purpose ?? runPurposeByConnection[id] ?? .unknown
+        let cleanupRunID = liveRunID ?? displacedRun?.runID
 
         // Fence this exact connection generation in the domain host before any
         // cleanup suspension can let a parked invocation cross final admission.
-        let removedConnectionGeneration = connectionLifecycleGenerationByID[id]
+        var catalogCleanupRunID = cleanupRunID
+        if let cleanupRunID {
+            let observed = runCatalogObservationByRunID[cleanupRunID]?.routeToken
+            let anotherLiveConnection = runIDByConnectionID.contains {
+                $0.key != id && $0.value == cleanupRunID && runCatalogSocketIncarnation(for: $0.key) != nil
+            }
+            // Handover already retracted the old catalog. Late socket cleanup must not
+            // disturb a successor's samples or waiters, even before its first tools/list.
+            if displacedRun != nil, anotherLiveConnection {
+                catalogCleanupRunID = nil
+            } else if !anotherLiveConnection || (observed?.connectionID == id && observed?.connectionLifecycleGeneration == removedConnectionGeneration) {
+                advanceRunCatalogCausalWatermark(for: cleanupRunID)
+            }
+        }
         if let removedConnectionGeneration {
             await domainHost.cancelInvocations(
                 connectionID: id,
@@ -842,9 +900,9 @@ extension ServerNetworkManager {
             )
         }
 
-        if let cleanupRunID, let removedConnectionGeneration {
+        if let catalogCleanupRunID, let removedConnectionGeneration {
             await terminateRunCatalogObservation(
-                runID: cleanupRunID,
+                runID: catalogCleanupRunID,
                 ownedByConnectionID: id,
                 lifecycleGeneration: removedConnectionGeneration
             )
@@ -872,7 +930,7 @@ extension ServerNetworkManager {
         let limiters = callLimiters.removeValue(forKey: id)
         await limiters?.cancelAll()
 
-        let assignedWindowID = presentationWindowByConnection[id]
+        let assignedWindowID = displacedRun?.windowID ?? presentationWindowByConnection[id]
         let cleanupClientID = clientIDByConnection[id]
         let cleanupClientName = pendingConnections[id] ?? cleanupClientID
         let sessionToken = capabilityTokenByConnection[id] ?? connections[id]?.capabilityToken

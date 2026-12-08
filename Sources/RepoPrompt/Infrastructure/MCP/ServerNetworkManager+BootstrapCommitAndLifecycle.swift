@@ -938,6 +938,7 @@ extension ServerNetworkManager {
         presentationWindowByConnection.removeAll()
         runIDByConnectionID.removeAll()
         runCleanupOwnershipByConnectionID.removeAll()
+        displacedRunTeardownByConnectionID.removeAll()
         resolvedPresentationWindowByConnection.removeAll()
         restrictedToolsByConnection.removeAll()
         additionalToolsByConnection.removeAll()
@@ -979,6 +980,7 @@ extension ServerNetworkManager {
             return projection
         }
         runCatalogObservationByRunID.removeAll()
+        runCatalogCausalWatermarkByRunID.removeAll()
         runCatalogWaitersByRunID.removeAll()
         for projection in invalidatedProjections {
             await MainActor.run {

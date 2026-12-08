@@ -285,22 +285,33 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
     }
 
     private func assertCurrentHostCatalogRoute(
-        host: AgentSessionRuntimeHost, session: AgentTabSession, connectionID: UUID
+        host: AgentSessionRuntimeHost, session: AgentTabSession,
+        connectionID: UUID, registration: MCPRunRoutingCleanupReceipt, liveSocketIdentity: ObjectIdentifier? = nil
     ) async throws {
         let manager = ServerNetworkManager.shared
-        let baseline = await manager.debugTransportState()
-        addTeardownBlock {
-            await manager.debugRemoveConnection(connectionID)
-            if !baseline.isRunning { await manager.stop() }
-            await manager.setEnabled(baseline.isEnabled)
+        // Only a scripted child without a socket needs a synthetic connection.
+        if liveSocketIdentity == nil, await manager.runCatalogSocketIncarnation(for: connectionID) == nil {
+            let baseline = await manager.debugTransportState()
+            addTeardownBlock {
+                await manager.debugRemoveConnection(connectionID)
+                if !baseline.isRunning { await manager.stop() }
+                await manager.setEnabled(baseline.isEnabled)
+            }
+            await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: TestMCPServerConnection())
         }
-        await manager.debugInstallDirectAdmissionConnectionForTesting(connectionID: connectionID, connection: TestMCPServerConnection())
-        let connection = await manager.debugDirectAdmissionStateForTesting(connectionID: connectionID)
+        let currentSocket = await manager.runCatalogSocketIncarnation(for: connectionID)
+        let socket = try XCTUnwrap(currentSocket)
+        if let liveSocketIdentity {
+            XCTAssertEqual(socket.connectionIdentity, liveSocketIdentity, "The fixture must preserve the socket that owns tools/list")
+        }
+        XCTAssertEqual(session.runID, registration.runID)
+        XCTAssertEqual(host.routeID, registration.routeID)
         let links = try XCTUnwrap(host.scope.linkExecution)
         let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: session.tabID))
-        let token = try AgentSessionLinkRunCatalogRouteToken(
-            runID: XCTUnwrap(session.runID), observerEndpoint: endpoint, connectionID: connectionID,
-            routingAuthorityGeneration: 1, connectionLifecycleGeneration: XCTUnwrap(connection.connectionLifecycleGeneration)
+        let token = AgentSessionLinkRunCatalogRouteToken(
+            runID: registration.runID, observerEndpoint: endpoint, connectionID: connectionID,
+            routingAuthorityGeneration: registration.routingAuthorityGeneration,
+            connectionLifecycleGeneration: socket.lifecycleGeneration
         )
         XCTAssertTrue(host.route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: session.tabID), "Fixture must have a live token on the host route")
         XCTAssertTrue(links.hasCurrentRunCatalogRouteTokenInCurrentMCPServer(token, tabID: session.tabID), "The composed host must expose the live route to quiet-wake qualification")
@@ -530,7 +541,10 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     let generation = try XCTUnwrap(receipt.routingWaitGeneration)
                     await MCPRoutingWaiter.notifyRouted(runID: receipt.runID, generation: generation)
                     try await promptGate.waitUntilEntered()
-                    try await assertCurrentHostCatalogRoute(host: host, session: writer.session, connectionID: connectionID)
+                    try await assertCurrentHostCatalogRoute(
+                        host: host, session: writer.session, connectionID: connectionID, registration: receipt,
+                        liveSocketIdentity: ObjectIdentifier(parentEndpoint.connectionManager)
+                    )
                     let hiddenWorkflows = AgentWorkflowStore.shared.hiddenBuiltInIDs
                     AgentWorkflowStore.shared.hiddenBuiltInIDs = []
                     defer { AgentWorkflowStore.shared.hiddenBuiltInIDs = hiddenWorkflows }
@@ -559,7 +573,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                         XCTAssertEqual(launchedWriter.session.parentSessionID, fixture.sessionID)
                         XCTAssertEqual(launchedWriter.session.mcpControlContext?.taskLabelKind, .engineer)
                         let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
-                        try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID)
+                        try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
                         try await childGate.waitUntilEntered()
                         XCTAssertTrue(provider.promptedMessages.contains { $0.userMessage.contains(assignment) && $0.userMessage.contains("Builder Mode") })
                         let childMetadata = MCPRequestMetadata(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
@@ -1019,7 +1033,7 @@ final class AgentSavedSessionRuntimeLoadingTests: XCTestCase {
                     // The scripted ACP provider does not connect its own MCP client. Complete
                     // the child's handshake independently, with its issued policy and route.
                     let (childReceipt, childConnectionID) = try await connectChild(launchedHost, writer: launchedWriter)
-                    try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID)
+                    try await assertCurrentHostCatalogRoute(host: launchedHost, session: launchedWriter.session, connectionID: childConnectionID, registration: childReceipt)
                     let originalChildConnection = try launchedHost.route.fileReadConnection(
                         metadata: .init(connectionID: childConnectionID, clientName: nil, windowID: launchedHost.routeID)
                     )
