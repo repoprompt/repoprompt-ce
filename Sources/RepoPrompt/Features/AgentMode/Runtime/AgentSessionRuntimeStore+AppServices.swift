@@ -41,13 +41,7 @@ extension AgentSessionRuntimeStore {
     convenience init() {
         AgentSessionDataServiceAppIntegration.installHooks()
         self.init(
-            deletionStatus: { sessionID in
-                switch AgentSessionDeletionRegistry.shared.state(forSessionID: sessionID) {
-                case .none: .live
-                case .some(.inProgress): .deleting
-                case .some(.committed): .deleted
-                }
-            },
+            deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
             reconcileContextWindow: AgentTabSession.reconcileAppContextWindow,
             configureScope: { $0.installAppHooksIfNeeded() }
         )

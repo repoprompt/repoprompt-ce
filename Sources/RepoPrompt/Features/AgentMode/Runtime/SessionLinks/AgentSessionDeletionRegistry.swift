@@ -242,6 +242,14 @@ final class AgentSessionDeletionRegistry {
         statesBySession[sessionID]
     }
 
+    func deletionStatus(forSessionID sessionID: UUID) -> AgentSessionDeletionStatus {
+        switch state(forSessionID: sessionID) {
+        case .none: .live
+        case .some(.inProgress): .deleting
+        case .some(.committed): .deleted
+        }
+    }
+
     /// Whether this session is mid-deletion.
     ///
     /// Transient by construction: the removal can still fail, and `didFailDurableDeletion` restores

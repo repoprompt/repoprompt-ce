@@ -51,10 +51,7 @@ extension OracleBackgroundCaller {
         self.init(owner: owner, runID: runID, validate: current, bindingIsCurrent: validate, admitsStart: {
             current() && session.bindingTransitionGeneration == bindingTransitionGeneration && session.runState.isActive
         }, installStopOwner: {
-            if let previous = session.oracleBackgroundOwner, previous != owner,
-               !OracleBackgroundInvocationRegistry.shared.isDrained(previous) { return false }
-            session.oracleBackgroundOwner = owner
-            return true
+            session.installOracleBackgroundOwnerIfDrained(owner)
         }, settled: settled)
     }
 }

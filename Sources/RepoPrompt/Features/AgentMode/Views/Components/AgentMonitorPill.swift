@@ -1,4 +1,5 @@
 import AppKit
+import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation

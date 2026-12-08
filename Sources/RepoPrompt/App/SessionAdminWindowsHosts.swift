@@ -76,11 +76,6 @@ enum SessionAdminWindows {
         return capture.uniqueLocations[sessionID]?.window.agentModeViewModel
             ?? capture.metadata[sessionID]?.only?.window.agentModeViewModel
     }
-
-    static func liveSession(_ sessionID: UUID) -> (AgentModeViewModel, AgentTabSession)? {
-        guard let owner = runtimeOwner(for: sessionID) else { return nil }
-        return (owner.location.window.agentModeViewModel, owner.session)
-    }
 }
 
 @MainActor
@@ -1075,8 +1070,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func boundWorktrees(sessionID: UUID) -> [AgentSessionWorktreeBindingSummary] {
-        if let (viewModel, _) = SessionAdminWindows.liveSession(sessionID) {
-            return viewModel.worktreeBindings(forAgentSessionID: sessionID).worktreeBindingSummaries
+        do {
+            if let command = try SessionAdminWindows.command(for: sessionID) {
+                return command.writer.session.worktreeBindings.worktreeBindingSummaries
+            }
+        } catch AgentSessionRuntimeStore.CommandRejection.restorationUnavailable {
+            // A cold carrier can still supply its validated persisted bindings.
+        } catch {
+            return []
         }
         return SessionAdminWindows.owningViewModel(for: sessionID)?
             .ownerValidatedSessionIndex[sessionID]?.worktreeBindingSummaries ?? []
@@ -1106,6 +1107,14 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
 
     func allBoundWorktrees() -> [String: Set<UUID>] {
         var result: [String: Set<UUID>] = [:]
+        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts {
+            for session in host.scope.sessions.values {
+                guard let sessionID = session.activeAgentSessionID, session.hasLoadedPersistedState else { continue }
+                for summary in session.worktreeBindings.worktreeBindingSummaries {
+                    result[summary.worktreeID, default: []].insert(sessionID)
+                }
+            }
+        }
         for window in WindowStatesManager.shared.allWindows where !window.isClosing {
             for entry in window.agentModeViewModel.ownerValidatedSessionIndex.values {
                 for summary in entry.worktreeBindingSummaries {
@@ -1117,11 +1126,20 @@ final class SessionAdminWindowsWorktreeHost: SessionAdminWorktreeHost {
     }
 
     func retainedWorktreeIDsAfterReplacingBinding(sessionID: UUID) -> Set<String> {
-        let selected = SessionAdminWindows.owningViewModel(for: sessionID)
+        let selectedScope: AgentSessionRuntimeStore.Scope? = if case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(sessionID: sessionID), writer.isCurrent {
+            writer.scope
+        } else {
+            SessionAdminWindows.owningViewModel(for: sessionID)?.runtimeSessionStore
+        }
         var retained: Set<String> = []
+        for host in AgentSessionRuntimeStore.shared.retainedExecutionHosts where host.scope !== selectedScope {
+            for session in host.scope.sessions.values where session.activeAgentSessionID == sessionID && session.hasLoadedPersistedState {
+                retained.formUnion(session.worktreeBindings.worktreeBindingSummaries.map(\.worktreeID))
+            }
+        }
         for window in WindowStatesManager.shared.allWindows where !window.isClosing {
             let viewModel = window.agentModeViewModel
-            guard viewModel !== selected,
+            guard viewModel.runtimeSessionStore !== selectedScope,
                   let entry = viewModel.ownerValidatedSessionIndex[sessionID]
             else { continue }
             retained.formUnion(entry.worktreeBindingSummaries.map(\.worktreeID))

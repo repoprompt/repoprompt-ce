@@ -514,6 +514,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeHost.scope
     }
 
+    func presentsRuntimeScope(_ scope: AgentSessionRuntimeStore.Scope) -> Bool {
+        runtimeSessionStore === scope
+    }
+
     var runPresentationAttachments: [ObjectIdentifier: AgentSessionPresentationRuntime.Attachment] = [:]
     var sessions: [UUID: TabSession] {
         runtimeSessionStore.sessions

@@ -990,7 +990,7 @@ extension AgentSessionLinkRuntimeBridge: AgentSessionOversightLaunchCoordinatorD
         targetResolveFailure(for: candidate, observerSessionID: observerSessionID)
     }
 
-    var launchCoordinatorHost: AgentSessionLinkEndpointHost? {
+    var launchCoordinatorHost: (any AgentSessionOversightLaunchHost)? {
         host
     }
 

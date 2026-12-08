@@ -1221,7 +1221,8 @@
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionComposerSubmitRuntime.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionHostDrainRuntime.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentSessionRunContinuationRuntime.swift",
-        "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/Claude/ClaudeWakeContextPressure.swift"
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Usage/Claude/ClaudeWakeContextPressure.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionOversightLaunchCoordinator.swift"
       ]
     },
     "DesignSystemUI": {
