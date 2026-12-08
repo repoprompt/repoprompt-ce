@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptC
 import RepoPromptDomainRuntime
 import RepoPromptShared

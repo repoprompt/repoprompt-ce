@@ -3,7 +3,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-enum AgentDerivedTranscriptRefreshReason: String {
+package enum AgentDerivedTranscriptRefreshReason: String {
     case liveMutation
     case saveSession
     case coldLoad
@@ -13,15 +13,15 @@ enum AgentDerivedTranscriptRefreshReason: String {
 /// Runtime transcript refresh and save snapshots. Optional publication is composed by the
 /// caller after this synchronous state transition; no selected tab controls owned state.
 @MainActor
-enum AgentSessionTranscriptRefreshRuntime {
-    nonisolated static let pendingToolFinalizationNonToolBoundary = 200
+package enum AgentSessionTranscriptRefreshRuntime {
+    package nonisolated static let pendingToolFinalizationNonToolBoundary = 200
 
-    struct SavePreparation {
-        let snapshot: AgentPersistableTranscriptSnapshot
-        let shouldRefreshPresentation: Bool
+    package struct SavePreparation {
+        package let snapshot: AgentPersistableTranscriptSnapshot
+        package let shouldRefreshPresentation: Bool
     }
 
-    static func prepareSave(
+    package static func prepareSave(
         for session: AgentTabSession,
         isActiveOwnedForSave: Bool,
         perfRecorder: any AgentModePerfRecording,
@@ -190,7 +190,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         session.derivedTranscriptSyncState = AgentSessionTranscriptRuntime.syncState(for: session, projectionProtection: projectionProtection)
     }
 
-    static func refreshDerivedTranscriptState(
+    package static func refreshDerivedTranscriptState(
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason = .manualRefresh
     ) {
@@ -633,7 +633,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         return nil
     }
 
-    nonisolated static func transcriptProjectionProtection(
+    package nonisolated static func transcriptProjectionProtection(
         for transcript: AgentTranscript,
         viewportState: AgentTranscriptViewportState
     ) -> AgentTranscriptProjectionProtection {
@@ -644,7 +644,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    static func transcriptProjectionProtection(
+    package static func transcriptProjectionProtection(
         for session: AgentTabSession,
         transcript: AgentTranscript? = nil
     ) -> AgentTranscriptProjectionProtection {
@@ -683,7 +683,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    static func persistableTranscriptSnapshot(
+    package static func persistableTranscriptSnapshot(
         for session: AgentTabSession,
         workingItems: [AgentChatItem],
         existingTranscript: AgentTranscript,
@@ -705,7 +705,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    static func canReuseDerivedTranscriptForSave(
+    package static func canReuseDerivedTranscriptForSave(
         for session: AgentTabSession,
         projectionProtection: AgentTranscriptProjectionProtection
     ) -> Bool {
@@ -715,7 +715,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    static func builtTranscriptPresentationSnapshot(for session: AgentTabSession) -> AgentBuiltTranscriptPresentation {
+    package static func builtTranscriptPresentationSnapshot(for session: AgentTabSession) -> AgentBuiltTranscriptPresentation {
         AgentBuiltTranscriptPresentation(
             transcript: session.transcript,
             baseProjection: session.baseTranscriptProjection,
@@ -735,7 +735,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         )
     }
 
-    static func applyBuiltTranscriptPresentation(
+    package static func applyBuiltTranscriptPresentation(
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
         reconcilesQuietSourceRetirement: Bool = true,
@@ -758,7 +758,7 @@ enum AgentSessionTranscriptRefreshRuntime {
     }
 
     @discardableResult
-    static func applyTranscriptPresentation(
+    package static func applyTranscriptPresentation(
         _ transcript: AgentTranscript,
         sourceItems: [AgentChatItem]? = nil,
         to session: AgentTabSession,
@@ -799,7 +799,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         return "\(item.sequenceIndex):\(item.kind.rawValue):\(label):stream=\(item.isStreaming)"
     }
 
-    static func transcriptRowDebugWindow(_ items: [AgentChatItem], limit: Int = 8) -> String {
+    package static func transcriptRowDebugWindow(_ items: [AgentChatItem], limit: Int = 8) -> String {
         guard !items.isEmpty else { return "[]" }
         let rows = Array(items.suffix(limit)).map(transcriptRowDebugSummary)
         return "[\(rows.joined(separator: ", "))]"
@@ -810,7 +810,7 @@ enum AgentSessionTranscriptRefreshRuntime {
         return "\(block.kind.rawValue){\(rowSummary)}"
     }
 
-    static func transcriptBlockDebugWindow(_ blocks: [AgentTranscriptRenderBlock], limit: Int = 8) -> String {
+    package static func transcriptBlockDebugWindow(_ blocks: [AgentTranscriptRenderBlock], limit: Int = 8) -> String {
         guard !blocks.isEmpty else { return "[]" }
         let tail = Array(blocks.suffix(limit)).map(transcriptBlockDebugSummary)
         return "[\(tail.joined(separator: " | "))]"

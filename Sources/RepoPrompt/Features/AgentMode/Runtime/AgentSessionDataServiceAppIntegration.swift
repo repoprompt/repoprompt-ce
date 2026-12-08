@@ -67,5 +67,15 @@ enum AgentSessionDataServiceAppIntegration {
                 ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: false)
             }
         }
+        if AgentSessionRuntimeStore.onInit == nil {
+            AgentSessionRuntimeStore.onInit = {
+                AgentSessionDataServiceAppIntegration.installHooks()
+            }
+        }
+        if AgentSessionRuntimeStore.onMakeScope == nil {
+            AgentSessionRuntimeStore.onMakeScope = { scope in
+                scope.installAppHooksIfNeeded()
+            }
+        }
     }
 }

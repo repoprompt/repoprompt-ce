@@ -487,7 +487,7 @@ extension AgentModeViewModel {
         }
         if !preservesOrigin {
             tabDraftText = retryDrafts()
-            sessions.removeAll()
+            clearRuntimeSessions()
         }
         // Clear the departing presenter's projection, not the retained execution state.
         transcriptRestoration.removeAll()
@@ -1284,7 +1284,7 @@ extension AgentModeViewModel {
             let approvalCleanup = interactionRuntime.beginApprovalSyncTeardown(for: session, cleanupScope: true)
             let runID = session.runID
             let retire = retiringHost.detachProviderResourcesForRetirement(session, retirementOverride: ownedSubagentRetirementOverride)
-            sessions.removeValue(forKey: tabID)
+            removeRuntimeSession(tabID: tabID)
             transcriptRestoration.removeTab(tabID)
             removePendingUIRefresh(for: tabID)
             detachedTabs.insert(tabID)
@@ -1412,7 +1412,7 @@ extension AgentModeViewModel {
             if let capturedSession = capturedSessionsByTabID[tabID] ?? nil,
                sessions[tabID] === capturedSession
             {
-                sessions.removeValue(forKey: tabID)
+                removeRuntimeSession(tabID: tabID)
                 // Tab removal drops that tab's ephemeral presentation state (§4.1).
                 transcriptRestoration.removeTab(tabID)
             }

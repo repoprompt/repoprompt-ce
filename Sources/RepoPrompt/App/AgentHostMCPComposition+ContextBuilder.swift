@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer

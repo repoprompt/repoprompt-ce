@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptFileSystem

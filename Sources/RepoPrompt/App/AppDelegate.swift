@@ -2,6 +2,7 @@ import Cocoa
 import Combine
 import Darwin
 import Logging
+import RepoPromptAgentRuntime
 import RepoPromptProcess
 import RepoPromptSettingsCore
 import Sparkle

@@ -1,13 +1,13 @@
 import Foundation
 
-extension AgentSessionRuntimeStore {
+package extension AgentSessionRuntimeStore {
     enum AdmissionRejection: Error {
         case unavailable(Unavailable), conflicting, foreignOwner
         case command(Writer, CommandRejection)
     }
 }
 
-extension AgentSessionRuntimeStore.Scope {
+package extension AgentSessionRuntimeStore.Scope {
     /// Resolution, exact ownership and command readiness remain distinct failures. Only command
     /// refusal carries a resolved writer, for surfaces that distinguish refused from superseded.
     func admit(
@@ -26,7 +26,7 @@ extension AgentSessionRuntimeStore.Scope {
     }
 }
 
-extension AgentSessionRuntimeStore.Command {
+package extension AgentSessionRuntimeStore.Command {
     var rejection: AgentSessionRuntimeStore.CommandRejection? {
         if case let .failure(reason) = writer.admitCommand(requirement) { return reason }
         return nil
@@ -38,7 +38,7 @@ extension AgentSessionRuntimeStore.Command {
     }
 }
 
-extension AgentSessionRuntimeStore.Writer {
+package extension AgentSessionRuntimeStore.Writer {
     /// Cleanup of an admitted effect may settle the detached original object. Reacquiring the
     /// same object's slot is not detachment. This is neither command nor persistent-claim admission.
     var isCurrentOrSlotReplaced: Bool {

@@ -3,19 +3,6 @@ import MCP
 import RepoPromptAgentRuntime
 import RepoPromptVCS
 
-/// The continuation and its originating receipt are one runtime-owned wait, not UI state.
-@MainActor
-struct AgentWorktreeMergeReviewWait {
-    let reviewID: UUID
-    let operationID: String
-    let originatingWriter: AgentSessionRuntimeStore.WriterIdentity
-    let runID: UUID?
-    let runAttemptID: UUID?
-    let runStateBeforeReview: AgentSessionRunState
-    let continuation: CheckedContinuation<WorktreeMergeReviewDecision, Never>
-    var timeoutTask: Task<Void, Never>?
-}
-
 extension AgentSessionInteractionRuntime {
     func requestWorktreeMergeReview(
         command: AgentSessionRuntimeStore.Command,

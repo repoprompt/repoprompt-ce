@@ -1,29 +1,29 @@
 import Foundation
 
-struct AgentTurnUserAnchorRollbackState {
-    struct CompletedFooter {
-        let anchor: AgentTabSession.AgentTurnRuntimeAnchor
-        let footerItemID: UUID?
-        let previousFooter: AgentMessageRuntimeFooter?
-        let writtenFooter: AgentMessageRuntimeFooter?
+package struct AgentTurnUserAnchorRollbackState {
+    package struct CompletedFooter {
+        package let anchor: AgentTabSession.AgentTurnRuntimeAnchor
+        package let footerItemID: UUID?
+        package let previousFooter: AgentMessageRuntimeFooter?
+        package let writtenFooter: AgentMessageRuntimeFooter?
     }
 
-    let userItemID: UUID
-    let previousActiveAgentRunStartedAt: Date?
-    var completedFooters: [CompletedFooter] = []
-    var restartedElapsedTimerAt: Date?
+    package let userItemID: UUID
+    package let previousActiveAgentRunStartedAt: Date?
+    package var completedFooters: [CompletedFooter] = []
+    package var restartedElapsedTimerAt: Date?
 }
 
 /// Shared turn timing and conditional rollback; presentation only observes mutations.
 @MainActor
-final class AgentSessionTurnTimingRuntime {
-    typealias TabSession = AgentTabSession
-    let presentation: AgentSessionPresentationRuntime
-    init(presentation: AgentSessionPresentationRuntime) {
+package final class AgentSessionTurnTimingRuntime {
+    package typealias TabSession = AgentTabSession
+    package let presentation: AgentSessionPresentationRuntime
+    package init(presentation: AgentSessionPresentationRuntime) {
         self.presentation = presentation
     }
 
-    func recordAgentTurnUserAnchor(
+    package func recordAgentTurnUserAnchor(
         for session: TabSession,
         userItem: AgentChatItem
     ) -> AgentTurnUserAnchorRollbackState {
@@ -69,7 +69,7 @@ final class AgentSessionTurnTimingRuntime {
         return rollback
     }
 
-    func rollbackAgentTurnUserAnchor(
+    package func rollbackAgentTurnUserAnchor(
         _ rollback: AgentTurnUserAnchorRollbackState,
         session: TabSession
     ) {
@@ -126,18 +126,18 @@ final class AgentSessionTurnTimingRuntime {
         presentation.requestUIRefresh(for: session, urgent: true)
     }
 
-    func shouldRestartActiveAgentRunElapsedTimer(for session: TabSession) -> Bool {
+    package func shouldRestartActiveAgentRunElapsedTimer(for session: TabSession) -> Bool {
         session.runState == .running
     }
 
-    func restartActiveAgentRunElapsedTimer(for session: TabSession, startedAt: Date) {
+    package func restartActiveAgentRunElapsedTimer(for session: TabSession, startedAt: Date) {
         guard session.activeAgentRunStartedAt != startedAt else { return }
         session.activeAgentRunStartedAt = startedAt
         presentation.elapsedTimeChanged(session)
         presentation.requestUIRefresh(for: session, urgent: true)
     }
 
-    func completeNextAgentTurnRuntimeFooterIfNeeded(
+    package func completeNextAgentTurnRuntimeFooterIfNeeded(
         for session: TabSession,
         endedAt: Date,
         maxSequenceIndexExclusive explicitMaxSequenceIndexExclusive: Int? = nil

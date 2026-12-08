@@ -275,7 +275,7 @@ extension AgentModeViewModel {
     /// the turn-runtime bookkeeping recorded for it. Every restore is guarded
     /// against interleaved mutations: state is only reverted when it still
     /// matches what `recordAgentTurnUserAnchor` wrote.
-    typealias AgentTurnUserAnchorRollbackState = RepoPromptApp.AgentTurnUserAnchorRollbackState
+    typealias AgentTurnUserAnchorRollbackState = RepoPromptAgentRuntime.AgentTurnUserAnchorRollbackState
 
     /// Internal rather than private so the cross-session send transaction records and rolls back
     /// exactly the same turn-runtime bookkeeping as a local submit. A parallel implementation would
@@ -352,7 +352,7 @@ extension AgentModeViewModel {
             newSession.initializeUnboundConversation()
         }
         seedSortMetadataForUnhydratedSession(newSession, tabID: tabID)
-        sessions[tabID] = newSession
+        installRuntimeSession(newSession)
         if let scope = transcriptPresentationScope(for: newSession) {
             if explicitSessionID != nil { transcriptRestoration.expectSavedBinding(in: scope) }
             if tabID == currentTabID, !isActiveUISyncSuppressed { syncTranscriptUIState() }

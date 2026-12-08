@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore
@@ -294,7 +295,7 @@ enum AppSavedAgentSessionExecution {
                 if let validateCatalog, await !validateCatalog(candidate) { return false }
                 guard candidate.workspace.id == workspace.id, candidate.entry.id == target.entry.id,
                       candidate.tab.id == target.tab.id, candidate.stashedTabID == target.stashedTabID,
-                      let current = await canonicalStorage.readWorkspace(workspace.id)
+                      let current = await canonicalStorage.readWorkspace(workspace.id) as? WorkspaceModel
                 else { return false }
                 return target.carrier(in: current) != nil
             }

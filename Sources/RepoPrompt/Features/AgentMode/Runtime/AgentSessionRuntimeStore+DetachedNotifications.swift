@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentSessionRuntimeStore.Scope {
     /// Legacy retirement must not turn close-cancels-run into background notifications. The

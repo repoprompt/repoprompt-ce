@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // Shared organizing primitives behind `session_admin` organize/release ops and the sidebar bulk

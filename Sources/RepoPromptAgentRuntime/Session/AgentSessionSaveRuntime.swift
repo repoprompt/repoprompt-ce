@@ -3,11 +3,11 @@ import RepoPromptDomainRuntime
 
 /// Configured creation continues to use AgentTabSession's existing readiness authority.
 /// This value identifies which acknowledgment is permitted, never a second creation state.
-enum AgentSessionCreationSave {
+package enum AgentSessionCreationSave {
     case configured(AgentSessionCreationHandle)
     case recovery(AgentSessionCreationHandle)
 
-    var handle: AgentSessionCreationHandle {
+    package var handle: AgentSessionCreationHandle {
         switch self { case let .configured(handle), let .recovery(handle): handle }
     }
 }
@@ -16,15 +16,15 @@ enum AgentSessionCreationSave {
 /// placement currency and current display metadata; no provider coordinator or UI object is
 /// needed to build, write, validate configuration, or acknowledge a configured first save.
 @MainActor
-enum AgentSessionSaveRuntime {
-    struct PreparationFailure: LocalizedError {
-        let message: String
-        var errorDescription: String? {
+package enum AgentSessionSaveRuntime {
+    package struct PreparationFailure: LocalizedError {
+        package let message: String
+        package var errorDescription: String? {
             message
         }
     }
 
-    struct PreparedWrite {
+    package struct PreparedWrite {
         fileprivate let payload: AgentSession
         fileprivate let creation: AgentSessionCreationSave?
         fileprivate let configurationStamp: Data?
@@ -35,21 +35,33 @@ enum AgentSessionSaveRuntime {
         fileprivate let saveRequestGeneration: UInt64
     }
 
-    struct Receipt {
+    package struct Receipt {
         /// Exact command/query incarnation that earned this durable acknowledgement.
         /// Kept even after retirement so consumers cannot credit a successor writer.
-        let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
-        let payload: AgentSession
-        let binding: AgentSessionRestorationBindingToken
-        let acknowledgedCreation: Bool
+        package let writerIdentity: AgentSessionRuntimeStore.WriterIdentity
+        package let payload: AgentSession
+        package let binding: AgentSessionRestorationBindingToken
+        package let acknowledgedCreation: Bool
+
+        package init(
+            writerIdentity: AgentSessionRuntimeStore.WriterIdentity,
+            payload: AgentSession,
+            binding: AgentSessionRestorationBindingToken,
+            acknowledgedCreation: Bool
+        ) {
+            self.writerIdentity = writerIdentity
+            self.payload = payload
+            self.binding = binding
+            self.acknowledgedCreation = acknowledgedCreation
+        }
     }
 
-    enum Outcome {
+    package enum Outcome {
         case committed(Receipt)
         case deferred(String, requestFreshSave: Bool)
     }
 
-    static func prepare(
+    package static func prepare(
         payload: AgentSession, session: AgentTabSession,
         creation: AgentSessionCreationSave?
     ) throws -> PreparedWrite {
@@ -84,9 +96,9 @@ enum AgentSessionSaveRuntime {
         )
     }
 
-    static func commit(
+    package static func commit(
         _ prepared: PreparedWrite,
-        workspace: WorkspaceModel,
+        workspace: any AgentSessionWorkspaceTarget,
         canonicalItemCount: Int,
         writer: AgentSessionRuntimeStore.Writer,
         token: AgentSessionSaveCommitToken,
@@ -142,7 +154,7 @@ enum AgentSessionSaveRuntime {
             // Like hydration, the configured durable acknowledgment earns readiness for
             // this payload. Renew after clearing dirty state so projection compares with
             // the clean saved payload, without requiring a UI lookup.
-            writer.scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            writer.scope.appHooks.adoptReadyApprovalPayload(session)
         }
         // The caller can publish index/presentation effects before reporting the terminal
         // durable phase. The receipt is exact; a returned file URL by itself is insufficient.

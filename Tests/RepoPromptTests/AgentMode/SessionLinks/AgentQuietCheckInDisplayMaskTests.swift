@@ -1,6 +1,7 @@
 import Combine
 import CryptoKit
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 @_spi(TestSupport) @testable import RepoPromptApp

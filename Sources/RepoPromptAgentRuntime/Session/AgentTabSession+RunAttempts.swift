@@ -1,11 +1,10 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
 @MainActor
-extension AgentTabSession {
+package extension AgentTabSession {
     func installRunAttemptTerminalResources(
         ownership: AgentRunOwnership,
         prepare: @escaping AgentRunAttemptTerminalResources.Prepare
@@ -66,13 +65,13 @@ extension AgentTabSession {
         )
         // Cancellation/startup-failure bookkeeping can manufacture a terminal-only attempt.
         // That is not the pending input's provider prologue and must not retire its capability.
-        if beginsProviderRun { composerStartCancellation?.runAttemptBegan(on: self) }
+        if beginsProviderRun { composerStartCancellationStorage?.runAttemptBegan(on: self) }
         if pendingHandoff.providerSwitchDelivery == .sending,
            let proof = pendingHandoff.providerSwitchDispatch
         {
             if pendingHandoff.isStagedForSend, proof.binding == currentRestorationBindingToken,
                proof.stopFence.permitsStart(of: self),
-               !AgentSessionLinkExecutionRuntime.providerSwitchNeedsReview(self, excluding: proof.acceptedInputID),
+               !AgentSessionLinkDeliveryReadiness.providerSwitchNeedsReview(self, excluding: proof.acceptedInputID),
                let associated = proof.associatingRun(ownership)
             {
                 // Association borrows existing value identities; it owns no runtime lifetime.
@@ -210,7 +209,7 @@ extension AgentTabSession {
     }
 
     var hasOwnPendingQuietInteraction: Bool {
-        let snapshot = AgentSessionLinkExecutionRuntime.agentSessionLinkDeliveryReadinessSnapshot(
+        let snapshot = AgentSessionLinkDeliveryReadiness.snapshot(
             session: self, endpointMatchesGrant: true, isClosing: false
         )
         return snapshot.hasWaitingPrompt || snapshot.hasPendingAskUser || snapshot.hasPendingUserInputRequest
@@ -342,15 +341,15 @@ extension AgentTabSession {
     func resetQuietLedgerForBinding() {
         let hadMask = !quietLedger.hiddenSourceIDs.isEmpty
         quietLedger = AgentRunQuietLedger()
-        quietTranscriptDisplayCache = nil
-        quietTranscriptArchiveDisplayCache = nil
+        uiState.quietTranscriptDisplayCacheStorage = nil
+        uiState.quietTranscriptArchiveDisplayCacheStorage = nil
         if hadMask { onQuietDisplayMaskChanged?(self) }
     }
 
     func quietDisplayMaskDidChange(since revision: UInt64) {
         guard quietLedger.displayMaskRevision != revision else { return }
-        quietTranscriptDisplayCache = nil
-        quietTranscriptArchiveDisplayCache = nil
+        uiState.quietTranscriptDisplayCacheStorage = nil
+        uiState.quietTranscriptArchiveDisplayCacheStorage = nil
         onQuietDisplayMaskChanged?(self)
     }
 

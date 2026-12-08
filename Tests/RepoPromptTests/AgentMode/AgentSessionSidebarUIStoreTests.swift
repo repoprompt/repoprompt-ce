@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 

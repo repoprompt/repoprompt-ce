@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime
 import RepoPromptSecureStorage

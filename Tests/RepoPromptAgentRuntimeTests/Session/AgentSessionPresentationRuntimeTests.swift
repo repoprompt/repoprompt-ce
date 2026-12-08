@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
@@ -80,28 +80,6 @@ final class AgentSessionPresentationRuntimeTests: XCTestCase {
         XCTAssertEqual(replacementEvents.refreshes, 0)
         hooks.requestUIRefresh(replacement, true)
         XCTAssertEqual(replacementEvents.refreshes, 1)
-    }
-
-    func testViewModelReplacementDetachesOldObjectAndCloseDrainsBeforeDetach() async throws {
-        var vm: AgentModeViewModel? = AgentModeViewModel(
-            testWindowID: -1406,
-            codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Presentation attachment cannot launch providers") }
-        )
-        let first = AgentTabSession(tabID: UUID())
-        vm?.test_installLiveSession(first)
-        let hooks = try XCTUnwrap(vm?.runtimeSessionStore.presentation.makeRunHooks())
-        hooks.setAgentRunActive(first, true)
-        XCTAssertEqual(vm?.tabsWithActiveAgentRun, [first.tabID])
-        let replacement = AgentTabSession(tabID: first.tabID)
-        vm?.test_installLiveSession(replacement)
-        hooks.setAgentRunActive(replacement, true)
-        hooks.setAgentRunActive(first, false)
-        XCTAssertEqual(vm?.tabsWithActiveAgentRun, [replacement.tabID], "Late predecessor settlement cannot clear a successor's activity")
-        XCTAssertNotNil(replacement.activeAgentRunStartedAt)
-        await vm?.prepareForWindowClose()
-        vm = nil
-        hooks.setAgentRunActive(replacement, false)
-        XCTAssertNil(replacement.activeAgentRunStartedAt)
     }
 
     func testReattachmentSeedsAlreadySettledStateWithoutReplayingCompletion() throws {

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentModeViewModel {
     /// Compatibility entry for local creation callers; saved admin targets prepare a writer before

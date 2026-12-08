@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 // App effects behind the structural `session_admin` handlers (link/unlink/reparent/adopt,

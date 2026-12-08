@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import RepoPromptDomainRuntime

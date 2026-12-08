@@ -4,15 +4,15 @@ import RepoPromptAIContracts
 /// The single synchronous application of a built transcript to runtime state. No active
 /// tab, UI publication, workspace model or provider factory participates in hydration.
 @MainActor
-enum AgentSessionTranscriptRuntime {
-    static func materializedProjection(for session: AgentTabSession) -> AgentTranscriptProjection {
+package enum AgentSessionTranscriptRuntime {
+    package static func materializedProjection(for session: AgentTabSession) -> AgentTranscriptProjection {
         let projection = session.isCompressedHistoryRevealed ? session.fullTranscriptProjection : session.workingTranscriptProjection
         return AgentTranscriptProjectionBuilder.tailWindowedProjection(
             from: projection, transcript: session.transcript, isExpanded: session.isTranscriptWindowExpanded
         )
     }
 
-    static func syncState(
+    package static func syncState(
         for session: AgentTabSession,
         projectionProtection: AgentTranscriptProjectionProtection
     ) -> AgentDerivedTranscriptSyncState {
@@ -27,7 +27,7 @@ enum AgentSessionTranscriptRuntime {
     }
 
     @discardableResult
-    static func apply(
+    package static func apply(
         _ presentation: AgentBuiltTranscriptPresentation,
         sourceItems: [AgentChatItem]? = nil,
         reconcilesQuietSourceRetirement: Bool = true,

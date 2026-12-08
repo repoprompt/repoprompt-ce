@@ -1,5 +1,6 @@
 import Cocoa
 import Combine
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 @testable import RepoPromptDomainRuntime

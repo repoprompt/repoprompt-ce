@@ -1,3 +1,4 @@
+import RepoPromptAgentRuntime
 #if DEBUG
     import Foundation
     import MCP

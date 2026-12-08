@@ -1,4 +1,5 @@
 import MCP
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 @testable import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore

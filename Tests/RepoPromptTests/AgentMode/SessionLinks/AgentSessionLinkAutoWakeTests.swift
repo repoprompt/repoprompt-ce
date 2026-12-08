@@ -4073,7 +4073,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             case "writer":
                 host.scope.replaceSessions([:])
                 host.scope.replaceSessions([session.tabID: session])
-            case "activation": activations.receiveWorkspaceSwitchNotification(host.scope.persistence.composition?.workspace())
+            case "activation": activations.receiveWorkspaceSwitchNotification(host.scope.persistence.composition?.workspace() as? WorkspaceModel)
             case "rebase":
                 var peer = originalAuthority
                 peer.commandWillExecuteForTesting = nil
@@ -4238,7 +4238,7 @@ final class AgentSessionLinkExecutionRuntimeTests: XCTestCase {
             }
             await gate.waitUntilEntered()
             switch change {
-            case "activation": activations.receiveWorkspaceSwitchNotification(f.scope.persistence.composition?.workspace())
+            case "activation": activations.receiveWorkspaceSwitchNotification(f.scope.persistence.composition?.workspace() as? WorkspaceModel)
             case "context": try await changeContext()
             case "writer":
                 host.scope.replaceSessions([:])

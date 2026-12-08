@@ -42,16 +42,7 @@ extension AgentModeRunService {
         let finalizeAttachmentsForTurn: (AgentTabSession, UUID?, DomainAgentRunAttachmentTurnDisposition) -> Void
     }
 
-    /// UI-only callbacks. Never authoritative for run lifecycle decisions.
-    ///
-    /// Authority: presentation projection.
-    struct RunPresentationHooks {
-        let setAgentRunActive: (AgentTabSession, Bool) -> Void
-        let requestUIRefresh: (AgentTabSession, Bool) -> Void
-        let notifyAgentTurnComplete: (AgentTabSession) -> Void
-        /// Defaulted so hosts and test doubles that predate failure notifications stay source-compatible.
-        var notifyAgentTurnFailed: (AgentTabSession, String?) -> Void = { _, _ in }
-    }
+    typealias RunPresentationHooks = AgentRunPresentationHooks
 
     /// Session binding/run-state observation invoked from the central run
     /// execution routing points. Not UI-only: alongside presentation binding
@@ -66,32 +57,9 @@ extension AgentModeRunService {
         let providerResolvedDefaultModel: (_ session: AgentTabSession, _ sourceRowID: UUID, _ previousModel: String, _ ownership: AgentRunOwnership) -> Void
     }
 
-    /// Recovery of queued, undelivered user work when a run settles before
-    /// delivery (restoring queued steering text back into the host composer).
-    ///
-    /// Authority: queued-work recovery projection.
-    struct QueuedWorkRecoveryHooks {
-        let restoreDraftText: (_ session: AgentTabSession, _ text: String, _ message: String, _ strategy: DraftRestorationStrategy) -> Void
-        var isCurrentSessionBinding: @MainActor (AgentTabSession, AgentRunStartStopFence) -> Bool = { session, fence in
-            fence.binding == session.persistentSessionBindingIdentity
-        }
+    typealias QueuedWorkRecoveryHooks = AgentQueuedWorkRecoveryHooks
 
-        /// Withdraws a run's initial user row whose send was refused by route verification before
-        /// any provider dispatch, restoring its text to an empty composer (see
-        /// `AgentSessionDraftRuntime.restoreRouteRefusedUnsentTurn`). Recovery does not require a composer.
-        var restoreRouteRefusedUnsentTurn: @MainActor (
-            _ session: AgentTabSession,
-            _ userItemID: UUID,
-            _ message: String
-        ) -> Void = { _, _, _ in }
-    }
-
-    /// Host persistence scheduling for session/tab state.
-    ///
-    /// Authority: persistence projection.
-    struct RunPersistenceHooks {
-        let scheduleSave: (AgentTabSession) -> Void
-    }
+    typealias RunPersistenceHooks = AgentRunPersistenceHooks
 
     /// Transcript projection of provider stream events and terminal finalization.
     ///

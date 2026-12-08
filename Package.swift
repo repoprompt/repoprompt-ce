@@ -309,6 +309,7 @@ let package = Package(
                 "RepoPromptAIContracts",
                 "RepoPromptCodexProvider",
                 "RepoPromptDomainRuntime",
+                "RepoPromptInstrumentation",
                 "RepoPromptPersistence",
                 "RepoPromptSettingsCore",
                 "RepoPromptShared",

@@ -1,33 +1,36 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 /// Runtime-only cancellation generation and binding-qualified managed-stop gate.
-struct AgentRunStopState {
-    private(set) var cancellationGeneration = UUID()
-    private(set) var cancellationCount: UInt64 = 0
+package struct AgentRunStopState {
+    package private(set) var cancellationGeneration = UUID()
+    package private(set) var cancellationCount: UInt64 = 0
     /// Advanced only by an explicit user or managed Stop. Queued cross-session deliveries key
     /// on this, so internal lifecycle cancellations (location change, instruction timeout,
     /// runtime shutdown) never withdraw an overseer's queued message as stopped.
-    private(set) var explicitStopGeneration = UUID()
-    private(set) var activeManagedStopID: UUID?
-    private(set) var activeManagedStopBinding: AgentPersistentSessionBindingIdentity?
-    private(set) var managedStopCleanupClaimed = false
-    private(set) var managedStopCleanupStarted = false
-    private(set) var managedStopClaimedAt: Date?
+    package private(set) var explicitStopGeneration = UUID()
+    package private(set) var activeManagedStopID: UUID?
+    package private(set) var activeManagedStopBinding: AgentPersistentSessionBindingIdentity?
+    package private(set) var managedStopCleanupClaimed = false
+    package private(set) var managedStopCleanupStarted = false
+    package private(set) var managedStopClaimedAt: Date?
+
+    package init() {}
 
     /// The single managed-stop bound: a claimed stop whose teardown outlives this deadline is
     /// retired. Provider-switch forcing waits on the same source, never a second number.
-    static let managedStopDeadlineSeconds: TimeInterval = 30
+    package static let managedStopDeadlineSeconds: TimeInterval = 30
 
-    mutating func invalidateScheduledStarts() {
+    package mutating func invalidateScheduledStarts() {
         cancellationGeneration = UUID()
         cancellationCount &+= 1
     }
 
-    mutating func invalidateQueuedDeliveries() {
+    package mutating func invalidateQueuedDeliveries() {
         explicitStopGeneration = UUID()
     }
 
-    mutating func claimManagedStop(id: UUID, binding: AgentPersistentSessionBindingIdentity) -> Bool {
+    package mutating func claimManagedStop(id: UUID, binding: AgentPersistentSessionBindingIdentity) -> Bool {
         // An in-place rebind retires the previous gate even if its cleanup timed out. Its
         // late release still carries the old binding and cannot release this successor.
         if activeManagedStopBinding != binding {
@@ -42,7 +45,7 @@ struct AgentRunStopState {
         return true
     }
 
-    mutating func releaseManagedStop(id: UUID, binding: AgentPersistentSessionBindingIdentity) -> Bool {
+    package mutating func releaseManagedStop(id: UUID, binding: AgentPersistentSessionBindingIdentity) -> Bool {
         guard activeManagedStopID == id, activeManagedStopBinding == binding else { return false }
         clearManagedStop()
         return true
@@ -56,19 +59,19 @@ struct AgentRunStopState {
         managedStopClaimedAt = nil
     }
 
-    mutating func markCleanupStarted(id: UUID, binding: AgentPersistentSessionBindingIdentity) {
+    package mutating func markCleanupStarted(id: UUID, binding: AgentPersistentSessionBindingIdentity) {
         guard activeManagedStopID == id, activeManagedStopBinding == binding else { return }
         managedStopCleanupStarted = true
     }
 
-    mutating func markCleanupUnclaimedIfNeverStarted(id: UUID, binding: AgentPersistentSessionBindingIdentity) {
+    package mutating func markCleanupUnclaimedIfNeverStarted(id: UUID, binding: AgentPersistentSessionBindingIdentity) {
         guard activeManagedStopID == id, activeManagedStopBinding == binding,
               !managedStopCleanupStarted
         else { return }
         managedStopCleanupClaimed = false
     }
 
-    mutating func forceRetireUnclaimedStop(
+    package mutating func forceRetireUnclaimedStop(
         binding: AgentPersistentSessionBindingIdentity?,
         runIsTerminal: Bool = false,
         now: Date = Date(),
@@ -82,18 +85,18 @@ struct AgentRunStopState {
         return true
     }
 
-    func isStopping(binding: AgentPersistentSessionBindingIdentity?) -> Bool {
+    package func isStopping(binding: AgentPersistentSessionBindingIdentity?) -> Bool {
         activeManagedStopID != nil && activeManagedStopBinding == binding
     }
 
     #if DEBUG
-        mutating func test_ageManagedStopClaim(by interval: TimeInterval) {
+        package mutating func test_ageManagedStopClaim(by interval: TimeInterval) {
             managedStopClaimedAt = managedStopClaimedAt?.addingTimeInterval(-interval)
         }
     #endif
 }
 
-extension AgentRunStartStopFence {
+package extension AgentRunStartStopFence {
     @MainActor
     init(session: AgentTabSession) {
         self.init(
@@ -146,8 +149,8 @@ extension AgentRunStartStopFence {
 
 /// Exact-object claim installed synchronously after the management fence.
 @MainActor
-struct AgentRunCancellationAdmission {
-    enum Scope {
+package struct AgentRunCancellationAdmission {
+    package enum Scope {
         case activeRun
         case pendingStart
         /// An exact runtime wait can predate run ownership. Only its originating wait claim
@@ -155,17 +158,39 @@ struct AgentRunCancellationAdmission {
         case instructionWaitTimeout
     }
 
-    let scope: Scope
-    let session: AgentTabSession
-    let binding: AgentPersistentSessionBindingIdentity
-    let expectedOwnership: AgentRunOwnership?
-    let expectedRunID: UUID?
-    let cancellationGeneration: UUID
-    let pendingStartFence: AgentRunStartStopFence?
-    var expectedComposerAttemptID: UUID?
-    let validateAndClaim: @MainActor () -> Bool
+    package let scope: Scope
+    package let session: AgentTabSession
+    package let binding: AgentPersistentSessionBindingIdentity
+    package let expectedOwnership: AgentRunOwnership?
+    package let expectedRunID: UUID?
+    package let cancellationGeneration: UUID
+    package let pendingStartFence: AgentRunStartStopFence?
+    package var expectedComposerAttemptID: UUID?
+    package let validateAndClaim: @MainActor () -> Bool
 
-    func claim(for candidate: AgentTabSession) -> Bool {
+    package init(
+        scope: Scope,
+        session: AgentTabSession,
+        binding: AgentPersistentSessionBindingIdentity,
+        expectedOwnership: AgentRunOwnership?,
+        expectedRunID: UUID?,
+        cancellationGeneration: UUID,
+        pendingStartFence: AgentRunStartStopFence?,
+        expectedComposerAttemptID: UUID? = nil,
+        validateAndClaim: @escaping @MainActor () -> Bool
+    ) {
+        self.scope = scope
+        self.session = session
+        self.binding = binding
+        self.expectedOwnership = expectedOwnership
+        self.expectedRunID = expectedRunID
+        self.cancellationGeneration = cancellationGeneration
+        self.pendingStartFence = pendingStartFence
+        self.expectedComposerAttemptID = expectedComposerAttemptID
+        self.validateAndClaim = validateAndClaim
+    }
+
+    package func claim(for candidate: AgentTabSession) -> Bool {
         guard candidate === session,
               candidate.persistentSessionBindingIdentity == binding,
               candidate.stopState.cancellationGeneration == cancellationGeneration
@@ -187,10 +212,10 @@ struct AgentRunCancellationAdmission {
             guard candidate.activeRunOwnership == nil,
                   pendingStartFence?.permitsStart(of: candidate) ?? true else { return false }
             if let expectedComposerAttemptID {
-                guard let start = candidate.composerStartCancellation,
+                guard let start = candidate.composerStartCancellationStorage,
                       start.attemptID == expectedComposerAttemptID, start.canWithdraw(on: candidate) else { return false }
             } else {
-                guard candidate.composerStartCancellation == nil,
+                guard candidate.composerStartCancellationStorage == nil,
                       candidate.mcpFollowUpRunPending || !candidate.pendingInstructions.isEmpty else { return false }
             }
         }
@@ -200,18 +225,18 @@ struct AgentRunCancellationAdmission {
 
 /// Causal observation of this cancellation's primary terminal commit, not a lifecycle re-read.
 @MainActor
-final class AgentRunCancellationOutcomeRecorder {
-    let expectedOwnership: AgentRunOwnership
-    let expectedRunID: UUID?
-    let expectedBinding: AgentPersistentSessionBindingIdentity
-    var onAcceptedPrimaryPublication: ((AgentRunTerminalCommitRevision) -> Void)?
+package final class AgentRunCancellationOutcomeRecorder {
+    package let expectedOwnership: AgentRunOwnership
+    package let expectedRunID: UUID?
+    package let expectedBinding: AgentPersistentSessionBindingIdentity
+    package var onAcceptedPrimaryPublication: ((AgentRunTerminalCommitRevision) -> Void)?
 
-    private(set) var initiatedCancellation = false
-    private(set) var primaryRevision: AgentRunTerminalCommitRevision?
-    private(set) var publicationResult: AgentRunTerminalPublicationResult?
-    private(set) var teardownCompleted = false
+    package private(set) var initiatedCancellation = false
+    package private(set) var primaryRevision: AgentRunTerminalCommitRevision?
+    package private(set) var publicationResult: AgentRunTerminalPublicationResult?
+    package private(set) var teardownCompleted = false
 
-    init(
+    package init(
         expectedOwnership: AgentRunOwnership,
         expectedRunID: UUID?,
         expectedBinding: AgentPersistentSessionBindingIdentity,
@@ -223,11 +248,11 @@ final class AgentRunCancellationOutcomeRecorder {
         self.onAcceptedPrimaryPublication = onAcceptedPrimaryPublication
     }
 
-    func recordCancellationInitiated() {
+    package func recordCancellationInitiated() {
         initiatedCancellation = true
     }
 
-    func recordPrimaryPublication(
+    package func recordPrimaryPublication(
         revision: AgentRunTerminalCommitRevision,
         result: AgentRunTerminalPublicationResult,
         session: AgentTabSession
@@ -245,7 +270,7 @@ final class AgentRunCancellationOutcomeRecorder {
         }
     }
 
-    func recordTeardownCompleted() {
+    package func recordTeardownCompleted() {
         teardownCompleted = true
     }
 }

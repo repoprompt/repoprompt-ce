@@ -1,75 +1,75 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptCodexProvider
+import RepoPromptDomainRuntime
 
 /// Owned presentation, viewport, transcript-projection cache, and streaming-display buffer state
 /// for an `AgentTabSession`. Explicitly separated from authoritative runtime, persistence, and
 /// oversight state.
 @MainActor
-struct AgentTabSessionUIState {
+package struct AgentTabSessionUIState {
     // MARK: - Viewport & Expansion
 
-    var transcriptViewportState: AgentTranscriptViewportState = .liveBottom
-    var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState = .armed
-    var isCompressedHistoryRevealed: Bool = false
-    var isTranscriptWindowExpanded: Bool = false
+    package var transcriptViewportState: AgentTranscriptViewportState = .liveBottom
+    package var transcriptAutoFollowArmingState: AgentTranscriptAutoFollowArmingState = .armed
+    package var isCompressedHistoryRevealed: Bool = false
+    package var isTranscriptWindowExpanded: Bool = false
 
     // MARK: - Transcript Projection Caches & Derived Refresh Scheduling
 
-    var baseTranscriptProjection: AgentTranscriptProjection = .empty
-    var fullTranscriptProjection: AgentTranscriptProjection = .empty
-    var workingTranscriptProjection: AgentTranscriptProjection = .empty
-    var transcriptProjection: AgentTranscriptProjection = .empty
-    var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
-    var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
+    package var baseTranscriptProjection: AgentTranscriptProjection = .empty
+    package var fullTranscriptProjection: AgentTranscriptProjection = .empty
+    package var workingTranscriptProjection: AgentTranscriptProjection = .empty
+    package var transcriptProjection: AgentTranscriptProjection = .empty
+    package var turnProjectionCaches: [UUID: AgentTranscriptTurnProjectionCache] = [:]
+    package var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot = .empty {
         didSet {
-            quietTranscriptDisplayCache = nil
-            quietTranscriptArchiveDisplayCache = nil
+            quietTranscriptDisplayCacheStorage = nil
+            quietTranscriptArchiveDisplayCacheStorage = nil
         }
     }
 
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache?
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive?
-    var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
-    var transcriptCanonicalVisibleRowCount: Int = 0
-    var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
-    var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
-    var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
-    var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
-    var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] = [:]
-    var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
-    var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
-    var derivedTranscriptRefreshTask: Task<Void, Never>?
-    var derivedTranscriptRefreshGeneration: UInt64 = 0
-    var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
+    package var quietTranscriptDisplayCacheStorage: Any?
+    package var quietTranscriptArchiveDisplayCacheStorage: Any?
+    package var transcriptProjectionProtection: AgentTranscriptProjectionProtection = .none
+    package var transcriptCanonicalVisibleRowCount: Int = 0
+    package var transcriptProjectionCounts: AgentTranscriptProjectionCounts = .zero
+    package var transcriptAnalyticsSnapshot: AgentTranscriptAnalyticsSnapshot = .init()
+    package var transcriptPerformanceSnapshot: AgentTranscriptPerformanceSnapshot = .empty
+    package var rawToolResultPayloadRenderRevisionByItemID: [UUID: Int] = [:]
+    package var agentMessageRuntimeFootersByItemID: [UUID: AgentMessageRuntimeFooter] = [:]
+    package var pendingSourceItemsMutationSummary: AgentPendingSourceItemsMutationSummary?
+    package var pendingDerivedTranscriptRefreshReason: AgentDerivedTranscriptRefreshReason?
+    package var derivedTranscriptRefreshTask: Task<Void, Never>?
+    package var derivedTranscriptRefreshGeneration: UInt64 = 0
+    package var derivedTranscriptSyncState: AgentDerivedTranscriptSyncState?
 
     // MARK: - Transient Auto-Effort Feedback, Running Status & Streaming Display Buffers
 
     /// Last Auto Effort service choice submitted for this tab, plus a transient in-flight indication.
     /// Neither changes the user's manual model/effort selection or persisted session state.
-    var autoEffortFeedback: AutoEffortTurnFeedback?
-    var autoEffortJudgmentID: UUID?
-    var runningStatusSource: AgentRunningStatusSource?
-    var nativeControlProgressID: UUID?
-    var claudeReasoningStatusBuffer: String = ""
-    var claudeReasoningStatusPendingText: String?
-    var claudeReasoningStatusFlushTask: Task<Void, Never>?
-    var codexReasoningSegmentsByKey: [String: AgentCodexReasoningSegmentState] = [:]
-    var activeReasoningItemID: UUID?
-    var reasoningItemIDsByGroupID: [String: UUID] = [:]
-    var pendingAssistantDelta: String = ""
-    var pendingCodexAssistantScope: CodexItemScope?
-    var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
-    var assistantDeltaFlushTask: Task<Void, Never>?
-    var assistantDeltaTaskGeneration: UInt64 = 0
-    var assistantDeltaFlushGeneration: UInt64 = 0
-    var pendingCommandRunningByKey: [String: CodexCommandExecutionRunningUpdate] = [:]
-    var pendingCommandRunningFlushTask: Task<Void, Never>?
-    var pendingCommandRunningFlushUsesLiveOutputDelay: Bool = false
-    var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] = [:]
-    var bashLiveExecutionKeyByTranscriptItemID: [UUID: String] = [:]
+    package var autoEffortFeedback: AutoEffortTurnFeedback?
+    package var autoEffortJudgmentID: UUID?
+    package var runningStatusSource: AgentRunningStatusSource?
+    package var nativeControlProgressID: UUID?
+    package var claudeReasoningStatusBuffer: String = ""
+    package var claudeReasoningStatusPendingText: String?
+    package var claudeReasoningStatusFlushTask: Task<Void, Never>?
+    package var codexReasoningSegmentsByKey: [String: AgentCodexReasoningSegmentState] = [:]
+    package var activeReasoningItemID: UUID?
+    package var reasoningItemIDsByGroupID: [String: UUID] = [:]
+    package var pendingAssistantDelta: String = ""
+    package var pendingCodexAssistantScope: CodexItemScope?
+    package var codexAssistantRowIDByScope: [CodexItemScope: UUID] = [:]
+    package var assistantDeltaFlushTask: Task<Void, Never>?
+    package var assistantDeltaTaskGeneration: UInt64 = 0
+    package var assistantDeltaFlushGeneration: UInt64 = 0
+    package var pendingCommandRunningByKey: [String: CodexCommandExecutionRunningUpdate] = [:]
+    package var pendingCommandRunningFlushTask: Task<Void, Never>?
+    package var pendingCommandRunningFlushUsesLiveOutputDelay: Bool = false
+    package var bashLiveExecutionByKey: [String: AgentBashLiveExecutionState] = [:]
+    package var bashLiveExecutionKeyByTranscriptItemID: [UUID: String] = [:]
 
-    mutating func cancelEphemeralPresentationTasks() {
+    package mutating func cancelEphemeralPresentationTasks() {
         derivedTranscriptRefreshTask?.cancel()
         derivedTranscriptRefreshTask = nil
         pendingDerivedTranscriptRefreshReason = nil
@@ -83,7 +83,7 @@ struct AgentTabSessionUIState {
 }
 
 @MainActor
-extension AgentTabSession {
+package extension AgentTabSession {
     var transcriptViewportState: AgentTranscriptViewportState {
         get { uiState.transcriptViewportState }
         set { uiState.transcriptViewportState = newValue }
@@ -133,16 +133,6 @@ extension AgentTabSession {
     var archivedTranscriptSnapshot: AgentArchivedTranscriptSnapshot {
         get { uiState.archivedTranscriptSnapshot }
         set { uiState.archivedTranscriptSnapshot = newValue }
-    }
-
-    var quietTranscriptDisplayCache: AgentQuietTranscriptDisplayCache? {
-        get { uiState.quietTranscriptDisplayCache }
-        set { uiState.quietTranscriptDisplayCache = newValue }
-    }
-
-    var quietTranscriptArchiveDisplayCache: AgentQuietTranscriptDisplayCache.Archive? {
-        get { uiState.quietTranscriptArchiveDisplayCache }
-        set { uiState.quietTranscriptArchiveDisplayCache = newValue }
     }
 
     var transcriptProjectionProtection: AgentTranscriptProjectionProtection {

@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {

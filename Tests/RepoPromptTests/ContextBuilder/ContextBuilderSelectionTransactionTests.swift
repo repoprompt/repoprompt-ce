@@ -1,6 +1,7 @@
 import Foundation
 import MCP
 import os
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 @testable import RepoPromptApp
 import RepoPromptCodexProvider

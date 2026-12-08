@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptShared
 
 /// A strict, non-repairing metadata-index read. Unlike sidebar/history loading, this path never

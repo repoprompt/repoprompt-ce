@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import KeyboardShortcuts
+import RepoPromptAgentRuntime
 import RepoPromptDesignSystem
 import RepoPromptInstrumentation
 import RepoPromptSettingsCore

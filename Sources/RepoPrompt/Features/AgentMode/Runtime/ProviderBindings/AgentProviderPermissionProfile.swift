@@ -7,7 +7,7 @@ import RepoPromptAIContracts
 /// runs use the sub-agent permission policy: Safe Managed by default, optional inherited
 /// provider settings, or one concrete provider-native override without mutating direct-agent
 /// preferences.
-enum AgentProviderPermissionProfile: Equatable {
+enum AgentProviderPermissionProfile: Hashable {
     case userConfigured
     case mcpSafeDefaults
     case providerOverride(AgentProviderPermissionLevelID)

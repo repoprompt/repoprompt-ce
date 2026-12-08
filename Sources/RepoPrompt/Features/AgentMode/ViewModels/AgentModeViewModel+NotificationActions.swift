@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 /// Notification-action capability surface. Every mutator re-checks the exact pending id and reports

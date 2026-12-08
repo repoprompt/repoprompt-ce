@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 
 /// A cancellation never retargets after suspension, even to a successor run of the same session.
 @MainActor

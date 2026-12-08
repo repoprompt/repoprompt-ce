@@ -1,9 +1,8 @@
 import Foundation
-import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 
-enum AgentSourceItemsMutation {
+package enum AgentSourceItemsMutation {
     case append(index: Int, itemKind: AgentChatItemKind)
     case replace(index: Int, previousKind: AgentChatItemKind, currentKind: AgentChatItemKind)
     case mutate(index: Int, itemKind: AgentChatItemKind)
@@ -12,7 +11,7 @@ enum AgentSourceItemsMutation {
     case structural
     case metadataRange(ClosedRange<Int>)
 
-    var changedIndexRange: ClosedRange<Int>? {
+    package var changedIndexRange: ClosedRange<Int>? {
         switch self {
         case let .append(index, _),
              let .replace(index, _, _),
@@ -26,7 +25,7 @@ enum AgentSourceItemsMutation {
         }
     }
 
-    var touchesUserItem: Bool {
+    package var touchesUserItem: Bool {
         switch self {
         case let .append(_, itemKind),
              let .mutate(_, itemKind),
@@ -41,7 +40,7 @@ enum AgentSourceItemsMutation {
         }
     }
 
-    var isStructural: Bool {
+    package var isStructural: Bool {
         switch self {
         case .remove, .replaceAll, .structural:
             true
@@ -51,15 +50,15 @@ enum AgentSourceItemsMutation {
     }
 }
 
-struct AgentPendingSourceItemsMutationSummary: Equatable {
-    var earliestChangedIndex: Int
-    var latestChangedIndex: Int
-    var containsRemoval: Bool
-    var containsReplaceAll: Bool
-    var containsUserMutation: Bool
-    var containsStructuralMutation: Bool
+package struct AgentPendingSourceItemsMutationSummary: Equatable {
+    package var earliestChangedIndex: Int
+    package var latestChangedIndex: Int
+    package var containsRemoval: Bool
+    package var containsReplaceAll: Bool
+    package var containsUserMutation: Bool
+    package var containsStructuralMutation: Bool
 
-    init(_ mutation: AgentSourceItemsMutation) {
+    package init(_ mutation: AgentSourceItemsMutation) {
         let changedRange = mutation.changedIndexRange
         earliestChangedIndex = changedRange?.lowerBound ?? 0
         latestChangedIndex = changedRange?.upperBound ?? Int.max
@@ -75,7 +74,7 @@ struct AgentPendingSourceItemsMutationSummary: Equatable {
         containsStructuralMutation = mutation.isStructural
     }
 
-    mutating func merge(_ mutation: AgentSourceItemsMutation) {
+    package mutating func merge(_ mutation: AgentSourceItemsMutation) {
         if let changedRange = mutation.changedIndexRange {
             earliestChangedIndex = min(earliestChangedIndex, changedRange.lowerBound)
             latestChangedIndex = max(latestChangedIndex, changedRange.upperBound)
@@ -93,7 +92,7 @@ struct AgentPendingSourceItemsMutationSummary: Equatable {
         containsStructuralMutation = containsStructuralMutation || mutation.isStructural
     }
 
-    var allowsIncrementalFinalTurnRebuild: Bool {
+    package var allowsIncrementalFinalTurnRebuild: Bool {
         !containsRemoval
             && !containsReplaceAll
             && !containsUserMutation
@@ -105,15 +104,15 @@ struct AgentPendingSourceItemsMutationSummary: Equatable {
 /// prerequisite for persistence or control publication. Existing session and save owners retain
 /// their lifecycle, binding, restoration and durable-effect authority.
 @MainActor
-final class AgentSessionObservationRuntime {
+package final class AgentSessionObservationRuntime {
     private weak var scope: AgentSessionRuntimeStore.Scope?
-    var coalescesDerivedRefresh: () -> Bool = { true }
+    package var coalescesDerivedRefresh: () -> Bool = { true }
 
-    init(scope: AgentSessionRuntimeStore.Scope) {
+    package init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
     }
 
-    func install(on session: AgentTabSession) {
+    package func install(on session: AgentTabSession) {
         session.onSourceItemsChanged = { [self] session, mutation in
             guard let scope, scope.sessions[session.tabID] === session, !scope.hasReleasedWriterClaims else { return }
             // Source mutations never release a restoration baseline. Durability starts from the
@@ -151,13 +150,13 @@ final class AgentSessionObservationRuntime {
             }
             scope.presentation.runStateChanged(session)
         }
-        scope?.mcp.installStateObservation(for: session)
+        scope?.appHooks.installSessionStateObservation(session)
     }
 
     /// Derived projections may follow an unbound local draft, but a persistent session must
     /// belong to this scope's unique writer. Sidebar projections never elect that writer.
     /// The loaded-state exception preserves cancelled local source-drift presentation only.
-    func canSynchronizeDerivedTranscript(
+    package func canSynchronizeDerivedTranscript(
         for session: AgentTabSession,
         requiringLoadedPersistedState: Bool = true
     ) -> Bool {
@@ -174,7 +173,7 @@ final class AgentSessionObservationRuntime {
     /// The terminal barrier invokes this after settling attempt state and before capturing its
     /// publication revision. Use the originating writer, not new-command admission: retirement
     /// must still finish an accepted turn. Optional presentation cleanup cannot replace that writer.
-    func prepareTerminalPublication(for session: AgentTabSession) {
+    package func prepareTerminalPublication(for session: AgentTabSession) {
         guard let scope, let sessionID = session.activeAgentSessionID,
               case let .unique(writer) = scope.resolveWriter(sessionID: sessionID),
               writer.scope === scope, writer.session === session else { return }
@@ -186,7 +185,7 @@ final class AgentSessionObservationRuntime {
     }
 
     @discardableResult
-    func catchUpDerivedTranscriptIfNeeded(
+    package func catchUpDerivedTranscriptIfNeeded(
         for session: AgentTabSession,
         reason: AgentDerivedTranscriptRefreshReason,
         validateProjectionIntegrity: Bool = false,

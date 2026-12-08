@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 extension AgentSavedSessionTargetLoader {
     /// Read-only catalog inputs, not a second catalog or a window census. The owner supplies live
@@ -247,7 +248,7 @@ extension AgentSavedSessionTargetLoader {
         }
     }
 
-    private static func sameStorage(_ lhs: WorkspaceModel, _ rhs: WorkspaceModel) -> Bool {
+    private static func sameStorage(_ lhs: any AgentSessionWorkspaceTarget, _ rhs: any AgentSessionWorkspaceTarget) -> Bool {
         lhs.id == rhs.id && WorkspaceSessionSidecarMigration.workspaceDirectory(
             for: lhs, root: AgentSessionDataService.defaultWorkspaceRootURL()
         ).standardizedFileURL == WorkspaceSessionSidecarMigration.workspaceDirectory(

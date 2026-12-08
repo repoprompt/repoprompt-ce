@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 /// Per-session serialization of writer-owned placement flushes. Only the durable write is queued;
 /// the admitted writer applies in-memory placement synchronously before scheduling it.

@@ -1,5 +1,5 @@
 import Foundation
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import XCTest
 
@@ -11,7 +11,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         let service = AgentSessionDataService()
         var phases: [AgentSessionRequiredSavePhase] = []
         let outcome = try await fixture.write(observingPhase: { phases.append($0) }) { payload, workspace, count in
-            try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+            try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
         }
         guard case let .written(url) = outcome else { return XCTFail("Exact writer must persist") }
         let loaded = try await service.loadAgentSession(from: url)
@@ -58,7 +58,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
             var phases: [AgentSessionRequiredSavePhase] = []
             let task = Task { @MainActor in
                 try await fixture.write(storageIsCurrent: { storageCurrent }, observingPhase: { phases.append($0) }) { payload, workspace, count in
-                    let url = try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+                    let url = try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
                     await withCheckedContinuation { release = $0
                         entered.fulfill()
                     }
@@ -116,7 +116,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
                 }, observingPhase: { phases.append($0) }) { payload, workspace, count in
                     writes += 1
                     return try await AgentSessionDataService.shared.saveAgentSession(
-                        payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                        payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
                     )
                 }
             }
@@ -148,7 +148,7 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         var committedURL: URL?
         do {
             _ = try await fixture.write(observingPhase: { phases.append($0) }) { payload, workspace, count in
-                committedURL = try await service.saveAgentSession(payload, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
+                committedURL = try await service.saveAgentSession(payload, for: AgentSessionWorkspaceDescriptor(workspace), preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count)
                 throw CancellationError()
             }
             XCTFail("Saver cancellation must propagate")
@@ -165,13 +165,13 @@ final class AgentSessionPayloadWriterTests: XCTestCase {
         let store = AgentSessionRuntimeStore()
         let scope: AgentSessionRuntimeStore.Scope
         let session = AgentTabSession(tabID: UUID())
-        let workspace: WorkspaceModel
+        let workspace: AgentSessionWorkspaceDescriptor
         let payload: AgentSession
         let writer: AgentSessionRuntimeStore.Writer
         let token: AgentSessionSaveCommitToken
 
         init() throws {
-            workspace = WorkspaceModel(name: "Runtime writer", repoPaths: [], customStoragePath: root)
+            workspace = AgentSessionWorkspaceDescriptor(id: UUID(), name: "Runtime writer", customStoragePath: root)
             scope = store.makeScope()
             let sessionID = UUID()
             session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspace.id))

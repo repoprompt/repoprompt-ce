@@ -861,7 +861,7 @@ fi
 
 # Session binding and execution state belong to the Agent Mode runtime.
 # The view model exposes a source-compatibility typealias for the same owner.
-agent_tab_session_source="Sources/RepoPrompt/Features/AgentMode/Runtime/AgentTabSession.swift"
+agent_tab_session_source="Sources/RepoPromptAgentRuntime/Session/AgentTabSession.swift"
 agent_mode_types_source="Sources/RepoPrompt/Features/AgentMode/ViewModels/AgentModeViewModel+Types.swift"
 if ! grep -q -F 'final class AgentTabSession:' "$agent_tab_session_source"; then
   fail "required AgentTabSession runtime owner missing: $agent_tab_session_source"
@@ -872,7 +872,8 @@ fi
 print_matches \
   "Agent Mode runtime source references the view-model-qualified session alias (use AgentTabSession)" \
   grep -R -n -F 'AgentModeViewModel.TabSession' \
-    Sources/RepoPrompt/Features/AgentMode/Runtime
+    Sources/RepoPrompt/Features/AgentMode/Runtime \
+    Sources/RepoPromptAgentRuntime
 
 # 7. Removed IDE-era Prompt selected-files panel and Prompt-owned preset bottom bar
 # artifacts must not return. The live compact selected-files surface is

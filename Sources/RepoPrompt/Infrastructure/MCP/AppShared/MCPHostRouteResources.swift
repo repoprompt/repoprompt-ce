@@ -1,6 +1,7 @@
 import Foundation
 import Logging
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptMCPServer
 import RepoPromptWorkspaceContext

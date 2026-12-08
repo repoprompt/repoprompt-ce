@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptSettingsCore
 
 /// Proactive maintenance is based on a live Claude occupancy count and a provider-vouched

@@ -1,5 +1,5 @@
 import CryptoKit
-@testable import RepoPromptApp
+@testable import RepoPromptAgentRuntime
 import XCTest
 
 final class AgentSelfCompactStateTests: XCTestCase {
