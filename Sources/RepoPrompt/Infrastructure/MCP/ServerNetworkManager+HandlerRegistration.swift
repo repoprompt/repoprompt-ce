@@ -125,13 +125,18 @@ extension ServerNetworkManager {
         let hydrated: Bool
         let runID: UUID?
         let shapingRoute: AgentSessionLinkRunCatalogRouteToken?
+        let advertisementRevision: UInt64
+        let offerExpiresAt: Date?
     }
 
     private func listTools(incarnation: RunCatalogSocketIncarnation) async throws -> ListTools.Result {
-        guard runCatalogSocketIsCurrent(incarnation) else { return ListTools.Result(tools: []) }
+        guard runCatalogSocketIsCurrent(incarnation) else { throw MCPError.internalError("Tool catalog not ready. Please retry.") }
         let completed = try await listToolsWithinScope(incarnation: incarnation)
+        try Task.checkCancellation()
         func responseIsCurrent() -> Bool {
             runCatalogSocketIsCurrent(incarnation) && runIDByConnectionID[incarnation.connectionID] == completed.runID
+                && Self.catalogAdvertisementRevision == completed.advertisementRevision
+                && (completed.offerExpiresAt.map { Date() < $0 } ?? true)
                 && (completed.shapingRoute == nil || isCurrentCatalogRouteToken(completed.shapingRoute))
         }
         if let commitList = completed.completion.commitList {
@@ -152,6 +157,7 @@ extension ServerNetworkManager {
                 runID: completed.runID,
                 needsRelist: completed.completion.needsRelist || completed.hydrated
             )
+            try Task.checkCancellation()
             guard responseIsCurrent(), !completed.completion.requiresRetry else {
                 throw MCPError.internalError("Tool catalog not ready. Please retry.")
             }
@@ -248,6 +254,8 @@ extension ServerNetworkManager {
         #else
             let offerRoute = resolvedOfferRoute
         #endif
+        // Settings can invalidate the sample before the per-run relist is delivered.
+        let advertisementRevision = Self.catalogAdvertisementRevision
         let offerInputs: MCPRunCatalogOfferInputs? = if let offerRoute {
             await runCatalogOfferInputs(route: offerRoute)
         } else {
@@ -354,6 +362,7 @@ extension ServerNetworkManager {
         #endif
         guard listOwnerIsCurrent() else { throw MCPError.internalError("Tool catalog not ready. Please retry.") }
         let returnedSessionLinkPresence = tools.contains { $0.name == MCPWindowToolName.agentSessionLink }
+        let qualifiedOfferExpiry = offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil
         let completion = try await completeRunCatalogObservation(
             connectionID: connectionID,
             incarnation: incarnation,
@@ -363,7 +372,7 @@ extension ServerNetworkManager {
             returnedCatalog: Dictionary(grouping: tools, by: \.name),
             // Capture barriers and deadlines must belong to the exact route used for shaping.
             offerInputs: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerInputs : nil,
-            offerExpiresAt: offerRoute == sessionLinkGrantSnapshot?.routeToken ? offerExpiresAt : nil,
+            offerExpiresAt: qualifiedOfferExpiry,
             catalogStartWatermark: catalogStartWatermark,
             catalogStartProjectionRevision: catalogStartProjectionRevision
         )
@@ -379,7 +388,9 @@ extension ServerNetworkManager {
             completion: completion,
             hydrated: hydrated,
             runID: offerRunID,
-            shapingRoute: sessionLinkGrantSnapshot?.routeToken
+            shapingRoute: sessionLinkGrantSnapshot?.routeToken,
+            advertisementRevision: advertisementRevision,
+            offerExpiresAt: qualifiedOfferExpiry
         )
     }
 

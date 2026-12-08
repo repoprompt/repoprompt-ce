@@ -980,7 +980,7 @@ extension ServerNetworkManager {
                 )
                 // Registered first, so the re-list this triggers cannot settle ahead of the waiter.
                 Task { [weak self] in
-                    await self?.requestRunCatalogRelist(runID: runID)
+                    await self?.requestRunCatalogRelist(runID: runID, waiterID: waiterID)
                 }
             }
         } onCancel: {
@@ -1000,13 +1000,15 @@ extension ServerNetworkManager {
     /// alone could then only time out, which surfaced as a refused send for an overseer that was
     /// correctly linked.
     ///
-    /// A redundant `tools/list` is idempotent and advertisement is never authority, so nudging a
-    /// connection that is already current costs one extra round trip and nothing else.
-    private func requestRunCatalogRelist(runID: UUID) async {
+    /// Retirement or cancellation can settle this waiter before its task runs. An old waiter
+    /// cannot invalidate a successor catalog that happens to reuse the same run ID.
+    private func requestRunCatalogRelist(runID: UUID, waiterID: UUID) async {
+        guard runCatalogWaitersByRunID[runID]?[waiterID] != nil else { return }
         advanceRunCatalogCausalWatermark(for: runID)
         for (connectionID, mappedRunID) in runIDByConnectionID
             where mappedRunID == runID && !connectionsBeingRemoved.contains(connectionID)
         {
+            guard runCatalogWaitersByRunID[runID]?[waiterID] != nil else { return }
             guard runIDByConnectionID[connectionID] == runID,
                   pendingPolicyApplicationIDByConnectionID[connectionID] == nil,
                   pendingPolicyApplicationIDByRunID[runID] == nil else { continue }

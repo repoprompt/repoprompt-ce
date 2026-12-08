@@ -1775,6 +1775,35 @@ import XCTest
             }
         }
 
+        func testCatalogResponseRejectsAdvertisementChangeBeforeStaging() async throws {
+            try await withReadyRunCatalogAgent { manager, agent, _, _ in
+                let before = await manager.debugRunCatalogProjection(for: agent.runID)
+                let gate = TestReleaseFence(name: "Catalog response shaped before a settings revision")
+                await manager.debugSetAfterExpectedCatalogSurfaceForTesting { await gate.enterAndWait() }
+                let held = Task { try await agent.endpoint.client.request(method: "tools/list", params: [:], timeoutSeconds: 10) }
+                do {
+                    guard await gate.waitUntilEntered() else { throw CancellationError() }
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    // Settings invalidate synchronously before a coalesced relist can advance the run watermark.
+                    ServerNetworkManager.catalogAdvertisementDidChange()
+                    gate.release()
+                    let response = try await held.value
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.rawJSON.utf8)) as? [String: Any])
+                    XCTAssertEqual((object["id"] as? NSNumber)?.intValue, response.id)
+                    XCTAssertNil(object["result"])
+                    let error = try XCTUnwrap(object["error"] as? [String: Any], response.rawJSON)
+                    XCTAssertTrue((error["message"] as? String)?.contains("Please retry") == true)
+                    let after = await manager.debugRunCatalogProjection(for: agent.runID)
+                    XCTAssertEqual(after, before)
+                } catch {
+                    await manager.debugSetAfterExpectedCatalogSurfaceForTesting(nil)
+                    gate.release()
+                    _ = try? await held.value
+                    throw error
+                }
+            }
+        }
+
         func testUnrelatedRunCatalogPublicationDoesNotInvalidateHeldList() async throws {
             try await withReadyRunCatalogAgent { manager, agent, _, route in
                 let beforeRaw = await manager.debugRunCatalogProjection(for: agent.runID)
