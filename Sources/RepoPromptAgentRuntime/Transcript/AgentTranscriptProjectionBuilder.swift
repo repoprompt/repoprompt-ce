@@ -692,26 +692,26 @@ package enum AgentTranscriptProjectionBuilder {
         var newTurnBlockAnchors: [AgentTranscriptAnchor: String] = [:]
         registerBlockAnchors(for: currentFinal, blocks: newFinalBlocks, replyPresentation: replyPresentation, into: &newTurnBlockAnchors)
 
-        // Fast path: during streaming text deltas, row/block anchor maps are identical so we
-        // avoid CoW-copying the full-transcript anchor dictionaries altogether.
-        let baseRowAnchorIndex: [UUID: AgentTranscriptAnchor]
-        let workingRowAnchorIndex: [UUID: AgentTranscriptAnchor]
-        if oldTurnRowAnchors == newTurnRowAnchors {
-            baseRowAnchorIndex = previousBaseProjection.rowAnchorIndex
-            workingRowAnchorIndex = previousWorkingProjection.rowAnchorIndex
-        } else {
-            var updatedBase = previousBaseProjection.rowAnchorIndex
-            var updatedWorking = previousWorkingProjection.rowAnchorIndex
+        // Streaming text deltas can keep the existing dictionaries when identities stay fixed.
+        let rowAnchorsChanged = oldTurnRowAnchors != newTurnRowAnchors
+        var baseRowAnchorIndex = previousBaseProjection.rowAnchorIndex
+        if rowAnchorsChanged {
             for key in oldTurnRowAnchors.keys where newTurnRowAnchors[key] == nil {
-                updatedBase.removeValue(forKey: key)
-                updatedWorking.removeValue(forKey: key)
+                baseRowAnchorIndex.removeValue(forKey: key)
             }
-            for (key, value) in newTurnRowAnchors {
-                updatedBase[key] = value
-                updatedWorking[key] = value
+            baseRowAnchorIndex.merge(newTurnRowAnchors) { _, updated in updated }
+        }
+
+        // The base index retains raw source aliases. The working index contains visible rows.
+        let previousFinalRows = previousBaseProjection.workingRows.suffix(oldFinalRowCount)
+        var workingRowAnchorIndex = previousWorkingProjection.rowAnchorIndex
+        if rowAnchorsChanged || !previousFinalRows.elementsEqual(newFinalRows, by: { $0.id == $1.id }) {
+            for row in projectionRows(for: oldFinalBlocks) {
+                workingRowAnchorIndex.removeValue(forKey: row.id)
             }
-            baseRowAnchorIndex = updatedBase
-            workingRowAnchorIndex = updatedWorking
+            for row in newFinalRows {
+                workingRowAnchorIndex[row.id] = newTurnRowAnchors[row.id]
+            }
         }
 
         let baseAnchorBlockIndex: [AgentTranscriptAnchor: String]
@@ -1086,9 +1086,7 @@ package enum AgentTranscriptProjectionBuilder {
     }
 
     package static func workingProjection(from fullProjection: AgentTranscriptProjection) -> AgentTranscriptProjection {
-        if fullProjection.archivedBlocks.isEmpty, fullProjection.archivedRows.isEmpty {
-            return fullProjection
-        }
+        // Source aliases can remain outside the working rows even without archived history.
         var workingRowAnchorIndex: [UUID: AgentTranscriptAnchor] = [:]
         workingRowAnchorIndex.reserveCapacity(fullProjection.workingRows.count)
         for row in fullProjection.workingRows {

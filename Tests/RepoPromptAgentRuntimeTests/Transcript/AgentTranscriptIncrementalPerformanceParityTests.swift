@@ -179,6 +179,49 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         XCTAssertEqual(fast.workingProjection, AgentTranscriptProjectionBuilder.workingProjection(from: full))
     }
 
+    func testFinalTurnFastProjectionKeepsQuietAliasesInTheBaseIndex() throws {
+        let items = [
+            AgentChatItem.user("Earlier request", sequenceIndex: 0),
+            AgentChatItem.assistant("Earlier reply", sequenceIndex: 1),
+            AgentChatItem.user("Current request", sequenceIndex: 2),
+            AgentChatItem.assistant("Visible reply", sequenceIndex: 3)
+        ]
+        var previous = AgentTranscriptIO.importLegacyItems(items, terminalState: .running)
+        let finalIndex = try XCTUnwrap(previous.turns.indices.last)
+        let spanIndex = try XCTUnwrap(previous.turns[finalIndex].responseSpans.indices.last)
+        previous.turns[finalIndex].quietLocal = .init(completedAt: items[3].timestamp)
+        let previousBase = AgentTranscriptProjectionBuilder.buildWithCaches(
+            from: previous, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+        ).projection
+
+        var current = previous
+        let quietRow = AgentChatItem.assistant("Certified background output", sequenceIndex: 4)
+        var quietActivity = AgentTranscriptActivity(from: quietRow)
+        quietActivity.quietCheckInWakeID = UUID()
+        current.turns[finalIndex].responseSpans[spanIndex].activities.append(quietActivity)
+        current.nextSequenceIndex = 5
+
+        let fast = try XCTUnwrap(AgentTranscriptProjectionBuilder.buildUpdatingFinalFullTurn(
+            from: current,
+            previousTranscript: previous,
+            previousBaseProjection: previousBase,
+            previousWorkingProjection: AgentTranscriptProjectionBuilder.workingProjection(from: previousBase),
+            previousProtection: .none,
+            protection: .none,
+            turnCaches: [:]
+        ))
+        let full = AgentTranscriptProjectionBuilder.buildWithCaches(
+            from: current, turnCaches: [:], excludingQuiet: true, replyPresentation: true
+        ).projection
+        XCTAssertTrue(full.archivedRows.isEmpty)
+        XCTAssertNotNil(full.rowAnchorIndex[quietRow.id])
+        XCTAssertFalse(full.workingRows.contains { $0.id == quietRow.id })
+        let fullWorking = AgentTranscriptProjectionBuilder.workingProjection(from: full)
+        XCTAssertNil(fullWorking.rowAnchorIndex[quietRow.id])
+        XCTAssertEqual(fast.baseProjection, full)
+        XCTAssertEqual(fast.workingProjection, fullWorking)
+    }
+
     func testIncrementalAnalyticsPreservesCharacterRemaindersOnShortAppends() throws {
         let initialItems = [
             AgentChatItem.user("x", sequenceIndex: 0),
