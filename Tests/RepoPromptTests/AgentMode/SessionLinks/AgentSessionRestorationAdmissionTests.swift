@@ -643,6 +643,45 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         }
     }
 
+    func testFailedRouteRearmsKeepAliveForRestoredOriginalBinding() async throws {
+        let fixture = try await makeFixture()
+        let createdTabID = await fixture.vm.createAndActivateSessionTab()
+        let tabID = try XCTUnwrap(createdTabID)
+        let session = try XCTUnwrap(fixture.vm.sessions[tabID])
+        let workspace = try XCTUnwrap(fixture.manager.activeWorkspace)
+        let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
+        fixture.vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+        session.oversight.snoozeClock = clock.clock
+        let original = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
+        XCTAssertTrue(fixture.vm.agentSessionLinkSetPeriodicIdleWake(enabled: true, seconds: 600, for: original))
+        let oldDeadline = try XCTUnwrap(session.oversight.periodicDeadlineToken)
+        let missing = UUID()
+        let gate = TestReleaseFence(name: "Keep-alive failed route")
+        await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook { id in
+            if id == missing { await gate.enterAndWait() }
+        }
+        let route = Task { @MainActor in
+            await fixture.vm.activateRoutedAgentSession(tabID: tabID, sessionID: missing, workspace: workspace)
+        }
+        addTeardownBlock {
+            gate.release()
+            _ = await route.value
+            await AgentSessionDataService.shared.test_setAfterHydrationPrepareHook(nil)
+        }
+        guard await gate.waitUntilEntered() else { return }
+        clock.advanceWithoutFiring(seconds: 300)
+        gate.release()
+        let result = await route.value
+        XCTAssertEqual(result, .sessionNotFound)
+        let restored = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
+        XCTAssertEqual(restored.sessionID, original.sessionID)
+        XCTAssertNotEqual(restored, original)
+        XCTAssertNotEqual(session.oversight.periodicDeadlineToken, oldDeadline)
+        XCTAssertEqual(session.oversight.periodicDeadline, clock.instant.advanced(by: .seconds(600)))
+        XCTAssertTrue(fixture.providerRequests.events.isEmpty)
+        session.oversight.retirePeriodicScheduling()
+    }
+
     func testFailedRouteCannotRestoreReadinessToUnreadyOrSupersededBinding() async throws {
         for change in ["pending", "terminal", "replaced", "rebound", "carrier", "revision"] {
             let fixture = try await makeFixture()

@@ -5,7 +5,79 @@ import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
 import SwiftUI
 
-/// Compact oversight pill, placed between Workflow and Interview.
+struct AgentKeepAlivePill: View {
+    let props: AgentKeepAlivePillProps?
+    @ObservedObject private var fontScale = FontScaleManager.shared
+    @State private var showPopover = false
+    @State private var refused = false
+
+    private typealias Copy = AgentMonitorPeriodicWakeCopy
+
+    var body: some View {
+        Button { showPopover.toggle() } label: {
+            Image(systemName: props?.enabled == true ? "clock.fill" : "clock")
+                .font(fontScale.preset.swiftUIFont(sizeAtNormal: 13))
+                .foregroundStyle(props?.enabled == true ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, AgentPillMetrics.horizontalPadding())
+                .frame(height: AgentPillMetrics.height())
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AgentPillMetrics.cornerRadius()))
+        }
+        .buttonStyle(.plain)
+        .disabled(props == nil)
+        .hoverTooltip(props == nil ? Copy.unavailable : Copy.title, .top)
+        .accessibilityLabel(Copy.title)
+        .accessibilityValue(props.map { $0.enabled ? "On" : "Off" } ?? "")
+        .accessibilityHint(props == nil ? Copy.unavailable : "")
+        .popover(isPresented: $showPopover, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(Copy.title).font(.headline)
+                if let props { controls(props) }
+                Text(Copy.spend).font(.caption).foregroundStyle(.secondary)
+                if refused || props == nil {
+                    Text(Copy.unavailable).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+        }
+        .onChange(of: props?.endpoint) { _, _ in
+            showPopover = false
+            refused = false
+        }
+        .onChange(of: showPopover) { _, _ in refused = false }
+    }
+
+    private func controls(_ props: AgentKeepAlivePillProps) -> some View {
+        HStack(spacing: 8) {
+            Toggle(Copy.label, isOn: Binding(
+                get: { props.enabled },
+                set: { apply(.enabled($0), at: props.endpoint) }
+            ))
+            .toggleStyle(.checkbox)
+            .fixedSize()
+
+            Picker(Copy.intervalLabel, selection: Binding(
+                get: { props.intervalSeconds },
+                set: { apply(.intervalSeconds($0), at: props.endpoint) }
+            )) {
+                ForEach(AgentSessionLinkPeriodicWakeInterval.optionsSeconds, id: \.self) { seconds in
+                    Text(Copy.optionLabel(seconds: seconds)).tag(seconds)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(!props.enabled)
+            .accessibilityLabel(Copy.intervalLabel)
+        }
+        .font(fontScale.preset.swiftUIFont(sizeAtNormal: 10))
+    }
+
+    private func apply(_ change: AgentSessionLinkRuntimeBridge.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        refused = !AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(change, observerEndpoint: endpoint)
+    }
+}
+
+/// Compact oversight pill, placed between Workflow and Keep-alive.
 ///
 /// It opens a management popover rather than acting as a one-shot toggle: oversight is
 /// session-scoped and survives until explicit or lifecycle revocation, so the user needs a surface
@@ -633,7 +705,6 @@ struct AgentMonitorPopoverView: View {
                 }
             }
             routineWakeIntervalRow(now: now)
-            periodicIdleWakeRow
             if let reason = props.autoWakeUnavailableReason {
                 messageText(reason)
             }
@@ -709,39 +780,6 @@ struct AgentMonitorPopoverView: View {
                     .hoverTooltip(AgentMonitorRoutineWakeCopy.countdownTooltip, .top)
                     .accessibilityLabel(countdown)
             }
-            Spacer(minLength: 0)
-        }
-    }
-
-    private var periodicIdleWakeRow: some View {
-        let controlsDisabled = isChangingAutoWake || props.autoWakeUnavailableReason != nil
-        return HStack(spacing: 8) {
-            Toggle(AgentMonitorPeriodicWakeCopy.label, isOn: Binding(
-                get: { props.periodicIdleWakeEnabled },
-                set: {
-                    setPeriodicIdleWake(enabled: $0, seconds: props.periodicIdleWakeIntervalSeconds)
-                }
-            ))
-            .toggleStyle(.checkbox)
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-            .fixedSize()
-            .disabled(controlsDisabled)
-            .hoverTooltip(AgentMonitorPeriodicWakeCopy.tooltip, .top)
-
-            Picker(AgentMonitorPeriodicWakeCopy.intervalLabel, selection: Binding(
-                get: { props.periodicIdleWakeIntervalSeconds },
-                set: { setPeriodicIdleWake(enabled: props.periodicIdleWakeEnabled, seconds: $0) }
-            )) {
-                ForEach(AgentSessionLinkPeriodicWakeInterval.optionsSeconds, id: \.self) { seconds in
-                    Text(AgentMonitorPeriodicWakeCopy.optionLabel(seconds: seconds)).tag(seconds)
-                }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-            .fixedSize()
-            .disabled(controlsDisabled || !props.periodicIdleWakeEnabled)
-            .accessibilityLabel(AgentMonitorPeriodicWakeCopy.intervalLabel)
             Spacer(minLength: 0)
         }
     }
@@ -1390,21 +1428,6 @@ struct AgentMonitorPopoverView: View {
             return
         }
         let applied = AgentSessionLinkRuntimeBridge.shared.setRoutineWakeInterval(
-            enabled: enabled,
-            seconds: seconds,
-            observerEndpoint: observerEndpoint
-        )
-        autoWakeFailureMessage = applied ? nil : AgentMonitorAutoWakeCopy.unavailableMessage
-    }
-
-    private func setPeriodicIdleWake(enabled: Bool, seconds: Int) {
-        guard !isChangingAutoWake else { return }
-        guard let observerEndpoint = props.endpoint else {
-            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: .uiMissingEndpoint)
-            autoWakeFailureMessage = AgentMonitorAutoWakeCopy.unavailableMessage
-            return
-        }
-        let applied = AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(
             enabled: enabled,
             seconds: seconds,
             observerEndpoint: observerEndpoint

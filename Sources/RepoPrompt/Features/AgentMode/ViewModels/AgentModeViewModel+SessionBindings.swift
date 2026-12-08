@@ -1112,7 +1112,7 @@ extension AgentModeViewModel {
                    workspaceManager?.activeAgentSessionID(forTabID: sourceSession.tabID, inWorkspaceID: sourceWorkspaceID)
                    == sourceToken.binding?.sessionID
                 {
-                    sourceSession.restoreReadinessAfterRefusedTransition(sourceReadiness, expectedTransition: sourceToken)
+                    restoreReadinessAfterRefusedTransition(sourceReadiness, for: sourceSession, expectedTransition: sourceToken)
                 }
             }
         }

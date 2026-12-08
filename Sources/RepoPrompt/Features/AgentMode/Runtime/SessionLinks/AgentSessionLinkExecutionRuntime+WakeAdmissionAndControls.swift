@@ -960,7 +960,7 @@ extension AgentSessionLinkExecutionRuntime {
     ) -> Bool {
         guard !session.claudeContextBlocksAutoWake else { return false }
         if attempt.isPeriodic {
-            return agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint, requiresReadyCatalog: false)
+            return agentSessionLinkPeriodicWakeIsEligible(session, endpoint: attempt.observerEndpoint)
         }
         guard sessions[attempt.observerEndpoint.tabID] === session,
               agentSessionLinkObserverEndpoint(tabID: attempt.observerEndpoint.tabID)

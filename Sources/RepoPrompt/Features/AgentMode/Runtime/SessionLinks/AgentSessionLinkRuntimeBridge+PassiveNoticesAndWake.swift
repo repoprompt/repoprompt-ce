@@ -450,24 +450,44 @@ extension AgentSessionLinkRuntimeBridge {
         )
     }
 
+    enum PeriodicIdleWakeChange {
+        case enabled(Bool)
+        case intervalSeconds(Int)
+    }
+
     /// The setting is local policy; the timer separately checks effective outbound membership.
     @discardableResult
     func setPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
-        observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        _ change: PeriodicIdleWakeChange,
+        observerEndpoint endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard isPeriodicWakeObserverLive(for: observerEndpoint), let host else {
+        guard isPeriodicWakeObserverLive(for: endpoint), let host else {
             let reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason = isFrozenForTermination
                 ? .bridgeFrozen : (host == nil ? .bridgeHostMissing : .bridgeCandidateMissingPreHop)
             AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: reason)
             return false
         }
-        return host.agentSessionLinkSetPeriodicIdleWake(
-            enabled: enabled,
-            seconds: seconds,
-            for: observerEndpoint
-        )
+        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
+            sessionID: endpoint.sessionID, expectedWorkspaceID: endpoint.workspaceID
+        ), writer.scope.linkExecution?.admit(endpoint: endpoint)?.writer.session === writer.session else {
+            AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: .runtimeEndpointMismatch)
+            return false
+        }
+        let settings = writer.session.oversight
+        return switch change {
+        case let .enabled(enabled):
+            host.agentSessionLinkSetPeriodicIdleWake(
+                enabled: enabled,
+                seconds: settings.periodicIdleWakeIntervalSeconds,
+                for: endpoint
+            )
+        case let .intervalSeconds(seconds):
+            host.agentSessionLinkSetPeriodicIdleWake(
+                enabled: settings.periodicIdleWakeEnabled,
+                seconds: seconds,
+                for: endpoint
+            )
+        }
     }
 
     func isPeriodicWakeObserverLive(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {

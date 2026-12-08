@@ -27,10 +27,10 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         let endpoint: DomainAgentSessionLinkEndpointIdentity
     }
 
-    private func makeFixture() throws -> Fixture {
+    private func makeFixture(windowID: Int = 81) throws -> Fixture {
         let tabID = UUID()
         let viewModel = AgentModeViewModel(
-            testWindowID: 81,
+            testWindowID: windowID,
             testWorkspacePath: FileManager.default.currentDirectoryPath,
             codexControllerFactory: { _, _, _, _, _, _ in
                 LifecycleNoopCodexController(recorder: LifecycleRecorder())
@@ -404,6 +404,39 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
             XCTAssertEqual(displayed.routineWakeIntervalSeconds, seconds)
             XCTAssertFalse(displayed.autoWakeOnUpdatesEnabled)
         }
+    }
+
+    func testKeepAliveSnapshotIsWindowSpecificAndStaleEndpointCannotChangeSuccessor() throws {
+        let first = try makeFixture()
+        let second = try makeFixture(windowID: 82)
+        first.viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == first.endpoint }
+        second.viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == second.endpoint }
+        defer {
+            first.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in false }
+            second.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in false }
+            first.session.oversight.retirePeriodicScheduling()
+        }
+        let host = LiveWindowEndpointHost()
+        host.register(first.viewModel, windowID: first.endpoint.windowID)
+        host.register(second.viewModel, windowID: second.endpoint.windowID)
+        let bridge = AgentSessionLinkRuntimeBridge(authority: DomainAgentSessionLinkAuthority(identity: DomainRuntimeIdentity(
+            runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date(timeIntervalSince1970: 0)
+        )), host: host)
+        let displayed = try XCTUnwrap(first.viewModel.makeStatusPillsSnapshot(subject: .tab(first.tabID)).keepAlive)
+        XCTAssertEqual(displayed.endpoint, first.endpoint)
+        XCTAssertTrue(bridge.setPeriodicIdleWake(.intervalSeconds(7200), observerEndpoint: displayed.endpoint))
+        XCTAssertTrue(bridge.setPeriodicIdleWake(.enabled(true), observerEndpoint: displayed.endpoint))
+        XCTAssertEqual(first.viewModel.ui.statusPills.snapshot.keepAlive?.intervalSeconds, 7200)
+        XCTAssertEqual(first.viewModel.ui.statusPills.snapshot.keepAlive?.enabled, true)
+        XCTAssertEqual(second.viewModel.makeStatusPillsSnapshot().keepAlive?.enabled, false)
+        _ = try XCTUnwrap(first.viewModel.test_installPersistentSessionBinding(
+            sessionID: UUID(), on: first.session, updateWorkspaceMetadata: true
+        ))
+        first.session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let successor = try XCTUnwrap(first.viewModel.makeStatusPillsSnapshot().keepAlive)
+        XCTAssertNotEqual(successor.endpoint, displayed.endpoint)
+        XCTAssertFalse(bridge.setPeriodicIdleWake(.intervalSeconds(600), observerEndpoint: displayed.endpoint))
+        XCTAssertEqual(first.viewModel.makeStatusPillsSnapshot().keepAlive, successor)
     }
 
     func testPeriodicIdleWritesSynchronizeStatusPillsWithoutProjectionRefresh() throws {
@@ -910,6 +943,47 @@ final class AgentSessionLinkStatusPillSyncScopeTests: XCTestCase {
         XCTAssertEqual(viewModel.ui.statusPills.snapshot, snapshotBefore)
         XCTAssertEqual(viewModel.ui.statusPills.revision, revisionBefore)
         withExtendedLifetime(cancellable) {}
+    }
+
+    func testKeepAliveReadsAddNoWriterResolutionToStatusPillsOrUnrelatedUpdates() throws {
+        let extraScopes = (0 ..< 34).map { _ in AgentSessionRuntimeStore.shared.makeScope() }
+        defer { withExtendedLifetime(extraScopes) {} }
+        let fixture = try makeFixture()
+        let viewModel = fixture.viewModel
+        let store = AgentSessionRuntimeStore.shared
+        var resolutions = 0
+        var scopeVisits = 0
+        store.test_onWriterResolution = { resolutions += 1 }
+        store.test_onWriterScopeVisit = { scopeVisits += 1 }
+        defer {
+            store.test_onWriterResolution = nil
+            store.test_onWriterScopeVisit = nil
+        }
+
+        // Existing oversight work: the endpoint, pending updates, and overseer bootstrap state.
+        XCTAssertEqual(viewModel.currentMonitorPillProps().endpoint, fixture.endpoint)
+        XCTAssertEqual(resolutions, 3)
+        let scopesPerWalk = scopeVisits / resolutions
+        XCTAssertGreaterThanOrEqual(scopesPerWalk, 35)
+
+        resolutions = 0
+        scopeVisits = 0
+        let snapshot = viewModel.makeStatusPillsSnapshot()
+        XCTAssertEqual(snapshot.keepAlive?.endpoint, fixture.endpoint)
+        XCTAssertEqual(resolutions, 3, "The snapshot must share oversight's existing endpoint lookup")
+        XCTAssertEqual(scopeVisits, 3 * scopesPerWalk)
+        viewModel.ui.statusPills.update(snapshot)
+        viewModel.test_statusPillsSnapshotBuildCount = 0
+
+        resolutions = 0
+        scopeVisits = 0
+        let other = nonCurrentEndpoint(fixture)
+        viewModel.agentSessionLinkPublishProjection(props(endpoint: other), to: other)
+        XCTAssertEqual(viewModel.test_statusPillsSnapshotBuildCount, 0)
+        XCTAssertEqual(viewModel.ui.statusPills.snapshot, snapshot)
+        // The existing notification also refreshes composer props (two endpoint lookups).
+        XCTAssertEqual(resolutions, 5, "An unrelated update must not resolve the Keep-alive writer")
+        XCTAssertEqual(scopeVisits, 5 * scopesPerWalk)
     }
 
     func testCurrentEndpointChangeRebuildsOnceBeforeItsNotification() throws {

@@ -299,7 +299,6 @@ extension AgentSessionLinkExecutionRuntime {
             inventory: inventory
         )
         if existing == published { return }
-        defer { agentSessionLinkReconcilePeriodicWake(for: endpoint) }
         agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = published
         // An accepted publication names the incarnation this session UUID currently *is*, so a passive
         // queue filed under that UUID for any other incarnation belongs to a retired one. Collected
@@ -360,7 +359,6 @@ extension AgentSessionLinkExecutionRuntime {
         }
 
         record(.accepted)
-        defer { agentSessionLinkReconcilePeriodicWake(for: endpoint) }
         let becameReady = projection.isReady && !(existing?.runID == projection.runID && existing?.isReady == true)
         agentSessionLinkRunCatalogProjectionByEndpoint[endpoint] = projection
         if projection.isReady {
@@ -511,7 +509,6 @@ extension AgentSessionLinkExecutionRuntime {
     func agentSessionLinkWithholdPromptInventory(
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> UInt64 {
-        defer { agentSessionLinkReconcilePeriodicWake(for: endpoint) }
         agentSessionLinkNextPromptInventoryHoldToken &+= 1
         let token = agentSessionLinkNextPromptInventoryHoldToken
         // An overlapping write *joins* the existing fence rather than replacing it: the baseline to
@@ -789,10 +786,17 @@ extension AgentSessionLinkExecutionRuntime {
             else { return .requiredLaneBatchUnavailable }
         }
         guard let context = agentSessionLinkPromptContext(for: session) else {
-            // No prompt context at all still refuses a wake: the batch it exists to deliver cannot be
-            // rendered, so the turn has nothing to say. Classified by reserved family, exactly as the
-            // claim store does, so a malformed Auto-wake identity cannot report the benign
-            // "nothing owed" outcome and be dispatched as an ordinary turn.
+            if let periodicAttempt,
+               agentSessionLinkPromptInventoryHoldsByEndpoint[periodicAttempt.observerEndpoint] == nil,
+               agentSessionLinkPromptClaimStore.pendingClaim(
+                   dispatchID: effectiveID, observerSessionID: periodicAttempt.observerEndpoint.sessionID
+               ) == nil
+            {
+                // The exact periodic producer already has a message. It needs no fabricated
+                // lane claim; withholding inventory or losing a reserved claim still fails closed.
+                return .nothingOwed
+            }
+            // Other wake IDs owe a lane batch. A malformed reserved ID fails closed too.
             return effectiveID.isAutoWakeFamily ? .requiredLaneBatchUnavailable : .nothingOwed
         }
         // Snapshot only this exact observer incarnation's current UI projection. The generation-

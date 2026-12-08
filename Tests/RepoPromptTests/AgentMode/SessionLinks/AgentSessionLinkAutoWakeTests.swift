@@ -5257,7 +5257,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             conversationID: "overfull"
         )
         let runtime = fixture.viewModel.linkExecutionRuntime
-        XCTAssertFalse(runtime.agentSessionLinkPeriodicWakeIsEligible(fixture.session, endpoint: endpoint, requiresReadyCatalog: false))
+        XCTAssertFalse(runtime.agentSessionLinkPeriodicWakeIsEligible(fixture.session, endpoint: endpoint))
         XCTAssertFalse(runtime.agentSessionLinkAcquireAutoWakePhysicalDispatch(for: fixture.session, dispatchID: dispatchID))
         XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.wakeID, attempt.wakeID)
     }
@@ -10743,6 +10743,111 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
 
     // MARK: - Periodic idle scheduling and shared dispatch ownership
 
+    func testUnlinkedKeepAliveReachesNativeProviderWithoutCatalog() async throws {
+        // Startup can reload connection flags. Use the test runner's isolated defaults, never
+        // a real CLI connection or the user's defaults, and restore the fixture flag on exit.
+        let defaults = UserDefaults.standard
+        let previousConnection = defaults.object(forKey: "ClaudeCodeConnected")
+        defaults.set(true, forKey: "ClaudeCodeConnected")
+        defer { defaults.set(previousConnection, forKey: "ClaudeCodeConnected") }
+        let tabID = UUID()
+        let controller = MonitorFakeNativeController()
+        await controller.setImmediateReplyDuringSend(true)
+        let manager = AgentSessionLinkEndpointTestSupport.makeWorkspace(tabID: tabID, name: "Unlinked Keep-alive")
+        let viewModel = AgentModeViewModel(
+            testWindowID: 41,
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Unexpected Codex startup") },
+            claudeControllerFactory: { _, _, _, _ in controller },
+            connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+            mcpServerEnabler: { true },
+            testPromptManager: manager.promptViewModel,
+            testWorkspaceManager: manager
+        )
+        viewModel.test_initializeRunService(expectedPIDPolicyArmer: { _ in true })
+        retained.append(viewModel)
+        defer { withExtendedLifetime(manager) {} }
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
+        session.hasLoadedPersistedState = true
+        let sessionID = UUID()
+        _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let runtime = viewModel.linkExecutionRuntime
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: tabID)
+        viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
+        XCTAssertNotNil(runtime.admit(endpoint: endpoint))
+        XCTAssertTrue(AgentModelCatalog.isAgentAvailable(.claudeCode, availability: viewModel.agentAvailabilityContext))
+        XCTAssertTrue(AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session))
+        let clock = installSnoozeClock(.init(viewModel: viewModel, session: session, sessionID: sessionID, tabID: tabID, workspaceManager: manager, nativeController: controller))
+        XCTAssertTrue(viewModel.agentSessionLinkSetPeriodicIdleWake(enabled: true, seconds: 600, for: endpoint))
+        let deadline = try XCTUnwrap(session.oversight.periodicDeadline, "A restored chat does not need outbound links or a catalog to arm Keep-alive")
+        let token = try XCTUnwrap(session.oversight.periodicDeadlineToken)
+        clock.advanceWithoutFiring(seconds: 600)
+        runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)
+        let reservation = try XCTUnwrap(session.oversight.pendingAutoWake)
+        XCTAssertTrue(reservation.isPeriodic)
+        let task = try XCTUnwrap(reservation.task)
+        await task.value
+        let sends = await controller.sentMessages
+        XCTAssertEqual(sends, [AgentSessionLinkExecutionRuntime.periodicWakeMessage])
+        XCTAssertNil(session.oversight.lastOversightWakeDispatch)
+    }
+
+    func testKeepAliveProjectionDoesNotArmOrReplaceDeadlinesAcross300Chats() throws {
+        let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
+        var total = 0
+        var armed = 0
+        var liveSessions: [AgentTabSession] = []
+        defer { liveSessions.forEach { $0.oversight.retirePeriodicScheduling() } }
+        for window in 0 ..< 35 {
+            let fixture = try makeFixture(catalogReady: false, windowID: window + 100)
+            let viewModel = fixture.viewModel
+            let runtime = viewModel.linkExecutionRuntime
+            let scope = try XCTUnwrap(runtime.scope)
+            let workspaceID = try XCTUnwrap(fixture.workspaceManager.activeWorkspaceID)
+            let count = window < 20 ? 9 : 8
+            let sessions = Dictionary(uniqueKeysWithValues: (0 ..< count).map { index in
+                let session = index == 0 ? fixture.session : AgentTabSession(tabID: UUID())
+                if index != 0 {
+                    session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: UUID(), workspaceID: workspaceID))
+                }
+                session.hasLoadedPersistedState = true
+                session.recordRestorationAuthoritative(.persistedPayloadApplied)
+                session.oversight.snoozeClock = clock.clock
+                session.oversight.periodicIdleWakeEnabled = index.isMultiple(of: 2)
+                return (session.tabID, session)
+            })
+            scope.replaceSessions(sessions)
+            viewModel.agentSessionLinkPeriodicObserverIsLive = { $0.windowID == window + 100 }
+            if window.isMultiple(of: 7) { try publishInventory(fixture, revision: 1) }
+            for session in sessions.values {
+                liveSessions.append(session)
+                total += 1
+                let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(viewModel, tabID: session.tabID)
+                XCTAssertEqual(viewModel.makeStatusPillsSnapshot(subject: .tab(session.tabID)).keepAlive?.endpoint, endpoint)
+                XCTAssertNil(session.oversight.periodicDeadlineTask, "Projection is not an arming event")
+                runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+                let token = session.oversight.periodicDeadlineToken
+                if session.oversight.periodicIdleWakeEnabled {
+                    armed += 1
+                    XCTAssertNotNil(token)
+                    XCTAssertNotNil(session.oversight.periodicDeadlineTask)
+                } else {
+                    XCTAssertNil(token)
+                    XCTAssertNil(session.oversight.periodicDeadlineTask)
+                }
+                for _ in 0 ..< 3 {
+                    _ = viewModel.makeStatusPillsSnapshot(subject: .tab(session.tabID))
+                }
+                XCTAssertEqual(session.oversight.periodicDeadlineToken, token)
+                XCTAssertNil(session.oversight.pendingAutoWake)
+            }
+        }
+        XCTAssertEqual(total, 300)
+        XCTAssertEqual(armed, 160)
+    }
+
     private func periodicFixture() throws -> (Fixture, AgentSessionLinkAutoWakeSnoozeTestClock, DomainAgentSessionLinkEndpointIdentity) {
         let fixture = try makeFixture()
         fixture.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
@@ -11220,16 +11325,43 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         }
     }
 
-    func testPeriodicWithheldInventoryAndHostRetirementFailClosed() throws {
+    func testPeriodicCanCarrySuspensionNoticeWithoutLaneData() throws {
+        let (fixture, clock, endpoint) = try periodicFixture()
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let original = try XCTUnwrap(runtime.agentSessionLinkPromptClaim(
+            for: fixture.session, dispatchID: .headlessRun(runID: UUID())
+        ))
+        runtime.acceptAgentSessionLinkPromptClaim(original)
+        _ = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
+        fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
+        fixture.session.isMCPOriginated = true
+        let raw = AgentSessionLinkPromptDispatchID.headlessRun(runID: UUID())
+        let closing = runtime.agentSessionLinkDecoratedProviderText("periodic", session: fixture.session, dispatchID: raw)
+        let claim = try XCTUnwrap(closing.claim)
+        XCTAssertEqual(claim.membership?.kind, .suspension)
+        XCTAssertFalse(claim.hasLinks)
+        XCTAssertNil(claim.passive)
+        XCTAssertTrue(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: raw))
+    }
+
+    func testPeriodicDoesNotRequireInventoryButRetirementFailsClosed() throws {
         let (fixture, clock, endpoint) = try periodicFixture()
         _ = try reservePeriodic(fixture, clock: clock, endpoint: endpoint)
         fixture.session.oversight.pendingAutoWake?.phase = .preparingDispatch
         let raw = AgentSessionLinkPromptDispatchID.codexFallback(queueID: UUID())
-        _ = fixture.viewModel.linkExecutionRuntime.agentSessionLinkDecoratedProviderText("periodic", session: fixture.session, dispatchID: raw)
-        _ = fixture.viewModel.linkExecutionRuntime.agentSessionLinkWithholdPromptInventory(for: endpoint)
-        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .cancelledBeforeDispatch)
-        XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: raw))
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let reserved = runtime.agentSessionLinkDecoratedProviderText("periodic", session: fixture.session, dispatchID: raw)
+        XCTAssertNotNil(reserved.claim)
+        _ = runtime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        XCTAssertEqual(fixture.session.oversight.pendingAutoWake?.phase, .preparingDispatch)
+        XCTAssertTrue(runtime.agentSessionLinkPeriodicWakeIsEligible(fixture.session, endpoint: endpoint))
+        XCTAssertFalse(
+            runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: raw),
+            "Withdrawn inventory must not release an already-reserved periodic supplement"
+        )
+        XCTAssertTrue(runtime.agentSessionLinkPromptClaimOutcome(for: fixture.session, dispatchID: raw).mustAbortDispatch)
         fixture.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in false }
+        XCTAssertFalse(runtime.agentSessionLinkAcquirePhysicalDispatch(for: fixture.session, dispatchID: raw))
         XCTAssertFalse(fixture.viewModel.linkExecutionRuntime.agentSessionLinkPeriodicWakeIsEligible(fixture.session, endpoint: endpoint))
     }
 
