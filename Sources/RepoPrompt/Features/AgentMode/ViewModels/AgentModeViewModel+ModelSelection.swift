@@ -690,11 +690,40 @@ extension AgentModeViewModel {
 
     func updateDynamicModelPolling(startCursorPolling: Bool = true) {
         guard usesProductionAgentDefaultsAndModelPolling else { return }
-        codexCoordinator.updateCodexModelPolling()
+        updateCodexModelPolling()
         updateOpenCodeModelPolling()
         updateCursorModelPolling(startPolling: startCursorPolling)
         updateGrokBuildModelPolling(startPolling: startCursorPolling)
         updateAntigravityModelPolling(startPolling: startCursorPolling)
+    }
+
+    func updateCodexModelPolling() {
+        guard usesProductionAgentDefaultsAndModelPolling, selectedAgent == .codexExec,
+              !hasPreparedForWindowClose, !hasDetachedClosingPresentation
+        else {
+            stopCodexModelsSubscription()
+            return
+        }
+        guard codexModelsSubscriptionTask == nil else { return }
+        codexModelsSubscriptionTask = Task { [weak self] in
+            let stream = await CodexModelPollingService.shared.subscribe()
+            for await snapshot in stream {
+                guard !Task.isCancelled, let self else { return }
+                guard snapshot.isAuthorizedForPublication, selectedAgent == .codexExec else { continue }
+                updateCodexDynamicModels(snapshot.models)
+                if let session = activeSession, session.selectedAgent == .codexExec {
+                    codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true) { model, effort in
+                        guard self.activeSession === session else { return }
+                        self.applyCodexSelectionToBindings(modelRaw: model, reasoningEffortRaw: effort)
+                    }
+                }
+            }
+        }
+    }
+
+    func stopCodexModelsSubscription() {
+        codexModelsSubscriptionTask?.cancel()
+        codexModelsSubscriptionTask = nil
     }
 
     private func updateOpenCodeModelPolling() {

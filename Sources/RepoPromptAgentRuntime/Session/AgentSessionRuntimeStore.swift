@@ -9,15 +9,18 @@ import RepoPromptInstrumentation
 /// is duplicated here: those remain with the domain store and attempt/terminal owners.
 @MainActor
 package final class AgentSessionRuntimeStore {
-    package static let shared = AgentSessionRuntimeStore()
+    package let deletionStatus: @MainActor (UUID) -> AgentSessionDeletionStatus
+    private let reconcileContextWindow: @MainActor (AgentTabSession) -> Void
+    private let configureScope: @MainActor (Scope) -> Void
 
-    /// Optional app bootstrap invoked on store initialization (e.g. installing app hooks).
-    package static var onInit: (@MainActor () -> Void)?
-    /// Optional app bootstrap invoked whenever a scope is created.
-    package static var onMakeScope: (@MainActor (Scope) -> Void)?
-
-    package init() {
-        Self.onInit?()
+    package init(
+        deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
+        reconcileContextWindow: @escaping @MainActor (AgentTabSession) -> Void,
+        configureScope: @escaping @MainActor (Scope) -> Void = { _ in }
+    ) {
+        self.deletionStatus = deletionStatus
+        self.reconcileContextWindow = reconcileContextWindow
+        self.configureScope = configureScope
     }
 
     package enum Unavailable: Equatable {
@@ -143,7 +146,7 @@ package final class AgentSessionRuntimeStore {
         fileprivate func commandRejection(_ requirement: CommandRequirement) -> CommandRejection? {
             guard isCurrent else { return .staleWriter }
             guard !scope.isRetiring else { return .retiring }
-            guard !AgentSessionDeletionFence.blocksSession(binding.sessionID) else { return .deleted }
+            guard scope.store.deletionStatus(binding.sessionID) == .live else { return .deleted }
             guard scope.store.laneArchiveTargets[binding.sessionID] == nil,
                   scope.sessionRemovalDrains[ObjectIdentifier(session)] == nil else { return .retiring }
             guard !scope.isAwaitingWorkspaceAdoption else { return .restorationUnavailable }
@@ -238,7 +241,8 @@ package final class AgentSessionRuntimeStore {
         package var drainInteractionEffects: () async -> Void = {}
         package var drainInteractionEffectsForSession: (AgentTabSession) async -> Void = { _ in }
         package var drainLinkSendAndStopEffects: () async -> Void = {}
-        package var drainLinkSendAndStopEffectsForSession: (AgentTabSession) async -> Void = { _ in }
+        package var drainLinkSendEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
+        package var drainLinkStopEffectsForSession: @MainActor (AgentTabSession) async -> Void = { _ in }
         package var drainWorktreeTransitions: () async -> Void = {}
 
         package init() {}
@@ -342,7 +346,7 @@ package final class AgentSessionRuntimeStore {
         scopes = scopes.filter { $0.value.value != nil }
         let scope = Scope(store: self)
         scopes[scope.id] = WeakScope(value: scope)
-        Self.onMakeScope?(scope)
+        configureScope(scope)
         return scope
     }
 
@@ -553,7 +557,9 @@ package final class AgentSessionRuntimeStore {
         /// Construct the actual observed runtime object; UI defaults and saved hydration are
         /// applied by composition before admitting it into this scope's binding index.
         package func makeSession(tabID: UUID, perfRecorder: any AgentModePerfRecording = NoopAgentModePerfRecorder()) -> AgentTabSession {
-            let session = AgentTabSession(tabID: tabID, perfRecorder: perfRecorder)
+            let session = AgentTabSession(
+                tabID: tabID, perfRecorder: perfRecorder, reconcileContextWindow: store.reconcileContextWindow
+            )
             observation.install(on: session)
             return session
         }
@@ -649,7 +655,7 @@ package final class AgentSessionRuntimeStore {
                 guard sessionRemovalDrains[ObjectIdentifier(session)]?.sessionRemoval == removal else { return false }
                 if removal == .deletion {
                     guard let id = session.activeAgentSessionID,
-                          AgentSessionDeletionFence.isPermanentlyDeleted?(id) == true else { return false }
+                          store.deletionStatus(id) == .deleted else { return false }
                 }
             } else if !isRetiring { return false }
             guard !appHooks.hasPendingWorktreeTransitions(), settlement(for: session).isSettled else { return false }

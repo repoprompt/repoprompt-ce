@@ -523,14 +523,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         runtimeSessionStore.sessions
     }
 
-    private func applyRuntimeSessionMutation(_ mutate: () -> Void) {
+    private func applyRuntimeSessionMutation(removing shouldClearDisclosure: ((UUID) -> Bool)? = nil, _ mutate: () -> Void) {
         let previous = runtimeSessionStore.sessions
         // Preserve @Published's will-change ordering without a second stored dictionary.
         objectWillChange.send()
         mutate()
-        let current = runtimeSessionStore.sessions
-        for tabID in previous.keys where current[tabID] == nil {
-            ui.transcript.clearDisclosureChoices(for: tabID)
+        // Reset the presentation for the requested removal even while its writer drains.
+        if let shouldClearDisclosure {
+            for tabID in previous.keys where shouldClearDisclosure(tabID) {
+                ui.transcript.clearDisclosureChoices(for: tabID)
+            }
         }
         synchronizeRunPresentationAttachments(previous: previous)
         rebuildAgentSessionLinkSubagentCensus(reconcileLiveObservers: true)
@@ -548,13 +550,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func removeRuntimeSession(tabID: UUID) {
-        applyRuntimeSessionMutation {
+        applyRuntimeSessionMutation(removing: { $0 == tabID }) {
             runtimeSessionStore.removeSession(tabID: tabID)
         }
     }
 
     func clearRuntimeSessions() {
-        applyRuntimeSessionMutation {
+        applyRuntimeSessionMutation(removing: { _ in true }) {
             runtimeSessionStore.removeAllSessions()
         }
     }
@@ -990,6 +992,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
     var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
     var uiRefreshTask: Task<Void, Never>?
+    var codexModelsSubscriptionTask: Task<Void, Never>?
     var openCodeModelsSubscriptionTask: Task<Void, Never>?
     /// Latest demand-scoped OpenCode model-parameter observation for the composer's current
     /// target. Owned by the view model (not the polling actor); accepted deliveries are gated
@@ -1641,6 +1644,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // `WindowState` (deinit skips MainActor work).
         cancellables.removeAll()
         uiRefreshTask?.cancel()
+        codexModelsSubscriptionTask?.cancel()
         openCodeModelsSubscriptionTask?.cancel()
         cursorModelsSubscriptionTask?.cancel()
         skillCatalogDeltaObservationTask?.cancel()

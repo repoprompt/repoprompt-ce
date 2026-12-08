@@ -430,7 +430,7 @@ package final class AgentSessionPersistenceRuntime {
                 return .notRequired
             }
             if composition?.isPreparedSavedHost() == true,
-               let id = session.activeAgentSessionID, AgentSessionDeletionFence.blocksSession(id)
+               let id = session.activeAgentSessionID, scope?.store.deletionStatus(id) != .live
             {
                 return .deferred("The saved target is being deleted or has been deleted; its retired runtime cannot write it back.")
             }

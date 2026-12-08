@@ -15,11 +15,18 @@ extension AgentSessionComposerSubmitClaim {
 
 @MainActor
 extension AgentSessionComposerSubmitRuntime {
-    var freshTaskRoutingByTabID: [UUID: AgentFreshTaskRoutingOwnership<AgentTaskRoutingPolicy.StagedTaskRoutingResult>] {
+    typealias FreshTaskRoutingOwnership = AgentFreshTaskRoutingOwnership<AgentTaskRoutingPolicy.StagedTaskRoutingResult>
+
+    subscript(freshTaskRouting tabID: UUID) -> FreshTaskRoutingOwnership? {
+        get { freshTaskRoutingStorageByTabID[tabID]?.payload as? FreshTaskRoutingOwnership }
+        set {
+            freshTaskRoutingStorageByTabID[tabID] = newValue.map { (requestID: $0.requestID, payload: $0) }
+        }
+    }
+
+    var freshTaskRoutingByTabID: [UUID: FreshTaskRoutingOwnership] {
         get {
-            freshTaskRoutingStorageByTabID.compactMapValues {
-                $0.payload as? AgentFreshTaskRoutingOwnership<AgentTaskRoutingPolicy.StagedTaskRoutingResult>
-            }
+            freshTaskRoutingStorageByTabID.compactMapValues { $0.payload as? FreshTaskRoutingOwnership }
         }
         set {
             var mapped: [UUID: (requestID: UUID, payload: Any)] = [:]

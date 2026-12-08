@@ -174,6 +174,7 @@ package final class AgentSessionOversightLaunchCoordinator {
     // MARK: State
 
     private weak var delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)?
+    private let deletionStatus: @MainActor (UUID) -> AgentSessionDeletionStatus
     /// Stable, serial pair order; extended only by exact close capture.
     private var launchPairOrder: [AgentSessionOversightIntent] = []
     private var entries: [AgentSessionOversightIntent: Entry] = [:]
@@ -192,9 +193,11 @@ package final class AgentSessionOversightLaunchCoordinator {
 
     package init(
         delegate: (any AgentSessionOversightLaunchCoordinatorDelegate)? = nil,
+        deletionStatus: @escaping @MainActor (UUID) -> AgentSessionDeletionStatus,
         restorePerfRecorder: any WorkspaceRestorePerfRecording = NoopWorkspaceRestorePerfRecorder()
     ) {
         self.delegate = delegate
+        self.deletionStatus = deletionStatus
         self.restorePerfRecorder = restorePerfRecorder
     }
 
@@ -718,7 +721,7 @@ package final class AgentSessionOversightLaunchCoordinator {
                     (descriptorCounts[sessionID] ?? 0) == 1
                         && (candidatesBySession[sessionID] ?? []).count == 1
                         && candidatesBySession[sessionID]?.first?.isClosing == false
-                        && !AgentSessionDeletionFence.blocksSession(sessionID)
+                        && deletionStatus(sessionID) == .live
                 }) else { continue }
                 // Classify without consuming parking: a present candidate may still be hydrating.
                 entry.state = .waiting
@@ -788,7 +791,7 @@ package final class AgentSessionOversightLaunchCoordinator {
         for pair in launchPairOrder {
             guard entries[pair]?.state == .waiting || entries[pair]?.parkedReference != nil else { continue }
             for sessionID in [pair.observerSessionID, pair.targetSessionID] {
-                guard !AgentSessionDeletionFence.blocksSession(sessionID),
+                guard deletionStatus(sessionID) == .live,
                       (descriptorCounts[sessionID] ?? 0) == 1
                 else {
                     continue
@@ -853,11 +856,10 @@ package final class AgentSessionOversightLaunchCoordinator {
             // Deletion state outranks topology. A committed tombstone is permanent even after its
             // candidate disappeared; an in-progress attempt is reversible and therefore waits even
             // when the ordinary topology would otherwise prove absence.
-            if AgentSessionDeletionFence.isPermanentlyDeleted?(sessionID) == true {
-                return .terminal(.deleted)
-            }
-            if AgentSessionDeletionFence.isDeletionInProgress?(sessionID) == true {
-                return .wait
+            switch deletionStatus(sessionID) {
+            case .deleted: return .terminal(.deleted)
+            case .deleting: return .wait
+            case .live: break
             }
 
             // Neither copy may be granted, but a waiting, not active, entry can become unique when
@@ -945,12 +947,12 @@ package final class AgentSessionOversightLaunchCoordinator {
         // Committed wins even when the other endpoint is transiently deleting. Returning early for
         // `.inProgress` would otherwise skip a committed tombstone on the second endpoint.
         for sessionID in [pair.observerSessionID, pair.targetSessionID]
-            where AgentSessionDeletionFence.isPermanentlyDeleted?(sessionID) == true
+            where deletionStatus(sessionID) == .deleted
         {
             return .deleted
         }
         if [pair.observerSessionID, pair.targetSessionID].contains(where: {
-            AgentSessionDeletionFence.isDeletionInProgress?($0) == true
+            deletionStatus($0) == .deleting
         }) {
             return nil
         }

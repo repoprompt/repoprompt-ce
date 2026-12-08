@@ -38,26 +38,6 @@ private extension AgentSessionLinkRetainedLocalInputIndex.Seed {
 }
 
 @MainActor
-private final class LocalInputReleaseFence {
-    private let enteredSignal = AgentSessionLinkStopSignal<Void>()
-    private let releaseSignal = AgentSessionLinkStopSignal<Void>()
-
-    func enterAndWait() async {
-        enteredSignal.finish(())
-        await releaseSignal.value()
-    }
-
-    func waitUntilEntered() async -> Bool {
-        await enteredSignal.value()
-        return true
-    }
-
-    func release() {
-        releaseSignal.finish(())
-    }
-}
-
-@MainActor
 final class AgentSessionLinkLocalInputTests: XCTestCase {
     private typealias Index = AgentSessionLinkRetainedLocalInputIndex
     private typealias Notices = AgentSessionLinkPassiveStatusNotices
@@ -321,19 +301,27 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
         // A provider throw after handoff deliberately does not undo disclosure consumption.
         XCTAssertFalse(h.release(second, proof: secondProof).disclosedLocalInputs)
         XCTAssertFalse(h.release(first, proof: firstProof).disclosedLocalInputs)
-        let fence = LocalInputReleaseFence()
+        let entered = expectation(description: "The optional Read proof entered")
+        let release = AgentSessionLinkStopSignal<Void>()
         h.retain("next correction")
         let next = try XCTUnwrap(h.claim(.headlessRun(runID: UUID())).claim)
-        let task = Task { await AgentSessionLinkProviderInputRelease.prove(next) { _ in await fence.enterAndWait()
-            return true
-        } }
-        defer { fence.release()
+        let task = Task {
+            await AgentSessionLinkProviderInputRelease.prove(next) { _ in
+                entered.fulfill()
+                await release.value()
+                return true
+            }
+        }
+        defer {
+            release.finish(())
             task.cancel()
         }
-        let entered = await fence.waitUntilEntered()
-        XCTAssertTrue(entered)
+        guard await XCTWaiter.fulfillment(of: [entered], timeout: 10) == .completed else {
+            XCTFail("The optional Read proof did not enter before the deadline")
+            return
+        }
         h.notices.disable(linkSetRevision: 1)
-        fence.release()
+        release.finish(())
         let proof = await task.value
         XCTAssertFalse(h.release(next, proof: proof).disclosedLocalInputs)
     }
@@ -369,7 +357,7 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
 
     /// A real running producer session whose retained local-input index has its baseline seed.
     private static func makeRunningSession(agent: AgentProviderKind) -> AgentTabSession {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         session.selectedAgent = agent
         session.hasLoadedPersistedState = true
         session.installLocalInputSeed(.init())
@@ -1207,7 +1195,7 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
     }
 
     func testPositiveSettlementRollbackBindingAndUnknownProducers() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let optimistic = Self.user("Composer correction", origin: nil)
         session.appendItem(optimistic)
         let activity = session.lastActivityAt
@@ -1237,7 +1225,7 @@ final class AgentSessionLinkLocalInputTests: XCTestCase {
     }
 
     func testProducerTokensSettleOutOfOrderExcludeEmptyAndSurviveOnlyExactRetainedRows() {
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let a = Self.user("A", origin: nil)
         let b = Self.user("B", sequence: 1, origin: nil)
         session.appendItem(a)

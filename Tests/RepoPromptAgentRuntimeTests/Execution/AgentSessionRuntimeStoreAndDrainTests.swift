@@ -14,11 +14,10 @@ private enum AgentSessionHostDrainTestEffects {
 @MainActor
 private func controlWriterIdentity(
     for session: AgentTabSession,
-    scope: AgentSessionRuntimeStore.Scope? = nil
+    scope: AgentSessionRuntimeStore.Scope
 ) throws -> AgentSessionRuntimeStore.WriterIdentity {
     let id = try XCTUnwrap(session.activeAgentSessionID)
-    let resolution = scope?.resolveWriter(sessionID: id) ?? AgentSessionRuntimeStore.shared.resolveWriter(sessionID: id)
-    guard case let .unique(writer) = resolution, writer.session === session else {
+    guard case let .unique(writer) = scope.resolveWriter(sessionID: id), writer.session === session else {
         throw NSError(domain: "Control fixture requires an exact runtime writer", code: 1)
     }
     return writer.identity
@@ -43,7 +42,7 @@ private func waitUntil(
 final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     func testMissingManagedOrSelfCompactJoinCapabilityRetainsWithoutProbeOrRelease() async {
         for missingSelfCompact in [false, true] {
-            let store = AgentSessionRuntimeStore()
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
             let scope = store.makeScope()
             let session = scope.makeSession(tabID: UUID())
             scope.replaceSessions([session.tabID: session])
@@ -73,7 +72,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
 
     func testManagedAndSelfCompactEffectJoinsRemainPendingAfterVisibleStateDisappears() async {
         for selfCompact in [false, true] {
-            let store = AgentSessionRuntimeStore()
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
             let scope = store.makeScope()
             let session = scope.makeSession(tabID: UUID())
             scope.replaceSessions([session.tabID: session])
@@ -116,7 +115,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testLegacyPreparedReleaseDoesNotAdoptDormantHostPolicyOrRequireWakeups() {
-        let scope = AgentSessionRuntimeStore().makeScope()
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
         session.pendingInstructions = [.providerOnly("already persisted queued work")]
@@ -131,7 +130,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testExplicitRecoveryRechecksUnpublishedBlockerAndReusesRetainedOwner() async throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -161,7 +160,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testAcknowledgedDrainCanDeallocateScopeAndSessionGraph() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         weak var weakScope: AgentSessionRuntimeStore.Scope?
         weak var weakSession: AgentTabSession?
         var drain: AgentSessionHostDrainRuntime?
@@ -190,7 +189,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testDrainRejectsStaleProbeAndRecoveryCannotAdoptReacquiredClaim() async throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -233,8 +232,41 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertFalse(scope.hasReleasedWriterClaims)
     }
 
+    func testDrainRetainsWithoutJoiningStopWhenRunChangesDuringSendJoin() async {
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
+        let scope = store.makeScope()
+        let session = scope.makeSession(tabID: UUID())
+        scope.replaceSessions([session.tabID: session])
+        defer {
+            scope.replaceSessions([:])
+            _ = scope.releaseWriterClaimsAfterDrain()
+            scope.acknowledgeDrain()
+        }
+
+        let replacementRunID = UUID()
+        var stopJoinCount = 0
+        scope.appHooks.drainLinkSendEffectsForSession = { exact in
+            XCTAssertTrue(exact === session)
+            exact.installRunID(replacementRunID)
+        }
+        scope.appHooks.drainLinkStopEffectsForSession = { _ in stopJoinCount += 1 }
+        let drain = AgentSessionHostDrainRuntime.begin(scope: scope, owner: NSObject(), adapters: .init(
+            managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+            finishProvider: { _ in XCTFail("A stale drain cannot finish provider work") },
+            probe: { _, _ in false }
+        ))
+
+        drain.attemptRecovery()
+        guard case .retained = await drain.wait(until: .now.advanced(by: .seconds(5))) else {
+            return XCTFail("The originating drain must retain the writer after the run changes")
+        }
+        XCTAssertEqual(stopJoinCount, 0)
+        XCTAssertEqual(scope.sessions[session.tabID]?.runID, replacementRunID)
+        XCTAssertFalse(scope.hasReleasedWriterClaims)
+    }
+
     func testDrainRecoveryKeepsCapturedProviderReceiptInsteadOfAdoptingNewRun() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -263,7 +295,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testDrainWaiterCancellationDoesNotDrainAndSiblingCanRelease() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let blocked = scope.makeSession(tabID: UUID()), sibling = scope.makeSession(tabID: UUID())
         scope.replaceSessions([blocked.tabID: blocked, sibling.tabID: sibling])
@@ -296,7 +328,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
 
     func testAggregateManagedAndSelfCompactJoinsProtectRemovedObjectEffects() async {
         for selfCompact in [false, true] {
-            let store = AgentSessionRuntimeStore()
+            let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
             let scope = store.makeScope()
             let original = scope.makeSession(tabID: UUID())
             scope.replaceSessions([original.tabID: original])
@@ -329,7 +361,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testDrainWakesWhenNonterminalContinuationProducerFinishes() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -356,7 +388,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testShutdownUsesOneDeadlineAndRetainsAllTimedOutOwners() async {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let gate = AgentSessionLinkStopSignal<Void>()
         let preparationGate = AgentSessionLinkStopSignal<Void>()
         let captured = expectation(description: "provider identities captured after original preparation")
@@ -406,13 +438,13 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testPersistentWriterReceiptCannotRetainOrAdoptAnOwner() throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let sessionID = UUID(), workspaceID = UUID()
         weak var weakScope: AgentSessionRuntimeStore.Scope?
         weak var weakSession: AgentTabSession?
         let receipt: AgentSessionRuntimeStore.WriterReceipt
         do {
-            let session = AgentTabSession(tabID: UUID())
+            let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
             weakSession = session
             session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
@@ -437,13 +469,13 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         }
         XCTAssertNil(weakScope, "A persistent task's receipt must not retain scope -> session -> task")
         XCTAssertNil(weakSession, "The value identity must not retain the session either")
-        XCTAssertEqual(receipt.disposition(for: AgentTabSession(tabID: UUID())), .claimLost)
+        XCTAssertEqual(receipt.disposition(for: AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })), .claimLost)
     }
 
     func testBindingChangesAndDuplicateClaimsStayIndexedWithoutPresentation() {
-        let store = AgentSessionRuntimeStore().makeScope()
-        let first = AgentTabSession(tabID: UUID())
-        let second = AgentTabSession(tabID: UUID())
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+        let first = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
+        let second = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let original = UUID(), rebound = UUID()
         first.installPersistentSessionBinding(.init(tabID: first.tabID, sessionID: original))
         second.installPersistentSessionBinding(.init(tabID: second.tabID, sessionID: original))
@@ -462,7 +494,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testMembershipTracksUnboundIncarnationsWithoutAdmittingAPersistentWriter() throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         XCTAssertNil(scope.membership(of: session))
@@ -503,7 +535,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testMembershipRefusesConflictsWithoutLosingItsOriginatingCleanupReceipt() throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope(), competing = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         scope.replaceSessions([session.tabID: session])
@@ -530,13 +562,13 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testRetiredCallbackCannotChangeReplacementIndex() throws {
-        let store = AgentSessionRuntimeStore().makeScope()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let tabID = UUID(), oldID = UUID(), newID = UUID()
-        let old = AgentTabSession(tabID: tabID)
+        let old = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
         old.installPersistentSessionBinding(.init(tabID: tabID, sessionID: oldID))
         store.replaceSessions([tabID: old])
         let retiredCallback = try XCTUnwrap(old.persistentSessionBindingDidChange)
-        let replacement = AgentTabSession(tabID: tabID)
+        let replacement = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
         replacement.installPersistentSessionBinding(.init(tabID: tabID, sessionID: newID))
         store.replaceSessions([tabID: replacement])
         XCTAssertNil(old.persistentSessionBindingDidChange)
@@ -554,8 +586,8 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testBindingCallbackDoesNotRetainStoreOrSession() throws {
-        var store: AgentSessionRuntimeStore.Scope? = AgentSessionRuntimeStore().makeScope()
-        var session: AgentTabSession? = AgentTabSession(tabID: UUID())
+        var store: AgentSessionRuntimeStore.Scope? = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
+        var session: AgentTabSession? = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         weak let weakStore = store
         weak let weakSession = session
         try store?.replaceSessions([XCTUnwrap(session?.tabID): XCTUnwrap(session)])
@@ -569,10 +601,10 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testWriterResolutionPinsWorkspaceObjectAndIncarnation() {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let workspaceID = UUID(), sessionID = UUID()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         guard case .unavailable(.absent) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
             return XCTFail("No live claim must not elect a writer")
         }
@@ -595,10 +627,10 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testUnscopedBindingCannotAdmitWriterAndLeaseRetainsScope() throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         var scope: AgentSessionRuntimeStore.Scope? = store.makeScope()
         weak let retainedScope = scope
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let workspaceID = UUID(), sessionID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID))
         scope?.replaceSessions([session.tabID: session])
@@ -621,11 +653,12 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testConflictingScopesAreNotElectedAndRetiredScopesDoNotLeaveClaims() {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let first = store.makeScope()
         var second: AgentSessionRuntimeStore.Scope? = store.makeScope()
         let workspaceID = UUID(), sessionID = UUID(), tabID = UUID()
-        let a = AgentTabSession(tabID: tabID), b = AgentTabSession(tabID: tabID)
+        let a = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
+        let b = AgentTabSession(tabID: tabID, reconcileContextWindow: { _ in })
         for session in [a, b] {
             session.installPersistentSessionBinding(.init(tabID: tabID, sessionID: sessionID, workspaceID: workspaceID))
         }
@@ -644,10 +677,16 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testCommandCapabilityRejectsConflictsAndSameIdentityRebind() throws {
-        let store = AgentSessionRuntimeStore()
-        let scope = store.makeScope(), competing = store.makeScope()
         let workspaceID = UUID()
         let claim = AgentSessionCreationClaim(workspaceID: workspaceID)
+        var deletionInProgress = false
+        let store = AgentSessionRuntimeStore(
+            deletionStatus: { sessionID in
+                deletionInProgress && sessionID == claim.sessionID ? .deleting : .live
+            },
+            reconcileContextWindow: { _ in }
+        )
+        let scope = store.makeScope(), competing = store.makeScope()
         let session = scope.makeSession(tabID: UUID())
         let binding = AgentPersistentSessionBindingIdentity(tabID: session.tabID, sessionID: claim.sessionID, workspaceID: workspaceID)
         session.installPersistentSessionBinding(binding)
@@ -660,14 +699,12 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertNil(AgentSessionRuntimeStore.WriterReceipt(command), "Persistent provider tasks require restored admission")
         XCTAssertTrue(command.isCurrent)
         XCTAssertEqual(command.identity.restoration, session.currentRestorationBindingToken)
-        let previousDeletionCheck = AgentSessionDeletionFence.isDeletionInProgress
-        defer { AgentSessionDeletionFence.isDeletionInProgress = previousDeletionCheck }
-        AgentSessionDeletionFence.isDeletionInProgress = { $0 == claim.sessionID }
+        deletionInProgress = true
         XCTAssertFalse(command.isCurrent)
         XCTAssertEqual(writer.query()?.commandRejection, .deleted)
-        AgentSessionDeletionFence.isDeletionInProgress = previousDeletionCheck
+        deletionInProgress = false
         XCTAssertTrue(command.isCurrent)
-        let replica = AgentTabSession(tabID: session.tabID)
+        let replica = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
         replica.installPersistentSessionBinding(binding)
         XCTAssertTrue(command.isCurrent, "An unregistered UI replica is not another writer")
         competing.replaceSessions([replica.tabID: replica])
@@ -702,9 +739,9 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testSameObjectInTwoScopesRemainsConflictingAcrossRebind() {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let first = store.makeScope(), second = store.makeScope()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         let workspaceID = UUID(), oldID = UUID(), newID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: oldID, workspaceID: workspaceID))
         first.replaceSessions([session.tabID: session])
@@ -720,16 +757,16 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testRetirementBlocksSuccessorButPreservesOriginatingWriterUntilAcknowledgedDrain() {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope(), successor = store.makeScope()
         let workspaceID = UUID(), sessionID = UUID()
-        let session = AgentTabSession(tabID: UUID())
+        let session = AgentTabSession(tabID: UUID(), reconcileContextWindow: { _ in })
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: workspaceID))
         scope.replaceSessions([session.tabID: session])
         guard case let .unique(writer) = store.resolveWriter(workspaceID: workspaceID, sessionID: sessionID) else {
             return XCTFail("Expected exact originating writer")
         }
-        let replacement = AgentTabSession(tabID: session.tabID)
+        let replacement = AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })
         XCTAssertFalse(successor.permitsBinding(sessionID, on: replacement), "A cold replica cannot create a second writer")
         XCTAssertFalse(scope.permitsBinding(sessionID, on: replacement), "Another object in the same scope is not the writer")
         XCTAssertTrue(scope.permitsBinding(sessionID, on: session))
@@ -760,7 +797,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testPerSessionReleaseRequiresRetirementAndPreservesBusySiblingIdentity() throws {
-        let store = AgentSessionRuntimeStore()
+        let store = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in })
         let scope = store.makeScope()
         let workspaceID = UUID()
         let first = scope.makeSession(tabID: UUID()), sibling = scope.makeSession(tabID: UUID())
@@ -796,7 +833,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testSessionKeyedContinuationDrainCannotBeAcknowledgedByCancellingWaiter() async {
-        let scope = AgentSessionRuntimeStore().makeScope()
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let first = scope.makeSession(tabID: UUID()), sibling = scope.makeSession(tabID: UUID())
         scope.replaceSessions([first.tabID: first, sibling.tabID: sibling])
         let entered = expectation(description: "sibling producer entered")
@@ -814,7 +851,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         await scope.continuation.drainPendingStarts(for: first)
         XCTAssertFalse(scope.continuation.hasPendingStarts(for: first))
         XCTAssertTrue(scope.continuation.hasPendingStarts(for: sibling))
-        let replacement = AgentTabSession(tabID: sibling.tabID)
+        let replacement = AgentTabSession(tabID: sibling.tabID, reconcileContextWindow: { _ in })
         XCTAssertFalse(scope.continuation.hasPendingStarts(for: replacement), "A recycled tab cannot inherit the original producer")
         await scope.continuation.drainPendingStarts(for: replacement)
         scope.beginRetirement()
@@ -842,7 +879,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
     }
 
     func testSettlementSeparatesLiveWorkDrainEffectsAndDurability() {
-        let scope = AgentSessionRuntimeStore().makeScope()
+        let scope = AgentSessionRuntimeStore(deletionStatus: { _ in .live }, reconcileContextWindow: { _ in }).makeScope()
         let session = scope.makeSession(tabID: UUID())
         let sessionID = UUID()
         session.installPersistentSessionBinding(.init(tabID: session.tabID, sessionID: sessionID, workspaceID: UUID()))
@@ -881,7 +918,7 @@ final class AgentSessionRuntimeStoreAndDrainTests: XCTestCase {
         XCTAssertFalse(scope.settlement(for: session).isSettled)
         _ = scope.saveQueue.finish(sessionID: sessionID)
         XCTAssertTrue(scope.settlement(for: session).isSettled)
-        scope.replaceSessions([session.tabID: AgentTabSession(tabID: session.tabID)])
+        scope.replaceSessions([session.tabID: AgentTabSession(tabID: session.tabID, reconcileContextWindow: { _ in })])
         XCTAssertEqual(scope.settlement(for: session).blockers, [.notInstalled])
     }
 }

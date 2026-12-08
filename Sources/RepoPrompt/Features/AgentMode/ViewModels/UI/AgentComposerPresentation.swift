@@ -109,7 +109,7 @@ enum AgentComposerProjection {
             isCodexRunActive: agent == .codexExec && (tabID.map { vm?.isTabRunning($0) == true } ?? false),
             hasAvailableAgentProviders: vm?.hasAvailableAgentProviders ?? true,
             canSendWithCurrentProvider: current ? (vm?.canSendWithCurrentProvider ?? false) : available && !(agent == .codexExec && CodexManagedSessionFence.shared.isFenced),
-            isRoutingFreshTask: tabID.map { vm?.freshTaskRoutingByTabID[$0] != nil } ?? false,
+            isRoutingFreshTask: tabID.map { vm?.composerSubmitRuntime[freshTaskRouting: $0] != nil } ?? false,
             isGlobalModelRouterControllingFreshTask: router,
             automaticRouterServiceName: routerID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] },
             autoEffortServiceName: autoEffort.enabled ? autoEffort.selectedBackendID.flatMap { vm?.modelRouterRuntime?.serviceDisplayNamesByID[$0] } ?? "Unavailable service" : nil,

@@ -64,16 +64,11 @@ package final class AgentProviderInputAdmission: Equatable {
     }
 }
 
-/// Process-wide deletion fence read by runtime stores and persistence without coupling
-/// `RepoPromptAgentRuntime` to `AgentSessionDeletionRegistry`.
-@MainActor
-package enum AgentSessionDeletionFence {
-    package static var isPermanentlyDeleted: ((UUID) -> Bool)?
-    package static var isDeletionInProgress: ((UUID) -> Bool)?
-
-    package static func blocksSession(_ sessionID: UUID) -> Bool {
-        (isDeletionInProgress?(sessionID) ?? false) || (isPermanentlyDeleted?(sessionID) ?? false)
-    }
+/// The deletion owner's current disposition for a live session identity.
+package enum AgentSessionDeletionStatus: Equatable {
+    case live
+    case deleting
+    case deleted
 }
 
 /// Narrow runtime contract for an in-flight composer submit cancellation held on a session.

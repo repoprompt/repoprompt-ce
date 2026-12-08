@@ -1073,7 +1073,11 @@ final class AgentSessionLinkRuntimeBridge {
 
     func launchCoordinatorIfNeeded() -> AgentSessionOversightLaunchCoordinator {
         if let launchCoordinator { return launchCoordinator }
-        let coordinator = AgentSessionOversightLaunchCoordinator(delegate: self, restorePerfRecorder: restorePerfRecorder)
+        let coordinator = AgentSessionOversightLaunchCoordinator(
+            delegate: self,
+            deletionStatus: { AgentSessionDeletionRegistry.shared.deletionStatus(forSessionID: $0) },
+            restorePerfRecorder: restorePerfRecorder
+        )
         // Born frozen when the process already is. The freeze is a one-way latch on the bridge, so a
         // coordinator created afterwards has to inherit it rather than start a reconciliation drain
         // that quitting has no way to stop.
