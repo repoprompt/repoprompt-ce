@@ -980,6 +980,7 @@ extension ServerNetworkManager {
             return projection
         }
         runCatalogObservationByRunID.removeAll()
+        runCatalogListSuccessByConnectionID.removeAll()
         runCatalogCausalWatermarkByRunID.removeAll()
         runCatalogWaitersByRunID.removeAll()
         for projection in invalidatedProjections {
