@@ -3094,15 +3094,14 @@ final class WedgeFakeCodexController: CodexSessionControllerPassiveStubDefaults,
     }
 
     func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
-        let hooks = lock.withLock {
-            projectHookTrust.map {
-                [CodexHookMetadata(
-                    eventName: "Stop", source: "project", sourcePath: "/tmp/.codex/config.toml",
-                    key: "fixture-hook", currentHash: "fixture-hash", enabled: true,
-                    handlerType: "command", trustStatus: $0, commandOrHandler: "fixture hook"
-                )]
-            } ?? []
-        }
+        let trust = lock.withLock { projectHookTrust }
+        let hooks = try trust.map {
+            try [CodexHookMetadata(
+                eventName: "Stop", source: "project", sourcePath: "/tmp/.codex/config.toml",
+                key: "fixture-hook", currentHash: "fixture-hash", enabled: true,
+                handlerType: "command", trustStatus: $0, commandOrHandler: "fixture hook"
+            )]
+        } ?? []
         return try CodexHookInventory(executionCWD: "/tmp", hooks: hooks)
     }
 
