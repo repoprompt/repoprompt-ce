@@ -393,7 +393,6 @@ extension ServerNetworkManager {
             advanceRunCatalogCausalWatermark(for: runID)
         }
         isEnabledState = enabled
-        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.objectWillChange.send() } }
         var invalidations: [AgentSessionLinkRunCatalogProjection] = []
         if !enabled {
             for (runID, observation) in runCatalogObservationByRunID where observation.origin != .retirement {
@@ -406,6 +405,7 @@ extension ServerNetworkManager {
                 ))
             }
         }
+        if self === Self.shared { await MainActor.run { ToolAvailabilityStore.shared.objectWillChange.send() } }
         for projection in invalidations {
             await deliverRunCatalogObservation(projection)
         }
