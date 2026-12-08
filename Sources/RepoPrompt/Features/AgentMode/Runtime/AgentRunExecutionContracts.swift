@@ -1,6 +1,7 @@
 import Foundation
 import RepoPromptACPProviders
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 
 /// Host-injected provider and routing capabilities. The runtime owns their vocabulary;
@@ -39,17 +40,7 @@ enum AgentRunExecutionContracts {
     typealias MCPServerEnabler = () async -> Bool
 }
 
-/// Value input captured by the session host for one ACP dispatch. Request assembly cannot
-/// read a different tab or a later mutation of the session while provider work suspends.
-/// This is not admission authority: binding, attempt and cancellation fences remain with
-/// the existing run service/runners. Steering captures a fresh value for each dispatch.
-struct AgentACPRunInput {
-    let agent: AgentProviderKind
-    let selectedModelRaw: String
-    let providerSessionID: String?
-    let taskLabelKind: AgentTaskLabelKind?
-    let modelParameterSelections: [ACPModelParameterSelection]
-
+extension AgentACPRunInput {
     @MainActor
     func makeRequest(
         workspacePath: String?,

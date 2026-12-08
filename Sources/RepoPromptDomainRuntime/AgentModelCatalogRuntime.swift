@@ -5,6 +5,31 @@ import RepoPromptAIContracts
 /// Admission over the already-advertised catalogue, never a discovery or persistence entrypoint.
 /// Producers refresh this index while building ordinary picker/list_agents options. A cold or
 /// invalidated index fails closed; an oversight request must not warm it on the caller's behalf.
+package struct AgentModelCatalogSelection {
+    package let id: AgentModelSelectionID
+    package let agent: AgentProviderKind
+    package let option: AgentModelOption
+    package let reasoningEffortRaw: String?
+
+    package init(
+        id: AgentModelSelectionID,
+        agent: AgentProviderKind,
+        option: AgentModelOption,
+        reasoningEffortRaw: String?
+    ) {
+        self.id = id
+        self.agent = agent
+        self.option = option
+        self.reasoningEffortRaw = reasoningEffortRaw
+    }
+
+    /// Validate the complete encoded ID before decomposing it. Keep native effort encoded so
+    /// manually created sessions use the same next-turn baseline as MCP-created sessions.
+    package var storedModelRaw: String {
+        id.modelRaw
+    }
+}
+
 package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: AnyObject, Availability>: @unchecked Sendable {
     /// Construction must be pure: factories run under their respective slot locks and must not
     /// invoke storage, invalidation, the backend registrar, or other runtime operations.
@@ -191,19 +216,7 @@ package final class ModelCatalogRuntime<ACPRegistry: AnyObject, CodexRegistry: A
         }
     }
 
-    package struct Selection {
-        package let id: AgentModelSelectionID
-        package let agent: AgentProviderKind
-        package let option: AgentModelOption
-
-        /// Validate the complete encoded ID before decomposing it. Keep native effort encoded so
-        /// manually created sessions use the same next-turn baseline as MCP-created sessions.
-        package var storedModelRaw: String {
-            id.modelRaw
-        }
-
-        package let reasoningEffortRaw: String?
-    }
+    package typealias Selection = AgentModelCatalogSelection
 
     package enum AdmissionError: Error, Equatable {
         case invalidID, unavailable, catalogueUnavailable, unadvertised

@@ -169,8 +169,10 @@
     "RepoPromptAgentRuntime": {
       "source_root": "Sources/RepoPromptAgentRuntime",
       "allowed_dependencies": [
+        "RepoPromptACPProviders",
         "RepoPromptAgentProviderContracts",
         "RepoPromptAIContracts",
+        "RepoPromptCodexProvider",
         "RepoPromptDomainRuntime",
         "RepoPromptFoundation",
         "RepoPromptInstrumentation",
@@ -185,9 +187,11 @@
     "RepoPromptAgentRuntimeTests": {
       "source_root": "Tests/RepoPromptAgentRuntimeTests",
       "allowed_dependencies": [
+        "RepoPromptACPProviders",
         "RepoPromptAgentProviderContracts",
         "RepoPromptAgentRuntime",
         "RepoPromptAIContracts",
+        "RepoPromptCodexProvider",
         "RepoPromptDomainRuntime",
         "RepoPromptPersistence",
         "RepoPromptSettingsCore",
@@ -1184,7 +1188,11 @@
         "Sources/RepoPrompt/Features/Workspaces/WorkspaceEphemeralStorage.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/AgentRunQuietLedger.swift",
         "Sources/RepoPrompt/Features/AgentMode/Runtime/SessionLinks/AgentSessionLinkCodexCatalogRepair.swift",
-        "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSelfMCPCallOrigin.swift"
+        "Sources/RepoPrompt/Infrastructure/MCP/Agent/AgentSelfMCPCallOrigin.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Runtime/Codex/CodexTurnRuntimeState.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/Providers/Codex/Shared/CodexContextWindowPreferences.swift",
+        "Sources/RepoPrompt/Features/AgentMode/Routing/AutoEffortTurnSelection.swift",
+        "Sources/RepoPrompt/Infrastructure/AI/ModelCatalog/ClaudeModelSpecifier.swift"
       ]
     },
     "DesignSystemUI": {

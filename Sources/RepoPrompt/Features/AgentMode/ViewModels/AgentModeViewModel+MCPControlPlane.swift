@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 import OSLog
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime

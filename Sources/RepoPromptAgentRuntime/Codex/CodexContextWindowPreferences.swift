@@ -1,7 +1,7 @@
 import Foundation
 
-enum CodexContextWindowPreferences {
-    enum Selection: String, CaseIterable {
+package enum CodexContextWindowPreferences {
+    package enum Selection: String, CaseIterable {
         case codexDefault = "default"
         case tokens500K = "500000"
         case tokens600K = "600000"
@@ -10,11 +10,11 @@ enum CodexContextWindowPreferences {
         case tokens900K = "900000"
         case tokens1M = "1000000"
 
-        var tokens: Int? {
+        package var tokens: Int? {
             Int(rawValue)
         }
 
-        var label: String {
+        package var label: String {
             switch self {
             case .codexDefault: "Codex default"
             case .tokens500K: "500K tokens"
@@ -29,13 +29,13 @@ enum CodexContextWindowPreferences {
 
     private static let key = "codexContextWindowSelection"
 
-    static func selection(defaults: UserDefaults = .standard) -> Selection {
+    package static func selection(defaults: UserDefaults = .standard) -> Selection {
         let raw = defaults.string(forKey: key)
         if raw == "750000" { return .tokens800K }
         return raw.flatMap(Selection.init(rawValue:)) ?? .codexDefault
     }
 
-    static func setSelection(_ selection: Selection, defaults: UserDefaults = .standard) {
+    package static func setSelection(_ selection: Selection, defaults: UserDefaults = .standard) {
         if selection == .codexDefault {
             defaults.removeObject(forKey: key)
         } else {
@@ -43,11 +43,11 @@ enum CodexContextWindowPreferences {
         }
     }
 
-    static func cliArguments(_ selection: Selection) -> [String] {
+    package static func cliArguments(_ selection: Selection) -> [String] {
         overrides(selection).sorted { $0.key < $1.key }.flatMap { ["-c", "\($0.key)=\($0.value)"] }
     }
 
-    static func overrides(_ selection: Selection) -> [String: Int] {
+    package static func overrides(_ selection: Selection) -> [String: Int] {
         guard let tokens = selection.tokens else { return [:] }
         return ["model_context_window": tokens, "model_auto_compact_token_limit": tokens * 9 / 10]
     }

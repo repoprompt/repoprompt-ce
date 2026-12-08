@@ -1,5 +1,15 @@
 import Foundation
 
+package struct CodexComputerUseActivation: Equatable {
+    package let id: UUID
+    package let createdAt: Date
+
+    package init(id: UUID, createdAt: Date) {
+        self.id = id
+        self.createdAt = createdAt
+    }
+}
+
 package struct AgentCodexWatchdogState: Equatable {
     package var lastProgressAt: Date?
     package var progressGeneration: UInt64

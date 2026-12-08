@@ -337,7 +337,7 @@ final class AgentSessionComposerSubmitRuntime {
 /// producers share this identity; all back references are weak. Only the real producer's release
 /// acknowledges drain, even when Stop has already withdrawn its visible claim.
 @MainActor
-final class AgentComposerStartCancellation {
+final class AgentComposerStartCancellation: AgentComposerStartCancelling {
     let attemptID: UUID
     let sourceTabID: UUID
     let sourceObjectIdentity: ObjectIdentifier

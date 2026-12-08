@@ -122,6 +122,16 @@ package struct AgentRunQuietLedger {
         if !neutral { noteOccurrence(owner: owner) }
     }
 
+    /// Exact correlation-string validation shared by quiet check-in native tool-use checks
+    /// (matches `ToolInvocationContext.correlationString` without importing `MCP`).
+    package nonisolated static func isValidCorrelationString(_ raw: String?) -> Bool {
+        guard let raw, !raw.isEmpty,
+              raw == raw.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        else { return false }
+        return true
+    }
+
     package func isOpen(owner: AgentRunOwnership) -> Bool {
         attempt?.owner == owner && attempt?.seal == nil
     }

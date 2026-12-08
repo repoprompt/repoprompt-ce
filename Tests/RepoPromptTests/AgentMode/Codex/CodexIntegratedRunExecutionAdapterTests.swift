@@ -1,5 +1,6 @@
 import Foundation
 import os
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptCodexProvider
 import RepoPromptDomainRuntime

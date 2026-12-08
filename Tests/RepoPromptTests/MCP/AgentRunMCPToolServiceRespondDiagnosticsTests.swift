@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 import RepoPromptVCS

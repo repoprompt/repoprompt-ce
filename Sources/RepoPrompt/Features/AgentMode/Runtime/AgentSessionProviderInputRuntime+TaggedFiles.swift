@@ -1,21 +1,10 @@
 import Foundation
+import RepoPromptAgentRuntime
 import RepoPromptWorkspaceContext
 import RepoPromptWorkspaceCore
 
 extension AgentSessionProviderInputRuntime {
-    /// Ephemeral proof over existing command and resource authorities, not another admission store.
-    final class Admission: Equatable {
-        let isCurrent: @MainActor () -> Bool
-        let ownsCleanup: @MainActor () -> Bool
-        init(isCurrent: @escaping @MainActor () -> Bool, ownsCleanup: @escaping @MainActor () -> Bool) {
-            self.isCurrent = isCurrent
-            self.ownsCleanup = ownsCleanup
-        }
-
-        nonisolated static func == (lhs: Admission, rhs: Admission) -> Bool {
-            lhs === rhs
-        }
-    }
+    typealias Admission = AgentProviderInputAdmission
 
     struct ProviderMessage {
         let text: String

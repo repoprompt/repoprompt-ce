@@ -41,7 +41,7 @@ final class AgentSessionPresentationRuntime {
         var worktreeOperations: ((AgentTabSession) -> Void)?
         var draftChanged: ((AgentTabSession, String) -> Void)?
         var draftRestored: ((AgentTabSession, AgentComposerDraftRestorationEvent) -> Void)?
-        var modelConfiguration: ((AgentTabSession, AgentModelCatalogRuntime.Selection) -> Void)?
+        var modelConfiguration: ((AgentTabSession, AgentModelCatalogSelection) -> Void)?
         var reasoningEffort: ((AgentTabSession) -> Void)?
         var mcpControl: ((AgentTabSession, Bool) -> Void)?
         var hydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)?
@@ -248,7 +248,7 @@ final class AgentSessionPresentationRuntime {
         sink(for: session)?.draftRestored?(session, event)
     }
 
-    func modelConfigurationChanged(_ session: AgentTabSession, selection: AgentModelCatalogRuntime.Selection) {
+    func modelConfigurationChanged(_ session: AgentTabSession, selection: AgentModelCatalogSelection) {
         sink(for: session)?.modelConfiguration?(session, selection)
     }
 

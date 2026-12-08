@@ -254,7 +254,8 @@ extension CodexAgentModeCoordinator {
                   }),
                   AutoEffortModelPolicy.codexEfforts(
                       modelRaw: session.selectedModelRaw,
-                      advertised: advertisedModel.supportedReasoningEfforts
+                      advertised: advertisedModel.supportedReasoningEfforts,
+                      catalogRecords: { CodexDynamicModelStore.load() }
                   ).contains(autoEffortSelection.effortRaw)
             else { return (manual.model, manual.reasoningEffort, manual.serviceTier, false) }
             manual.reasoningEffort = autoEffortSelection.effortRaw

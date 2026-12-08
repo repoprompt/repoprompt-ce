@@ -1,5 +1,6 @@
 import Foundation
 import RepoPromptAgentProviderContracts
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptSettingsCore
 
@@ -64,7 +65,8 @@ struct AgentAutoEffortTurnPolicy {
             modelID = base
             efforts = AutoEffortModelPolicy.codexEfforts(
                 modelRaw: modelRaw,
-                advertised: option?.supportedReasoningEfforts ?? []
+                advertised: option?.supportedReasoningEfforts ?? [],
+                catalogRecords: { CodexDynamicModelStore.load() }
             )
             manualEffortRaw = codexCoordinator.effectiveCodexSelection(for: session).reasoningEffort
         case .claudeCode:

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptVCS
 
 /// The continuation and its originating receipt are one runtime-owned wait, not UI state.

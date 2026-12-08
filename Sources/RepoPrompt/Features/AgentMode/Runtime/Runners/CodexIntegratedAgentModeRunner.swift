@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptAgentRuntime
 
 @MainActor
 final class CodexIntegratedAgentModeRunner {

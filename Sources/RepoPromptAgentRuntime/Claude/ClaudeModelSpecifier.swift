@@ -1,11 +1,16 @@
 import Foundation
 import RepoPromptAgentProviderContracts
 
-struct ClaudeModelSpecifier: Equatable {
-    let baseModel: String?
-    let effortLevel: ClaudeCodeEffortLevel?
+package enum AgentModelDefaults {
+    /// Raw model identifier representing the provider's default model selection.
+    package static let defaultModelRaw = "default"
+}
 
-    init(raw: String?) {
+package struct ClaudeModelSpecifier: Equatable {
+    package let baseModel: String?
+    package let effortLevel: ClaudeCodeEffortLevel?
+
+    package init(raw: String?) {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmed.isEmpty else {
             baseModel = nil
@@ -13,7 +18,7 @@ struct ClaudeModelSpecifier: Equatable {
             return
         }
 
-        if trimmed.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) == .orderedSame {
+        if trimmed.caseInsensitiveCompare(AgentModelDefaults.defaultModelRaw) == .orderedSame {
             baseModel = nil
             effortLevel = nil
             return
@@ -23,7 +28,7 @@ struct ClaudeModelSpecifier: Equatable {
             let prefix = String(trimmed[..<colonIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
             let suffix = String(trimmed[trimmed.index(after: colonIndex)...])
             if !prefix.isEmpty, let effort = ClaudeCodeEffortLevel.parse(suffix) {
-                baseModel = prefix.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) == .orderedSame
+                baseModel = prefix.caseInsensitiveCompare(AgentModelDefaults.defaultModelRaw) == .orderedSame
                     ? nil
                     : prefix
                 effortLevel = effort
@@ -35,10 +40,10 @@ struct ClaudeModelSpecifier: Equatable {
         effortLevel = nil
     }
 
-    init(baseModel: String?, effortLevel: ClaudeCodeEffortLevel?) {
+    package init(baseModel: String?, effortLevel: ClaudeCodeEffortLevel?) {
         let trimmedBase = baseModel?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmedBase, !trimmedBase.isEmpty,
-           trimmedBase.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
+           trimmedBase.caseInsensitiveCompare(AgentModelDefaults.defaultModelRaw) != .orderedSame
         {
             self.baseModel = trimmedBase
         } else {
@@ -47,23 +52,30 @@ struct ClaudeModelSpecifier: Equatable {
         self.effortLevel = effortLevel
     }
 
-    static func encodedRaw(baseModelRaw: String, effort: ClaudeCodeEffortLevel) -> String {
+    package static func encodedRaw(baseModelRaw: String, effort: ClaudeCodeEffortLevel) -> String {
         let trimmedBase = baseModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmedBase.isEmpty ? AgentModel.defaultModel.rawValue : trimmedBase
+        let base = trimmedBase.isEmpty ? AgentModelDefaults.defaultModelRaw : trimmedBase
         return "\(base):\(effort.rawValue)"
     }
 
-    var runtimeModelParam: String? {
+    package var runtimeModelParam: String? {
         guard let baseModel = baseModel?.trimmingCharacters(in: .whitespacesAndNewlines),
               !baseModel.isEmpty,
-              baseModel.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
+              baseModel.caseInsensitiveCompare(AgentModelDefaults.defaultModelRaw) != .orderedSame
         else {
             return nil
         }
         return baseModel
     }
 
-    var explicitEffortLevel: ClaudeCodeEffortLevel? {
+    package var explicitEffortLevel: ClaudeCodeEffortLevel? {
         effortLevel
+    }
+}
+
+package extension AgentContextWindowCapacity {
+    /// The identity a capacity is stored under: the base model, or the default model when none is named.
+    static func modelKey(forRaw raw: String?) -> String {
+        ClaudeModelSpecifier(raw: raw).baseModel ?? AgentModelDefaults.defaultModelRaw
     }
 }

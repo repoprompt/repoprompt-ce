@@ -285,8 +285,10 @@ let package = Package(
         .target(
             name: "RepoPromptAgentRuntime",
             dependencies: [
+                "RepoPromptACPProviders",
                 "RepoPromptAgentProviderContracts",
                 "RepoPromptAIContracts",
+                "RepoPromptCodexProvider",
                 "RepoPromptDomainRuntime",
                 "RepoPromptFoundation",
                 "RepoPromptInstrumentation",
@@ -301,9 +303,11 @@ let package = Package(
         .testTarget(
             name: "RepoPromptAgentRuntimeTests",
             dependencies: [
+                "RepoPromptACPProviders",
                 "RepoPromptAgentProviderContracts",
                 "RepoPromptAgentRuntime",
                 "RepoPromptAIContracts",
+                "RepoPromptCodexProvider",
                 "RepoPromptDomainRuntime",
                 "RepoPromptPersistence",
                 "RepoPromptSettingsCore",
