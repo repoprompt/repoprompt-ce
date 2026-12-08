@@ -1535,7 +1535,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 if requiresCanonicalMutation {
                     // Reordering replaces the root lifetimes, so compose the host on the newly loaded roots.
                     await vm.handleWorkspaceSwitch(workspace)
-                    fixtureSession = try await installCanonicalWorktreeSession(in: driver, saveURL: saveURL)
+                    fixtureSession = try await Self.installCanonicalWorktreeSession(in: driver, saveURL: saveURL)
                 } else {
                     let session = AgentModeViewModel.TabSession(tabID: driver.tabID)
                     session.hasLoadedPersistedState = true
@@ -1657,7 +1657,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
             }
         }
 
-        private func installCanonicalWorktreeSession(
+        private static func installCanonicalWorktreeSession(
             in driver: ContextBuilderMultiRootDiscoveryDriver, saveURL: URL
         ) async throws -> (session: AgentModeViewModel.TabSession, sessionID: UUID) {
             let vm = driver.window.agentModeViewModel
@@ -1711,7 +1711,7 @@ final class ManageWorktreeSessionAuthorityTests: XCTestCase {
                 let physical = git.sandbox.appendingPathComponent("physical")
                 _ = try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
                 let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
-                let (session, sessionID) = try await installCanonicalWorktreeSession(
+                let (session, sessionID) = try await Self.installCanonicalWorktreeSession(
                     in: driver, saveURL: git.sandbox.appendingPathComponent("session.json")
                 )
                 let runtime = try XCTUnwrap(driver.fixture.runtime)
