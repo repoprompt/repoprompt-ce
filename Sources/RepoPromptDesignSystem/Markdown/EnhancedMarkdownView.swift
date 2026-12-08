@@ -107,6 +107,12 @@ package final class CodeBlockTextView: NSTextView {
     /// The (contentVersion, width) pair that produced `lastMeasuredSize`.
     private var cachedMeasurementKey: (version: UInt64, width: CGFloat) = (0, 0)
 
+    /// Re-entrancy guard: setting `textContainer.containerSize` during `measuredHeight`
+    /// can cause AppKit to call `setFrameSize` with the previous frame width before
+    /// SwiftUI assigns the new frame. Ignore that re-entrant frame sync so it does not
+    /// clobber the measurement container width back to the stale width.
+    private var isMeasuringHeight = false
+
     func scrollWheelForwardingTarget() -> NSScrollView? {
         var ancestor = superview
         while let current = ancestor {
@@ -171,7 +177,7 @@ package final class CodeBlockTextView: NSTextView {
     /// causes text to render at the wrong width.
     override package func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        guard newSize.width > 1 else { return }
+        guard !isMeasuringHeight, newSize.width > 1 else { return }
         if let container = textContainer,
            abs(container.containerSize.width - newSize.width) > 0.5
         {
@@ -202,6 +208,9 @@ package final class CodeBlockTextView: NSTextView {
         {
             return lastMeasuredSize.height
         }
+
+        isMeasuringHeight = true
+        defer { isMeasuringHeight = false }
 
         textContainer?.containerSize = NSSize(
             width: measureWidth,
@@ -415,9 +424,6 @@ enum AttributedTextMeasurementWidthResolver {
         fallbackWidth: CGFloat?
     ) -> CGFloat? {
         if let proposedWidth, isValid(proposedWidth) {
-            if isValid(boundsWidth), boundsWidth < proposedWidth - meaningfulWidthDifference {
-                return boundsWidth
-            }
             return proposedWidth
         }
 
@@ -521,6 +527,15 @@ struct AttributedTextView: NSViewRepresentable {
         if textView.layoutManager?.allowsNonContiguousLayout != false {
             textView.layoutManager?.allowsNonContiguousLayout = false
         }
+        // Materializing `layoutManager` converts macOS 12+ NSTextView from TextKit 2 to
+        // TextKit 1, which can reset text-container tracking properties. Re-assert them
+        // after TextKit 1 is active so `sizeThatFits` stays sole authority over width.
+        if textView.textContainer?.widthTracksTextView != false {
+            textView.textContainer?.widthTracksTextView = false
+        }
+        if textView.textContainer?.lineFragmentPadding != 0 {
+            textView.textContainer?.lineFragmentPadding = 0
+        }
     }
 
     private var reusableInput: NSAttributedString? {
@@ -575,6 +590,13 @@ struct AttributedTextView: NSViewRepresentable {
         #if DEBUG
             AgentTranscriptTailRenderProbe.sink?(.native(.size, probeRowID, textView))
         #endif
+        return resolvedSize(for: proposal, textView: textView)
+    }
+
+    func resolvedSize(
+        for proposal: ProposedViewSize,
+        textView: CodeBlockTextView
+    ) -> CGSize {
         // Resolve a measurement width from the proposal, the last successful
         // measurement, an explicit fallback width, or the view's current bounds.
         //
@@ -594,16 +616,16 @@ struct AttributedTextView: NSViewRepresentable {
 
         guard let resolvedWidth else {
             // Very first layout pass with no width info — return last known
-            // height to avoid collapsing the view. SwiftUI will re-propose
-            // with a real width shortly.
+            // finite size to avoid collapsing or reporting `.infinity`.
+            let finiteProposedWidth = proposedWidth.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             return CGSize(
-                width: proposedWidth ?? textView.lastMeasuredSize.width,
+                width: finiteProposedWidth ?? textView.lastMeasuredSize.width,
                 height: textView.lastMeasuredSize.height
             )
         }
 
         let measuredHeight = textView.measuredHeight(constrainedTo: resolvedWidth)
-        return CGSize(width: proposedWidth ?? resolvedWidth, height: measuredHeight)
+        return CGSize(width: resolvedWidth, height: measuredHeight)
     }
 
     // MARK: Helpers ------------------------------------------------------
@@ -617,6 +639,10 @@ struct AttributedTextView: NSViewRepresentable {
         textView.isVerticallyResizable = false
         textView.textContainerInset = .zero
         textView.delegate = context.coordinator
+        // Materialize TextKit 1 (`layoutManager`) BEFORE configuring `textContainer`
+        // so TextKit 2 -> TextKit 1 fallback does not reset `widthTracksTextView` or
+        // `lineFragmentPadding`.
+        textView.layoutManager?.allowsNonContiguousLayout = false
         // widthTracksTextView must be false so that sizeThatFits is the sole
         // authority for the text container width. When true, the container
         // syncs to bounds.width after each frame, which can differ from the
@@ -633,7 +659,6 @@ struct AttributedTextView: NSViewRepresentable {
         textView.isAutomaticTextReplacementEnabled = false
         textView.textStorage?.setAttributedString(attributedString)
         textView.lastReadOnlyInput = reusableInput
-        textView.layoutManager?.allowsNonContiguousLayout = false
     }
 }
 

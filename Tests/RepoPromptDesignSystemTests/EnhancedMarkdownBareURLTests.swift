@@ -1,6 +1,7 @@
 import AppKit
 import Markdown
 @testable import RepoPromptDesignSystem
+import SwiftUI
 import XCTest
 
 final class EnhancedMarkdownBareURLTests: XCTestCase {
@@ -349,5 +350,70 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         XCTAssertFalse(textView.isAutomaticTextReplacementEnabled)
         XCTAssertTrue(textView.delegate === next)
         XCTAssertEqual(textView.contentVersion, version)
+    }
+
+    func testAttributedTextViewResolvedSizeNeverReturnsInfinityOrThrashesCacheOnWiderProposal() {
+        let longText = NSAttributedString(
+            string: String(repeating: "Oracle markdown line with enough words to wrap across multiple lines. ", count: 24),
+            attributes: [.font: NSFont.systemFont(ofSize: 13)]
+        )
+        let textView = CodeBlockTextView()
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = false
+        textView.textContainerInset = .zero
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.lineFragmentPadding = 0
+        let coordinator = MarkdownTextViewCoordinator()
+        let view = AttributedTextView(attributedString: longText, isEditable: false, allowsTextSelection: true)
+        view.updateTextView(textView, coordinator: coordinator, presentationVisible: true)
+
+        // Unconstrained `.infinity` proposal before any measurement must stay finite.
+        let initialInfinitySize = view.resolvedSize(
+            for: ProposedViewSize(width: .infinity, height: nil),
+            textView: textView
+        )
+        XCTAssertTrue(initialInfinitySize.width.isFinite)
+        XCTAssertTrue(initialInfinitySize.height.isFinite)
+
+        // Start with narrower bounds, then propose a wider finite width (e.g. popover / split expansion).
+        textView.setFrameSize(NSSize(width: 300, height: 100))
+        let narrowHeight = textView.measuredHeight(constrainedTo: 300)
+        XCTAssertGreaterThan(narrowHeight, 0)
+
+        let widerSize = view.resolvedSize(
+            for: ProposedViewSize(width: 720, height: nil),
+            textView: textView
+        )
+        XCTAssertEqual(widerSize.width, 720, accuracy: 0.5)
+        XCTAssertLessThan(widerSize.height, narrowHeight)
+
+        // Assigning the returned size must preserve the measurement cache without invalidating.
+        var ensureLayoutCount = 0
+        #if DEBUG
+            let previousSink = AgentTranscriptTailRenderProbe.sink
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .native(.ensureLayout, _, _) = event {
+                    ensureLayoutCount += 1
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = previousSink }
+        #endif
+        textView.setFrameSize(widerSize)
+        let repeatSize = view.resolvedSize(
+            for: ProposedViewSize(width: 720, height: nil),
+            textView: textView
+        )
+        XCTAssertEqual(repeatSize.width, widerSize.width, accuracy: 0.5)
+        XCTAssertEqual(repeatSize.height, widerSize.height, accuracy: 0.5)
+        XCTAssertEqual(ensureLayoutCount, 0, "Matching setFrameSize must not invalidate the cached height")
+
+        // Subsequent `.infinity` proposal must report the finite measured width, never `.infinity`.
+        let subsequentInfinitySize = view.resolvedSize(
+            for: ProposedViewSize(width: .infinity, height: nil),
+            textView: textView
+        )
+        XCTAssertTrue(subsequentInfinitySize.width.isFinite)
+        XCTAssertEqual(subsequentInfinitySize.width, 720, accuracy: 0.5)
+        XCTAssertEqual(subsequentInfinitySize.height, widerSize.height, accuracy: 0.5)
     }
 }
