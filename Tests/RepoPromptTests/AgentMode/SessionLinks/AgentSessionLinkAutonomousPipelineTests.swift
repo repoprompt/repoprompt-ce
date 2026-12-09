@@ -682,11 +682,10 @@ final class LiveWindowEndpointHost: AgentSessionLinkEndpointHost {
     }
 
     func agentSessionLinkSetPeriodicIdleWake(
-        enabled: Bool, seconds: Int, for endpoint: DomainAgentSessionLinkEndpointIdentity
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
+        for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        owningViewModel(for: endpoint)?.agentSessionLinkSetPeriodicIdleWake(
-            enabled: enabled, seconds: seconds, for: endpoint
-        ) ?? false
+        owningViewModel(for: endpoint)?.agentSessionLinkSetPeriodicIdleWake(change, for: endpoint) ?? false
     }
 
     @discardableResult

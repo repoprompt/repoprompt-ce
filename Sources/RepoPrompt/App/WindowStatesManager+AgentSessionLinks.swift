@@ -736,11 +736,10 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
 
     @discardableResult
     func agentSessionLinkSetPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        setAgentSessionLinkWakePolicy(.periodicIdle(enabled: enabled, seconds: seconds), for: endpoint)
+        setAgentSessionLinkWakePolicy(.periodicIdle(change), for: endpoint)
     }
 
     private func setAgentSessionLinkWakePolicy(

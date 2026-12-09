@@ -444,11 +444,8 @@ final class AgentSessionLinkPresentationProjectionTests: XCTestCase {
         let published = props(endpoint: fixture.endpoint)
         fixture.viewModel.agentSessionLinkPublishProjection(published, to: fixture.endpoint)
         for (enabled, seconds) in [(true, 7200), (false, 21600)] {
-            XCTAssertTrue(fixture.viewModel.agentSessionLinkSetPeriodicIdleWake(
-                enabled: enabled,
-                seconds: seconds,
-                for: fixture.endpoint
-            ))
+            XCTAssertTrue(fixture.viewModel.agentSessionLinkSetPeriodicIdleWake(.intervalSeconds(seconds), for: fixture.endpoint))
+            XCTAssertTrue(fixture.viewModel.agentSessionLinkSetPeriodicIdleWake(.enabled(enabled), for: fixture.endpoint))
             fixture.viewModel.agentSessionLinkPublishProjection(published, to: fixture.endpoint)
             let displayed = fixture.viewModel.ui.statusPills.snapshot.monitor
             XCTAssertEqual(displayed.periodicIdleWakeEnabled, enabled)

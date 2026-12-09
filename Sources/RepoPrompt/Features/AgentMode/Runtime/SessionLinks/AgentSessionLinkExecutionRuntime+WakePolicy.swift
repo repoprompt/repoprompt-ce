@@ -2,11 +2,16 @@ import Foundation
 import RepoPromptDomainRuntime
 
 extension AgentSessionLinkExecutionRuntime {
+    enum PeriodicIdleWakeChange {
+        case enabled(Bool)
+        case intervalSeconds(Int)
+    }
+
     enum WakePolicyChange {
         case automaticUpdates(Bool)
         case selectedTargets(Set<UUID>)
         case routineInterval(enabled: Bool, seconds: Int)
-        case periodicIdle(enabled: Bool, seconds: Int)
+        case periodicIdle(PeriodicIdleWakeChange)
     }
 
     /// Policy writes and the matching admission fences belong to the session's writer.
@@ -50,10 +55,14 @@ extension AgentSessionLinkExecutionRuntime {
             guard previous.routineWakeIntervalEnabled != enabled || previous.routineWakeIntervalSeconds != seconds else { return true }
             session.oversight.routineWakeIntervalEnabled = enabled
             session.oversight.routineWakeIntervalSeconds = seconds
-        case let .periodicIdle(enabled, seconds):
-            let seconds = AgentSessionLinkPeriodicWakeInterval.normalized(seconds)
-            guard previous.periodicIdleWakeEnabled != enabled || previous.periodicIdleWakeIntervalSeconds != seconds else { return true }
+        case let .periodicIdle(.enabled(enabled)):
+            guard previous.periodicIdleWakeEnabled != enabled
+                || previous.periodicIdleWakeAllowsStandalone != enabled else { return true }
             session.oversight.periodicIdleWakeEnabled = enabled
+            session.oversight.periodicIdleWakeAllowsStandalone = enabled
+        case let .periodicIdle(.intervalSeconds(seconds)):
+            let seconds = AgentSessionLinkPeriodicWakeInterval.normalized(seconds)
+            guard previous.periodicIdleWakeIntervalSeconds != seconds else { return true }
             session.oversight.periodicIdleWakeIntervalSeconds = seconds
         }
         session.isDirty = true

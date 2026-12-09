@@ -1392,12 +1392,16 @@ failed dispatch, until the new local input is accepted. Fresh rollover is never 
 
 ## Periodic idle wake
 
-Periodic waking is a separate, default-off observer-session preference, not notification admission
-spacing. It applies only while the session has at least one live outbound oversight relationship.
-The `Wake after being idle for:` checkbox and adjacent picker offer 10 or 30 minutes, or 1, 2, 3, 6, 12 or 24 hours
-(default 30). The separate routine-interval picker includes `No delay`. The entire
-wake-controls block is visible only with outbound oversight; inbound-only sessions do not show it.
-Hiding these controls does not clear the session's saved preferences.
+Periodic waking is a separate, default-off session preference. The composer’s **Keep-alive** pill
+offers 10 or 30 minutes, or 1, 2, 3, 6, 12 or 24 hours (default 30). Enabling it in this pill
+explicitly permits the exact chat to wake without an oversight link. The routine notification
+interval remains a separate oversight control.
+
+A legacy enabled preference without the standalone opt-in retains its duration and continues to
+require at least one exact live outbound oversight relationship. An absent, withheld, or empty
+inventory cannot authorize that legacy timer. A linked-only setting can opt in through
+**Allow without oversight**. Changing the duration leaves the scheduling scope as it was.
+The standalone opt-in is read from the authoritative session payload after hydration.
 
 A periodic wake starts an ordinary turn after the observer has remained idle for the chosen interval
 since its last completed turn. It may run with no pending notifications. The turn receives:

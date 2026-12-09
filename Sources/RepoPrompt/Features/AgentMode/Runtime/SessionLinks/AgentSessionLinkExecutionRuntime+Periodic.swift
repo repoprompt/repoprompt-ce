@@ -16,9 +16,19 @@ extension AgentSessionLinkExecutionRuntime {
         guard !session.claudeContextBlocksAutoWake,
               session.oversight.periodicIdleWakeEnabled,
               session.permitsBoundOperationAndSave,
-              admit(endpoint: endpoint)?.writer.session === session
+              admit(endpoint: endpoint)?.writer.session === session,
+              agentSessionLinkPeriodicObserverIsLive(endpoint)
         else { return false }
-        return agentSessionLinkPeriodicObserverIsLive(endpoint)
+        guard session.oversight.periodicIdleWakeRequiresOversight else { return true }
+        guard let context = agentSessionLinkPromptContext(for: session),
+              context.epoch.endpoint == endpoint, context.epoch.allowsSupplement
+        else { return false }
+        return !context.inventory.isEmpty
+    }
+
+    func agentSessionLinkPeriodicInventoryDidChange(for endpoint: DomainAgentSessionLinkEndpointIdentity) {
+        guard sessions[endpoint.tabID]?.oversight.periodicIdleWakeRequiresOversight == true else { return }
+        agentSessionLinkReconcilePeriodicWake(for: endpoint)
     }
 
     /// Excludes this producer's own active run and composer claim.

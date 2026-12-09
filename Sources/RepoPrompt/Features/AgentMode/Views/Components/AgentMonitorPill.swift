@@ -26,12 +26,18 @@ struct AgentKeepAlivePill: View {
         .disabled(props == nil)
         .hoverTooltip(props == nil ? Copy.unavailable : Copy.title, .top)
         .accessibilityLabel(Copy.title)
-        .accessibilityValue(props.map { $0.enabled ? "On" : "Off" } ?? "")
+        .accessibilityValue(accessibilityStatus)
         .accessibilityHint(props == nil ? Copy.unavailable : "")
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(Copy.title).font(.headline)
-                if let props { controls(props) }
+                if let props {
+                    controls(props)
+                    if props.requiresOversight {
+                        Button(Copy.enableStandalone) { apply(.enabled(true), at: props.endpoint) }
+                            .accessibilityHint(Copy.oversightOnly)
+                    }
+                }
                 Text(Copy.spend).font(.caption).foregroundStyle(.secondary)
                 if refused || props == nil {
                     Text(Copy.unavailable).font(.caption).foregroundStyle(.secondary)
@@ -44,6 +50,12 @@ struct AgentKeepAlivePill: View {
             refused = false
         }
         .onChange(of: showPopover) { _, _ in refused = false }
+    }
+
+    private var accessibilityStatus: String {
+        guard let props else { return "" }
+        if props.requiresOversight { return Copy.oversightOnly }
+        return props.enabled ? "On" : "Off"
     }
 
     private func controls(_ props: AgentKeepAlivePillProps) -> some View {
@@ -72,7 +84,7 @@ struct AgentKeepAlivePill: View {
         .font(fontScale.preset.swiftUIFont(sizeAtNormal: 10))
     }
 
-    private func apply(_ change: AgentSessionLinkRuntimeBridge.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
+    private func apply(_ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange, at endpoint: DomainAgentSessionLinkEndpointIdentity) {
         refused = !AgentSessionLinkRuntimeBridge.shared.setPeriodicIdleWake(change, observerEndpoint: endpoint)
     }
 }

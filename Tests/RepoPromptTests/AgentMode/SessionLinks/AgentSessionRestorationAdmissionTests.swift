@@ -653,7 +653,8 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         fixture.vm.agentSessionLinkPeriodicObserverIsLive = { _ in true }
         session.oversight.snoozeClock = clock.clock
         let original = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.vm, tabID: tabID)
-        XCTAssertTrue(fixture.vm.agentSessionLinkSetPeriodicIdleWake(enabled: true, seconds: 600, for: original))
+        XCTAssertTrue(fixture.vm.agentSessionLinkSetPeriodicIdleWake(.intervalSeconds(600), for: original))
+        XCTAssertTrue(fixture.vm.agentSessionLinkSetPeriodicIdleWake(.enabled(true), for: original))
         let oldDeadline = try XCTUnwrap(session.oversight.periodicDeadlineToken)
         let missing = UUID()
         let gate = TestReleaseFence(name: "Keep-alive failed route")

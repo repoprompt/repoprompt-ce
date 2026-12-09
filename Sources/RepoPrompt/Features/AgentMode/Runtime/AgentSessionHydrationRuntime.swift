@@ -216,6 +216,7 @@ enum AgentSessionHydrationRuntime {
         session.oversight.routineWakeIntervalEnabled = persisted.routineWakeIntervalEnabled
         session.oversight.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(persisted.routineWakeIntervalSeconds)
         session.oversight.periodicIdleWakeEnabled = persisted.periodicIdleWakeEnabled
+        session.oversight.periodicIdleWakeAllowsStandalone = persisted.periodicIdleWakeAllowsStandalone == true
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(persisted.periodicIdleWakeIntervalSeconds)
     }
 

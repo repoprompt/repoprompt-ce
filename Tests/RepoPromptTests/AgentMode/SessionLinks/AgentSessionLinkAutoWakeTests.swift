@@ -10780,7 +10780,8 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertTrue(AgentModelCatalog.isAgentAvailable(.claudeCode, availability: viewModel.agentAvailabilityContext))
         XCTAssertTrue(AgentSessionLinkExecutionRuntime.agentSessionLinkPeriodicWakeSessionIsIdle(session))
         let clock = installSnoozeClock(.init(viewModel: viewModel, session: session, sessionID: sessionID, tabID: tabID, workspaceManager: manager, nativeController: controller))
-        XCTAssertTrue(viewModel.agentSessionLinkSetPeriodicIdleWake(enabled: true, seconds: 600, for: endpoint))
+        XCTAssertTrue(viewModel.agentSessionLinkSetPeriodicIdleWake(.intervalSeconds(600), for: endpoint))
+        XCTAssertTrue(viewModel.agentSessionLinkSetPeriodicIdleWake(.enabled(true), for: endpoint))
         let deadline = try XCTUnwrap(session.oversight.periodicDeadline, "A restored chat does not need outbound links or a catalog to arm Keep-alive")
         let token = try XCTUnwrap(session.oversight.periodicDeadlineToken)
         clock.advanceWithoutFiring(seconds: 600)
@@ -10816,6 +10817,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
                 session.recordRestorationAuthoritative(.persistedPayloadApplied)
                 session.oversight.snoozeClock = clock.clock
                 session.oversight.periodicIdleWakeEnabled = index.isMultiple(of: 2)
+                session.oversight.periodicIdleWakeAllowsStandalone = session.oversight.periodicIdleWakeEnabled
                 return (session.tabID, session)
             })
             scope.replaceSessions(sessions)
@@ -10848,6 +10850,44 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         XCTAssertEqual(armed, 160)
     }
 
+    func testLegacyKeepAliveRequiresLiveOversightUntilExplicitlyEnabledForStandaloneUse() throws {
+        let fixture = try makeFixture(catalogReady: false)
+        let runtime = fixture.viewModel.linkExecutionRuntime
+        let clock = installSnoozeClock(fixture)
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
+        fixture.viewModel.agentSessionLinkPeriodicObserverIsLive = { $0 == endpoint }
+        let session = fixture.session
+        session.oversight.periodicIdleWakeEnabled = true
+        session.oversight.periodicIdleWakeIntervalSeconds = 600
+        defer { session.oversight.retirePeriodicScheduling() }
+
+        runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        XCTAssertTrue(session.oversight.periodicIdleWakeRequiresOversight)
+        XCTAssertNil(session.oversight.periodicDeadline, "An absent inventory cannot authorize a legacy wake")
+        try publishInventory(fixture, revision: 1)
+        let deadline = try XCTUnwrap(session.oversight.periodicDeadline)
+        let token = try XCTUnwrap(session.oversight.periodicDeadlineToken)
+        XCTAssertEqual(deadline, clock.instant.advanced(by: .seconds(600)))
+
+        let hold = runtime.agentSessionLinkWithholdPromptInventory(for: endpoint)
+        XCTAssertNil(session.oversight.periodicDeadline)
+        runtime.agentSessionLinkReleasePromptInventoryHold(
+            hold, for: endpoint, publishing: Self.inventory(observerSessionID: fixture.sessionID, revision: 2, targetCount: 0)
+        )
+        clock.advanceWithoutFiring(seconds: 600)
+        runtime.agentSessionLinkPeriodicWakeDeadline(endpoint: endpoint, token: token, deadline: deadline)
+        XCTAssertNil(session.oversight.periodicDeadline, "Removing the last link keeps the old setting dormant")
+        XCTAssertNil(session.oversight.pendingAutoWake)
+        XCTAssertTrue(runtime.setWakePolicy(.periodicIdle(.intervalSeconds(7200)), for: endpoint))
+        XCTAssertTrue(session.oversight.periodicIdleWakeRequiresOversight)
+        XCTAssertNil(session.oversight.periodicDeadline)
+
+        XCTAssertTrue(runtime.setWakePolicy(.periodicIdle(.enabled(true)), for: endpoint))
+        XCTAssertFalse(session.oversight.periodicIdleWakeRequiresOversight)
+        XCTAssertEqual(session.oversight.periodicDeadline, clock.instant.advanced(by: .seconds(7200)))
+        XCTAssertNil(session.oversight.pendingAutoWake)
+    }
+
     private func periodicFixture() throws -> (Fixture, AgentSessionLinkAutoWakeSnoozeTestClock, DomainAgentSessionLinkEndpointIdentity) {
         let fixture = try makeFixture()
         fixture.viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
@@ -10855,6 +10895,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
         try publishInventory(fixture, revision: 1)
         let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(fixture.viewModel, tabID: fixture.tabID)
         fixture.session.oversight.periodicIdleWakeEnabled = true
+        fixture.session.oversight.periodicIdleWakeAllowsStandalone = true
         fixture.session.oversight.periodicIdleWakeIntervalSeconds = 600
         fixture.viewModel.linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
         return (fixture, clock, endpoint)
@@ -10885,7 +10926,7 @@ final class AgentSessionLinkAutoWakeTests: XCTestCase {
             targetIndices: [], laneIndices: [0], attentionRequests: [attention]
         )
         XCTAssertTrue(fixture.session.oversight.autoWakeReevaluationOwed)
-        XCTAssertTrue(fixture.viewModel.agentSessionLinkSetPeriodicIdleWake(enabled: false, seconds: 600, for: endpoint))
+        XCTAssertTrue(fixture.viewModel.agentSessionLinkSetPeriodicIdleWake(.enabled(false), for: endpoint))
         let successor = try XCTUnwrap(fixture.session.oversight.pendingAutoWake)
         XCTAssertFalse(successor.isPeriodic)
         XCTAssertNotNil(successor.requiredAttentionOccurrence)

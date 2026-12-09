@@ -398,6 +398,8 @@ extension AgentModeViewModel {
         session.oversight.routineWakeIntervalEnabled = indexEntry.routineWakeIntervalEnabled
         session.oversight.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(indexEntry.routineWakeIntervalSeconds)
         session.oversight.periodicIdleWakeEnabled = indexEntry.periodicIdleWakeEnabled
+        // The index cannot opt a replacement binding into standalone provider turns.
+        session.oversight.periodicIdleWakeAllowsStandalone = false
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(indexEntry.periodicIdleWakeIntervalSeconds)
     }
 

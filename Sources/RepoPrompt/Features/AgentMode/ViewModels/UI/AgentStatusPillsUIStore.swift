@@ -48,6 +48,7 @@ struct AgentRepromptPillProps: Equatable {
 struct AgentKeepAlivePillProps: Equatable {
     let endpoint: DomainAgentSessionLinkEndpointIdentity
     let enabled: Bool
+    let requiresOversight: Bool
     let intervalSeconds: Int
 }
 

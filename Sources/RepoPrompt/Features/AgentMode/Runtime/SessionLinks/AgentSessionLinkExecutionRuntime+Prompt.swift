@@ -299,6 +299,7 @@ extension AgentSessionLinkExecutionRuntime {
             inventory: inventory
         )
         if existing == published { return }
+        defer { agentSessionLinkPeriodicInventoryDidChange(for: endpoint) }
         agentSessionLinkPromptInventoryBySessionID[endpoint.sessionID] = published
         // An accepted publication names the incarnation this session UUID currently *is*, so a passive
         // queue filed under that UUID for any other incarnation belongs to a retired one. Collected
@@ -534,6 +535,7 @@ extension AgentSessionLinkExecutionRuntime {
             retracted: retracted,
             committed: nil
         )
+        agentSessionLinkPeriodicInventoryDidChange(for: endpoint)
         return token
     }
 

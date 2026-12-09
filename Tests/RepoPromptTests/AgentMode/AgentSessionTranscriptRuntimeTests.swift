@@ -368,38 +368,41 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
     }
 
     func testRestoredKeepAliveArmsOnlyAfterAuthoritativeCommit() async throws {
-        try await withPayload(keepAlive: true) { payload in
-            let viewModel = AgentModeViewModel(
-                testWindowID: 42,
-                codexControllerFactory: { _, _, _, _, _, _ in fatalError("Hydration must not start a provider") }
-            )
-            let runtime = viewModel.linkExecutionRuntime
-            let scope = try XCTUnwrap(runtime.scope)
-            let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
-            viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
-            for _ in 0 ..< 2 {
-                let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
-                session.installPersistentSessionBinding(.init(
-                    tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
-                ))
-                scope.replaceSessions([session.tabID: session])
-                session.oversight.snoozeClock = clock.clock
-                let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
-                    session, in: scope, transition: session.persistentBindingTransitionToken()
-                ))
-                let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
-                    payload, attempt: attempt,
-                    selection: .init(agent: .codexExec, modelRaw: "gpt-5", explicitReasoningEffortRaw: nil),
-                    codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
-                    indexedPlacement: nil, usage: scope.usage
-                ))
-                XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
-                XCTAssertNil(session.oversight.periodicDeadline)
-                XCTAssertTrue(applied.commitReadiness())
-                XCTAssertEqual(session.oversight.periodicDeadline, clock.instant.advanced(by: .seconds(7200)))
-                XCTAssertNil(session.oversight.pendingAutoWake)
-                session.oversight.retirePeriodicScheduling()
-                clock.advanceWithoutFiring(seconds: 10000)
+        for standalone in [false, true] {
+            try await withPayload(keepAlive: true, standaloneKeepAlive: standalone) { payload in
+                let viewModel = AgentModeViewModel(
+                    testWindowID: 42,
+                    codexControllerFactory: { _, _, _, _, _, _ in fatalError("Hydration must not start a provider") }
+                )
+                let runtime = viewModel.linkExecutionRuntime
+                let scope = try XCTUnwrap(runtime.scope)
+                let clock = AgentSessionLinkAutoWakeSnoozeTestClock()
+                viewModel.agentSessionLinkPeriodicObserverIsLive = { _ in true }
+                for _ in 0 ..< 2 {
+                    let session = AgentTabSession(tabID: payload.restoredIndexEntry.tabID)
+                    session.installPersistentSessionBinding(.init(
+                        tabID: session.tabID, sessionID: payload.sessionID, workspaceID: payload.sourceWorkspaceID
+                    ))
+                    scope.replaceSessions([session.tabID: session])
+                    session.oversight.snoozeClock = clock.clock
+                    let attempt = try XCTUnwrap(AgentSessionHydrationRuntime.Attempt.capture(
+                        session, in: scope, transition: session.persistentBindingTransitionToken()
+                    ))
+                    let applied = try XCTUnwrap(AgentSessionHydrationRuntime.apply(
+                        payload, attempt: attempt,
+                        selection: .init(agent: .codexExec, modelRaw: "gpt-5", explicitReasoningEffortRaw: nil),
+                        codexPolicy: .init(options: [], defaultEffort: nil, lastUsed: nil),
+                        indexedPlacement: nil, usage: scope.usage
+                    ))
+                    XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+                    XCTAssertEqual(session.oversight.periodicIdleWakeRequiresOversight, !standalone)
+                    XCTAssertNil(session.oversight.periodicDeadline)
+                    XCTAssertTrue(applied.commitReadiness())
+                    XCTAssertEqual(session.oversight.periodicDeadline, standalone ? clock.instant.advanced(by: .seconds(7200)) : nil)
+                    XCTAssertNil(session.oversight.pendingAutoWake)
+                    session.oversight.retirePeriodicScheduling()
+                    clock.advanceWithoutFiring(seconds: 10000)
+                }
             }
         }
     }
@@ -409,6 +412,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         agent: AgentProviderKind? = nil,
         hasPendingQuestionUI: Bool = false,
         keepAlive: Bool = false,
+        standaloneKeepAlive: Bool = false,
         mutateSavedTranscript: ((inout AgentTranscript) throws -> Void)? = nil,
         _ body: (AgentSessionHydrationPayload) throws -> Void
     ) async throws {
@@ -433,6 +437,7 @@ final class AgentSessionTranscriptRuntimeTests: XCTestCase {
         saved.agentSessionLinkAutoWakeTargetSessionIDs = [UUID()]
         saved.providerSessionID = "persisted-provider"
         saved.periodicIdleWakeEnabled = keepAlive
+        saved.periodicIdleWakeAllowsStandalone = standaloneKeepAlive ? true : nil
         if keepAlive { saved.periodicIdleWakeIntervalSeconds = 7200 }
         saved.contextWindowCapacity = .init(tokens: 200_000, agentRaw: "codexExec", modelRaw: "gpt-5")
         let savedURL = try await service.saveAgentSession(saved, for: workspace)

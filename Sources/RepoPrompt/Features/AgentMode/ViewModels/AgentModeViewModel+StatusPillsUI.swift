@@ -44,6 +44,7 @@ extension AgentModeViewModel {
         return .init(
             endpoint: endpoint,
             enabled: session.oversight.periodicIdleWakeEnabled,
+            requiresOversight: session.oversight.periodicIdleWakeRequiresOversight,
             intervalSeconds: session.oversight.periodicIdleWakeIntervalSeconds
         )
     }
