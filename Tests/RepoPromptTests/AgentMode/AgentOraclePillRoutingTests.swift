@@ -9,6 +9,7 @@ import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptSettingsCore
 @testable import RepoPromptWorkspaceContext
+import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
 
@@ -1991,6 +1992,241 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             otherTabID: otherTabID,
             storageRoot: storageRoot
         )
+    }
+
+    func testCurrentSessionStreamingDeltasDoNotBroadcastObjectWillChangeToSiblingOracleLanes() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let groupID = UUID()
+        var lane0 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 0,
+            name: "Oracle Lane 0",
+            messages: [StoredMessage(isUser: false, rawText: "Initial lane 0")]
+        )
+        var lane1 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 1,
+            name: "Oracle Lane 1",
+            messages: [StoredMessage(isUser: false, rawText: "Retained lane 1 answer")]
+        )
+        lane0.fileURL = try await vm.chatData.saveChatSession(lane0, for: fixture.workspace)
+        lane1.fileURL = try await vm.chatData.saveChatSession(lane1, for: fixture.workspace)
+        vm.sessions = [lane0.listStub(), lane1.listStub()]
+
+        let loadedLane0 = await vm.ensureSessionMessagesLoaded(lane0.id)
+        let loadedLane1 = await vm.ensureSessionMessagesLoaded(lane1.id)
+        XCTAssertTrue(loadedLane0)
+        XCTAssertTrue(loadedLane1)
+        XCTAssertFalse(vm.sessionNeedsMessageLoad(for: lane0.id))
+        XCTAssertFalse(vm.sessionNeedsMessageLoad(for: lane1.id))
+
+        // Foreground multi-Oracle groups select Lane 0 as currentSessionID while streaming.
+        vm.currentSessionID = lane0.id
+        vm.setDisplayedSession(lane0.id)
+        let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
+        vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
+        defer { vm.clearSessionStreaming(lane0.id) }
+
+        var lane0Publications = 0
+        var lane1Publications = 0
+        var wholeModelPublications = 0
+        let observers = [
+            vm.transcriptChanges(for: lane0.id).sink { _ in lane0Publications += 1 },
+            vm.transcriptChanges(for: lane1.id).sink { _ in lane1Publications += 1 },
+            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+        ]
+        defer { observers.forEach { $0.cancel() } }
+
+        for step in 1 ... 30 {
+            vm.updateMessage(withId: lane0MessageID) { msg in
+                msg.updateContent("Lane 0 streaming token \(step)")
+                msg.updateReasoningContent("Reasoning \(step)")
+            }
+        }
+
+        XCTAssertEqual(wholeModelPublications, 0, "In-place streaming deltas on currentSessionID must not broadcast objectWillChange to unrelated Oracle popover lanes")
+        XCTAssertEqual(lane1Publications, 0)
+        XCTAssertEqual(lane0Publications, 30)
+        XCTAssertEqual(vm.messages.last?.content, "Lane 0 streaming token 30")
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, "Retained lane 1 answer")
+
+        // Structural changes (appending a new message) must still notify objectWillChange.
+        vm.withSessionMessages(lane0.id) { messages in
+            messages.append(AIChatMessage(content: "Follow-up", isUser: true))
+        }
+        XCTAssertEqual(wholeModelPublications, 1)
+    }
+
+    func testChatTranscriptNearBottomZoneHysteresisPreventsScrollFlicker() {
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 500, visibleMaxY: 500), .near)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 976), .near)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 975), .hysteresis)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 940), .hysteresis)
+        XCTAssertEqual(ChatTranscriptNearBottomZone.classify(contentHeight: 1000, visibleMaxY: 939), .away)
+
+        // Inside the hysteresis deadband, neither state flips.
+        XCTAssertTrue(ChatTranscriptNearBottomZone.hysteresis.updatedNearBottom(current: true))
+        XCTAssertFalse(ChatTranscriptNearBottomZone.hysteresis.updatedNearBottom(current: false))
+        XCTAssertTrue(ChatTranscriptNearBottomZone.near.updatedNearBottom(current: false))
+        XCTAssertFalse(ChatTranscriptNearBottomZone.away.updatedNearBottom(current: true))
+    }
+
+    func testOraclePopoverChatMessagesViewScrollsAndStreamsWithoutRunawayLayout() async throws {
+        final class CountingHostingView<Content: View>: NSHostingView<Content> {
+            var layoutCallCount = 0
+
+            override func layout() {
+                layoutCallCount += 1
+                super.layout()
+            }
+        }
+
+        func firstScrollView(in view: NSView) -> NSScrollView? {
+            if let scrollView = view as? NSScrollView {
+                return scrollView
+            }
+            for subview in view.subviews {
+                if let found = firstScrollView(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let vm = fixture.oracleViewModel
+        let longMarkdown = (1 ... 18).map { index in
+            """
+            ### Section \(index)
+
+            Retained Oracle explanation paragraph \(index) with **formatting** and `inlineCode` for layout measurement verification.
+
+            ```swift
+            struct LaneItem\(index) {
+                let value: Int = \(index)
+            }
+            ```
+            """
+        }.joined(separator: "\n\n")
+
+        let groupID = UUID()
+        var lane0 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 0,
+            name: "Streaming Lane 0",
+            messages: [StoredMessage(isUser: false, rawText: "Initial stream")]
+        )
+        var lane1 = ChatSession(
+            workspaceID: fixture.workspace.id,
+            composeTabID: fixture.tabID,
+            oracleGroupID: groupID,
+            oracleLaneIndex: 1,
+            name: "Settled Lane 1",
+            messages: [
+                StoredMessage(isUser: true, rawText: "Review the architecture"),
+                StoredMessage(isUser: false, rawText: longMarkdown)
+            ]
+        )
+        lane0.fileURL = try await vm.chatData.saveChatSession(lane0, for: fixture.workspace)
+        lane1.fileURL = try await vm.chatData.saveChatSession(lane1, for: fixture.workspace)
+        vm.sessions = [lane0.listStub(), lane1.listStub()]
+        _ = await vm.ensureSessionMessagesLoaded(lane0.id)
+        _ = await vm.ensureSessionMessagesLoaded(lane1.id)
+        vm.currentSessionID = lane0.id
+        let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
+        // Mark Lane 0 actively streaming before mounting the popover so neither
+        // `setDisplayedSession` nor a later streaming toggle schedules an unrelated
+        // `upcomingInputTokenText` or `streamingSessions` layout pass mid-measurement.
+        vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
+        defer { vm.clearSessionStreaming(lane0.id) }
+        vm.setDisplayedSession(lane0.id)
+
+        let rootView = ChatMessagesView(
+            viewModel: vm,
+            autoScrollEnabled: .constant(false),
+            bottomOcclusion: 0,
+            showsScrollControls: true,
+            autoScrollOnAppear: false,
+            sessionIDOverride: lane1.id,
+            actionPolicy: .nonMutating
+        )
+        .frame(width: 800, height: 580)
+
+        let hostingView = CountingHostingView(rootView: rootView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 580),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hostingView
+        window.layoutIfNeeded()
+        defer { window.orderOut(nil) }
+
+        func awaitQuiescentLayout() async throws -> Int {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+            var stable = hostingView.layoutCallCount
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+                window.layoutIfNeeded()
+                let current = hostingView.layoutCallCount
+                if current == stable {
+                    return current
+                }
+                stable = current
+            }
+            return hostingView.layoutCallCount
+        }
+
+        _ = try await awaitQuiescentLayout()
+
+        // Drive manual scrolling across the settled answer and verify layout converges cleanly.
+        if let scrollView = firstScrollView(in: hostingView) {
+            let maxY = max(0, (scrollView.documentView?.bounds.height ?? 0) - scrollView.contentView.bounds.height)
+            for fraction in [0.0, 0.35, 0.7, 1.0, 0.5, 0.0] {
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY * fraction))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                try await Task.sleep(for: .milliseconds(15))
+            }
+        }
+        let postScrollLayoutCount = try await awaitQuiescentLayout()
+        XCTAssertLessThan(
+            postScrollLayoutCount,
+            40,
+            "Scrolling a settled Oracle answer must keep hosting-view layout passes bounded"
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
+        XCTAssertEqual(
+            hostingView.layoutCallCount,
+            postScrollLayoutCount,
+            "Settled Oracle transcript must not keep spinning layout passes after scrolling stops"
+        )
+
+        // Stream 20 deltas into Lane 0 (currentSessionID) while viewing Lane 1.
+        let beforeSiblingStreamingLayoutCount = hostingView.layoutCallCount
+        for step in 1 ... 20 {
+            vm.updateMessage(withId: lane0MessageID) { msg in
+                msg.updateContent("Lane 0 delta \(step)")
+            }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        window.layoutIfNeeded()
+        XCTAssertEqual(
+            hostingView.layoutCallCount,
+            beforeSiblingStreamingLayoutCount,
+            "Active streaming on Lane 0 must not trigger layout invalidations on a popover viewing Lane 1"
+        )
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, longMarkdown)
     }
 
     @MainActor

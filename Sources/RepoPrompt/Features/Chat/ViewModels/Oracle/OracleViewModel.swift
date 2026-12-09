@@ -12,7 +12,27 @@ import SwiftUI
 @MainActor
 class OracleViewModel: ObservableObject {
     let restorePerfRecorder: any WorkspaceRestorePerfRecording
-    @Published var messages: [AIChatMessage] = []
+    /// Current session messages. Structural list changes notify `objectWillChange` so
+    /// chrome/pill eligibility refreshes, while in-place streaming deltas notify only
+    /// subscribers of `transcriptChanges` for that session (preventing cross-lane
+    /// `objectWillChange` invalidation storms in multi-Oracle popovers).
+    var messages: [AIChatMessage] = [] {
+        willSet {
+            if newValue.count != messages.count
+                || newValue.first?.id != messages.first?.id
+                || newValue.last?.id != messages.last?.id
+            {
+                objectWillChange.send()
+            }
+        }
+        didSet {
+            if !isBatchLoadingMessages, !isSessionStreaming(currentSessionID) {
+                messagesDidChange.send()
+            }
+        }
+    }
+
+    private let messagesDidChange = PassthroughSubject<Void, Never>()
     @Published private(set) var streamingSessions: Set<UUID> = []
     let transcriptChanges = PassthroughSubject<UUID, Never>()
     @Published var oracleGroupPresentations: [OracleGroupPresentation.Key: OracleGroupPresentation] = [:]
@@ -542,6 +562,13 @@ class OracleViewModel: ObservableObject {
     }
 
     @MainActor
+    func sessionNeedsMessageLoad(for sessionID: UUID) -> Bool {
+        if liveOracleTurns[sessionID] != nil { return false }
+        guard let session = sessions.first(where: { $0.id == sessionID }) else { return false }
+        return sessionNeedsMessageLoad(session)
+    }
+
+    @MainActor
     func setDisplayedSession(_ sessionID: UUID) {
         messages = messageStore[sessionID] ?? []
         currentQueryId = runStateBySession[sessionID]?.activeQueryId
@@ -902,7 +929,7 @@ class OracleViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Re-calculate estimate whenever chat history changes
-        $messages
+        messagesDidChange
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
