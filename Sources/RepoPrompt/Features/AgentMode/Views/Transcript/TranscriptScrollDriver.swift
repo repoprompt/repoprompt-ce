@@ -141,19 +141,27 @@ enum TranscriptBottomRevealFrameKey: PreferenceKey {
 struct TranscriptBottomRevealWitness: ViewModifier {
     let requestID: UUID?
     var presentationRevision = 0
+    var onWitness: ((TranscriptBottomRevealFrame) -> Void)?
 
     func body(content: Content) -> some View {
         content.background {
             if let requestID {
                 GeometryReader { geometry in
-                    Color.clear.preference(
-                        key: TranscriptBottomRevealFrameKey.self,
-                        value: .init(
-                            requestID: requestID,
-                            presentationRevision: presentationRevision,
-                            frame: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
-                        )
+                    let frame = TranscriptBottomRevealFrame(
+                        requestID: requestID,
+                        presentationRevision: presentationRevision,
+                        frame: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
                     )
+                    if let onWitness {
+                        Color.clear
+                            .onAppear { onWitness(frame) }
+                            .onChange(of: frame) { _, updated in onWitness(updated) }
+                    } else {
+                        Color.clear.preference(
+                            key: TranscriptBottomRevealFrameKey.self,
+                            value: frame
+                        )
+                    }
                 }
             }
         }

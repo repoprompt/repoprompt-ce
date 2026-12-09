@@ -32,8 +32,21 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     // Internal state for list depth
     private var currentListDepth: Int = 0
     private var currentListTracker: OrderedListMarkerGenerator? // For ordered lists
+    private var cachedBaseFont: NSFont?
+    private var cachedBaseColor: NSColor?
+    private var cachedDefaultAttributes: [NSAttributedString.Key: Any]?
 
     mutating func attributedString(from markup: Markdown.Markup) -> NSAttributedString {
+        let resolvedBaseFont = useMonospaced ?
+            NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
+            NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
+        let baseColor = NSColor(forceTextColor ?? Color.primary)
+        cachedBaseFont = resolvedBaseFont
+        cachedBaseColor = baseColor
+        cachedDefaultAttributes = [
+            .font: resolvedBaseFont,
+            .foregroundColor: baseColor
+        ]
         let result = visit(markup).mutableCopy() as! NSMutableAttributedString
         if suppressBareLinksTouchingEndBoundary {
             removeBareLinksTouchingEndBoundary(from: result)
@@ -82,14 +95,26 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         paragraphStyle: NSParagraphStyle? = nil,
         additional: [NSAttributedString.Key: Any] = [:]
     ) -> [NSAttributedString.Key: Any] {
+        if font == nil, paragraphStyle == nil, additional.isEmpty, let cachedDefaultAttributes {
+            return cachedDefaultAttributes
+        }
         var attrs: [NSAttributedString.Key: Any] = additional
-        let baseFont = useMonospaced ?
-            NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
-            NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
-        attrs[.font] = font ?? baseFont
+        if let font {
+            attrs[.font] = font
+        } else if let cachedBaseFont {
+            attrs[.font] = cachedBaseFont
+        } else {
+            attrs[.font] = useMonospaced ?
+                NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
+                NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
+        }
 
-        let resolvedForceTextColor = forceTextColor ?? Color.primary
-        attrs[.foregroundColor] = NSColor(resolvedForceTextColor)
+        if let cachedBaseColor {
+            attrs[.foregroundColor] = cachedBaseColor
+        } else {
+            let resolvedForceTextColor = forceTextColor ?? Color.primary
+            attrs[.foregroundColor] = NSColor(resolvedForceTextColor)
+        }
 
         if let paragraphStyle {
             attrs[.paragraphStyle] = paragraphStyle
@@ -116,7 +141,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
             let lf = isInListItem ? "\n" : "\n\n"
             result.append(NSAttributedString(
                 string: lf,
-                attributes: attributes(font: NSFont.systemFont(ofSize: fontSize).rounded())
+                attributes: attributes()
             ))
         }
         return result

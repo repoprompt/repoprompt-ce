@@ -306,7 +306,13 @@ extension AgentModeViewModel {
             rawToolResultPayloadRenderRevisionByItemID: candidateSnapshot.rawToolResultPayloadRenderRevisionByItemID
         )
         if !isActiveUISyncSuppressed {
-            syncRuntimeMetricsUIState()
+            let isSameTabActiveStreamFlush = session.runState.isActive
+                && session.tabID == currentSnapshot.tabID
+                && !forceRevision
+            let now = ProcessInfo.processInfo.systemUptime
+            if !isSameTabActiveStreamFlush || (now - lastStreamingRuntimeMetricsSyncUptime) >= 0.25 {
+                syncRuntimeMetricsUIState()
+            }
             syncRunInteractionUIState()
         }
         return contentChanged
@@ -474,6 +480,9 @@ extension AgentModeViewModel {
             isRestoringState = true
             defer { isRestoringState = false }
 
+            if !session.pendingAssistantDelta.isEmpty {
+                streamRuntime.flushPendingAssistantDelta(session)
+            }
             catchUpDerivedTranscriptForActiveBindingIfNeeded(
                 for: session,
                 reason: .liveMutation,

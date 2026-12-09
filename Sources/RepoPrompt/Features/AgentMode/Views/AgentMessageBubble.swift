@@ -209,6 +209,7 @@ struct AgentMessageBubble: View {
                         allowInteraction: true,
                         bareURLLinkificationPolicy: .httpHTTPSOnly
                     )
+                    .equatable()
                     .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(12)

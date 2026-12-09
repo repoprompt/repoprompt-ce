@@ -418,20 +418,48 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         codexReattachReconciliationsByTabID.removeAll()
     }
 
+    private struct ModelOptionsCacheEntry {
+        let agentKind: AgentProviderKind
+        let availability: AgentModelCatalog.AvailabilityContext
+        let codexDynamicModels: [CodexAppServerClient.RemoteModel]?
+        let includeClaudeEffortVariants: Bool
+        let options: [AgentModelOption]
+    }
+
+    private var modelOptionsCache: [ModelOptionsCacheEntry] = []
+
     func modelOptions(
         for agentKind: AgentProviderKind,
         availability: AgentModelCatalog.AvailabilityContext = .current,
         codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil,
         includeClaudeEffortVariants: Bool = true
     ) -> [AgentModelOption] {
-        let options = AgentModelCatalog.options(
+        if let cached = modelOptionsCache.first(where: {
+            $0.agentKind == agentKind
+                && $0.includeClaudeEffortVariants == includeClaudeEffortVariants
+                && $0.availability == availability
+                && $0.codexDynamicModels == codexDynamicModels
+        }) {
+            return cached.options
+        }
+        let rawOptions = AgentModelCatalog.options(
             for: agentKind,
             availability: availability,
             codexDynamicModels: codexDynamicModels,
             includeClaudeEffortVariants: includeClaudeEffortVariants
         )
-        guard agentKind == .codexExec else { return options }
-        return Self.collapseCodexModelOptions(options)
+        let resolved = agentKind == .codexExec ? Self.collapseCodexModelOptions(rawOptions) : rawOptions
+        if modelOptionsCache.count >= 8 {
+            modelOptionsCache.removeFirst()
+        }
+        modelOptionsCache.append(.init(
+            agentKind: agentKind,
+            availability: availability,
+            codexDynamicModels: codexDynamicModels,
+            includeClaudeEffortVariants: includeClaudeEffortVariants,
+            options: resolved
+        ))
+        return resolved
     }
 
     func selectedModelDisplayName(
@@ -503,9 +531,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return option.supportedReasoningEfforts
     }
 
-    func defaultReasoningEffort(forModelRaw rawModel: String, agentKind: AgentProviderKind) -> CodexReasoningEffort? {
+    func defaultReasoningEffort(
+        forModelRaw rawModel: String,
+        agentKind: AgentProviderKind,
+        precomputedOptions: [AgentModelOption]? = nil
+    ) -> CodexReasoningEffort? {
         guard agentKind == .codexExec else { return nil }
-        let options = modelOptions(for: .codexExec)
+        let options = precomputedOptions ?? modelOptions(for: .codexExec)
         let option = reasoningModelOption(for: rawModel, options: options)
         guard let option else {
             return nil
@@ -707,10 +739,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     func selectionPolicy(forModelRaw modelRaw: String, includeGlobalFallback: Bool) -> AgentCodexSelectionPolicy {
-        let options = reasoningEffortOptions(forModelRaw: modelRaw, agentKind: .codexExec)
+        let precomputed = modelOptions(for: .codexExec)
+        let options = reasoningEffortOptions(forModelRaw: modelRaw, agentKind: .codexExec, precomputedOptions: precomputed)
         return .init(
             options: options,
-            defaultEffort: defaultReasoningEffort(forModelRaw: modelRaw, agentKind: .codexExec),
+            defaultEffort: defaultReasoningEffort(forModelRaw: modelRaw, agentKind: .codexExec, precomputedOptions: precomputed),
             lastUsed: lastUsedReasoningEffort(
                 forModelRaw: modelRaw, validOptions: options, includeGlobalFallback: includeGlobalFallback
             )

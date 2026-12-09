@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import SwiftUI
@@ -1358,5 +1359,148 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 finish()
             }
         }
+    }
+}
+
+@MainActor
+final class AgentTranscriptRenderEntriesTests: XCTestCase {
+    func testLongAssistantMessagePromotesToChunkLeavesAndReusesPrefixIncrementally() {
+        let turn1ID = UUID()
+        let turn2ID = UUID()
+        let user1 = AgentChatItem.user("First turn", sequenceIndex: 1)
+        let editResult = AgentChatItem.toolResult(
+            name: "apply_edits",
+            resultJSON: "{\"status\":\"ok\"}",
+            isError: false,
+            sequenceIndex: 2
+        )
+        let block1 = AgentTranscriptRenderBlock(
+            id: "turn-\(turn1ID.uuidString)",
+            kind: .standaloneTool,
+            turnID: turn1ID,
+            retentionTier: .full,
+            rows: [user1, editResult],
+            isArchived: false
+        )
+
+        let paragraph = String(repeating: "Streaming assistant response paragraph line.\n", count: 8) + "\n"
+        let assistantID = UUID()
+        let initialText = String(repeating: paragraph, count: 40)
+        let assistant1 = AgentChatItem(
+            id: assistantID,
+            kind: .assistant,
+            text: initialText,
+            sequenceIndex: 3,
+            isStreaming: true
+        )
+        let block2Initial = AgentTranscriptRenderBlock(
+            id: "turn-\(turn2ID.uuidString)",
+            kind: .conclusion,
+            turnID: turn2ID,
+            retentionTier: .full,
+            rows: [assistant1],
+            isArchived: false
+        )
+
+        let first = AgentTranscriptRenderEntries(blocks: [block1, block2Initial])
+        let firstChunks = first.entries.compactMap(\.assistantChunk)
+        XCTAssertGreaterThan(firstChunks.count, 1)
+        XCTAssertTrue(firstChunks.first?.isFirstChunk == true)
+        XCTAssertTrue(firstChunks.last?.isLastChunk == true)
+        XCTAssertEqual(firstChunks.map(\.slice.text).joined(), initialText)
+        XCTAssertEqual(first.defaultRenderMetadata.mostRecentEditItemID, editResult.id)
+
+        let extendedText = initialText + String(repeating: paragraph, count: 12)
+        let assistant2 = AgentChatItem(
+            id: assistantID,
+            kind: .assistant,
+            text: extendedText,
+            sequenceIndex: 3,
+            isStreaming: true
+        )
+        let block2Extended = AgentTranscriptRenderBlock(
+            id: "turn-\(turn2ID.uuidString)",
+            kind: .conclusion,
+            turnID: turn2ID,
+            retentionTier: .full,
+            rows: [assistant2],
+            isArchived: false
+        )
+
+        let incremental = AgentTranscriptRenderEntries(
+            blocks: [block1, block2Extended],
+            reusing: first
+        )
+        let full = AgentTranscriptRenderEntries(blocks: [block1, block2Extended])
+
+        XCTAssertEqual(incremental.entries.map(\.id), full.entries.map(\.id))
+        XCTAssertEqual(incremental.defaultRenderMetadata, full.defaultRenderMetadata)
+        XCTAssertEqual(incremental.defaultRenderMetadata.mostRecentEditItemID, editResult.id)
+
+        let frozenCount = firstChunks.count - 1
+        let incrementalChunks = incremental.entries.compactMap(\.assistantChunk)
+        XCTAssertEqual(
+            Array(incrementalChunks.prefix(frozenCount).map(\.slice.startUTF8)),
+            Array(firstChunks.prefix(frozenCount).map(\.slice.startUTF8))
+        )
+        XCTAssertEqual(incrementalChunks.map(\.slice.text).joined(), extendedText)
+
+        // Mutating an earlier block's row text while preserving block ID & row count must not reuse stale prefix entries.
+        var editedUser = user1
+        editedUser.text = "Edited first turn"
+        let block1Edited = AgentTranscriptRenderBlock(
+            id: block1.id,
+            kind: block1.kind,
+            turnID: block1.turnID,
+            retentionTier: block1.retentionTier,
+            rows: [editedUser, editResult],
+            isArchived: false
+        )
+        let afterEarlierEdit = AgentTranscriptRenderEntries(
+            blocks: [block1Edited, block2Extended],
+            reusing: incremental
+        )
+        XCTAssertEqual(afterEarlierEdit.entries.first?.item?.text, "Edited first turn")
+    }
+
+    func testStreamRuntimeUsesBackgroundFlushDelayForUnpresentedSessionAndFlushesImmediatelyOnDemand() async {
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
+        )
+        let tabID = UUID()
+        let session = viewModel.session(for: tabID)
+        session.runState = .running
+
+        let stream = viewModel.streamRuntime
+        var presentedDelayCalls = 0
+        var backgroundDelayCalls = 0
+        var isPresented = false
+        stream.isSessionPresented = { _ in isPresented }
+        stream.assistantFlushDelay = {
+            presentedDelayCalls += 1
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        stream.backgroundAssistantFlushDelay = {
+            backgroundDelayCalls += 1
+            try await Task.sleep(for: .seconds(5))
+        }
+
+        stream.enqueueAssistantDelta("background chunk ", session: session)
+        await Task.yield()
+        XCTAssertEqual(backgroundDelayCalls, 1)
+        XCTAssertEqual(presentedDelayCalls, 0)
+        XCTAssertEqual(session.pendingAssistantDelta, "background chunk ")
+
+        // Switching presentation to this session flushes pending delta immediately.
+        isPresented = true
+        stream.flushPendingAssistantDelta(session)
+        XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
+        XCTAssertEqual(session.items.last?.text, "background chunk ")
+
+        stream.enqueueAssistantDelta("foreground chunk", session: session)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(presentedDelayCalls, 1)
+        XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
     }
 }

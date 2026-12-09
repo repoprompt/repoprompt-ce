@@ -34,6 +34,23 @@ package final class MentionTextView: NSTextView {
 
     // Track teardown so we never "repair" a view that's leaving the hierarchy.
     private var isTearingDown: Bool = false
+    private let backingLayerGuard = SynchronousBackingLayerGuard()
+
+    override package var layer: CALayer? {
+        didSet {
+            backingLayerGuard.attach(to: layer)
+        }
+    }
+
+    override package func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            backingLayerGuard.clear()
+        } else {
+            backingLayerGuard.attach(to: layer)
+        }
+    }
+
     private var isComposingText: Bool {
         hasMarkedText()
     }

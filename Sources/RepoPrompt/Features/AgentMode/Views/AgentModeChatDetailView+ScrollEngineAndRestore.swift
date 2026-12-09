@@ -70,8 +70,7 @@ extension AgentModeChatDetailView {
 
     var runningIndicator: some View {
         HStack(spacing: 6) {
-            ProgressView()
-                .scaleEffect(0.7)
+            AgentRowActivityArc()
             Text(runInteractionSnapshot.runningStatusText ?? "Thinking…")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                 .foregroundColor(.secondary)
@@ -175,7 +174,7 @@ extension AgentModeChatDetailView {
         {
             return true
         }
-        if reason == .transcriptChangeWhilePinned {
+        if reason == .transcriptChangeWhilePinned, !runInteractionSnapshot.runState.isActive {
             return scrollMetrics.distanceToBottom > max(Self.repinDistanceThreshold * 2, 96)
         }
         return false
@@ -221,8 +220,12 @@ extension AgentModeChatDetailView {
         }
         recordScrollIntent(intent.reason)
 
+        let isActiveStreamingSessionSwitchRestore = intent.reason == .sessionSwitchRestore
+            && runInteractionSnapshot.runState.isActive
+        let settleDelay = isActiveStreamingSessionSwitchRestore ? 0.01 : intent.settleDelay
+
         debugLog("requestScroll scheduled", details: "intent=\(debugDescription(for: intent)) immediate=\(immediate) delay=\(delay)")
-        programmaticScrollGate.schedule(after: delay, settleAfter: intent.settleDelay, onSettled: {
+        programmaticScrollGate.schedule(after: delay, settleAfter: settleDelay, onSettled: {
             guard capturedTabID == agentModeVM.currentTabID, capturedScope == bottomRevealScope else {
                 cancelBottomRevealRestore(token: restoreToken, tabID: capturedTabID)
                 return
@@ -339,8 +342,24 @@ extension AgentModeChatDetailView {
                 perform(intent, with: driver)
                 finish()
             }
+            // When live pinned maintenance fires while the viewport is already mounted and
+            // actively streaming (or near the live bottom), or when restoring a tab into an
+            // actively streaming run, skip the PendingBottomReveal round-trip so high-frequency
+            // revision bumps do not stall bottom reveal behind the 300ms reveal deadline.
+            let isActiveStreamingSessionSwitchRestore = intent.reason == .sessionSwitchRestore
+                && runInteractionSnapshot.runState.isActive
+            let canSkipBottomRevealForLivePinnedBottom = (
+                (
+                    isPinnedMaintenanceReason(intent.reason)
+                        && (isNearBottom || runInteractionSnapshot.runState.isActive)
+                        && scrollMetrics.viewportHeight > 0
+                )
+                    || isActiveStreamingSessionSwitchRestore
+            )
+                && pendingBottomReveal == nil
             // The older container cannot cancel a pending reveal on scroll-phase changes.
-            if #available(macOS 15.0, *), transcriptSnapshot.panePresentation == .transcript,
+            if #available(macOS 15.0, *), !canSkipBottomRevealForLivePinnedBottom,
+               transcriptSnapshot.panePresentation == .transcript,
                let entry = transcriptSnapshot.renderEntries?.entries.last
             {
                 pendingBottomReveal = PendingBottomReveal(
@@ -352,6 +371,12 @@ extension AgentModeChatDetailView {
                     move: { driver.revealBottomEntry(id: $0, animated: intent.isAnimated) }, complete: complete
                 )
             } else {
+                if isActiveStreamingSessionSwitchRestore,
+                   transcriptSnapshot.panePresentation == .transcript,
+                   let entry = transcriptSnapshot.renderEntries?.entries.last
+                {
+                    driver.revealBottomEntry(id: entry.id, animated: intent.isAnimated)
+                }
                 complete()
             }
         })
@@ -409,7 +434,7 @@ extension AgentModeChatDetailView {
         scrollEngine.rehydrate.coldRestoreStartedAt = nil
         clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: true)
         applyStoredTranscriptViewportState(for: currentTabID)
-        armRehydrateRestore(for: currentTabID)
+        armRehydrateRestore(for: currentTabID, alreadyResetScrollView: true)
         _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
         #if DEBUG
             assertScrollStateInvariants()
@@ -1160,6 +1185,7 @@ extension AgentModeChatDetailView {
         activationRepaintRemountKey = remountKey
         activationRepaintRemountCount += 1
         lastSettledRehydrateRetryKey = nil
+        scrollEngine.rehydrate.settledLiveBottomRetryCount = 0
         currentRehydrateLayoutSampleKey = nil
         switch rehydrateRestorePhase {
         case let .awaitingLayout(tabID, _, target),
@@ -1196,11 +1222,12 @@ extension AgentModeChatDetailView {
         }
     }
 
-    func armRehydrateRestore(for tabID: UUID?) {
+    func armRehydrateRestore(for tabID: UUID?, alreadyResetScrollView: Bool = false) {
         debugLog("armRehydrateRestore", details: "target=\(debugShortID(tabID))")
         resetActivationRepaintRemountTracking()
         rehydrateLayoutPassToken &+= 1
         lastSettledRehydrateRetryKey = nil
+        scrollEngine.rehydrate.settledLiveBottomRetryCount = 0
         currentRehydrateLayoutSampleKey = nil
         scrollEngine.rehydrate.scrollResponsivenessSuppressedUntil = nil
         cancelScrollResponsivenessObservations()
@@ -1221,7 +1248,19 @@ extension AgentModeChatDetailView {
         applyLocalAttachment(for: target, tabID: tabID)
         markColdRestoreStart()
         rehydrateRestorePhase = .awaitingHydration(tabID: tabID, target: target)
-        remountTranscriptForAlreadyHydratedActivationIfNeeded()
+        if alreadyResetScrollView {
+            let signal = restoreSignal
+            if signal.tabID == tabID, signal.bindingsHydrated {
+                activationRepaintRemountKey = AgentTranscriptRehydrateRetryKey(
+                    tabID: tabID,
+                    presentationRevision: signal.presentationRevision,
+                    layoutPassToken: rehydrateLayoutPassToken
+                )
+                activationRepaintRemountCount = 1
+            }
+        } else {
+            remountTranscriptForAlreadyHydratedActivationIfNeeded()
+        }
         #if DEBUG
             assertScrollStateInvariants()
         #endif
@@ -1231,6 +1270,7 @@ extension AgentModeChatDetailView {
         debugLog("endRehydrateRestore", details: "clearDidChatChange=\(clearDidChatChange)")
         rehydrateLayoutPassToken &+= 1
         lastSettledRehydrateRetryKey = nil
+        scrollEngine.rehydrate.settledLiveBottomRetryCount = 0
         currentRehydrateLayoutSampleKey = nil
         scrollEngine.rehydrate.coldRestoreStartedAt = nil
         scrollEngine.rehydrate.pinnedJumpTelemetrySuppressedUntil = nil
@@ -1263,16 +1303,20 @@ extension AgentModeChatDetailView {
         let token = rehydrateLayoutPassToken
         Task { @MainActor in
             await Task.yield()
-            await Task.yield()
+            if !runInteractionSnapshot.runState.isActive {
+                await Task.yield()
+            }
             guard token == rehydrateLayoutPassToken else { return }
             guard case let .awaitingLayout(phaseTabID, phaseRevision, target) = rehydrateRestorePhase else { return }
-            guard phaseTabID == tabID, phaseRevision == presentationRevision else { return }
+            guard phaseTabID == tabID else { return }
+            guard runInteractionSnapshot.runState.isActive || phaseRevision == presentationRevision else { return }
             guard currentTabID == tabID else { return }
             guard isCurrentTranscriptPresentationHydrated else {
                 rehydrateRestorePhase = .awaitingHydration(tabID: tabID, target: target)
                 return
             }
-            rehydrateRestorePhase = .driving(tabID: tabID, presentationRevision: presentationRevision, target: target)
+            let effectiveRevision = currentTranscriptPresentationRevision
+            rehydrateRestorePhase = .driving(tabID: tabID, presentationRevision: effectiveRevision, target: target)
             if case .liveBottom = target {
                 markColdRestoreBottomRequest(corrective: false)
             }
@@ -1344,7 +1388,9 @@ extension AgentModeChatDetailView {
                     presentationRevision: currentRevision,
                     target: target
                 )
-                scheduleAwaitingLayoutRestore(for: currentTabID, presentationRevision: currentRevision, proxy: proxy)
+                if !runInteractionSnapshot.runState.isActive {
+                    scheduleAwaitingLayoutRestore(for: currentTabID, presentationRevision: currentRevision, proxy: proxy)
+                }
             }
             return true
         case let .driving(tabID, presentationRevision, target):
@@ -1365,8 +1411,27 @@ extension AgentModeChatDetailView {
                 return true
             }
             let currentRevision = currentTranscriptPresentationRevision
+            if case .liveBottom = target,
+               runInteractionSnapshot.runState.isActive,
+               isNearBottom,
+               AgentTranscriptRehydrateRestoreLayoutPolicy.hasValidLayoutSample(scrollMetrics)
+            {
+                // Once an actively streaming restore has landed near live bottom with a valid
+                // layout sample, hand off to normal pinned-bottom maintenance instead of restarting
+                // `.sessionSwitchRestore` on every streaming flush.
+                markColdRestoreCompletion()
+                endRehydrateRestore(clearDidChatChange: true)
+                return false
+            }
             if currentRevision != presentationRevision {
                 debugLog("advanceRehydrateRestoreIfNeeded reassert restore", details: "oldRevision=\(presentationRevision) currentRevision=\(currentRevision)")
+                if runInteractionSnapshot.runState.isActive,
+                   programmaticScrollGate.isInFlight || pendingBottomReveal?.restoreToken == rehydrateLayoutPassToken
+                {
+                    // Let the in-flight restore scroll settle instead of cancelling and restarting
+                    // its settle timer on every streaming flush.
+                    return true
+                }
                 retainOnlyCurrentRehydrateLayoutSample(
                     tabID: currentTabID,
                     presentationRevision: currentRevision
@@ -1414,9 +1479,20 @@ extension AgentModeChatDetailView {
             presentationRevision: currentRevision,
             layoutPassToken: rehydrateLayoutPassToken
         )
-        guard lastSettledRehydrateRetryKey != retryKey else {
-            debugLog("continueRehydrateRestoreIfNeeded skipped duplicate settled retry", details: "presentationRevision=\(currentRevision)")
-            return false
+        if runInteractionSnapshot.runState.isActive {
+            // While actively streaming after a tab switch, lazy chunks expanding to their
+            // measured heights can require multiple fast hops to converge to live bottom
+            // even within a single presentation revision.
+            guard scrollEngine.rehydrate.settledLiveBottomRetryCount < 4 else {
+                debugLog("continueRehydrateRestoreIfNeeded reached active streaming retry cap", details: "presentationRevision=\(currentRevision)")
+                return false
+            }
+            scrollEngine.rehydrate.settledLiveBottomRetryCount += 1
+        } else {
+            guard lastSettledRehydrateRetryKey != retryKey else {
+                debugLog("continueRehydrateRestoreIfNeeded skipped duplicate settled retry", details: "presentationRevision=\(currentRevision)")
+                return false
+            }
         }
         lastSettledRehydrateRetryKey = retryKey
         debugLog("continueRehydrateRestoreIfNeeded reassert bottom after settle", details: "presentationRevision=\(currentRevision)")

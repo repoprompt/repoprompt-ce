@@ -147,7 +147,13 @@ extension AgentModeViewModel {
     }
 
     var streamRuntime: AgentSessionStreamRuntime {
-        runtimeSessionStore.stream
+        let runtime = runtimeSessionStore.stream
+        if runtime.isSessionPresented == nil {
+            runtime.isSessionPresented = { [weak self] session in
+                self?.currentTabID == session.tabID
+            }
+        }
+        return runtime
     }
 
     var mcpRuntime: AgentSessionMCPRuntime {

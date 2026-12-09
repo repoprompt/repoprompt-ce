@@ -1022,7 +1022,102 @@ extension AgentModeChatDetailView {
     }
 
     func transcriptRenderMetadata(for blocks: [AgentTranscriptRenderBlock]) -> AgentTranscriptPresentationMetadata {
-        transcriptRenderMetadata(for: blocks.flatMap(renderedRows(for:)))
+        let snapshotMetadata = transcriptPresentation.metadata
+        if transcriptBlockExpansion.isEmpty,
+           let cached = transcriptSnapshot.renderEntries?.defaultRenderMetadata
+        {
+            return .init(
+                latestUserMessageID: snapshotMetadata.latestUserMessageID,
+                latestTurnID: snapshotMetadata.latestTurnID,
+                dynamicSummaryLockTargetTurnID: snapshotMetadata.dynamicSummaryLockTargetTurnID,
+                recentAssistantItemIDs: snapshotMetadata.recentAssistantItemIDs,
+                activeContextBuilderCallItemID: cached.activeContextBuilderCallItemID,
+                activeContextBuilderResultItemID: cached.activeContextBuilderResultItemID,
+                mostRecentEditItemID: cached.mostRecentEditItemID
+            )
+        }
+        var latestContextBuilderCall: AgentChatItem?
+        var latestContextBuilderResult: AgentChatItem?
+        var mostRecentEditID: UUID?
+
+        func inspect(_ item: AgentChatItem) {
+            if mostRecentEditID == nil, isAutoExpandableEditToolResult(item) {
+                mostRecentEditID = item.id
+            }
+            if item.kind == .toolCall, latestContextBuilderCall == nil,
+               normalizedToolCardName(item.toolName) == "context_builder"
+            {
+                latestContextBuilderCall = item
+            } else if item.kind == .toolResult, latestContextBuilderResult == nil,
+                      normalizedToolCardName(item.toolName) == "context_builder"
+            {
+                latestContextBuilderResult = item
+            }
+        }
+
+        func visitBlockReversed(_ block: AgentTranscriptRenderBlock) {
+            switch block.kind {
+            case .activityCluster:
+                guard isTranscriptBlockExpanded(block) else { return }
+                for item in block.rows.reversed() {
+                    inspect(item)
+                    if mostRecentEditID != nil, latestContextBuilderCall != nil, latestContextBuilderResult != nil {
+                        return
+                    }
+                }
+            case .groupedHistory:
+                guard isTranscriptBlockExpanded(block), let groupedHistory = block.groupedHistory else { return }
+                for section in groupedHistory.sections.reversed() {
+                    for child in section.childBlocks.reversed() {
+                        visitBlockReversed(child)
+                        if mostRecentEditID != nil, latestContextBuilderCall != nil, latestContextBuilderResult != nil {
+                            return
+                        }
+                    }
+                }
+            case .request, .standaloneAssistant, .standaloneTool, .standaloneNote, .middleSummary, .conclusion:
+                for item in block.rows.reversed() {
+                    inspect(item)
+                    if mostRecentEditID != nil, latestContextBuilderCall != nil, latestContextBuilderResult != nil {
+                        return
+                    }
+                }
+            case .collapsedHistoryRange:
+                return
+            }
+        }
+
+        for block in blocks.reversed() {
+            visitBlockReversed(block)
+            if mostRecentEditID != nil, latestContextBuilderCall != nil, latestContextBuilderResult != nil {
+                break
+            }
+        }
+
+        let activeContextBuilderCallID: UUID? = {
+            guard let call = latestContextBuilderCall else { return nil }
+            if let result = latestContextBuilderResult, result.sequenceIndex > call.sequenceIndex {
+                return nil
+            }
+            return call.id
+        }()
+        let activeContextBuilderResultID: UUID? = {
+            guard let result = latestContextBuilderResult else { return nil }
+            if let call = latestContextBuilderCall, call.sequenceIndex > result.sequenceIndex {
+                return nil
+            }
+            return result.id
+        }()
+
+        return .init(
+            latestUserMessageID: snapshotMetadata.latestUserMessageID,
+            latestTurnID: snapshotMetadata.latestTurnID,
+            dynamicSummaryLockTargetTurnID: snapshotMetadata.dynamicSummaryLockTargetTurnID,
+            recentAssistantItemIDs: snapshotMetadata.recentAssistantItemIDs,
+            activeContextBuilderCallItemID: activeContextBuilderCallID,
+            activeContextBuilderResultItemID: activeContextBuilderResultID,
+            mostRecentEditItemID: mostRecentEditID
+        )
     }
 
     var canScrollTowardHistory: Bool {

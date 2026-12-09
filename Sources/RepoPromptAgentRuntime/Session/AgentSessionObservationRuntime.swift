@@ -209,11 +209,19 @@ package final class AgentSessionObservationRuntime {
 
     private func derivedTranscriptProjectionLooksStale(for session: AgentTabSession) -> Bool {
         guard !session.transcript.turns.isEmpty else { return false }
-        let expectedCounts = AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript)
+        let expectedCounts = session.transcriptProjectionCounts.canonicalVisibleRowCount > 0
+            ? session.transcriptProjectionCounts
+            : AgentTranscriptProjectionBuilder.projectionCounts(for: session.transcript)
         if session.transcriptProjectionCounts != expectedCounts { return true }
-        let visibleRowCount = session.transcriptProjection.archivedRows.count + session.transcriptProjection.workingRows.count
-        let workingRowCount = session.workingTranscriptProjection.workingRows.count
-        return max(visibleRowCount, workingRowCount) < expectedCounts.defaultPresentedRowCount
+        let presentedWorkingCount = AgentTranscriptProjectionBuilder.presentedItemCount(
+            for: session.workingTranscriptProjection.workingBlocks
+        )
+        let presentedVisibleCount = AgentTranscriptProjectionBuilder.presentedItemCount(
+            for: session.transcriptProjection.archivedBlocks
+        ) + AgentTranscriptProjectionBuilder.presentedItemCount(
+            for: session.transcriptProjection.workingBlocks
+        )
+        return max(presentedVisibleCount, presentedWorkingCount) < expectedCounts.defaultPresentedRowCount
     }
 
     private func scheduleOversightPresentation(for session: AgentTabSession) {

@@ -220,13 +220,22 @@ package enum AgentSessionRestoreSupport {
         _ summary: AgentTranscriptGroupedHistorySummary
     ) -> AgentTranscriptGroupedHistorySummary {
         let sanitizedToolSummary = summary.toolSummary.map(sanitizedColdRestoredClusterSummary(_:))
-        return AgentTranscriptGroupedHistorySummary(
+        let base = AgentTranscriptGroupedHistorySummary(
             hiddenToolCardCount: summary.hiddenToolCardCount,
             hiddenAssistantCount: summary.hiddenAssistantCount,
             hiddenProgressCount: summary.hiddenProgressCount,
             hiddenNoteCount: summary.hiddenNoteCount,
-            toolSummary: sanitizedToolSummary,
-            collapsedDisplay: summary.collapsedDisplay.map(sanitizedColdRestoredCollapsedDisplay(_:))
+            toolSummary: sanitizedToolSummary
+        )
+        let resolvedDisplay = summary.collapsedDisplay.map(sanitizedColdRestoredCollapsedDisplay(_:))
+            ?? AgentTranscriptSummaryTextFormatter.collapsedDisplay(summary: base)
+        return AgentTranscriptGroupedHistorySummary(
+            hiddenToolCardCount: base.hiddenToolCardCount,
+            hiddenAssistantCount: base.hiddenAssistantCount,
+            hiddenProgressCount: base.hiddenProgressCount,
+            hiddenNoteCount: base.hiddenNoteCount,
+            toolSummary: base.toolSummary,
+            collapsedDisplay: resolvedDisplay
         )
     }
 

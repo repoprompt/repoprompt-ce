@@ -83,6 +83,87 @@ struct EnhancedMarkdownView: View {
     }
 }
 
+// MARK: - Synchronous Backing Layer Guard ------------------------------
+
+/// AppKit's `NSViewBackingLayer` attaches tiled `ContentLayer` sublayers with
+/// `drawsAsynchronously = true` inside scroll views, which can allocate an IOSurface-backed
+/// `CABackingStore` that stalls `CABackingStoreUpdate_` -> `A8_mark_constmask` for ~60ms on
+/// the main thread per streaming/scroll/mount commit. Keeping backing sublayers synchronous
+/// routes CoreAnimation to a cacheable CPU backing buffer (~1–2ms per frame) using public
+/// CALayer KVO.
+@MainActor
+final class SynchronousBackingLayerGuard {
+    private var viewLayerObservation: NSKeyValueObservation?
+    private weak var observedBackingLayer: CALayer?
+    private var backingSublayersObservation: NSKeyValueObservation?
+    private var asyncSublayerObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+
+    func attach(toView view: NSView) {
+        viewLayerObservation = view.observe(\.layer, options: [.initial, .new]) { [weak self] observedView, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.attach(to: observedView.layer)
+                }
+            }
+        }
+    }
+
+    func attach(to rootLayer: CALayer?) {
+        guard let rootLayer else {
+            clearLayerObservations()
+            return
+        }
+        if rootLayer.drawsAsynchronously {
+            rootLayer.drawsAsynchronously = false
+        }
+        if observedBackingLayer === rootLayer, backingSublayersObservation != nil {
+            enforceSynchronousSublayers(of: rootLayer)
+            return
+        }
+        clearLayerObservations()
+        observedBackingLayer = rootLayer
+        backingSublayersObservation = rootLayer.observe(\.sublayers, options: [.initial, .new]) { [weak self] observedLayer, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.enforceSynchronousSublayers(of: observedLayer)
+                }
+            }
+        }
+    }
+
+    func clear() {
+        viewLayerObservation = nil
+        clearLayerObservations()
+    }
+
+    private func clearLayerObservations() {
+        observedBackingLayer = nil
+        backingSublayersObservation = nil
+        asyncSublayerObservations.removeAll()
+    }
+
+    private func enforceSynchronousSublayers(of rootLayer: CALayer) {
+        let currentSublayers = rootLayer.sublayers ?? []
+        let activeIDs = Set(currentSublayers.map(ObjectIdentifier.init))
+        if !asyncSublayerObservations.isEmpty {
+            asyncSublayerObservations = asyncSublayerObservations.filter { activeIDs.contains($0.key) }
+        }
+        for sublayer in currentSublayers {
+            if sublayer.drawsAsynchronously {
+                sublayer.drawsAsynchronously = false
+            }
+            let identifier = ObjectIdentifier(sublayer)
+            if asyncSublayerObservations[identifier] == nil {
+                asyncSublayerObservations[identifier] = sublayer.observe(\.drawsAsynchronously, options: [.new]) { changedLayer, _ in
+                    if changedLayer.drawsAsynchronously {
+                        changedLayer.drawsAsynchronously = false
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Custom TextView with Code Block Backgrounds ---------------
 
 /// A non-scrolling `NSTextView` that renders code block / inline code
@@ -112,6 +193,26 @@ package final class CodeBlockTextView: NSTextView {
     /// SwiftUI assigns the new frame. Ignore that re-entrant frame sync so it does not
     /// clobber the measurement container width back to the stale width.
     private var isMeasuringHeight = false
+
+    private let backingLayerGuard = SynchronousBackingLayerGuard()
+
+    static func makeTextKit1(containerWidth: CGFloat) -> CodeBlockTextView {
+        let storage = NSTextStorage()
+        let layoutManager = NSLayoutManager()
+        layoutManager.allowsNonContiguousLayout = false
+        let container = NSTextContainer(size: NSSize(width: containerWidth, height: .greatestFiniteMagnitude))
+        container.widthTracksTextView = false
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        return CodeBlockTextView(frame: .zero, textContainer: container)
+    }
+
+    override package var layer: CALayer? {
+        didSet {
+            backingLayerGuard.attach(to: layer)
+        }
+    }
 
     func scrollWheelForwardingTarget() -> NSScrollView? {
         var ancestor = superview
@@ -197,6 +298,25 @@ package final class CodeBlockTextView: NSTextView {
             cachedMeasurementKey = (version: contentVersion &+ 1, width: -1)
             needsDisplay = true
         }
+    }
+
+    /// Applies a pre-measured height from `AttributedTextMeasuredHeightCache` without running
+    /// synchronous TextKit `ensureLayout` during SwiftUI `sizeThatFits` passes (e.g. on tab switch
+    /// or transcript remount for already-compiled attributed strings).
+    func applyCachedMeasuredHeight(_ height: CGFloat, constrainedTo width: CGFloat) {
+        let measureWidth = max(width, 1)
+        isMeasuringHeight = true
+        defer { isMeasuringHeight = false }
+        if let container = textContainer,
+           abs(container.containerSize.width - measureWidth) > 0.5
+        {
+            container.containerSize = NSSize(
+                width: measureWidth,
+                height: .greatestFiniteMagnitude
+            )
+        }
+        lastMeasuredSize = CGSize(width: measureWidth, height: height)
+        cachedMeasurementKey = (contentVersion, measureWidth)
     }
 
     func measuredHeight(constrainedTo width: CGFloat) -> CGFloat {
@@ -370,6 +490,11 @@ package final class CodeBlockTextView: NSTextView {
 
     override package func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil {
+            backingLayerGuard.clear()
+        } else {
+            backingLayerGuard.attach(to: layer)
+        }
         needsDisplay = true
     }
 }
@@ -453,6 +578,71 @@ enum AttributedTextMeasurementWidthResolver {
     }
 }
 
+/// Bounded `@MainActor` LRU cache of measured heights for immutable `NSAttributedString` instances
+/// keyed by object identity + half-point width, with weak owner verification so deallocated
+/// addresses can never alias and no attributed strings are retained by the cache.
+@MainActor
+final class AttributedTextMeasuredHeightCache {
+    static let shared = AttributedTextMeasuredHeightCache()
+
+    private struct Key: Hashable {
+        let objectID: ObjectIdentifier
+        let halfPointWidth: Int
+    }
+
+    private struct Entry {
+        weak var owner: NSAttributedString?
+        let height: CGFloat
+        var accessSequence: UInt64
+    }
+
+    private let maxEntries = 256
+    private var entries: [Key: Entry] = [:]
+    private var accessCounter: UInt64 = 0
+
+    func lookup(_ attributedString: NSAttributedString, width: CGFloat) -> CGFloat? {
+        let key = makeKey(attributedString, width: width)
+        guard var entry = entries[key] else { return nil }
+        guard entry.owner === attributedString else {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        accessCounter &+= 1
+        entry.accessSequence = accessCounter
+        entries[key] = entry
+        return entry.height
+    }
+
+    func store(_ height: CGFloat, for attributedString: NSAttributedString, width: CGFloat) {
+        let key = makeKey(attributedString, width: width)
+        accessCounter &+= 1
+        entries[key] = Entry(owner: attributedString, height: height, accessSequence: accessCounter)
+        if entries.count > maxEntries {
+            pruneDeadAndEvictLRU()
+        }
+    }
+
+    func removeAll() {
+        entries.removeAll()
+    }
+
+    private func makeKey(_ attributedString: NSAttributedString, width: CGFloat) -> Key {
+        Key(
+            objectID: ObjectIdentifier(attributedString),
+            halfPointWidth: Int((max(width, 1) * 2.0).rounded())
+        )
+    }
+
+    private func pruneDeadAndEvictLRU() {
+        entries = entries.filter { $0.value.owner != nil }
+        while entries.count > maxEntries,
+              let lruKey = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key
+        {
+            entries.removeValue(forKey: lruKey)
+        }
+    }
+}
+
 struct AttributedTextView: NSViewRepresentable {
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     #if DEBUG
@@ -491,7 +681,7 @@ struct AttributedTextView: NSViewRepresentable {
     // MARK: View creation -----------------------------------------------
 
     func makeNSView(context: Context) -> CodeBlockTextView {
-        let tv = CodeBlockTextView()
+        let tv = CodeBlockTextView.makeTextKit1(containerWidth: fallbackMeasurementWidth ?? 700)
         configure(textView: tv, context: context)
         #if DEBUG
             AgentTranscriptTailRenderProbe.sink?(.native(.make, probeRowID, tv))
@@ -624,7 +814,18 @@ struct AttributedTextView: NSViewRepresentable {
             )
         }
 
-        let measuredHeight = textView.measuredHeight(constrainedTo: resolvedWidth)
+        let measuredHeight: CGFloat
+        if let input = reusableInput,
+           let cachedHeight = AttributedTextMeasuredHeightCache.shared.lookup(input, width: resolvedWidth)
+        {
+            textView.applyCachedMeasuredHeight(cachedHeight, constrainedTo: resolvedWidth)
+            measuredHeight = cachedHeight
+        } else {
+            measuredHeight = textView.measuredHeight(constrainedTo: resolvedWidth)
+            if let input = reusableInput {
+                AttributedTextMeasuredHeightCache.shared.store(measuredHeight, for: input, width: resolvedWidth)
+            }
+        }
         return CGSize(width: resolvedWidth, height: measuredHeight)
     }
 
@@ -639,16 +840,25 @@ struct AttributedTextView: NSViewRepresentable {
         textView.isVerticallyResizable = false
         textView.textContainerInset = .zero
         textView.delegate = context.coordinator
-        // Materialize TextKit 1 (`layoutManager`) BEFORE configuring `textContainer`
-        // so TextKit 2 -> TextKit 1 fallback does not reset `widthTracksTextView` or
-        // `lineFragmentPadding`.
-        textView.layoutManager?.allowsNonContiguousLayout = false
-        // widthTracksTextView must be false so that sizeThatFits is the sole
-        // authority for the text container width. When true, the container
-        // syncs to bounds.width after each frame, which can differ from the
-        // width used by sizeThatFits and cause a layout oscillation loop.
-        textView.textContainer?.widthTracksTextView = false
-        textView.textContainer?.lineFragmentPadding = 0
+        // `makeTextKit1(containerWidth:)` builds TextKit 1 directly without constructing
+        // and tearing down TextKit 2; re-assert container invariants if a caller passed an
+        // externally initialized instance.
+        if textView.layoutManager?.allowsNonContiguousLayout != false {
+            textView.layoutManager?.allowsNonContiguousLayout = false
+        }
+        if textView.textContainer?.widthTracksTextView != false {
+            textView.textContainer?.widthTracksTextView = false
+        }
+        if textView.textContainer?.lineFragmentPadding != 0 {
+            textView.textContainer?.lineFragmentPadding = 0
+        }
+        let targetWidth = fallbackMeasurementWidth ?? 700
+        if let container = textView.textContainer, abs(container.containerSize.width - targetWidth) > 0.5 {
+            container.containerSize = NSSize(
+                width: targetWidth,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+        }
         // Disable all text-checking features to prevent NSTextCheckingController
         // from initialising synchronously on the main thread when large attributed
         // strings are set, which would cause app hangs of 2+ seconds.
@@ -657,8 +867,9 @@ struct AttributedTextView: NSViewRepresentable {
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
-        textView.textStorage?.setAttributedString(attributedString)
-        textView.lastReadOnlyInput = reusableInput
+        // Leave textStorage empty during makeNSView so AppKit's addSubview /
+        // _setSuperview does not synchronously lay out the full string before
+        // SwiftUI's immediate updateNSView and sizeThatFits establish final width.
     }
 }
 
