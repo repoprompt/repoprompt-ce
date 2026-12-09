@@ -129,7 +129,14 @@ enum AgentSessionHydrationRuntime {
             session.recordRestorationAuthoritative(.persistedPayloadApplied)
             guard session.qualifiedRestorationReadiness.isAuthoritative else { return false }
             session.hasLoadedPersistedState = true
-            attempt.writer.scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            let scope = attempt.writer.scope
+            scope.installedInteractions?.adoptReadyApprovalPayload(for: session)
+            if attempt.ownsBinding, session.oversight.periodicIdleWakeEnabled,
+               let runtime = scope.linkExecution,
+               let endpoint = runtime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+            {
+                runtime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+            }
             return true
         }
     }
@@ -209,6 +216,7 @@ enum AgentSessionHydrationRuntime {
         session.oversight.routineWakeIntervalEnabled = persisted.routineWakeIntervalEnabled
         session.oversight.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(persisted.routineWakeIntervalSeconds)
         session.oversight.periodicIdleWakeEnabled = persisted.periodicIdleWakeEnabled
+        session.oversight.periodicIdleWakeAllowsStandalone = persisted.periodicIdleWakeAllowsStandalone == true
         session.oversight.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(persisted.periodicIdleWakeIntervalSeconds)
     }
 

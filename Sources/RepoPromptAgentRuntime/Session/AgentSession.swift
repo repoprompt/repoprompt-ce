@@ -266,6 +266,8 @@ package struct AgentSession: Codable, Identifiable {
     package var routineWakeIntervalEnabled: Bool
     package var routineWakeIntervalSeconds: Int
     package var periodicIdleWakeEnabled: Bool
+    /// Full-payload proof of an explicit opt-in to wake without an oversight relationship.
+    package var periodicIdleWakeAllowsStandalone: Bool?
     package var periodicIdleWakeIntervalSeconds: Int
 
     /// Persisted per-turn token usage for non-Codex providers.
@@ -374,6 +376,7 @@ package struct AgentSession: Codable, Identifiable {
         routineWakeIntervalEnabled: Bool = false,
         routineWakeIntervalSeconds: Int = AgentSessionLinkRoutineWakeInterval.defaultSeconds,
         periodicIdleWakeEnabled: Bool = false,
+        periodicIdleWakeAllowsStandalone: Bool? = nil,
         periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds,
         providerTokenUsageByTurn: [AgentTokenUsagePersist] = [],
         automationTurnAudit: [AgentAutomationTurnAudit] = [],
@@ -434,6 +437,7 @@ package struct AgentSession: Codable, Identifiable {
         self.routineWakeIntervalEnabled = routineWakeIntervalEnabled
         self.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(routineWakeIntervalSeconds)
         self.periodicIdleWakeEnabled = periodicIdleWakeEnabled
+        self.periodicIdleWakeAllowsStandalone = periodicIdleWakeAllowsStandalone
         self.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(periodicIdleWakeIntervalSeconds)
         self.providerTokenUsageByTurn = providerTokenUsageByTurn
         self.automationTurnAudit = AgentAutomationTurnAudit.retain(automationTurnAudit)
@@ -496,6 +500,7 @@ package struct AgentSession: Codable, Identifiable {
         case routineWakeIntervalEnabled
         case routineWakeIntervalSeconds
         case periodicIdleWakeEnabled
+        case periodicIdleWakeAllowsStandalone
         case periodicIdleWakeIntervalSeconds
         case providerTokenUsageByTurn
         case automationTurnAudit
@@ -566,6 +571,7 @@ package struct AgentSession: Codable, Identifiable {
         routineWakeIntervalEnabled = wakePreferences.routineWakeIntervalEnabled
         routineWakeIntervalSeconds = wakePreferences.routineWakeIntervalSeconds
         periodicIdleWakeEnabled = wakePreferences.periodicIdleWakeEnabled
+        periodicIdleWakeAllowsStandalone = try? container.decode(Bool.self, forKey: .periodicIdleWakeAllowsStandalone)
         periodicIdleWakeIntervalSeconds = wakePreferences.periodicIdleWakeIntervalSeconds
         providerTokenUsageByTurn = try container.decodeIfPresent([AgentTokenUsagePersist].self, forKey: .providerTokenUsageByTurn) ?? []
         automationTurnAudit = try AgentAutomationTurnAudit.retain(

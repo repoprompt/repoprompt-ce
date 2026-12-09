@@ -78,7 +78,12 @@ package struct AgentSessionOversightState {
 
     /// Durable periodic-idle policy only; storing or restoring it does not arm a wake.
     package var periodicIdleWakeEnabled: Bool = false
+    package var periodicIdleWakeAllowsStandalone = false
     package var periodicIdleWakeIntervalSeconds: Int = AgentSessionLinkPeriodicWakeInterval.defaultSeconds
+
+    package var periodicIdleWakeRequiresOversight: Bool {
+        periodicIdleWakeEnabled && !periodicIdleWakeAllowsStandalone
+    }
 
     /// Scheduling only: execution is owned by the existing pendingAutoWake slot.
     package var periodicEndpoint: DomainAgentSessionLinkEndpointIdentity?

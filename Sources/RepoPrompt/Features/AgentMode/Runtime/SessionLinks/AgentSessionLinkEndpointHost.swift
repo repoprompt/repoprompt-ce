@@ -343,8 +343,7 @@ protocol AgentSessionLinkRuntimeHost: AnyObject {
 
     @discardableResult
     func agentSessionLinkSetPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool
 
@@ -804,8 +803,7 @@ extension AgentSessionLinkEndpointHost {
 
     @discardableResult
     func agentSessionLinkSetPeriodicIdleWake(
-        enabled _: Bool,
-        seconds _: Int,
+        _: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for _: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         false

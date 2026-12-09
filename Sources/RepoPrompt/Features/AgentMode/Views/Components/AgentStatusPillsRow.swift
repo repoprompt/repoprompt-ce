@@ -106,6 +106,9 @@ struct AgentStatusPillsRow: View {
             )
 
             AgentMonitorPill(statusPillsUI: statusPillsUI)
+            if !subject.isDraft {
+                AgentKeepAlivePill(props: snapshot.keepAlive)
+            }
 
             AgentInterviewPill(
                 isOn: snapshot.interviewFirst,

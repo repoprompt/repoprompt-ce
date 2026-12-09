@@ -538,12 +538,11 @@ extension AgentModeViewModel {
 
     @discardableResult
     func agentSessionLinkSetPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
         for endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
         _ = persistenceRuntime
-        return linkExecutionRuntime.setWakePolicy(.periodicIdle(enabled: enabled, seconds: seconds), for: endpoint)
+        return linkExecutionRuntime.setWakePolicy(.periodicIdle(change), for: endpoint)
     }
 
     func agentSessionLinkWakePolicyDidChange(_ session: AgentTabSession) {

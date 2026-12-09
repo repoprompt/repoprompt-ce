@@ -69,6 +69,20 @@ final class AgentSessionLinkAutoWakePersistenceRuntimeTests: XCTestCase {
         XCTAssertEqual(session.periodicIdleWakeIntervalSeconds, 1800)
     }
 
+    func testStandaloneKeepAliveRequiresExplicitPersistedConsent() throws {
+        var session = AgentSession(id: UUID(), name: "Observer", savedAt: Date())
+        session.periodicIdleWakeEnabled = true
+        session.periodicIdleWakeIntervalSeconds = 7200
+        let legacy = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(session))
+        XCTAssertTrue(legacy.periodicIdleWakeEnabled)
+        XCTAssertEqual(legacy.periodicIdleWakeIntervalSeconds, 7200)
+        XCTAssertNil(legacy.periodicIdleWakeAllowsStandalone)
+
+        session.periodicIdleWakeAllowsStandalone = true
+        let standalone = try JSONDecoder().decode(AgentSession.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(standalone.periodicIdleWakeAllowsStandalone, true)
+    }
+
     func testAutoWakeRoundTripsThroughSessionMetadataAndSidebar() throws {
         let selectedTargetID = UUID()
         var session = AgentSession(id: UUID(), name: "Observer", savedAt: Date())

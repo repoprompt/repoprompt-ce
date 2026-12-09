@@ -55,6 +55,7 @@ package enum AgentSessionPayloadBuilder {
             routineWakeIntervalEnabled: session.oversight.routineWakeIntervalEnabled,
             routineWakeIntervalSeconds: session.oversight.routineWakeIntervalSeconds,
             periodicIdleWakeEnabled: session.oversight.periodicIdleWakeEnabled,
+            periodicIdleWakeAllowsStandalone: session.oversight.periodicIdleWakeAllowsStandalone ? true : nil,
             periodicIdleWakeIntervalSeconds: session.oversight.periodicIdleWakeIntervalSeconds,
             providerTokenUsageByTurn: session.providerTokenUsageByTurn,
             automationTurnAudit: session.automationTurnAudit,
@@ -127,6 +128,7 @@ package enum AgentSessionPayloadBuilder {
         payload.routineWakeIntervalEnabled = session.oversight.routineWakeIntervalEnabled
         payload.routineWakeIntervalSeconds = AgentSessionLinkRoutineWakeInterval.normalized(session.oversight.routineWakeIntervalSeconds)
         payload.periodicIdleWakeEnabled = session.oversight.periodicIdleWakeEnabled
+        payload.periodicIdleWakeAllowsStandalone = session.oversight.periodicIdleWakeAllowsStandalone ? true : nil
         payload.periodicIdleWakeIntervalSeconds = AgentSessionLinkPeriodicWakeInterval.normalized(session.oversight.periodicIdleWakeIntervalSeconds)
         payload.parentSessionID = session.parentSessionID
         payload.createdByOverseerSessionID = session.createdByOverseerSessionID
