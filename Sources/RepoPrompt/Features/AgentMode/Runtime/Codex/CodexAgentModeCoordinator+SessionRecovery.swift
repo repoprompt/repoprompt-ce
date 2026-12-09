@@ -729,9 +729,16 @@ extension CodexAgentModeCoordinator {
             }
             session.isDirty = true
             persistenceRuntime?.scheduleSave(for: session)
+            let displayName = presentationRuntime.sessionDisplayName(for: session)
+                ?? persistenceRuntime?.composition.map { composition in
+                    if let workspace = composition.workspace() {
+                        return composition.displayName(for: session.tabID, in: workspace)
+                    }
+                    return composition.displayName(session.tabID)
+                }
             scheduleCodexThreadNameSyncIfPossible(
                 for: session,
-                name: presentationOwner?.codexThreadDisplayName(for: session.tabID),
+                name: displayName,
                 explicitThreadID: ref.conversationID,
                 source: "start-or-resume"
             )

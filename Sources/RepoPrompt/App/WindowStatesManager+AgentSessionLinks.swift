@@ -475,12 +475,18 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         }
     }
 
-    /// Lookout gets a value-only read of saved runs, without promoting them to presenters.
-    func savedHostStatusSamples() -> [AgentSessionStatusCensus.Sample] {
+    /// Lookout gets a value-only read of detached canonical runs (saved-target, child, or
+    /// switched/closed visible-workspace hosts), without promoting them to presenters.
+    func savedHostStatusSamples(excludingPresentedSessionIDs presentedSessionIDs: Set<UUID> = []) -> [AgentSessionStatusCensus.Sample] {
         independentLinkCandidates(includeLocation: false).compactMap { candidate in
-            guard let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
-                  let command = runtime.admit(candidate), let host = command.writer.scope.executableHost,
-                  let activation = host.workspaceActivation, activation.retainedCarrierSessionID == candidate.sessionID
+            guard !presentedSessionIDs.contains(candidate.sessionID),
+                  let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
+                  let command = runtime.admit(candidate),
+                  let host = command.writer.scope.executableHost,
+                  let activation = host.workspaceActivation,
+                  activation.isCurrent,
+                  activation.owns(scope: command.writer.scope, route: host.route),
+                  !command.writer.scope.sessions.values.contains(where: { command.writer.scope.presentation.hasPresenter(for: $0) })
             else { return nil }
             let session = command.writer.session
             var sample = AgentSessionStatusCensus.Sample(
@@ -489,7 +495,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                 ownerIdentity: ObjectIdentifier(host), sessionIdentity: ObjectIdentifier(session)
             )
             let workspace = activation.catalogFileLease?.snapshot.document.metadata
-            sample.workspaceName = workspace?.name
+            sample.workspaceName = activation.oversightWorkspaceName ?? workspace?.name
             sample.workspaceRoots = workspace?.repoPaths ?? []
             return sample
         }
@@ -849,26 +855,43 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
         if let runtime = independentLinkRuntime(for: candidate.domainEndpoint),
            let command = runtime.admit(candidate)
         {
-            let session = command.writer.session
-            let publishers = [
-                session.$runState.map { _ in () }.eraseToAnyPublisher(),
-                session.$items.map { _ in () }.eraseToAnyPublisher(),
-                session.monitorObservationSignal.eraseToAnyPublisher()
-            ] + session.interactionStatePublishers(includeHookGate: false)
-            let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
-                MainActor.assumeIsolated { onChange() }
-            }
-            return AgentSessionLinkObservationToken { cancellable.cancel() }
+            return Self.makeSessionObservationToken(for: command.writer.session, onChange: onChange)
         }
-        #if DEBUG
-            guard let window = window(withID: candidate.windowID), !window.isClosing else { return nil }
-            return window.agentModeViewModel.agentSessionLinkInstallObservation(
-                for: candidate,
-                onChange: onChange
-            )
-        #else
-            return nil
-        #endif
+        if let window = window(withID: candidate.windowID), !window.isClosing {
+            let vm = window.agentModeViewModel
+            if let endpoint = vm.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: candidate.tabID),
+               endpoint.sessionID == candidate.sessionID,
+               endpoint.workspaceID == candidate.workspaceID,
+               endpoint.persistentBindingGeneration == candidate.persistentBindingGeneration,
+               independentLinkRuntime(for: endpoint) != nil,
+               let session = vm.sessions[candidate.tabID],
+               session.activeAgentSessionID == candidate.sessionID
+            {
+                return Self.makeSessionObservationToken(for: session, onChange: onChange)
+            }
+            #if DEBUG
+                return vm.agentSessionLinkInstallObservation(
+                    for: candidate,
+                    onChange: onChange
+                )
+            #endif
+        }
+        return nil
+    }
+
+    private static func makeSessionObservationToken(
+        for session: AgentTabSession,
+        onChange: @escaping @MainActor () -> Void
+    ) -> AgentSessionLinkObservationToken {
+        let publishers = [
+            session.$runState.map { _ in () }.eraseToAnyPublisher(),
+            session.$items.map { _ in () }.eraseToAnyPublisher(),
+            session.monitorObservationSignal.eraseToAnyPublisher()
+        ] + session.interactionStatePublishers(includeHookGate: false)
+        let cancellable = Publishers.MergeMany(publishers).receive(on: DispatchQueue.main).sink { _ in
+            MainActor.assumeIsolated { onChange() }
+        }
+        return AgentSessionLinkObservationToken { cancellable.cancel() }
     }
 
     private func resolvedLinkRuntime(

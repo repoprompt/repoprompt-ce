@@ -183,7 +183,6 @@ extension AgentModeViewModel {
             links: linkExecutionRuntime, mcpServerEnabler: mcpServerEnabler,
             modelRouterSettingsStore: modelRouterSettingsStore
         )
-        coordinator.attachPresentation(self)
     }
 
     func makeRunService(

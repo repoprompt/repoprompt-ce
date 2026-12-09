@@ -257,7 +257,7 @@ extension CodexAgentModeCoordinator {
     }
 
     func canMaterializeRunningBashOutput(for session: AgentTabSession) -> Bool {
-        presentationOwner?.canBuildOrPublishActiveTranscriptBindings(for: session) ?? true
+        presentationRuntime.canPublishActiveTranscriptBindings(for: session)
     }
 
     private static func isTerminalBashTranscriptItem(

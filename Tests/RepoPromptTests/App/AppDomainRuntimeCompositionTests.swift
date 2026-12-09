@@ -9,6 +9,7 @@ import RepoPromptFileSystem
 import RepoPromptFoundation
 import RepoPromptMCPServer
 import RepoPromptPersistence
+import RepoPromptRemoteProtocol
 import RepoPromptSettingsCore
 import RepoPromptShared
 import RepoPromptTestSupport
@@ -2168,6 +2169,292 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertTrue(try JSONDecoder().decode(Bool.self, from: booleanData))
         XCTAssertEqual(defaults.object(forKey: "workspace.approvalSettings") as? Date, invalidDate)
         XCTAssertEqual(defaults.object(forKey: "agentModeAutoEditEnabled") as? Bool, true)
+    }
+
+    @MainActor
+    func testDetachedCanonicalHostUnifiesAgentRunAndAgentManageOperations() async throws {
+        let sessionID = UUID()
+        let parentID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let savedFile = try await AgentSessionDataService.shared.saveAgentSession(
+            AgentSession(
+                id: sessionID,
+                workspaceID: fixture.workspace.id,
+                composeTabID: tab.id,
+                name: "Detached Canonical Worker",
+                transcript: AgentTranscriptIO.buildTranscript(
+                    from: [.user("persisted prompt", sequenceIndex: 0)],
+                    terminalState: .idle
+                ),
+                agentKind: AgentProviderKind.claudeCode.rawValue,
+                agentModel: "claude-sonnet-4-5",
+                parentSessionID: parentID,
+                isMCPOriginated: true
+            ),
+            for: fixture.workspace
+        )
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: true
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let (session, command, _) = try await bindAgentRun(
+            host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+        )
+        session.selectedAgent = .claudeCode
+        session.isMCPOriginated = true
+        session.parentSessionID = parentID
+        session.appendItem(.user("detached live prompt", sequenceIndex: 0))
+        session.appendItem(.assistant("detached live reply", sequenceIndex: 1))
+        session.runState = .waitingForApproval
+
+        let interactions = try XCTUnwrap(host.scope.installedInteractions)
+        let mcpContext = try await host.scope.mcp.activateControlContext(
+            command: command, activationID: UUID(), originatingConnectionID: UUID(),
+            taskLabelKind: .engineer, startPending: false, markSessionAsMCPOriginated: true,
+            requireInactiveRunState: false,
+            resources: .init(
+                approvalStore: interactions.approvalStore,
+                approvalScope: interactions.approvalScope(for: session),
+                providerBindings: host.providerBindingService,
+                perfRecorder: session.perfRecorder
+            ),
+            revalidateAdmission: { _ in }
+        )
+        addTeardownBlock { @MainActor in
+            session.runState = .idle
+            session.isDirty = false
+            _ = await host.scope.mcp.deactivateControlContext(
+                session: session, expectedContext: mcpContext,
+                approvalStore: interactions.approvalStore, cleanupRegistration: true
+            )
+        }
+
+        let approval = AgentApprovalRequest(
+            requestID: .acp("detached-permission"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "thread-detached",
+            turnID: "turn-detached",
+            itemID: "item-detached",
+            command: "git status",
+            plainApproveAvailable: true
+        )
+        session.pendingApproval = approval
+        host.scope.mcp.handleObservedMCPStateChange(for: session)
+
+        // Open a separate window on a different workspace (simulating A -> B switch).
+        let windowB = WindowState(
+            domainRuntime: fixture.runtime,
+            visibleAgentProviderResources: .live(),
+            mcpTransport: fixture.mcpService
+        )
+        WindowStatesManager.shared.registerWindowState(windowB)
+        addTeardownBlock { @MainActor in
+            await windowB.tearDown()
+            WindowStatesManager.shared.unregisterWindowState(windowB)
+        }
+        let workspaceB = WorkspaceModel(name: "Other Workspace", repoPaths: [])
+        windowB.workspaceManager.workspaces = [workspaceB, fixture.workspace]
+        windowB.workspaceManager.activeWorkspace = workspaceB
+
+        // 1. Provenance resolves from the detached canonical host despite windowB showing Workspace B.
+        let provenance = await AgentSessionTargetOperationGuard.provenance(
+            for: sessionID, agentModeVM: windowB.agentModeViewModel, workspace: workspaceB
+        )
+        XCTAssertEqual(provenance, DomainAgentSessionTargetProvenance.known(targetSessionID: sessionID, parentSessionID: parentID))
+
+        // 2. agent_run poll and respond resolve directly against the detached canonical host.
+        let runService = AgentRunMCPToolService(
+            toolName: MCPWindowToolName.agentRun,
+            captureRequestMetadata: { .init(connectionID: UUID(), clientName: "detached-test", windowID: windowB.windowID) },
+            requireTargetWindow: { windowB },
+            resolveRequestedTabID: { _ in nil },
+            resolveSpawnParentSourceTabID: { _ in nil },
+            resolveSpawnParentSessionID: { _, _ in nil },
+            withHeartbeat: { _, _, _, _, op in try await op() },
+            startRun: { _, _, _, _, _, _, _, _, _, _, _, _, _ in
+                throw MCPError.internalError("startRun unused")
+            }
+        )
+        let pollArgs: [String: MCP.Value] = ["session_id": .string(sessionID.uuidString)]
+        let pollValue = try await runService.executeWait(args: pollArgs, forcePoll: true)
+        XCTAssertEqual(pollValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.waitingForInput.rawValue)
+        XCTAssertEqual(pollValue.objectValue?["session_id"]?.stringValue, sessionID.uuidString)
+
+        let respondArgs: [String: MCP.Value] = [
+            "session_id": .string(sessionID.uuidString),
+            "interaction_id": .string(approval.id.uuidString),
+            "response": .string("accept")
+        ]
+        let respondValue = try await runService.executeRespond(args: respondArgs)
+        XCTAssertNil(session.pendingApproval)
+        XCTAssertNotEqual(respondValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.expired.rawValue)
+
+        // 3. agent_manage get_log, extract_handoff, and stop_session resolve the live detached host.
+        let manageService = AgentManageMCPToolService(
+            toolName: MCPWindowToolName.agentManage,
+            captureRequestMetadata: { .init(connectionID: UUID(), clientName: "detached-test", windowID: windowB.windowID) },
+            requireTargetWindow: { windowB },
+            resolveSpawnSourceTabID: { _ in nil },
+            resolveSpawnParentSessionID: { _, _ in nil },
+            bindCurrentRequestToTab: { _, _ in }
+        )
+        let sessionRefArgs: [String: MCP.Value] = ["session_id": .string(sessionID.uuidString)]
+        let logValue = try await manageService.executeGetLog(args: sessionRefArgs)
+        XCTAssertTrue(logValue.objectValue?["transcript_xml"]?.stringValue?.contains("detached live reply") == true)
+
+        let handoffValue = try await manageService.executeExtractHandoff(args: sessionRefArgs)
+        XCTAssertEqual(handoffValue.objectValue?["source"]?.stringValue, "live")
+        XCTAssertTrue(handoffValue.objectValue?["handoff_xml"]?.stringValue?.contains("detached live reply") == true)
+
+        session.runState = .running
+        let stopValue = try await manageService.executeStopSession(args: sessionRefArgs)
+        XCTAssertEqual(stopValue.objectValue?["stop_requested"]?.boolValue, true)
+        XCTAssertEqual(stopValue.objectValue?["is_live"]?.boolValue, true)
+
+        // 4. cleanup_sessions on Workspace A MUST NOT unlink the persisted session owned by the detached host.
+        windowB.workspaceManager.activeWorkspace = fixture.workspace
+        let cleanupArgs: [String: MCP.Value] = ["session_ids": .array([.string(sessionID.uuidString)])]
+        let cleanupValue = try await manageService.executeCleanupSessions(args: cleanupArgs)
+        XCTAssertEqual(cleanupValue.objectValue?["deleted_count"]?.intValue, 0)
+        XCTAssertEqual(cleanupValue.objectValue?["skipped_count"]?.intValue, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: savedFile.path))
+    }
+
+    @MainActor
+    func testDetachedCanonicalHostVisibleInCommandCenterCensusAndConversationHost() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: true
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let (session, _, _) = try await bindAgentRun(
+            host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+        )
+        addTeardownBlock { @MainActor in
+            session.runState = .idle
+            session.isDirty = false
+        }
+        session.appendItem(.user("detached cc prompt", sequenceIndex: 0))
+        session.appendItem(.assistant("detached cc live output", sequenceIndex: 1))
+        session.runState = .running
+
+        XCTAssertNil(host.workspaceActivation?.retainedCarrierSessionID)
+        let samples = WindowStatesManager.shared.savedHostStatusSamples()
+        let sample = try XCTUnwrap(samples.first(where: { $0.candidate.sessionID == sessionID }))
+        XCTAssertEqual(sample.candidate.workspaceID, fixture.workspace.id)
+        XCTAssertNotNil(sample.status)
+
+        let row = CommandCenterSessionRow(
+            sessionID: sessionID,
+            workspaceID: fixture.workspace.id,
+            tabID: tab.id,
+            name: "Detached Host Session",
+            provider: nil,
+            attention: .working,
+            detail: nil,
+            provenance: .live(sample.candidate.domainEndpoint, sequence: 1, observedAt: Date())
+        )
+        let loadResult = await CommandCenterConversationHost.load(
+            row, isEnabled: { true }, workspaceStore: fixture.runtime.workspaceStore
+        )
+        guard case let .ready(source) = loadResult else {
+            return XCTFail("Expected detached canonical host to load as live .ready source, got \(loadResult)")
+        }
+        let snapshot: CommandCenterConversationModel.Snapshot = try XCTUnwrap(source.snapshot(50))
+        XCTAssertNil(snapshot.windowID)
+        XCTAssertEqual(snapshot.runState, AgentSessionRunState.running.rawValue)
+        XCTAssertTrue(snapshot.rows.contains(where: { $0.text.contains("detached cc live output") }))
+    }
+
+    @MainActor
+    func testDetachedCanonicalHostSupportsRemoteRespondCancelAndCodexToolLock() async throws {
+        let sessionID = UUID()
+        let fixture = try await makeVisibleHostPreparationFixture(activeSessionID: sessionID)
+        let tab = try XCTUnwrap(fixture.workspace.composeTabs.first)
+        let host = try await WindowStateCompositionFactory.prepareVisibleAgentHost(
+            workspace: fixture.workspace, owner: fixture.owner, activations: fixture.activations,
+            resources: fixture.resources, apiSettings: fixture.apiSettings,
+            settingsStore: fixture.settingsStore, runtime: fixture.runtime
+        ) { host, roots in
+            try await self.installTestVisibleExecution(
+                host, roots: roots, settings: fixture.settingsStore, service: fixture.mcpService,
+                suppressesSessionPersistence: true
+            )
+        }
+        host.scope.retainExecutableHost()
+        addTeardownBlock { @MainActor in await self.retireVisibleHost(host) }
+
+        let (session, _, _) = try await bindAgentRun(
+            host: host, tab: tab, sessionID: sessionID, workspaceID: fixture.workspace.id
+        )
+        addTeardownBlock { @MainActor in
+            session.runState = .idle
+            session.isDirty = false
+        }
+        session.selectedAgent = .codexExec
+        session.runState = .waitingForApproval
+        let approval = AgentApprovalRequest(
+            requestID: .acp("remote-detached-permission"),
+            method: "session/request_permission",
+            kind: .commandExecution,
+            threadID: "thread-remote",
+            turnID: "turn-remote",
+            itemID: "item-remote",
+            command: "ls",
+            plainApproveAvailable: true
+        )
+        session.pendingApproval = approval
+
+        XCTAssertTrue(WindowRemoteAgentControlService.hasActiveRetainedCodexRun())
+
+        let remoteService = WindowRemoteAgentControlService(windowStatesManager: WindowStatesManager.shared)
+        let respondReply = try await remoteService.execute(
+            RemoteCommandRequest(
+                operation: .respond,
+                workspaceID: fixture.workspace.id.uuidString,
+                sessionID: sessionID,
+                interactionID: approval.id,
+                decision: "accept"
+            ),
+            authorizeDispatch: {}
+        )
+        XCTAssertTrue(respondReply.accepted)
+        XCTAssertNil(session.pendingApproval)
+
+        session.runState = .running
+        let cancelReply = try await remoteService.execute(
+            RemoteCommandRequest(
+                operation: .cancel,
+                workspaceID: fixture.workspace.id.uuidString,
+                sessionID: sessionID
+            ),
+            authorizeDispatch: {}
+        )
+        XCTAssertTrue(cancelReply.accepted)
+        XCTAssertFalse(session.runState.isActive)
+        XCTAssertFalse(WindowRemoteAgentControlService.hasActiveRetainedCodexRun())
     }
 
     private func makeIsolatedDefaults() throws -> (defaults: UserDefaults, suiteName: String) {

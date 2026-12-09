@@ -154,8 +154,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
-    // Optional UI attachment only. Execution services are retained independently below.
-    private(set) weak var presentationOwner: AgentModeViewModel?
     private(set) var draftRecovery: AgentModeRunService.QueuedWorkRecoveryHooks?
     private(set) var mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler = { false }
     private(set) var modelRouterSettingsStore: GlobalSettingsStore = .shared
@@ -340,10 +338,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             guard !key.isEmpty else { return }
             result[key] = entry.value
         }
-    }
-
-    func attachPresentation(_ viewModel: AgentModeViewModel?) {
-        presentationOwner = viewModel
     }
 
     func installExecutionServices(
@@ -743,11 +737,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
         if let updateBindings {
             updateBindings(session.selectedModelRaw, session.selectedReasoningEffortRaw)
-        } else if session.tabID == presentationOwner?.currentTabID {
-            presentationOwner?.applyCodexSelectionToBindings(
-                modelRaw: session.selectedModelRaw,
-                reasoningEffortRaw: session.selectedReasoningEffortRaw
-            )
+        } else {
+            presentationRuntime.codexSelectionChanged(session)
         }
     }
 
