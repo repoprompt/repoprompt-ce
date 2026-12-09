@@ -47,15 +47,24 @@ extension WorkspaceFileContextStore {
         case .sessionBound:
             nextSessionCatalogGenerationAccessSequence &+= 1
             let accessSequence = nextSessionCatalogGenerationAccessSequence
-            if var state = sessionCatalogGenerationStatesByScope[scope],
+            let previousState = sessionCatalogGenerationStatesByScope[scope]
+            if var state = previousState,
                state.validationToken == validationToken
             {
                 state.lastAccessSequence = accessSequence
                 sessionCatalogGenerationStatesByScope[scope] = state
                 return state.generation
             }
-            nextSessionCatalogGeneration &+= 1
-            let generation = nextSessionCatalogGeneration
+            let generation: UInt64
+            if previousState == nil, let cached = searchCatalogSnapshotsByScope[scope],
+               cached.validationToken == validationToken
+            {
+                // The independent snapshot cache can outlive the generation's LRU entry.
+                generation = cached.snapshot.generation
+            } else {
+                nextSessionCatalogGeneration &+= 1
+                generation = nextSessionCatalogGeneration
+            }
             sessionCatalogGenerationStatesByScope[scope] = SessionCatalogGenerationState(
                 validationToken: validationToken,
                 generation: generation,

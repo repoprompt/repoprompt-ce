@@ -323,6 +323,12 @@ package final class WorkspaceSearchCatalogGenerationLease: @unchecked Sendable {
     package init(retaining retainedObjects: [AnyObject]) {
         self.retainedObjects = retainedObjects
     }
+
+    #if DEBUG
+        fileprivate var retainedIdentitiesForTesting: [ObjectIdentifier] {
+            retainedObjects.map(ObjectIdentifier.init)
+        }
+    #endif
 }
 
 package enum WorkspaceSearchCatalogAccessRequirement: Equatable {
@@ -372,6 +378,12 @@ package struct WorkspaceSearchCatalogSnapshot: Equatable {
         self.diagnostics = diagnostics
         self.generationLease = generationLease
     }
+
+    #if DEBUG
+        var leasedShardIdentitiesForTesting: [ObjectIdentifier] {
+            generationLease?.retainedIdentitiesForTesting ?? []
+        }
+    #endif
 
     func recordsOnlyProjection() -> WorkspaceSearchCatalogSnapshot {
         guard !rootPathIndexes.isEmpty else { return self }

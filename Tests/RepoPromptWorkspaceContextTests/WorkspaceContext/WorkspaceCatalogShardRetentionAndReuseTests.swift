@@ -65,15 +65,16 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         let byteIdenticalGen = emptyGen + 1
         await store.debugSetAppliedIndexGeneration(byteIdenticalGen, rootID: root.id)
         await store.advanceRootCatalogTopologyGenerationForTesting(rootID: root.id)
-        await store.applyAppliedIndexEventToRootCatalogShardForTesting(
-            WorkspaceAppliedIndexBatchEvent(
-                rootID: root.id,
-                rootPath: root.standardizedFullPath,
-                generation: byteIdenticalGen,
-                rootLifetimeID: lifetimeID,
-                upsertedFiles: [existingFile]
-            )
+        let byteIdenticalEvent = WorkspaceAppliedIndexBatchEvent(
+            rootID: root.id,
+            rootPath: root.standardizedFullPath,
+            generation: byteIdenticalGen,
+            rootLifetimeID: lifetimeID,
+            upsertedFiles: [existingFile]
         )
+        let fileBufferMaterializations = await store.debugPatchFileBufferMaterializations(event: byteIdenticalEvent)
+        XCTAssertEqual(fileBufferMaterializations, 0, "A byte-identical batch needs no temporary full-root file buffer")
+        await store.applyAppliedIndexEventToRootCatalogShardForTesting(byteIdenticalEvent)
         let afterByteIdenticalRaw = await store.debugShardBufferAddresses(rootID: root.id)
         let afterByteIdentical = try XCTUnwrap(afterByteIdenticalRaw)
         XCTAssertNotEqual(afterByteIdentical.shardIdentity, afterEmpty.shardIdentity)
@@ -138,6 +139,11 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         withExtendedLifetime(pinnedSnapshots) {
             XCTAssertTrue(snapshotUnderCap.files.contains { $0.rootID == rootA.id && $0.name == "OverCap.swift" })
             XCTAssertTrue(snapshotUnderCap.files.contains { $0.rootID == rootB.id && $0.name == "B.swift" })
+            XCTAssertEqual(
+                snapshotUnderCap.leasedShardIdentitiesForTesting,
+                [healthyRootBShardBefore.shardIdentity],
+                "Uncached fallback snapshots must lease only published shards"
+            )
         }
 
         let healthyRootBShardAfterRaw = await store.debugShardBufferAddresses(rootID: rootB.id)
@@ -208,7 +214,16 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
                     await store.debugEnsureCodemapGraphIndexCatalogShard(authority: authority)
                 }
             }
-            await gate.waitUntilFirstEnteredAndRelease()
+            let deadline = ContinuousClock.now + .seconds(5)
+            var waiterCount = await store.debugCodemapGraphIndexCatalogWaiterCount()
+            while waiterCount < 4, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+                waiterCount = await store.debugCodemapGraphIndexCatalogWaiterCount()
+            }
+            XCTAssertEqual(waiterCount, 4)
+            let snapshots = await store.codemapGraphIndexCatalogBuildSnapshotCountForTesting
+            XCTAssertEqual(snapshots, 1, "Joining a build must reuse the leader's full-root snapshot")
+            await gate.release()
             var outcomes: [Bool] = []
             for await outcome in group {
                 outcomes.append(outcome)
@@ -242,6 +257,8 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
             XCTAssertFalse(cappedOutcome)
         }
         let cappedBuildCount = await cappedGate.invocationCount()
+        let totalSnapshots = await store.codemapGraphIndexCatalogBuildSnapshotCountForTesting
+        XCTAssertEqual(totalSnapshots, 1, "Pre-admission must reject before allocating full-root records")
         XCTAssertEqual(
             cappedBuildCount,
             0,
@@ -260,6 +277,13 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
         let weakRefsBeforeUnload = await store.debugHasWeakShardEntry(rootID: root.id)
         XCTAssertTrue(weakRefsBeforeUnload)
 
+        let cachedScope = WorkspaceLookupRootScope.sessionBoundWorkspace(
+            canonicalRootPaths: [root.standardizedFullPath],
+            physicalRootPaths: [root.standardizedFullPath]
+        )
+        let cachedSnapshot = await store.searchCatalogSnapshot(rootScope: cachedScope, requirement: .recordsOnly)
+        XCTAssertEqual(cachedSnapshot.files.map(\.name), ["A.swift"])
+
         for index in 0 ..< (WorkspaceFileContextStore.maxCachedSessionCatalogGenerationStates + 10) {
             let scope = WorkspaceLookupRootScope.sessionBoundWorkspace(
                 canonicalRootPaths: ["/logical/session-\(index)"],
@@ -273,6 +297,13 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
             WorkspaceFileContextStore.maxCachedSessionCatalogGenerationStates,
             "sessionCatalogGenerationStatesByScope must stay bounded under churn"
         )
+
+        let evictedGeneration = await store.sessionCatalogGenerationForTesting(scope: cachedScope)
+        XCTAssertNil(evictedGeneration, "The generation entry must be eligible for LRU eviction")
+        let restoredGeneration = await store.catalogGeneration(rootScope: cachedScope)
+        let rereadSnapshot = await store.searchCatalogSnapshot(rootScope: cachedScope, requirement: .recordsOnly)
+        XCTAssertEqual(restoredGeneration, cachedSnapshot.generation)
+        XCTAssertEqual(rereadSnapshot.generation, restoredGeneration)
 
         await store.unloadRoot(id: root.id)
         let weakRefsAfterUnload = await store.debugHasWeakShardEntry(rootID: root.id)
@@ -361,16 +392,11 @@ final class WorkspaceCatalogShardRetentionAndReuseTests: XCTestCase {
 
 private actor BuildGate {
     private var count = 0
-    private var enteredContinuation: CheckedContinuation<Void, Never>?
     private var releaseContinuations: [CheckedContinuation<Void, Never>] = []
     private var released = false
 
     func recordAndWait() async {
         count += 1
-        if let entered = enteredContinuation {
-            enteredContinuation = nil
-            entered.resume()
-        }
         guard !released else { return }
         await withCheckedContinuation { continuation in
             releaseContinuations.append(continuation)
@@ -381,13 +407,7 @@ private actor BuildGate {
         count += 1
     }
 
-    func waitUntilFirstEnteredAndRelease() async {
-        let deadline = Date().addingTimeInterval(2.0)
-        while count == 0, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        // Yield briefly so sibling tasks join the in-flight build before release.
-        try? await Task.sleep(for: .milliseconds(25))
+    func release() {
         released = true
         let waiters = releaseContinuations
         releaseContinuations.removeAll()
@@ -441,6 +461,11 @@ private extension WorkspaceFileContextStore {
         rootStatesByID[rootID]?.lifetimeID
     }
 
+    func debugPatchFileBufferMaterializations(event: WorkspaceAppliedIndexBatchEvent) -> Int? {
+        guard let shard = publishedRootCatalogShardsByRootID[event.rootID] else { return nil }
+        return buildRootCatalogShardPatch(event: event, previousShard: shard)?.work.fileBufferMaterializations
+    }
+
     func debugFirstFileRecord(rootID: UUID) -> WorkspaceFileRecord? {
         publishedRootCatalogShardsByRootID[rootID]?.files.first
     }
@@ -460,6 +485,10 @@ private extension WorkspaceFileContextStore {
 
     func debugEnsureCodemapGraphIndexCatalogShard(authority: CodemapRootAuthority) async -> Bool {
         await ensureCodemapGraphIndexCatalogShard(authority: authority)
+    }
+
+    func debugCodemapGraphIndexCatalogWaiterCount() -> Int {
+        inFlightCodemapGraphIndexCatalogShardBuilds.values.reduce(0) { $0 + $1.waiterIDs.count }
     }
 
     func debugHasWeakShardEntry(rootID: UUID) -> Bool {

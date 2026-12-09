@@ -1075,15 +1075,9 @@ extension WorkspaceFileContextStore {
             if codemapGraphIndexCatalogShardAndToken(authority: authority) != nil {
                 return true
             }
-            guard let snapshot = codemapGraphIndexCatalogShardBuildSnapshot(authority: authority) else {
+            guard let flightKey = codemapGraphIndexCatalogShardFlightKey(authority: authority) else {
                 return false
             }
-            let flightKey = CodemapGraphIndexCatalogShardFlightKey(
-                rootEpoch: snapshot.authority.rootEpoch,
-                key: snapshot.key,
-                appliedIndexGeneration: snapshot.appliedIndexGeneration,
-                graphIndexInvalidationGeneration: snapshot.graphIndexInvalidationGeneration
-            )
             let waiterID = UUID()
             let buildTask: Task<RootCatalogShard?, Never>
             if var existing = inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] {
@@ -1091,13 +1085,25 @@ extension WorkspaceFileContextStore {
                 inFlightCodemapGraphIndexCatalogShardBuilds[flightKey] = existing
                 buildTask = existing.task
             } else {
+                guard let state = rootStatesByID[flightKey.rootEpoch.rootID] else { return false }
                 #if DEBUG
                     let buildHandler = codemapGraphIndexCatalogBuildHandler
+                    codemapGraphIndexCatalogBuildSnapshotCountForTesting += 1
                 #endif
+                // Only the flight leader needs to retain full-root records across the build.
+                let snapshot = CodemapGraphIndexCatalogShardBuildSnapshot(
+                    key: flightKey.key,
+                    root: state.root,
+                    appliedIndexGeneration: flightKey.appliedIndexGeneration,
+                    files: state.fileIDsByRelativePath.values.compactMap { filesByID[$0] },
+                    folders: state.folderIDsByRelativePath.values.compactMap { foldersByID[$0] },
+                    managedOnlyFileIDs: managedOnlyFileIDs,
+                    managedOnlyFolderIDs: managedOnlyFolderIDs
+                )
                 let createdTask = Task.detached(priority: .utility) { [snapshot] in
                     #if DEBUG
                         if let buildHandler {
-                            await buildHandler(snapshot.authority.rootEpoch)
+                            await buildHandler(flightKey.rootEpoch)
                         }
                     #endif
                     guard !Task.isCancelled else { return nil as RootCatalogShard? }
@@ -1127,7 +1133,7 @@ extension WorkspaceFileContextStore {
             }
             releaseCodemapGraphIndexCatalogShardFlightWaiter(flightKey, waiterID: waiterID)
             guard !Task.isCancelled, let shard else { return false }
-            switch publishCodemapGraphIndexCatalogShard(shard, snapshot: snapshot) {
+            switch publishCodemapGraphIndexCatalogShard(shard, authority: authority, flightKey: flightKey) {
             case .ready:
                 return true
             case .retry:
@@ -1153,9 +1159,9 @@ extension WorkspaceFileContextStore {
         }
     }
 
-    func codemapGraphIndexCatalogShardBuildSnapshot(
+    private func codemapGraphIndexCatalogShardFlightKey(
         authority: CodemapRootAuthority
-    ) -> CodemapGraphIndexCatalogShardBuildSnapshot? {
+    ) -> CodemapGraphIndexCatalogShardFlightKey? {
         guard codemapAuthorityIsCurrent(authority),
               !codemapGraphIndexCatalogIsFenced(rootEpoch: authority.rootEpoch),
               let state = rootStatesByID[authority.rootEpoch.rootID],
@@ -1165,17 +1171,12 @@ extension WorkspaceFileContextStore {
               let appliedIndexGeneration = appliedIndexGenerationsByRootID[authority.rootEpoch.rootID],
               canPublishAnotherRootCatalogShard(rootID: authority.rootEpoch.rootID)
         else { return nil }
-        return CodemapGraphIndexCatalogShardBuildSnapshot(
-            authority: authority,
+        return CodemapGraphIndexCatalogShardFlightKey(
+            rootEpoch: authority.rootEpoch,
             key: key,
-            root: state.root,
             appliedIndexGeneration: appliedIndexGeneration,
             graphIndexInvalidationGeneration:
-            codemapGraphIndexInvalidationGenerationsByRootEpoch[authority.rootEpoch] ?? 1,
-            files: state.fileIDsByRelativePath.values.compactMap { filesByID[$0] },
-            folders: state.folderIDsByRelativePath.values.compactMap { foldersByID[$0] },
-            managedOnlyFileIDs: managedOnlyFileIDs,
-            managedOnlyFolderIDs: managedOnlyFolderIDs
+            codemapGraphIndexInvalidationGenerationsByRootEpoch[authority.rootEpoch] ?? 1
         )
     }
 
@@ -1209,33 +1210,34 @@ extension WorkspaceFileContextStore {
         )
     }
 
-    func publishCodemapGraphIndexCatalogShard(
+    private func publishCodemapGraphIndexCatalogShard(
         _ shard: RootCatalogShard,
-        snapshot: CodemapGraphIndexCatalogShardBuildSnapshot
+        authority: CodemapRootAuthority,
+        flightKey: CodemapGraphIndexCatalogShardFlightKey
     ) -> CodemapGraphIndexCatalogShardPublicationDisposition {
-        if codemapGraphIndexCatalogShardAndToken(authority: snapshot.authority) != nil {
+        if codemapGraphIndexCatalogShardAndToken(authority: authority) != nil {
             return .ready
         }
-        guard codemapAuthorityIsCurrent(snapshot.authority),
-              !codemapGraphIndexCatalogIsFenced(rootEpoch: snapshot.authority.rootEpoch),
-              let state = rootStatesByID[snapshot.authority.rootEpoch.rootID],
-              state.lifetimeID == snapshot.authority.rootEpoch.rootLifetimeID,
-              state.root.standardizedFullPath == snapshot.authority.standardizedRootPath,
-              rootCatalogShardKey(for: state.root) == snapshot.key,
-              appliedIndexGenerationsByRootID[snapshot.authority.rootEpoch.rootID]
-              == snapshot.appliedIndexGeneration,
-              (codemapGraphIndexInvalidationGenerationsByRootEpoch[snapshot.authority.rootEpoch] ?? 1)
-              == snapshot.graphIndexInvalidationGeneration
+        let rootEpoch = authority.rootEpoch
+        guard codemapAuthorityIsCurrent(authority),
+              !codemapGraphIndexCatalogIsFenced(rootEpoch: rootEpoch),
+              let state = rootStatesByID[rootEpoch.rootID],
+              state.lifetimeID == rootEpoch.rootLifetimeID,
+              state.root.standardizedFullPath == authority.standardizedRootPath,
+              rootCatalogShardKey(for: state.root) == flightKey.key,
+              appliedIndexGenerationsByRootID[rootEpoch.rootID] == flightKey.appliedIndexGeneration,
+              (codemapGraphIndexInvalidationGenerationsByRootEpoch[rootEpoch] ?? 1)
+              == flightKey.graphIndexInvalidationGeneration
         else {
-            return codemapAuthorityIsCurrent(snapshot.authority) ? .retry : .unavailable
+            return codemapAuthorityIsCurrent(authority) ? .retry : .unavailable
         }
-        guard canPublishAnotherRootCatalogShard(rootID: snapshot.authority.rootEpoch.rootID) else {
+        guard canPublishAnotherRootCatalogShard(rootID: rootEpoch.rootID) else {
             return .unavailable
         }
-        publishedRootCatalogShardsByRootID[snapshot.authority.rootEpoch.rootID] = shard
-        rootCatalogShardDeltaStatesByRootID[snapshot.authority.rootEpoch.rootID] = RootCatalogShardDeltaState(
-            lifetimeID: snapshot.authority.rootEpoch.rootLifetimeID,
-            lastAppliedIndexGeneration: snapshot.appliedIndexGeneration,
+        publishedRootCatalogShardsByRootID[rootEpoch.rootID] = shard
+        rootCatalogShardDeltaStatesByRootID[rootEpoch.rootID] = RootCatalogShardDeltaState(
+            lifetimeID: rootEpoch.rootLifetimeID,
+            lastAppliedIndexGeneration: flightKey.appliedIndexGeneration,
             isDirty: false,
             capability: .recordsOnly
         )

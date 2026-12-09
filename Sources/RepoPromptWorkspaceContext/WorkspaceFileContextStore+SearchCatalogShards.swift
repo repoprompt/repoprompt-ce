@@ -1584,13 +1584,34 @@ extension WorkspaceFileContextStore {
             files = oldFiles
         } else {
             let sortedFileReplacements = fileReplacements.values.sorted(by: filePrecedes)
-            var mergedFiles: [WorkspaceFileRecord] = []
-            mergedFiles.reserveCapacity(oldFiles.count + sortedFileReplacements.count)
+            var mergedFiles: [WorkspaceFileRecord]?
             var fileCursor = 0
             var foundRemovedFileIDs = Set<UUID>()
             var foundRemovedFilePaths = Set<String>()
             var foundModifiedFileIDs = Set<UUID>()
-            for file in oldFiles {
+
+            /// Until a real change, the retained prefix is byte-identical to the old array.
+            func startFileMerge(before index: Int) {
+                guard mergedFiles == nil else { return }
+                mergedFiles = []
+                mergedFiles?.reserveCapacity(oldFiles.count + sortedFileReplacements.count)
+                mergedFiles?.append(contentsOf: oldFiles[..<index])
+                #if DEBUG
+                    work.fileBufferMaterializations += 1
+                #endif
+            }
+
+            func appendFileReplacements(preceding file: WorkspaceFileRecord, at index: Int) {
+                while fileCursor < sortedFileReplacements.count,
+                      filePrecedes(sortedFileReplacements[fileCursor], file)
+                {
+                    startFileMerge(before: index)
+                    mergedFiles?.append(sortedFileReplacements[fileCursor])
+                    fileCursor += 1
+                }
+            }
+
+            for (index, file) in oldFiles.enumerated() {
                 #if DEBUG
                     work.fileVisits += 1
                 #endif
@@ -1601,18 +1622,13 @@ extension WorkspaceFileContextStore {
                 }
                 if let replacement = fileReplacements[file.id], file.isByteIdentical(to: replacement) {
                     touchedFileIDs.remove(file.id)
-                    while fileCursor < sortedFileReplacements.count,
-                          filePrecedes(sortedFileReplacements[fileCursor], file)
-                    {
-                        mergedFiles.append(sortedFileReplacements[fileCursor])
-                        fileCursor += 1
-                    }
+                    appendFileReplacements(preceding: file, at: index)
                     // Keep the original record and consume its byte-identical replacement.
                     guard fileCursor < sortedFileReplacements.count,
                           sortedFileReplacements[fileCursor].id == file.id
                     else { return nil }
                     fileCursor += 1
-                    mergedFiles.append(file)
+                    mergedFiles?.append(file)
                     continue
                 }
                 let replaced = fileReplacements[file.id] != nil
@@ -1624,24 +1640,23 @@ extension WorkspaceFileContextStore {
                         guard filesByID[file.id].map({ $0.rootID != root.id || managedOnlyFileIDs.contains($0.id) }) ?? true
                         else { return nil }
                     }
+                    startFileMerge(before: index)
                     touchedFileIDs.insert(file.id)
                     continue
                 }
                 guard file.parentFolderID.map({ !absentFolderIDs.contains($0) }) ?? true else { return nil }
-                while fileCursor < sortedFileReplacements.count,
-                      filePrecedes(sortedFileReplacements[fileCursor], file)
-                {
-                    mergedFiles.append(sortedFileReplacements[fileCursor])
-                    fileCursor += 1
-                }
-                mergedFiles.append(file)
+                appendFileReplacements(preceding: file, at: index)
+                mergedFiles?.append(file)
             }
             guard foundRemovedFileIDs == removedFileIDs,
                   foundRemovedFilePaths == removedFilePaths,
                   foundModifiedFileIDs == modifiedFileIDs
             else { return nil }
-            mergedFiles.append(contentsOf: sortedFileReplacements[fileCursor...])
-            files = touchedFileIDs.isEmpty ? oldFiles : mergedFiles
+            if fileCursor < sortedFileReplacements.count {
+                startFileMerge(before: oldFiles.count)
+                mergedFiles?.append(contentsOf: sortedFileReplacements[fileCursor...])
+            }
+            files = mergedFiles ?? oldFiles
         }
         var output = RootCatalogShardBuilderOutput(
             files: files,

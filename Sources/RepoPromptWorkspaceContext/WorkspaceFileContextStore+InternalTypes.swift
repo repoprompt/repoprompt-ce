@@ -1442,11 +1442,9 @@ extension WorkspaceFileContextStore {
     }
 
     struct CodemapGraphIndexCatalogShardBuildSnapshot: @unchecked Sendable {
-        let authority: CodemapRootAuthority
         let key: RootCatalogShardKey
         let root: WorkspaceRootRecord
         let appliedIndexGeneration: UInt64
-        let graphIndexInvalidationGeneration: UInt64
         let files: [WorkspaceFileRecord]
         let folders: [WorkspaceFolderRecord]
         let managedOnlyFileIDs: Set<UUID>
@@ -1505,6 +1503,7 @@ extension WorkspaceFileContextStore {
         /// Actual merge work, not elapsed time. Flat immutable arrays require linear visits;
         /// only replacement records may be sorted. Kept local to each build (no global counters).
         struct RootCatalogPatchWork {
+            var fileBufferMaterializations = 0
             var fileVisits = 0
             var folderVisits = 0
             var fileComparisons = 0

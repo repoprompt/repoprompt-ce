@@ -314,6 +314,7 @@ package actor WorkspaceFileContextStore {
         var nextCodemapGraphIndexBuildStoreEventOrdinal: UInt64 = 0
         var codemapGraphIndexBuildStartHandler: (@Sendable (WorkspaceCodemapRootEpoch) async -> Void)?
         var codemapGraphIndexCatalogBuildHandler: (@Sendable (WorkspaceCodemapRootEpoch) async -> Void)?
+        var codemapGraphIndexCatalogBuildSnapshotCountForTesting = 0
         var codeStructureSelectedMetadataResolutionRequestCountForTesting = 0
         var codemapPresentationCandidateRequestCountForTesting = 0
         var codemapArtifactDemandRequestCountForTesting = 0
