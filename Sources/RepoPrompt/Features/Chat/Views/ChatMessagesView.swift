@@ -165,10 +165,10 @@ struct ChatMessagesView: View {
                     scrollToBottom(proxy, true, false)
                 }
             }
-            .onReceive(viewModel.transcriptChanges) { changedSessionID in
-                if changedSessionID == renderedSessionID {
-                    transcriptRevision &+= 1
-                }
+            .onReceive(viewModel.transcriptChanges(for: renderedSessionID)) { changedSessionID in
+                // The displayed session can change before SwiftUI replaces the old subscription.
+                guard changedSessionID == renderedSessionID else { return }
+                transcriptRevision &+= 1
             }
             .task(id: sessionIDOverride) {
                 guard let sessionIDOverride else {

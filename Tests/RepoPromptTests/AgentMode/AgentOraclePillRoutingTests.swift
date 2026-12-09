@@ -2172,60 +2172,75 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         window.layoutIfNeeded()
         defer { window.orderOut(nil) }
 
-        func awaitQuiescentLayout() async throws -> Int {
-            let deadline = ProcessInfo.processInfo.systemUptime + 2.0
-            var stable = hostingView.layoutCallCount
-            while ProcessInfo.processInfo.systemUptime < deadline {
-                try await Task.sleep(for: .milliseconds(30))
+        func awaitQuiescentLayout(after phase: String) async throws -> Int {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            var quietSince = clock.now
+            var previous = hostingView.layoutCallCount
+            repeat {
+                try await Task.sleep(for: .milliseconds(25))
                 window.layoutIfNeeded()
+                let now = clock.now
                 let current = hostingView.layoutCallCount
-                if current == stable {
+                if current != previous {
+                    quietSince = now
+                    previous = current
+                } else if quietSince.duration(to: now) >= .milliseconds(100) {
                     return current
                 }
-                stable = current
-            }
-            return hostingView.layoutCallCount
+            } while clock.now < deadline
+            XCTFail("Oracle transcript layout did not stay quiet after \(phase)")
+            return previous
         }
 
-        _ = try await awaitQuiescentLayout()
+        _ = try await awaitQuiescentLayout(after: "mount")
 
         // Drive manual scrolling across the settled answer and verify layout converges cleanly.
-        if let scrollView = firstScrollView(in: hostingView) {
-            let maxY = max(0, (scrollView.documentView?.bounds.height ?? 0) - scrollView.contentView.bounds.height)
-            for fraction in [0.0, 0.35, 0.7, 1.0, 0.5, 0.0] {
-                scrollView.contentView.scroll(to: NSPoint(x: 0, y: maxY * fraction))
-                scrollView.reflectScrolledClipView(scrollView.contentView)
-                try await Task.sleep(for: .milliseconds(15))
+        let scrollView = try XCTUnwrap(firstScrollView(in: hostingView))
+        let documentView = try XCTUnwrap(scrollView.documentView)
+        let clipView = scrollView.contentView
+        let maxY = documentView.bounds.height - clipView.bounds.height
+        XCTAssertGreaterThan(maxY, 1, "The retained transcript must be tall enough to scroll")
+        let initialY = clipView.bounds.minY
+        var didScroll = false
+        for fraction in [0.0, 0.35, 0.7, 1.0, 0.5, 0.0] {
+            clipView.scroll(to: NSPoint(x: 0, y: maxY * fraction))
+            scrollView.reflectScrolledClipView(clipView)
+            try await Task.sleep(for: .milliseconds(15))
+            if abs(clipView.bounds.minY - initialY) > 1 {
+                didScroll = true
             }
         }
-        let postScrollLayoutCount = try await awaitQuiescentLayout()
+        XCTAssertTrue(didScroll, "The fixture must move the transcript viewport")
+        let postScrollLayoutCount = try await awaitQuiescentLayout(after: "manual scrolling")
+        let layoutPassBudget = 40
         XCTAssertLessThan(
             postScrollLayoutCount,
-            40,
+            layoutPassBudget,
             "Scrolling a settled Oracle answer must keep hosting-view layout passes bounded"
         )
-        try await Task.sleep(for: .milliseconds(80))
-        window.layoutIfNeeded()
-        XCTAssertEqual(
-            hostingView.layoutCallCount,
-            postScrollLayoutCount,
-            "Settled Oracle transcript must not keep spinning layout passes after scrolling stops"
-        )
 
-        // Stream 20 deltas into Lane 0 (currentSessionID) while viewing Lane 1.
-        let beforeSiblingStreamingLayoutCount = hostingView.layoutCallCount
+        // Check the view's streaming inputs directly. AppKit can also perform deferred
+        // layout from scrolling, independently of whether Lane 1 receives an update.
+        var sourcePublications = 0
+        var siblingPublications = 0
+        var wholeModelPublications = 0
+        let observers = [
+            vm.transcriptChanges(for: lane0.id).sink { _ in sourcePublications += 1 },
+            vm.transcriptChanges(for: lane1.id).sink { _ in siblingPublications += 1 },
+            vm.objectWillChange.sink { _ in wholeModelPublications += 1 }
+        ]
         for step in 1 ... 20 {
             vm.updateMessage(withId: lane0MessageID) { msg in
                 msg.updateContent("Lane 0 delta \(step)")
             }
         }
-        try await Task.sleep(for: .milliseconds(50))
-        window.layoutIfNeeded()
-        XCTAssertEqual(
-            hostingView.layoutCallCount,
-            beforeSiblingStreamingLayoutCount,
-            "Active streaming on Lane 0 must not trigger layout invalidations on a popover viewing Lane 1"
-        )
+        observers.forEach { $0.cancel() }
+        XCTAssertEqual(sourcePublications, 20)
+        XCTAssertEqual(siblingPublications, 0)
+        XCTAssertEqual(wholeModelPublications, 0)
+        let postStreamLayoutCount = try await awaitQuiescentLayout(after: "sibling streaming")
+        XCTAssertLessThan(postStreamLayoutCount, layoutPassBudget, "Sibling streaming must keep layout passes bounded")
         XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, longMarkdown)
     }
 
