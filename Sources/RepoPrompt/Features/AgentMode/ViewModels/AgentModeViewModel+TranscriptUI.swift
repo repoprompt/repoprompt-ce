@@ -69,8 +69,16 @@ extension AgentModeViewModel {
                 anchorVisits: result.anchorVisits, archiveBlockVisits: archive.blockVisits, archiveRowVisits: archive.rowVisits
             )
         }
+        let previousRenderEntries = session.quietTranscriptDisplayCache?.renderEntries
+            ?? (ui.transcript.snapshot.presentation.tabID == session.tabID ? ui.transcript.snapshot.renderEntries : nil)
         session.quietTranscriptDisplayCache = .init(
-            key: key, result: result, renderEntries: .init(blocks: result.presentation.visibleBlocks)
+            key: key,
+            result: result,
+            renderEntries: .init(
+                blocks: result.presentation.visibleBlocks,
+                recentAssistantItemIDs: result.presentation.metadata.recentAssistantItemIDs,
+                reusing: previousRenderEntries
+            )
         )
         #if DEBUG
             perfRecorder.increment("quiet.display.cache.build", tabID: session.tabID)

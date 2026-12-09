@@ -25,6 +25,8 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     var useMonospaced: Bool = false
     var bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled
     var suppressBareLinksTouchingEndBoundary = false
+    var preservesTrailingParagraphBreak = false
+    var darkCodeHighlighting: Bool?
 
     private static let maxTextTableRowsForInlineLayout = 300
     private static let maxTextTableCharactersForInlineLayout = 50000
@@ -32,8 +34,21 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     // Internal state for list depth
     private var currentListDepth: Int = 0
     private var currentListTracker: OrderedListMarkerGenerator? // For ordered lists
+    private var cachedBaseFont: NSFont?
+    private var cachedBaseColor: NSColor?
+    private var cachedDefaultAttributes: [NSAttributedString.Key: Any]?
 
     mutating func attributedString(from markup: Markdown.Markup) -> NSAttributedString {
+        let resolvedBaseFont = useMonospaced ?
+            NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
+            NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
+        let baseColor = NSColor(forceTextColor ?? Color.primary)
+        cachedBaseFont = resolvedBaseFont
+        cachedBaseColor = baseColor
+        cachedDefaultAttributes = [
+            .font: resolvedBaseFont,
+            .foregroundColor: baseColor
+        ]
         let result = visit(markup).mutableCopy() as! NSMutableAttributedString
         if suppressBareLinksTouchingEndBoundary {
             removeBareLinksTouchingEndBoundary(from: result)
@@ -82,14 +97,26 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         paragraphStyle: NSParagraphStyle? = nil,
         additional: [NSAttributedString.Key: Any] = [:]
     ) -> [NSAttributedString.Key: Any] {
+        if font == nil, paragraphStyle == nil, additional.isEmpty, let cachedDefaultAttributes {
+            return cachedDefaultAttributes
+        }
         var attrs: [NSAttributedString.Key: Any] = additional
-        let baseFont = useMonospaced ?
-            NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
-            NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
-        attrs[.font] = font ?? baseFont
+        if let font {
+            attrs[.font] = font
+        } else if let cachedBaseFont {
+            attrs[.font] = cachedBaseFont
+        } else {
+            attrs[.font] = useMonospaced ?
+                NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular) :
+                NSFont.systemFont(ofSize: fontSize, weight: .regular).rounded()
+        }
 
-        let resolvedForceTextColor = forceTextColor ?? Color.primary
-        attrs[.foregroundColor] = NSColor(resolvedForceTextColor)
+        if let cachedBaseColor {
+            attrs[.foregroundColor] = cachedBaseColor
+        } else {
+            let resolvedForceTextColor = forceTextColor ?? Color.primary
+            attrs[.foregroundColor] = NSColor(resolvedForceTextColor)
+        }
 
         if let paragraphStyle {
             attrs[.paragraphStyle] = paragraphStyle
@@ -110,13 +137,15 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         for child in paragraph.children {
             result.append(visit(child))
         }
-        if paragraph.hasSuccessorConsideringBlockElements {
+        if paragraph.hasSuccessorConsideringBlockElements ||
+            (preservesTrailingParagraphBreak && paragraph.parent is Markdown.Document)
+        {
             // Inside list items use a single LF, elsewhere keep two.
             let isInListItem = paragraph.parent is Markdown.ListItem
             let lf = isInListItem ? "\n" : "\n\n"
             result.append(NSAttributedString(
                 string: lf,
-                attributes: attributes(font: NSFont.systemFont(ofSize: fontSize).rounded())
+                attributes: attributes()
             ))
         }
         return result
@@ -205,7 +234,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         )
 
         // Apply enhanced syntax highlighting
-        CodeHighlighter.applyHighlighting(to: body, code: code)
+        CodeHighlighter.applyHighlighting(to: body, code: code, darkAppearance: darkCodeHighlighting)
 
         // ⓹  Padding strategy:
         //   • Background expansion in CodeBlockTextView provides the visual inset.

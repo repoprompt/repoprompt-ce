@@ -261,10 +261,18 @@ extension AgentTranscriptIO {
 
     static func collapsedSummary(_ inputs: SummaryInputs) -> AgentTranscriptGroupedHistorySummary? {
         guard inputs.middleCount > 0 else { return nil }
-        return AgentTranscriptGroupedHistorySummary(
+        let summary = AgentTranscriptGroupedHistorySummary(
             hiddenToolCardCount: inputs.executions.count, hiddenAssistantCount: inputs.assistantCount,
             hiddenProgressCount: inputs.progressCount, hiddenNoteCount: inputs.noteCount,
             toolSummary: collapsedToolSummary(from: inputs)
+        )
+        return AgentTranscriptGroupedHistorySummary(
+            hiddenToolCardCount: summary.hiddenToolCardCount,
+            hiddenAssistantCount: summary.hiddenAssistantCount,
+            hiddenProgressCount: summary.hiddenProgressCount,
+            hiddenNoteCount: summary.hiddenNoteCount,
+            toolSummary: summary.toolSummary,
+            collapsedDisplay: AgentTranscriptSummaryTextFormatter.collapsedDisplay(summary: summary)
         )
     }
 

@@ -80,6 +80,7 @@ package struct TextKitView: NSViewRepresentable {
         var wasEmpty: Bool = true
         var pendingLayoutTask: Task<Void, Never>?
         var layoutGeneration: UInt64 = 0
+        let backingLayerGuard = SynchronousBackingLayerGuard()
 
         fileprivate enum LayoutStabilizationReason {
             case emptyTransition
@@ -199,6 +200,7 @@ package struct TextKitView: NSViewRepresentable {
         guard let textView = scrollView.documentView as? NSTextView else {
             return scrollView
         }
+        context.coordinator.backingLayerGuard.attach(toView: textView)
         setupTextView(textView, coordinator: context.coordinator)
 
         // Scroll-view configuration
@@ -394,6 +396,7 @@ package struct TextKitView: NSViewRepresentable {
         coordinator.wasEmpty = true
         coordinator.pendingLayoutTask?.cancel()
         coordinator.pendingLayoutTask = nil
+        coordinator.backingLayerGuard.clear()
         // NEW: mark inactive
         coordinator.isActive = false
     }

@@ -503,9 +503,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return option.supportedReasoningEfforts
     }
 
-    func defaultReasoningEffort(forModelRaw rawModel: String, agentKind: AgentProviderKind) -> CodexReasoningEffort? {
+    func defaultReasoningEffort(
+        forModelRaw rawModel: String,
+        agentKind: AgentProviderKind,
+        precomputedOptions: [AgentModelOption]? = nil
+    ) -> CodexReasoningEffort? {
         guard agentKind == .codexExec else { return nil }
-        let options = modelOptions(for: .codexExec)
+        let options = precomputedOptions ?? modelOptions(for: .codexExec)
         let option = reasoningModelOption(for: rawModel, options: options)
         guard let option else {
             return nil
@@ -707,10 +711,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     func selectionPolicy(forModelRaw modelRaw: String, includeGlobalFallback: Bool) -> AgentCodexSelectionPolicy {
-        let options = reasoningEffortOptions(forModelRaw: modelRaw, agentKind: .codexExec)
+        let precomputed = modelOptions(for: .codexExec)
+        let options = reasoningEffortOptions(forModelRaw: modelRaw, agentKind: .codexExec, precomputedOptions: precomputed)
         return .init(
             options: options,
-            defaultEffort: defaultReasoningEffort(forModelRaw: modelRaw, agentKind: .codexExec),
+            defaultEffort: defaultReasoningEffort(forModelRaw: modelRaw, agentKind: .codexExec, precomputedOptions: precomputed),
             lastUsed: lastUsedReasoningEffort(
                 forModelRaw: modelRaw, validOptions: options, includeGlobalFallback: includeGlobalFallback
             )

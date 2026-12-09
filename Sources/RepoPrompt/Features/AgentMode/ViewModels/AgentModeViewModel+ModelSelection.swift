@@ -516,7 +516,8 @@ extension AgentModeViewModel {
                     return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
                         && activation.owns(scope: host.scope, route: host.route)
                 },
-                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false }
+                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false },
+                isActivelyPresenting: { [weak self] session in self?.currentTabID == session.tabID }
             )
             let identity = ObjectIdentifier(session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {

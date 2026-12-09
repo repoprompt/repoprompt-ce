@@ -30,66 +30,24 @@ extension AgentModeChatDetailView {
                 }
             #endif
 
-            VStack(spacing: 10) {
-                #if DEBUG
-                    if shouldShowStressForceDetachButton {
-                        Button(action: {
-                            handleStressForceDetach(proxy: proxy)
-                        }) {
-                            Image(systemName: "arrow.up.left.circle.fill")
-                                .resizable()
-                                .frame(width: 30, height: 30)
-                                .foregroundColor(.accentColor)
-                                .transition(.scale)
-                        }
-                        .buttonStyle(SmallRoundButtonStyle())
-                        .hoverTooltip("Force detach for stress validation")
-                        .accessibilityIdentifier("agentStress.forceDetach")
-                    }
-                #endif
-
-                // Commented out: "fix scrollview" button (disabled in agent mode chat)
-                // Button(action: {
-                // 	handleScrollViewResetButtonTap(proxy: proxy)
-                // }) {
-                // 	Image(systemName: "hammer.circle.fill")
-                // 		.resizable()
-                // 		.frame(width: 24, height: 24)
-                // 		.foregroundColor(.accentColor)
-                // }
-                // .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
-                // .hoverTooltip("Reset scroll view to fix stuck scrolling", .top)
-                // .accessibilityIdentifier("agentTranscript.resetScrollView")
-
-                if shouldShowScrollToBottomButton {
-                    Button(action: {
-                        handleBottomButtonTap(proxy: proxy)
-                    }) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .resizable()
-                            .frame(width: 24, height: 24)
-                            .foregroundColor(.accentColor)
-                            .transition(.scale)
-                    }
-                    .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
-                    .hoverTooltip("Scroll to bottom")
-                    .accessibilityIdentifier("agentTranscript.scrollToBottom")
+            AgentTranscriptScrollOverlayButtons(
+                store: scrollEngine.scrollOverlayButtonStore,
+                composerBottomInset: composerBottomInset,
+                onForceDetach: {
+                    #if DEBUG
+                        handleStressForceDetach(proxy: proxy)
+                    #endif
+                },
+                onScrollToBottom: {
+                    handleBottomButtonTap(proxy: proxy)
                 }
-            }
-            .padding(.trailing, 28)
-            .padding(.bottom, 32 + composerBottomInset)
+            )
         }
-        .animation(.easeInOut, value: shouldShowScrollToBottomButton)
     }
 
     private func transcriptBottomRevealContent(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
-        versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
-            .onPreferenceChange(TranscriptBottomRevealFrameKey.self) { witness in
-                if let witness { applyBottomReveal(.row(witness, viewport: geometry.size)) }
-            }
-            .onPreferenceChange(BottomRevealTailStartKey.self) { witness in
-                if let witness { applyBottomReveal(.tail(witness)) }
-            }
+        let _ = (scrollEngine.viewportSize = geometry.size)
+        return versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
             .onChange(of: bottomRevealScope) { _, scope in
                 if let pendingBottomReveal, pendingBottomReveal.scope != scope {
                     cancelBottomRevealIfNeeded()
@@ -111,6 +69,34 @@ extension AgentModeChatDetailView {
             }
     }
 
+    private struct TranscriptPresentationChangeKey: Equatable {
+        let tabID: UUID?
+        let revision: Int
+        let displayMaskRevision: UInt64
+        let isCompressedHistoryRevealed: Bool
+        let isTranscriptWindowExpanded: Bool
+        let visibleBlockCount: Int
+        let visibleRowCount: Int
+        let lastRowID: UUID?
+        let lastRowTextUTF8Count: Int
+    }
+
+    private var transcriptPresentationChangeKey: TranscriptPresentationChangeKey {
+        let presentation = transcriptPresentation
+        let lastRow = presentation.visibleRows.last
+        return TranscriptPresentationChangeKey(
+            tabID: presentation.tabID,
+            revision: presentation.revision,
+            displayMaskRevision: transcriptSnapshot.displayMaskRevision,
+            isCompressedHistoryRevealed: presentation.isCompressedHistoryRevealed,
+            isTranscriptWindowExpanded: presentation.isTranscriptWindowExpanded,
+            visibleBlockCount: presentation.visibleBlocks.count,
+            visibleRowCount: presentation.visibleRows.count,
+            lastRowID: lastRow?.id,
+            lastRowTextUTF8Count: lastRow?.text.utf8.count ?? 0
+        )
+    }
+
     private func observeTranscriptLifecycle(_ content: some View, proxy: ScrollViewProxy) -> some View {
         content
             .onAppear {
@@ -124,8 +110,15 @@ extension AgentModeChatDetailView {
                 publishStressTelemetrySnapshot()
                 lastSeenUserMessageID = latestTranscriptUserMessageID
                 applyStoredTranscriptViewportState(for: currentTabID)
-                armRehydrateRestore(for: currentTabID)
+                let alreadyFreshScrollViewOnAppear = if #available(macOS 15.0, *) {
+                    true
+                } else {
+                    false
+                }
+                armRehydrateRestore(for: currentTabID, alreadyResetScrollView: alreadyFreshScrollViewOnAppear)
                 _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
+                scrollEngine.lastHandledTranscriptPresentation = transcriptPresentation
+                syncScrollOverlayButtons()
                 #if DEBUG
                     assertScrollStateInvariants()
                 #endif
@@ -142,7 +135,10 @@ extension AgentModeChatDetailView {
                     assertScrollStateInvariants()
                 #endif
             }
-            .onChange(of: transcriptPresentation) { oldSnapshot, newSnapshot in
+            .onChange(of: transcriptPresentationChangeKey) { _, _ in
+                let newSnapshot = transcriptPresentation
+                let oldSnapshot = scrollEngine.lastHandledTranscriptPresentation ?? newSnapshot
+                scrollEngine.lastHandledTranscriptPresentation = newSnapshot
                 handleTranscriptPresentationChange(
                     from: oldSnapshot,
                     to: newSnapshot,
@@ -275,8 +271,12 @@ extension AgentModeChatDetailView {
                 clearPinnedIdleTransitionManualDetach()
                 clearManualDetachOverride()
                 resetPinnedBottomRequestState()
-                showCompressedHistory = false
-                isTranscriptWindowExpanded = false
+                if showCompressedHistory {
+                    showCompressedHistory = false
+                }
+                if isTranscriptWindowExpanded {
+                    isTranscriptWindowExpanded = false
+                }
                 if let oldTabID {
                     agentModeVM.setCompressedHistoryVisibility(tabID: oldTabID, isRevealed: false)
                     agentModeVM.setTranscriptWindowExpanded(tabID: oldTabID, isExpanded: false)
@@ -286,22 +286,32 @@ extension AgentModeChatDetailView {
                     agentModeVM.setTranscriptWindowExpanded(tabID: newTabID, isExpanded: false)
                 }
                 pendingCompressionRestoreStrategy = nil
-                transcriptBlockExpansion.removeAll()
-                transcriptBlockDefaultExpansion.removeAll()
+                if !transcriptBlockExpansion.isEmpty {
+                    transcriptBlockExpansion.removeAll()
+                }
+                if !transcriptBlockDefaultExpansion.isEmpty {
+                    transcriptBlockDefaultExpansion.removeAll()
+                }
                 hasUserInteractedWithScroll = false
                 isUserInteractingWithScroll = false
                 repinGraceState = nil
                 lastTranscriptChangePinnedMaintenanceRevision = nil
                 _ = applyScrollMetrics(AgentTranscriptScrollMetrics())
-                legacyIsNearBottom = false
+                if legacyIsNearBottom {
+                    legacyIsNearBottom = false
+                }
                 lastSeenUserMessageID = nil
                 interruptSmoothPinnedSend(reason: "tabChange")
-                transcriptScrollResetRevision &+= 1
+                if #unavailable(macOS 15.0) {
+                    transcriptScrollResetRevision &+= 1
+                }
                 scrollEngine.rehydrate.coldRestoreStartedAt = nil
                 clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: true)
                 applyStoredTranscriptViewportState(for: newTabID)
-                armRehydrateRestore(for: newTabID)
+                armRehydrateRestore(for: newTabID, alreadyResetScrollView: true)
                 _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
+                scrollEngine.lastHandledTranscriptPresentation = transcriptPresentation
+                syncScrollOverlayButtons()
                 #if DEBUG
                     assertScrollStateInvariants()
                 #endif
@@ -318,16 +328,32 @@ extension AgentModeChatDetailView {
                 {
                     markSmoothPinnedSendLayoutMutation("presentationRevisionChangedWhileStreaming")
                 }
-                if let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
-                    oldSignal: oldSignal,
-                    newSignal: newSignal,
-                    currentTabID: currentTabID,
-                    rehydratePhase: rehydrateRestorePhase,
-                    lastRemountKey: activationRepaintRemountKey,
-                    remountCount: activationRepaintRemountCount,
-                    layoutPassToken: rehydrateLayoutPassToken
-                ) {
-                    remountTranscriptForActivationRepaint(key: remountKey)
+                let isStreamingSameTabRevisionBump = oldSignal.tabID == newSignal.tabID
+                    && oldSignal.bindingsHydrated
+                    && newSignal.bindingsHydrated
+                    && runInteractionSnapshot.runState.isActive
+                let justMountedTranscriptScrollView = transcriptSnapshot.panePresentation == .transcript
+                    && (oldSignal.tabID != newSignal.tabID || (!oldSignal.bindingsHydrated && newSignal.bindingsHydrated))
+                if !isStreamingSameTabRevisionBump,
+                   let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
+                       oldSignal: oldSignal,
+                       newSignal: newSignal,
+                       currentTabID: currentTabID,
+                       rehydratePhase: rehydrateRestorePhase,
+                       lastRemountKey: activationRepaintRemountKey,
+                       remountCount: activationRepaintRemountCount,
+                       layoutPassToken: rehydrateLayoutPassToken
+                   )
+                {
+                    if #available(macOS 15.0, *), justMountedTranscriptScrollView {
+                        // `TranscriptScrollMountID` (`tabID` + `hasTranscript`) already mounted a
+                        // fresh ScrollView for this tab/hydration transition; record the key
+                        // without tearing it down a second time.
+                        activationRepaintRemountKey = remountKey
+                        activationRepaintRemountCount += 1
+                    } else {
+                        remountTranscriptForActivationRepaint(key: remountKey)
+                    }
                 }
                 _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
             }
@@ -354,13 +380,15 @@ extension AgentModeChatDetailView {
             details: "oldRev=\(oldSnapshot.revision) newRev=\(newSnapshot.revision) oldBlocks=\(oldSnapshot.visibleBlocks.count) newBlocks=\(newSnapshot.visibleBlocks.count) oldRows=\(oldSnapshot.visibleRows.count) newRows=\(newSnapshot.visibleRows.count)"
         )
 
-        let visiblePresentationChanged = newSnapshot.hasVisiblePresentationDelta(comparedTo: oldSnapshot)
-        let visibleBlocksChanged = oldSnapshot.visibleBlocks != newSnapshot.visibleBlocks
-        let visibleRowsChanged = oldSnapshot.visibleRows != newSnapshot.visibleRows
-
+        let tailLengthChanged = oldSnapshot.visibleRows.last?.id == newSnapshot.visibleRows.last?.id
+            && oldSnapshot.visibleRows.last?.text.utf8.count != newSnapshot.visibleRows.last?.text.utf8.count
+        let visiblePresentationChanged = tailLengthChanged
+            || newSnapshot.hasVisiblePresentationDelta(comparedTo: oldSnapshot)
         guard visiblePresentationChanged else {
             return
         }
+        let visibleBlocksChanged = tailLengthChanged || oldSnapshot.visibleBlocks != newSnapshot.visibleBlocks
+        let visibleRowsChanged = tailLengthChanged || oldSnapshot.visibleRows != newSnapshot.visibleRows
 
         if showCompressedHistory != newSnapshot.isCompressedHistoryRevealed {
             showCompressedHistory = newSnapshot.isCompressedHistoryRevealed
@@ -445,6 +473,7 @@ extension AgentModeChatDetailView {
     }
 
     struct TranscriptScrollMountID: Hashable {
+        let tabID: UUID?
         let revision: Int
         let hasTranscript: Bool
     }
@@ -481,7 +510,11 @@ extension AgentModeChatDetailView {
 
     var bottomRevealScope: BottomRevealScope {
         .init(
-            mount: .init(revision: transcriptScrollResetRevision, hasTranscript: transcriptSnapshot.panePresentation == .transcript),
+            mount: .init(
+                tabID: currentTabID,
+                revision: transcriptScrollResetRevision,
+                hasTranscript: transcriptSnapshot.panePresentation == .transcript
+            ),
             target: transcriptUI.snapshot.paneTarget
         )
     }
@@ -549,6 +582,7 @@ extension AgentModeChatDetailView {
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .id(TranscriptScrollMountID(
+            tabID: currentTabID,
             revision: transcriptScrollResetRevision,
             hasTranscript: transcriptSnapshot.panePresentation == .transcript
         ))
@@ -744,13 +778,14 @@ extension AgentModeChatDetailView {
         runningIndicatorSlot.background {
             if let witnessID = pendingBottomReveal?.witnessID {
                 GeometryReader { geometry in
-                    Color.clear.preference(
-                        key: BottomRevealTailStartKey.self,
-                        value: .init(
-                            requestID: witnessID, presentationRevision: currentTranscriptPresentationRevision,
-                            frame: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
-                        )
+                    let witness = TranscriptBottomRevealFrame(
+                        requestID: witnessID,
+                        presentationRevision: currentTranscriptPresentationRevision,
+                        frame: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
                     )
+                    Color.clear
+                        .onAppear { applyBottomReveal(.tail(witness)) }
+                        .onChange(of: witness) { _, updated in applyBottomReveal(.tail(updated)) }
                 }
             }
         }
@@ -988,7 +1023,27 @@ extension AgentModeChatDetailView {
                 let _ = entry.isFirstInBlock ? AgentTranscriptTailRenderProbe.sink?(.block(entry.block.id)) : nil
             #endif
             VStack(alignment: .leading, spacing: 0) {
-                if let item = entry.item {
+                if let item = entry.item, let assistantChunk = entry.assistantChunk {
+                    let transcript = transcriptSnapshot
+                    let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
+                    let isLast = assistantChunk.isLastChunk
+                    AgentAssistantChunkRow(
+                        inputs: .init(
+                            itemID: item.id,
+                            tabID: ownerTabID,
+                            windowID: windowID,
+                            chunk: assistantChunk,
+                            isStreamingTail: isLast && item.isStreaming,
+                            footerCopyText: isLast ? item.text : "",
+                            footerTimestamp: isLast ? item.timestamp : nil,
+                            footerRuntimeFooter: isLast ? transcript.runtimeFooterByItemID[item.id] : nil,
+                            footerRunInteraction: isLast ? runInteractionSnapshot : nil
+                        ),
+                        agentModeVM: agentModeVM,
+                        promptManager: promptManager
+                    )
+                    .equatable()
+                } else if let item = entry.item {
                     let transcript = transcriptSnapshot
                     transcriptRowView(
                         item: item,
@@ -1004,10 +1059,13 @@ extension AgentModeChatDetailView {
                     transcriptBlockView(entry: entry, renderContext: renderContext)
                 }
             }
-            .padding(.top, entry.isFirstInBlock ? 0 : -4)
+            .padding(.top, entry.assistantChunk.map { $0.isFirstChunk ? (entry.isFirstInBlock ? 0 : -4) : -12 } ?? (entry.isFirstInBlock ? 0 : -4))
             .modifier(TranscriptBottomRevealWitness(
                 requestID: pendingBottomReveal.flatMap { $0.entryID == entry.id ? $0.witnessID : nil },
-                presentationRevision: pendingBottomReveal?.entryID == entry.id ? currentTranscriptPresentationRevision : 0
+                presentationRevision: pendingBottomReveal?.entryID == entry.id ? currentTranscriptPresentationRevision : 0,
+                onWitness: { witness in
+                    applyBottomReveal(.row(witness, viewport: scrollEngine.viewportSize))
+                }
             ))
             .id(bottomRevealScrollID(for: entry))
             #if DEBUG
@@ -1608,10 +1666,14 @@ extension AgentModeChatDetailView {
     }
 
     func syncTranscriptBlockExpansion(for blocks: [AgentTranscriptRenderBlock]) {
+        // `persistedTranscriptBlockExpansion(for:)` already falls back to `block.defaultPresentation == .expanded`,
+        // so we only need to track and reconcile blocks with explicit user overrides.
+        guard !transcriptBlockExpansion.isEmpty || !transcriptBlockDefaultExpansion.isEmpty else { return }
         let validIDs = Set(blocks.map(\.id))
         var nextExpansion = transcriptBlockExpansion.filter { validIDs.contains($0.key) }
         var nextDefaults = transcriptBlockDefaultExpansion.filter { validIDs.contains($0.key) }
         for block in blocks {
+            guard nextExpansion[block.id] != nil || nextDefaults[block.id] != nil else { continue }
             guard transcriptBlockSupportsExpansion(block) else {
                 nextExpansion.removeValue(forKey: block.id)
                 nextDefaults.removeValue(forKey: block.id)
@@ -1626,12 +1688,57 @@ extension AgentModeChatDetailView {
                 {
                     nextExpansion[block.id] = defaultExpanded
                 }
-            } else {
-                nextExpansion[block.id] = defaultExpanded
             }
             nextDefaults[block.id] = defaultExpanded
         }
-        transcriptBlockExpansion = nextExpansion
-        transcriptBlockDefaultExpansion = nextDefaults
+        if nextExpansion != transcriptBlockExpansion {
+            transcriptBlockExpansion = nextExpansion
+        }
+        if nextDefaults != transcriptBlockDefaultExpansion {
+            transcriptBlockDefaultExpansion = nextDefaults
+        }
+    }
+}
+
+/// Observes only `AgentTranscriptScrollOverlayButtonStore` so toggling the floating
+/// scroll-to-bottom affordance during scrolling never re-evaluates the transcript `ScrollView`
+/// or `LazyVStack`.
+@MainActor
+private struct AgentTranscriptScrollOverlayButtons: View {
+    @ObservedObject var store: AgentTranscriptScrollOverlayButtonStore
+    let composerBottomInset: CGFloat
+    let onForceDetach: () -> Void
+    let onScrollToBottom: () -> Void
+
+    var body: some View {
+        VStack(spacing: 10) {
+            #if DEBUG
+                if store.showStressForceDetach {
+                    Button(action: onForceDetach) {
+                        Image(systemName: "arrow.up.left.circle.fill")
+                            .resizable()
+                            .frame(width: 30, height: 30)
+                            .foregroundColor(.accentColor)
+                    }
+                    .buttonStyle(SmallRoundButtonStyle())
+                    .hoverTooltip("Force detach for stress validation")
+                    .accessibilityIdentifier("agentStress.forceDetach")
+                }
+            #endif
+
+            if store.showScrollToBottom {
+                Button(action: onScrollToBottom) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .resizable()
+                        .frame(width: 24, height: 24)
+                        .foregroundColor(.accentColor)
+                }
+                .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
+                .hoverTooltip("Scroll to bottom")
+                .accessibilityIdentifier("agentTranscript.scrollToBottom")
+            }
+        }
+        .padding(.trailing, 28)
+        .padding(.bottom, 32 + composerBottomInset)
     }
 }
