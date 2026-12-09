@@ -1121,7 +1121,9 @@ extension AgentModeViewModel {
         session: TabSession,
         scope: AgentSessionRuntimeStore.Scope
     ) async throws {
-        let execution: AgentModeRunService? = scope.execution ?? (scope === runtimeSessionStore ? runService : nil)
+        var execution: AgentModeRunService? {
+            scope.execution ?? (scope === runtimeSessionStore ? runService : nil)
+        }
         switch delivery {
         case .queuedClaudeInterrupt:
             guard let execution,
@@ -1163,12 +1165,17 @@ extension AgentModeViewModel {
         }
         let originalScope = originalWriter.scope
         let session = originalWriter.session
-        func requireOriginalDispatchWriter() throws {
+        func isOriginalDispatchWriterCurrent() -> Bool {
             // Control registration may outlive a restoration retry on the same claim.
-            // Keep that provenance, while the separate binding/admission checks qualify this turn.
-            guard originalWriter.ownsPersistentClaim, !originalScope.isRetiring,
-                  originalScope.mcp.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
-            else { throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.") }
+            // Pre-dispatch submission still resolves input and the tab through this presenter.
+            runtimeSessionStore === originalScope && originalScope.sessions[session.tabID] === session
+                && originalWriter.ownsPersistentClaim && !originalScope.isRetiring
+                && originalScope.mcp.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
+        }
+        func requireOriginalDispatchWriter() throws {
+            guard isOriginalDispatchWriterCurrent() else {
+                throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.")
+            }
         }
         if let message = session.operationAdmissionFailureMessage {
             throw MCPError.invalidParams(message)
@@ -1204,9 +1211,7 @@ extension AgentModeViewModel {
         )
         let autoEffortChoice = judgesUserTurn
             ? await chooseAutoEffortForUserTurn(text: trimmedText, session: session, workflow: workflow, isCurrent: {
-                originalWriter.ownsPersistentClaim && !originalScope.isRetiring
-                    && originalScope.mcp.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
-                    && session.currentRestorationBindingToken == dispatchBindingToken
+                isOriginalDispatchWriterCurrent() && session.currentRestorationBindingToken == dispatchBindingToken
             })
             : nil
         let autoEffortSelection = autoEffortChoice?.selection
@@ -1269,6 +1274,13 @@ extension AgentModeViewModel {
                 }
             }
 
+            try Task.checkCancellation()
+            guard isOriginalDispatchWriterCurrent(), session.currentRestorationBindingToken == dispatchBindingToken else {
+                if let codexAttemptID {
+                    session.codexSteerAckTracker.cancel(attemptID: codexAttemptID)
+                }
+                throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.")
+            }
             var submission: UserTurnSubmissionResult
             var pendingSwitchSubmission: Task<UserTurnSubmissionResult, Never>?
             session.isMCPInstructionDispatchInProgress = true

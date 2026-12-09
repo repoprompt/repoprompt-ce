@@ -1034,13 +1034,17 @@ extension AgentModeViewModel {
                     session, ownsComposerClaim: true, resolvingHandoff: preview.originalHandoff
                 ).isAdmissible(forcing: forcing)
         }
-        func presentFailure(_ message: String) {
-            guard requiresPresentedPreview else { return }
+        @discardableResult
+        func presentFailure(_ message: String) -> Bool {
+            guard requiresPresentedPreview else { return false }
             if providerSwitchPreview?.id == id {
                 providerSwitchPreview?.failure = message
             } else if providerSwitchMutation?.id == mutation.id, providerSwitchPreviewIdentityIsCurrent(preview) {
                 providerSwitchBackgroundOutcome = .init(tabID: session.tabID, sessionObjectID: ObjectIdentifier(session), binding: preview.binding)
+            } else {
+                return false
             }
+            return true
         }
         func surfaceReviewFailure() {
             presentFailure(AgentSessionLinkSendFailure.providerHandoverNeedsReview.message)
@@ -1153,16 +1157,14 @@ extension AgentModeViewModel {
             #endif
             let result = await handoff.commitProviderSwitch(
                 change, claim: claim, mutationID: mutation.id,
-                rollback: rollback, message: message, reportFailureInTranscript: !requiresPresentedPreview, beforeSave: beforeSave
+                rollback: rollback, message: message,
+                presentFailure: presentFailure, beforeSave: beforeSave
             )
             switch result {
             case .applied:
                 if providerSwitchPreview?.matches(session) == true, providerSwitchPreview?.binding == preview.binding { providerSwitchPreview = nil }
                 return true
-            case .refused:
-                return false
-            case let .failed(message):
-                presentFailure(message)
+            case .refused, .failed:
                 return false
             }
         }

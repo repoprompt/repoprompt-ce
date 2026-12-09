@@ -689,6 +689,28 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
         case bindingConflict
     }
 
+    private func stashedRuntimeObservation(
+        for row: AgentSessionCarrierResolver.Observation,
+        fallback: DomainAgentSessionInventoryRunState?
+    ) -> LoadedRuntimeObservation {
+        // The retained writer can outlive presentation of its exact archived tab.
+        let store = AgentSessionRuntimeStore.shared
+        switch store.resolveWriter(workspaceID: row.workspaceID, sessionID: row.sessionID) {
+        case let .unique(writer):
+            guard writer.binding.tabID == row.tab.id else { return .bindingConflict }
+            guard !writer.scope.hasReleasedWriterClaims, store.deletionStatus(row.sessionID) == .live else {
+                return .fallback(nil)
+            }
+            return .live(.classify(rawValue: writer.session.runState.rawValue))
+        case .conflicting:
+            return .bindingConflict
+        case .unavailable(.absent):
+            return .fallback(fallback)
+        case .unavailable:
+            return .fallback(nil)
+        }
+    }
+
     /// Keep evidence rather than just the chosen value: a fallback between two disagreeing live
     /// observations must not hide the conflict. Fallback disagreement matters only without live
     /// evidence, so resolution happens after every window has contributed, independent of order.
@@ -824,7 +846,9 @@ final class LiveAgentSessionInventorySource: AgentSessionInventorySource {
             // no saved run-state evidence. An independently qualified live binding can still contribute below.
             let fallback: DomainAgentSessionInventoryRunState? = row.hasCurrentMetadataOwner
                 ? .classify(rawValue: row.entry?.lastRunStateRaw ?? history?.lastRunStateRaw) : nil
-            if row.stashedTabID != nil { return .fallback(fallback) }
+            if row.stashedTabID != nil {
+                return stashedRuntimeObservation(for: row, fallback: fallback)
+            }
             let state = bindingStates[ObjectIdentifier(row.window)]?[row.sessionID]
             if state == .ambiguous { return .bindingConflict }
             if state == .idle || state == .running {

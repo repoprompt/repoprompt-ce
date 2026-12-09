@@ -5756,16 +5756,26 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
         /// `commitProviderSwitch` on retained Host A, and `providerSwitchBlocksSave` must stay active
         /// across detach until commit stages.
         func testCanonicalHostApplyProviderSwitchCommitsAcrossPostDetachPresenterSwitchAndBlocksSaveDuringDetach() async throws {
+            try await assertCanonicalProviderSwitchAfterPresenterMoves(refuseSave: false)
+        }
+
+        func testCanonicalHostApplyProviderSwitchReportsDetachedSaveFailureOnOrigin() async throws {
+            try await assertCanonicalProviderSwitchAfterPresenterMoves(refuseSave: true)
+        }
+
+        private func assertCanonicalProviderSwitchAfterPresenterMoves(refuseSave: Bool) async throws {
             let fixture = try await makeCanonicalWindowHostFixture()
             let vm = fixture.window.agentModeViewModel
             let session = fixture.sourceSession
+            let sourceModel = session.selectedModelRaw
+            let sourceHandoff = session.pendingHandoff
 
             await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
             let preview = try XCTUnwrap(vm.providerSwitchPreview)
             XCTAssertFalse(preview.building)
             XCTAssertNil(preview.failure)
 
-            let enteredRetirement = AgentSessionLinkStopSignal<Void>()
+            var enteredRetirement = false
             let releaseRetirement = AgentSessionLinkStopSignal<Void>()
             var saveCountDuringDetach = 0
             let originalSaver = fixture.host.scope.persistence.saver
@@ -5777,17 +5787,23 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             defer {
                 releaseRetirement.finish(())
                 vm.test_providerSwitchRetirement = nil
+                vm.test_providerSwitchBeforeSave = nil
+                session.isInstallingHandoffWorktreeBindings = false
                 fixture.host.scope.persistence.saver = originalSaver
             }
             vm.test_providerSwitchRetirement = { _ in
-                enteredRetirement.finish(())
+                enteredRetirement = true
                 await releaseRetirement.value()
+            }
+            if refuseSave {
+                vm.test_providerSwitchBeforeSave = { $0.isInstallingHandoffWorktreeBindings = true }
             }
 
             let applyTask = Task { @MainActor in
                 await vm.applyProviderSwitch(preview.id)
             }
-            await enteredRetirement.value()
+            defer { applyTask.cancel() }
+            try await AsyncTestWait.waitUntil("the original host begins provider retirement") { enteredRetirement }
 
             // During detach, save must be blocked on Host A.
             inDetachWindow = true
@@ -5808,13 +5824,22 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             // requiring Workspace A to remain the presenter's active workspace.
             releaseRetirement.finish(())
             let applied = await applyTask.value
-            XCTAssertTrue(applied, "Post-detach provider switch commit must succeed across presenter A->B switch")
             XCTAssertFalse(fixture.host.scope.handoff.providerSwitchBlocksSave(for: session))
-            XCTAssertEqual(session.selectedModelRaw, "destination-model")
-            XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
-            XCTAssertNotNil(session.pendingHandoff.payload)
-            XCTAssertFalse(session.isDirty, "Committed provider switch must persist durably on Host A")
+            if refuseSave {
+                XCTAssertFalse(applied)
+                XCTAssertEqual(session.selectedModelRaw, sourceModel)
+                XCTAssertEqual(session.pendingHandoff, sourceHandoff)
+                XCTAssertEqual(session.items.last?.kind, .error)
+                XCTAssertEqual(session.items.last?.text, "Handoff is still preparing this chat's worktree execution location.")
+            } else {
+                XCTAssertTrue(applied, "Post-detach provider switch commit must succeed across presenter A->B switch")
+                XCTAssertEqual(session.selectedModelRaw, "destination-model")
+                XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .ready)
+                XCTAssertNotNil(session.pendingHandoff.payload)
+                XCTAssertFalse(session.isDirty, "Committed provider switch must persist durably on Host A")
+            }
             XCTAssertNil(vm.providerSwitchPreview, "Workspace B presenter must remain untouched")
+            XCTAssertNil(vm.providerSwitchBackgroundOutcome)
         }
 
         /// Defect #5 (#1877): On a canonical host, a clear-save failure after physical acceptance
@@ -5856,11 +5881,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let context = AgentSessionLinkDispatchContext(dispatchID: dispatchID, isPeriodic: false)
             XCTAssertTrue(links.providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID))
 
-            // Inject a `.beforeWrite` persistence failure for the clear-save.
+            // A thrown saver exercises the uncertain-write boundary of the clear-save.
             let originalSaver = fixture.host.scope.persistence.saver
             var failSaves = true
+            var failedSaveAttempts = 0
             fixture.host.scope.persistence.saver = { payload, workspace, count in
-                if failSaves { throw ExpectedClearSaveFailure.failed }
+                if failSaves {
+                    failedSaveAttempts += 1
+                    throw ExpectedClearSaveFailure.failed
+                }
                 return try await originalSaver(payload, workspace, count)
             }
             defer { fixture.host.scope.persistence.saver = originalSaver }
@@ -5870,18 +5899,19 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 links.pendingSendEffects.isEmpty
             }
 
-            // Cleared state must remain cleared (never reverted to `.sending`) and dirty.
+            XCTAssertGreaterThan(failedSaveAttempts, 0)
             XCTAssertNil(session.pendingHandoff.payload)
             XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
             XCTAssertTrue(session.isDirty, "Failed clear-save must leave dirty state queued for retry/drain")
 
-            // Restore saver and drain Host A: final shutdown must flush the cleared handover durably.
+            // Restore saver and drain Host A to persist the cleared handover.
             failSaves = false
             _ = await AgentSessionHostDrainRuntime.shutdown([fixture.host.beginFinalShutdown()])
             XCTAssertFalse(session.isDirty)
-            let persisted = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
-            XCTAssertNil(persisted?.pendingHandoffPayload)
-            XCTAssertNil(persisted?.pendingHandoffProviderSwitchDelivery)
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+            let persisted = try XCTUnwrap(loaded)
+            XCTAssertNil(persisted.pendingHandoffPayload)
+            XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
         }
 
         func testProviderSwitchScaleThreeHundredSavedChatsThreeWindowsTenLinks() async throws {

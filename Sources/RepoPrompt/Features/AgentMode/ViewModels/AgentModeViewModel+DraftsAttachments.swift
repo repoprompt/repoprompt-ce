@@ -33,6 +33,7 @@ extension AgentModeViewModel {
     /// newer typing here (with `.replaceAlways` delivery) so back-to-back
     /// rejections each restore exactly once even when restoration events
     /// coalesce in the UI.
+    @discardableResult
     func restoreRejectedManualSubmissionComposerState(
         repromptedText: String? = nil,
         tabID: UUID,
@@ -42,20 +43,24 @@ extension AgentModeViewModel {
         taggedFiles: [AgentTaggedFileAttachment],
         selectedWorkflow workflow: AgentWorkflowDefinition?,
         selectedWorkflowMutationGeneration: UInt64?,
-        message: String
-    ) {
+        message: String,
+        scope: AgentSessionRuntimeStore.Scope? = nil
+    ) -> Bool {
+        let scope = scope ?? runtimeSessionStore
         guard tabID == session.tabID,
-              draftRuntime.restoreRejectedSubmission(
+              scope.drafts.restoreRejectedSubmission(
                   session: session, draftText: draftText, attachments: attachments, taggedFiles: taggedFiles,
                   workflow: workflow, workflowMutationGeneration: selectedWorkflowMutationGeneration, message: message
-              ) else { return }
+              ) else { return false }
+        guard runtimeSessionStore === scope else { return true }
         if tabID == currentTabID { selectedWorkflow = session.selectedWorkflow }
         if let repromptedText {
             repromptUIStore.recoveries[tabID] = .init(
                 text: repromptedText, originalDraft: draftText, reason: message,
-                draftAtInvalidation: draftRuntime.text(for: tabID)
+                draftAtInvalidation: scope.drafts.text(for: tabID)
             )
         }
+        return true
     }
 
     /// Withdraws a run's initial user turn that a route-verification refusal kept from ever reaching

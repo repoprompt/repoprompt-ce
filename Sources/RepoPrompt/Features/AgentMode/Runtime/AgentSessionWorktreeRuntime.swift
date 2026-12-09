@@ -355,12 +355,15 @@ final class AgentSessionWorktreeRuntime {
             let visibleRoots: [WorkspaceRootRef]
             do {
                 visibleRoots = try await resources.logicalRoots()
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as TransitionError {
                 throw error
             } catch {
                 throw TransitionError.unavailable(error.localizedDescription)
             }
             try requireCurrent()
+            try Task.checkCancellation()
             do {
                 preparation = try await materializer.prepare(
                     sessionID: sessionID, bindings: desiredBindings, visibleRoots: visibleRoots,

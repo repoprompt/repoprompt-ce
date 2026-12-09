@@ -11343,7 +11343,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
                 installCarrierWindow(
                     window, workspace: workspace,
                     entries: [
-                        target: carrierEntry(target, tabID: archivedTab.id),
+                        target: carrierEntry(target, tabID: archivedTab.id, state: "completed"),
                         mismatched: carrierEntry(mismatched, tabID: otherArchivedTab.id)
                     ],
                     live: (sessionID: target, tabID: archivedTab.id, state: .running)
@@ -11363,6 +11363,25 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
                 XCTAssertTrue(capture.contradictoryCarrierSessionIDs.contains(mismatched))
                 XCTAssertTrue(capture.ambiguousSessionIDs.contains(mismatched))
+
+                let source = LiveAgentSessionInventorySource(scanner: Scanner(), windows: { windows }, links: { ([], []) })
+                let inventory = try await source.snapshot(read: .init(loadedOnly: true))
+                XCTAssertEqual(inventory.records[target]?.isArchived, true)
+                XCTAssertEqual(inventory.records[target]?.runState, .running)
+                XCTAssertEqual(inventory.unresolvedSessions[mismatched], "ambiguous_binding")
+
+                // A second process-owned writer can exist without a presenting window.
+                let competingScope = AgentSessionRuntimeStore.shared.makeScope()
+                let competingSession = competingScope.makeSession(tabID: archivedTab.id)
+                competingSession.installPersistentSessionBinding(
+                    .init(tabID: archivedTab.id, sessionID: target, workspaceID: workspace.id)
+                )
+                competingScope.installSession(competingSession)
+                defer { competingScope.removeAllSessions() }
+
+                let conflicted = try await source.snapshot(read: .init(loadedOnly: true))
+                XCTAssertNil(conflicted.records[target])
+                XCTAssertEqual(conflicted.unresolvedSessions[target], "ambiguous_binding")
             }
         }
     }
@@ -11462,17 +11481,16 @@ final class SessionAdminInventoryReadTests: XCTestCase {
 
             // Suspend and then refuse host preparation for Workspace B.
             let enteredPreparation = expectation(description: "entered workspace B host preparation")
-            var releasePreparation: CheckedContinuation<Void, Never>?
+            let releasePreparation = AsyncStream<Void>.makeStream()
             let previousPreparation = vm.canonicalWorkspaceHostPreparation
             vm.canonicalWorkspaceHostPreparation = { _, _, _ in
                 enteredPreparation.fulfill()
-                await withCheckedContinuation { continuation in
-                    releasePreparation = continuation
-                }
+                var release = releasePreparation.stream.makeAsyncIterator()
+                _ = await release.next()
                 throw StubSwitchRefusal()
             }
             defer {
-                releasePreparation?.resume()
+                releasePreparation.continuation.finish()
                 vm.canonicalWorkspaceHostPreparation = previousPreparation
             }
 
@@ -11490,8 +11508,7 @@ final class SessionAdminInventoryReadTests: XCTestCase {
             XCTAssertEqual(provenanceSource.resolutionState(for: sessionID), .unique)
 
             // Release preparation to refuse B: S_A must still stay unique to A, never stamped with B.
-            releasePreparation?.resume()
-            releasePreparation = nil
+            releasePreparation.continuation.finish()
             _ = await switchTask.value
             try await AsyncTestWait.waitUntil("workspace B activation refusal settles") {
                 vm.refusedWorkspaceActivationOwner != nil

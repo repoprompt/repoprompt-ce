@@ -2895,6 +2895,158 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         )
     }
 
+    func testCanonicalMCPAutoEffortDoesNotSubmitIntoReplacementPresenterHost() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalEffortScope-\(UUID().uuidString)", isDirectory: true)
+        let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-effort-scope-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("MCP effort scope test must not launch a provider") },
+            acp: { _, _ in preconditionFailure("MCP effort scope test must not launch an ACP provider") },
+            controller: { _, _ in preconditionFailure("MCP effort scope test must not launch an ACP controller") }
+        )
+        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+
+        let sessionID = UUID()
+        let tabA = ComposeTabState(name: "MCP origin", activeAgentSessionID: sessionID)
+        let tabB = ComposeTabState(name: "Replacement presenter")
+        var workspaceA = WorkspaceModel(
+            name: "MCP origin", repoPaths: [repoA.path],
+            customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+        )
+        workspaceA.composeTabs = [tabA]
+        workspaceA.activeComposeTabID = tabA.id
+        var workspaceB = WorkspaceModel(
+            name: "Replacement presenter", repoPaths: [repoB.path],
+            customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+        )
+        workspaceB.composeTabs = [tabB]
+        workspaceB.activeComposeTabID = tabB.id
+        let model = "claude-opus-5-5"
+        let savedA = AgentSession(
+            id: sessionID, workspaceID: workspaceA.id, composeTabID: tabA.id,
+            name: tabA.name,
+            items: [AgentChatItemPersist(from: .user("Original turn", sequenceIndex: 0))],
+            agentKind: AgentProviderKind.claudeCode.rawValue, agentModel: model
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(savedA, for: workspaceA)
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        for workspace in [workspaceA, workspaceB] {
+            _ = try await authority.create(
+                workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            )
+        }
+        try await AsyncTestWait.waitUntil("project MCP effort workspaces") {
+            window.workspaceManager.workspace(withID: workspaceA.id) != nil
+                && window.workspaceManager.workspace(withID: workspaceB.id) != nil
+        }
+
+        let agent = window.agentModeViewModel
+        let switchedA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "MCP effort origin", silent: true)
+        XCTAssertTrue(switchedA.didSwitch)
+        let adoptedA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+        XCTAssertTrue(adoptedA)
+        let hostA = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !hostA.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([hostA.beginFinalShutdown()])
+            }
+        }
+        let sessionA = await agent.ensureSessionReady(tabID: tabA.id, expectedWorkspaceID: workspaceA.id)
+        sessionA.selectedAgent = .claudeCode
+        sessionA.selectedModelRaw = model
+        sessionA.runState = .idle
+        sessionA.isMCPOriginated = true
+        let context = try await agent.mcpActivateControlContext(
+            forTabID: tabA.id, sessionID: sessionID, originatingConnectionID: nil
+        )
+        let itemsA = sessionA.items
+
+        let suite = "CanonicalMCPEffortScope-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = GlobalSettingsStore(
+            defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        )
+        let backend = AgentRepromptDecisionBackend()
+        let gate = AgentRepromptStartGate()
+        await backend.setGate(gate)
+        settings.setAutoEffortBackendRaw(backend.id.rawValue)
+        settings.setAutoEffortEnabled(true)
+        let decisions = try AgentTaskRouterRuntime(registrations: [.init(service: backend)], demandSource: settings)
+        agent.modelRouterSettingsStore = settings
+        agent.modelRouterRuntime = decisions
+        addTeardownBlock { @MainActor in
+            await gate.release()
+            await decisions.teardown()
+            await AgentRunSessionStore.cleanup(registration: context.registration)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        await decisions.reconcileDemand()
+        try await AsyncTestWait.waitUntil("MCP effort backend ready") { decisions.isBackendReady(backend.id) }
+
+        let dispatch = Task { @MainActor in
+            try await agent.mcpDispatchInstruction(sessionID: sessionID, text: "Review the parser behavior", allowStartingRun: true)
+        }
+        defer {
+            dispatch.cancel()
+            Task { await gate.release() }
+        }
+        try await AsyncTestWait.waitUntil("MCP effort choice suspended") { await backend.requests.count == 1 }
+
+        let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "MCP effort replacement", silent: true)
+        XCTAssertTrue(switchedB.didSwitch)
+        let adoptedB = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
+        XCTAssertTrue(adoptedB)
+        let hostB = agent.runtimeHost
+        XCTAssertFalse(hostB === hostA)
+        XCTAssertTrue(hostA.scope.mcp.controlledWriter(sessionID: sessionID)?.session === sessionA)
+        XCTAssertNil(hostB.scope.sessions[tabA.id])
+
+        await gate.release()
+        guard case let .failure(error) = await dispatch.result else {
+            return XCTFail("A presenter-scoped MCP submission must be refused after the host changes")
+        }
+        XCTAssertTrue(String(describing: error).contains("session changed"), "\(error)")
+        XCTAssertNil(hostB.scope.sessions[tabA.id], "The replacement scope must not create a tab for the old MCP instruction")
+        XCTAssertEqual(sessionA.items, itemsA)
+        XCTAssertNil(sessionA.autoEffortJudgmentID)
+    }
+
     /// Defect #2 (#1877): A waiting-instruction reply queued on canonical Host A must complete on
     /// Host A after a presenter workspace switch A -> B, and a waiting-instruction rollback after
     /// switching A -> B must mutate only Host A without touching Workspace B.

@@ -1098,18 +1098,19 @@ extension AgentModeViewModel {
 
     func removeUnconfirmedOptimisticCodexUserItem(
         session: TabSession,
-        tabID: UUID,
-        itemID: UUID?,
-        reason: String
+        itemID: UUID,
+        reason: String,
+        scope: AgentSessionRuntimeStore.Scope
     ) {
-        guard let itemID,
-              let index = session.items.firstIndex(where: { $0.id == itemID })
+        guard let membership = scope.membership(of: session),
+              let index = session.items.firstIndex(where: { $0.id == itemID }),
+              session.removeItem(at: index) != nil
         else { return }
-        guard session.removeItem(at: index) != nil else { return }
         Self.steeringDebugLog(
-            "[AgentRunSteeringWake] removed unconfirmed Codex optimistic item tab=\(tabID) itemID=\(itemID) reason=\(reason)"
+            "[AgentRunSteeringWake] removed unconfirmed Codex optimistic item tab=\(session.tabID) itemID=\(itemID) reason=\(reason)"
         )
-        requestUIRefresh(tabID: tabID, urgent: true)
-        persistenceRuntime.scheduleSave(for: tabID)
+        guard membership.isCurrent else { return }
+        scope.presentation.requestUIRefresh(for: session, urgent: true)
+        if membership.isCurrent { scope.persistence.scheduleSave(for: session) }
     }
 }
