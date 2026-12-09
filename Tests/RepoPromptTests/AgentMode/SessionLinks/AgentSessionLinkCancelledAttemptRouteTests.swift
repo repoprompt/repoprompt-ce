@@ -991,7 +991,7 @@ final class AgentSessionLinkCancelledAttemptRouteTests: XCTestCase {
             let before = target.saveRequestGeneration
             let response = try await service.execute(args: args)
             guard case let .object(payload) = response else { return XCTFail("Expected receipt") }
-            XCTAssertEqual(payload["result"], .string("accepted"))
+            XCTAssertEqual(payload["result"], .string("accepted"), "set_model refusal: \(payload["code"]?.stringValue ?? "unknown")")
             XCTAssertEqual(target.selectedModelRaw, raw)
             XCTAssertEqual(target.saveRequestGeneration, before + 1)
             XCTAssertNil(target.runID)

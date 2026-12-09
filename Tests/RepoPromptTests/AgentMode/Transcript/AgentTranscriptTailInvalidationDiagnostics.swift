@@ -176,16 +176,36 @@
             XCTAssertLessThanOrEqual(long.measured, short.measured + 5)
         }
 
-        private struct TailViewportObservation: Equatable {
-            let tailViewID: ObjectIdentifier
+        private struct RevealViewport: Equatable {
             let clipViewID: ObjectIdentifier
-            let clipBounds: NSRect
-            let documentSize: NSSize
-            let tailFrame: NSRect
+            let documentID: ObjectIdentifier
+            let visible: NSRect
+            let documentBounds: NSRect
+            let viewportSize: NSSize
+            let isFlipped: Bool
+
+            var bottomGap: CGFloat {
+                isFlipped ? documentBounds.maxY - visible.maxY : visible.minY - documentBounds.minY
+            }
+
+            @MainActor
+            init?(scrollView: NSScrollView, window: NSWindow) {
+                let clip = scrollView.contentView
+                guard clip.window === window, let document = scrollView.documentView,
+                      document.window === window else { return nil }
+                let visible = scrollView.documentVisibleRect
+                guard !visible.isEmpty else { return nil }
+                clipViewID = ObjectIdentifier(clip)
+                documentID = ObjectIdentifier(document)
+                self.visible = visible
+                documentBounds = document.bounds
+                viewportSize = clip.bounds.size
+                isFlipped = document.isFlipped
+            }
         }
 
         private struct RevealProgress: Equatable {
-            let geometry: TailViewportObservation
+            let viewport: RevealViewport
             let hostLayouts: Int
             let renderEvents: Int
         }
@@ -231,62 +251,67 @@
             fixture.window.contentView = fixture.host
             var lastProgressAt = ProcessInfo.processInfo.systemUptime
             var tailWasAttached = false
-            var tailWasVisible = false
-            var lastObservedGeometry: TailViewportObservation?
-            let tailGeometry = { () -> TailViewportObservation? in
-                let tailViews = recorder.attached(last, window: fixture.window)
-                tailWasAttached = tailWasAttached || !tailViews.isEmpty
-                guard recorder.bodies[last] != nil else { return nil }
-                for tailView in tailViews {
-                    guard let scrollView = tailView.enclosingScrollView,
-                          let document = scrollView.documentView,
-                          scrollView.contentView.window === fixture.window
-                    else { continue }
-                    let clip = scrollView.contentView
-                    let tailFrame = clip.convert(tailView.bounds, from: tailView)
-                    let observation = TailViewportObservation(
-                        tailViewID: ObjectIdentifier(tailView), clipViewID: ObjectIdentifier(clip),
-                        clipBounds: clip.bounds, documentSize: document.bounds.size, tailFrame: tailFrame
-                    )
-                    lastObservedGeometry = observation
-                    if !observation.clipBounds.intersection(tailFrame).isEmpty { return observation }
-                }
-                return nil
-            }
+            var witnessedScrollView: NSScrollView?
+            var lastViewport: RevealViewport?
+            var lastTailFrame: NSRect?
             let diagnostics = {
-                let visibleNow = tailGeometry() != nil
                 let quietAgeMS = Int((ProcessInfo.processInfo.systemUptime - lastProgressAt) * 1000)
                 return [
                     "turns=\(turns)",
                     "tailBodyObserved=\(recorder.bodies[last] != nil)",
                     "tailWasAttached=\(tailWasAttached)",
-                    "tailWasVisible=\(tailWasVisible)",
-                    "tailVisibleNow=\(visibleNow)",
-                    "clipBounds=\(lastObservedGeometry.map { NSStringFromRect($0.clipBounds) } ?? "n/a")",
-                    "documentSize=\(lastObservedGeometry.map { NSStringFromSize($0.documentSize) } ?? "n/a")",
-                    "tailFrameInClip=\(lastObservedGeometry.map { NSStringFromRect($0.tailFrame) } ?? "n/a")",
+                    "tailWasVisible=\(witnessedScrollView != nil)",
+                    "tailFrameInClipAtReveal=\(lastTailFrame.map { NSStringFromRect($0) } ?? "n/a")",
+                    "visible=\(lastViewport.map { NSStringFromRect($0.visible) } ?? "n/a")",
+                    "document=\(lastViewport.map { NSStringFromRect($0.documentBounds) } ?? "n/a")",
+                    "bottomGap=\(lastViewport.map { String(describing: $0.bottomGap) } ?? "n/a")",
                     "hostLayouts=\(fixture.host.layouts)",
                     "renderEvents=\(recorder.serial)",
                     "built=\(recorder.bodies.count)",
                     "measured=\(recorder.measuredRowCount)",
-                    "quietAgeMS=\(tailWasVisible ? String(quietAgeMS) : "n/a")"
+                    "quietAgeMS=\(witnessedScrollView != nil ? String(quietAgeMS) : "n/a")"
                 ].joined(separator: " ")
             }
             try await wait(fixture, seconds: 8, gate: "revealed tail", diagnostics: diagnostics) {
-                tailGeometry() != nil
+                let tailViews = recorder.attached(last, window: fixture.window)
+                tailWasAttached = tailWasAttached || !tailViews.isEmpty
+                guard recorder.bodies[last] != nil else { return false }
+                for tailView in tailViews {
+                    guard let scrollView = tailView.enclosingScrollView,
+                          let viewport = RevealViewport(scrollView: scrollView, window: fixture.window)
+                    else { continue }
+                    let clip = scrollView.contentView
+                    let tailFrame = clip.convert(tailView.bounds, from: tailView)
+                    lastViewport = viewport
+                    lastTailFrame = tailFrame
+                    if !clip.bounds.intersection(tailFrame).isEmpty {
+                        witnessedScrollView = scrollView
+                        return true
+                    }
+                }
+                return false
             }
-            tailWasVisible = true
+            let scrollView = try XCTUnwrap(witnessedScrollView)
 
+            // The fixed target is outside the lazy rows, with 16 points of padding.
+            // The macOS 14 sentinel can contribute another point and 12 points of spacing.
+            let expectedBottomGap: ClosedRange<CGFloat> = if #available(macOS 15.0, *) {
+                14 ... 18
+            } else {
+                14 ... 31
+            }
             var previousProgress: RevealProgress?
             try await wait(fixture, seconds: 8, gate: "settled reveal work", diagnostics: diagnostics) {
                 let now = ProcessInfo.processInfo.systemUptime
-                guard let geometry = tailGeometry() else {
+                let viewport = RevealViewport(scrollView: scrollView, window: fixture.window)
+                lastViewport = viewport
+                guard let viewport, expectedBottomGap.contains(viewport.bottomGap) else {
                     previousProgress = nil
                     lastProgressAt = now
                     return false
                 }
                 let progress = RevealProgress(
-                    geometry: geometry, hostLayouts: fixture.host.layouts, renderEvents: recorder.serial
+                    viewport: viewport, hostLayouts: fixture.host.layouts, renderEvents: recorder.serial
                 )
                 // Keep all counts since mount, including repeated work while layout converges.
                 if progress != previousProgress {
@@ -295,7 +320,7 @@
                 }
                 return now - lastProgressAt >= 0.25
             }
-            let viewport = try XCTUnwrap(previousProgress).geometry.clipBounds.size
+            let viewport = try XCTUnwrap(previousProgress).viewport.viewportSize
             let rows = fixture.store.snapshot.presentation.visibleRows.count
             let built = recorder.bodies.count
             let measured = recorder.measuredRowCount
