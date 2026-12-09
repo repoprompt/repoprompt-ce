@@ -1105,58 +1105,115 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         let pane = MountedPane(feed: feed)
         defer { pane.close() }
 
-        func layout() async throws {
-            for _ in 0 ..< 6 {
-                pane.host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(12))
-            }
+        let viewport = CGRect(origin: .zero, size: Self.viewport)
+        func firstRowIsVisible() -> Bool {
+            guard let position = pane.scrollPosition, position.topGap <= 18,
+                  let first = feed.frames[0] else { return false }
+            return first.intersects(viewport)
         }
 
-        try await layout()
+        func waitForPhase(_ phase: String, until ready: () -> Bool) async throws {
+            try await waitForLayout([pane], details: {
+                let position = pane.scrollPosition
+                return """
+                \(initialCount) initial rows, \(phase). Count \(feed.count), revision \(feed.revision), \
+                admitted \(String(describing: feed.admittedBottomCommandID)), pending \(String(describing: feed.requestID)), \
+                completed \(feed.completed), settled \(feed.settled), in flight \(feed.gate.isInFlight), \
+                current visible frames \(feed.visibleFrameCount), top gap \(String(describing: position?.topGap)), \
+                bottom gap \(String(describing: position?.bottomGap)), visible rect \(String(describing: position?.visible)).
+                """
+            }, until: ready)
+        }
+
         feed.count = initialCount
-        try await layout()
-        let scroll = try XCTUnwrap(Self.scrollView(in: pane.host))
-
-        func bottomGap() -> CGFloat? {
-            scroll.documentView.map { $0.frame.height - scroll.documentVisibleRect.maxY }
-        }
-
         for step in 0 ..< 3 {
             if step > 0 {
                 feed.command = .top
-                try await layout()
+                try await waitForPhase("return to top before reveal \(step)") { firstRowIsVisible() }
                 feed.count += 1
             }
             feed.revision = step + 1
-            feed.command = .bottom(UUID())
-            // The scroll driver returns before the lazy stack has finished laying out its tail.
-            try await waitForLayout([pane]) {
-                guard feed.settled >= step + 1, !feed.gate.isInFlight, let gap = bottomGap() else { return false }
-                return abs(gap - 16) <= 2
+            // Wait for a visible row measured at the new count and revision before issuing the command.
+            try await waitForPhase("mount current rows before reveal \(step)") { firstRowIsVisible() }
+            let commandID = UUID()
+            feed.command = .bottom(commandID)
+            var stablePasses = 0
+            try await waitForPhase("settle bottom reveal \(step), command \(commandID)") {
+                let gapMatches = pane.scrollPosition.map { abs($0.bottomGap - 16) <= 2 } ?? false
+                let landed = gapMatches && feed.admittedBottomCommandID == commandID
+                    && feed.settled >= step + 1 && !feed.gate.isInFlight && feed.visibleFrameCount > 0
+                stablePasses = landed ? stablePasses + 1 : 0
+                return stablePasses == 3
             }
             XCTAssertEqual(feed.completed, step + 1, "Unexpected scroll count at \(initialCount) rows, step \(step)")
             XCTAssertEqual(feed.settled, step + 1)
-            XCTAssertEqual(try XCTUnwrap(bottomGap()), 16, accuracy: 2)
-            XCTAssertGreaterThan(feed.visibleFrameCount, 0)
+            XCTAssertEqual(try XCTUnwrap(pane.scrollPosition).bottomGap, 16, accuracy: 2)
         }
 
         XCTAssertFalse(pane.window.isVisible)
         guard checkDetached else { return }
-        let clip = scroll.contentView
-        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY - 700))
-        scroll.reflectScrolledClipView(clip)
-        try await layout()
-        let viewport = CGRect(origin: .zero, size: Self.viewport)
+        let bottom = try XCTUnwrap(pane.scrollPosition)
+        let clip = bottom.scroll.contentView
+        let direction: CGFloat = clip.isFlipped ? -1 : 1
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + 700 * direction))
+        bottom.scroll.reflectScrolledClipView(clip)
+        var lastVisibleRect: CGRect?
+        var stablePasses = 0
+        try await waitForPhase("settle a native scroll away from bottom") {
+            guard let position = pane.scrollPosition, position.bottomGap > 32,
+                  abs(position.visible.minY - bottom.visible.minY) > 32, feed.visibleFrameCount > 0
+            else {
+                lastVisibleRect = nil
+                stablePasses = 0
+                return false
+            }
+            stablePasses = lastVisibleRect.map { abs($0.minY - position.visible.minY) < 1 } == true ? stablePasses + 1 : 0
+            lastVisibleRect = position.visible
+            return stablePasses == 3
+        }
         let anchor = try XCTUnwrap(feed.frames.filter { $0.value.intersects(viewport) }.min { $0.value.minY < $1.value.minY })
         for i in 0 ..< 8 {
             feed.revision += 1
             if i.isMultiple(of: 2) { feed.count += 1 }
-            try await layout()
+            var previousAnchor: (row: CGFloat, clip: CGFloat, bottomGap: CGFloat)?
+            var stableAnchorPasses = 0
+            try await waitForPhase("settle detached anchor after update \(i)") {
+                guard let frame = feed.frames[anchor.key], let position = pane.scrollPosition else {
+                    previousAnchor = nil
+                    stableAnchorPasses = 0
+                    return false
+                }
+                let sample = (row: frame.minY, clip: position.visible.minY, bottomGap: position.bottomGap)
+                let stable = previousAnchor.map {
+                    abs($0.row - sample.row) < 0.5 && abs($0.clip - sample.clip) < 0.5
+                        && abs($0.bottomGap - sample.bottomGap) < 0.5
+                } ?? false
+                stableAnchorPasses = stable ? stableAnchorPasses + 1 : 1
+                previousAnchor = sample
+                return stableAnchorPasses == 3
+            }
             let current = try XCTUnwrap(feed.frames[anchor.key])
             XCTAssertEqual(current.minY, anchor.value.minY, accuracy: 1)
+            XCTAssertGreaterThan(try XCTUnwrap(pane.scrollPosition).bottomGap, 32)
         }
         XCTAssertEqual(feed.completed, 3)
+        XCTAssertEqual(feed.settled, 3)
         XCTAssertFalse(pane.window.isVisible)
+    }
+
+    private struct ScrollPosition {
+        let scroll: NSScrollView
+        let visible: CGRect
+        let bounds: CGRect
+        let flipped: Bool
+
+        var topGap: CGFloat {
+            flipped ? visible.minY - bounds.minY : bounds.maxY - visible.maxY
+        }
+
+        var bottomGap: CGFloat {
+            flipped ? bounds.maxY - visible.maxY : visible.minY - bounds.minY
+        }
     }
 
     @MainActor
@@ -1173,6 +1230,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             window.contentView = host
         }
 
+        var scrollPosition: ScrollPosition? {
+            guard let scroll = AgentTranscriptBottomRevealTests.scrollView(in: host),
+                  scroll.window === window, let document = scroll.documentView else { return nil }
+            return ScrollPosition(scroll: scroll, visible: scroll.documentVisibleRect, bounds: document.bounds, flipped: document.isFlipped)
+        }
+
         func close() {
             feed.cancelReveal()
             feed.heldWitness = nil
@@ -1181,15 +1244,21 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         }
     }
 
-    private func waitForLayout(_ panes: [MountedPane], until ready: () -> Bool) async throws {
+    private struct HostedLayoutTimeout: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private func waitForLayout(
+        _ panes: [MountedPane], details: () -> String = { "" }, until ready: () -> Bool
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
-        repeat {
+        while true {
             panes.forEach { $0.host.layoutSubtreeIfNeeded() }
             if ready() { return }
+            guard ContinuousClock.now < deadline else { break }
             try await Task.sleep(for: .milliseconds(12))
-        } while ContinuousClock.now < deadline
-        XCTFail("Hosted transcript did not reach the expected layout or request state")
-        throw CocoaError(.userCancelled)
+        }
+        throw HostedLayoutTimeout(description: "Hosted transcript did not reach the expected layout or request state. \(details())")
     }
 
     private static func scrollView(in view: NSView) -> NSScrollView? {
@@ -1246,18 +1315,30 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             pending = nil
         }
 
-        var frames: [Int: CGRect] = [:]
+        var observedFrames: [Int: ObservedFrame] = [:]
+        var frames: [Int: CGRect] {
+            observedFrames.compactMapValues { observation in
+                observation.count == count && observation.revision == revision ? observation.frame : nil
+            }
+        }
+
         var visibleFrameCount: Int {
             frames.values.count(where: { $0.intersects(CGRect(origin: .zero, size: AgentTranscriptBottomRevealTests.viewport)) })
         }
     }
 
+    private struct ObservedFrame: Equatable {
+        let count: Int
+        let revision: Int
+        let frame: CGRect
+    }
+
     private enum FramesKey: PreferenceKey {
-        static var defaultValue: [Int: CGRect] {
+        static var defaultValue: [Int: ObservedFrame] {
             [:]
         }
 
-        static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        static func reduce(value: inout [Int: ObservedFrame], nextValue: () -> [Int: ObservedFrame]) {
             value.merge(nextValue(), uniquingKeysWith: { _, last in last })
         }
     }
@@ -1266,22 +1347,27 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         @ObservedObject var feed: Feed
 
         var body: some View {
+            let count = feed.count
+            let revision = feed.revision
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             Color.clear.frame(height: 1).id("top")
-                            ForEach(0 ..< feed.count, id: \.self) { index in
+                            ForEach(0 ..< count, id: \.self) { index in
+                                let tailHeight = index >= count - 3 ? revision * 31 : 0
                                 Text(feed.label(at: index))
-                                    .frame(height: CGFloat(32 + ((index * 37 + (index >= feed.count - 3 ? feed.revision * 31 : 0)) % 170)))
+                                    .frame(height: CGFloat(32 + ((index * 37 + tailHeight) % 170)))
                                     .background {
                                         GeometryReader { geometry in
-                                            Color.clear.preference(key: FramesKey.self, value: [index: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))])
+                                            let frame = geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
+                                            let observation = ObservedFrame(count: count, revision: revision, frame: frame)
+                                            Color.clear.preference(key: FramesKey.self, value: [index: observation])
                                         }
                                     }
                                     .modifier(TranscriptBottomRevealWitness(
-                                        requestID: index == feed.count - 1 ? feed.requestID : nil,
-                                        presentationRevision: index == feed.count - 1 ? feed.revision : 0
+                                        requestID: index == count - 1 ? feed.requestID : nil,
+                                        presentationRevision: index == count - 1 ? revision : 0
                                     ))
                                     .id(feed.mountedID(at: index))
                             }
@@ -1297,7 +1383,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 .id(feed.mount)
                 .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
                 .onChange(of: feed.mount) { _, _ in feed.cancelReveal() }
-                .onPreferenceChange(FramesKey.self) { feed.frames = $0 }
+                .onPreferenceChange(FramesKey.self) { feed.observedFrames = $0 }
                 .onPreferenceChange(TranscriptBottomRevealFrameKey.self) { frame in
                     guard let frame, frame.requestID == feed.requestID, frame.isVisible(in: AgentTranscriptBottomRevealTests.viewport) else { return }
                     let complete = { apply(.row(frame, viewport: AgentTranscriptBottomRevealTests.viewport), proxy: proxy) }
