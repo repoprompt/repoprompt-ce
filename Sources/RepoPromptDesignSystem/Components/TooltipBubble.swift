@@ -73,6 +73,7 @@ package struct TooltipContent {
 // MARK: - Modifier
 
 /// ──────────────────────────────────
+@MainActor
 private struct HoverTooltipModifier: ViewModifier {
     let tooltipContent: TooltipContent?
     let placement: TooltipPlacement
@@ -84,9 +85,12 @@ private struct HoverTooltipModifier: ViewModifier {
     /// Forces AnchorGeometryView to re-report when hover starts (fixes ScrollView offset staleness).
     @State private var anchorRefreshID: UInt64 = 0
 
-    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    /// Read lazily on the main actor (body/hover callbacks) instead of capturing the
+    /// `@MainActor` singleton in a stored property initializer. Every `.hoverTooltip`
+    /// call constructs this struct, and eagerly touching `GlobalSettingsStore.shared`
+    /// during construction crashed with EXC_BAD_ACCESS (REPOPROMPT-1H5).
     private var showTooltips: Bool {
-        globalSettings.showTooltips()
+        GlobalSettingsStore.shared.showTooltips()
     }
 
     private var preset: FontScalePreset {
@@ -111,9 +115,12 @@ private struct HoverTooltipModifier: ViewModifier {
             .onDisappear {
                 rt.cleanup(resetContext: true)
             }
-            .onChange(of: showTooltips) { _, enabled in
-                if !enabled {
-                    rt.cleanup()
+            .onReceive(GlobalSettingsStore.shared.objectWillChange) { _ in
+                // `objectWillChange` fires before the new value is stored; re-check next turn.
+                Task { @MainActor in
+                    if !GlobalSettingsStore.shared.showTooltips() {
+                        rt.cleanup()
+                    }
                 }
             }
     }
