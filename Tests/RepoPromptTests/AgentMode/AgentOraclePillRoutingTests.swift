@@ -2125,6 +2125,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             name: "Streaming Lane 0",
             messages: [StoredMessage(isUser: false, rawText: "Initial stream")]
         )
+        let lane1Question = "Review the architecture"
         var lane1 = ChatSession(
             workspaceID: fixture.workspace.id,
             composeTabID: fixture.tabID,
@@ -2132,8 +2133,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             oracleLaneIndex: 1,
             name: "Settled Lane 1",
             messages: [
-                StoredMessage(isUser: true, rawText: "Review the architecture"),
-                StoredMessage(isUser: false, rawText: longMarkdown)
+                // Legacy histories can decode multiple messages with the same sequence index.
+                StoredMessage(isUser: true, rawText: lane1Question, sequenceIndex: 0),
+                StoredMessage(isUser: false, rawText: longMarkdown, sequenceIndex: 0)
             ]
         )
         lane0.fileURL = try await vm.chatData.saveChatSession(lane0, for: fixture.workspace)
@@ -2141,6 +2143,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         vm.sessions = [lane0.listStub(), lane1.listStub()]
         _ = await vm.ensureSessionMessagesLoaded(lane0.id)
         _ = await vm.ensureSessionMessagesLoaded(lane1.id)
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.id), lane1.messages.map(\.id))
         vm.currentSessionID = lane0.id
         let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
         // Mark Lane 0 actively streaming before mounting the popover so neither
@@ -2241,7 +2244,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(wholeModelPublications, 0)
         let postStreamLayoutCount = try await awaitQuiescentLayout(after: "sibling streaming")
         XCTAssertLessThan(postStreamLayoutCount, layoutPassBudget, "Sibling streaming must keep layout passes bounded")
-        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).last?.content, longMarkdown)
+        XCTAssertEqual(vm.messagesSnapshot(for: lane1.id).map(\.content), [lane1Question, longMarkdown])
     }
 
     @MainActor
