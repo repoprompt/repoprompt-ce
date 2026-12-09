@@ -311,12 +311,16 @@ package actor AgentContextFileBrowseService {
     private static let fuzzyThreshold = 0.85
     private static let indexCandidateMultiplier = 8
     private static let minimumIndexCandidateLimit = 64
+    private static let maxCachedSearchIndexes = 8
+    private static let maxCachedFolderDescendantEntriesPerRoot = 128
     private static let logger = Logger(subsystem: "com.repoprompt.agents", category: "ContextFileBrowse")
 
     private let store: WorkspaceFileContextStore
     private let indexedSearch: IndexedSearch?
     private var treeIndexesByRootID: [UUID: RootTreeIndex] = [:]
     private var searchIndexesByKey: [SearchIndexKey: StoreSearchIndex] = [:]
+    private var searchIndexAccessSequenceByKey: [SearchIndexKey: UInt64] = [:]
+    private var nextSearchIndexAccessSequence: UInt64 = 0
 
     package init(store: WorkspaceFileContextStore, searchService: WorkspaceSearchService?) {
         self.store = store
@@ -345,7 +349,30 @@ package actor AgentContextFileBrowseService {
                 && key.projectionIdentity == projectionIdentity
                 && key.selectedRootID.map(retainingRootIDs.contains) != false
         }
+        searchIndexAccessSequenceByKey = searchIndexAccessSequenceByKey.filter { key, _ in
+            searchIndexesByKey[key] != nil
+        }
     }
+
+    package func clearCaches() {
+        treeIndexesByRootID.removeAll()
+        searchIndexesByKey.removeAll()
+        searchIndexAccessSequenceByKey.removeAll()
+    }
+
+    #if DEBUG
+        func cachedSearchIndexCountForTesting() -> Int {
+            searchIndexesByKey.count
+        }
+
+        func cachedTreeIndexCountForTesting() -> Int {
+            treeIndexesByRootID.count
+        }
+
+        func cachedFolderDescendantCountForTesting(rootID: UUID) -> Int {
+            treeIndexesByRootID[rootID]?.descendantsByFolderID.count ?? 0
+        }
+    #endif
 
     package func roots(lookupContext: WorkspaceLookupContext) async -> AgentContextFileBrowseRootsResult {
         guard lookupContext.bindingProjection?.isFullyMaterialized != false else {
@@ -399,6 +426,9 @@ package actor AgentContextFileBrowseService {
                 descendantRecords = cached
             } else {
                 descendantRecords = Self.resolveDescendants(folderID: folderID, index: index)
+                if index.descendantsByFolderID.count >= Self.maxCachedFolderDescendantEntriesPerRoot {
+                    index.descendantsByFolderID.removeAll(keepingCapacity: true)
+                }
                 index.descendantsByFolderID[folderID] = descendantRecords
                 treeIndexesByRootID[rootID] = index
             }
@@ -671,6 +701,8 @@ package actor AgentContextFileBrowseService {
         )
         let cached: StoreSearchIndex
         if let existing = searchIndexesByKey[key] {
+            nextSearchIndexAccessSequence &+= 1
+            searchIndexAccessSequenceByKey[key] = nextSearchIndexAccessSequence
             cached = existing
         } else {
             let entries = snapshot.entries.filter {
@@ -683,7 +715,24 @@ package actor AgentContextFileBrowseService {
             searchIndexesByKey = searchIndexesByKey.filter {
                 $0.key.rootScope != key.rootScope || $0.key.catalogGeneration == key.catalogGeneration
             }
+            searchIndexAccessSequenceByKey = searchIndexAccessSequenceByKey.filter {
+                searchIndexesByKey[$0.key] != nil
+            }
+            nextSearchIndexAccessSequence &+= 1
             searchIndexesByKey[key] = built
+            searchIndexAccessSequenceByKey[key] = nextSearchIndexAccessSequence
+            while searchIndexesByKey.count > Self.maxCachedSearchIndexes {
+                guard let victimKey = searchIndexesByKey.keys
+                    .filter({ $0 != key })
+                    .min(by: {
+                        (searchIndexAccessSequenceByKey[$0] ?? 0) < (searchIndexAccessSequenceByKey[$1] ?? 0)
+                    })
+                else {
+                    break
+                }
+                searchIndexesByKey.removeValue(forKey: victimKey)
+                searchIndexAccessSequenceByKey.removeValue(forKey: victimKey)
+            }
             cached = built
         }
         let hits = await cached.index.search(query, limit: limit)

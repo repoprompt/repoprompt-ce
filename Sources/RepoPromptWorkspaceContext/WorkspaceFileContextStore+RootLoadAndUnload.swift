@@ -1391,6 +1391,17 @@ extension WorkspaceFileContextStore {
             appliedIndexGenerationsByRootID.removeValue(forKey: rootID)
             catalogGenerationsByRootID.removeValue(forKey: rootID)
             fileExtensionSummariesByRootID.removeValue(forKey: rootID)
+            rootCatalogShardWeakReferencesByRootID.removeValue(forKey: rootID)
+            for (flightKey, flight) in inFlightCodemapGraphIndexCatalogShardBuilds
+                where flightKey.rootEpoch.rootID == rootID
+            {
+                flight.task.cancel()
+                inFlightCodemapGraphIndexCatalogShardBuilds.removeValue(forKey: flightKey)
+            }
+            pruneSessionCatalogGenerationStates(
+                unloadedRootID: rootID,
+                unloadedRootPath: state.root.standardizedFullPath
+            )
             #if DEBUG
                 publicationInvalidationHistoryByRootID.removeValue(forKey: rootID)
                 scopedIngressBarrierLaunchCountsByRootID.removeValue(forKey: rootID)

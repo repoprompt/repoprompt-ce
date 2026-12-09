@@ -208,7 +208,8 @@ extension WorkspaceFileContextStore {
             for: selectedRoots,
             requirement: requirement
         )
-        let matchingShards = preparedShards.flatMap { shards -> [RootCatalogShard]? in
+        let matchingShards = preparedShards.flatMap { batch -> [RootCatalogShard]? in
+            let shards = batch.shards
             guard shards.count == selectedRoots.count,
                   zip(selectedRoots, shards).allSatisfy({ root, shard in
                       shard.key == rootCatalogShardKey(for: root) && shard.pathSearchIndex != nil
