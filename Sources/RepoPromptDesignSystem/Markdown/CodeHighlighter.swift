@@ -29,7 +29,8 @@ enum CodeHighlighter {
     ///   ‑ code:       The plain-text source (must match `attributed.string`).
     static func applyHighlighting(
         to attributed: NSMutableAttributedString,
-        code: String
+        code: String,
+        darkAppearance: Bool? = nil
     ) {
         let length = code.utf16.count
         guard length > 0 else { return }
@@ -38,7 +39,7 @@ enum CodeHighlighter {
         let ceiling = htmlDense ? htmlSoftMaxLength : softMaxLength
         guard length <= ceiling else { return }
 
-        let dark = isDarkMode()
+        let dark = darkAppearance ?? isDarkMode()
         let chunks = chunkRanges(for: code)
         guard !chunks.isEmpty else { return }
 
@@ -261,7 +262,9 @@ enum CodeHighlighter {
         var examined = 0
         var angleCount = 0
         for scalar in s.unicodeScalars {
-            if examined >= sampleLimit { break }
+            if examined >= sampleLimit {
+                break
+            }
             examined &+= 1
             if scalar.value == 60 || scalar.value == 62 {
                 angleCount &+= 1
@@ -281,7 +284,9 @@ enum CodeHighlighter {
             let endExclusive = min(start + chunkSizeUTF16, len)
             ranges.append(NSRange(location: start, length: endExclusive - start))
 
-            if endExclusive == len { break }
+            if endExclusive == len {
+                break
+            }
             start = max(endExclusive - chunkOverlapUTF16, start + 1)
         }
         return ranges

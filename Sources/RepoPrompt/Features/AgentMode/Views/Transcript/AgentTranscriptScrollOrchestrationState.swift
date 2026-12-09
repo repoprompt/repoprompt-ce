@@ -6,8 +6,24 @@ import SwiftUI
 
 struct AgentTranscriptScrollViewState {
     var presentation = TranscriptPresentationViewState()
-    var attachment = FollowAttachmentState()
-    var bottomAffordance = AgentTranscriptBottomAffordanceState()
+}
+
+/// Tiny reactive store observed exclusively by the floating scroll-to-bottom overlay button
+/// so toggling near-bottom / follow attachment during scrolling never invalidates the
+/// transcript `ScrollView` or `LazyVStack`.
+@MainActor
+final class AgentTranscriptScrollOverlayButtonStore: ObservableObject {
+    @Published private(set) var showScrollToBottom = false
+    @Published private(set) var showStressForceDetach = false
+
+    func update(showScrollToBottom: Bool, showStressForceDetach: Bool) {
+        if self.showScrollToBottom != showScrollToBottom {
+            self.showScrollToBottom = showScrollToBottom
+        }
+        if self.showStressForceDetach != showStressForceDetach {
+            self.showStressForceDetach = showStressForceDetach
+        }
+    }
 }
 
 // MARK: - 2a. TranscriptPresentationViewState
@@ -15,14 +31,11 @@ struct AgentTranscriptScrollViewState {
 struct TranscriptPresentationViewState {
     var legacyIsNearBottom = false
     var transcriptScrollResetRevision = 0
-    var activationRepaintRemountKey: AgentTranscriptRehydrateRetryKey?
-    var activationRepaintRemountCount = 0
     var showCompressedHistory = false
     var transcriptBlockExpansion: [String: Bool] = [:]
     var transcriptBlockDefaultExpansion: [String: Bool] = [:]
     var composerBottomInset: CGFloat = 0
     var transcriptBottomClearance: CGFloat = 0
-    var didChatChange = false
 }
 
 struct AgentTranscriptBottomAffordanceState: Equatable {
@@ -42,7 +55,12 @@ struct AgentTranscriptBottomAffordanceState: Equatable {
 /// properties — mutations must never trigger SwiftUI view invalidation.
 @MainActor
 final class AgentTranscriptScrollEngine: ObservableObject {
+    var attachment = FollowAttachmentState()
+    var bottomAffordance = AgentTranscriptBottomAffordanceState()
+    let scrollOverlayButtonStore = AgentTranscriptScrollOverlayButtonStore()
     var scrollMetrics = AgentTranscriptScrollMetrics()
+    var viewportSize: CGSize = .zero
+    var lastHandledTranscriptPresentation: AgentTranscriptPresentationSnapshot?
     var pendingCompressionRestoreStrategy: AgentTranscriptCompressionRestoreStrategy?
     var hasUserInteractedWithScroll = false
     var isUserInteractingWithScroll = false
@@ -140,7 +158,11 @@ struct RehydrateRestoreState {
     var phase: AgentTranscriptRehydrateRestorePhase = .idle
     var layoutPassToken: UInt64 = 0
     var lastSettledRetryKey: AgentTranscriptRehydrateRetryKey?
+    var settledLiveBottomRetryCount = 0
     var currentLayoutSampleKey: AgentTranscriptRehydrateRetryKey?
+    var activationRepaintRemountKey: AgentTranscriptRehydrateRetryKey?
+    var activationRepaintRemountCount = 0
+    var didChatChange = false
     var coldRestoreStartedAt: Date?
     var scrollResponsivenessSuppressedUntil: Date?
     var pinnedJumpTelemetrySuppressedUntil: Date?
@@ -153,6 +175,7 @@ struct RehydrateRestoreState {
         phase = .idle
         layoutPassToken = 0
         lastSettledRetryKey = nil
+        settledLiveBottomRetryCount = 0
         currentLayoutSampleKey = nil
         coldRestoreStartedAt = nil
         // Note: suppressions intentionally NOT cleared here — they have their own TTL.

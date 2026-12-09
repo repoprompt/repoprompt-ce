@@ -543,3 +543,115 @@ struct AgentCrossSessionAttributionBadge: View {
 }
 
 // A bubble view for displaying agent chat items (user, assistant, tool calls, etc.)
+
+struct AgentAssistantChunkRowInputs: Equatable {
+    let itemID: UUID
+    let tabID: UUID?
+    let windowID: Int
+    let chunk: AgentTranscriptRenderEntries.AssistantChunk
+    let isStreamingTail: Bool
+    let footerCopyText: String
+    let footerTimestamp: Date?
+    let footerRuntimeFooter: AgentMessageRuntimeFooter?
+    let footerRunInteraction: AgentRunInteractionUISnapshot?
+}
+
+/// Top-level `LazyVStack` leaf for one append-stable chunk of a long assistant message.
+/// Frozen chunks omit `item.text` and live streaming flags from their inputs so they stay
+/// `Equatable`-unchanged across every subsequent delta while offscreen chunks remain culled.
+@MainActor
+struct AgentAssistantChunkRow: View, @MainActor Equatable {
+    @Environment(\.handoffOmittedImageCount) private var omittedHandoffImageCount
+    let inputs: AgentAssistantChunkRowInputs
+    let agentModeVM: AgentModeViewModel
+    let promptManager: PromptViewModel
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.inputs == rhs.inputs
+            && lhs.agentModeVM === rhs.agentModeVM
+            && lhs.promptManager === rhs.promptManager
+    }
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                MarkdownTextView(
+                    text: inputs.chunk.slice.text,
+                    isMarkdown: true,
+                    allowInteraction: true,
+                    bareURLLinkificationPolicy: .httpHTTPSOnly,
+                    suppressBareLinksTouchingEndBoundary: inputs.isStreamingTail,
+                    preservesTrailingParagraphBreak: !inputs.chunk.isLastChunk,
+                    renderCadence: inputs.isStreamingTail ? .streamingCoalesced : .immediate,
+                    allowsStreamingSegmentation: false
+                )
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if inputs.chunk.isLastChunk, let footerTimestamp = inputs.footerTimestamp {
+                    let config = footerHandoffConfig
+                    MessageFooterStrip(
+                        text: inputs.footerCopyText,
+                        timestamp: footerTimestamp,
+                        isTrailing: false,
+                        handoffConfig: config,
+                        hasHandoffButton: config != nil,
+                        runtimeFooter: inputs.footerRuntimeFooter
+                    )
+                }
+            }
+
+            Spacer(minLength: 60)
+        }
+        #if DEBUG
+        .environment(\.agentTranscriptProbeRowID, inputs.itemID)
+        #endif
+        .environment(\.markdownFileLinkOpener, MarkdownFileLinkOpener { target in
+            await promptManager.fileManager.openFileForMarkdownLink(target)
+        })
+        .contextMenu {
+            Button("Copy Text") {
+                let text: String = if inputs.chunk.isLastChunk {
+                    inputs.footerCopyText
+                } else if let tabID = inputs.tabID,
+                          let full = agentModeVM.sessions[tabID]?.items.first(where: { $0.id == inputs.itemID })?.text
+                {
+                    full
+                } else {
+                    inputs.chunk.slice.text
+                }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+            .disabled(inputs.chunk.slice.text.isEmpty && inputs.footerCopyText.isEmpty)
+        }
+    }
+
+    private var footerHandoffConfig: AgentHandoffConfig? {
+        guard let runInteraction = inputs.footerRunInteraction,
+              runInteraction.canForkCurrentSession
+        else {
+            return nil
+        }
+        let itemID = inputs.itemID
+        return AgentHandoffConfig(
+            itemID: itemID,
+            defaultDestinationAgent: runInteraction.selectedAgent,
+            defaultModelRaw: runInteraction.selectedModelRaw,
+            defaultReasoningEffortRaw: runInteraction.selectedReasoningEffortRaw,
+            availableAgentsProvider: { [weak agentModeVM] in agentModeVM?.availableAgents ?? [] },
+            modelOptionsProvider: { [weak agentModeVM] agent in agentModeVM?.modelOptions(for: agent) ?? [] },
+            windowID: inputs.windowID,
+            buildPayloadForClipboard: { [weak agentModeVM] in await agentModeVM?.buildHandoffPayload(upToItemID: itemID) ?? "" },
+            performHandoff: { [weak agentModeVM] selection in
+                guard let vm = agentModeVM else { return }
+                try await vm.prepareHandoffToNewTab(
+                    upToItemID: itemID, destinationAgent: selection.agent,
+                    destinationModelRaw: selection.modelRaw, destinationReasoningEffortRaw: selection.reasoningEffortRaw,
+                    missingImagePolicy: .omitMissingImagesForHumanHandoff,
+                    onImagesOmitted: { omittedHandoffImageCount.wrappedValue = $0 }
+                )
+            }
+        )
+    }
+}

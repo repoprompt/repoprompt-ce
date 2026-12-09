@@ -5,7 +5,7 @@ import Foundation
 ///
 /// Keep this disabled by default. Call sites that render trusted prose can opt in;
 /// code, tool output, diffs, logs, JSON, and other non-prose surfaces should not.
-package enum BareURLLinkificationPolicy: Equatable {
+package enum BareURLLinkificationPolicy: Equatable, Hashable {
     case disabled
     case httpHTTPSOnly
 

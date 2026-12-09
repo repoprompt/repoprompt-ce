@@ -2912,6 +2912,31 @@ extension AgentTranscriptRestorationLifecycleTests {
 /// values deduplicate, and outgoing auxiliary state never survives target replacement.
 @MainActor
 final class AgentTranscriptPaneSnapshotPublicationTests: XCTestCase {
+    func testSelectingCodexTabPreservesTheNativeAssistantBuffer() throws {
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
+        )
+        viewModel.test_setCurrentTabIDOverride(UUID())
+        let session = viewModel.session(for: UUID())
+        session.selectedAgent = .codexExec
+        session.runState = .running
+        let scope = CodexNativeSessionController.ItemScope(turnID: "turn", itemID: "assistant")
+        session.pendingCodexAssistantScope = scope
+        viewModel.codexCoordinator.test_enqueueAssistantDelta("Buffered reply", session: session)
+
+        viewModel.test_setCurrentTabIDOverride(session.tabID)
+        XCTAssertTrue(viewModel.canBuildOrPublishActiveTranscriptBindings(for: session))
+        viewModel.applySessionToBindings(session)
+        XCTAssertEqual(session.pendingAssistantDelta, "Buffered reply")
+        XCTAssertTrue(session.items.isEmpty)
+
+        viewModel.codexCoordinator.test_flushPendingAssistantDelta(session)
+        XCTAssertEqual(session.items.map(\.text), ["Buffered reply"])
+        let assistant = try XCTUnwrap(session.items.first)
+        XCTAssertEqual(session.codexAssistantRowIDByScope[scope], assistant.id)
+    }
+
     /// A loading frame published after a non-empty saved payload applied is not that scope's committed
     /// projection; content ownership is not re-guessed from the selected session.
     func testLoadingFrameAfterAppliedContentIsRestoringNotWelcome() async throws {
