@@ -104,8 +104,8 @@ extension AgentSessionRuntimeHost {
             backgroundControl: { args, _, cancel in
                 try await control.executeBackgroundOracleControl(args: args, caller: caller, cancel: cancel)
             },
-            startBackground: { args, context, caller, id in
-                try await control.start(args: args, caller: caller, invocationID: id, prepare: {
+            startBackground: { args, context, caller, id, publicationHandoff in
+                try await control.start(args: args, caller: caller, invocationID: id, publicationHandoff: publicationHandoff, prepare: {
                     try await foreground.prepareBackground(args, context: context, worker: retained)
                 })
             },

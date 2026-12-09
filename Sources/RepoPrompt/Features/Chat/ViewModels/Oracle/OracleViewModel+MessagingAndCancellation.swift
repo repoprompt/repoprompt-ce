@@ -60,7 +60,8 @@ extension OracleViewModel {
     @MainActor
     func editAndResendMessage(messageId: UUID, newContent: String) async {
         guard !newContent.isEmpty else { return }
-        guard let session = currentSession else { return }
+        guard let session = currentSession,
+              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: session.id) == nil else { return }
         let liveMessages = messageStore[session.id] ?? messages
 
         // Find the message to edit
@@ -145,7 +146,10 @@ extension OracleViewModel {
     }
 
     func beginPhysicalOracleTurn(sessionID: UUID, workspaceID: UUID?) throws -> OracleHistoryAdmission.Turn {
-        try OracleHistoryAdmission.shared.beginTurn(
+        guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else {
+            throw ChatToolError.invalidParams("Oracle work is busy. Collect its result before continuing.")
+        }
+        return try OracleHistoryAdmission.shared.beginTurn(
             sessionID: sessionID, workspaceID: workspaceID, workspace: workspaceForOracleAdmission(workspaceID), origin: .physical(ObjectIdentifier(self))
         )
     }
@@ -204,6 +208,7 @@ extension OracleViewModel {
             targetSessionID = currentSessionID
         }
 
+        if backgroundJob == nil, OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: targetSessionID) != nil { return nil }
         let admission = OracleHistoryAdmission.shared
         if let incumbent = admission.activeTurn(for: targetSessionID), incumbent.queryID != reservedTurn?.queryID {
             guard incumbent.origin == .physical(ObjectIdentifier(self)), physicalOracleWork[incumbent.queryID] != nil else { return nil }
@@ -1015,7 +1020,8 @@ extension OracleViewModel {
 
     @MainActor
     func resendLastMessage() {
-        guard let sessionID = currentSessionID, !isSessionStreaming(sessionID) else { return }
+        guard let sessionID = currentSessionID, !isSessionStreaming(sessionID),
+              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
         guard let lastUserMessageIndex = messages.lastIndex(where: { $0.isUser }) else { return }
 
         let lastUserContent = messages[lastUserMessageIndex].content
@@ -1033,6 +1039,7 @@ extension OracleViewModel {
 
     @MainActor
     func clearChat() async {
+        if let id = currentSessionID, OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) != nil { return }
         if messages.isEmpty { return }
         if let session = currentSession, session.oracleGroupID != nil {
             await deleteSession(session)
@@ -1052,9 +1059,10 @@ extension OracleViewModel {
     }
 
     func cancelReponseForUI() {
+        guard let sessionID = currentSessionID else { return }
+        if OracleBackgroundInvocationRegistry.shared.cancelSingle(chatID: sessionID) { return }
         Task { [weak self] in
-            guard let self, let sessionID = currentSessionID else { return }
-            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: false)
+            await self?.cancelAIResponse(in: sessionID, skipPartialParseAndSave: false)
         }
     }
 
@@ -1334,6 +1342,7 @@ extension OracleViewModel {
 
     @MainActor
     func renameSession(id: UUID, newName: String) {
+        guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: id) == nil else { return }
         guard !newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             print("Cannot rename session to an empty name.")
             return

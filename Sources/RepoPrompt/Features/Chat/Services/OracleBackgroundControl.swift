@@ -29,6 +29,23 @@ struct OracleBackgroundControl {
     let store: DomainOracleConversationStore
     let projectionMatches: (OracleGroupDocument, _ provenance: OracleBackgroundExecution, _ caller: OracleBackgroundCaller) async -> Bool
     let querySnapshot: (OracleBackgroundInvocationRegistry.QueryIdentity, OracleBackgroundCaller) async -> QuerySnapshot
+    let recoverStandalone: (OracleBackgroundInvocationRegistry.SingleHandle, OracleBackgroundCaller) async -> ChatDataService.StandaloneRecovery
+    let resolveStandaloneChatID: (String, OracleBackgroundCaller) async -> UUID?
+
+    init(
+        store: DomainOracleConversationStore,
+        projectionMatches: @escaping (OracleGroupDocument, OracleBackgroundExecution, OracleBackgroundCaller) async -> Bool,
+        querySnapshot: @escaping (OracleBackgroundInvocationRegistry.QueryIdentity, OracleBackgroundCaller) async -> QuerySnapshot,
+        recoverStandalone: @escaping (OracleBackgroundInvocationRegistry.SingleHandle, OracleBackgroundCaller) async -> ChatDataService.StandaloneRecovery = { _, _ in .notFound },
+        resolveStandaloneChatID: @escaping (String, OracleBackgroundCaller) async -> UUID? = { raw, _ in UUID(uuidString: raw) }
+    ) {
+        self.store = store
+        self.projectionMatches = projectionMatches
+        self.querySnapshot = querySnapshot
+        self.recoverStandalone = recoverStandalone
+        self.resolveStandaloneChatID = resolveStandaloneChatID
+    }
+
     let askOracleToolName = MCPWindowToolName.askOracle
     let oracleChatLogToolName = MCPWindowToolName.oracleChatLog
     var backgroundRegistry: OracleBackgroundInvocationRegistry {
@@ -38,6 +55,7 @@ struct OracleBackgroundControl {
     struct Prepared {
         let isGrouped: Bool
         let existingGroup: OracleGroupID?
+        let singleChatID: UUID?
         let historyIsOpen: @MainActor () -> Bool
         let execute: @MainActor @Sendable (OracleBackgroundInvocationRegistry.Job) async throws -> Void
     }
@@ -46,16 +64,27 @@ struct OracleBackgroundControl {
         args: [String: Value],
         caller: OracleBackgroundCaller,
         invocationID: UUID,
+        publicationHandoff: OracleBackgroundPublicationHandoff? = nil,
         prepare: () async throws -> Prepared
     ) async throws -> Value {
         guard caller.admitsStart() else { return OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") }
         let registry = backgroundRegistry
         do {
+            if let rawChatID = args["chat_id"]?.stringValue,
+               let chatID = await resolveStandaloneChatID(rawChatID, caller),
+               registry.singleReservation(chatID: chatID) != nil || OracleHistoryAdmission.shared.activeTurn(for: chatID) != nil
+            {
+                return OracleBackgroundControl.backgroundEnvelope(.busy, reference: registry.liveSingle(chatID: chatID, owner: caller.owner), caller: caller)
+            }
             let prepared = try await prepare()
-            guard prepared.isGrouped else { return OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "group") }
             guard caller.admitsStart() else { return OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") }
             if let group = prepared.existingGroup, let busy = authorizedLiveBackground(groupID: group, caller: caller) {
                 return OracleBackgroundControl.backgroundEnvelope(.busy, reference: busy.reference, caller: caller)
+            }
+            if let chatID = prepared.singleChatID,
+               registry.singleReservation(chatID: chatID) != nil || OracleHistoryAdmission.shared.activeTurn(for: chatID) != nil
+            {
+                return OracleBackgroundControl.backgroundEnvelope(.busy, reference: registry.liveSingle(chatID: chatID, owner: caller.owner), caller: caller)
             }
             let admits = { caller.admitsStart() && prepared.historyIsOpen() }
             guard admits() else { return OracleBackgroundControl.backgroundEnvelope(.busy, caller: caller) }
@@ -67,8 +96,12 @@ struct OracleBackgroundControl {
             }
             // Install only after preparation/validation, without a suspension before registry reservation.
             // A different binding's outstanding drain must never lose its session Stop pointer.
-            let reference = try await registry.start(owner: caller.owner, runID: caller.runID, invocationID: invocationID, admissionIsCurrent: admits, settled: caller.settled, operation: prepared.execute)
+            let reference = try await registry.start(owner: caller.owner, runID: caller.runID, invocationID: invocationID, admissionIsCurrent: admits, settled: caller.settled, publicationHandoff: publicationHandoff, operation: prepared.execute)
             var receipt = OracleBackgroundControl.backgroundIdentity(reference, caller: caller)
+            if case .single = reference.target {
+                receipt["status"] = .string("running")
+                return .object(receipt)
+            }
             receipt.merge([
                 "status": .string("running"), "chat_id": .string(reference.members[0].publicChatID),
                 "oracle_count": .int(reference.members.count), "mode": args["mode"] ?? .string("chat"),
@@ -103,6 +136,9 @@ struct OracleBackgroundControl {
     }
 
     func backgroundBusyContinuation(chatID: String, caller: OracleBackgroundCaller) async -> Value? {
+        if let id = await resolveStandaloneChatID(chatID, caller), backgroundRegistry.singleReservation(chatID: id) != nil {
+            return Self.backgroundEnvelope(.busy, reference: backgroundRegistry.liveSingle(chatID: id, owner: caller.owner), caller: caller)
+        }
         guard let owner = try? OracleConversationOwner.appTab(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID),
               let lookup = try? OracleMemberLookup(publicChatID: chatID),
               let group = try? await store.load(member: lookup, owner: owner),
@@ -113,7 +149,10 @@ struct OracleBackgroundControl {
     }
 
     func executeBackgroundOracleControl(args: [String: Value], caller: OracleBackgroundCaller?, cancel: Bool) async throws -> Value {
-        let allowed = cancel ? ["op", "oracle_group_id", "oracle_turn_id"] : ["op", "oracle_group_id", "oracle_turn_id", "chat_id", "include_finished"]
+        let standaloneCancel = cancel && args["oracle_group_id"] == nil && args["chat_id"] != nil
+        let allowed = if cancel {
+            standaloneCancel ? ["op", "chat_id", "oracle_turn_id"] : ["op", "oracle_group_id", "oracle_turn_id"]
+        } else { ["op", "oracle_group_id", "oracle_turn_id", "chat_id", "include_finished"] }
         let unsupported = args.keys.filter { !$0.hasPrefix("_") && !allowed.contains($0) }.sorted()
         if !unsupported.isEmpty {
             throw MCPError.invalidParams("\(cancel ? askOracleToolName : oracleChatLogToolName) only accepts: \(allowed.joined(separator: ", ")). Unsupported args: \(unsupported.joined(separator: ", "))")
@@ -126,11 +165,21 @@ struct OracleBackgroundControl {
             guard let text = value.stringValue, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw OracleBackgroundContract.invalid("chat_id", expected: "non-empty string") }
             chatID = text.trimmingCharacters(in: .whitespacesAndNewlines)
         } else { chatID = nil }
-        if cancel, groupID == nil || turnID == nil { throw OracleBackgroundContract.invalidConstraint("cancel needs both Oracle IDs") }
+        let singleChatID = (groupID == nil && turnID.map { OracleBackgroundContract.isStandaloneTurnID($0.rawValue) } == true)
+            ? chatID.flatMap(UUID.init(uuidString:)) : nil
+        if standaloneCancel, singleChatID == nil {
+            throw OracleBackgroundContract.invalidConstraint("cancel needs oracle_turn_id and full chat_id UUID")
+        }
+        if cancel, !standaloneCancel, groupID == nil || turnID == nil {
+            throw OracleBackgroundContract.invalidConstraint("cancel needs both Oracle IDs")
+        }
         if turnID != nil, groupID == nil, chatID == nil { throw OracleBackgroundContract.invalidConstraint("turn ID needs group ID or chat_id") }
         if args["include_finished"] != nil, groupID != nil || chatID != nil || turnID != nil { throw OracleBackgroundContract.invalidConstraint("include_finished needs no selector") }
         guard let caller, caller.isCurrent else {
             return Self.backgroundEnvelope(.unsupported, reason: "session")
+        }
+        if let singleChatID, let turnID {
+            return await controlStandaloneBackground(.init(chatID: singleChatID, turnID: turnID.rawValue), caller: caller, cancel: cancel)
         }
         if groupID == nil, chatID == nil {
             return backgroundList(caller: caller, includeFinished: includeFinished)
@@ -247,7 +296,8 @@ struct OracleBackgroundControl {
     private func backgroundReloadPublished(reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) async -> Value {
         do {
             let owner = try OracleConversationOwner.appTab(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID)
-            let loaded = try await store.load(groupID: reference.groupID, owner: owner)
+            guard let groupID = reference.groupID else { return Self.backgroundEnvelope(.unavailable, caller: caller) }
+            let loaded = try await store.load(groupID: groupID, owner: owner)
             guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
             guard let document = loaded, let turn = document.turns.first(where: { $0.id == reference.turnID }),
                   turn.backgroundExecution == reference.provenance,
@@ -265,6 +315,69 @@ struct OracleBackgroundControl {
         return .object(object)
     }
 
+    private func controlStandaloneBackground(
+        _ handle: OracleBackgroundInvocationRegistry.SingleHandle, caller: OracleBackgroundCaller, cancel: Bool
+    ) async -> Value {
+        let registry = backgroundRegistry
+        if let item = registry.singleSnapshot(handle, owner: caller.owner) {
+            if !cancel { return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true)) }
+            guard item.phase.isLive else { return Self.backgroundEnvelope(.notRunning, reference: item.reference, caller: caller) }
+            guard (try? registry.cancel(owner: caller.owner, reference: item.reference)) == true else {
+                return Self.backgroundEnvelope(.notFound, caller: caller)
+            }
+            return Self.backgroundEnvelope(.cancelling, reference: item.reference, caller: caller)
+        }
+        if cancel { return Self.backgroundEnvelope(.notFound, caller: caller) }
+        if let owner = registry.singleReservation(chatID: handle.chatID) {
+            return Self.backgroundEnvelope(owner == caller.owner ? .unavailable : .notFound, caller: caller)
+        }
+        let saved = await recoverStandalone(handle, caller)
+        guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
+        if let item = registry.singleSnapshot(handle, owner: caller.owner), !cancel {
+            return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true))
+        }
+        let identity: [String: Value] = ["chat_id": .string(handle.chatID.uuidString), "oracle_turn_id": .string(handle.turnID.uuidString), "answer_ready": .bool(false)]
+        switch saved {
+        case .notFound:
+            return Self.backgroundEnvelope(.notFound, caller: caller)
+        case .interrupted:
+            guard case var .object(result) = Self.backgroundEnvelope(.interrupted, caller: caller) else { preconditionFailure() }
+            result.merge(identity) { _, value in value }
+            return .object(result)
+        case let .saved(text):
+            var result = identity
+            result["status"] = .string("recovered")
+            result["saved_text"] = .string(text)
+            result["message"] = .string("Saved assistant text; completion is unverified.")
+            return .object(result)
+        }
+    }
+
+    private static func standaloneBackgroundSnapshot(
+        _ item: OracleBackgroundInvocationRegistry.Snapshot, caller: OracleBackgroundCaller, includeAnswer: Bool
+    ) -> [String: Value] {
+        var result = backgroundIdentity(item.reference, caller: caller)
+        result["answer_ready"] = .bool(false)
+        switch item.phase {
+        case .preparing, .awaitingHandoff, .running: result["status"] = .string("running")
+        case .cancelling: result["status"] = .string("cancelling")
+        case .orphaned: result["status"] = .string("unavailable")
+        case .settled:
+            switch item.singleOutcome {
+            case let .completed(answer, saved):
+                result["status"] = .string("completed")
+                result["answer_ready"] = .bool(true)
+                if includeAnswer { result["answer"] = .string(answer) }
+                if !saved { result["message"] = .string("Final save failed; recovery after restart may be unavailable.") }
+            case .cancelled: result["status"] = .string("cancelled")
+            case .failed, nil:
+                result["status"] = .string("unavailable")
+                result["message"] = .string("Oracle did not complete this turn. Start a new call if needed.")
+            }
+        }
+        return result
+    }
+
     func backgroundList(caller: OracleBackgroundCaller, includeFinished: Bool) -> Value {
         let snapshot = backgroundRegistry.snapshot(for: caller.owner, includeFinished: includeFinished)
         let open = snapshot.invocations.filter(\.phase.isLive)
@@ -275,6 +388,9 @@ struct OracleBackgroundControl {
             "retention_limit": .int(OracleBackgroundInvocationRegistry.inactiveSessionLimit), "history_truncated": .bool(snapshot.historyTruncated),
             "backend": .string("app"), "context_id": .string(caller.owner.binding.tabID.uuidString), "agent_session_id": .string(caller.owner.binding.sessionID.uuidString),
             "turns": .array(snapshot.invocations.map { item in
+                if case .single = item.reference.target {
+                    return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: false))
+                }
                 var turn = Self.backgroundIdentity(item.reference, caller: caller)
                 turn["status"] = .string(item.phase == .orphaned ? "unavailable" : item.phase == .cancelling ? "cancelling" : item.phase.isLive ? "running" : item.groupStatus?.rawValue ?? "unavailable")
                 turn["lanes"] = .array(item.reference.members.map { member in
@@ -298,14 +414,21 @@ struct OracleBackgroundControl {
     }
 
     static func backgroundIdentity(_ reference: OracleBackgroundInvocationRegistry.Reference, caller: OracleBackgroundCaller) -> [String: Value] {
-        [
-            "oracle_group_id": .string(reference.groupID.rawValue.uuidString),
+        var identity: [String: Value] = [
             "oracle_turn_id": .string(reference.turnID.rawValue.uuidString),
             "agent_session_id": .string(reference.provenance.agentSessionID.uuidString),
             "agent_run_id": .string(reference.provenance.agentRunID.uuidString),
             "backend": .string("app"),
             "context_id": .string(caller.owner.binding.tabID.uuidString)
         ]
+        switch reference.target {
+        case let .grouped(id, _, _): identity["oracle_group_id"] = .string(id.rawValue.uuidString)
+        case let .single(handle, mode):
+            identity["chat_id"] = .string(handle.chatID.uuidString)
+            identity["mode"] = .string(mode)
+            identity["oracle_count"] = .int(1)
+        }
+        return identity
     }
 
     static func backgroundEnvelope(_ code: OracleBackgroundContract.ResultCode, reference: OracleBackgroundInvocationRegistry.Reference? = nil, caller: OracleBackgroundCaller? = nil, reason: String? = nil) -> Value {
@@ -318,7 +441,10 @@ struct OracleBackgroundControl {
         if [.busy, .notFound, .notRunning, .cancelling, .unavailable].contains(code) {
             var args: [String: Value] = ["op": .string("collect")]
             if let reference {
-                args["oracle_group_id"] = .string(reference.groupID.rawValue.uuidString)
+                switch reference.target {
+                case let .grouped(id, _, _): args["oracle_group_id"] = .string(id.rawValue.uuidString)
+                case let .single(handle, _): args["chat_id"] = .string(handle.chatID.uuidString)
+                }
                 args["oracle_turn_id"] = .string(reference.turnID.rawValue.uuidString)
             }
             object["next_action"] = .object(["tool": .string("oracle_chat_log"), "arguments": .object(args)])

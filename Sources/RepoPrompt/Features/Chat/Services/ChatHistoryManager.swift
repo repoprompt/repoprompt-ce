@@ -444,6 +444,40 @@ actor ChatDataService {
         }
     }
 
+    enum StandaloneRecovery {
+        case notFound
+        case interrupted
+        case saved(String)
+    }
+
+    func recoverStandaloneTurn(
+        chatID: UUID, turnID: UUID, workspace: WorkspaceModel, tabID: UUID, agentSessionID: UUID
+    ) async -> StandaloneRecovery {
+        guard OracleBackgroundContract.isStandaloneTurnID(turnID),
+              let folder = try? Self.resolvedWorkspaceFolderURL(for: workspace) else { return .notFound }
+        let workspaceID = workspace.id
+        let url = folder.appendingPathComponent("Chats/ChatSession-\(chatID.uuidString).json")
+        return await withCheckedContinuation { continuation in
+            Self.fileSaveQueue.async {
+                guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      let chat = try? JSONDecoder().decode(ChatSession.self, from: data),
+                      chat.id == chatID, chat.workspaceID == workspaceID, chat.composeTabID == tabID,
+                      chat.agentModeSessionID == agentSessionID, chat.oracleGroupID == nil
+                else {
+                    continuation.resume(returning: .notFound)
+                    return
+                }
+                guard let row = chat.messages.first(where: { $0.id == turnID }) else {
+                    continuation.resume(returning: .interrupted)
+                    return
+                }
+                if row.isUser { continuation.resume(returning: .notFound) }
+                else if row.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continuation.resume(returning: .interrupted) }
+                else { continuation.resume(returning: .saved(row.rawText)) }
+            }
+        }
+    }
+
     /// Load a current ChatSession from disk.
     func loadChatSession(
         from fileURL: URL

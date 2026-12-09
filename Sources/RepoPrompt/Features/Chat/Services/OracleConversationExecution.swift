@@ -142,7 +142,8 @@ struct OracleConversationExecution {
         defer { OracleHistoryAdmission.shared.endTabWork(history.tabID) }
         let prepared = try await prepare(args, context: context)
         let existingGroup: OracleGroupID? = if case let .continuation(target)? = prepared.group { target.group.id } else { nil }
-        return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
+        let singleChatID = prepared.group == nil ? prepared.lanes.first?.session.id : nil
+        return .init(isGrouped: prepared.group != nil, existingGroup: existingGroup, singleChatID: singleChatID, historyIsOpen: { OracleHistoryAdmission.shared.isCurrent(prepared.ticket, groupID: prepared.lanes.first?.session.oracleGroupID) }) { job in
             _ = try await worker.execute(prepared, args: args, context: context, job: job)
         }
     }
@@ -208,8 +209,51 @@ struct OracleConversationExecution {
         try await requireCurrent()
         try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: prepared.lanes[0].session.id, groupID: prepared.lanes[0].session.oracleGroupID)
         guard let intent = prepared.group else {
-            let lane = prepared.lanes[0]
-            let response = try await executeStreamingLane(lane, queryID: UUID(), message: message, context: context, ticket: prepared.ticket)
+            var lane = prepared.lanes[0]
+            let queryID: UUID
+            if let job {
+                guard OracleHistoryAdmission.shared.activeTurn(for: lane.session.id) == nil else {
+                    throw OracleBackgroundInvocationRegistry.RegistryError.busy
+                }
+                let handle = OracleBackgroundInvocationRegistry.SingleHandle(
+                    chatID: lane.session.id,
+                    turnID: OracleBackgroundContract.makeStandaloneTurnID()
+                )
+                try job.reserveSingle(handle, mode: mode.rawValue)
+                lane = try await prepareStandaloneRecoverySkeleton(lane, context: context, ticket: prepared.ticket)
+                try await job.preparedSingle()
+                try Task.checkCancellation()
+                queryID = handle.turnID
+                let query = OracleBackgroundInvocationRegistry.QueryIdentity(sessionID: lane.session.id, queryID: queryID)
+                do {
+                    try job.registerSingleQuery(
+                        identity: query,
+                        isCurrent: { identity in
+                            OracleHistoryAdmission.shared.activeTurn(for: identity.sessionID)?.queryID == identity.queryID
+                        },
+                        cancel: { identity in
+                            await runtime.cancelStream(for: identity.queryID)
+                        }
+                    )
+                } catch {
+                    job.cancelExecution()
+                    throw error
+                }
+            } else {
+                guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: lane.session.id) == nil else {
+                    throw ChatToolError.invalidParams("Oracle work is busy. Collect its result before continuing.")
+                }
+                queryID = UUID()
+            }
+            let response: String
+            do {
+                let streamed = try await executeStreamingLane(lane, queryID: queryID, message: message, context: context, ticket: prepared.ticket, tolerateFinalSaveFailure: job != nil)
+                response = streamed.text
+                if let job { job.recordSingleOutcome(.completed(response, saved: streamed.saved)) }
+            } catch {
+                if let job { job.recordSingleOutcome(job.isCancellationRequested ? .cancelled : .failed) }
+                throw error
+            }
             try await requireCurrent()
             try OracleHistoryAdmission.shared.require(prepared.ticket, sessionID: lane.session.id)
             try Task.checkCancellation()
@@ -282,6 +326,22 @@ struct OracleConversationExecution {
         return .init(reply: reply, fields: Self.oracleGroupValue(completion.result, mode: mode.rawValue, tabContext: context, reconciliationGuidance: prepared.guidance))
     }
 
+    private struct StreamedLaneResult {
+        let text: String
+        let saved: Bool
+    }
+
+    private func prepareStandaloneRecoverySkeleton(_ lane: Lane, context: Context, ticket: OracleHistoryAdmission.Ticket) async throws -> Lane {
+        var session = lane.session
+        session.messageCount = session.messages.count
+        session.selectedFilePaths = context.packaging.selection.selectedPaths
+        session.preferredAIModel = lane.model.rawValue
+        session.selectedChatPresetID = lane.configuration.chatPresetID
+        session.oracleExecutionAuthority = .frozen
+        session = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
+        return Lane(session: session, model: lane.model, configuration: lane.configuration)
+    }
+
     private func executeStreamingLane(
         _ lane: Lane,
         queryID: UUID,
@@ -290,8 +350,9 @@ struct OracleConversationExecution {
         ticket: OracleHistoryAdmission.Ticket,
         onStarted: ((String) -> Void)? = nil,
         onDelta: (@Sendable (String) async -> Void)? = nil,
-        onPartial: ((String) -> Void)? = nil
-    ) async throws -> String {
+        onPartial: ((String) -> Void)? = nil,
+        tolerateFinalSaveFailure: Bool = false
+    ) async throws -> StreamedLaneResult {
         let admission = OracleHistoryAdmission.shared
         try admission.require(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID)
         try Task.checkCancellation()
@@ -306,7 +367,7 @@ struct OracleConversationExecution {
         let executionLane = Lane(session: executionSession, model: lane.model, configuration: lane.configuration)
         let modelName = lane.model.displayName
         let task = Task {
-            try await executeLane(executionLane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta) { text, reasoning in
+            try await executeLane(executionLane, message: message, context: context, queryID: queryID, modelName: modelName, ticket: ticket, onDelta: onDelta, tolerateFinalSaveFailure: tolerateFinalSaveFailure) { text, reasoning in
                 guard OracleHistoryAdmission.shared.isCurrent(ticket, sessionID: lane.session.id, groupID: lane.session.oracleGroupID) else { return }
                 onPartial?(text)
                 history.publish(.turnProgress(sessionID: lane.session.id, queryID: queryID, text: text, reasoning: reasoning))
@@ -331,7 +392,7 @@ struct OracleConversationExecution {
         var capturedModelName: String?
         var partial: String?
         do {
-            let response = try await executeStreamingLane(
+            let streamed = try await executeStreamingLane(
                 lane, queryID: queryID, message: message, context: context, ticket: ticket,
                 onStarted: { name in
                     capturedModelName = name
@@ -342,7 +403,7 @@ struct OracleConversationExecution {
                     if !text.isEmpty { partial = text }
                 }
             )
-            return .init(response: response, executionProfile: profile, capturedModelName: capturedModelName, assistantReplyID: queryID)
+            return .init(response: streamed.text, executionProfile: profile, capturedModelName: capturedModelName, assistantReplyID: queryID)
         } catch {
             if var text = partial {
                 _ = ChatNameExtractor.extractAndRemove(from: &text)
@@ -357,7 +418,7 @@ struct OracleConversationExecution {
         }
     }
 
-    private func executeLane(_ lane: Lane, message: String, context: Context, queryID: UUID, modelName: String, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)?, onProgress: ((String, String?) -> Void)? = nil) async throws -> String {
+    private func executeLane(_ lane: Lane, message: String, context: Context, queryID: UUID, modelName: String, ticket: OracleHistoryAdmission.Ticket, onDelta: (@Sendable (String) async -> Void)?, tolerateFinalSaveFailure: Bool = false, onProgress: ((String, String?) -> Void)? = nil) async throws -> StreamedLaneResult {
         try await requireCurrent()
         var session = lane.session
         let paths = context.packaging.selection.selectedPaths
@@ -370,6 +431,16 @@ struct OracleConversationExecution {
         try await requireCurrent()
         try Task.checkCancellation()
         try OracleHistoryAdmission.shared.require(ticket, sessionID: session.id, groupID: session.oracleGroupID)
+        if session.oracleGroupID == nil, OracleBackgroundContract.isStandaloneTurnID(queryID) {
+            session.messageCount = session.messages.count
+            session.selectedFilePaths = paths
+            session.preferredAIModel = lane.model.rawValue
+            session.selectedChatPresetID = lane.configuration.chatPresetID
+            session.oracleExecutionAuthority = .frozen
+            session = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
+            try OracleHistoryAdmission.shared.require(ticket, sessionID: session.id, groupID: session.oracleGroupID)
+            try await requireCurrent()
+        }
         let output = try await runtime.execute(message: prompt, model: lane.model, tabID: queryID, completionPolicy: .providerCompleted, onDelta: onDelta, onProgress: onProgress)
         await runtime.cleanup(output.providerCleanupHandle, model: lane.model)
         try await requireCurrent()
@@ -395,8 +466,15 @@ struct OracleConversationExecution {
         session.preferredAIModel = lane.model.rawValue
         session.selectedChatPresetID = lane.configuration.chatPresetID
         session.oracleExecutionAuthority = .frozen
-        _ = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
-        return reply
+        do {
+            _ = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
+        } catch {
+            if tolerateFinalSaveFailure, !(error is CancellationError), !Task.isCancelled, !(error is MCPFileToolAuthorityFailure) {
+                return StreamedLaneResult(text: reply, saved: false)
+            }
+            throw error
+        }
+        return StreamedLaneResult(text: reply, saved: true)
     }
 }
 

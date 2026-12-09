@@ -108,6 +108,7 @@ package struct ToolInvocationContext: Sendable {
     /// Pinned Codex request correlation only; never admission or host invocation authority.
     package let codexCallID: String?
     package let codexThreadID: String?
+    package let publicationHandoff: MCPToolPublicationHandoff?
 
     package init(
         origin: Origin,
@@ -118,7 +119,8 @@ package struct ToolInvocationContext: Sendable {
         dispatchAuthorization: MCPToolDispatchAuthorization?,
         claudeToolUseID: String? = nil,
         codexCallID: String? = nil,
-        codexThreadID: String? = nil
+        codexThreadID: String? = nil,
+        publicationHandoff: MCPToolPublicationHandoff? = nil
     ) {
         self.origin = origin
         self.invocationID = invocationID
@@ -129,6 +131,7 @@ package struct ToolInvocationContext: Sendable {
         self.claudeToolUseID = claudeToolUseID
         self.codexCallID = codexCallID
         self.codexThreadID = codexThreadID
+        self.publicationHandoff = publicationHandoff
     }
 
     package static func candidateClaudeToolUseID(_ value: MCP.Value?) -> String? {
@@ -169,7 +172,8 @@ package struct ToolInvocationContext: Sendable {
             dispatchAuthorization: authorization,
             claudeToolUseID: claudeToolUseID,
             codexCallID: codexCallID,
-            codexThreadID: codexThreadID
+            codexThreadID: codexThreadID,
+            publicationHandoff: publicationHandoff
         )
     }
 
