@@ -9,312 +9,339 @@ extension AgentModeChatDetailView {
     var chatTranscript: some View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
-                ZStack(alignment: .bottomTrailing) {
-                    versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
-                        .onPreferenceChange(TranscriptBottomRevealFrameKey.self) { witness in
-                            if let witness { applyBottomReveal(.row(witness, viewport: geometry.size)) }
-                        }
-                        .onPreferenceChange(BottomRevealTailStartKey.self) { witness in
-                            if let witness { applyBottomReveal(.tail(witness)) }
-                        }
-                        .onChange(of: bottomRevealScope) { _, scope in
-                            if let pendingBottomReveal, pendingBottomReveal.scope != scope {
-                                cancelBottomRevealIfNeeded()
-                            }
-                        }
-                        .onChange(of: transcriptSnapshot.renderEntries?.entries.last?.id) { _, _ in
-                            retargetBottomRevealIfNeeded()
-                        }
-                        .task(id: pendingBottomReveal?.witnessID) { [witnessID = pendingBottomReveal?.witnessID] in
-                            guard let witnessID else { return }
-                            // Give an already mounted row a layout pass without moving the viewport.
-                            do { try await Task.sleep(for: BottomReveal.revealDelay) } catch { return }
-                            applyBottomReveal(.reveal(witnessID))
-                        }
-                        .task(id: pendingBottomReveal?.id) { [id = pendingBottomReveal?.id] in
-                            guard let id else { return }
-                            do { try await Task.sleep(for: BottomReveal.deadline) } catch { return }
-                            applyBottomReveal(.deadline(id))
-                        }
+                let viewport = transcriptViewport(proxy: proxy, geometry: geometry)
+                let lifecycle = observeTranscriptLifecycle(viewport, proxy: proxy)
+                let runState = observeTranscriptRunState(lifecycle, proxy: proxy)
+                observeTranscriptRestoration(runState, proxy: proxy)
+            }
+        }
+    }
 
-                    #if DEBUG
-                        if let stressHarness {
-                            AgentChatStressFrameProbeView(sampler: stressHarness.frameIntervalSampler)
-                                .frame(width: 0, height: 0)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                    #endif
+    private func transcriptViewport(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            transcriptBottomRevealContent(proxy: proxy, geometry: geometry)
 
-                    VStack(spacing: 10) {
-                        #if DEBUG
-                            if shouldShowStressForceDetachButton {
-                                Button(action: {
-                                    handleStressForceDetach(proxy: proxy)
-                                }) {
-                                    Image(systemName: "arrow.up.left.circle.fill")
-                                        .resizable()
-                                        .frame(width: 30, height: 30)
-                                        .foregroundColor(.accentColor)
-                                        .transition(.scale)
-                                }
-                                .buttonStyle(SmallRoundButtonStyle())
-                                .hoverTooltip("Force detach for stress validation")
-                                .accessibilityIdentifier("agentStress.forceDetach")
-                            }
-                        #endif
+            #if DEBUG
+                if let stressHarness {
+                    AgentChatStressFrameProbeView(sampler: stressHarness.frameIntervalSampler)
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            #endif
 
-                        // Commented out: "fix scrollview" button (disabled in agent mode chat)
-                        // Button(action: {
-                        // 	handleScrollViewResetButtonTap(proxy: proxy)
-                        // }) {
-                        // 	Image(systemName: "hammer.circle.fill")
-                        // 		.resizable()
-                        // 		.frame(width: 24, height: 24)
-                        // 		.foregroundColor(.accentColor)
-                        // }
-                        // .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
-                        // .hoverTooltip("Reset scroll view to fix stuck scrolling", .top)
-                        // .accessibilityIdentifier("agentTranscript.resetScrollView")
+            VStack(spacing: 10) {
+                #if DEBUG
+                    if shouldShowStressForceDetachButton {
+                        Button(action: {
+                            handleStressForceDetach(proxy: proxy)
+                        }) {
+                            Image(systemName: "arrow.up.left.circle.fill")
+                                .resizable()
+                                .frame(width: 30, height: 30)
+                                .foregroundColor(.accentColor)
+                                .transition(.scale)
+                        }
+                        .buttonStyle(SmallRoundButtonStyle())
+                        .hoverTooltip("Force detach for stress validation")
+                        .accessibilityIdentifier("agentStress.forceDetach")
+                    }
+                #endif
 
-                        if shouldShowScrollToBottomButton {
-                            Button(action: {
-                                handleBottomButtonTap(proxy: proxy)
-                            }) {
-                                Image(systemName: "arrow.down.circle.fill")
-                                    .resizable()
-                                    .frame(width: 24, height: 24)
-                                    .foregroundColor(.accentColor)
-                                    .transition(.scale)
-                            }
-                            .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
-                            .hoverTooltip("Scroll to bottom")
-                            .accessibilityIdentifier("agentTranscript.scrollToBottom")
-                        }
+                // Commented out: "fix scrollview" button (disabled in agent mode chat)
+                // Button(action: {
+                // 	handleScrollViewResetButtonTap(proxy: proxy)
+                // }) {
+                // 	Image(systemName: "hammer.circle.fill")
+                // 		.resizable()
+                // 		.frame(width: 24, height: 24)
+                // 		.foregroundColor(.accentColor)
+                // }
+                // .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
+                // .hoverTooltip("Reset scroll view to fix stuck scrolling", .top)
+                // .accessibilityIdentifier("agentTranscript.resetScrollView")
+
+                if shouldShowScrollToBottomButton {
+                    Button(action: {
+                        handleBottomButtonTap(proxy: proxy)
+                    }) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .resizable()
+                            .frame(width: 24, height: 24)
+                            .foregroundColor(.accentColor)
+                            .transition(.scale)
                     }
-                    .padding(.trailing, 28)
-                    .padding(.bottom, 32 + composerBottomInset)
+                    .buttonStyle(SmallRoundButtonStyle(size: 24, iconSize: 12))
+                    .hoverTooltip("Scroll to bottom")
+                    .accessibilityIdentifier("agentTranscript.scrollToBottom")
                 }
-                .animation(.easeInOut, value: shouldShowScrollToBottomButton)
-                .onAppear {
-                    if let currentTabID {
-                        agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: showCompressedHistory)
-                        agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
-                    }
-                    debugLog("onAppear", details: "visibleBlocks=\(visibleTranscriptBlocks.count) rows=\(renderedTranscriptRows.count)")
-                    syncTranscriptBlockExpansion(for: visibleTranscriptBlocks)
-                    publishGroupingSnapshot()
-                    publishStressTelemetrySnapshot()
-                    lastSeenUserMessageID = latestTranscriptUserMessageID
-                    applyStoredTranscriptViewportState(for: currentTabID)
-                    armRehydrateRestore(for: currentTabID)
-                    _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
-                    #if DEBUG
-                        assertScrollStateInvariants()
-                    #endif
+            }
+            .padding(.trailing, 28)
+            .padding(.bottom, 32 + composerBottomInset)
+        }
+        .animation(.easeInOut, value: shouldShowScrollToBottomButton)
+    }
+
+    private func transcriptBottomRevealContent(proxy: ScrollViewProxy, geometry: GeometryProxy) -> some View {
+        versionedScrollableContent(proxy: proxy, viewportHeight: geometry.size.height)
+            .onPreferenceChange(TranscriptBottomRevealFrameKey.self) { witness in
+                if let witness { applyBottomReveal(.row(witness, viewport: geometry.size)) }
+            }
+            .onPreferenceChange(BottomRevealTailStartKey.self) { witness in
+                if let witness { applyBottomReveal(.tail(witness)) }
+            }
+            .onChange(of: bottomRevealScope) { _, scope in
+                if let pendingBottomReveal, pendingBottomReveal.scope != scope {
+                    cancelBottomRevealIfNeeded()
                 }
-                .onDisappear {
-                    clearPinnedTranscriptChangeSuppression()
-                    clearPinnedIdleTransitionManualDetach()
-                    clearManualDetachOverride()
-                    cancelScrollResponsivenessObservations()
-                    cancelAllScheduledScrollWork()
-                    currentUserScrollPhase = .idle
-                    activeUserScrollSession = nil
-                    #if DEBUG
-                        assertScrollStateInvariants()
-                    #endif
+            }
+            .onChange(of: transcriptSnapshot.renderEntries?.entries.last?.id) { _, _ in
+                retargetBottomRevealIfNeeded()
+            }
+            .task(id: pendingBottomReveal?.witnessID) { [witnessID = pendingBottomReveal?.witnessID] in
+                guard let witnessID else { return }
+                // Give an already mounted row a layout pass without moving the viewport.
+                do { try await Task.sleep(for: BottomReveal.revealDelay) } catch { return }
+                applyBottomReveal(.reveal(witnessID))
+            }
+            .task(id: pendingBottomReveal?.id) { [id = pendingBottomReveal?.id] in
+                guard let id else { return }
+                do { try await Task.sleep(for: BottomReveal.deadline) } catch { return }
+                applyBottomReveal(.deadline(id))
+            }
+    }
+
+    private func observeTranscriptLifecycle(_ content: some View, proxy: ScrollViewProxy) -> some View {
+        content
+            .onAppear {
+                if let currentTabID {
+                    agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: showCompressedHistory)
+                    agentModeVM.setTranscriptWindowExpanded(tabID: currentTabID, isExpanded: isTranscriptWindowExpanded)
                 }
-                .onChange(of: transcriptPresentation) { oldSnapshot, newSnapshot in
-                    handleTranscriptPresentationChange(
-                        from: oldSnapshot,
-                        to: newSnapshot,
-                        proxy: proxy
-                    )
-                }
-                .onChange(of: runInteractionSnapshot.isWaitingForInstruction) { _, _ in
-                    guard isPinnedToLiveBottom, !isInteractionBlockerVisible, !isUserInteractingWithScroll else { return }
-                    requestPinnedLiveBottom(
-                        proxy: proxy,
-                        source: .waitingStateChange
-                    )
-                }
-                .onChange(of: runInteractionSnapshot.isAgentBusy) { _, busy in
-                    if busy {
-                        guard isPinnedToLiveBottom,
-                              !userDetachedAutoFollow,
-                              !isInteractionBlockerVisible,
-                              !isRehydrateRestoreActive,
-                              !isUserInteractingWithScroll
-                        else {
-                            return
-                        }
-                        requestPinnedLiveBottom(
-                            proxy: proxy,
-                            source: .busyStateChange
-                        )
-                    }
-                }
-                .onChange(of: runInteractionSnapshot.runState.isActive) { wasActive, isActive in
-                    if wasActive, !isActive {
-                        clearPendingTranscriptChangePinnedMaintenance()
-                        interruptSmoothPinnedSend(reason: "runStateBecameIdle")
-                        let now = Date()
-                        armPinnedIdleTransitionManualDetach(now: now)
-                        if resolveIdleBoundaryDetachIfNeeded(currentMetrics: scrollMetrics, now: now) {
-                            return
-                        }
-                        if activeUserScrollSession == nil {
-                            clearPinnedIdleTransitionManualDetach()
-                        }
-                        if isPinnedToLiveBottom,
-                           !userDetachedAutoFollow,
-                           !isInteractionBlockerVisible,
-                           !isUserInteractingWithScroll,
-                           !isRehydrateRestoreActive,
-                           scrollMetrics.distanceToBottom > Self.scrollToBottomSuccessDistanceThreshold
-                        {
-                            requestPinnedLiveBottom(
-                                proxy: proxy,
-                                source: .bottomClearanceChange
-                            )
-                        }
-                        return
-                    }
-                    clearPinnedIdleTransitionManualDetach()
-                    guard !wasActive, isActive else { return }
-                    let expandedDynamicBlockCount = expandedDynamicToolSummaryBlockCount(assumeUnlocked: true)
-                    guard expandedDynamicBlockCount > 0 else { return }
-                    #if DEBUG
-                        if isStressHarnessEnabled {
-                            noteStressHarness("Run-active summary collapse: expandedDynamicBlocks=\(expandedDynamicBlockCount) smoothPhase=\(String(describing: smoothPinnedSendState?.phase)) inFlight=\(programmaticScrollGate.isInFlight)")
-                        }
-                    #endif
-                    if smoothPinnedSendState?.phase == .preservingBottomBeforeAnimation {
-                        markSmoothPinnedSendLayoutMutation("runStateBecameActive")
-                    }
+                debugLog("onAppear", details: "visibleBlocks=\(visibleTranscriptBlocks.count) rows=\(renderedTranscriptRows.count)")
+                syncTranscriptBlockExpansion(for: visibleTranscriptBlocks)
+                publishGroupingSnapshot()
+                publishStressTelemetrySnapshot()
+                lastSeenUserMessageID = latestTranscriptUserMessageID
+                applyStoredTranscriptViewportState(for: currentTabID)
+                armRehydrateRestore(for: currentTabID)
+                _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
+                #if DEBUG
+                    assertScrollStateInvariants()
+                #endif
+            }
+            .onDisappear {
+                clearPinnedTranscriptChangeSuppression()
+                clearPinnedIdleTransitionManualDetach()
+                clearManualDetachOverride()
+                cancelScrollResponsivenessObservations()
+                cancelAllScheduledScrollWork()
+                currentUserScrollPhase = .idle
+                activeUserScrollSession = nil
+                #if DEBUG
+                    assertScrollStateInvariants()
+                #endif
+            }
+            .onChange(of: transcriptPresentation) { oldSnapshot, newSnapshot in
+                handleTranscriptPresentationChange(
+                    from: oldSnapshot,
+                    to: newSnapshot,
+                    proxy: proxy
+                )
+            }
+    }
+
+    private func observeTranscriptRunState(_ content: some View, proxy: ScrollViewProxy) -> some View {
+        content
+            .onChange(of: runInteractionSnapshot.isWaitingForInstruction) { _, _ in
+                guard isPinnedToLiveBottom, !isInteractionBlockerVisible, !isUserInteractingWithScroll else { return }
+                requestPinnedLiveBottom(
+                    proxy: proxy,
+                    source: .waitingStateChange
+                )
+            }
+            .onChange(of: runInteractionSnapshot.isAgentBusy) { _, busy in
+                if busy {
                     guard isPinnedToLiveBottom,
                           !userDetachedAutoFollow,
                           !isInteractionBlockerVisible,
-                          !isUserInteractingWithScroll,
-                          !isRehydrateRestoreActive
+                          !isRehydrateRestoreActive,
+                          !isUserInteractingWithScroll
                     else {
                         return
                     }
-                    if smoothPinnedSendState?.phase == .animatingToBottom {
-                        interruptSmoothPinnedSend(reason: "runStateBecameActive")
-                    }
                     requestPinnedLiveBottom(
                         proxy: proxy,
-                        source: .transcriptChangeWhilePinned
+                        source: .busyStateChange
                     )
                 }
-                .onChange(of: transcriptBottomClearance) { _, _ in
-                    guard isPinnedToLiveBottom, !isInteractionBlockerVisible, !isUserInteractingWithScroll else { return }
-                    requestPinnedLiveBottom(
-                        proxy: proxy,
-                        source: .bottomClearanceChange
-                    )
-                }
-                .onChange(of: isInteractionBlockerVisible) { _, visible in
-                    if visible {
-                        handleInteractionBlockerPresented()
-                    } else {
-                        restorePinnedBottomAfterBlockerIfNeeded(proxy: proxy)
+            }
+            .onChange(of: runInteractionSnapshot.runState.isActive) { wasActive, isActive in
+                if wasActive, !isActive {
+                    clearPendingTranscriptChangePinnedMaintenance()
+                    interruptSmoothPinnedSend(reason: "runStateBecameIdle")
+                    let now = Date()
+                    armPinnedIdleTransitionManualDetach(now: now)
+                    if resolveIdleBoundaryDetachIfNeeded(currentMetrics: scrollMetrics, now: now) {
+                        return
                     }
+                    if activeUserScrollSession == nil {
+                        clearPinnedIdleTransitionManualDetach()
+                    }
+                    if isPinnedToLiveBottom,
+                       !userDetachedAutoFollow,
+                       !isInteractionBlockerVisible,
+                       !isUserInteractingWithScroll,
+                       !isRehydrateRestoreActive,
+                       scrollMetrics.distanceToBottom > Self.scrollToBottomSuccessDistanceThreshold
+                    {
+                        requestPinnedLiveBottom(
+                            proxy: proxy,
+                            source: .bottomClearanceChange
+                        )
+                    }
+                    return
                 }
-                .onReceive(agentModeVM.notificationAttention.revealRequests) { tabID in
-                    // A notification click routed here: pending cards render at the live bottom.
-                    guard tabID == currentTabID else { return }
-                    pinToLiveBottom()
-                }
+                clearPinnedIdleTransitionManualDetach()
+                guard !wasActive, isActive else { return }
+                let expandedDynamicBlockCount = expandedDynamicToolSummaryBlockCount(assumeUnlocked: true)
+                guard expandedDynamicBlockCount > 0 else { return }
                 #if DEBUG
-                .onReceive(NotificationCenter.default.publisher(for: AgentChatStressHarness.forceDetachRequestedNotification)) { notification in
-                        guard let stressHarness,
-                              notification.object as AnyObject === stressHarness else { return }
-                        handleStressForceDetach(proxy: proxy)
+                    if isStressHarnessEnabled {
+                        noteStressHarness("Run-active summary collapse: expandedDynamicBlocks=\(expandedDynamicBlockCount) smoothPhase=\(String(describing: smoothPinnedSendState?.phase)) inFlight=\(programmaticScrollGate.isInFlight)")
                     }
                 #endif
-                    .onChange(of: currentTabID) { oldTabID, newTabID in
-                        debugLog("onChange currentTabID", details: "old=\(debugShortID(oldTabID)) new=\(debugShortID(newTabID))")
-                        #if DEBUG
-                        #endif
-                        invalidatePinnedMaintenance(.tabChanged)
-                        cancelAllScheduledScrollWork()
-                        cancelScrollResponsivenessObservations()
-                        clearPinnedTranscriptChangeSuppression()
-                        clearPinnedIdleTransitionManualDetach()
-                        clearManualDetachOverride()
-                        resetPinnedBottomRequestState()
-                        showCompressedHistory = false
-                        isTranscriptWindowExpanded = false
-                        if let oldTabID {
-                            agentModeVM.setCompressedHistoryVisibility(tabID: oldTabID, isRevealed: false)
-                            agentModeVM.setTranscriptWindowExpanded(tabID: oldTabID, isExpanded: false)
-                        }
-                        if let newTabID {
-                            agentModeVM.setCompressedHistoryVisibility(tabID: newTabID, isRevealed: false)
-                            agentModeVM.setTranscriptWindowExpanded(tabID: newTabID, isExpanded: false)
-                        }
-                        pendingCompressionRestoreStrategy = nil
-                        transcriptBlockExpansion.removeAll()
-                        transcriptBlockDefaultExpansion.removeAll()
-                        hasUserInteractedWithScroll = false
-                        isUserInteractingWithScroll = false
-                        repinGraceState = nil
-                        lastTranscriptChangePinnedMaintenanceRevision = nil
-                        _ = applyScrollMetrics(AgentTranscriptScrollMetrics())
-                        legacyIsNearBottom = false
-                        lastSeenUserMessageID = nil
-                        interruptSmoothPinnedSend(reason: "tabChange")
-                        transcriptScrollResetRevision &+= 1
-                        scrollEngine.rehydrate.coldRestoreStartedAt = nil
-                        clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: true)
-                        applyStoredTranscriptViewportState(for: newTabID)
-                        armRehydrateRestore(for: newTabID)
-                        _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
-                        #if DEBUG
-                            assertScrollStateInvariants()
-                        #endif
-                    }
-                    .onChange(of: restoreSignal) { oldSignal, newSignal in
-                        debugLog(
-                            "onChange restoreSignal",
-                            details: "oldTab=\(debugShortID(oldSignal.tabID)) newTab=\(debugShortID(newSignal.tabID)) oldHydrated=\(oldSignal.bindingsHydrated) newHydrated=\(newSignal.bindingsHydrated) oldRev=\(oldSignal.presentationRevision) newRev=\(newSignal.presentationRevision)"
-                        )
-                        if oldSignal.tabID == newSignal.tabID,
-                           oldSignal.presentationRevision != newSignal.presentationRevision,
-                           smoothPinnedSendState?.phase == .preservingBottomBeforeAnimation,
-                           activeStressStreamingAssistantItem != nil
-                        {
-                            markSmoothPinnedSendLayoutMutation("presentationRevisionChangedWhileStreaming")
-                        }
-                        if let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
-                            oldSignal: oldSignal,
-                            newSignal: newSignal,
-                            currentTabID: currentTabID,
-                            rehydratePhase: rehydrateRestorePhase,
-                            lastRemountKey: activationRepaintRemountKey,
-                            remountCount: activationRepaintRemountCount,
-                            layoutPassToken: rehydrateLayoutPassToken
-                        ) {
-                            remountTranscriptForActivationRepaint(key: remountKey)
-                        }
-                        _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
-                    }
-                    .onChange(of: rehydrateRestorePhase) { oldPhase, newPhase in
-                        debugLog("onChange rehydrateRestorePhase", details: "old=\(debugDescription(for: oldPhase)) new=\(debugDescription(for: newPhase))")
-                        guard oldPhase.isActive, !newPhase.isActive else { return }
-                        applyPendingCompressionStrategy(proxy: proxy)
-                    }
-                    .onChange(of: showCompressedHistory) { _, isRevealed in
-                        if let currentTabID {
-                            agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: isRevealed)
-                        }
-                        applyPendingCompressionStrategy(proxy: proxy)
-                    }
+                if smoothPinnedSendState?.phase == .preservingBottomBeforeAnimation {
+                    markSmoothPinnedSendLayoutMutation("runStateBecameActive")
+                }
+                guard isPinnedToLiveBottom,
+                      !userDetachedAutoFollow,
+                      !isInteractionBlockerVisible,
+                      !isUserInteractingWithScroll,
+                      !isRehydrateRestoreActive
+                else {
+                    return
+                }
+                if smoothPinnedSendState?.phase == .animatingToBottom {
+                    interruptSmoothPinnedSend(reason: "runStateBecameActive")
+                }
+                requestPinnedLiveBottom(
+                    proxy: proxy,
+                    source: .transcriptChangeWhilePinned
+                )
             }
-        }
+            .onChange(of: transcriptBottomClearance) { _, _ in
+                guard isPinnedToLiveBottom, !isInteractionBlockerVisible, !isUserInteractingWithScroll else { return }
+                requestPinnedLiveBottom(
+                    proxy: proxy,
+                    source: .bottomClearanceChange
+                )
+            }
+            .onChange(of: isInteractionBlockerVisible) { _, visible in
+                if visible {
+                    handleInteractionBlockerPresented()
+                } else {
+                    restorePinnedBottomAfterBlockerIfNeeded(proxy: proxy)
+                }
+            }
+    }
+
+    private func observeTranscriptRestoration(_ content: some View, proxy: ScrollViewProxy) -> some View {
+        let attention = content
+            .onReceive(agentModeVM.notificationAttention.revealRequests) { tabID in
+                // A notification click routed here: pending cards render at the live bottom.
+                guard tabID == currentTabID else { return }
+                pinToLiveBottom()
+            }
+        #if DEBUG
+            let observedContent = attention
+                .onReceive(NotificationCenter.default.publisher(for: AgentChatStressHarness.forceDetachRequestedNotification)) { notification in
+                    guard let stressHarness,
+                          notification.object as AnyObject === stressHarness else { return }
+                    handleStressForceDetach(proxy: proxy)
+                }
+        #else
+            let observedContent = attention
+        #endif
+        return observedContent
+            .onChange(of: currentTabID) { oldTabID, newTabID in
+                debugLog("onChange currentTabID", details: "old=\(debugShortID(oldTabID)) new=\(debugShortID(newTabID))")
+                #if DEBUG
+                #endif
+                invalidatePinnedMaintenance(.tabChanged)
+                cancelAllScheduledScrollWork()
+                cancelScrollResponsivenessObservations()
+                clearPinnedTranscriptChangeSuppression()
+                clearPinnedIdleTransitionManualDetach()
+                clearManualDetachOverride()
+                resetPinnedBottomRequestState()
+                showCompressedHistory = false
+                isTranscriptWindowExpanded = false
+                if let oldTabID {
+                    agentModeVM.setCompressedHistoryVisibility(tabID: oldTabID, isRevealed: false)
+                    agentModeVM.setTranscriptWindowExpanded(tabID: oldTabID, isExpanded: false)
+                }
+                if let newTabID {
+                    agentModeVM.setCompressedHistoryVisibility(tabID: newTabID, isRevealed: false)
+                    agentModeVM.setTranscriptWindowExpanded(tabID: newTabID, isExpanded: false)
+                }
+                pendingCompressionRestoreStrategy = nil
+                transcriptBlockExpansion.removeAll()
+                transcriptBlockDefaultExpansion.removeAll()
+                hasUserInteractedWithScroll = false
+                isUserInteractingWithScroll = false
+                repinGraceState = nil
+                lastTranscriptChangePinnedMaintenanceRevision = nil
+                _ = applyScrollMetrics(AgentTranscriptScrollMetrics())
+                legacyIsNearBottom = false
+                lastSeenUserMessageID = nil
+                interruptSmoothPinnedSend(reason: "tabChange")
+                transcriptScrollResetRevision &+= 1
+                scrollEngine.rehydrate.coldRestoreStartedAt = nil
+                clearLiveTranscriptViewportCaptureState(shouldResetDetachedRebaseTracking: true)
+                applyStoredTranscriptViewportState(for: newTabID)
+                armRehydrateRestore(for: newTabID)
+                _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
+                #if DEBUG
+                    assertScrollStateInvariants()
+                #endif
+            }
+            .onChange(of: restoreSignal) { oldSignal, newSignal in
+                debugLog(
+                    "onChange restoreSignal",
+                    details: "oldTab=\(debugShortID(oldSignal.tabID)) newTab=\(debugShortID(newSignal.tabID)) oldHydrated=\(oldSignal.bindingsHydrated) newHydrated=\(newSignal.bindingsHydrated) oldRev=\(oldSignal.presentationRevision) newRev=\(newSignal.presentationRevision)"
+                )
+                if oldSignal.tabID == newSignal.tabID,
+                   oldSignal.presentationRevision != newSignal.presentationRevision,
+                   smoothPinnedSendState?.phase == .preservingBottomBeforeAnimation,
+                   activeStressStreamingAssistantItem != nil
+                {
+                    markSmoothPinnedSendLayoutMutation("presentationRevisionChangedWhileStreaming")
+                }
+                if let remountKey = AgentTranscriptActivationRepaintRemountPolicy.remountKey(
+                    oldSignal: oldSignal,
+                    newSignal: newSignal,
+                    currentTabID: currentTabID,
+                    rehydratePhase: rehydrateRestorePhase,
+                    lastRemountKey: activationRepaintRemountKey,
+                    remountCount: activationRepaintRemountCount,
+                    layoutPassToken: rehydrateLayoutPassToken
+                ) {
+                    remountTranscriptForActivationRepaint(key: remountKey)
+                }
+                _ = advanceRehydrateRestoreIfNeeded(proxy: proxy)
+            }
+            .onChange(of: rehydrateRestorePhase) { oldPhase, newPhase in
+                debugLog("onChange rehydrateRestorePhase", details: "old=\(debugDescription(for: oldPhase)) new=\(debugDescription(for: newPhase))")
+                guard oldPhase.isActive, !newPhase.isActive else { return }
+                applyPendingCompressionStrategy(proxy: proxy)
+            }
+            .onChange(of: showCompressedHistory) { _, isRevealed in
+                if let currentTabID {
+                    agentModeVM.setCompressedHistoryVisibility(tabID: currentTabID, isRevealed: isRevealed)
+                }
+                applyPendingCompressionStrategy(proxy: proxy)
+            }
     }
 
     func handleTranscriptPresentationChange(

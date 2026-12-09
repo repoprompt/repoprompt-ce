@@ -219,29 +219,38 @@ struct AgentNavigationHUDView: View {
     private var roleFilterControl: some View {
         HStack(spacing: 1) {
             ForEach(AgentNavigationHUDRoleFilter.allCases) { filter in
-                Button {
-                    viewModel.setRoleFilter(filter)
-                    queryFocused = true
-                } label: {
-                    HStack(spacing: 3) {
-                        if let symbol = filter.symbol { Image(systemName: symbol) }
-                        Text(filter.title)
-                    }
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 4)
-                    .background(viewModel.roleFilter == filter ? Color.accentColor.opacity(0.16) : Color.clear, in: Capsule())
-                    .foregroundStyle(viewModel.roleFilter == filter ? Color.accentColor : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Filter: \(filter.title) sessions")
-                .accessibilityAddTraits(viewModel.roleFilter == filter ? [.isSelected] : [])
-                .hoverTooltip("\(filter.title) sessions (Tab / Shift-Tab to cycle)")
+                roleFilterButton(filter)
             }
         }
         .fixedSize()
         .background(Color(NSColor.controlBackgroundColor).opacity(reduceTransparency ? 1 : 0.72), in: Capsule())
         .overlay(Capsule().strokeBorder(Color(NSColor.separatorColor).opacity(0.45), lineWidth: 0.75))
+    }
+
+    private func roleFilterButton(_ filter: AgentNavigationHUDRoleFilter) -> some View {
+        let isSelected = viewModel.roleFilter == filter
+        let font = fontPreset.swiftUIFont(sizeAtNormal: 10, weight: .semibold)
+        let background = isSelected ? Color.accentColor.opacity(0.16) : Color.clear
+        let foreground = isSelected ? Color.accentColor : Color.secondary
+        let selectionTraits: AccessibilityTraits = isSelected ? [.isSelected] : []
+        return Button {
+            viewModel.setRoleFilter(filter)
+            queryFocused = true
+        } label: {
+            HStack(spacing: 3) {
+                if let symbol = filter.symbol { Image(systemName: symbol) }
+                Text(filter.title)
+            }
+            .font(font)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
+            .background(background, in: Capsule())
+            .foregroundStyle(foreground)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Filter: \(filter.title) sessions")
+        .accessibilityAddTraits(selectionTraits)
+        .hoverTooltip("\(filter.title) sessions (Tab / Shift-Tab to cycle)")
     }
 
     private var subagentToggle: some View {
