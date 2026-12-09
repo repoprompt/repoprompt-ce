@@ -2142,6 +2142,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         _ = await vm.ensureSessionMessagesLoaded(lane0.id)
         _ = await vm.ensureSessionMessagesLoaded(lane1.id)
         vm.currentSessionID = lane0.id
+        let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
+        // Mark Lane 0 actively streaming before mounting the popover so neither
+        // `setDisplayedSession` nor a later streaming toggle schedules an unrelated
+        // `upcomingInputTokenText` or `streamingSessions` layout pass mid-measurement.
+        vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
+        defer { vm.clearSessionStreaming(lane0.id) }
         vm.setDisplayedSession(lane0.id)
 
         let rootView = ChatMessagesView(
@@ -2166,8 +2172,22 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         window.layoutIfNeeded()
         defer { window.orderOut(nil) }
 
-        try await Task.sleep(for: .milliseconds(50))
-        window.layoutIfNeeded()
+        func awaitQuiescentLayout() async throws -> Int {
+            let deadline = ProcessInfo.processInfo.systemUptime + 2.0
+            var stable = hostingView.layoutCallCount
+            while ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(for: .milliseconds(30))
+                window.layoutIfNeeded()
+                let current = hostingView.layoutCallCount
+                if current == stable {
+                    return current
+                }
+                stable = current
+            }
+            return hostingView.layoutCallCount
+        }
+
+        _ = try await awaitQuiescentLayout()
 
         // Drive manual scrolling across the settled answer and verify layout converges cleanly.
         if let scrollView = firstScrollView(in: hostingView) {
@@ -2178,16 +2198,14 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(15))
             }
         }
-        window.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(50))
-
-        let postScrollLayoutCount = hostingView.layoutCallCount
+        let postScrollLayoutCount = try await awaitQuiescentLayout()
         XCTAssertLessThan(
             postScrollLayoutCount,
             40,
             "Scrolling a settled Oracle answer must keep hosting-view layout passes bounded"
         )
         try await Task.sleep(for: .milliseconds(80))
+        window.layoutIfNeeded()
         XCTAssertEqual(
             hostingView.layoutCallCount,
             postScrollLayoutCount,
@@ -2195,11 +2213,6 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
 
         // Stream 20 deltas into Lane 0 (currentSessionID) while viewing Lane 1.
-        let lane0MessageID = try XCTUnwrap(vm.messagesSnapshot(for: lane0.id).last?.id)
-        vm.setSessionStreaming(lane0.id, queryId: lane0MessageID, streamId: nil)
-        defer { vm.clearSessionStreaming(lane0.id) }
-        window.layoutIfNeeded()
-        try await Task.sleep(for: .milliseconds(20))
         let beforeSiblingStreamingLayoutCount = hostingView.layoutCallCount
         for step in 1 ... 20 {
             vm.updateMessage(withId: lane0MessageID) { msg in
