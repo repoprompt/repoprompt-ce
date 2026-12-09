@@ -25,6 +25,8 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     var useMonospaced: Bool = false
     var bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled
     var suppressBareLinksTouchingEndBoundary = false
+    var preservesTrailingParagraphBreak = false
+    var darkCodeHighlighting: Bool?
 
     private static let maxTextTableRowsForInlineLayout = 300
     private static let maxTextTableCharactersForInlineLayout = 50000
@@ -135,7 +137,9 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         for child in paragraph.children {
             result.append(visit(child))
         }
-        if paragraph.hasSuccessorConsideringBlockElements {
+        if paragraph.hasSuccessorConsideringBlockElements ||
+            (preservesTrailingParagraphBreak && paragraph.parent is Markdown.Document)
+        {
             // Inside list items use a single LF, elsewhere keep two.
             let isInListItem = paragraph.parent is Markdown.ListItem
             let lf = isInListItem ? "\n" : "\n\n"
@@ -230,7 +234,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         )
 
         // Apply enhanced syntax highlighting
-        CodeHighlighter.applyHighlighting(to: body, code: code)
+        CodeHighlighter.applyHighlighting(to: body, code: code, darkAppearance: darkCodeHighlighting)
 
         // ⓹  Padding strategy:
         //   • Background expansion in CodeBlockTextView provides the visual inset.

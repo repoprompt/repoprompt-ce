@@ -546,23 +546,6 @@ package enum AgentTranscriptIO {
         var updatedTranscript = existingTranscript
         updatedTranscript.turns[updatedTranscript.turns.count - 1] = rebuiltFinalTurn
         updatedTranscript.nextSequenceIndex = nextSequenceIndex ?? updatedTranscript.nextSequenceIndex
-        // Fast path for pure streaming text appends on the active final turn: when retention tier,
-        // completion state, and non-tool activity count are unchanged, working-unit pressure and
-        // tool-tail boundaries are identical to the already-compacted transcript.
-        if existingFinalTurn.retentionTier == .full,
-           rebuiltFinalTurn.retentionTier == .full,
-           existingFinalTurn.isCompleted == rebuiltFinalTurn.isCompleted,
-           !existingFinalTurn.isCompleted,
-           existingFinalTurn.responseSpans.count == rebuiltFinalTurn.responseSpans.count,
-           existingFinalTurn.allActivities.count == rebuiltFinalTurn.allActivities.count,
-           !existingFinalTurn.allActivities.contains(where: { $0.itemKind == .toolCall || $0.itemKind == .toolResult }),
-           !rebuiltFinalTurn.allActivities.contains(where: { $0.itemKind == .toolCall || $0.itemKind == .toolResult })
-        {
-            return IncrementalFinalTurnUpdateResult(
-                transcript: updatedTranscript,
-                preservedAllPrecedingTurns: true
-            )
-        }
         let outcome = AgentTranscriptCompactor.compactWithOutcome(
             updatedTranscript,
             mode: frozenPrefixTurnCount > 0 ? .preserveDurableFrontier : .recomputeAll,

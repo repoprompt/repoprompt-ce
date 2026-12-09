@@ -1461,45 +1461,75 @@ final class AgentTranscriptRenderEntriesTests: XCTestCase {
             reusing: incremental
         )
         XCTAssertEqual(afterEarlierEdit.entries.first?.item?.text, "Edited first turn")
+
+        func collapsedRange(hiddenTurnCount: Int) -> AgentTranscriptRenderBlock {
+            AgentTranscriptRenderBlock(
+                id: "collapsed-range",
+                kind: .collapsedHistoryRange,
+                turnID: block1.turnID,
+                retentionTier: .full,
+                rows: [],
+                isArchived: false,
+                collapsedHistoryRange: .init(hiddenTurnCount: hiddenTurnCount),
+                defaultPresentation: .collapsed
+            )
+        }
+
+        let previousWindow = AgentTranscriptRenderEntries(blocks: [collapsedRange(hiddenTurnCount: 5), block2Extended])
+        let updatedWindow = AgentTranscriptRenderEntries(
+            blocks: [collapsedRange(hiddenTurnCount: 6), block2Extended],
+            reusing: previousWindow
+        )
+        XCTAssertEqual(updatedWindow.entries.first?.block.collapsedHistoryRange?.hiddenTurnCount, 6)
     }
 
-    func testStreamRuntimeUsesBackgroundFlushDelayForUnpresentedSessionAndFlushesImmediatelyOnDemand() async {
+    func testStreamRuntimeUsesBackgroundFlushDelayForUnpresentedSessionAndFlushesImmediatelyOnDemand() async throws {
         let viewModel = AgentModeViewModel(
             testWorkspacePath: NSTemporaryDirectory(),
             codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
         )
         let tabID = UUID()
+        viewModel.test_setCurrentTabIDOverride(UUID())
         let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
         session.runState = .running
 
         let stream = viewModel.streamRuntime
+        let backgroundDelayStarted = expectation(description: "Background assistant flush delay started")
+        let backgroundDelayGate = AsyncStream<Void>.makeStream()
         var presentedDelayCalls = 0
         var backgroundDelayCalls = 0
-        var isPresented = false
-        stream.isSessionPresented = { _ in isPresented }
         stream.assistantFlushDelay = {
             presentedDelayCalls += 1
-            try await Task.sleep(for: .milliseconds(5))
         }
         stream.backgroundAssistantFlushDelay = {
             backgroundDelayCalls += 1
-            try await Task.sleep(for: .seconds(5))
+            backgroundDelayStarted.fulfill()
+            var iterator = backgroundDelayGate.stream.makeAsyncIterator()
+            _ = await iterator.next()
+            try Task.checkCancellation()
         }
 
         stream.enqueueAssistantDelta("background chunk ", session: session)
-        await Task.yield()
+        let backgroundTask = try XCTUnwrap(session.assistantDeltaFlushTask)
+        await fulfillment(of: [backgroundDelayStarted], timeout: 3)
         XCTAssertEqual(backgroundDelayCalls, 1)
         XCTAssertEqual(presentedDelayCalls, 0)
         XCTAssertEqual(session.pendingAssistantDelta, "background chunk ")
 
         // Switching presentation to this session flushes pending delta immediately.
-        isPresented = true
-        stream.flushPendingAssistantDelta(session)
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        XCTAssertTrue(viewModel.canBuildOrPublishActiveTranscriptBindings(for: session))
+        viewModel.applySessionToBindings(session)
         XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
         XCTAssertEqual(session.items.last?.text, "background chunk ")
+        XCTAssertTrue(backgroundTask.isCancelled)
+        backgroundDelayGate.continuation.finish()
+        await backgroundTask.value
 
         stream.enqueueAssistantDelta("foreground chunk", session: session)
-        try? await Task.sleep(for: .milliseconds(30))
+        let presentedTask = try XCTUnwrap(session.assistantDeltaFlushTask)
+        await presentedTask.value
         XCTAssertEqual(presentedDelayCalls, 1)
         XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
     }

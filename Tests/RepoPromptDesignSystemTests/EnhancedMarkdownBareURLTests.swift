@@ -312,6 +312,29 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         XCTAssertEqual(textView.textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, .red)
     }
 
+    func testHiddenSizingDoesNotCacheEmptyLayoutForMarkdownInput() {
+        let attributed = NSAttributedString(
+            string: String(repeating: "A line of Markdown\n", count: 20),
+            attributes: [.font: NSFont.systemFont(ofSize: 14)]
+        )
+        let view = AttributedTextView(attributedString: attributed, isEditable: false, allowsTextSelection: true)
+        let textView = CodeBlockTextView.makeTextKit1(containerWidth: 200)
+        let proposal = ProposedViewSize(width: 200, height: nil)
+        let coordinator = MarkdownTextViewCoordinator()
+
+        view.updateTextView(textView, coordinator: coordinator, presentationVisible: false)
+        let emptySize = view.resolvedSize(for: proposal, textView: textView)
+        XCTAssertTrue(textView.string.isEmpty)
+        XCTAssertNil(AttributedTextMeasuredHeightCache.shared.lookup(attributed, width: 200))
+
+        view.updateTextView(textView, coordinator: coordinator, presentationVisible: true)
+        let populatedSize = view.resolvedSize(for: proposal, textView: textView)
+        XCTAssertEqual(textView.string, attributed.string)
+        XCTAssertGreaterThan(populatedSize.height, emptySize.height)
+        XCTAssertEqual(AttributedTextMeasuredHeightCache.shared.lookup(attributed, width: 200), populatedSize.height)
+        XCTAssertNil(AttributedTextMeasuredHeightCache.shared.lookup(attributed, width: 200.1))
+    }
+
     func testHiddenEditableContentStillUpdates() {
         let textView = CodeBlockTextView()
         let coordinator = MarkdownTextViewCoordinator()

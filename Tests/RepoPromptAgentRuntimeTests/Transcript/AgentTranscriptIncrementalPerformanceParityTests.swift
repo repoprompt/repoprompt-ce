@@ -231,7 +231,7 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
         var previousAnalytics = AgentTranscriptAnalyticsBuilder.build(from: previousTranscript, selectedAgent: .claudeCode)
         XCTAssertEqual(previousAnalytics.estimatedTranscriptTokens, 0)
 
-        for delta in ["a", "b", "é", "語", "z", "\u{0301}"] {
+        for delta in ["a", "b", "é", "語", "z", "\u{0301}", "\r", "\n"] {
             var updatedTranscript = previousTranscript
             updatedTranscript.turns[0].responseSpans[0].activities[0].text += delta
             let fullAnalytics = AgentTranscriptAnalyticsBuilder.build(from: updatedTranscript, selectedAgent: .claudeCode)
@@ -255,6 +255,29 @@ final class AgentTranscriptIncrementalPerformanceParityTests: XCTestCase {
             previousAnalytics = incrementalAnalytics
         }
         XCTAssertEqual(previousAnalytics.estimatedTranscriptTokens, 2)
+    }
+
+    func testIncrementalAnalyticsCountsSameByteTextReplacement() throws {
+        let tail = String(repeating: "z", count: 40)
+        let initialItems = [
+            AgentChatItem.user("x", sequenceIndex: 0),
+            AgentChatItem.assistant("é" + tail, sequenceIndex: 1)
+        ]
+        let previousTranscript = AgentTranscriptIO.importLegacyItems(initialItems, terminalState: .running)
+        let previousAnalytics = AgentTranscriptAnalyticsBuilder.build(from: previousTranscript, selectedAgent: .claudeCode)
+        var updatedTranscript = previousTranscript
+        updatedTranscript.turns[0].responseSpans[0].activities[0].text = "ab" + tail
+
+        let incrementalAnalytics = try XCTUnwrap(AgentTranscriptAnalyticsBuilder.buildUpdatingFinalTurn(
+            from: updatedTranscript,
+            previousTranscript: previousTranscript,
+            previousSnapshot: previousAnalytics,
+            selectedAgent: .claudeCode
+        ))
+        XCTAssertEqual(
+            incrementalAnalytics,
+            AgentTranscriptAnalyticsBuilder.build(from: updatedTranscript, selectedAgent: .claudeCode)
+        )
     }
 
     func testLatestWorkspaceContextUsesTranscriptOrderAcrossSpans() {

@@ -18,7 +18,6 @@ final class AgentSessionStreamRuntime {
     weak var codexCoordinator: CodexAgentModeCoordinator?
     var assistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 25_000_000) }
     var backgroundAssistantFlushDelay: () async throws -> Void = { try await Task.sleep(nanoseconds: 250_000_000) }
-    var isSessionPresented: ((AgentTabSession) -> Bool)?
 
     init(scope: AgentSessionRuntimeStore.Scope) {
         self.scope = scope
@@ -698,7 +697,7 @@ final class AgentSessionStreamRuntime {
             let taskGeneration = session.assistantDeltaTaskGeneration
             let binding = session.persistentSessionBindingIdentity
             let capturedScope = scope
-            let delay = (isSessionPresented?(session) ?? true)
+            let delay = presentation.isActivelyPresenting(session)
                 ? assistantFlushDelay
                 : backgroundAssistantFlushDelay
             session.assistantDeltaFlushTask = Task { [self, session, capturedScope] in

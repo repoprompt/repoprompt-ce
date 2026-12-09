@@ -50,6 +50,7 @@ package final class AgentSessionPresentationRuntime {
         package var saveCommitted: ((AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)?
         package var isAvailable: (() -> Bool)?
         package var admitsNewWork: (() -> Bool)?
+        package var isActivelyPresenting: ((AgentTabSession) -> Bool)?
 
         package init(
             activityChanged: @escaping (AgentTabSession, Bool) -> Void,
@@ -79,7 +80,8 @@ package final class AgentSessionPresentationRuntime {
             hydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)? = nil,
             saveCommitted: ((AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)? = nil,
             isAvailable: (() -> Bool)? = nil,
-            admitsNewWork: (() -> Bool)? = nil
+            admitsNewWork: (() -> Bool)? = nil,
+            isActivelyPresenting: ((AgentTabSession) -> Bool)? = nil
         ) {
             self.activityChanged = activityChanged
             self.refresh = refresh
@@ -109,6 +111,7 @@ package final class AgentSessionPresentationRuntime {
             self.saveCommitted = saveCommitted
             self.isAvailable = isAvailable
             self.admitsNewWork = admitsNewWork
+            self.isActivelyPresenting = isActivelyPresenting
         }
     }
 
@@ -144,6 +147,10 @@ package final class AgentSessionPresentationRuntime {
 
     package func hasPresenter(for session: AgentTabSession) -> Bool {
         sink(for: session) != nil
+    }
+
+    package func isActivelyPresenting(_ session: AgentTabSession) -> Bool {
+        sink(for: session)?.isActivelyPresenting?(session) == true
     }
 
     package func refreshDetachedState() {

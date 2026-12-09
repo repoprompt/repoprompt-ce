@@ -307,9 +307,7 @@ package final class CodeBlockTextView: NSTextView {
         let measureWidth = max(width, 1)
         isMeasuringHeight = true
         defer { isMeasuringHeight = false }
-        if let container = textContainer,
-           abs(container.containerSize.width - measureWidth) > 0.5
-        {
+        if let container = textContainer, container.containerSize.width != measureWidth {
             container.containerSize = NSSize(
                 width: measureWidth,
                 height: .greatestFiniteMagnitude
@@ -323,9 +321,7 @@ package final class CodeBlockTextView: NSTextView {
         let measureWidth = max(width, 1)
 
         // Fast path: return cached result when content and width are unchanged.
-        if cachedMeasurementKey.version == contentVersion,
-           abs(cachedMeasurementKey.width - measureWidth) < 0.5
-        {
+        if cachedMeasurementKey.version == contentVersion, cachedMeasurementKey.width == measureWidth {
             return lastMeasuredSize.height
         }
 
@@ -579,7 +575,7 @@ enum AttributedTextMeasurementWidthResolver {
 }
 
 /// Bounded `@MainActor` LRU cache of measured heights for immutable `NSAttributedString` instances
-/// keyed by object identity + half-point width, with weak owner verification so deallocated
+/// keyed by object identity and measured width, with weak owner verification so deallocated
 /// addresses can never alias and no attributed strings are retained by the cache.
 @MainActor
 final class AttributedTextMeasuredHeightCache {
@@ -587,7 +583,7 @@ final class AttributedTextMeasuredHeightCache {
 
     private struct Key: Hashable {
         let objectID: ObjectIdentifier
-        let halfPointWidth: Int
+        let width: CGFloat
     }
 
     private struct Entry {
@@ -629,7 +625,7 @@ final class AttributedTextMeasuredHeightCache {
     private func makeKey(_ attributedString: NSAttributedString, width: CGFloat) -> Key {
         Key(
             objectID: ObjectIdentifier(attributedString),
-            halfPointWidth: Int((max(width, 1) * 2.0).rounded())
+            width: max(width, 1)
         )
     }
 
@@ -736,7 +732,7 @@ struct AttributedTextView: NSViewRepresentable {
     private func updateContent(in textView: CodeBlockTextView) {
         let previousInput = textView.lastReadOnlyInput
         guard previousInput !== attributedString, let storage = textView.textStorage else { return }
-        textView.lastReadOnlyInput = reusableInput
+        defer { textView.lastReadOnlyInput = reusableInput }
         guard !storage.isEqual(to: attributedString) else { return }
 
         #if DEBUG
@@ -814,15 +810,17 @@ struct AttributedTextView: NSViewRepresentable {
             )
         }
 
+        // A hidden or not-yet-updated NSTextView can size its old storage before updateContent.
+        let installedInput = textView.lastReadOnlyInput === reusableInput ? reusableInput : nil
         let measuredHeight: CGFloat
-        if let input = reusableInput,
+        if let input = installedInput,
            let cachedHeight = AttributedTextMeasuredHeightCache.shared.lookup(input, width: resolvedWidth)
         {
             textView.applyCachedMeasuredHeight(cachedHeight, constrainedTo: resolvedWidth)
             measuredHeight = cachedHeight
         } else {
             measuredHeight = textView.measuredHeight(constrainedTo: resolvedWidth)
-            if let input = reusableInput {
+            if let input = installedInput {
                 AttributedTextMeasuredHeightCache.shared.store(measuredHeight, for: input, width: resolvedWidth)
             }
         }

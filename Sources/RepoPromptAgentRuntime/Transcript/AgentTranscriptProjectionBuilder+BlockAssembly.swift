@@ -1337,75 +1337,6 @@ package enum AgentTranscriptAnalyticsBuilder {
         return candidate.timestamp >= previous.timestamp ? candidate : previous
     }
 
-    private static func streamingAppendCharacterDelta(
-        from previousFinal: AgentTranscriptTurn,
-        to currentFinal: AgentTranscriptTurn
-    ) -> Int? {
-        guard previousFinal.request?.id == currentFinal.request?.id,
-              previousFinal.request?.text.utf8.count == currentFinal.request?.text.utf8.count,
-              previousFinal.responseSpans.count == currentFinal.responseSpans.count,
-              !currentFinal.responseSpans.isEmpty
-        else {
-            return nil
-        }
-        let lastSpanIdx = currentFinal.responseSpans.count - 1
-        for idx in 0 ..< lastSpanIdx {
-            let prevSpan = previousFinal.responseSpans[idx]
-            let currSpan = currentFinal.responseSpans[idx]
-            guard prevSpan.id == currSpan.id, prevSpan.activities.count == currSpan.activities.count else {
-                return nil
-            }
-            for actIdx in 0 ..< currSpan.activities.count {
-                guard prevSpan.activities[actIdx].id == currSpan.activities[actIdx].id,
-                      prevSpan.activities[actIdx].text.utf8.count == currSpan.activities[actIdx].text.utf8.count
-                else {
-                    return nil
-                }
-            }
-        }
-        let prevActs = previousFinal.responseSpans[lastSpanIdx].activities
-        let currActs = currentFinal.responseSpans[lastSpanIdx].activities
-        guard prevActs.count == currActs.count, !currActs.isEmpty else { return nil }
-        let lastActIdx = currActs.count - 1
-        for actIdx in 0 ..< lastActIdx {
-            guard prevActs[actIdx].id == currActs[actIdx].id,
-                  prevActs[actIdx].text.utf8.count == currActs[actIdx].text.utf8.count
-            else {
-                return nil
-            }
-        }
-        let prevLast = prevActs[lastActIdx]
-        let currLast = currActs[lastActIdx]
-        guard prevLast.id == currLast.id else { return nil }
-        let prevUTF8 = prevLast.text.utf8
-        let currUTF8 = currLast.text.utf8
-        let prevCount = prevUTF8.count
-        let currCount = currUTF8.count
-        guard currCount >= prevCount else { return nil }
-        if currCount == prevCount {
-            return prevUTF8.suffix(32).elementsEqual(currUTF8.suffix(32)) ? 0 : nil
-        }
-        guard prevCount > 0 else {
-            return currLast.text.count
-        }
-        // O(1) prefix + boundary verification: ensure no combining-mark cluster crosses the split.
-        let headCheck = min(32, prevCount)
-        guard prevUTF8.prefix(headCheck).elementsEqual(currUTF8.prefix(headCheck)) else { return nil }
-        let tailCheck = min(32, prevCount)
-        let prevTailStart = prevUTF8.index(prevUTF8.startIndex, offsetBy: prevCount - tailCheck)
-        let currSplitIndex = currUTF8.index(currUTF8.startIndex, offsetBy: prevCount)
-        let currTailStart = currUTF8.index(currUTF8.startIndex, offsetBy: prevCount - tailCheck)
-        guard prevUTF8[prevTailStart ..< prevUTF8.endIndex].elementsEqual(currUTF8[currTailStart ..< currSplitIndex]) else {
-            return nil
-        }
-        let byteBefore = prevUTF8[prevUTF8.index(before: prevUTF8.endIndex)]
-        let byteAfter = currUTF8[currSplitIndex]
-        guard byteBefore < 0x80, byteAfter < 0x80 else {
-            return nil
-        }
-        return currLast.text[currSplitIndex...].count
-    }
-
     package static func buildUpdatingFinalTurn(
         from transcript: AgentTranscript,
         previousTranscript: AgentTranscript,
@@ -1423,21 +1354,15 @@ package enum AgentTranscriptAnalyticsBuilder {
         else {
             return nil
         }
-        let nextCharacterCount: Int
-        if let delta = streamingAppendCharacterDelta(from: previousFinal, to: currentFinal) {
-            nextCharacterCount = previousTranscriptCharacterCount + delta
-        } else {
-            let unchangedPrefixCharacterCount = previousTranscriptCharacterCount - turnCharacterCount(previousFinal)
-            guard unchangedPrefixCharacterCount >= 0 else { return nil }
-            nextCharacterCount = unchangedPrefixCharacterCount + turnCharacterCount(currentFinal)
-        }
+        let unchangedPrefixCharacterCount = previousTranscriptCharacterCount - turnCharacterCount(previousFinal)
+        guard unchangedPrefixCharacterCount >= 0 else { return nil }
         return AgentTranscriptAnalyticsSnapshot(
             observedReadFiles: previousSnapshot.observedReadFiles,
             latestWorkspaceContextItem: previousSnapshot.latestWorkspaceContextItem,
             latestManageSelectionItem: previousSnapshot.latestManageSelectionItem,
             latestContextBuilderItem: previousSnapshot.latestContextBuilderItem,
             selectedAgent: selectedAgent,
-            transcriptCharacterCount: nextCharacterCount
+            transcriptCharacterCount: unchangedPrefixCharacterCount + turnCharacterCount(currentFinal)
         )
     }
 

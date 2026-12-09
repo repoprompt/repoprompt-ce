@@ -581,6 +581,7 @@ struct AgentAssistantChunkRow: View, @MainActor Equatable {
                     allowInteraction: true,
                     bareURLLinkificationPolicy: .httpHTTPSOnly,
                     suppressBareLinksTouchingEndBoundary: inputs.isStreamingTail,
+                    preservesTrailingParagraphBreak: !inputs.chunk.isLastChunk,
                     renderCadence: inputs.isStreamingTail ? .streamingCoalesced : .immediate,
                     allowsStreamingSegmentation: false
                 )

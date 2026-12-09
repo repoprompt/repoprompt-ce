@@ -480,7 +480,8 @@ extension AgentModeViewModel {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            if !session.pendingAssistantDelta.isEmpty {
+            // Native Codex owns its item-scoped buffer and does not use the background delay.
+            if session.selectedAgent != .codexExec, !session.pendingAssistantDelta.isEmpty {
                 streamRuntime.flushPendingAssistantDelta(session)
             }
             catchUpDerivedTranscriptForActiveBindingIfNeeded(

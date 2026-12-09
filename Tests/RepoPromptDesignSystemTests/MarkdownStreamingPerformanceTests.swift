@@ -1,4 +1,5 @@
 import AppKit
+import Markdown
 import QuartzCore
 @testable import RepoPromptDesignSystem
 import SwiftUI
@@ -30,10 +31,12 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
     }
 
     func testChunkPlannerDoesNotSplitInsideFencedCodeBlockOrPipeTable() {
-        let leadIn = String(repeating: "Intro paragraph line with steady prose content.\n", count: 110) + "\n"
-        let fencedCode = "```swift\n" + String(repeating: "let value = compute(1, 2, 3)\n", count: 180) + "```\n\n"
-        let pipeTable = "| Col A | Col B |\n| --- | --- |\n" + String(repeating: "| row | val |\n", count: 140) + "\n"
-        let tail = String(repeating: "Closing summary sentence for tail verification.\n", count: 90)
+        let paragraph = String(repeating: "Intro paragraph line with steady prose content.\n", count: 8) + "\n"
+        let leadIn = String(repeating: paragraph, count: 21)
+        let innerFence = "```\n\n" + String(repeating: "let value = compute(1, 2, 3)\n\n", count: 180)
+        let fencedCode = "````swift\n" + innerFence + "````\n\n"
+        let pipeTable = "Col A | Col B\n--- | ---\n" + String(repeating: "row | val\n", count: 140) + "\n"
+        let tail = String(repeating: paragraph, count: 25)
         let document = leadIn + fencedCode + pipeTable + tail
 
         let offsets = MarkdownChunkPlanner.computeFrozenEndOffsets(in: document)
@@ -44,12 +47,100 @@ final class MarkdownStreamingPerformanceTests: XCTestCase {
         let fenceEnd = fenceStart + fencedCode.utf8.count
         let tableStart = fenceEnd
         let tableEnd = tableStart + pipeTable.utf8.count
+        XCTAssertTrue(offsets.contains(where: { $0 < fenceStart }))
+        XCTAssertTrue(offsets.contains(where: { $0 > tableEnd }))
 
         for slice in plan.frozen {
             let cut = slice.endUTF8
             XCTAssertFalse(cut > fenceStart && cut < fenceEnd, "Split cut \(cut) fell inside fenced code block [\(fenceStart), \(fenceEnd))")
             XCTAssertFalse(cut > tableStart && cut < tableEnd, "Split cut \(cut) fell inside pipe table [\(tableStart), \(tableEnd))")
         }
+    }
+
+    func testChunkPlanCacheRequiresAnExactFrozenPrefix() throws {
+        let original = String(repeating: String(repeating: "a", count: 299) + "\n\n", count: 40)
+        let cache = MarkdownChunkPlanCache()
+        let originalPlan = cache.plan(for: original)
+        let firstSlice = try XCTUnwrap(originalPlan.frozen.first)
+
+        let changedOffset = 1024
+        XCTAssertLessThan(changedOffset, firstSlice.endUTF8 - 32)
+        var editedBytes = Array(original.utf8)
+        editedBytes[changedOffset] = 0x62
+        let edited = String(decoding: editedBytes, as: UTF8.self)
+        let editedPlan = cache.plan(for: edited)
+        XCTAssertFalse(editedPlan.frozen.isEmpty)
+        XCTAssertTrue((editedPlan.frozen.map(\.text) + [editedPlan.tail.text]).joined().utf8.elementsEqual(editedBytes))
+    }
+
+    func testChunkPlannerKeepsSetextHeadingAndLateReferenceDefinitionIntact() {
+        let heading = String(repeating: "x", count: 8200) + "\n---\n\n"
+        let paragraphs = String(repeating: String(repeating: "tail ", count: 80) + "\n\n", count: 36)
+        let setextOffsets = MarkdownChunkPlanner.computeFrozenEndOffsets(in: heading + paragraphs)
+        XCTAssertFalse(setextOffsets.isEmpty)
+        XCTAssertTrue(setextOffsets.allSatisfy { $0 >= heading.utf8.count })
+
+        let referenceText = "Read [the reference][link].\n\n" + paragraphs
+        let cache = MarkdownChunkPlanCache()
+        XCTAssertFalse(cache.plan(for: referenceText).frozen.isEmpty)
+        let withDefinition = referenceText + "[link]: https://example.com\n"
+        let linkedPlan = cache.plan(for: withDefinition)
+        XCTAssertTrue(linkedPlan.frozen.isEmpty)
+        XCTAssertEqual(linkedPlan.tail.text, withDefinition)
+    }
+
+    func testFrozenChunkCompilerPreservesParagraphSeparation() {
+        var compiler = EnhancedMarkdownCompiler()
+        let expected = compiler.attributedString(from: Document(parsing: "First paragraph.\n\nNext paragraph.")).string
+        compiler.preservesTrailingParagraphBreak = true
+        let frozen = compiler.attributedString(from: Document(parsing: "First paragraph.\n\n")).string
+        compiler.preservesTrailingParagraphBreak = false
+        let tail = compiler.attributedString(from: Document(parsing: "Next paragraph.")).string
+        XCTAssertEqual(frozen + tail, expected)
+    }
+
+    func testCompiledAttributionCachePreservesTheSourceTextEncoding() {
+        let composed = "\u{00E9}"
+        let decomposed = "e\u{0301}"
+        XCTAssertEqual(composed, decomposed)
+        let composedKey = MarkdownRenderSignature(
+            text: composed, fontSize: 14, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled
+        )
+        let decomposedKey = MarkdownRenderSignature(
+            text: decomposed, fontSize: 14, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled
+        )
+        let cache = MarkdownCompiledAttributionCache()
+        cache.store(NSAttributedString(string: composed), for: composedKey)
+        XCTAssertNotNil(cache.lookup(composedKey))
+        XCTAssertNil(cache.lookup(decomposedKey))
+    }
+
+    func testCompiledAttributionCacheKeysTheActualCodeAppearance() {
+        let source = "```swift\nlet value = 1\n```"
+        let document = Document(parsing: source)
+        let cache = MarkdownCompiledAttributionCache()
+        var compiler = EnhancedMarkdownCompiler()
+
+        let lightSignature = MarkdownRenderSignature(
+            text: source, fontSize: 13, forceTextColor: nil, useMonospaced: false,
+            bareURLLinkificationPolicy: .disabled, darkCodeHighlighting: false
+        )
+        compiler.darkCodeHighlighting = lightSignature.darkCodeHighlighting
+        let light = compiler.attributedString(from: document)
+        cache.store(light, for: lightSignature)
+
+        let darkSignature = MarkdownRenderSignature(
+            text: source, fontSize: 13, forceTextColor: nil, useMonospaced: false,
+            bareURLLinkificationPolicy: .disabled, darkCodeHighlighting: true
+        )
+        XCTAssertNil(cache.lookup(darkSignature))
+        compiler.darkCodeHighlighting = darkSignature.darkCodeHighlighting
+        let dark = compiler.attributedString(from: document)
+        let lightColor = light.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        let darkColor = dark.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertNotNil(lightColor)
+        XCTAssertNotNil(darkColor)
+        XCTAssertNotEqual(lightColor, darkColor)
     }
 
     func testCompiledAttributionCacheStoresLooksUpAndBoundsEntries() {

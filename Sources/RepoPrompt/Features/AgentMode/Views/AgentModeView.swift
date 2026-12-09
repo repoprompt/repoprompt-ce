@@ -332,7 +332,11 @@ struct AgentModeChatDetailView: View {
 
     var legacyIsNearBottom: Bool {
         get { presentation.legacyIsNearBottom }
-        nonmutating set { presentation.legacyIsNearBottom = newValue }
+        nonmutating set {
+            guard newValue != legacyIsNearBottom else { return }
+            presentation.legacyIsNearBottom = newValue
+            syncScrollOverlayButtons()
+        }
     }
 
     var didChatChange: Bool {

@@ -118,11 +118,18 @@ struct AgentTranscriptRenderEntries {
     ) -> Bool {
         guard lhs.id == rhs.id,
               lhs.kind == rhs.kind,
+              lhs.turnID == rhs.turnID,
+              lhs.spanID == rhs.spanID,
               lhs.defaultPresentation == rhs.defaultPresentation,
               lhs.isArchived == rhs.isArchived,
               lhs.retentionTier == rhs.retentionTier,
+              lhs.primaryAnchor == rhs.primaryAnchor,
+              lhs.anchorActivityID == rhs.anchorActivityID,
+              lhs.clusterSummary == rhs.clusterSummary,
+              lhs.collapsedHistoryRange == rhs.collapsedHistoryRange,
               sameArrayStorage(lhs.rows, rhs.rows),
-              sameArrayStorage(lhs.activityIDs, rhs.activityIDs)
+              sameArrayStorage(lhs.activityIDs, rhs.activityIDs),
+              sameArrayStorage(lhs.displaySummaryInputs, rhs.displaySummaryInputs)
         else {
             return false
         }
@@ -130,22 +137,7 @@ struct AgentTranscriptRenderEntries {
         case (nil, nil):
             break
         case let (l?, r?):
-            guard sameArrayStorage(l.sections, r.sections),
-                  l.summary.hiddenToolCardCount == r.summary.hiddenToolCardCount,
-                  l.summary.collapsedDisplay == r.summary.collapsedDisplay
-            else {
-                return false
-            }
-        default:
-            return false
-        }
-        switch (lhs.clusterSummary, rhs.clusterSummary) {
-        case (nil, nil):
-            break
-        case let (l?, r?):
-            guard l.toolCount == r.toolCount,
-                  l.collapsedDisplay == r.collapsedDisplay
-            else {
+            guard sameArrayStorage(l.sections, r.sections), l.summary == r.summary else {
                 return false
             }
         default:
