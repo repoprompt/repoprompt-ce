@@ -402,9 +402,10 @@ extension AgentModeViewModel {
         providerSwitchSession(for: preview) != nil
     }
 
-    private func providerSwitchPreviewIsCurrent(_ preview: ProviderSwitchPreview, content: Bool = true) -> Bool {
-        guard let session = providerSwitchSession(for: preview) else { return false }
-        return session.selectedAgent == preview.sourceAgent && session.selectedModelRaw == preview.sourceModel
+    private func providerSwitchSessionMetadataMatches(_ preview: ProviderSwitchPreview, session: TabSession) -> Bool {
+        preview.matches(session)
+            && session.selectedAgent == preview.sourceAgent
+            && session.selectedModelRaw == preview.sourceModel
             && session.selectedReasoningEffortRaw == preview.sourceReasoningEffort
             && session.selectedClaudeEffortRaw == preview.sourceClaudeEffort
             && session.pendingHandoff == preview.originalHandoff
@@ -414,6 +415,11 @@ extension AgentModeViewModel {
             && preview.stopFence.binding == session.persistentSessionBindingIdentity
             && preview.stopFence.cancellationGeneration == session.stopState.cancellationGeneration
             && session.acpModelParameterSelections == preview.sourceParameters
+    }
+
+    private func providerSwitchPreviewIsCurrent(_ preview: ProviderSwitchPreview, content: Bool = true) -> Bool {
+        guard let session = providerSwitchSession(for: preview) else { return false }
+        return providerSwitchSessionMetadataMatches(preview, session: session)
             && (!content || (
                 session.sourceItemsRevision == preview.sourceRevision
                     && session.draftMutationGeneration == preview.draftRevision
@@ -1009,17 +1015,24 @@ extension AgentModeViewModel {
                         ).isAdmissible(forcing: forcing)
                 )
         }
+        let originalScope = claim.scope
+        let originalLinks = originalScope.linkExecution
         func transactionCurrent() -> Bool {
-            let sourceCurrent = forcing ? providerSwitchPreviewIdentityIsCurrent(preview)
+            // Once retirement has detached the source provider, commit currency belongs to the
+            // originating runtime scope and writer, not to which workspace the window displays.
+            guard originalScope.sessions[preview.tabID] === session, preview.matches(session) else { return false }
+            let sourceCurrent = forcing ? true
                 : (
-                    providerSwitchPreviewIsCurrent(preview, content: false)
+                    providerSwitchSessionMetadataMatches(preview, session: session)
                         && session.sourceItemsRevision == preview.sourceRevision
-                        && linkExecutionRuntime.providerSwitchInstructionStrings(session, destination: preview.destination) == preview.instructions
+                        && originalLinks?.providerSwitchInstructionStrings(session, destination: preview.destination) == preview.instructions
                 )
-            return claim.scope.submissions.isCurrent(claim) && command.isCurrent && handoff.providerSwitchMutation?.id == mutation.id
+            return originalScope.submissions.isCurrent(claim) && command.isCurrent && handoff.providerSwitchMutation?.id == mutation.id
                 && sourceCurrent
                 && providerSwitchHasExactOwner(session)
-                && providerSwitchTransitionAdmission(session, ownsComposerClaim: true, resolvingHandoff: preview.originalHandoff).isAdmissible(forcing: forcing)
+                && handoff.providerSwitchTransitionAdmission(
+                    session, ownsComposerClaim: true, resolvingHandoff: preview.originalHandoff
+                ).isAdmissible(forcing: forcing)
         }
         func presentFailure(_ message: String) {
             guard requiresPresentedPreview else { return }

@@ -661,6 +661,8 @@ extension AgentModeViewModel {
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: session)
 
+        let originalScope = runtimeSessionStore
+        let originalHost = runtimeHost
         if session.runState == .running,
            !session.isMCPInstructionDispatchInProgress
         {
@@ -681,10 +683,11 @@ extension AgentModeViewModel {
                             guard let self, let session else { return nil }
                             return validatedSteeringOriginRunID(
                                 steeringOriginIdentity,
-                                session: session
+                                session: session,
+                                in: originalScope
                             )
                         },
-                        publicationForSessionID: { [publication = mcpRuntime] childSessionID in
+                        publicationForSessionID: { [publication = originalScope.mcp] childSessionID in
                             publication.waitPublication(sessionID: childSessionID)
                         }
                     )
@@ -694,13 +697,14 @@ extension AgentModeViewModel {
                 wakeCurrentMCPWaitersForSteeringRequestFireAndForget(
                     for: session,
                     steeringMessage: steeringMessage,
-                    source: "manual-active-submit-controlled-session"
+                    source: "manual-active-submit-controlled-session",
+                    scope: originalScope
                 )
             }
         }
 
         if shouldSignalMCPInstructionDeliveredAfterOptimisticSubmit(for: session) {
-            mcpRuntime.signalMCPInstructionDeliveredFireAndForget(for: session)
+            originalScope.mcp.signalMCPInstructionDeliveredFireAndForget(for: session)
         }
 
         @MainActor func dispatchWaitingInstruction() {
@@ -788,28 +792,49 @@ extension AgentModeViewModel {
                 // at dispatch: this task runs after the serial gate, an in-place rebind in between
                 // must not receive direction the grant never covered, and a run that settled in
                 // between must not be restarted from here. Either refusal withdraws the row below.
-                let dispatchIsCurrent = self.sessions[tabID] === session
+                let dispatchIsCurrent = originalScope.sessions[tabID] === session
                     && producerStopFence.permitsStart(of: session)
                     && managedTurn.map { turn in
-                        self.agentSessionLifecycleIdentity(
-                            tabID: tabID, expectedSessionID: turn.endpoint.sessionID
-                        )?.monitorEndpoint(windowID: self.windowID) == turn.endpoint
+                        let currentEndpoint = originalHost.workspaceActivation != nil
+                            ? originalScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID)
+                            : self.agentSessionLifecycleIdentity(
+                                tabID: tabID, expectedSessionID: turn.endpoint.sessionID
+                            )?.monitorEndpoint(windowID: self.windowID)
+                        return currentEndpoint == turn.endpoint
                             && session.runState.isActive
                             && session.runID == managedSteerRunID
                             && session.activeRunAttemptID == managedSteerAttemptID
                     } ?? true
                 let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent {
-                    await self.startAgentRun(
-                        tabID: tabID,
-                        initialMessage: wrappedText,
-                        attachments: attachmentsToSend,
-                        taggedFileAttachments: providerTaggedFiles,
-                        codexFallbackContext: fallbackContext,
-                        appliedWorkflow: activeWorkflow,
-                        autoEffortSelection: autoEffortSelection,
-                        directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
-                        providerSwitchPreparation: acceptedSwitchPreparation
-                    )
+                    if let activation = originalHost.workspaceActivation {
+                        if let command = try? originalScope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID) {
+                            await originalHost.startCanonicalRequest(
+                                command: command,
+                                message: wrappedText,
+                                attachments: attachmentsToSend,
+                                taggedFileAttachments: providerTaggedFiles,
+                                codexFallbackContext: fallbackContext,
+                                autoEffortSelection: autoEffortSelection,
+                                options: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                                outcome: nil,
+                                providerSwitchPreparation: acceptedSwitchPreparation
+                            )
+                        } else {
+                            .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
+                        }
+                    } else {
+                        await self.startAgentRun(
+                            tabID: tabID,
+                            initialMessage: wrappedText,
+                            attachments: attachmentsToSend,
+                            taggedFileAttachments: providerTaggedFiles,
+                            codexFallbackContext: fallbackContext,
+                            appliedWorkflow: activeWorkflow,
+                            autoEffortSelection: autoEffortSelection,
+                            directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                            providerSwitchPreparation: acceptedSwitchPreparation
+                        )
+                    }
                 } else {
                     .preDispatchRejected(
                         message: "Codex did not send because the tab session changed before provider dispatch."
@@ -845,23 +870,25 @@ extension AgentModeViewModel {
                         itemID: userItem.id,
                         reason: "manual send was rejected before provider dispatch"
                     )
-                    if let authoritativeSession = self.sessions[tabID],
+                    if let authoritativeSession = originalScope.sessions[tabID],
                        authoritativeSession === session,
                        authoritativeSession.persistentSessionBindingIdentity == producerStopFence.binding,
                        authoritativeSession.bindingTransitionGeneration == producerBindingGeneration
                     {
                         self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: authoritativeSession)
-                        self.restoreRejectedManualSubmissionComposerState(
-                            repromptedText: repromptedText,
-                            tabID: tabID,
-                            session: authoritativeSession,
-                            draftText: composerStart?.didRestoreDraft == true ? "" : fallbackContext.draftText,
-                            attachments: attachmentsToSend,
-                            taggedFiles: taggedFilesToSend,
-                            selectedWorkflow: restorationSelectedWorkflow,
-                            selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                            message: rejectedManualSubmissionMessage
-                        )
+                        if self.runtimeSessionStore === originalScope {
+                            self.restoreRejectedManualSubmissionComposerState(
+                                repromptedText: repromptedText,
+                                tabID: tabID,
+                                session: authoritativeSession,
+                                draftText: composerStart?.didRestoreDraft == true ? "" : fallbackContext.draftText,
+                                attachments: attachmentsToSend,
+                                taggedFiles: taggedFilesToSend,
+                                selectedWorkflow: restorationSelectedWorkflow,
+                                selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
+                                message: rejectedManualSubmissionMessage
+                            )
+                        }
                     }
                 } else {
                     // Any retained or durably accepted optimistic submission is
@@ -903,12 +930,13 @@ extension AgentModeViewModel {
                     defer { test_claudeAttachmentRestartFinished?() }
                 #endif
                 @MainActor func restoreIfStopped() {
-                    guard sessions[tabID] === session,
+                    guard originalScope.sessions[tabID] === session,
                           session.persistentSessionBindingIdentity == producerStopFence.binding
                     else { return }
                     if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
                         _ = session.removeItem(at: index)
                     }
+                    guard runtimeSessionStore === originalScope else { return }
                     restoreRejectedManualSubmissionComposerState(
                         repromptedText: repromptedText,
                         tabID: tabID,
@@ -921,7 +949,7 @@ extension AgentModeViewModel {
                         message: "This scheduled run was cancelled by Stop."
                     )
                 }
-                guard sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
+                guard originalScope.sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
                     restoreIfStopped()
                     return
                 }
@@ -930,7 +958,7 @@ extension AgentModeViewModel {
                     await test_afterClaudeAttachmentSelfCancel?()
                 #endif
                 // This submission itself issued one Stop; any additional Stop invalidates it.
-                guard sessions[tabID] === session,
+                guard originalScope.sessions[tabID] === session,
                       session.persistentSessionBindingIdentity == producerStopFence.binding,
                       session.stopState.cancellationCount == producerStopFence.cancellationCount + 1
                 else {
@@ -976,6 +1004,21 @@ extension AgentModeViewModel {
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
+                if let activation = originalHost.workspaceActivation {
+                    guard let command = try? originalScope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID) else { return }
+                    _ = await originalHost.startCanonicalRequest(
+                        command: command,
+                        message: wrappedText,
+                        attachments: attachmentsToSend,
+                        taggedFileAttachments: providerTaggedFiles,
+                        codexFallbackContext: nil,
+                        autoEffortSelection: autoEffortSelection,
+                        options: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                        outcome: nil,
+                        providerSwitchPreparation: acceptedSwitchPreparation
+                    )
+                    return
+                }
                 await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,

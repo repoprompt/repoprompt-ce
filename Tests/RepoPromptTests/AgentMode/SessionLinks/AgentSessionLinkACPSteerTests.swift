@@ -1,8 +1,11 @@
 import Foundation
 import RepoPromptACPProviders
+import RepoPromptAgentRuntime
+import RepoPromptAIContracts
 @_spi(TestSupport) @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import RepoPromptSecureStorage
+import RepoPromptSettingsCore
 import XCTest
 
 @MainActor
@@ -1320,5 +1323,205 @@ final class AgentSessionLinkACPSteerTests: XCTestCase {
         XCTAssertEqual(fixture.viewModel.agentSessionLinkManagedSteerRoute(for: fixture.session), .claudeInterrupt)
         fixture.session.selectedAgent = .codexExec
         XCTAssertEqual(fixture.viewModel.agentSessionLinkManagedSteerRoute(for: fixture.session), .codex)
+    }
+
+    /// Defect #2 (#1877): Both canonical local ACP steering and MCP `mcpDispatchInstruction`
+    /// queued ACP steering must remain pinned to originating Host A's `scope`/`execution`/`mcp`
+    /// across a presenter workspace switch A -> B without touching Workspace B.
+    func testCanonicalHostACPSteeringAndMCPDispatchSurvivePresenterWorkspaceSwitch() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalACPSteerSwitch-\(UUID().uuidString)", isDirectory: true)
+        let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let script = try AgentSessionLinkACPServerScript.write(to: directory)
+        let provider = AgentSessionLinkCapturingACPProvider(
+            providerID: .openCode, commandPath: script.path, environment: [:]
+        )
+        let controller = try ACPAgentSessionController(
+            provider: provider,
+            runRequest: ACPRunRequest(
+                agentKind: .openCode, modelString: nil, workspacePath: repoA.path,
+                resumeSessionID: nil, attachments: [], taskLabelKind: nil
+            ),
+            allowsProviderProcessLaunchForTesting: true
+        )
+        _ = try await controller.bootstrap()
+        addTeardownBlock { await controller.shutdown() }
+
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-acp-steer-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("ACP steer test must not launch headless provider") },
+            acp: { _, _ in provider },
+            controller: { try ACPAgentSessionController(provider: $0, runRequest: $1, allowsProviderProcessLaunchForTesting: true) }
+        )
+        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        window.apiSettingsViewModel.isOpenCodeConnected = true
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+
+        let sessionID = UUID()
+        let tabA = ComposeTabState(name: "ACP Host A", activeAgentSessionID: sessionID)
+        let tabB = ComposeTabState(name: "ACP Host B")
+        var workspaceA = WorkspaceModel(
+            name: "ACP Workspace A", repoPaths: [repoA.path],
+            customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+        )
+        workspaceA.composeTabs = [tabA]
+        workspaceA.activeComposeTabID = tabA.id
+        let savedA = AgentSession(
+            id: sessionID, workspaceID: workspaceA.id, composeTabID: tabA.id,
+            name: tabA.name,
+            items: [AgentChatItemPersist(from: .user("Initial prompt", sequenceIndex: 0))],
+            agentKind: AgentProviderKind.openCode.rawValue
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(savedA, for: workspaceA)
+        var workspaceB = WorkspaceModel(
+            name: "ACP Workspace B", repoPaths: [repoB.path],
+            customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+        )
+        workspaceB.composeTabs = [tabB]
+        workspaceB.activeComposeTabID = tabB.id
+
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        _ = try await authority.create(
+            workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+        )
+        _ = try await authority.create(
+            workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+        )
+        try await AsyncTestWait.waitUntil("project ACP workspaces A and B") {
+            window.workspaceManager.workspace(withID: workspaceA.id) != nil
+                && window.workspaceManager.workspace(withID: workspaceB.id) != nil
+        }
+
+        let switchedA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "acpSteerA", silent: true)
+        XCTAssertTrue(switchedA.didSwitch)
+        let agent = window.agentModeViewModel
+        let adoptedA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+        XCTAssertTrue(adoptedA)
+        // Flush any one-time workspace-load git-data maintenance before capturing the pre-switch lease.
+        let warmupB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "acpWarmupB", silent: true)
+        XCTAssertTrue(warmupB.didSwitch)
+        let adoptedWarmupB = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
+        XCTAssertTrue(adoptedWarmupB)
+        let warmupBackA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "acpWarmupBackA", silent: true)
+        XCTAssertTrue(warmupBackA.didSwitch)
+        let adoptedWarmupA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+        XCTAssertTrue(adoptedWarmupA)
+        let hostA = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !hostA.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([hostA.beginFinalShutdown()])
+            }
+        }
+        agent.setAgentModeActive(true)
+        try await AsyncTestWait.waitUntil("select ACP tab A") { agent.currentTabID == tabA.id }
+        let sessionA = await agent.ensureSessionReady(tabID: tabA.id, expectedWorkspaceID: workspaceA.id)
+        sessionA.selectedAgent = .openCode
+        sessionA.acpController = controller
+        sessionA.installRunID(UUID())
+        let ownership = sessionA.beginRunAttempt(source: "canonical-acp-steer-switch-test")
+        sessionA.acpWorkspaceAdmission = .init(
+            input: .init(fallbackWorkspacePath: repoA.path),
+            ownership: ownership,
+            session: sessionA
+        )
+        sessionA.runState = .running
+        defer {
+            sessionA.runState = .idle
+            _ = sessionA.endRunAttempt(ifCurrent: ownership, source: "canonical-acp-steer-switch-test")
+        }
+        _ = try await agent.mcpActivateControlContext(
+            forTabID: tabA.id, sessionID: sessionID, originatingConnectionID: nil
+        )
+
+        // Pause inside Host A's ACP steering flush during input augmentation, switch presenter A -> B,
+        // and verify MCP queued ACP steering completes through Host A's pinned scope/execution/mcp.
+        var didEnterAugmentation = false
+        let releaseAugmentation = AgentSessionLinkStopSignal<Void>()
+        let hostAInputRuntime = agent.providerInputRuntime
+        hostAInputRuntime.test_afterProviderInputAugmentation = {
+            didEnterAugmentation = true
+            await releaseAugmentation.value()
+        }
+        defer {
+            releaseAugmentation.finish(())
+            hostAInputRuntime.test_afterProviderInputAugmentation = nil
+        }
+
+        let commandABeforeB = try hostA.scope.admit(session: sessionA, expectedWorkspaceID: workspaceA.id)
+        let inputBeforeB = try await hostA.captureCanonicalInput(session: sessionA, command: commandABeforeB)
+        XCTAssertTrue(inputBeforeB.workspace.isCurrent())
+
+        let delivery = try await agent.mcpDispatchInstruction(
+            sessionID: sessionID,
+            text: "MCP ACP steer across A->B switch",
+            allowStartingRun: false
+        )
+        XCTAssertEqual(delivery, .queuedACPInterrupt)
+        try await AsyncTestWait.waitUntil("ACP steering flush entered augmentation on Host A") {
+            didEnterAugmentation
+        }
+
+        let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "acpSteerB", silent: true)
+        XCTAssertTrue(switchedB.didSwitch)
+        let adoptedB = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
+        XCTAssertTrue(adoptedB)
+        XCTAssertFalse(agent.runtimeHost === hostA)
+        let sessionB = await agent.ensureSessionReady(tabID: tabB.id, expectedWorkspaceID: workspaceB.id)
+
+        let commandAAfterB = try hostA.scope.admit(session: sessionA, expectedWorkspaceID: workspaceA.id)
+        let resourcesCurrentAfterB = hostA.canonicalInputEnvironment(for: sessionA).resourcesAreCurrent()
+        let validatedAfterB = await hostA.canonicalInputEnvironment(for: sessionA).validateResources(commandAAfterB)
+        let preSwitchCurrent = inputBeforeB.workspace.isCurrent()
+        let preSwitchValidated = await inputBeforeB.workspace.validate()
+        XCTAssertTrue(resourcesCurrentAfterB, "Host A canonicalInputEnvironment.resourcesAreCurrent must remain true after A->B switch")
+        XCTAssertTrue(validatedAfterB, "Host A canonicalInputEnvironment.validateResources must remain true after A->B switch")
+        XCTAssertTrue(preSwitchCurrent, "Pre-switch captured workspace must remain isCurrent after A->B switch")
+        XCTAssertTrue(preSwitchValidated, "Pre-switch captured workspace must remain validate()==true after A->B switch")
+        XCTAssertNotNil(sessionA.acpSteeringFlushTask, "Host A ACP steering flush task must still be running after A->B switch")
+        XCTAssertFalse(sessionA.acpSteeringFlushTask?.isCancelled == true, "Host A ACP steering flush task must not be cancelled by A->B switch")
+
+        releaseAugmentation.finish(())
+        if let flushTask = sessionA.acpSteeringFlushTask {
+            await flushTask.value
+        }
+        XCTAssertTrue(
+            provider.promptedMessages.contains { $0.userMessage.contains("MCP ACP steer across A->B switch") },
+            "prompted=\(provider.promptedMessages.map(\.userMessage)) pendingACP=\(sessionA.pendingACPSteeringInstructions.count) followUps=\(sessionA.pendingInstructions.count) runState=\(sessionA.runState) sameController=\(sessionA.acpController === controller) activationCurrent=\(hostA.workspaceActivation?.isCurrent == true) items=\(sessionA.items.map { "\($0.kind.rawValue):\($0.text.prefix(40))" })"
+        )
+        XCTAssertTrue(sessionB.items.isEmpty, "Workspace B must remain completely untouched")
     }
 }

@@ -77,9 +77,11 @@ extension AgentModeViewModel {
     func wakeCurrentMCPWaitersForSteeringRequestFireAndForget(
         for session: TabSession,
         steeringMessage: String?,
-        source: String
+        source: String,
+        scope: AgentSessionRuntimeStore.Scope? = nil
     ) {
-        guard let snapshot = mcpRuntime.mcpSnapshot(for: session),
+        let originalScope = scope ?? runtimeSessionStore
+        guard let snapshot = originalScope.mcp.mcpSnapshot(for: session),
               let context = session.mcpControlContext
         else {
             Self.steeringDebugLog("[AgentRunSteeringWake] skip fire wake: missing snapshot/control context source=\(source) tab=\(session.tabID) runState=\(session.runState.rawValue)")
@@ -90,7 +92,7 @@ extension AgentModeViewModel {
         Task { @MainActor [weak self, weak session] in
             guard let self,
                   let session,
-                  mcpRuntime.mcpControlContextMatches(
+                  originalScope.mcp.mcpControlContextMatches(
                       tabID: tabID,
                       sessionID: snapshot.sessionID,
                       activationID: context.activationID,
@@ -101,7 +103,7 @@ extension AgentModeViewModel {
                 return
             }
             let originRunID = steeringOriginIdentity.flatMap {
-                self.validatedSteeringOriginRunID($0, session: session)
+                self.validatedSteeringOriginRunID($0, session: session, in: originalScope)
             }
             Self.steeringDebugLog("[AgentRunSteeringWake] fire wake current waiters source=\(source) sessionID=\(snapshot.sessionID) tab=\(tabID) status=\(snapshot.status.rawValue)")
             await AgentRunSessionStore.wakeCurrentWaiters(
@@ -119,9 +121,10 @@ extension AgentModeViewModel {
     private func wakeCurrentMCPWaitersForSteeringRequest(
         for session: TabSession,
         steeringMessage: String?,
-        steeringOriginRunID: UUID?
+        steeringOriginRunID: UUID?,
+        mcp: AgentSessionMCPRuntime
     ) async {
-        guard let (snapshot, context) = mcpRuntime.currentSteeringSnapshot(for: session, operation: "wake") else { return }
+        guard let (snapshot, context) = mcp.currentSteeringSnapshot(for: session, operation: "wake") else { return }
         Self.steeringDebugLog("[AgentRunSteeringWake] waking current agent_run waiters reason=steering_requested sessionID=\(snapshot.sessionID) tab=\(session.tabID) status=\(snapshot.status.rawValue) runState=\(session.runState.rawValue)")
         await AgentRunSessionStore.wakeCurrentWaiters(
             snapshot,
@@ -954,9 +957,11 @@ extension AgentModeViewModel {
 
     func validatedSteeringOriginRunID(
         _ identity: ActiveRunSteeringOriginIdentity,
-        session: TabSession
+        session: TabSession,
+        in scope: AgentSessionRuntimeStore.Scope? = nil
     ) -> UUID? {
-        guard sessions[identity.tabID] === session,
+        let targetScope = scope ?? runtimeSessionStore
+        guard targetScope.sessions[identity.tabID] === session,
               session.runState.isActive,
               session.runID == identity.runID,
               session.activeRunAttemptID == identity.runAttemptID
@@ -1000,9 +1005,10 @@ extension AgentModeViewModel {
 
     private func mcpActiveDispatchWakeIdentityMatches(
         _ identity: MCPActiveDispatchWakeIdentity,
-        session: TabSession
+        session: TabSession,
+        in scope: AgentSessionRuntimeStore.Scope
     ) -> Bool {
-        guard sessions[identity.tabID] === session,
+        guard scope.sessions[identity.tabID] === session,
               session.runState.isActive,
               let context = session.mcpControlContext
         else { return false }
@@ -1053,7 +1059,8 @@ extension AgentModeViewModel {
         session: TabSession,
         sessionID: UUID,
         steeringMessage: String,
-        expectedIdentity: MCPActiveDispatchWakeIdentity? = nil
+        expectedIdentity: MCPActiveDispatchWakeIdentity? = nil,
+        scope: AgentSessionRuntimeStore.Scope
     ) async -> Bool {
         guard delivery.isActiveRunDispatch else { return false }
         let runIDToWake = expectedIdentity?.runID ?? session.runID
@@ -1068,17 +1075,17 @@ extension AgentModeViewModel {
                     guard let self,
                           let session,
                           let expectedIdentity,
-                          mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session)
+                          mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session, in: scope)
                     else { return nil }
                     return expectedIdentity.runID
                 },
-                publicationForSessionID: { [publication = mcpRuntime] childSessionID in
+                publicationForSessionID: { [publication = scope.mcp] childSessionID in
                     publication.waitPublication(sessionID: childSessionID)
                 }
             )
         }
         if let expectedIdentity,
-           !mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session)
+           !mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session, in: scope)
         {
             Self.steeringDebugLog("[AgentRunSteeringWake] skip current wake: active dispatch identity changed after parent wake sessionID=\(sessionID)")
             return false
@@ -1086,7 +1093,8 @@ extension AgentModeViewModel {
         await wakeCurrentMCPWaitersForSteeringRequest(
             for: session,
             steeringMessage: steeringMessage,
-            steeringOriginRunID: expectedIdentity?.runID
+            steeringOriginRunID: expectedIdentity?.runID,
+            mcp: scope.mcp
         )
         await Task.yield()
         Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch yielded after steering wake sessionID=\(sessionID)")
@@ -1095,33 +1103,38 @@ extension AgentModeViewModel {
 
     private func signalMCPInstructionDeliveredIfIdentityMatches(
         for session: TabSession,
-        expectedIdentity: MCPActiveDispatchWakeIdentity?
+        expectedIdentity: MCPActiveDispatchWakeIdentity?,
+        scope: AgentSessionRuntimeStore.Scope
     ) async -> Bool {
         if let expectedIdentity,
-           !mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session)
+           !mcpActiveDispatchWakeIdentityMatches(expectedIdentity, session: session, in: scope)
         {
             Self.steeringDebugLog("[AgentRunSteeringWake] skip instruction-delivered signal: active dispatch identity changed sessionID=\(expectedIdentity.sessionID)")
             return false
         }
-        await mcpRuntime.signalMCPInstructionDelivered(for: session)
+        await scope.mcp.signalMCPInstructionDelivered(for: session)
         return true
     }
 
     private func startQueuedProviderSteeringForMCPDispatch(
         delivery: MCPInstructionDispatch,
-        session: TabSession
+        session: TabSession,
+        scope: AgentSessionRuntimeStore.Scope
     ) async throws {
+        let execution: AgentModeRunService? = scope.execution ?? (scope === runtimeSessionStore ? runService : nil)
         switch delivery {
         case .queuedClaudeInterrupt:
-            let queueStarted = await runService.submitQueuedClaudeSteeringIfSupported(session: session)
-            guard queueStarted else {
+            guard let execution,
+                  await execution.submitQueuedClaudeSteeringIfSupported(session: session)
+            else {
                 throw MCPError.internalError(
                     "Claude steer could not be queued because the run is no longer ready for interruption."
                 )
             }
         case .queuedACPInterrupt:
-            let queueStarted = await runService.submitQueuedACPSteeringIfSupported(session: session)
-            guard queueStarted else {
+            guard let execution,
+                  await execution.submitQueuedACPSteeringIfSupported(session: session)
+            else {
                 throw MCPError.internalError(
                     "ACP steer could not be queued because the run is no longer ready for interruption."
                 )
@@ -1148,12 +1161,13 @@ extension AgentModeViewModel {
         else {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
         }
+        let originalScope = originalWriter.scope
         let session = originalWriter.session
         func requireOriginalDispatchWriter() throws {
             // Control registration may outlive a restoration retry on the same claim.
             // Keep that provenance, while the separate binding/admission checks qualify this turn.
-            guard originalWriter.ownsPersistentClaim, !originalWriter.scope.isRetiring,
-                  mcpRuntime.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
+            guard originalWriter.ownsPersistentClaim, !originalScope.isRetiring,
+                  originalScope.mcp.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
             else { throw MCPError.invalidParams("The session changed while choosing effort. Retry the turn.") }
         }
         if let message = session.operationAdmissionFailureMessage {
@@ -1170,7 +1184,7 @@ extension AgentModeViewModel {
         guard !trimmedText.isEmpty || remoteAttachments?.isEmpty == false else {
             throw MCPError.invalidParams("message is required.")
         }
-        if let interaction = mcpRuntime.mcpPendingInteraction(for: session),
+        if let interaction = originalScope.mcp.mcpPendingInteraction(for: session),
            interaction.kind != .instruction
         {
             throw MCPError.invalidParams(
@@ -1190,8 +1204,8 @@ extension AgentModeViewModel {
         )
         let autoEffortChoice = judgesUserTurn
             ? await chooseAutoEffortForUserTurn(text: trimmedText, session: session, workflow: workflow, isCurrent: {
-                originalWriter.ownsPersistentClaim && !originalWriter.scope.isRetiring
-                    && mcpRuntime.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
+                originalWriter.ownsPersistentClaim && !originalScope.isRetiring
+                    && originalScope.mcp.controlledWriter(sessionID: sessionID)?.identity == originalWriter.identity
                     && session.currentRestorationBindingToken == dispatchBindingToken
             })
             : nil
@@ -1300,7 +1314,7 @@ extension AgentModeViewModel {
                 }
                 Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch submitted sessionID=\(sessionID) delivery=\(delivery.rawValue) runState=\(session.runState.rawValue) isActiveDispatch=\(delivery.isActiveRunDispatch) runID=\(String(describing: session.runID))")
                 if let codexAttemptID {
-                    try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session)
+                    try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session, scope: originalScope)
                     session.codexSteerAckTracker.authorizeDispatch(attemptID: codexAttemptID)
                     delivery = try await awaitCodexSteerAck(session: session, attemptID: codexAttemptID)
                     let didWake: Bool
@@ -1310,7 +1324,8 @@ extension AgentModeViewModel {
                             session: session,
                             sessionID: sessionID,
                             steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity
+                            expectedIdentity: activeDispatchWakeIdentity,
+                            scope: originalScope
                         )
                     } else {
                         Self.steeringDebugLog("[AgentRunSteeringWake] skip wake: active Codex dispatch had no captured identity sessionID=\(sessionID)")
@@ -1319,7 +1334,8 @@ extension AgentModeViewModel {
                     if didWake, delivery.signalsMCPDeliveryAfterDispatch {
                         _ = await signalMCPInstructionDeliveredIfIdentityMatches(
                             for: session,
-                            expectedIdentity: activeDispatchWakeIdentity
+                            expectedIdentity: activeDispatchWakeIdentity,
+                            scope: originalScope
                         )
                     }
                 } else {
@@ -1329,24 +1345,26 @@ extension AgentModeViewModel {
                             session: session,
                             sessionID: sessionID,
                             steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity
+                            expectedIdentity: activeDispatchWakeIdentity,
+                            scope: originalScope
                         )
                     }
-                    try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session)
+                    try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session, scope: originalScope)
                     if delivery.isActiveRunDispatch, delivery != .queuedClaudeInterrupt {
                         _ = await wakeMCPWaitersForActiveDispatch(
                             delivery: delivery,
                             session: session,
                             sessionID: sessionID,
                             steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity
+                            expectedIdentity: activeDispatchWakeIdentity,
+                            scope: originalScope
                         )
                     }
                     if signalsDeliveryAfterDispatch {
-                        await mcpRuntime.signalMCPInstructionDelivered(for: session)
+                        await originalScope.mcp.signalMCPInstructionDelivered(for: session)
                     }
                 }
-                mcpRuntime.handleObservedMCPStateChange(for: session)
+                originalScope.mcp.handleObservedMCPStateChange(for: session)
                 return delivery
             case let .blocked(message):
                 if let codexAttemptID {
