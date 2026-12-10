@@ -676,12 +676,12 @@ extension MCPPhysicalOracleToolService {
         OracleBackgroundInvocationRegistry.shared
     }
 
-    func startBackgroundOracle(args: [String: Value], tabContext: OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID) async throws -> Value {
+    func startBackgroundOracle(args: [String: Value], tabContext: OracleSendTabContext, caller: OracleBackgroundCaller, invocationID: UUID, publicationHandoff: MCPToolPublicationHandoff? = nil) async throws -> Value {
         let context = OracleViewModel.backgroundOracleContext(tabContext)
         let execution = try oracleVM.agentOracleExecution(context: context) {
             guard caller.bindingIsCurrent() else { throw MCPFileToolAuthorityFailure.superseded }
         }
-        return try await backgroundControl.start(args: args, caller: caller, invocationID: invocationID, prepare: {
+        return try await backgroundControl.start(args: args, caller: caller, invocationID: invocationID, publicationHandoff: publicationHandoff, prepare: {
             try await execution.prepareBackground(args, context: context, worker: execution)
         })
     }
@@ -691,16 +691,28 @@ extension MCPPhysicalOracleToolService {
             let live = await oracleVM.backgroundOracleQuerySnapshot(query)
             // A presenter may already have hydrated the committed reply without a local finalization event.
             if live.0 != nil || live.1?.isFinalized == false { return .init(outcome: live.0, finalized: live.1?.isFinalized == true, text: live.1?.content) }
-            guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return .init(outcome: nil, finalized: false, text: nil) }
-            let history = OracleConversationHistory(
-                workspace: workspace,
-                data: oracleVM.chatData,
-                tabID: caller.owner.binding.tabID,
-                sessionID: caller.owner.binding.sessionID,
-                runID: caller.runID
-            )
+            guard let history = backgroundHistory(for: caller) else { return .init(outcome: nil, finalized: false, text: nil) }
             return await history.querySnapshot(query)
+        }, recoverStandalone: { handle, caller in
+            guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return .notFound }
+            return await oracleVM.chatData.recoverStandaloneTurn(
+                chatID: handle.chatID, turnID: handle.turnID, workspace: workspace,
+                tabID: caller.owner.binding.tabID, agentSessionID: caller.owner.binding.sessionID
+            )
+        }, resolveOwnedStandaloneChatID: { raw, caller in
+            await backgroundHistory(for: caller)?.ownedStandaloneChatID(raw)
         })
+    }
+
+    private func backgroundHistory(for caller: OracleBackgroundCaller) -> OracleConversationHistory? {
+        guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return nil }
+        return OracleConversationHistory(
+            workspace: workspace,
+            data: oracleVM.chatData,
+            tabID: caller.owner.binding.tabID,
+            sessionID: caller.owner.binding.sessionID,
+            runID: caller.runID
+        )
     }
 
     func backgroundBusyAfterClaim(args: [String: Value], caller: OracleBackgroundCaller?) async -> Value? {

@@ -1161,7 +1161,9 @@ final class AgentSessionRestorationAdmissionTests: XCTestCase {
         let initial = await ChatDataService.savedChatAbsenceProof(workspace: workspace)
         let proof = try XCTUnwrap(initial)
         XCTAssertTrue(ChatDataService.confirmsNoSavedChat(proof, for: carrier, workspace: workspace))
-        // Ordinary workspace saves can alter the root while Chats remains absent.
+        let fixture = try await makeFixture(root: root, workspace: workspace)
+        _ = try await persistCarrier(fixture)
+        XCTAssertTrue(ChatDataService.confirmsNoSavedChat(proof, for: carrier, workspace: workspace))
         try Data("unrelated workspace metadata".utf8).write(to: root.appendingPathComponent("metadata.json"), options: .atomic)
         XCTAssertTrue(ChatDataService.confirmsNoSavedChat(proof, for: carrier, workspace: workspace))
         let otherWorkspace = try makeWorkspace(root: makeRoot())

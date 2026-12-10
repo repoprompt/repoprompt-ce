@@ -1134,6 +1134,7 @@ extension ServerNetworkManager {
                             }
                             defer { toolCardOwnershipLease?.release() }
 
+                            let publicationHandoff = toolName == MCPWindowToolName.askOracle ? MCPToolPublicationHandoff() : nil
                             let networkInvocationContext = await ToolInvocationContext(
                                 origin: .network,
                                 invocationID: invocationID,
@@ -1153,7 +1154,8 @@ extension ServerNetworkManager {
                                 dispatchAuthorization: nil,
                                 claudeToolUseID: candidateClaudeToolUseID,
                                 codexCallID: candidateCodexCallID,
-                                codexThreadID: candidateCodexThreadID
+                                codexThreadID: candidateCodexThreadID,
+                                publicationHandoff: publicationHandoff
                             )
                             if let runID = observerRunIDForCallbacksFinal {
                                 let observerState = EditFlowPerf.begin(
@@ -1642,7 +1644,7 @@ extension ServerNetworkManager {
                                                     try await Self.currentExplicitWindowRoutingHintTaskLocal.withValue(explicitWindowRoutingHint) {
                                                         try await executionSupervisor.dispatch(resolvedOperation, invocationContext: dispatchInvocationContext)
                                                     }
-                                                }, windowScoped: true, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
+                                                }, windowScoped: true, publicationHandoff: publicationHandoff, release: { releaseResourceAdmissionLeases(outcome: "provider_success") })
                                             }
                                         }
                                     } catch is PromptExportPublicationAuthorityLost {

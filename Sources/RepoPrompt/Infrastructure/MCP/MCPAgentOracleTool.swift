@@ -25,7 +25,7 @@ struct MCPAgentOracleTool<Context: Sendable, Caller> {
     let backgroundCaller: ([String: Value], ToolInvocationContext, String) async throws -> Caller?
     let admitsStart: (Caller) -> Bool
     let backgroundControl: ([String: Value], ToolInvocationContext, Bool) async throws -> Value
-    let startBackground: ([String: Value], Context, Caller, UUID) async throws -> Value
+    let startBackground: ([String: Value], Context, Caller, UUID, MCPToolPublicationHandoff?) async throws -> Value
     let busyContinuation: (String, Caller) async -> Value?
     let busyAfterClaim: ([String: Value], Caller?) async -> Value?
     let sendStageProgress: (UUID?, String, String, String) async -> Void
@@ -104,7 +104,7 @@ struct MCPAgentOracleTool<Context: Sendable, Caller> {
         }
 
         if let backgroundCaller, let invocationID = invocationContext.metadata.invocationID {
-            return try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID)
+            return try await startBackground(chatArgs, tabContext, backgroundCaller, invocationID, invocationContext.publicationHandoff)
         }
 
         await sendStageProgress(connectionID, askOracleToolName, "starting", "Starting Oracle...")

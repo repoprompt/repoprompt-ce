@@ -51,6 +51,8 @@ struct ChatSession: Codable, Identifiable {
     var selectedChatPresetID: UUID?
 
     var oracleExecutionAuthority: OracleExecutionAuthority?
+    /// Exact standalone receipts that do not yet have a durable assistant reply.
+    var pendingStandaloneOracleTurnIDs: [UUID]?
 
     /// Human-readable short identifier combining name slug and UUID prefix
     var shortID: String
@@ -82,6 +84,7 @@ struct ChatSession: Codable, Identifiable {
         preferredAIModel: String? = nil,
         selectedChatPresetID: UUID? = nil,
         oracleExecutionAuthority: OracleExecutionAuthority? = nil,
+        pendingStandaloneOracleTurnIDs: [UUID]? = nil,
         messageCount: Int? = nil,
         shortID: String? = nil
     ) {
@@ -104,6 +107,7 @@ struct ChatSession: Codable, Identifiable {
         self.preferredAIModel = preferredAIModel
         self.selectedChatPresetID = selectedChatPresetID
         self.oracleExecutionAuthority = oracleExecutionAuthority
+        self.pendingStandaloneOracleTurnIDs = pendingStandaloneOracleTurnIDs
         self.shortID = shortID ?? Self.makeShortID(name: name, uuid: id)
     }
 
@@ -127,6 +131,7 @@ struct ChatSession: Codable, Identifiable {
         case preferredAIModel // NEW
         case selectedChatPresetID // NEW
         case oracleExecutionAuthority
+        case pendingStandaloneOracleTurnIDs
         case shortID
     }
 
@@ -155,6 +160,7 @@ struct ChatSession: Codable, Identifiable {
             OracleExecutionAuthority.self,
             forKey: .oracleExecutionAuthority
         )
+        pendingStandaloneOracleTurnIDs = try container.decodeIfPresent([UUID].self, forKey: .pendingStandaloneOracleTurnIDs)
 
         // Handle backward compatibility for shortID
         if let decodedShortID = try container.decodeIfPresent(String.self, forKey: .shortID) {

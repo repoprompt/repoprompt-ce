@@ -342,20 +342,14 @@ extension AgentModeChatDetailView {
                 perform(intent, with: driver)
                 finish()
             }
-            // When live pinned maintenance fires while the viewport is already mounted and
-            // actively streaming (or near the live bottom), or when restoring a tab into an
-            // actively streaming run, skip the PendingBottomReveal round-trip so high-frequency
-            // revision bumps do not stall bottom reveal behind the 300ms reveal deadline.
+            // Keep mounted pinned maintenance off the reveal path. A streaming restore still
+            // needs a tail layout witness: the lazy stack can revise its initial bottom offset
+            // after the first scroll. Streaming retargets keep the same reveal deadline.
             let isActiveStreamingSessionSwitchRestore = intent.reason == .sessionSwitchRestore
                 && runInteractionSnapshot.runState.isActive
-            let canSkipBottomRevealForLivePinnedBottom = (
-                (
-                    isPinnedMaintenanceReason(intent.reason)
-                        && (isNearBottom || runInteractionSnapshot.runState.isActive)
-                        && scrollMetrics.viewportHeight > 0
-                )
-                    || isActiveStreamingSessionSwitchRestore
-            )
+            let canSkipBottomRevealForLivePinnedBottom = isPinnedMaintenanceReason(intent.reason)
+                && (isNearBottom || runInteractionSnapshot.runState.isActive)
+                && scrollMetrics.viewportHeight > 0
                 && pendingBottomReveal == nil
             // The older container cannot cancel a pending reveal on scroll-phase changes.
             if #available(macOS 15.0, *), !canSkipBottomRevealForLivePinnedBottom,
@@ -1413,6 +1407,7 @@ extension AgentModeChatDetailView {
             let currentRevision = currentTranscriptPresentationRevision
             if case .liveBottom = target,
                runInteractionSnapshot.runState.isActive,
+               !programmaticScrollGate.isInFlight,
                isNearBottom,
                AgentTranscriptRehydrateRestoreLayoutPolicy.hasValidLayoutSample(scrollMetrics)
             {
@@ -1425,13 +1420,6 @@ extension AgentModeChatDetailView {
             }
             if currentRevision != presentationRevision {
                 debugLog("advanceRehydrateRestoreIfNeeded reassert restore", details: "oldRevision=\(presentationRevision) currentRevision=\(currentRevision)")
-                if runInteractionSnapshot.runState.isActive,
-                   programmaticScrollGate.isInFlight || pendingBottomReveal?.restoreToken == rehydrateLayoutPassToken
-                {
-                    // Let the in-flight restore scroll settle instead of cancelling and restarting
-                    // its settle timer on every streaming flush.
-                    return true
-                }
                 retainOnlyCurrentRehydrateLayoutSample(
                     tabID: currentTabID,
                     presentationRevision: currentRevision
@@ -1441,6 +1429,12 @@ extension AgentModeChatDetailView {
                     presentationRevision: currentRevision,
                     target: target
                 )
+                if runInteractionSnapshot.runState.isActive,
+                   programmaticScrollGate.isInFlight || pendingBottomReveal?.restoreToken == rehydrateLayoutPassToken
+                {
+                    // Keep the reveal's deadline while its layout witness follows the new revision.
+                    return true
+                }
                 if case .liveBottom = target {
                     markColdRestoreBottomRequest(corrective: false)
                 }

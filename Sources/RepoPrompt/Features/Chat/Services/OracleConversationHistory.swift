@@ -176,7 +176,22 @@ struct OracleConversationHistory {
                 } catch { return false }
             }
             return true
-        }, querySnapshot: { query, _ in await querySnapshot(query) })
+        }, querySnapshot: { query, _ in await querySnapshot(query) }, recoverStandalone: { handle, caller in
+            await data.recoverStandaloneTurn(
+                chatID: handle.chatID, turnID: handle.turnID, workspace: workspace,
+                tabID: caller.owner.binding.tabID, agentSessionID: caller.owner.binding.sessionID
+            )
+        }, resolveOwnedStandaloneChatID: { raw, caller in
+            guard workspace.id == caller.owner.workspaceID, tabID == caller.owner.binding.tabID,
+                  sessionID == caller.owner.binding.sessionID, runID == caller.runID
+            else { return nil }
+            return await ownedStandaloneChatID(raw)
+        })
+    }
+
+    func ownedStandaloneChatID(_ raw: String) async -> UUID? {
+        guard let session = try? await lookup(raw), session.oracleGroupID == nil else { return nil }
+        return session.id
     }
 
     func querySnapshot(_ query: OracleBackgroundInvocationRegistry.QueryIdentity) async -> OracleBackgroundControl.QuerySnapshot {
