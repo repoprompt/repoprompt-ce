@@ -155,7 +155,7 @@ struct AgentSelfMCPToolService {
         } else {
             changed = mutate()
         }
-        runtime.publishWakeSettings(changed, for: endpoint, session: session)
+        runtime.publishWakeSettings(changed, for: endpoint, session: session, owner: command.writer.scope)
         if changed["auto_wake_on_updates"] != nil {
             await bridge.refreshWakeSettingsProjection(for: endpoint)
         }

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 
 extension AgentSessionLinkExecutionRuntime {
@@ -115,11 +116,14 @@ extension AgentSessionLinkExecutionRuntime {
     }
 
     func publishWakeSettings(
-        _ changed: [String: Value], for endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession
+        _ changed: [String: Value],
+        for endpoint: DomainAgentSessionLinkEndpointIdentity,
+        session: TabSession,
+        owner: AgentSessionRuntimeStore.Scope
     ) {
         guard !changed.isEmpty else { return }
         session.isDirty = true
-        scope?.persistence.scheduleSave(for: session)
+        owner.persistence.scheduleSave(for: session)
         if changed["auto_wake_on_updates"] != nil {
             // Re-enable clears failure suppression, not the selection/admission fence or queue.
             if session.oversight.autoWakeOnUpdates {
@@ -134,6 +138,6 @@ extension AgentSessionLinkExecutionRuntime {
             agentSessionLinkReconcilePeriodicWake(for: endpoint)
         }
         session.monitorObservationSignal.send(())
-        scope?.presentation.oversightPolicyChanged(session)
+        owner.presentation.oversightPolicyChanged(session)
     }
 }

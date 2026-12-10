@@ -3,7 +3,10 @@ import MCP
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptInstrumentation
+import RepoPromptMCPServer
 import RepoPromptSettingsCore
+import RepoPromptWorkspaceContext
 import XCTest
 
 @MainActor
@@ -122,6 +125,204 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
             XCTAssertEqual(revoked, off)
             XCTAssertEqual(session.oversight.autoWakeOnUpdates, oldAutoWake)
             XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        #endif
+    }
+
+    func testIndependentHostSelfConfigureWakeAppliesAndEnforcesActivationAndRouteTokenGates() async throws {
+        #if DEBUG
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("IndependentSelfWake-\(UUID())")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let domain = AppDomainRuntimeComposition.shared.runtime
+            try await domain.start()
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            addTeardownBlock {
+                try? FileManager.default.removeItem(at: directory)
+            }
+
+            let routeIdentity = MCPRouteIdentityAllocator.allocateHost()
+            let route = MCPHostRouteResources(identity: routeIdentity, coordinator: domain.routingCoordinator, runtime: domain)
+            let codex = CodexAgentModeCoordinator(
+                windowID: route.identity.routeID, runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Self wake test must not start Codex") },
+                connectionPolicyInstaller: { _, _, _, _, _, _, _, _, _, _, _, _, _ in },
+                shouldManageCodexTooling: false, codexHookApprovalSettings: GlobalSettingsStore.shared
+            )
+            let host = AgentSessionRuntimeHost(
+                route: route, codexCoordinator: codex,
+                claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in directory.path }),
+                providerResources: .live(), runRoutingCleaner: { _, _, _ in }, runToolCanceller: { _, _ in 0 }
+            )
+
+            let sessionID = UUID()
+            var tab = ComposeTabState()
+            tab.activeAgentSessionID = sessionID
+            var workspace = WorkspaceModel(name: "Independent self wake", repoPaths: [], customStoragePath: directory.appendingPathComponent("saved"))
+            workspace.composeTabs = [tab]
+            let authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
+            let workspaceFileURL = domain.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            addTeardownBlock {
+                try? FileManager.default.removeItem(at: workspaceFileURL)
+            }
+            let created = try await authority.create(workspace, fileURL: workspaceFileURL)
+            XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
+
+            let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+            let keys = KeyManager()
+            let apiSettings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+            )
+            let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: apiSettings))
+            let activations = AgentWorkspaceSessionIndexStore()
+            activations.receiveWorkspaceSwitchNotification(workspace)
+            let activation = try AgentSessionHostWorkspaceActivation(
+                windowID: host.routeID, authority: authority, activations: activations,
+                resources: .init(files: files, contexts: domain.contextStore), settings: settingsLease
+            )
+            try await host.installWorkspaceActivation(
+                activation, attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false
+            )
+            try await activation.retainHostFileResources(rootIDs: [])
+            try host.installCanonicalLinkExecution(
+                skillCatalog: AgentSkillCatalog(), perfRecorder: NoopAgentModePerfRecorder(),
+                diagnostics: NoopAgentSessionLinkCatalogEventSink()
+            )
+            let session = host.scope.makeSession(tabID: tab.id)
+            session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            let runID = UUID()
+            session.installRunID(runID)
+            let attempt = session.beginRunAttempt(source: "test.independent-self-wake")
+            session.runState = .running
+            host.scope.replaceSessions([tab.id: session])
+            host.scope.retainExecutableHost()
+            try await host.registerHostCatalog(service: AppGlobalMCPServiceComposition.transport)
+
+            let links = try XCTUnwrap(host.scope.linkExecution)
+            let endpoint = try XCTUnwrap(links.agentSessionLinkObserverEndpoint(tabID: tab.id))
+            route.installModelEndpointResolver { [weak host] requestedTabID in
+                guard let host, let session = host.scope.sessions[requestedTabID],
+                      let command = try? host.scope.admit(session: session),
+                      let endpoint = host.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: requestedTabID)
+                else { return nil }
+                return .init(endpoint: endpoint, writer: command.identity)
+            }
+
+            let manager = ServerNetworkManager.shared
+            let clientName = "independent-self-wake-\(UUID().uuidString)"
+            let connectionID = UUID()
+            let previousSelfWake = GlobalSettingsStore.shared.scalarPreferences.agentMode?.allowsSelfWakeConfiguration
+            GlobalSettingsStore.shared.updateAgentModeScalar(commit: false) { $0.allowsSelfWakeConfiguration = true }
+            addTeardownBlock { @MainActor in
+                GlobalSettingsStore.shared.updateAgentModeScalar(commit: false) { $0.allowsSelfWakeConfiguration = previousSelfWake }
+                await manager.clearClientConnectionPolicy(for: clientName, windowID: host.routeID, runID: runID)
+                await manager.removeConnection(connectionID)
+                await manager.cleanupRunRoutingState(for: runID, windowID: host.routeID)
+                await activation.release()
+                settingsLease.release()
+                host.scope.replaceSessions([:])
+                let drain = host.beginRetirement(adapters: .init(
+                    managedInput: AgentSessionHostDrainTestEffects.empty, selfCompact: AgentSessionHostDrainTestEffects.empty,
+                    captureProvider: { _ in throw AgentHostWorkspaceResources.Failure.authorityUnavailable }
+                ))
+                drain.attemptRecovery()
+                _ = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            }
+
+            let receipt = await manager.installClientConnectionPolicy(
+                for: clientName,
+                windowID: host.routeID,
+                restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
+                oneShot: true,
+                reason: "Independent self-wake test",
+                ttl: 15,
+                tabID: tab.id,
+                runID: runID,
+                additionalTools: nil,
+                purpose: .agentModeRun,
+                taskLabelKind: nil,
+                allowsAgentExternalControlTools: false,
+                requiresExpectedAgentPID: false,
+                routingOwner: host.route,
+                originatingContextSource: host.originatingContextSource
+            )
+            XCTAssertNotNil(receipt)
+            await manager.debugInstallDirectAdmissionConnectionForTesting(
+                connectionID: connectionID,
+                connection: TestMCPServerConnection(),
+                pendingClientID: clientName
+            )
+            let applied = await manager.debugApplyPendingPolicy(
+                clientName: clientName,
+                connectionID: connectionID,
+                clientPid: Int(getpid()),
+                bootstrapClientName: "repoprompt_ce_cli_debug",
+                sessionKey: "independent-self-wake-\(runID.uuidString)",
+                pidGateTimeout: 0.25,
+                requireRunRouting: true
+            )
+            XCTAssertEqual(applied.outcome, "applied")
+            XCTAssertEqual(applied.runID, runID)
+            let routeToken = await manager.authoritativeRunCatalogRouteToken(
+                runID: runID, windowID: host.routeID, tabID: tab.id
+            )
+            XCTAssertNotNil(routeToken)
+
+            // 1. Catalog lookup resolves the independent host's session, grants top-level self_configure_wake,
+            //    and rejects a sub-agent.
+            XCTAssertTrue(WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint) === session)
+            let topLevelSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
+            let topLevelGrants = try XCTUnwrap(topLevelSnapshot)
+            XCTAssertTrue(topLevelGrants.canConfigureOwnWake)
+            XCTAssertTrue(topLevelGrants.additionalGrants.contains(MCPWindowToolName.selfConfigureWake))
+
+            session.parentSessionID = UUID()
+            let subagentSnapshot = await manager.liveSessionLinkGrantSnapshot(connectionID: connectionID)
+            let subagentGrants = try XCTUnwrap(subagentSnapshot)
+            XCTAssertFalse(subagentGrants.canConfigureOwnWake)
+            XCTAssertFalse(subagentGrants.additionalGrants.contains(MCPWindowToolName.selfConfigureWake))
+            session.parentSessionID = nil
+
+            // 2. Top-level Keep-alive change through the live independent host and current catalog route token succeeds.
+            let origin = AgentSelfMCPCallOrigin(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+            let liveInvocation = ToolInvocationContext(
+                origin: .network, invocationID: UUID(), requestID: nil, toolName: MCPWindowToolName.selfConfigureWake,
+                metadata: .init(connectionID: connectionID, clientName: clientName, windowID: host.routeID),
+                dispatchAuthorization: nil
+            )
+            let patch: [String: Value] = ["keep_alive_enabled": .bool(true), "keep_alive_interval_seconds": .int(7200)]
+            let okResult: Value = try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                try await host.executeHostSelfConfigureWake(patch, invocation: liveInvocation)
+            }
+            XCTAssertEqual(okResult.objectValue?["result"], .string("applied"))
+            XCTAssertEqual(okResult.objectValue?["changed"], .object(patch))
+            XCTAssertEqual(okResult.objectValue?["persistence"], .string("requested"))
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+            XCTAssertTrue(session.oversight.periodicIdleWakeAllowsStandalone)
+            XCTAssertEqual(session.oversight.periodicIdleWakeIntervalSeconds, 7200)
+
+            // 3. Stale route token (mismatched connection ID) is denied.
+            let staleInvocation = ToolInvocationContext(
+                origin: .network, invocationID: UUID(), requestID: nil, toolName: MCPWindowToolName.selfConfigureWake,
+                metadata: .init(connectionID: UUID(), clientName: clientName, windowID: host.routeID),
+                dispatchAuthorization: nil
+            )
+            let staleResult: Value = try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                try await host.executeHostSelfConfigureWake(["keep_alive_enabled": .bool(false)], invocation: staleInvocation)
+            }
+            XCTAssertEqual(staleResult.objectValue?["result"], .string("not_allowed"))
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+
+            // 4. Invalidated workspaceActivation is denied and drops catalog session lookup.
+            await activation.release()
+            XCTAssertNil(WindowStatesManager.shared.agentSessionLinkCatalogSession(for: endpoint))
+            let invalidatedResult: Value = try await AgentSelfMCPCallOrigin.currentTaskLocal.withValue(origin) {
+                try await host.executeHostSelfConfigureWake(["keep_alive_enabled": .bool(false)], invocation: liveInvocation)
+            }
+            XCTAssertEqual(invalidatedResult.objectValue?["result"], .string("not_allowed"))
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        #else
+            throw XCTSkip("Requires DEBUG MCP routing fixtures.")
         #endif
     }
 
