@@ -361,6 +361,8 @@ final class AppDeepLinkRouter {
         }
         guard workspaceRoutesInFlight.insert(id).inserted else { return }
         defer { workspaceRoutesInFlight.remove(id) }
+        await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: id)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return }
 
         func isShowing(_ window: WindowState) -> Bool {
             !window.isClosing && window.workspaceManager.isInitialized && !window.workspaceManager.isSwitchingWorkspace
@@ -401,7 +403,7 @@ final class AppDeepLinkRouter {
                 deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
             ) else { return nil }
             defer { opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-            await opened.workspaceManager.awaitInitialized()
+            await opened.awaitWorkspaceRoutingReadiness()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
                   windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
@@ -478,6 +480,8 @@ final class AppDeepLinkRouter {
             await window.workspaceManager.awaitInitialized()
         }
         await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: route.workspaceID)
+        await windowStatesManager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: route.workspaceID)
+        guard !windowStatesManager.isTerminating, !Task.isCancelled else { return .workspaceUnavailable }
         return await Self.routeAgentSessionTarget(route, candidates: { () -> [AgentSessionCandidate<WindowState>] in
             guard !self.windowStatesManager.isTerminating else { return [] }
             let windows = self.windowStatesManager.allWindows.filter { !$0.isClosing }

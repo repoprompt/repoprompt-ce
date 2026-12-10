@@ -64,6 +64,15 @@ final class AgentSessionHostWorkspaceActivation {
         return title.name
     }
 
+    func executionSessionTitle(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> String? {
+        guard endpoint.workspaceID == key.owner.workspaceID else { return nil }
+        if let savedTarget {
+            guard savedTarget.entry.id == endpoint.sessionID, savedTarget.tab.id == endpoint.tabID else { return nil }
+            return savedTitle ?? savedTarget.entry.name
+        }
+        return oversightTitle(for: endpoint)
+    }
+
     private(set) var oversightPrimaryRoot: String?
     private(set) var oversightWorkspaceName: String?
     private var oversightWorkingRevision: UInt64?

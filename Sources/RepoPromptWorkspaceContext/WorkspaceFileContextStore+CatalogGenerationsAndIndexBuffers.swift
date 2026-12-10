@@ -45,18 +45,63 @@ extension WorkspaceFileContextStore {
         case let .staticScope(generation):
             return generation
         case .sessionBound:
-            if let state = sessionCatalogGenerationStatesByScope[scope],
+            nextSessionCatalogGenerationAccessSequence &+= 1
+            let accessSequence = nextSessionCatalogGenerationAccessSequence
+            let previousState = sessionCatalogGenerationStatesByScope[scope]
+            if var state = previousState,
                state.validationToken == validationToken
             {
+                state.lastAccessSequence = accessSequence
+                sessionCatalogGenerationStatesByScope[scope] = state
                 return state.generation
             }
-            nextSessionCatalogGeneration &+= 1
-            let generation = nextSessionCatalogGeneration
+            let generation: UInt64
+            if previousState == nil, let cached = searchCatalogSnapshotsByScope[scope],
+               cached.validationToken == validationToken
+            {
+                // The independent snapshot cache can outlive the generation's LRU entry.
+                generation = cached.snapshot.generation
+            } else {
+                nextSessionCatalogGeneration &+= 1
+                generation = nextSessionCatalogGeneration
+            }
             sessionCatalogGenerationStatesByScope[scope] = SessionCatalogGenerationState(
                 validationToken: validationToken,
-                generation: generation
+                generation: generation,
+                lastAccessSequence: accessSequence
             )
+            evictExcessSessionCatalogGenerationStatesIfNeeded(retaining: scope)
             return generation
+        }
+    }
+
+    func pruneSessionCatalogGenerationStates(
+        unloadedRootID: UUID,
+        unloadedRootPath: String
+    ) {
+        sessionCatalogGenerationStatesByScope = sessionCatalogGenerationStatesByScope.filter { _, state in
+            switch state.validationToken {
+            case .staticScope:
+                true
+            case let .sessionBound(_, physicalRootPaths, dependencies):
+                !dependencies.contains(where: { $0.rootID == unloadedRootID })
+                    && !physicalRootPaths.contains(unloadedRootPath)
+            }
+        }
+    }
+
+    private func evictExcessSessionCatalogGenerationStatesIfNeeded(
+        retaining scope: WorkspaceLookupRootScope
+    ) {
+        while sessionCatalogGenerationStatesByScope.count > Self.maxCachedSessionCatalogGenerationStates {
+            guard let victimScope = sessionCatalogGenerationStatesByScope
+                .filter({ $0.key != scope })
+                .min(by: { $0.value.lastAccessSequence < $1.value.lastAccessSequence })?
+                .key
+            else {
+                break
+            }
+            sessionCatalogGenerationStatesByScope.removeValue(forKey: victimScope)
         }
     }
 

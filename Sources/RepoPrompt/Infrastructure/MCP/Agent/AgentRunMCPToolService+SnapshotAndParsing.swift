@@ -538,14 +538,15 @@ extension AgentRunMCPToolService {
         guard let refusalError = agentModeVM.workspaceActivationRefusalMCPError(
             expectedWorkspaceID: expectedWorkspaceID
         ) else { return }
-        if let registration = agentModeVM.mcpRuntime.registration(sessionID: sessionID) {
+        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
+        if let registration = runtime.registration(sessionID: sessionID) {
             if await AgentRunSessionStore.snapshot(for: registration) != nil
-                || agentModeVM.mcpSnapshot(registration: registration) != nil
+                || runtime.mcpSnapshot(registration: registration) != nil
             {
                 return
             }
         }
-        if case .unavailable = agentModeVM.mcpRuntime.controlRead(sessionID: sessionID) {
+        if case .unavailable = runtime.controlRead(sessionID: sessionID) {
             return
         }
         throw refusalError
@@ -556,7 +557,19 @@ extension AgentRunMCPToolService {
         registration suppliedRegistration: AgentRunSessionStore.Registration? = nil,
         agentModeVM: AgentModeViewModel
     ) async -> AgentRunMCPSnapshot {
-        let registration = suppliedRegistration ?? agentModeVM.mcpRuntime.registration(sessionID: sessionID)
+        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
+        return await currentSnapshot(sessionID: sessionID, registration: suppliedRegistration, runtime: runtime) {
+            await currentSnapshotProvider?(sessionID, agentModeVM)
+        }
+    }
+
+    func currentSnapshot(
+        sessionID: UUID,
+        registration suppliedRegistration: AgentRunSessionStore.Registration? = nil,
+        runtime: AgentSessionMCPRuntime,
+        providedSnapshot: (@MainActor () async -> AgentRunMCPSnapshot?)? = nil
+    ) async -> AgentRunMCPSnapshot {
+        let registration = suppliedRegistration ?? runtime.registration(sessionID: sessionID)
         let storedSnapshot: AgentRunMCPSnapshot? = if let registration {
             await AgentRunSessionStore.snapshot(for: registration)
         } else {
@@ -565,14 +578,14 @@ extension AgentRunMCPToolService {
         if let storedSnapshot, storedSnapshot.status.isTerminal {
             return storedSnapshot
         }
-        if let providedSnapshot = await currentSnapshotProvider?(sessionID, agentModeVM) {
+        if let providedSnapshot = await providedSnapshot?() {
             return providedSnapshot
         }
         guard let registration else {
-            return unavailableControlReadSnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
+            return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime)
                 ?? Self.agentRunExpiredSnapshot(sessionID: sessionID)
         }
-        if let liveSnapshot = agentModeVM.mcpSnapshot(registration: registration) {
+        if let liveSnapshot = runtime.mcpSnapshot(registration: registration) {
             return liveSnapshot
         }
         if let storedSnapshot {

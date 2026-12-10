@@ -68,6 +68,8 @@ extension WindowState {
             }
         }
         configureWindowChrome(for: window)
+        applyPendingRestorePlacementIfPossible()
+        windowStatesManager?.reconcilePendingTabAttachments()
         installFocusObservers(for: window)
         scheduleFocusUpdate(from: window)
         installPresentationVisibilityObservers(for: window)
@@ -88,6 +90,8 @@ extension WindowState {
     }
 
     func configureWindowChrome(for window: NSWindow) {
+        // RepoPrompt's own window session is the single source of truth for launch restoration.
+        window.isRestorable = false
         // Give independently created SwiftUI scenes one explicit main-window tabbing group so
         // AppKit keeps Merge All Windows available from whichever main window is active.
         window.tabbingIdentifier = Self.mainWindowTabbingIdentifier
@@ -104,6 +108,83 @@ extension WindowState {
             if #unavailable(macOS 15.0) {
                 window?.titleVisibility = .hidden
             }
+        }
+    }
+
+    var frameDescriptor: String? {
+        nsWindow.map { NSStringFromRect($0.frame) }
+    }
+
+    var tabGroupPosition: (group: ObjectIdentifier, index: Int)? {
+        guard let window = nsWindow,
+              let group = window.tabGroup,
+              group.windows.count > 1,
+              let index = group.windows.firstIndex(of: window)
+        else { return nil }
+        return (ObjectIdentifier(group), index)
+    }
+
+    func applyRestorePlacement(_ placement: WindowRestorePlacementPlanner.Placement) {
+        restoredTabOrderIndex = placement.tabOrderIndex
+        pendingRestorePlacement = placement
+        applyPendingRestorePlacementIfPossible()
+    }
+
+    func applyPendingRestorePlacementIfPossible() {
+        guard !isClosing, let placement = pendingRestorePlacement, let window = nsWindow else { return }
+        let manager = windowStatesManager ?? WindowStatesManager.shared
+        if let hostID = placement.tabHostWindowID {
+            if let hostState = manager.window(withID: hostID), !hostState.isClosing {
+                guard let hostWindow = hostState.nsWindow else {
+                    // Host is registered but its NSWindow has not attached yet; wait for reconcile.
+                    return
+                }
+                if hostWindow !== window, hostWindow.tabGroup?.windows.contains(window) != true {
+                    Self.attachRestoredTab(
+                        window,
+                        orderIndex: restoredTabOrderIndex,
+                        toHost: hostWindow,
+                        manager: manager
+                    )
+                }
+                pendingRestorePlacement = nil
+                return
+            }
+            // Host already closed: fall back to the cascaded frame.
+        }
+        if let frame = placement.frame {
+            window.setFrame(frame, display: true)
+        }
+        pendingRestorePlacement = nil
+    }
+
+    /// Inserts a restored tab into `hostWindow`'s tab group while preserving snapshot order even
+    /// when the preferred (last-active) tab restored first in the launch window.
+    private static func attachRestoredTab(
+        _ child: NSWindow,
+        orderIndex: Int?,
+        toHost hostWindow: NSWindow,
+        manager: WindowStatesManager
+    ) {
+        guard let orderIndex,
+              let groupWindows = hostWindow.tabGroup?.windows,
+              !groupWindows.isEmpty
+        else {
+            hostWindow.addTabbedWindow(child, ordered: .above)
+            return
+        }
+        let existingIndices: [(window: NSWindow, orderIndex: Int)] = groupWindows.compactMap { tabWindow in
+            guard let state = manager.allWindows.first(where: { $0.nsWindow === tabWindow }),
+                  let index = state.restoredTabOrderIndex
+            else { return nil }
+            return (tabWindow, index)
+        }
+        if let successor = existingIndices.first(where: { $0.orderIndex > orderIndex }) {
+            successor.window.addTabbedWindow(child, ordered: .below)
+        } else if let predecessor = existingIndices.last(where: { $0.orderIndex < orderIndex }) {
+            predecessor.window.addTabbedWindow(child, ordered: .above)
+        } else {
+            hostWindow.addTabbedWindow(child, ordered: .above)
         }
     }
 

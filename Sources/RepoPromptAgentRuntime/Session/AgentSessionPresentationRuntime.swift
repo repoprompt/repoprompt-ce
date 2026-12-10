@@ -50,6 +50,10 @@ package final class AgentSessionPresentationRuntime {
         package var saveCommitted: ((AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)?
         package var isAvailable: (() -> Bool)?
         package var admitsNewWork: (() -> Bool)?
+        package var isActivelyPresenting: ((AgentTabSession) -> Bool)?
+        package var canPublishActiveTranscriptBindings: ((AgentTabSession) -> Bool)?
+        package var codexSelection: ((AgentTabSession) -> Void)?
+        package var sessionDisplayName: ((AgentTabSession) -> String?)?
 
         package init(
             activityChanged: @escaping (AgentTabSession, Bool) -> Void,
@@ -79,7 +83,11 @@ package final class AgentSessionPresentationRuntime {
             hydration: ((AgentTabSession, AgentSessionHydrationProjection) -> Void)? = nil,
             saveCommitted: ((AgentTabSession, AgentSessionSaveRuntime.Receipt, Int) -> Void)? = nil,
             isAvailable: (() -> Bool)? = nil,
-            admitsNewWork: (() -> Bool)? = nil
+            admitsNewWork: (() -> Bool)? = nil,
+            isActivelyPresenting: ((AgentTabSession) -> Bool)? = nil,
+            canPublishActiveTranscriptBindings: ((AgentTabSession) -> Bool)? = nil,
+            codexSelection: ((AgentTabSession) -> Void)? = nil,
+            sessionDisplayName: ((AgentTabSession) -> String?)? = nil
         ) {
             self.activityChanged = activityChanged
             self.refresh = refresh
@@ -109,6 +117,10 @@ package final class AgentSessionPresentationRuntime {
             self.saveCommitted = saveCommitted
             self.isAvailable = isAvailable
             self.admitsNewWork = admitsNewWork
+            self.isActivelyPresenting = isActivelyPresenting
+            self.canPublishActiveTranscriptBindings = canPublishActiveTranscriptBindings
+            self.codexSelection = codexSelection
+            self.sessionDisplayName = sessionDisplayName
         }
     }
 
@@ -144,6 +156,22 @@ package final class AgentSessionPresentationRuntime {
 
     package func hasPresenter(for session: AgentTabSession) -> Bool {
         sink(for: session) != nil
+    }
+
+    package func isActivelyPresenting(_ session: AgentTabSession) -> Bool {
+        sink(for: session)?.isActivelyPresenting?(session) == true
+    }
+
+    package func canPublishActiveTranscriptBindings(for session: AgentTabSession) -> Bool {
+        sink(for: session)?.canPublishActiveTranscriptBindings?(session) ?? true
+    }
+
+    package func codexSelectionChanged(_ session: AgentTabSession) {
+        sink(for: session)?.codexSelection?(session)
+    }
+
+    package func sessionDisplayName(for session: AgentTabSession) -> String? {
+        sink(for: session)?.sessionDisplayName?(session)
     }
 
     package func refreshDetachedState() {

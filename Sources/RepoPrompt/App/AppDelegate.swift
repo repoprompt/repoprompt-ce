@@ -328,9 +328,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // bounded `.terminateLater` settlement above, never from work attempted here.
         AgentSessionLinkRuntimeBridge.shared.freezeForTermination()
         remoteGatewayController?.stop()
-        if !AppLaunchConfiguration.current.suppressesWindowPersistence {
-            WindowStatesManager.shared.persistWindowSession(reason: "appWillTerminate")
-        }
     }
 
     // MARK: - App Teardown

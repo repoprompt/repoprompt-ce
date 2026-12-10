@@ -1476,6 +1476,8 @@ import XCTest
             let runtime = try await makeDomainRuntime()
             let manager = makeManager(domainRuntime: runtime)
             await manager.awaitInitialized()
+            let bridge = try XCTUnwrap(domainBridges.last)
+            await bridge.awaitInitialProjection()
             let folder = try makeFolder(named: "PersistentUnownedActivation")
             let unowned = WorkspaceModel(
                 name: "Persistent Unowned",

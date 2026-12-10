@@ -117,8 +117,17 @@ struct WorkspaceLandingView: View {
 
             Divider()
             HStack {
-                Toggle("Restore windows on launch", isOn: $windowRegistry.autoRestoreWorkspacesEnabled)
-                    .toggleStyle(.checkbox)
+                HStack(spacing: 6) {
+                    Text("On launch:")
+                    Picker("On launch", selection: $windowRegistry.startupRestorePolicy) {
+                        ForEach(WindowStartupRestorePolicy.allCases, id: \.self) { policy in
+                            Text(policy.displayTitle).tag(policy)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                }
                 Spacer()
                 if let onSetupGuide {
                     Button("Setup Guide", action: onSetupGuide).buttonStyle(.link)

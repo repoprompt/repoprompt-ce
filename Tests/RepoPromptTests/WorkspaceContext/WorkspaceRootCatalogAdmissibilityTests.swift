@@ -3431,9 +3431,11 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
         }
     }
 
-    /// O(N + D log D) merge: one file pass, two folder passes, and sorting only D
-    /// replacements. The D² comparison allowance is a conservative sorting bound for
-    /// these tiny deltas, not a runner calibration. Materializing flat arrays is O(N).
+    /// O(N + D log D) merge: one file pass, one folder verification pass (plus a second
+    /// folder merge pass only when folders actually mutate; unchanged folders reuse the
+    /// existing array via COW), and sorting only D replacements. The D² comparison
+    /// allowance is a conservative sorting bound for these tiny deltas, not a runner
+    /// calibration. Materializing flat arrays is O(N).
     private func assertBoundedCatalogPatch(
         _ fixture: CatalogDeltaFixture,
         previous: WorkspaceFileContextStore.RootCatalogShardComparisonView,
@@ -3448,8 +3450,16 @@ final class WorkspaceRootCatalogRetentionTests: XCTestCase {
         let work = result.work
         let fileDelta = Set(event.upsertedFiles.map(\.id) + event.modifiedFileIDs).count
         let folderDelta = Set(event.upsertedFolders.map(\.id) + event.modifiedFolderIDs).count
+        let hasFolderMutation = folderDelta > 0
+            || !event.removedFolderIDs.isEmpty
+            || !event.removedFolderPaths.isEmpty
         XCTAssertEqual(work.fileVisits, previous.files.count, file: file, line: line)
-        XCTAssertEqual(work.folderVisits, previous.folders.count * 2, file: file, line: line)
+        XCTAssertEqual(
+            work.folderVisits,
+            hasFolderMutation ? previous.folders.count * 2 : previous.folders.count,
+            file: file,
+            line: line
+        )
         XCTAssertLessThanOrEqual(work.sortedFileCount, fileDelta, file: file, line: line)
         XCTAssertLessThanOrEqual(work.sortedFolderCount, folderDelta, file: file, line: line)
         XCTAssertLessThanOrEqual(work.fileComparisons, previous.files.count + fileDelta + fileDelta * fileDelta, file: file, line: line)

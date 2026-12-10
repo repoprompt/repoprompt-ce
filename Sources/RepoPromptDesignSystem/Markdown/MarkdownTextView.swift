@@ -9,13 +9,15 @@ package enum MarkdownRenderCadence: Equatable {
     case streamingCoalesced
 }
 
-struct MarkdownRenderSignature: Equatable {
+struct MarkdownRenderSignature: Equatable, Hashable {
     let text: String
     let fontSize: CGFloat
     let forceTextColor: Color?
     let useMonospaced: Bool
     let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     let suppressBareLinksTouchingEndBoundary: Bool
+    let preservesTrailingParagraphBreak: Bool
+    let darkCodeHighlighting: Bool
 
     init(
         text: String,
@@ -23,7 +25,9 @@ struct MarkdownRenderSignature: Equatable {
         forceTextColor: Color?,
         useMonospaced: Bool,
         bareURLLinkificationPolicy: BareURLLinkificationPolicy,
-        suppressBareLinksTouchingEndBoundary: Bool = false
+        suppressBareLinksTouchingEndBoundary: Bool = false,
+        preservesTrailingParagraphBreak: Bool = false,
+        darkCodeHighlighting: Bool = false
     ) {
         self.text = text
         self.fontSize = fontSize
@@ -31,6 +35,12 @@ struct MarkdownRenderSignature: Equatable {
         self.useMonospaced = useMonospaced
         self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
         self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
+        self.preservesTrailingParagraphBreak = preservesTrailingParagraphBreak
+        self.darkCodeHighlighting = darkCodeHighlighting
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.hasSameRenderingConfiguration(as: rhs) && lhs.text.utf8.elementsEqual(rhs.text.utf8)
     }
 
     func hasSameRenderingConfiguration(as other: Self) -> Bool {
@@ -38,12 +48,13 @@ struct MarkdownRenderSignature: Equatable {
             forceTextColor == other.forceTextColor &&
             useMonospaced == other.useMonospaced &&
             bareURLLinkificationPolicy == other.bareURLLinkificationPolicy &&
-            suppressBareLinksTouchingEndBoundary == other.suppressBareLinksTouchingEndBoundary
+            suppressBareLinksTouchingEndBoundary == other.suppressBareLinksTouchingEndBoundary &&
+            preservesTrailingParagraphBreak == other.preservesTrailingParagraphBreak &&
+            darkCodeHighlighting == other.darkCodeHighlighting
     }
 
     func isAppendOnlyRelative(to other: Self) -> Bool {
-        hasSameRenderingConfiguration(as: other) &&
-            text.hasPrefix(other.text)
+        hasSameRenderingConfiguration(as: other) && text.utf8.starts(with: other.text.utf8)
     }
 }
 
@@ -53,14 +64,16 @@ struct MarkdownStreamingAppendDelta: Equatable {
 
     static func between(previous: MarkdownRenderSignature, requested: MarkdownRenderSignature) -> Self? {
         guard requested.isAppendOnlyRelative(to: previous) else { return nil }
-        let appendedText = String(requested.text.dropFirst(previous.text.count))
+        let prevUTF8Count = previous.text.utf8.count
+        let startIndex = requested.text.utf8.index(requested.text.utf8.startIndex, offsetBy: prevUTF8Count)
+        let suffix = requested.text.utf8[startIndex...]
+        var newlines = 0
+        for byte in suffix where byte == 0x0A {
+            newlines += 1
+        }
         return Self(
-            appendedCharacterCount: appendedText.count,
-            appendedNewlineCount: appendedText.reduce(into: 0) { count, character in
-                if character == "\n" {
-                    count += 1
-                }
-            }
+            appendedCharacterCount: suffix.count,
+            appendedNewlineCount: newlines
         )
     }
 }
@@ -77,10 +90,10 @@ enum MarkdownStreamingCompileTier {
     case extreme
 
     init(text: String) {
-        switch text.count {
+        switch text.utf8.count {
         case 20000...:
             self = .extreme
-        case 8000...:
+        case 10000...:
             self = .large
         default:
             self = .normal
@@ -90,45 +103,31 @@ enum MarkdownStreamingCompileTier {
     var minimumPublishInterval: TimeInterval {
         switch self {
         case .normal:
-            0.20
+            0
         case .large:
-            0.32
+            0.024
         case .extreme:
-            0.50
+            0.050
         }
     }
 
     var quietWindow: TimeInterval {
         switch self {
         case .normal:
-            0.12
+            0
         case .large:
-            0.18
+            0.016
         case .extreme:
-            0.25
+            0.025
         }
     }
 
     var minimumAppendedCharacterCount: Int {
-        switch self {
-        case .normal:
-            0
-        case .large:
-            350
-        case .extreme:
-            700
-        }
+        0
     }
 
     var minimumAppendedNewlineCount: Int {
-        switch self {
-        case .normal:
-            0
-        case .large:
-            12
-        case .extreme:
-            24
-        }
+        0
     }
 }
 
@@ -145,26 +144,14 @@ enum MarkdownStreamingCompilePolicy {
             return .skip
         }
 
-        guard cadence == .streamingCoalesced else {
-            return .compileNow
-        }
-
-        guard hasCompiledText else {
-            return .compileNow
-        }
-
-        guard let lastPublishedSignature else {
-            return .compileNow
-        }
-
-        guard let appendDelta = MarkdownStreamingAppendDelta.between(previous: lastPublishedSignature, requested: requestedSignature) else {
+        guard cadence == .streamingCoalesced, hasCompiledText, let lastPublishedSignature, let appendDelta = MarkdownStreamingAppendDelta.between(previous: lastPublishedSignature, requested: requestedSignature) else {
             return .compileNow
         }
 
         let tier = MarkdownStreamingCompileTier(text: requestedSignature.text)
         let elapsedSinceLastPublish = lastPublishedAt.map { now.timeIntervalSince($0) } ?? .infinity
         if elapsedSinceLastPublish < tier.minimumPublishInterval {
-            return .compileAfter(max(tier.quietWindow, tier.minimumPublishInterval - elapsedSinceLastPublish))
+            return .compileAfter(max(0, tier.minimumPublishInterval - elapsedSinceLastPublish))
         }
 
         guard tier.minimumAppendedCharacterCount > 0 || tier.minimumAppendedNewlineCount > 0 else {
@@ -181,195 +168,379 @@ enum MarkdownStreamingCompilePolicy {
     }
 }
 
-enum MarkdownStreamingSegmentationPolicy {
-    static func shouldUseSegmentedRenderer(
+/// Bounded `@MainActor` LRU cache of compiled `NSAttributedString`s keyed by `MarkdownRenderSignature`.
+/// Prevents tab switches, scroll re-realizations, and frozen streaming chunks from re-parsing identical
+/// markdown on the main thread while strictly capping retained memory.
+@MainActor
+final class MarkdownCompiledAttributionCache {
+    static let shared = MarkdownCompiledAttributionCache()
+
+    private struct Entry {
+        let attributedString: NSAttributedString
+        let utf16Cost: Int
+        var accessSequence: UInt64
+    }
+
+    private let maxEntries = 128
+    private let maxTotalUTF16Units = 2_000_000
+    private let maxSingleEntryUTF8Bytes = 256_000
+
+    private var entries: [MarkdownRenderSignature: Entry] = [:]
+    private var totalUTF16Units = 0
+    private var accessCounter: UInt64 = 0
+
+    func lookup(_ signature: MarkdownRenderSignature) -> NSAttributedString? {
+        guard var entry = entries[signature] else { return nil }
+        accessCounter &+= 1
+        entry.accessSequence = accessCounter
+        entries[signature] = entry
+        return entry.attributedString
+    }
+
+    func store(_ attributedString: NSAttributedString, for signature: MarkdownRenderSignature) {
+        guard !signature.text.isEmpty, signature.text.utf8.count <= maxSingleEntryUTF8Bytes else { return }
+        let cost = attributedString.length
+        guard cost > 0, cost <= maxTotalUTF16Units else { return }
+        if let existing = entries[signature] {
+            totalUTF16Units -= existing.utf16Cost
+        }
+        accessCounter &+= 1
+        entries[signature] = Entry(
+            attributedString: attributedString,
+            utf16Cost: cost,
+            accessSequence: accessCounter
+        )
+        totalUTF16Units += cost
+        evictIfNeeded()
+    }
+
+    func removeAll() {
+        entries.removeAll()
+        totalUTF16Units = 0
+    }
+
+    private func evictIfNeeded() {
+        while entries.count > maxEntries || totalUTF16Units > maxTotalUTF16Units {
+            guard let lruKey = entries.min(by: { $0.value.accessSequence < $1.value.accessSequence })?.key,
+                  let removed = entries.removeValue(forKey: lruKey)
+            else {
+                break
+            }
+            totalUTF16Units -= removed.utf16Cost
+        }
+    }
+}
+
+/// Deterministic, append-stable multi-chunk boundary planner for large markdown messages.
+/// Keeps every compiled chunk bounded (~4–8 KiB) so streaming and finalized large replies never
+/// re-parse or re-layout hundreds of kilobytes on the main thread.
+package struct MarkdownChunkSlice: Equatable, Hashable, Identifiable {
+    package let startUTF8: Int
+    package let endUTF8: Int
+    package let text: String
+
+    package var id: Int {
+        startUTF8
+    }
+
+    package init(startUTF8: Int, endUTF8: Int, text: String) {
+        self.startUTF8 = startUTF8
+        self.endUTF8 = endUTF8
+        self.text = text
+    }
+}
+
+package enum MarkdownChunkPlanner {
+    package static let activationUTF8Bytes = 10000
+    package static let targetFrozenChunkUTF8Bytes = 6144
+    package static let minTailUTF8Bytes = 2048
+    private static let validationWindowUTF8Bytes = 32768
+
+    package static func shouldUseChunkedRenderer(
         isMarkdown: Bool,
         allowsStreamingSegmentation: Bool,
-        renderCadence: MarkdownRenderCadence,
         text: String
     ) -> Bool {
-        guard isMarkdown,
-              allowsStreamingSegmentation,
-              renderCadence == .streamingCoalesced
-        else {
-            return false
-        }
-        return MarkdownStreamingFreezeBoundaryResolver.shouldConsiderSegmentation(for: text)
-    }
-}
-
-struct MarkdownStreamingFreezeBoundary: Equatable {
-    let utf16Offset: Int
-    let prefixCharacterCount: Int
-    let prefixLineCount: Int
-    let tailCharacterCount: Int
-    let tailLineCount: Int
-}
-
-enum MarkdownStreamingFreezeBoundaryResolver {
-    static let extremeCharacterThreshold = 20000
-    static let extremeLineThreshold = 350
-    static let minimumPrefixCharacterCount = 8000
-    static let minimumTailCharacterCount = 4000
-    static let minimumTailLineCount = 120
-    static let preferredTailCharacterCount = 6000
-    static let preferredTailLineCount = 140
-    static let minimumFreezeAdvanceCharacterCount = 2500
-
-    static func shouldConsiderSegmentation(for text: String) -> Bool {
-        text.count >= extremeCharacterThreshold || lineCount(in: text) >= extremeLineThreshold
+        isMarkdown && allowsStreamingSegmentation && text.utf8.count >= activationUTF8Bytes
     }
 
-    static func resolveBoundary(in text: String) -> MarkdownStreamingFreezeBoundary? {
-        guard shouldConsiderSegmentation(for: text) else { return nil }
-        let totalLineCount = lineCount(in: text)
-        let candidates = blankLineBoundaryOffsets(in: text)
-        guard !candidates.isEmpty else { return nil }
-
-        // Search backwards and stop at the first preferred boundary. This returns the same
-        // result as evaluating every candidate and scanning the results in reverse
-        // (latest preferred, else latest valid) while skipping work that cannot affect it.
-        var fallback: MarkdownStreamingFreezeBoundary?
-        for offset in candidates.reversed() {
-            guard let boundary = makeBoundary(in: text, utf16Offset: offset, totalLineCount: totalLineCount) else {
-                continue
-            }
-            if fallback == nil {
-                fallback = boundary
-            }
-            if boundary.tailCharacterCount >= preferredTailCharacterCount || boundary.tailLineCount >= preferredTailLineCount {
-                return boundary
-            }
-        }
-        return fallback
+    /// Reference definitions can change the meaning of earlier paragraphs. Keep a single document
+    /// whenever the source can contain a definition, including definitions within nested blocks.
+    fileprivate static func hasIndependentParagraphs(_ text: String) -> Bool {
+        text.range(of: "]:", options: .literal) == nil
     }
 
-    static func split(text: String, atUTF16Offset utf16Offset: Int) -> (prefix: String, tail: String)? {
-        guard utf16Offset > 0, utf16Offset < text.utf16.count else { return nil }
-        let boundaryIndex = String.Index(utf16Offset: utf16Offset, in: text)
-        return (
-            prefix: String(text[..<boundaryIndex]),
-            tail: String(text[boundaryIndex...])
-        )
+    package static func computeFrozenEndOffsets(
+        in text: String,
+        startingAt initialChunkStart: Int = 0
+    ) -> [Int] {
+        guard hasIndependentParagraphs(text) else { return [] }
+        return independentFrozenEndOffsets(in: text, startingAt: initialChunkStart)
     }
 
-    static func lineCount(in text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
-        return text.reduce(into: 1) { count, character in
-            if character == "\n" {
-                count += 1
-            }
-        }
-    }
-
-    private static func blankLineBoundaryOffsets(in text: String) -> [Int] {
-        let nsText = text as NSString
-        let fullLength = nsText.length
-        var searchLocation = 0
+    fileprivate static func independentFrozenEndOffsets(
+        in text: String,
+        startingAt initialChunkStart: Int
+    ) -> [Int] {
+        let utf8 = text.utf8
+        let total = utf8.count
+        var chunkStart = initialChunkStart
         var offsets: [Int] = []
+        while total - chunkStart >= targetFrozenChunkUTF8Bytes + minTailUTF8Bytes,
+              let probe = boundaryProbe(in: utf8, from: chunkStart, total: total)
+        {
+            let firstNewOffset = offsets.count
+            var previousParagraph: Paragraph?
+            for child in Document(parsing: probe.source).children {
+                let paragraph = child as? Paragraph
+                defer { previousParagraph = paragraph }
+                guard let paragraph,
+                      let previousEndLine = previousParagraph?.range?.upperBound.line,
+                      let startLine = paragraph.range?.lowerBound.line,
+                      let endLine = paragraph.range?.upperBound.line,
+                      startLine > previousEndLine + 1,
+                      let offset = probe.blankLineEnds[startLine],
+                      probe.blankLineEnds[endLine + 2] != nil,
+                      offset - chunkStart >= targetFrozenChunkUTF8Bytes,
+                      total - offset >= minTailUTF8Bytes
+                else { continue }
 
-        while searchLocation < fullLength {
-            let searchRange = NSRange(location: searchLocation, length: fullLength - searchLocation)
-            let range = nsText.range(of: "\n\n", options: [], range: searchRange)
-            guard range.location != NSNotFound else { break }
-            let boundaryOffset = range.location + range.length
-            offsets.append(boundaryOffset)
-            searchLocation = boundaryOffset
+                offsets.append(offset)
+                chunkStart = offset
+            }
+            guard offsets.count > firstNewOffset, !probe.reachedEnd else { break }
         }
-
         return offsets
     }
 
-    private static func makeBoundary(
-        in text: String,
-        utf16Offset: Int,
-        totalLineCount: Int
-    ) -> MarkdownStreamingFreezeBoundary? {
-        guard let split = split(text: text, atUTF16Offset: utf16Offset) else { return nil }
-        let prefixCharacterCount = split.prefix.count
-        let tailCharacterCount = split.tail.count
-        guard prefixCharacterCount >= minimumPrefixCharacterCount,
-              tailCharacterCount >= minimumTailCharacterCount
-        else {
-            return nil
+    private struct BoundaryProbe {
+        let source: String
+        let blankLineEnds: [Int: Int]
+        let reachedEnd: Bool
+    }
+
+    /// A bounded, complete-line lookahead is parsed only if it contains a possible new cut and a
+    /// later blank line. The parser must confirm two complete top-level paragraphs around the cut.
+    /// This leaves fences, lists, tables, headings, and multiline inline syntax to CommonMark.
+    private static func boundaryProbe(
+        in utf8: String.UTF8View,
+        from start: Int,
+        total: Int
+    ) -> BoundaryProbe? {
+        let byteCount = min(total - start, validationWindowUTF8Bytes)
+        let startIndex = utf8.index(utf8.startIndex, offsetBy: start)
+        let endIndex = utf8.index(startIndex, offsetBy: byteCount)
+        var offset = start
+        var line = 1
+        var lastCompleteLineEnd = start
+        var isBlank = true
+        var pendingCR = false
+        var hasCandidate = false
+        var blankLineEnds: [Int: Int] = [:]
+        for byte in utf8[startIndex ..< endIndex] {
+            offset += 1
+            // A bare carriage return needs a different line-offset map. Keep it whole.
+            if pendingCR, byte != 0x0A {
+                return nil
+            }
+            pendingCR = byte == 0x0D
+            switch byte {
+            case 0x0A:
+                line += 1
+                lastCompleteLineEnd = offset
+                if isBlank {
+                    blankLineEnds[line] = offset
+                    if offset - start >= targetFrozenChunkUTF8Bytes, total - offset >= minTailUTF8Bytes {
+                        hasCandidate = true
+                    }
+                }
+                isBlank = true
+            case 0x09, 0x0D, 0x20:
+                break
+            default:
+                isBlank = false
+            }
         }
-
-        let tailLineCount = lineCount(in: split.tail)
-        guard tailLineCount >= minimumTailLineCount else { return nil }
-        guard !isFenceOpen(in: split.prefix) else { return nil }
-        guard !startsInPipeTable(tail: split.tail, prefix: split.prefix) else { return nil }
-
-        let prefixLineCount = max(0, totalLineCount - tailLineCount)
-        return MarkdownStreamingFreezeBoundary(
-            utf16Offset: utf16Offset,
-            prefixCharacterCount: prefixCharacterCount,
-            prefixLineCount: prefixLineCount,
-            tailCharacterCount: tailCharacterCount,
-            tailLineCount: tailLineCount
+        guard hasCandidate, blankLineEnds.count >= 2 else { return nil }
+        let completeEndIndex = utf8.index(startIndex, offsetBy: lastCompleteLineEnd - start)
+        return BoundaryProbe(
+            source: String(decoding: utf8[startIndex ..< completeEndIndex], as: UTF8.self),
+            blankLineEnds: blankLineEnds,
+            reachedEnd: byteCount == total - start
         )
     }
 
-    private static func isFenceOpen(in text: String) -> Bool {
-        var activeFenceMarker: String?
-        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }) {
-            let trimmedLine = String(rawLine).trimmingCharacters(in: .whitespaces)
-            guard let marker = fenceMarker(in: trimmedLine) else { continue }
-            if activeFenceMarker == marker {
-                activeFenceMarker = nil
-            } else if activeFenceMarker == nil {
-                activeFenceMarker = marker
-            }
+    static func slices(for text: String, frozenEndOffsets: [Int]) -> (frozen: [MarkdownChunkSlice], tail: MarkdownChunkSlice) {
+        let utf8 = text.utf8
+        let total = utf8.count
+        var frozen: [MarkdownChunkSlice] = []
+        frozen.reserveCapacity(frozenEndOffsets.count)
+
+        var previousOffset = 0
+        var previousIndex = utf8.startIndex
+        for endOffset in frozenEndOffsets where endOffset > previousOffset && endOffset < total {
+            let endIndex = utf8.index(previousIndex, offsetBy: endOffset - previousOffset)
+            frozen.append(MarkdownChunkSlice(
+                startUTF8: previousOffset,
+                endUTF8: endOffset,
+                text: String(text[previousIndex ..< endIndex])
+            ))
+            previousOffset = endOffset
+            previousIndex = endIndex
         }
-        return activeFenceMarker != nil
+        let tail = MarkdownChunkSlice(
+            startUTF8: previousOffset,
+            endUTF8: total,
+            text: String(text[previousIndex...])
+        )
+        return (frozen, tail)
+    }
+}
+
+/// Bounded `@MainActor` cache of immutable frozen slices. Each hit verifies the frozen bytes
+/// before reuse and probes only the mutable tail for additional paragraph boundaries.
+@MainActor
+package final class MarkdownChunkPlanCache {
+    package static let shared = MarkdownChunkPlanCache()
+
+    private struct Entry {
+        let prefixAnchorUTF8: [UInt8] // first 64 UTF-8 bytes
+        let frozenEndOffsets: [Int]
+        let frozenSlices: [MarkdownChunkSlice]
+        let lastFrozenSampleUTF8: [UInt8] // 32 bytes immediately before last frozen offset
+        var accessSequence: UInt64
     }
 
-    private static func fenceMarker(in line: String) -> String? {
-        if line.hasPrefix("```") {
-            return "```"
-        }
-        if line.hasPrefix("~~~") {
-            return "~~~"
-        }
-        return nil
-    }
+    private let maxEntries = 16
+    private var entries: [Entry] = []
+    private var accessCounter: UInt64 = 0
 
-    private static func startsInPipeTable(tail: String, prefix: String) -> Bool {
-        guard let firstTailLine = firstNonEmptyLine(in: tail),
-              looksLikePipeTableRow(firstTailLine),
-              let lastPrefixLine = lastNonEmptyLine(in: prefix)
+    package func plan(for text: String) -> (frozen: [MarkdownChunkSlice], tail: MarkdownChunkSlice) {
+        let utf8 = text.utf8
+        let total = utf8.count
+        guard total >= MarkdownChunkPlanner.activationUTF8Bytes,
+              MarkdownChunkPlanner.hasIndependentParagraphs(text)
         else {
-            return false
+            return ([], MarkdownChunkSlice(startUTF8: 0, endUTF8: total, text: text))
         }
-        return looksLikePipeTableRow(lastPrefixLine) || looksLikePipeTableSeparator(lastPrefixLine)
+
+        let anchorLen = min(64, total)
+        let anchorEnd = utf8.index(utf8.startIndex, offsetBy: anchorLen)
+        let anchorBytes = Array(utf8[utf8.startIndex ..< anchorEnd])
+
+        // Check for an append-compatible cached plan.
+        for idx in entries.indices {
+            let candidate = entries[idx]
+            guard candidate.prefixAnchorUTF8 == anchorBytes else { continue }
+            let lastOffset = candidate.frozenEndOffsets.last ?? 0
+            guard total - lastOffset >= MarkdownChunkPlanner.minTailUTF8Bytes else { continue }
+            if lastOffset > 0 {
+                let sampleLen = candidate.lastFrozenSampleUTF8.count
+                let sampleStart = utf8.index(utf8.startIndex, offsetBy: lastOffset - sampleLen)
+                let sampleEnd = utf8.index(sampleStart, offsetBy: sampleLen)
+                guard utf8[sampleStart ..< sampleEnd].elementsEqual(candidate.lastFrozenSampleUTF8),
+                      matchesFrozenPrefix(candidate.frozenSlices, in: utf8)
+                else { continue }
+            }
+
+            let additional = MarkdownChunkPlanner.independentFrozenEndOffsets(in: text, startingAt: lastOffset)
+            accessCounter &+= 1
+            if additional.isEmpty {
+                entries[idx].accessSequence = accessCounter
+                let tailStartIdx = utf8.index(utf8.startIndex, offsetBy: lastOffset)
+                let tail = MarkdownChunkSlice(
+                    startUTF8: lastOffset,
+                    endUTF8: total,
+                    text: lastOffset == 0 ? text : String(text[tailStartIdx...])
+                )
+                return (candidate.frozenSlices, tail)
+            }
+
+            let updatedOffsets = candidate.frozenEndOffsets + additional
+            var updatedSlices = candidate.frozenSlices
+            updatedSlices.reserveCapacity(updatedOffsets.count)
+            var prevOffset = lastOffset
+            var prevIdx = utf8.index(utf8.startIndex, offsetBy: lastOffset)
+            for endOffset in additional where endOffset > prevOffset && endOffset < total {
+                let endIdx = utf8.index(prevIdx, offsetBy: endOffset - prevOffset)
+                updatedSlices.append(MarkdownChunkSlice(
+                    startUTF8: prevOffset,
+                    endUTF8: endOffset,
+                    text: String(text[prevIdx ..< endIdx])
+                ))
+                prevOffset = endOffset
+                prevIdx = endIdx
+            }
+            let tail = MarkdownChunkSlice(
+                startUTF8: prevOffset,
+                endUTF8: total,
+                text: String(text[prevIdx...])
+            )
+            entries[idx] = makeEntry(
+                text: text,
+                anchorBytes: anchorBytes,
+                offsets: updatedOffsets,
+                slices: updatedSlices
+            )
+            return (updatedSlices, tail)
+        }
+
+        let offsets = MarkdownChunkPlanner.independentFrozenEndOffsets(in: text, startingAt: 0)
+        let planned = MarkdownChunkPlanner.slices(for: text, frozenEndOffsets: offsets)
+        accessCounter &+= 1
+        let entry = makeEntry(
+            text: text,
+            anchorBytes: anchorBytes,
+            offsets: offsets,
+            slices: planned.frozen
+        )
+        entries.append(entry)
+        if entries.count > maxEntries,
+           let lruIndex = entries.indices.min(by: { entries[$0].accessSequence < entries[$1].accessSequence })
+        {
+            entries.remove(at: lruIndex)
+        }
+        return planned
     }
 
-    private static func firstNonEmptyLine(in text: String) -> String? {
-        text
-            .split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
-            .first(where: { !$0.isEmpty })
+    package func removeAll() {
+        entries.removeAll()
     }
 
-    private static func lastNonEmptyLine(in text: String) -> String? {
-        text
-            .split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
-            .reversed()
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
-            .first(where: { !$0.isEmpty })
+    private func matchesFrozenPrefix(_ slices: [MarkdownChunkSlice], in utf8: String.UTF8View) -> Bool {
+        var start = utf8.startIndex
+        for slice in slices {
+            let end = utf8.index(start, offsetBy: slice.endUTF8 - slice.startUTF8)
+            guard utf8[start ..< end].elementsEqual(slice.text.utf8) else { return false }
+            start = end
+        }
+        return true
     }
 
-    private static func looksLikePipeTableRow(_ line: String) -> Bool {
-        line.hasPrefix("|") && line.contains("|")
-    }
-
-    private static func looksLikePipeTableSeparator(_ line: String) -> Bool {
-        guard line.contains("-") else { return false }
-        let stripped = line
-            .replacingOccurrences(of: "|", with: "")
-            .replacingOccurrences(of: "-", with: "")
-            .replacingOccurrences(of: ":", with: "")
-            .trimmingCharacters(in: .whitespaces)
-        return stripped.isEmpty
+    private func makeEntry(
+        text: String,
+        anchorBytes: [UInt8],
+        offsets: [Int],
+        slices: [MarkdownChunkSlice]
+    ) -> Entry {
+        let utf8 = text.utf8
+        let lastOffset = offsets.last ?? 0
+        let sample: [UInt8]
+        if lastOffset > 0 {
+            let sampleLen = min(32, lastOffset)
+            let sampleStart = utf8.index(utf8.startIndex, offsetBy: lastOffset - sampleLen)
+            let sampleEnd = utf8.index(sampleStart, offsetBy: sampleLen)
+            sample = Array(utf8[sampleStart ..< sampleEnd])
+        } else {
+            sample = []
+        }
+        return Entry(
+            prefixAnchorUTF8: anchorBytes,
+            frozenEndOffsets: offsets,
+            frozenSlices: slices,
+            lastFrozenSampleUTF8: sample,
+            accessSequence: accessCounter
+        )
     }
 }
 
@@ -378,86 +549,63 @@ private struct MarkdownRenderRequestContext: Equatable {
     let cadence: MarkdownRenderCadence
 }
 
-private struct SegmentedStreamingMarkdownTextView: View, Equatable {
+private struct ChunkedMarkdownTextView: View, Equatable {
     let text: String
     let allowInteraction: Bool
     let forceTextColor: Color?
     let useMonospaced: Bool
     let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     let suppressBareLinksTouchingEndBoundary: Bool
-    let initialBoundary: MarkdownStreamingFreezeBoundary
-
-    @State private var frozenBoundaryUTF16Offset: Int?
+    let renderCadence: MarkdownRenderCadence
 
     var body: some View {
-        Group {
-            if let segments = textSegments {
-                VStack(alignment: .leading, spacing: 0) {
-                    if !segments.prefix.isEmpty {
-                        MarkdownTextView(
-                            text: segments.prefix,
-                            isMarkdown: true,
-                            allowInteraction: allowInteraction,
-                            forceTextColor: forceTextColor,
-                            useMonospaced: useMonospaced,
-                            bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                            suppressBareLinksTouchingEndBoundary: false,
-                            renderCadence: .immediate,
-                            allowsStreamingSegmentation: false
-                        )
-                    }
+        let planned = MarkdownChunkPlanCache.shared.plan(for: text)
+        if planned.frozen.isEmpty {
+            MarkdownTextView(
+                text: text,
+                isMarkdown: true,
+                allowInteraction: allowInteraction,
+                forceTextColor: forceTextColor,
+                useMonospaced: useMonospaced,
+                bareURLLinkificationPolicy: bareURLLinkificationPolicy,
+                suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
+                renderCadence: renderCadence,
+                allowsStreamingSegmentation: false
+            )
+            .equatable()
+        } else {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(planned.frozen) { chunk in
                     MarkdownTextView(
-                        text: segments.tail,
+                        text: chunk.text,
                         isMarkdown: true,
                         allowInteraction: allowInteraction,
                         forceTextColor: forceTextColor,
                         useMonospaced: useMonospaced,
                         bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                        suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                        renderCadence: .streamingCoalesced,
+                        suppressBareLinksTouchingEndBoundary: false,
+                        preservesTrailingParagraphBreak: true,
+                        renderCadence: .immediate,
                         allowsStreamingSegmentation: false
                     )
+                    .equatable()
+                    .id(chunk.id)
                 }
-            } else {
                 MarkdownTextView(
-                    text: text,
+                    text: planned.tail.text,
                     isMarkdown: true,
                     allowInteraction: allowInteraction,
                     forceTextColor: forceTextColor,
                     useMonospaced: useMonospaced,
                     bareURLLinkificationPolicy: bareURLLinkificationPolicy,
                     suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                    renderCadence: .streamingCoalesced,
+                    renderCadence: renderCadence,
                     allowsStreamingSegmentation: false
                 )
+                .equatable()
+                .id(planned.tail.id)
             }
         }
-        .onAppear {
-            updateFrozenBoundary(using: initialBoundary)
-        }
-    }
-
-    static func == (lhs: SegmentedStreamingMarkdownTextView, rhs: SegmentedStreamingMarkdownTextView) -> Bool {
-        lhs.text == rhs.text &&
-            lhs.allowInteraction == rhs.allowInteraction &&
-            lhs.forceTextColor == rhs.forceTextColor &&
-            lhs.useMonospaced == rhs.useMonospaced &&
-            lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy &&
-            lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
-            lhs.initialBoundary == rhs.initialBoundary
-    }
-
-    private var activeBoundaryOffset: Int {
-        frozenBoundaryUTF16Offset ?? initialBoundary.utf16Offset
-    }
-
-    private var textSegments: (prefix: String, tail: String)? {
-        MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: activeBoundaryOffset)
-    }
-
-    private func updateFrozenBoundary(using candidate: MarkdownStreamingFreezeBoundary?) {
-        guard let candidate, frozenBoundaryUTF16Offset == nil else { return }
-        frozenBoundaryUTF16Offset = candidate.utf16Offset
     }
 }
 
@@ -473,7 +621,9 @@ package struct MarkdownTextView: View, Equatable {
     package let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     package let suppressBareLinksTouchingEndBoundary: Bool
     package let renderCadence: MarkdownRenderCadence
+    private let preservesTrailingParagraphBreak: Bool
     private let allowsStreamingSegmentation: Bool
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -483,6 +633,7 @@ package struct MarkdownTextView: View, Equatable {
 
     @State private var attributedText: NSAttributedString?
     @State private var compileTask: Task<Void, Never>?
+    @State private var inFlightSignature: MarkdownRenderSignature?
     @State private var latestRequestedSignature: MarkdownRenderSignature?
     @State private var lastPublishedSignature: MarkdownRenderSignature?
     @State private var lastPublishedAt: Date?
@@ -496,8 +647,9 @@ package struct MarkdownTextView: View, Equatable {
         useMonospaced: Bool = false,
         bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled,
         suppressBareLinksTouchingEndBoundary: Bool = false,
+        preservesTrailingParagraphBreak: Bool = false,
         renderCadence: MarkdownRenderCadence = .immediate,
-        allowsStreamingSegmentation: Bool = true
+        allowsStreamingSegmentation: Bool = false
     ) {
         self.text = text
         self.isMarkdown = isMarkdown
@@ -506,18 +658,20 @@ package struct MarkdownTextView: View, Equatable {
         self.useMonospaced = useMonospaced
         self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
         self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
+        self.preservesTrailingParagraphBreak = preservesTrailingParagraphBreak
         self.renderCadence = renderCadence
         self.allowsStreamingSegmentation = allowsStreamingSegmentation
     }
 
     package static func == (lhs: MarkdownTextView, rhs: MarkdownTextView) -> Bool {
-        lhs.text == rhs.text &&
+        lhs.text.utf8.elementsEqual(rhs.text.utf8) &&
             lhs.isMarkdown == rhs.isMarkdown &&
             lhs.allowInteraction == rhs.allowInteraction &&
             lhs.forceTextColor == rhs.forceTextColor &&
             lhs.useMonospaced == rhs.useMonospaced &&
             lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy &&
             lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
+            lhs.preservesTrailingParagraphBreak == rhs.preservesTrailingParagraphBreak &&
             lhs.renderCadence == rhs.renderCadence &&
             lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation &&
             lhs.fontScale.preset.scaleFactor == rhs.fontScale.preset.scaleFactor
@@ -549,16 +703,17 @@ package struct MarkdownTextView: View, Equatable {
 
     @ViewBuilder
     private var markdownBody: some View {
-        if let segmentedBoundary {
-            SegmentedStreamingMarkdownTextView(
+        if shouldUseChunkedRenderer {
+            ChunkedMarkdownTextView(
                 text: text,
                 allowInteraction: allowInteraction,
                 forceTextColor: forceTextColor,
                 useMonospaced: useMonospaced,
                 bareURLLinkificationPolicy: bareURLLinkificationPolicy,
                 suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                initialBoundary: segmentedBoundary
+                renderCadence: renderCadence
             )
+            .equatable()
         } else {
             markdownContent
         }
@@ -581,28 +736,44 @@ package struct MarkdownTextView: View, Equatable {
                 forceTextColor: forceTextColor,
                 useMonospaced: useMonospaced,
                 bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary
+                suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
+                preservesTrailingParagraphBreak: preservesTrailingParagraphBreak,
+                darkCodeHighlighting: colorScheme == .dark
             ),
             cadence: renderCadence
         )
     }
 
-    private var segmentedBoundary: MarkdownStreamingFreezeBoundary? {
-        guard shouldUseSegmentedStreamingRenderer else { return nil }
-        return MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
-    }
-
-    private var shouldUseSegmentedStreamingRenderer: Bool {
-        MarkdownStreamingSegmentationPolicy.shouldUseSegmentedRenderer(
+    private var shouldUseChunkedRenderer: Bool {
+        MarkdownChunkPlanner.shouldUseChunkedRenderer(
             isMarkdown: isMarkdown,
             allowsStreamingSegmentation: allowsStreamingSegmentation,
-            renderCadence: renderCadence,
             text: text
         )
     }
 
+    /// Upper UTF-8 size bound for synchronous inline compilation into `MarkdownCompiledAttributionCache`
+    /// during `displayAttributedString`, eliminating the stale-frame + async-hop double layout pass
+    /// for bounded streaming tail chunks and ordinary replies while keeping oversized unchunkable
+    /// blocks off `@MainActor`.
+    private static let inlineCompileMaxUTF8Bytes = 10000
+
     private var displayAttributedString: NSAttributedString {
-        if let compiled = attributedText {
+        let signature = renderRequestContext.signature
+        if lastPublishedSignature == signature, let compiled = attributedText {
+            return compiled
+        }
+        if let cached = MarkdownCompiledAttributionCache.shared.lookup(signature) {
+            return cached
+        }
+        if windowIsPresentationVisible, signature.text.utf8.count <= Self.inlineCompileMaxUTF8Bytes {
+            let compiled = Self.compileAttributedStringOffMainActor(for: signature).value
+            MarkdownCompiledAttributionCache.shared.store(compiled, for: signature)
+            return compiled
+        }
+        if let compiled = attributedText, let lastPublishedSignature,
+           signature.isAppendOnlyRelative(to: lastPublishedSignature)
+        {
             return compiled
         }
         let font = useMonospaced ?
@@ -620,7 +791,7 @@ package struct MarkdownTextView: View, Equatable {
             cancelPendingCompile()
             return
         }
-        guard !shouldUseSegmentedStreamingRenderer else {
+        guard !shouldUseChunkedRenderer else {
             clearSingleRendererRenderState()
             return
         }
@@ -630,6 +801,30 @@ package struct MarkdownTextView: View, Equatable {
     private func scheduleMarkdownCompile(for context: MarkdownRenderRequestContext, now: Date = Date()) {
         guard isMarkdown, windowIsPresentationVisible else {
             cancelPendingCompile()
+            return
+        }
+
+        if let cached = MarkdownCompiledAttributionCache.shared.lookup(context.signature) {
+            if compileTask != nil {
+                cancelPendingCompile()
+            }
+            // Small/cached chunks were already delivered synchronously by `displayAttributedString`;
+            // avoid mutating `@State` here so SwiftUI does not schedule a redundant second layout pass.
+            if context.signature.text.utf8.count > Self.inlineCompileMaxUTF8Bytes,
+               lastPublishedSignature != context.signature
+            {
+                latestRequestedSignature = context.signature
+                attributedText = cached
+                lastPublishedSignature = context.signature
+                lastPublishedAt = now
+            }
+            return
+        }
+
+        if context.cadence == .streamingCoalesced, let inFlightSignature,
+           context.signature.isAppendOnlyRelative(to: inFlightSignature)
+        {
+            latestRequestedSignature = context.signature
             return
         }
 
@@ -654,28 +849,45 @@ package struct MarkdownTextView: View, Equatable {
         }
     }
 
+    private final class SendableAttributedStringBox: @unchecked Sendable {
+        let value: NSAttributedString
+
+        init(_ value: NSAttributedString) {
+            self.value = value
+        }
+    }
+
+    private actor MarkdownCompileWorker {
+        static let shared = MarkdownCompileWorker()
+
+        func compile(_ signature: MarkdownRenderSignature) -> SendableAttributedStringBox? {
+            guard !Task.isCancelled else { return nil }
+            return MarkdownTextView.compileAttributedStringOffMainActor(for: signature)
+        }
+    }
+
     private func enqueueCompile(for signature: MarkdownRenderSignature, after delay: TimeInterval?) {
         cancelPendingCompile()
         latestRequestID += 1
         let requestID = latestRequestID
 
         compileTask = Task { @MainActor in
-            if let delay {
-                let nanoseconds = UInt64(max(delay, 0) * 1_000_000_000)
+            if let delay, delay > 0 {
+                let nanoseconds = UInt64(delay * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanoseconds)
             }
 
-            guard !Task.isCancelled else { return }
-            guard latestRequestID == requestID else { return }
-            guard latestRequestedSignature == signature else { return }
+            guard !Task.isCancelled, latestRequestID == requestID, latestRequestedSignature == signature else { return }
 
-            compileMarkdown(for: signature, requestID: requestID)
+            inFlightSignature = signature
+            await compileMarkdown(for: signature, requestID: requestID)
         }
     }
 
     private func cancelPendingCompile() {
         compileTask?.cancel()
         compileTask = nil
+        inFlightSignature = nil
     }
 
     private func clearSingleRendererRenderState() {
@@ -694,7 +906,37 @@ package struct MarkdownTextView: View, Equatable {
         lastPublishedAt = nil
     }
 
-    private func compileMarkdown(for signature: MarkdownRenderSignature, requestID: Int) {
+    private func compileMarkdown(for signature: MarkdownRenderSignature, requestID: Int) async {
+        let result: NSAttributedString
+        if let cached = MarkdownCompiledAttributionCache.shared.lookup(signature) {
+            result = cached
+        } else {
+            guard let compiledBox = await MarkdownCompileWorker.shared.compile(signature),
+                  !Task.isCancelled else { return }
+            result = compiledBox.value
+            MarkdownCompiledAttributionCache.shared.store(result, for: signature)
+        }
+
+        guard !Task.isCancelled, latestRequestID == requestID,
+              let latest = latestRequestedSignature else { return }
+
+        inFlightSignature = nil
+        compileTask = nil
+        guard latest.isAppendOnlyRelative(to: signature) else { return }
+        attributedText = result
+        lastPublishedSignature = signature
+        lastPublishedAt = Date()
+
+        // Publish completed prefixes during continuous appends and compile only the newest
+        // pending snapshot after the current parse finishes.
+        if latest != signature {
+            scheduleMarkdownCompile(for: .init(signature: latest, cadence: .streamingCoalesced))
+        }
+    }
+
+    private nonisolated static func compileAttributedStringOffMainActor(
+        for signature: MarkdownRenderSignature
+    ) -> SendableAttributedStringBox {
         let document = Document(parsing: signature.text)
         var compiler = EnhancedMarkdownCompiler()
         compiler.fontSize = signature.fontSize
@@ -702,6 +944,8 @@ package struct MarkdownTextView: View, Equatable {
         compiler.useMonospaced = signature.useMonospaced
         compiler.bareURLLinkificationPolicy = signature.bareURLLinkificationPolicy
         compiler.suppressBareLinksTouchingEndBoundary = signature.suppressBareLinksTouchingEndBoundary
+        compiler.preservesTrailingParagraphBreak = signature.preservesTrailingParagraphBreak
+        compiler.darkCodeHighlighting = signature.darkCodeHighlighting
         var compiled = compiler.attributedString(from: document)
         if let forceTextColor = signature.forceTextColor {
             compiled = applyTextColor(
@@ -710,19 +954,10 @@ package struct MarkdownTextView: View, Equatable {
                 preserveLinkColor: true
             )
         }
-
-        guard !Task.isCancelled else { return }
-        guard latestRequestID == requestID else { return }
-        guard latestRequestedSignature == signature else { return }
-        guard renderRequestContext.signature == signature else { return }
-
-        attributedText = NSAttributedString(attributedString: compiled)
-        lastPublishedSignature = signature
-        lastPublishedAt = Date()
-        compileTask = nil
+        return SendableAttributedStringBox(NSAttributedString(attributedString: compiled))
     }
 
-    private func applyTextColor(
+    private nonisolated static func applyTextColor(
         _ attributedString: NSAttributedString,
         color: Color,
         preserveLinkColor: Bool

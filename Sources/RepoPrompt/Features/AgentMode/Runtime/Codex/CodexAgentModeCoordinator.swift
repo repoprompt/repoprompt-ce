@@ -21,7 +21,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         _ tabID: UUID,
         _ windowID: Int,
         _ workspacePaths: CodexRuntimeWorkspacePaths,
-        _ permissionProfile: AgentModeViewModel.AgentPermissionProfile,
+        _ permissionProfile: AgentProviderPermissionProfile,
         _ taskLabelKind: AgentModelCatalog.TaskLabelKind?,
         _ computerUseEnabled: Bool,
         _ capabilities: CodexCapabilitySettings,
@@ -35,10 +35,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         _ windowID: Int,
         _ tabID: UUID
     ) async -> Bool
-    typealias ActiveToolQuery = AgentModeViewModel.CodexActiveToolQuery
-    typealias ActiveAgentRunWaitQuery = AgentModeViewModel.CodexAgentRunWaitQuery
-    typealias ActiveAgentRunWaitDrain = AgentModeViewModel.CodexAgentRunWaitDrain
-    typealias NativeToolLivenessState = AgentModeViewModel.CodexNativeToolLivenessState
+    typealias ActiveToolQuery = (_ runID: UUID) -> Bool
+    typealias ActiveAgentRunWaitQuery = (_ runID: UUID) -> Bool
+    typealias ActiveAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
+    typealias NativeToolLivenessState = AgentCodexNativeToolLivenessState
 
     typealias NativeSlashCommand = CodexNativeSlashCommand
     typealias NativeSlashCommandBehavior = CodexNativeSlashCommandBehavior
@@ -154,8 +154,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         }
     }
 
-    // Optional UI attachment only. Execution services are retained independently below.
-    private(set) weak var presentationOwner: AgentModeViewModel?
     private(set) var draftRecovery: AgentModeRunService.QueuedWorkRecoveryHooks?
     private(set) var mcpServerEnabler: AgentRunExecutionContracts.MCPServerEnabler = { false }
     private(set) var modelRouterSettingsStore: GlobalSettingsStore = .shared
@@ -226,7 +224,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     struct CodexNativeSessionStartResult {
         let sessionRef: CodexNativeSessionController.SessionRef?
         let fallbackReason: CodexNativeSessionFallbackReason?
-        let disposition: AgentModeViewModel.CodexNativeStartupDisposition?
+        let disposition: AgentCodexNativeStartupDisposition?
     }
 
     /// A provider response is not a published session identity until this exact run's
@@ -340,10 +338,6 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
             guard !key.isEmpty else { return }
             result[key] = entry.value
         }
-    }
-
-    func attachPresentation(_ viewModel: AgentModeViewModel?) {
-        presentationOwner = viewModel
     }
 
     func installExecutionServices(
@@ -503,9 +497,13 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         return option.supportedReasoningEfforts
     }
 
-    func defaultReasoningEffort(forModelRaw rawModel: String, agentKind: AgentProviderKind) -> CodexReasoningEffort? {
+    func defaultReasoningEffort(
+        forModelRaw rawModel: String,
+        agentKind: AgentProviderKind,
+        precomputedOptions: [AgentModelOption]? = nil
+    ) -> CodexReasoningEffort? {
         guard agentKind == .codexExec else { return nil }
-        let options = modelOptions(for: .codexExec)
+        let options = precomputedOptions ?? modelOptions(for: .codexExec)
         let option = reasoningModelOption(for: rawModel, options: options)
         guard let option else {
             return nil
@@ -707,10 +705,11 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     }
 
     func selectionPolicy(forModelRaw modelRaw: String, includeGlobalFallback: Bool) -> AgentCodexSelectionPolicy {
-        let options = reasoningEffortOptions(forModelRaw: modelRaw, agentKind: .codexExec)
+        let precomputed = modelOptions(for: .codexExec)
+        let options = reasoningEffortOptions(forModelRaw: modelRaw, agentKind: .codexExec, precomputedOptions: precomputed)
         return .init(
             options: options,
-            defaultEffort: defaultReasoningEffort(forModelRaw: modelRaw, agentKind: .codexExec),
+            defaultEffort: defaultReasoningEffort(forModelRaw: modelRaw, agentKind: .codexExec, precomputedOptions: precomputed),
             lastUsed: lastUsedReasoningEffort(
                 forModelRaw: modelRaw, validOptions: options, includeGlobalFallback: includeGlobalFallback
             )
@@ -738,11 +737,8 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
 
         if let updateBindings {
             updateBindings(session.selectedModelRaw, session.selectedReasoningEffortRaw)
-        } else if session.tabID == presentationOwner?.currentTabID {
-            presentationOwner?.applyCodexSelectionToBindings(
-                modelRaw: session.selectedModelRaw,
-                reasoningEffortRaw: session.selectedReasoningEffortRaw
-            )
+        } else {
+            presentationRuntime.codexSelectionChanged(session)
         }
     }
 

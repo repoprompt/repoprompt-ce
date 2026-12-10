@@ -94,7 +94,8 @@ final class AgentSessionStatusCensus {
                 sample.oversightRole = vm?.agentSidebarOversightRole(tabID: candidate.tabID, expectedSessionID: candidate.sessionID) ?? .none
                 return sample
             }
-            return presenters + manager.savedHostStatusSamples()
+            let presentedSessionIDs = Set(presenters.map(\.candidate.sessionID))
+            return presenters + manager.savedHostStatusSamples(excludingPresentedSessionIDs: presentedSessionIDs)
         }, observe: { candidate, changed in
             manager.agentSessionLinkInstallObservation(for: candidate, onChange: changed)
         }, isEnabled: isEnabled)

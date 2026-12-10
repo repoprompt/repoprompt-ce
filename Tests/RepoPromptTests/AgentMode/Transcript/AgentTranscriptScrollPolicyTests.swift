@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDesignSystem
 import SwiftUI
@@ -1105,58 +1106,115 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         let pane = MountedPane(feed: feed)
         defer { pane.close() }
 
-        func layout() async throws {
-            for _ in 0 ..< 6 {
-                pane.host.layoutSubtreeIfNeeded()
-                try await Task.sleep(for: .milliseconds(12))
-            }
+        let viewport = CGRect(origin: .zero, size: Self.viewport)
+        func firstRowIsVisible() -> Bool {
+            guard let position = pane.scrollPosition, position.topGap <= 18,
+                  let first = feed.frames[0] else { return false }
+            return first.intersects(viewport)
         }
 
-        try await layout()
+        func waitForPhase(_ phase: String, until ready: () -> Bool) async throws {
+            try await waitForLayout([pane], details: {
+                let position = pane.scrollPosition
+                return """
+                \(initialCount) initial rows, \(phase). Count \(feed.count), revision \(feed.revision), \
+                admitted \(String(describing: feed.admittedBottomCommandID)), pending \(String(describing: feed.requestID)), \
+                completed \(feed.completed), settled \(feed.settled), in flight \(feed.gate.isInFlight), \
+                current visible frames \(feed.visibleFrameCount), top gap \(String(describing: position?.topGap)), \
+                bottom gap \(String(describing: position?.bottomGap)), visible rect \(String(describing: position?.visible)).
+                """
+            }, until: ready)
+        }
+
         feed.count = initialCount
-        try await layout()
-        let scroll = try XCTUnwrap(Self.scrollView(in: pane.host))
-
-        func bottomGap() -> CGFloat? {
-            scroll.documentView.map { $0.frame.height - scroll.documentVisibleRect.maxY }
-        }
-
         for step in 0 ..< 3 {
             if step > 0 {
                 feed.command = .top
-                try await layout()
+                try await waitForPhase("return to top before reveal \(step)") { firstRowIsVisible() }
                 feed.count += 1
             }
             feed.revision = step + 1
-            feed.command = .bottom(UUID())
-            // The scroll driver returns before the lazy stack has finished laying out its tail.
-            try await waitForLayout([pane]) {
-                guard feed.settled >= step + 1, !feed.gate.isInFlight, let gap = bottomGap() else { return false }
-                return abs(gap - 16) <= 2
+            // Wait for a visible row measured at the new count and revision before issuing the command.
+            try await waitForPhase("mount current rows before reveal \(step)") { firstRowIsVisible() }
+            let commandID = UUID()
+            feed.command = .bottom(commandID)
+            var stablePasses = 0
+            try await waitForPhase("settle bottom reveal \(step), command \(commandID)") {
+                let gapMatches = pane.scrollPosition.map { abs($0.bottomGap - 16) <= 2 } ?? false
+                let landed = gapMatches && feed.admittedBottomCommandID == commandID
+                    && feed.settled >= step + 1 && !feed.gate.isInFlight && feed.visibleFrameCount > 0
+                stablePasses = landed ? stablePasses + 1 : 0
+                return stablePasses == 3
             }
             XCTAssertEqual(feed.completed, step + 1, "Unexpected scroll count at \(initialCount) rows, step \(step)")
             XCTAssertEqual(feed.settled, step + 1)
-            XCTAssertEqual(try XCTUnwrap(bottomGap()), 16, accuracy: 2)
-            XCTAssertGreaterThan(feed.visibleFrameCount, 0)
+            XCTAssertEqual(try XCTUnwrap(pane.scrollPosition).bottomGap, 16, accuracy: 2)
         }
 
         XCTAssertFalse(pane.window.isVisible)
         guard checkDetached else { return }
-        let clip = scroll.contentView
-        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY - 700))
-        scroll.reflectScrolledClipView(clip)
-        try await layout()
-        let viewport = CGRect(origin: .zero, size: Self.viewport)
+        let bottom = try XCTUnwrap(pane.scrollPosition)
+        let clip = bottom.scroll.contentView
+        let direction: CGFloat = clip.isFlipped ? -1 : 1
+        clip.scroll(to: CGPoint(x: clip.bounds.minX, y: clip.bounds.minY + 700 * direction))
+        bottom.scroll.reflectScrolledClipView(clip)
+        var lastVisibleRect: CGRect?
+        var stablePasses = 0
+        try await waitForPhase("settle a native scroll away from bottom") {
+            guard let position = pane.scrollPosition, position.bottomGap > 32,
+                  abs(position.visible.minY - bottom.visible.minY) > 32, feed.visibleFrameCount > 0
+            else {
+                lastVisibleRect = nil
+                stablePasses = 0
+                return false
+            }
+            stablePasses = lastVisibleRect.map { abs($0.minY - position.visible.minY) < 1 } == true ? stablePasses + 1 : 0
+            lastVisibleRect = position.visible
+            return stablePasses == 3
+        }
         let anchor = try XCTUnwrap(feed.frames.filter { $0.value.intersects(viewport) }.min { $0.value.minY < $1.value.minY })
         for i in 0 ..< 8 {
             feed.revision += 1
             if i.isMultiple(of: 2) { feed.count += 1 }
-            try await layout()
+            var previousAnchor: (row: CGFloat, clip: CGFloat, bottomGap: CGFloat)?
+            var stableAnchorPasses = 0
+            try await waitForPhase("settle detached anchor after update \(i)") {
+                guard let frame = feed.frames[anchor.key], let position = pane.scrollPosition else {
+                    previousAnchor = nil
+                    stableAnchorPasses = 0
+                    return false
+                }
+                let sample = (row: frame.minY, clip: position.visible.minY, bottomGap: position.bottomGap)
+                let stable = previousAnchor.map {
+                    abs($0.row - sample.row) < 0.5 && abs($0.clip - sample.clip) < 0.5
+                        && abs($0.bottomGap - sample.bottomGap) < 0.5
+                } ?? false
+                stableAnchorPasses = stable ? stableAnchorPasses + 1 : 1
+                previousAnchor = sample
+                return stableAnchorPasses == 3
+            }
             let current = try XCTUnwrap(feed.frames[anchor.key])
             XCTAssertEqual(current.minY, anchor.value.minY, accuracy: 1)
+            XCTAssertGreaterThan(try XCTUnwrap(pane.scrollPosition).bottomGap, 32)
         }
         XCTAssertEqual(feed.completed, 3)
+        XCTAssertEqual(feed.settled, 3)
         XCTAssertFalse(pane.window.isVisible)
+    }
+
+    private struct ScrollPosition {
+        let scroll: NSScrollView
+        let visible: CGRect
+        let bounds: CGRect
+        let flipped: Bool
+
+        var topGap: CGFloat {
+            flipped ? visible.minY - bounds.minY : bounds.maxY - visible.maxY
+        }
+
+        var bottomGap: CGFloat {
+            flipped ? bounds.maxY - visible.maxY : visible.minY - bounds.minY
+        }
     }
 
     @MainActor
@@ -1173,6 +1231,12 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             window.contentView = host
         }
 
+        var scrollPosition: ScrollPosition? {
+            guard let scroll = AgentTranscriptBottomRevealTests.scrollView(in: host),
+                  scroll.window === window, let document = scroll.documentView else { return nil }
+            return ScrollPosition(scroll: scroll, visible: scroll.documentVisibleRect, bounds: document.bounds, flipped: document.isFlipped)
+        }
+
         func close() {
             feed.cancelReveal()
             feed.heldWitness = nil
@@ -1181,15 +1245,21 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         }
     }
 
-    private func waitForLayout(_ panes: [MountedPane], until ready: () -> Bool) async throws {
+    private struct HostedLayoutTimeout: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    private func waitForLayout(
+        _ panes: [MountedPane], details: () -> String = { "" }, until ready: () -> Bool
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
-        repeat {
+        while true {
             panes.forEach { $0.host.layoutSubtreeIfNeeded() }
             if ready() { return }
+            guard ContinuousClock.now < deadline else { break }
             try await Task.sleep(for: .milliseconds(12))
-        } while ContinuousClock.now < deadline
-        XCTFail("Hosted transcript did not reach the expected layout or request state")
-        throw CocoaError(.userCancelled)
+        }
+        throw HostedLayoutTimeout(description: "Hosted transcript did not reach the expected layout or request state. \(details())")
     }
 
     private static func scrollView(in view: NSView) -> NSScrollView? {
@@ -1246,18 +1316,30 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
             pending = nil
         }
 
-        var frames: [Int: CGRect] = [:]
+        var observedFrames: [Int: ObservedFrame] = [:]
+        var frames: [Int: CGRect] {
+            observedFrames.compactMapValues { observation in
+                observation.count == count && observation.revision == revision ? observation.frame : nil
+            }
+        }
+
         var visibleFrameCount: Int {
             frames.values.count(where: { $0.intersects(CGRect(origin: .zero, size: AgentTranscriptBottomRevealTests.viewport)) })
         }
     }
 
+    private struct ObservedFrame: Equatable {
+        let count: Int
+        let revision: Int
+        let frame: CGRect
+    }
+
     private enum FramesKey: PreferenceKey {
-        static var defaultValue: [Int: CGRect] {
+        static var defaultValue: [Int: ObservedFrame] {
             [:]
         }
 
-        static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        static func reduce(value: inout [Int: ObservedFrame], nextValue: () -> [Int: ObservedFrame]) {
             value.merge(nextValue(), uniquingKeysWith: { _, last in last })
         }
     }
@@ -1266,22 +1348,27 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
         @ObservedObject var feed: Feed
 
         var body: some View {
+            let count = feed.count
+            let revision = feed.revision
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         LazyVStack(alignment: .leading, spacing: 12) {
                             Color.clear.frame(height: 1).id("top")
-                            ForEach(0 ..< feed.count, id: \.self) { index in
+                            ForEach(0 ..< count, id: \.self) { index in
+                                let tailHeight = index >= count - 3 ? revision * 31 : 0
                                 Text(feed.label(at: index))
-                                    .frame(height: CGFloat(32 + ((index * 37 + (index >= feed.count - 3 ? feed.revision * 31 : 0)) % 170)))
+                                    .frame(height: CGFloat(32 + ((index * 37 + tailHeight) % 170)))
                                     .background {
                                         GeometryReader { geometry in
-                                            Color.clear.preference(key: FramesKey.self, value: [index: geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))])
+                                            let frame = geometry.frame(in: .named(TranscriptBottomRevealFrameKey.coordinateSpace))
+                                            let observation = ObservedFrame(count: count, revision: revision, frame: frame)
+                                            Color.clear.preference(key: FramesKey.self, value: [index: observation])
                                         }
                                     }
                                     .modifier(TranscriptBottomRevealWitness(
-                                        requestID: index == feed.count - 1 ? feed.requestID : nil,
-                                        presentationRevision: index == feed.count - 1 ? feed.revision : 0
+                                        requestID: index == count - 1 ? feed.requestID : nil,
+                                        presentationRevision: index == count - 1 ? revision : 0
                                     ))
                                     .id(feed.mountedID(at: index))
                             }
@@ -1297,7 +1384,7 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 .id(feed.mount)
                 .coordinateSpace(name: TranscriptBottomRevealFrameKey.coordinateSpace)
                 .onChange(of: feed.mount) { _, _ in feed.cancelReveal() }
-                .onPreferenceChange(FramesKey.self) { feed.frames = $0 }
+                .onPreferenceChange(FramesKey.self) { feed.observedFrames = $0 }
                 .onPreferenceChange(TranscriptBottomRevealFrameKey.self) { frame in
                     guard let frame, frame.requestID == feed.requestID, frame.isVisible(in: AgentTranscriptBottomRevealTests.viewport) else { return }
                     let complete = { apply(.row(frame, viewport: AgentTranscriptBottomRevealTests.viewport), proxy: proxy) }
@@ -1358,5 +1445,178 @@ final class AgentTranscriptBottomRevealTests: XCTestCase {
                 finish()
             }
         }
+    }
+}
+
+@MainActor
+final class AgentTranscriptRenderEntriesTests: XCTestCase {
+    func testLongAssistantMessagePromotesToChunkLeavesAndReusesPrefixIncrementally() {
+        let turn1ID = UUID()
+        let turn2ID = UUID()
+        let user1 = AgentChatItem.user("First turn", sequenceIndex: 1)
+        let editResult = AgentChatItem.toolResult(
+            name: "apply_edits",
+            resultJSON: "{\"status\":\"ok\"}",
+            isError: false,
+            sequenceIndex: 2
+        )
+        let block1 = AgentTranscriptRenderBlock(
+            id: "turn-\(turn1ID.uuidString)",
+            kind: .standaloneTool,
+            turnID: turn1ID,
+            retentionTier: .full,
+            rows: [user1, editResult],
+            isArchived: false
+        )
+
+        let paragraph = String(repeating: "Streaming assistant response paragraph line.\n", count: 8) + "\n"
+        let assistantID = UUID()
+        let initialText = String(repeating: paragraph, count: 40)
+        let assistant1 = AgentChatItem(
+            id: assistantID,
+            kind: .assistant,
+            text: initialText,
+            sequenceIndex: 3,
+            isStreaming: true
+        )
+        let block2Initial = AgentTranscriptRenderBlock(
+            id: "turn-\(turn2ID.uuidString)",
+            kind: .conclusion,
+            turnID: turn2ID,
+            retentionTier: .full,
+            rows: [assistant1],
+            isArchived: false
+        )
+
+        let first = AgentTranscriptRenderEntries(blocks: [block1, block2Initial])
+        let firstChunks = first.entries.compactMap(\.assistantChunk)
+        XCTAssertGreaterThan(firstChunks.count, 1)
+        XCTAssertTrue(firstChunks.first?.isFirstChunk == true)
+        XCTAssertTrue(firstChunks.last?.isLastChunk == true)
+        XCTAssertEqual(firstChunks.map(\.slice.text).joined(), initialText)
+        XCTAssertEqual(first.defaultRenderMetadata.mostRecentEditItemID, editResult.id)
+
+        let extendedText = initialText + String(repeating: paragraph, count: 12)
+        let assistant2 = AgentChatItem(
+            id: assistantID,
+            kind: .assistant,
+            text: extendedText,
+            sequenceIndex: 3,
+            isStreaming: true
+        )
+        let block2Extended = AgentTranscriptRenderBlock(
+            id: "turn-\(turn2ID.uuidString)",
+            kind: .conclusion,
+            turnID: turn2ID,
+            retentionTier: .full,
+            rows: [assistant2],
+            isArchived: false
+        )
+
+        let incremental = AgentTranscriptRenderEntries(
+            blocks: [block1, block2Extended],
+            reusing: first
+        )
+        let full = AgentTranscriptRenderEntries(blocks: [block1, block2Extended])
+
+        XCTAssertEqual(incremental.entries.map(\.id), full.entries.map(\.id))
+        XCTAssertEqual(incremental.defaultRenderMetadata, full.defaultRenderMetadata)
+        XCTAssertEqual(incremental.defaultRenderMetadata.mostRecentEditItemID, editResult.id)
+
+        let frozenCount = firstChunks.count - 1
+        let incrementalChunks = incremental.entries.compactMap(\.assistantChunk)
+        XCTAssertEqual(
+            Array(incrementalChunks.prefix(frozenCount).map(\.slice.startUTF8)),
+            Array(firstChunks.prefix(frozenCount).map(\.slice.startUTF8))
+        )
+        XCTAssertEqual(incrementalChunks.map(\.slice.text).joined(), extendedText)
+
+        // Mutating an earlier block's row text while preserving block ID & row count must not reuse stale prefix entries.
+        var editedUser = user1
+        editedUser.text = "Edited first turn"
+        let block1Edited = AgentTranscriptRenderBlock(
+            id: block1.id,
+            kind: block1.kind,
+            turnID: block1.turnID,
+            retentionTier: block1.retentionTier,
+            rows: [editedUser, editResult],
+            isArchived: false
+        )
+        let afterEarlierEdit = AgentTranscriptRenderEntries(
+            blocks: [block1Edited, block2Extended],
+            reusing: incremental
+        )
+        XCTAssertEqual(afterEarlierEdit.entries.first?.item?.text, "Edited first turn")
+
+        func collapsedRange(hiddenTurnCount: Int) -> AgentTranscriptRenderBlock {
+            AgentTranscriptRenderBlock(
+                id: "collapsed-range",
+                kind: .collapsedHistoryRange,
+                turnID: block1.turnID,
+                retentionTier: .full,
+                rows: [],
+                isArchived: false,
+                collapsedHistoryRange: .init(hiddenTurnCount: hiddenTurnCount),
+                defaultPresentation: .collapsed
+            )
+        }
+
+        let previousWindow = AgentTranscriptRenderEntries(blocks: [collapsedRange(hiddenTurnCount: 5), block2Extended])
+        let updatedWindow = AgentTranscriptRenderEntries(
+            blocks: [collapsedRange(hiddenTurnCount: 6), block2Extended],
+            reusing: previousWindow
+        )
+        XCTAssertEqual(updatedWindow.entries.first?.block.collapsedHistoryRange?.hiddenTurnCount, 6)
+    }
+
+    func testStreamRuntimeUsesBackgroundFlushDelayForUnpresentedSessionAndFlushesImmediatelyOnDemand() async throws {
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in LifecycleNoopCodexController(recorder: LifecycleRecorder()) }
+        )
+        let tabID = UUID()
+        viewModel.test_setCurrentTabIDOverride(UUID())
+        let session = viewModel.session(for: tabID)
+        session.selectedAgent = .claudeCode
+        session.runState = .running
+
+        let stream = viewModel.streamRuntime
+        let backgroundDelayStarted = expectation(description: "Background assistant flush delay started")
+        let backgroundDelayGate = AsyncStream<Void>.makeStream()
+        var presentedDelayCalls = 0
+        var backgroundDelayCalls = 0
+        stream.assistantFlushDelay = {
+            presentedDelayCalls += 1
+        }
+        stream.backgroundAssistantFlushDelay = {
+            backgroundDelayCalls += 1
+            backgroundDelayStarted.fulfill()
+            var iterator = backgroundDelayGate.stream.makeAsyncIterator()
+            _ = await iterator.next()
+            try Task.checkCancellation()
+        }
+
+        stream.enqueueAssistantDelta("background chunk ", session: session)
+        let backgroundTask = try XCTUnwrap(session.assistantDeltaFlushTask)
+        await fulfillment(of: [backgroundDelayStarted], timeout: 3)
+        XCTAssertEqual(backgroundDelayCalls, 1)
+        XCTAssertEqual(presentedDelayCalls, 0)
+        XCTAssertEqual(session.pendingAssistantDelta, "background chunk ")
+
+        // Switching presentation to this session flushes pending delta immediately.
+        viewModel.test_setCurrentTabIDOverride(tabID)
+        XCTAssertTrue(viewModel.canBuildOrPublishActiveTranscriptBindings(for: session))
+        viewModel.applySessionToBindings(session)
+        XCTAssertTrue(session.pendingAssistantDelta.isEmpty)
+        XCTAssertEqual(session.items.last?.text, "background chunk ")
+        XCTAssertTrue(backgroundTask.isCancelled)
+        backgroundDelayGate.continuation.finish()
+        await backgroundTask.value
+
+        stream.enqueueAssistantDelta("foreground chunk", session: session)
+        let presentedTask = try XCTUnwrap(session.assistantDeltaFlushTask)
+        await presentedTask.value
+        XCTAssertEqual(presentedDelayCalls, 1)
+        XCTAssertEqual(session.items.last?.text, "background chunk foreground chunk")
     }
 }

@@ -470,7 +470,7 @@ final class CodexResumeWedgeCommitTests: XCTestCase {
         // Host composition installs terminal ownership before dispatch; native execution
         // must not depend on an attached presentation to bootstrap, compact or send.
         _ = fixture.viewModel.runService
-        fixture.coordinator.attachPresentation(nil)
+        fixture.viewModel.detachRunPresentation()
         let failedStart = Task { await fixture.coordinator.ensureCodexNativeSession(session: fixture.session) }
         addTeardownBlock {
             failedStart.cancel()
@@ -5733,5 +5733,32 @@ extension CodexResumeWedgeCommitTests {
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originControllerInstanceID, ObjectIdentifier(controller1))
         XCTAssertEqual(fixture.session.codexFallbackQueue.first?.originRunID, controller1.runID)
         await fixture.coordinator.shutdownCodexSession(fixture.session)
+    }
+
+    func testCodexPresentationSinkDetachmentAndSelectionNormalizationWithoutPresentationOwner() {
+        let fixture = makeFixture([])
+        addTeardownBlock { @MainActor in
+            await fixture.coordinator.shutdownCodexSession(fixture.session)
+        }
+        fixture.viewModel.synchronizeRunPresentationAttachments(previous: [:])
+        XCTAssertEqual(fixture.viewModel.currentTabID, fixture.session.tabID)
+        XCTAssertTrue(fixture.coordinator.canMaterializeRunningBashOutput(for: fixture.session))
+
+        fixture.session.selectedAgent = AgentProviderKind.codexExec
+        fixture.session.selectedModelRaw = "gpt-5.4"
+        fixture.session.selectedReasoningEffortRaw = CodexReasoningEffort.high.rawValue
+        fixture.coordinator.normalizeCodexSelectionForSession(fixture.session, preservingExplicitEffort: true)
+        XCTAssertEqual(fixture.viewModel.selectedModelRaw, fixture.session.selectedModelRaw)
+        XCTAssertEqual(fixture.viewModel.selectedReasoningEffortRaw, fixture.session.selectedReasoningEffortRaw)
+
+        fixture.viewModel.detachRunPresentation()
+        XCTAssertTrue(fixture.coordinator.canMaterializeRunningBashOutput(for: fixture.session))
+
+        let previousVMModel = fixture.viewModel.selectedModelRaw
+        fixture.session.selectedModelRaw = "gpt-5.3-codex"
+        fixture.session.selectedReasoningEffortRaw = CodexReasoningEffort.low.rawValue
+        fixture.coordinator.normalizeCodexSelectionForSession(fixture.session, preservingExplicitEffort: true)
+        XCTAssertEqual(fixture.session.selectedModelRaw, "gpt-5.3-codex")
+        XCTAssertEqual(fixture.viewModel.selectedModelRaw, previousVMModel, "Detached presentation must not receive Codex binding pushes")
     }
 }

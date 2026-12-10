@@ -432,10 +432,11 @@ struct AgentMonitorPendingUpdates: Equatable {
 enum AgentMonitorPeriodicWakeCopy {
     static let label = "Keep-alive interval"
     static let intervalLabel = "Periodic wake interval"
-    static let tooltip = """
-    While overseeing another session, wake after this much idle time, even without updates. \
-    Each wake uses a model turn and only follows prior user instructions.
-    """
+    static let title = "Keep-alive"
+    static let oversightOnly = "On while overseeing"
+    static let enableStandalone = "Allow without oversight"
+    static let spend = "Each idle wake uses a model turn and may incur provider charges."
+    static let unavailable = "Keep-alive is unavailable for this chat."
 
     static func optionLabel(seconds: Int) -> String {
         seconds >= 3600 ? "\(seconds / 3600)h" : "\(seconds / 60) min"

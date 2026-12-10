@@ -861,11 +861,12 @@ extension AgentModeChatDetailView {
             }
 
             VStack(spacing: 10) {
-                AgentPaginatedWorkflowsView(
+                AgentEmptyStateWorkflowsObserverView(
+                    statusPillsUI: statusPillsUI,
+                    currentTabID: currentTabID,
                     workflows: allEmptyStateWorkflows,
-                    selectedWorkflowID: selectedWorkflow?.id,
-                    onSelect: { workflow in
-                        if selectedWorkflow?.id == workflow.definition.id {
+                    onSelect: { workflow, isAlreadySelected in
+                        if isAlreadySelected {
                             agentModeVM.selectWorkflow(nil)
                         } else {
                             agentModeVM.selectWorkflow(workflow.definition)
@@ -899,5 +900,32 @@ extension AgentModeChatDetailView {
             return description
         }
         return "Use this workflow to structure your next message."
+    }
+}
+
+@MainActor
+private struct AgentEmptyStateWorkflowsObserverView: View {
+    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let currentTabID: UUID?
+    let workflows: [AgentEmptyStateWorkflowItem]
+    let onSelect: (AgentEmptyStateWorkflowItem, Bool) -> Void
+    let editAction: () -> Void
+
+    private var selectedWorkflowID: String? {
+        let snapshot = statusPillsUI.snapshot
+        guard snapshot.currentTabID == currentTabID else { return nil }
+        return snapshot.selectedWorkflow?.id
+    }
+
+    var body: some View {
+        let selectedID = selectedWorkflowID
+        AgentPaginatedWorkflowsView(
+            workflows: workflows,
+            selectedWorkflowID: selectedID,
+            onSelect: { workflow in
+                onSelect(workflow, selectedID == workflow.definition.id)
+            },
+            editAction: editAction
+        )
     }
 }

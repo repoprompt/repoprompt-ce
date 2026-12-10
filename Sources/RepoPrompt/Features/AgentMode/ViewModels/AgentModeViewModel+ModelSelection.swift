@@ -334,10 +334,11 @@ extension AgentModeViewModel {
     }
 
     func applyCodexSelectionToBindings(modelRaw: String, reasoningEffortRaw: String?) {
+        let wasRestoring = isRestoringState
         isRestoringState = true
         selectedModelRaw = modelRaw
         selectedReasoningEffortRaw = reasoningEffortRaw
-        isRestoringState = false
+        isRestoringState = wasRestoring
         syncComposerUIState()
     }
 
@@ -516,7 +517,21 @@ extension AgentModeViewModel {
                     return !hasPreparedForWindowClose && sessionIndexStore.isOwnerCurrent(workspaceOwner)
                         && activation.owns(scope: host.scope, route: host.route)
                 },
-                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false }
+                admitsNewWork: { [weak self] in self?.hasPreparedForWindowClose == false },
+                isActivelyPresenting: { [weak self] session in self?.currentTabID == session.tabID },
+                canPublishActiveTranscriptBindings: { [weak self] session in
+                    self?.canBuildOrPublishActiveTranscriptBindings(for: session) == true
+                },
+                codexSelection: { [weak self] session in
+                    guard let self, sessions[session.tabID] === session, currentTabID == session.tabID else { return }
+                    applyCodexSelectionToBindings(
+                        modelRaw: session.selectedModelRaw,
+                        reasoningEffortRaw: session.selectedReasoningEffortRaw
+                    )
+                },
+                sessionDisplayName: { [weak self] session in
+                    self?.codexThreadDisplayName(for: session.tabID)
+                }
             )
             let identity = ObjectIdentifier(session)
             if let activation = host.workspaceActivation, let sessionID = session.activeAgentSessionID {

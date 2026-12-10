@@ -589,8 +589,9 @@ extension WindowRoutingService {
                             }
                         }
 
-                        // Wait for initial workspace setup before switching
-                        await newWindow.workspaceManager.awaitInitialized()
+                        // Wait for the target's catalog projection before switching.
+                        await newWindow.awaitWorkspaceRoutingReadiness()
+                        try Task.checkCancellation()
 
                         // Switch the new window to the target workspace
                         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
@@ -640,7 +641,8 @@ extension WindowRoutingService {
                     // Resolve the target workspace model using hidden-aware UUID-or-name logic.
                     let targetModel = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
 
-                    // Perform the switch on the target window
+                    await targetWindow.awaitWorkspaceRoutingReadiness(for: targetModel.id)
+                    try Task.checkCancellation()
                     let switchResult = await targetWindow.workspaceManager.requestWorkspaceSwitch(to: targetModel, saveState: true)
                     if !switchResult.didSwitch {
                         throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")

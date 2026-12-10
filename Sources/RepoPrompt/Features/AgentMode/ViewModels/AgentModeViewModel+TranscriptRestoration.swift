@@ -21,6 +21,20 @@ import SwiftUI
 
 @MainActor
 extension AgentModeViewModel {
+    func restoreReadinessAfterRefusedTransition(
+        _ readiness: AgentSessionRestorationReadiness, for session: TabSession,
+        expectedTransition: AgentPersistentBindingTransitionToken
+    ) {
+        session.restoreReadinessAfterRefusedTransition(readiness, expectedTransition: expectedTransition)
+        // A refused route restores readiness, not the old endpoint's retired timer.
+        if sessions[session.tabID] === session,
+           session.oversight.periodicIdleWakeEnabled, session.permitsBoundOperationAndSave,
+           let endpoint = linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: session.tabID)
+        {
+            linkExecutionRuntime.agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
+    }
+
     @MainActor
     final class WorkspaceAdoptionState {
         /// Readiness stays withheld through teardown/discard after the queued owner is cleared.
@@ -1300,7 +1314,7 @@ extension AgentModeViewModel {
                workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
                == transitionToken.binding?.sessionID
             {
-                session.restoreReadinessAfterRefusedTransition(previousReadiness, expectedTransition: transitionToken)
+                restoreReadinessAfterRefusedTransition(previousReadiness, for: session, expectedTransition: transitionToken)
             }
         }
         let hydrationRequest = AgentSessionHydrationRequest(

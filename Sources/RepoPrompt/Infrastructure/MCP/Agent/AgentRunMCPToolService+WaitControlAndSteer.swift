@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptAgentRuntime
 import RepoPromptAIContracts
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
@@ -30,6 +31,19 @@ extension AgentRunMCPToolService {
         if forcePoll, let resident = try agentModeVM.mcpResidentTarget(sessionID: sessionID, requiringLoadedState: true) {
             let (snapshot, overseer) = try await residentPoll(
                 resident, targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
+            )
+            var object = snapshot.asObject()
+            object["overseer"] = overseer
+            return .object(object)
+        }
+        if forcePoll,
+           let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+               sessionID: sessionID, agentModeVM: agentModeVM
+           ),
+           AgentModeViewModel.isMCPResidentAppOwned(writer.session)
+        {
+            let (snapshot, overseer) = try await detachedResidentPoll(
+                writer: writer, host: host, targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
             )
             var object = snapshot.asObject()
             object["overseer"] = overseer
@@ -232,6 +246,14 @@ extension AgentRunMCPToolService {
                 )
                 snapshots.append(snapshot)
                 overseers[sessionID] = overseer
+            } else if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+                sessionID: sessionID, agentModeVM: agentModeVM
+            ), AgentModeViewModel.isMCPResidentAppOwned(writer.session) {
+                let (snapshot, overseer) = try await detachedResidentPoll(
+                    writer: writer, host: host, targetWindow: targetWindow, agentModeVM: agentModeVM, metadata: metadata
+                )
+                snapshots.append(snapshot)
+                overseers[sessionID] = overseer
             } else {
                 try await requireWorkspaceAdoptionNotFailedIfUnregistered(
                     sessionID: sessionID,
@@ -270,32 +292,68 @@ extension AgentRunMCPToolService {
             throw AgentSessionTargetOperationGuard.denialError(reference: reference)
         }
 
-        guard let session = resolvedSession, let workspaceID = targetWindow.workspaceManager.activeWorkspaceID,
-              let target = AgentRunCapturedCancellation(
-                  sessionID: sessionID, session: session,
-                  runtime: agentModeVM.mcpRuntime, executor: agentModeVM.linkExecutionRuntime,
-                  requireOrigin: {
-                      do {
-                          guard try requireTargetWindow() === targetWindow,
-                                !targetWindow.isClosing, !WindowStatesManager.shared.isTerminating,
-                                targetWindow.workspaceManager.activeWorkspaceID == workspaceID,
-                                try agentModeVM.authoritativeLiveSession(for: sessionID) === session
-                          else {
-                              throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
-                          }
-                      } catch {
-                          throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
-                      }
-                      try AgentSessionTargetOperationGuard.require(
-                          operation: .runCancel, caller: caller,
-                          provenance: session.hasLoadedPersistedState
-                              ? .known(targetSessionID: sessionID, parentSessionID: session.parentSessionID)
-                              : .unknown(targetSessionID: sessionID),
-                          reference: sessionID.uuidString
-                      )
-                  }
-              )
-        else { throw AgentSessionTargetOperationGuard.denialError(reference: reference) }
+        let target: AgentRunCapturedCancellation
+        if let session = resolvedSession, let workspaceID = targetWindow.workspaceManager.activeWorkspaceID {
+            let localWriter: AgentSessionRuntimeStore.Writer? =
+                if case let .local(writer) = AgentMCPCanonicalSessionResolver.resolveLiveTarget(
+                    sessionID: sessionID, agentModeVM: agentModeVM
+                ), writer.session === session { writer } else { nil }
+            guard let captured = AgentRunCapturedCancellation(
+                sessionID: sessionID, session: session,
+                runtime: agentModeVM.mcpRuntime, executor: agentModeVM.linkExecutionRuntime,
+                requireOrigin: {
+                    let stillLocal: Bool = {
+                        guard (try? requireTargetWindow()) === targetWindow,
+                              !targetWindow.isClosing, !WindowStatesManager.shared.isTerminating,
+                              targetWindow.workspaceManager.activeWorkspaceID == workspaceID,
+                              (try? agentModeVM.authoritativeLiveSession(for: sessionID)) === session
+                        else { return false }
+                        return true
+                    }()
+                    let retainedDetached = localWriter.map {
+                        !WindowStatesManager.shared.isTerminating
+                            && AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost($0)
+                            && $0.session === session
+                    } ?? false
+                    guard stillLocal || retainedDetached else {
+                        throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+                    }
+                    try AgentSessionTargetOperationGuard.require(
+                        operation: .runCancel, caller: caller,
+                        provenance: session.hasLoadedPersistedState
+                            ? .known(targetSessionID: sessionID, parentSessionID: session.parentSessionID)
+                            : .unknown(targetSessionID: sessionID),
+                        reference: sessionID.uuidString
+                    )
+                }
+            ) else { throw AgentSessionTargetOperationGuard.denialError(reference: reference) }
+            target = captured
+        } else if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+            sessionID: sessionID, agentModeVM: agentModeVM
+        ), let executor = writer.scope.linkExecution,
+        let captured = AgentRunCapturedCancellation(
+            sessionID: sessionID, session: writer.session,
+            runtime: writer.scope.mcp, executor: executor,
+            requireOrigin: {
+                guard !WindowStatesManager.shared.isTerminating,
+                      AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
+                      writer.scope.executableHost === host
+                else {
+                    throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
+                }
+                try AgentSessionTargetOperationGuard.require(
+                    operation: .runCancel, caller: caller,
+                    provenance: writer.session.hasLoadedPersistedState
+                        ? .known(targetSessionID: sessionID, parentSessionID: writer.session.parentSessionID)
+                        : .unknown(targetSessionID: sessionID),
+                    reference: sessionID.uuidString
+                )
+            }
+        ) {
+            target = captured
+        } else {
+            throw AgentSessionTargetOperationGuard.denialError(reference: reference)
+        }
         return try await executeResolvedCancellation(target, metadata: metadata, snapshot: {
             await currentSnapshot(sessionID: sessionID, registration: target.control.registration, agentModeVM: agentModeVM)
         }, revalidateOrigin: {
@@ -350,6 +408,18 @@ extension AgentRunMCPToolService {
         )
         let text = try resolveMessage(args["message"], name: "message")
         let workflow = try resolveWorkflow(args: args)
+        if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+            sessionID: sessionID, agentModeVM: agentModeVM
+        ) {
+            return try await executeDetachedSteer(
+                args: args,
+                writer: writer,
+                host: host,
+                text: text,
+                workflow: workflow,
+                metadata: metadata
+            )
+        }
         if let resident = try agentModeVM.mcpResidentTarget(sessionID: sessionID) {
             let shouldWait = parseBool(args["wait"]) ?? (args["timeout_seconds"] != nil)
             guard !shouldWait else { throw MCPError.invalidParams(AgentModeViewModel.mcpResidentWaitError) }
@@ -677,6 +747,17 @@ extension AgentRunMCPToolService {
         let interactionID = try requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try resolveWorkflow(args: args)
         let payload = try Self.parseResponsePayload(args: args)
+        if let (writer, host) = AgentMCPCanonicalSessionResolver.detachedCanonicalWriter(
+            sessionID: sessionID, agentModeVM: agentModeVM
+        ) {
+            return try await executeDetachedRespond(
+                writer: writer,
+                host: host,
+                interactionID: interactionID,
+                payload: payload,
+                workflow: workflow
+            )
+        }
         let dispatch = try await agentModeVM.mcpResolvePendingInteraction(
             sessionID: sessionID,
             interactionID: interactionID,
@@ -695,7 +776,14 @@ extension AgentRunMCPToolService {
     /// context or invent progress; return a non-terminal retry result without enrolling a
     /// waiter against an arbitrary registration.
     func unavailableControlReadSnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot? {
-        guard case .unavailable = agentModeVM.mcpRuntime.controlRead(sessionID: sessionID) else { return nil }
+        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
+        return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime)
+    }
+
+    func unavailableControlReadSnapshot(
+        sessionID: UUID, runtime: AgentSessionMCPRuntime, registration: AgentRunSessionStore.Registration? = nil
+    ) -> AgentRunMCPSnapshot? {
+        guard case .unavailable = runtime.controlRead(sessionID: sessionID, registration: registration) else { return nil }
         return AgentRunMCPSnapshot(
             sessionID: sessionID, tabID: nil, sessionName: nil, agentRaw: nil,
             agentDisplayName: nil, modelRaw: nil, reasoningEffortRaw: nil,
@@ -714,7 +802,10 @@ extension AgentRunMCPToolService {
 
     func windowReadAccess(_ agentModeVM: AgentModeViewModel) -> RunReadAccess {
         RunReadAccess(
-            waitCursor: { agentModeVM.mcpRuntime.waitCursor(sessionID: $0) },
+            waitCursor: {
+                AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: $0, agentModeVM: agentModeVM)
+                    .waitCursor(sessionID: $0)
+            },
             snapshot: { await currentSnapshot(sessionID: $0, agentModeVM: agentModeVM) },
             unavailable: { unavailableControlReadSnapshot(sessionID: $0, agentModeVM: agentModeVM) }
         )

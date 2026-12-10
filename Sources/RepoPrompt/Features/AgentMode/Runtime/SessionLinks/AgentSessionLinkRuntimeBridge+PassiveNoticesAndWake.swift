@@ -450,24 +450,19 @@ extension AgentSessionLinkRuntimeBridge {
         )
     }
 
-    /// The setting is local policy; the timer separately checks effective outbound membership.
+    /// The writer owns both the current preference and whether this action opts into standalone wakes.
     @discardableResult
     func setPeriodicIdleWake(
-        enabled: Bool,
-        seconds: Int,
-        observerEndpoint: DomainAgentSessionLinkEndpointIdentity
+        _ change: AgentSessionLinkExecutionRuntime.PeriodicIdleWakeChange,
+        observerEndpoint endpoint: DomainAgentSessionLinkEndpointIdentity
     ) -> Bool {
-        guard isPeriodicWakeObserverLive(for: observerEndpoint), let host else {
+        guard isPeriodicWakeObserverLive(for: endpoint), let host else {
             let reason: AgentSessionLinkAutoWakeDiagnostics.WakePolicyFailureReason = isFrozenForTermination
                 ? .bridgeFrozen : (host == nil ? .bridgeHostMissing : .bridgeCandidateMissingPreHop)
             AgentSessionLinkAutoWakeDiagnostics.wakePolicyRefused(operation: .periodicIdle, reason: reason)
             return false
         }
-        return host.agentSessionLinkSetPeriodicIdleWake(
-            enabled: enabled,
-            seconds: seconds,
-            for: observerEndpoint
-        )
+        return host.agentSessionLinkSetPeriodicIdleWake(change, for: endpoint)
     }
 
     func isPeriodicWakeObserverLive(for endpoint: DomainAgentSessionLinkEndpointIdentity) -> Bool {

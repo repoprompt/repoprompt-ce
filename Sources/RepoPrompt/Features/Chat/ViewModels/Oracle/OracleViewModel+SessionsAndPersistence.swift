@@ -1095,27 +1095,22 @@ extension OracleViewModel {
             clearMessagesGradually()
         }
 
-        // Sort messages by sequence index
+        // Stable sorting preserves saved order when legacy messages share a sequence index.
         let sortedMessages = session.messages.sorted { $0.sequenceIndex < $1.sequenceIndex }
-
-        // Parse messages in parallel
-        var newMessages = [AIChatMessage]()
-        await withTaskGroup(of: AIChatMessage?.self) { group in
-            for storedMsg in sortedMessages {
+        var parsedMessages = [AIChatMessage?](repeating: nil, count: sortedMessages.count)
+        await withTaskGroup(of: (Int, AIChatMessage).self) { group in
+            for (index, storedMessage) in sortedMessages.enumerated() {
                 group.addTask {
-                    Self.parseSingleRawMessage(storedMsg)
+                    (index, Self.parseSingleRawMessage(storedMessage))
                 }
             }
-            for await parsedResult in group {
-                if let parsedMessage = parsedResult {
-                    newMessages.append(parsedMessage)
-                }
+            for await (index, message) in group {
+                parsedMessages[index] = message
             }
         }
 
         guard contextBuilderScope?.isLive != false else { return }
-        let newSortedMessages = newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        installSessionMessages(newSortedMessages, for: session.id, shouldAffectDisplayed: shouldAffectDisplayed)
+        installSessionMessages(parsedMessages.compactMap(\.self), for: session.id, shouldAffectDisplayed: shouldAffectDisplayed)
         // Batch finished – re-enable token updates and do a single refresh
         if shouldAffectDisplayed {
             isBatchLoadingMessages = false

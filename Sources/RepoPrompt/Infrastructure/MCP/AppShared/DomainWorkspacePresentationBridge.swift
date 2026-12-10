@@ -354,6 +354,8 @@ final class DomainWorkspacePresentationBridge {
     private let client: DomainWorkspaceAuthorityClient
     private let publishAcceptedMetadata: ([DomainWorkspaceSnapshot]) -> Void
     private var subscriptionTask: Task<Void, Never>?
+    private var initialProjectionIsPending = false
+    private var initialProjectionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     /// Subscription incarnation created by `start()` and invalidated by `stop()`. An authority read
     /// that returns after stop must neither apply a stale snapshot nor credit a newer run.
     private var subscriptionRunID: UUID?
@@ -400,6 +402,7 @@ final class DomainWorkspacePresentationBridge {
             }
         #endif
         subscriptionTask = nil
+        finishInitialProjection()
         acceptedReconciliationGeneration = nil
         projectedDigests.removeAll(keepingCapacity: false)
         projectedModels.removeAll(keepingCapacity: false)
@@ -604,15 +607,56 @@ final class DomainWorkspacePresentationBridge {
         #endif
     }
 
+    /// Programmatic saved-workspace routes need local catalog membership. A point read of
+    /// Default can finish window initialization while this first projection is still pending.
+    func awaitInitialProjection() async {
+        guard initialProjectionIsPending, !Task.isCancelled else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard initialProjectionIsPending, !Task.isCancelled else {
+                    continuation.resume()
+                    return
+                }
+                initialProjectionWaiters[waiterID] = continuation
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                self?.initialProjectionWaiters.removeValue(forKey: waiterID)?.resume()
+            }
+        }
+    }
+
+    private func finishInitialProjection() {
+        initialProjectionIsPending = false
+        let finishedWaiters = initialProjectionWaiters
+        initialProjectionWaiters.removeAll()
+        for waiter in finishedWaiters.values {
+            waiter.resume()
+        }
+    }
+
+    #if DEBUG
+        var initialProjectionWaiterCountForTesting: Int {
+            initialProjectionWaiters.count
+        }
+    #endif
+
     func start() {
         guard subscriptionTask == nil, let manager = workspaceManager, !manager.isPreparingForWindowClose else { return }
         let initialAttempt = manager.beginDomainCatalogAttempt()
         let runID = UUID()
         subscriptionRunID = runID
+        initialProjectionIsPending = true
         subscriptionTask = Task { [weak self, client] in
             let subscription = await client.store.subscribe()
-            if let self, isCurrentRun(runID) {
-                await projectInitial(subscription.snapshot, attempt: initialAttempt, runID: runID)
+            if let self {
+                if isCurrentRun(runID) {
+                    await projectInitial(subscription.snapshot, attempt: initialAttempt, runID: runID)
+                }
+                if subscriptionRunID == runID {
+                    finishInitialProjection()
+                }
             }
             for await event in subscription.events {
                 guard !Task.isCancelled, let self, isCurrentRun(runID) else { return }
@@ -636,14 +680,26 @@ final class DomainWorkspacePresentationBridge {
         let projectionSpan = StartupPhaseLog.begin(.bridgeInitialProjection, window: client.windowID)
         defer { projectionSpan.end() }
         var initial = snapshot
-        if initial.isBootstrapped, initial.workspaces.isEmpty,
-           let candidate = workspaceManager?.runtimeOwnedDefaultWorkspaceCandidate()
+        if initial.isBootstrapped, initial.workspaces.isEmpty, let manager = workspaceManager,
+           let candidate = manager.runtimeOwnedDefaultWorkspaceCandidate()
         {
-            let fileURL = workspaceManager?.workspaceFileURL(for: candidate)
-            if let fileURL {
+            if manager.systemWorkspaceCreationWaiters[candidate.id] != nil {
+                // Startup has already started publishing this exact provisional Default.
+                do {
+                    try await manager.waitForSystemWorkspaceCreation(workspaceID: candidate.id)
+                } catch {
+                    return
+                }
+            } else {
+                // A startup point read must wait for the Bridge's provisional Default to be published.
+                manager.systemWorkspaceCreationWaiters[candidate.id] = [:]
+                defer { manager.finishSystemWorkspaceCreation(workspaceID: candidate.id) }
+                let fileURL = manager.workspaceFileURL(for: candidate)
                 do {
                     let outcome: DomainCommandOutcome
                     #if DEBUG
+                        await manager.systemWorkspaceCreationWillPublishHandlerForTesting?(candidate.id)
+                        guard isCurrentRun(runID) else { return }
                         if let override = initialDefaultCreateOverride {
                             override.observeCandidate(candidate)
                             outcome = override.outcome
@@ -655,18 +711,18 @@ final class DomainWorkspacePresentationBridge {
                     #endif
                     guard isCurrentRun(runID) else { return }
                     if !outcome.isSuccessfulDomainMutation {
-                        workspaceManager?.reportDomainAuthorityIssue(outcome, operation: "create_default")
+                        manager.reportDomainAuthorityIssue(outcome, operation: "create_default")
                     }
                 } catch {
                     guard isCurrentRun(runID) else { return }
-                    workspaceManager?.reportDomainAuthorityFailure(
+                    manager.reportDomainAuthorityFailure(
                         error,
                         workspaceID: candidate.id,
                         operation: "create_default"
                     )
                 }
-                initial = await client.snapshot()
             }
+            initial = await client.snapshot()
         }
         guard isCurrentRun(runID) else { return }
         await projectResolvingStaleness(initial, attempt: attempt, runID: runID)

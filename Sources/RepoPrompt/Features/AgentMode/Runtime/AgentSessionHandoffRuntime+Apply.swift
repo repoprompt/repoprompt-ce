@@ -44,7 +44,8 @@ extension AgentSessionHandoffRuntime {
     /// the write boundary leaves the result staged because the write may have taken effect.
     func commitProviderSwitch(
         _ change: ProviderSwitchCommit, claim: AgentSessionComposerSubmitClaim, mutationID: UUID,
-        rollback: ProviderSwitchRollback, message: String, reportFailureInTranscript: Bool,
+        rollback: ProviderSwitchRollback, message: String,
+        presentFailure: @MainActor (String) -> Bool,
         beforeSave: (@MainActor (AgentTabSession) -> Void)?
     ) async -> ProviderSwitchCommitResult {
         guard let command = claim.command, switchWriterIsCurrent(claim, mutationID: mutationID) else { return .refused }
@@ -109,10 +110,12 @@ extension AgentSessionHandoffRuntime {
                     rollback.restore(session)
                     removeProviderSwitchNotice(noticeID: notice.id, from: session)
                 }
-                if reportFailureInTranscript {
+                if !presentFailure(failure.message) {
                     session.appendItem(.error(failure.message, sequenceIndex: session.nextSequenceIndex))
                 }
                 owner.presentation.bindingChanged(session)
+            } else {
+                _ = presentFailure(failure.message)
             }
             return .failed(failure.message)
         }

@@ -598,6 +598,14 @@ extension AgentModeViewModel {
             }
         }
 
+        let originalScope = runtimeSessionStore
+        let originalHost = runtimeHost
+        let originalMembership = originalScope.membership(of: session)
+        let originalBindingGeneration = session.bindingTransitionGeneration
+        @MainActor func preparedTurnIsCurrent() -> Bool {
+            originalMembership?.isCurrent == true
+                && session.bindingTransitionGeneration == originalBindingGeneration
+        }
         if session.runState.isActive, session.runState != .waitingForUser {
             streamRuntime.flushPendingAssistantDelta(session)
         }
@@ -661,6 +669,26 @@ extension AgentModeViewModel {
         updateBindingsFromSession(session)
         persistenceRuntime.scheduleSave(for: session)
 
+        @MainActor func recoverRejectedPreparedTurn(draftText: String, message: String) {
+            guard preparedTurnIsCurrent(),
+                  restoreRejectedManualSubmissionComposerState(
+                      repromptedText: repromptedText, tabID: tabID, session: session,
+                      draftText: draftText, attachments: attachmentsToSend, taggedFiles: taggedFilesToSend,
+                      selectedWorkflow: restorationSelectedWorkflow,
+                      selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
+                      message: message, scope: originalScope
+                  ),
+                  preparedTurnIsCurrent()
+            else { return }
+            if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
+                _ = session.removeItem(at: index)
+            }
+            guard preparedTurnIsCurrent() else { return }
+            originalScope.turnTiming.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
+            originalScope.presentation.requestUIRefresh(for: session, urgent: true)
+            if preparedTurnIsCurrent() { originalScope.persistence.scheduleSave(for: session) }
+        }
+
         if session.runState == .running,
            !session.isMCPInstructionDispatchInProgress
         {
@@ -681,10 +709,11 @@ extension AgentModeViewModel {
                             guard let self, let session else { return nil }
                             return validatedSteeringOriginRunID(
                                 steeringOriginIdentity,
-                                session: session
+                                session: session,
+                                in: originalScope
                             )
                         },
-                        publicationForSessionID: { [publication = mcpRuntime] childSessionID in
+                        publicationForSessionID: { [publication = originalScope.mcp] childSessionID in
                             publication.waitPublication(sessionID: childSessionID)
                         }
                     )
@@ -694,13 +723,14 @@ extension AgentModeViewModel {
                 wakeCurrentMCPWaitersForSteeringRequestFireAndForget(
                     for: session,
                     steeringMessage: steeringMessage,
-                    source: "manual-active-submit-controlled-session"
+                    source: "manual-active-submit-controlled-session",
+                    scope: originalScope
                 )
             }
         }
 
         if shouldSignalMCPInstructionDeliveredAfterOptimisticSubmit(for: session) {
-            mcpRuntime.signalMCPInstructionDeliveredFireAndForget(for: session)
+            originalScope.mcp.signalMCPInstructionDeliveredFireAndForget(for: session)
         }
 
         @MainActor func dispatchWaitingInstruction() {
@@ -733,7 +763,12 @@ extension AgentModeViewModel {
             let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
             let producerStopFence = stopFence ?? session.composerStartCancellation?.pendingStartFence(for: session)
                 ?? AgentRunStartStopFence(session: session)
-            let producerBindingGeneration = session.bindingTransitionGeneration
+            @MainActor func removeOptimisticCodexRow(reason: String) {
+                guard preparedTurnIsCurrent() else { return }
+                removeUnconfirmedOptimisticCodexUserItem(
+                    session: session, itemID: userItem.id, reason: reason, scope: originalScope
+                )
+            }
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
                 queueID: UUID(),
                 providerText: wrappedText,
@@ -768,12 +803,7 @@ extension AgentModeViewModel {
                     guard await session.codexSteerAckTracker.awaitDispatchAuthorization(
                         attemptID: codexAttemptID
                     ) else {
-                        self.removeUnconfirmedOptimisticCodexUserItem(
-                            session: session,
-                            tabID: tabID,
-                            itemID: userItem.id,
-                            reason: "dispatch authorization did not complete"
-                        )
+                        removeOptimisticCodexRow(reason: "dispatch authorization did not complete")
                         return
                     }
                 }
@@ -788,42 +818,57 @@ extension AgentModeViewModel {
                 // at dispatch: this task runs after the serial gate, an in-place rebind in between
                 // must not receive direction the grant never covered, and a run that settled in
                 // between must not be restarted from here. Either refusal withdraws the row below.
-                let dispatchIsCurrent = self.sessions[tabID] === session
-                    && producerStopFence.permitsStart(of: session)
+                let dispatchIsCurrent = preparedTurnIsCurrent() && producerStopFence.permitsStart(of: session)
                     && managedTurn.map { turn in
-                        self.agentSessionLifecycleIdentity(
-                            tabID: tabID, expectedSessionID: turn.endpoint.sessionID
-                        )?.monitorEndpoint(windowID: self.windowID) == turn.endpoint
+                        let currentEndpoint = originalHost.workspaceActivation != nil
+                            ? originalScope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID)
+                            : self.agentSessionLifecycleIdentity(
+                                tabID: tabID, expectedSessionID: turn.endpoint.sessionID
+                            )?.monitorEndpoint(windowID: self.windowID)
+                        return currentEndpoint == turn.endpoint
                             && session.runState.isActive
                             && session.runID == managedSteerRunID
                             && session.activeRunAttemptID == managedSteerAttemptID
                     } ?? true
                 let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if dispatchIsCurrent {
-                    await self.startAgentRun(
-                        tabID: tabID,
-                        initialMessage: wrappedText,
-                        attachments: attachmentsToSend,
-                        taggedFileAttachments: providerTaggedFiles,
-                        codexFallbackContext: fallbackContext,
-                        appliedWorkflow: activeWorkflow,
-                        autoEffortSelection: autoEffortSelection,
-                        directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
-                        providerSwitchPreparation: acceptedSwitchPreparation
-                    )
+                    if let activation = originalHost.workspaceActivation {
+                        if let command = try? originalScope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID) {
+                            await originalHost.startCanonicalRequest(
+                                command: command,
+                                message: wrappedText,
+                                attachments: attachmentsToSend,
+                                taggedFileAttachments: providerTaggedFiles,
+                                codexFallbackContext: fallbackContext,
+                                autoEffortSelection: autoEffortSelection,
+                                options: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                                outcome: nil,
+                                providerSwitchPreparation: acceptedSwitchPreparation
+                            )
+                        } else {
+                            .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
+                        }
+                    } else if self.runtimeHost === originalHost {
+                        await self.startAgentRun(
+                            tabID: tabID,
+                            initialMessage: wrappedText,
+                            attachments: attachmentsToSend,
+                            taggedFileAttachments: providerTaggedFiles,
+                            codexFallbackContext: fallbackContext,
+                            appliedWorkflow: activeWorkflow,
+                            autoEffortSelection: autoEffortSelection,
+                            directStartOptions: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence),
+                            providerSwitchPreparation: acceptedSwitchPreparation
+                        )
+                    } else {
+                        .preDispatchRejected(message: Self.staleComposerSubmitTargetMessage)
+                    }
                 } else {
                     .preDispatchRejected(
                         message: "Codex did not send because the tab session changed before provider dispatch."
                     )
                 }
-                if sendOutcome?.didSend != true {
-                    if codexAttemptID != nil {
-                        self.removeUnconfirmedOptimisticCodexUserItem(
-                            session: session,
-                            tabID: tabID,
-                            itemID: userItem.id,
-                            reason: "send outcome was not accepted or durably queued"
-                        )
-                    }
+                if sendOutcome?.didSend != true, codexAttemptID != nil {
+                    removeOptimisticCodexRow(reason: "send outcome was not accepted or durably queued")
                 }
                 let rejectedManualSubmissionMessage: String? = switch sendOutcome {
                 case let .preDispatchRejected(message)?:
@@ -839,30 +884,10 @@ extension AgentModeViewModel {
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.
-                    self.removeUnconfirmedOptimisticCodexUserItem(
-                        session: session,
-                        tabID: tabID,
-                        itemID: userItem.id,
-                        reason: "manual send was rejected before provider dispatch"
+                    recoverRejectedPreparedTurn(
+                        draftText: composerStart?.didRestoreDraft == true ? "" : fallbackContext.draftText,
+                        message: rejectedManualSubmissionMessage
                     )
-                    if let authoritativeSession = self.sessions[tabID],
-                       authoritativeSession === session,
-                       authoritativeSession.persistentSessionBindingIdentity == producerStopFence.binding,
-                       authoritativeSession.bindingTransitionGeneration == producerBindingGeneration
-                    {
-                        self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: authoritativeSession)
-                        self.restoreRejectedManualSubmissionComposerState(
-                            repromptedText: repromptedText,
-                            tabID: tabID,
-                            session: authoritativeSession,
-                            draftText: composerStart?.didRestoreDraft == true ? "" : fallbackContext.draftText,
-                            attachments: attachmentsToSend,
-                            taggedFiles: taggedFilesToSend,
-                            selectedWorkflow: restorationSelectedWorkflow,
-                            selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                            message: rejectedManualSubmissionMessage
-                        )
-                    }
                 } else {
                     // Any retained or durably accepted optimistic submission is
                     // the new timer baseline for later rollback.
@@ -903,25 +928,13 @@ extension AgentModeViewModel {
                     defer { test_claudeAttachmentRestartFinished?() }
                 #endif
                 @MainActor func restoreIfStopped() {
-                    guard sessions[tabID] === session,
-                          session.persistentSessionBindingIdentity == producerStopFence.binding
-                    else { return }
-                    if let index = session.items.firstIndex(where: { $0.id == userItem.id }) {
-                        _ = session.removeItem(at: index)
-                    }
-                    restoreRejectedManualSubmissionComposerState(
-                        repromptedText: repromptedText,
-                        tabID: tabID,
-                        session: session,
+                    recoverRejectedPreparedTurn(
                         draftText: restorationDraftText,
-                        attachments: attachmentsToSend,
-                        taggedFiles: taggedFilesToSend,
-                        selectedWorkflow: restorationSelectedWorkflow,
-                        selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                        message: "This scheduled run was cancelled by Stop."
+                        message: "This scheduled run was cancelled before dispatch."
                     )
                 }
-                guard sessions[tabID] === session, producerStopFence.permitsStart(of: session) else {
+                guard runtimeHost === originalHost, preparedTurnIsCurrent(), producerStopFence.permitsStart(of: session)
+                else {
                     restoreIfStopped()
                     return
                 }
@@ -930,7 +943,7 @@ extension AgentModeViewModel {
                     await test_afterClaudeAttachmentSelfCancel?()
                 #endif
                 // This submission itself issued one Stop; any additional Stop invalidates it.
-                guard sessions[tabID] === session,
+                guard runtimeHost === originalHost, preparedTurnIsCurrent(),
                       session.persistentSessionBindingIdentity == producerStopFence.binding,
                       session.stopState.cancellationCount == producerStopFence.cancellationCount + 1
                 else {
@@ -976,6 +989,37 @@ extension AgentModeViewModel {
             composerStart?.retainProducer()
             Task {
                 defer { composerStart?.releaseProducer() }
+                let draftText = composerStart?.didRestoreDraft == true ? "" : restorationDraftText
+                if let activation = originalHost.workspaceActivation {
+                    guard preparedTurnIsCurrent(),
+                          let command = try? originalScope.admit(session: session, expectedWorkspaceID: activation.key.owner.workspaceID)
+                    else {
+                        recoverRejectedPreparedTurn(draftText: draftText, message: Self.staleComposerSubmitTargetMessage)
+                        return
+                    }
+                    let outcome = await originalHost.startCanonicalRequest(
+                        command: command,
+                        message: wrappedText,
+                        attachments: attachmentsToSend,
+                        taggedFileAttachments: providerTaggedFiles,
+                        codexFallbackContext: nil,
+                        autoEffortSelection: autoEffortSelection,
+                        options: AgentDirectRunStartOptions(skipsSlashExpansion: providerSkipsSlashExpansion, stopFence: producerStopFence, localComposerCandidate: localComposerCandidate, initialUserItemID: userItem.id, restorationDraftText: restorationDraftText),
+                        outcome: nil,
+                        providerSwitchPreparation: acceptedSwitchPreparation
+                    )
+                    if case let .preDispatchRejected(message)? = outcome {
+                        recoverRejectedPreparedTurn(
+                            draftText: composerStart?.didRestoreDraft == true ? "" : restorationDraftText,
+                            message: message
+                        )
+                    }
+                    return
+                }
+                guard runtimeHost === originalHost, preparedTurnIsCurrent() else {
+                    recoverRejectedPreparedTurn(draftText: draftText, message: Self.staleComposerSubmitTargetMessage)
+                    return
+                }
                 await startAgentRun(
                     tabID: tabID,
                     initialMessage: wrappedText,

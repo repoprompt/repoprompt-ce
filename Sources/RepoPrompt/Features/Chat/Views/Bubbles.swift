@@ -954,7 +954,8 @@ private struct MessageBubbleContent: View {
         MarkdownTextView(
             text: message.content,
             isMarkdown: true,
-            allowInteraction: message.isFinalized
+            allowInteraction: message.isFinalized,
+            renderCadence: message.isFinalized ? .immediate : .streamingCoalesced
         )
         .equatable()
     }

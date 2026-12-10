@@ -369,6 +369,10 @@ final class AgentContextFileBrowseModel: ObservableObject {
         acceptedRootGenerationByRootID = [:]
         selectedAncestorDirectoryPaths = []
         pendingExpansionRestorePaths = []
+        let browseService = service
+        Task {
+            await browseService.clearCaches()
+        }
     }
 
     func sessionMatches(identity: WorkspaceSelectionIdentity, lookupContext: WorkspaceLookupContext) -> Bool {

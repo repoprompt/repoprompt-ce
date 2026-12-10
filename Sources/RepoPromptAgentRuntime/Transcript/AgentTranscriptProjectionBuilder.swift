@@ -482,7 +482,9 @@ package enum AgentTranscriptProjectionBuilder {
                 && !turn.responseSpans.contains(where: { $0.lifecycle == .open })
             guard isEligible else {
                 for spanIndex in updatedTranscript.turns[turnIndex].responseSpans.indices {
-                    updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache = nil
+                    if updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache != nil {
+                        updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache = nil
+                    }
                 }
                 continue
             }
@@ -502,7 +504,9 @@ package enum AgentTranscriptProjectionBuilder {
                     spanID: span.id,
                     detailedToolTailLimit: detailedToolTailLimit
                 ) else {
-                    updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache = nil
+                    if updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache != nil {
+                        updatedTranscript.turns[turnIndex].responseSpans[spanIndex].fullRenderGroupedHistoryCache = nil
+                    }
                     continue
                 }
                 didCollapseTurn = true

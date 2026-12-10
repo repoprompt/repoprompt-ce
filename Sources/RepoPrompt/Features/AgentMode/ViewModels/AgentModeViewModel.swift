@@ -59,8 +59,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     typealias MCPRunToolCanceller = AgentSessionRuntimeHost.RunToolCanceller
     typealias ProviderConversationCleaner = ProviderConversationCleanupRegistry.Cleaner
     typealias PersistedProviderConversationCleaner = ProviderConversationCleaner
-    typealias CodexActiveToolQuery = (_ runID: UUID) -> Bool
-    typealias CodexAgentRunWaitQuery = (_ runID: UUID) -> Bool
+    typealias CodexActiveToolQuery = CodexAgentModeCoordinator.ActiveToolQuery
+    typealias CodexAgentRunWaitQuery = CodexAgentModeCoordinator.ActiveAgentRunWaitQuery
     typealias CodexAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
 
     // MARK: - Published Session Proxies
@@ -175,6 +175,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard runState != oldValue else { return }
             guard !isActiveUISyncSuppressed else { return }
             syncRunInteractionUIState()
+            if !runState.isActive {
+                syncRuntimeMetricsUIState()
+            }
             syncSidebarUIState(refresh: true, reason: .runState)
         }
     }
@@ -1308,6 +1311,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var unscopedRepromptEnabled = false
     var repromptDispatchTexts: [UUID: String] = [:]
     var repromptDispatchOriginals: [UUID: String] = [:]
+    /// Monotonic uptime of the most recent `syncRuntimeMetricsUIState()` push, used to
+    /// throttle 40Hz token-estimate UI churn during active streaming.
+    var lastStreamingRuntimeMetricsSyncUptime: TimeInterval = 0
     /// One preparation per composer tab, so a rewrite outlives a switch to another session.
     var repromptOperations: [UUID: AgentRepromptOperation] = [:]
     /// The preparation owned by the visible composer.

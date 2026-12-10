@@ -16,6 +16,37 @@ enum ChatTranscriptActionPolicy: Equatable {
     }
 }
 
+enum ChatTranscriptNearBottomZone: Equatable {
+    case near
+    case hysteresis
+    case away
+
+    static let enterNearThreshold: CGFloat = 24
+    static let leaveNearThreshold: CGFloat = 60
+
+    static func classify(contentHeight: CGFloat, visibleMaxY: CGFloat) -> Self {
+        let distanceToBottom = max(0, contentHeight - visibleMaxY)
+        if distanceToBottom <= enterNearThreshold {
+            return .near
+        }
+        if distanceToBottom > leaveNearThreshold {
+            return .away
+        }
+        return .hysteresis
+    }
+
+    func updatedNearBottom(current: Bool) -> Bool {
+        switch self {
+        case .near:
+            true
+        case .away:
+            false
+        case .hysteresis:
+            current
+        }
+    }
+}
+
 struct ChatMessagesView: View {
     @ObservedObject var viewModel: OracleViewModel
 
@@ -41,7 +72,7 @@ struct ChatMessagesView: View {
     let oracleResult: OracleMemberPresentation?
 
     /// Tracks if we're near the bottom of the scrollable area.
-    @State private var isNearBottom = false
+    @State private var isNearBottom = true
 
     @State private var didChatChange = false
 
@@ -87,8 +118,8 @@ struct ChatMessagesView: View {
     }
 
     private var renderedMessages: [AIChatMessage] {
-        guard let sessionIDOverride else { return viewModel.messages }
         _ = transcriptRevision
+        guard let sessionIDOverride else { return viewModel.messages }
         return viewModel.messagesSnapshot(for: sessionIDOverride)
     }
 
@@ -114,7 +145,6 @@ struct ChatMessagesView: View {
                                 .resizable()
                                 .frame(width: 30, height: 30)
                                 .foregroundColor(.accentColor)
-                                .transition(.scale)
                         }
                         .buttonStyle(SmallRoundButtonStyle())
                         .hoverTooltip("Scroll to bottom")
@@ -129,14 +159,15 @@ struct ChatMessagesView: View {
                     sessionSwitchOverlay(for: loadingSessionID)
                 }
             }
-            .animation(.easeInOut, value: shouldShowScrollToBottomButton)
             .onAppear {
                 if autoScrollOnAppear {
                     // Scroll to the bottom immediately with no animation
                     scrollToBottom(proxy, true, false)
                 }
             }
-            .onReceive(viewModel.transcriptChanges(for: sessionIDOverride)) { _ in
+            .onReceive(viewModel.transcriptChanges(for: renderedSessionID)) { changedSessionID in
+                // The displayed session can change before SwiftUI replaces the old subscription.
+                guard changedSessionID == renderedSessionID else { return }
                 transcriptRevision &+= 1
             }
             .task(id: sessionIDOverride) {
@@ -146,10 +177,15 @@ struct ChatMessagesView: View {
                     return
                 }
                 pinOverrideSession(sessionIDOverride)
+                let needsLoad = viewModel.sessionNeedsMessageLoad(for: sessionIDOverride)
                 didChatChange = autoScrollOnAppear && renderedMessages.isEmpty
-                loadingSessionID = sessionIDOverride
-                _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
-                if !Task.isCancelled, loadingSessionID == sessionIDOverride {
+                if needsLoad {
+                    loadingSessionID = sessionIDOverride
+                    _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
+                    if !Task.isCancelled, loadingSessionID == sessionIDOverride {
+                        loadingSessionID = nil
+                    }
+                } else {
                     loadingSessionID = nil
                 }
             }
@@ -208,6 +244,17 @@ struct ChatMessagesView: View {
             .transaction { txn in
                 if didChatChange { txn.disablesAnimations = true }
             }
+            .onScrollGeometryChange(for: ChatTranscriptNearBottomZone.self) { geometry in
+                ChatTranscriptNearBottomZone.classify(
+                    contentHeight: geometry.contentSize.height,
+                    visibleMaxY: geometry.visibleRect.maxY
+                )
+            } action: { _, zone in
+                let next = zone.updatedNearBottom(current: isNearBottom)
+                if next != isNearBottom {
+                    isNearBottom = next
+                }
+            }
             .onScrollPhaseChange { _, newPhase in
                 if newPhase == .interacting {
                     // Manual scrolling takes precedence over a queued follow request.
@@ -253,7 +300,6 @@ struct ChatMessagesView: View {
                         oracleElapsedSeconds: oracleResult?.completedElapsedSeconds(for: message)
                     )
                     .id(message.id)
-                    .animation(.default, value: message.revisionCount)
                 }
             }
             bottomTarget
@@ -273,16 +319,14 @@ struct ChatMessagesView: View {
 
     // MARK: - Versioned Bottom Sentinel
 
-    /// Tracks proximity to bottom. Uses `.onScrollVisibilityChange` on macOS 15+; else fallback.
+    /// Bottom scroll target. On macOS 15+, proximity is tracked via `.onScrollGeometryChange`
+    /// with hysteresis on the ScrollView rather than `.onScrollVisibilityChange`.
     @ViewBuilder
     private var versionedBottomSentinel: some View {
         if #available(macOS 15.0, *) {
             Color.clear
                 .frame(height: 1)
                 .id("bottomSentinel")
-                .onScrollVisibilityChange { visible in
-                    isNearBottom = visible
-                }
         } else {
             Color.clear
                 .frame(height: 1)

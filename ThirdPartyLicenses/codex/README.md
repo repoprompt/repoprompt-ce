@@ -1,4 +1,4 @@
-# OpenAI Codex 0.170.0
+# OpenAI Codex 0.173.0
 
 RepoPrompt CE packages the complete official OpenAI Codex standalone package
 for the selected macOS architecture. Codex is licensed under Apache-2.0. The
@@ -7,19 +7,19 @@ voice runtime dynamically links GStreamer, GLib, Opus, PCRE2/SLJIT, libffi,
 proxy-libintl, and zlib.
 
 - Source: https://github.com/openai/codex
-- Pinned release: https://github.com/openai/codex/releases/tag/rust-v0.170.0
-- License at the pinned tag: https://github.com/openai/codex/blob/rust-v0.170.0/LICENSE
-- Notice at the pinned tag: https://github.com/openai/codex/blob/rust-v0.170.0/NOTICE
+- Pinned release: https://github.com/openai/codex/releases/tag/rust-v0.173.0
+- License at the pinned tag: https://github.com/openai/codex/blob/rust-v0.173.0/LICENSE
+- Notice at the pinned tag: https://github.com/openai/codex/blob/rust-v0.173.0/NOTICE
 - Package/checksum contract: `Vendor/Codex/manifest.json`
 - Bundled voice notice and source provenance: `VOICE-NOTICE.md` and `VOICE-SOURCES.json`
 - Bundled voice licences: the `VOICE-*` files in this directory
 
 `LICENSE` and `NOTICE` are exact copies from the pinned Codex tag. The `VOICE-*`
 files are exact copies of the notice, source manifest, and licence files shipped
-inside the official 0.170.0 macOS package. The application preserves the full
+inside the official 0.173.0 macOS package. The application preserves the full
 standalone package layout and pins every upstream-signed Mach-O.
 
-For the 0.170.0 rotation, upstream `LICENSE` and `NOTICE` and the packaged
-voice notice and licences remain byte-identical to 0.164.0. The voice source
-manifest records the update to PCRE2 10.48. `SHA256SUMS` covers the complete
+The tagged `LICENSE` and `NOTICE` and the packaged voice notice, licences,
+and source inventory are byte-identical to 0.170.0. The voice source inventory
+ships as `codex-resources/voice/sources.json`. `SHA256SUMS` covers the complete
 flat legal inventory.

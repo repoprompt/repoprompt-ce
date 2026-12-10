@@ -66,6 +66,7 @@ struct AgentModeView: View {
 
     var body: some View {
         content
+            .environment(\.agentSessionLinkPresentationVM, agentModeVM)
             .environment(\.handoffOmittedImageCount, $omittedHandoffImageCount)
             .alert("Handoff completed", isPresented: Binding(
                 get: { omittedHandoffImageCount > 0 },
@@ -215,7 +216,7 @@ struct AgentModeChatDetailView: View {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var transcriptUI: AgentTranscriptUIStore
     @ObservedObject var runInteractionUI: AgentRunInteractionUIStore
-    @ObservedObject var statusPillsUI: AgentStatusPillsUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
     let openContextDrawerFiles: () -> Void
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let isContextBuilderQuestionPresented: Bool
@@ -261,13 +262,31 @@ struct AgentModeChatDetailView: View {
     }
 
     var attachment: FollowAttachmentState {
-        get { scrollViewState.attachment }
-        nonmutating set { scrollViewState.attachment = newValue }
+        get { scrollEngine.attachment }
+        nonmutating set {
+            scrollEngine.attachment = newValue
+            syncScrollOverlayButtons()
+        }
     }
 
     var bottomAffordance: AgentTranscriptBottomAffordanceState {
-        get { scrollViewState.bottomAffordance }
-        nonmutating set { scrollViewState.bottomAffordance = newValue }
+        get { scrollEngine.bottomAffordance }
+        nonmutating set {
+            scrollEngine.bottomAffordance = newValue
+            syncScrollOverlayButtons()
+        }
+    }
+
+    func syncScrollOverlayButtons() {
+        #if DEBUG
+            let showForceDetach = shouldShowStressForceDetachButton
+        #else
+            let showForceDetach = false
+        #endif
+        scrollEngine.scrollOverlayButtonStore.update(
+            showScrollToBottom: shouldShowScrollToBottomButton,
+            showStressForceDetach: showForceDetach
+        )
     }
 
     var pinnedMaintenance: PinnedMaintenanceState {
@@ -314,12 +333,16 @@ struct AgentModeChatDetailView: View {
 
     var legacyIsNearBottom: Bool {
         get { presentation.legacyIsNearBottom }
-        nonmutating set { presentation.legacyIsNearBottom = newValue }
+        nonmutating set {
+            guard newValue != legacyIsNearBottom else { return }
+            presentation.legacyIsNearBottom = newValue
+            syncScrollOverlayButtons()
+        }
     }
 
     var didChatChange: Bool {
-        get { presentation.didChatChange }
-        nonmutating set { presentation.didChatChange = newValue }
+        get { scrollEngine.rehydrate.didChatChange }
+        nonmutating set { scrollEngine.rehydrate.didChatChange = newValue }
     }
 
     var transcriptScrollResetRevision: Int {
@@ -328,13 +351,13 @@ struct AgentModeChatDetailView: View {
     }
 
     var activationRepaintRemountKey: AgentTranscriptRehydrateRetryKey? {
-        get { presentation.activationRepaintRemountKey }
-        nonmutating set { presentation.activationRepaintRemountKey = newValue }
+        get { scrollEngine.rehydrate.activationRepaintRemountKey }
+        nonmutating set { scrollEngine.rehydrate.activationRepaintRemountKey = newValue }
     }
 
     var activationRepaintRemountCount: Int {
-        get { presentation.activationRepaintRemountCount }
-        nonmutating set { presentation.activationRepaintRemountCount = newValue }
+        get { scrollEngine.rehydrate.activationRepaintRemountCount }
+        nonmutating set { scrollEngine.rehydrate.activationRepaintRemountCount = newValue }
     }
 
     var composerBottomInset: CGFloat {
@@ -643,7 +666,7 @@ struct AgentModeChatDetailView: View {
             self.agentModeVM = agentModeVM
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
             _runInteractionUI = ObservedObject(wrappedValue: runInteractionUI)
-            _statusPillsUI = ObservedObject(wrappedValue: statusPillsUI)
+            self.statusPillsUI = statusPillsUI
             self.openContextDrawerFiles = openContextDrawerFiles
             self.contextBuilderAgentVM = contextBuilderAgentVM
             self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
@@ -678,7 +701,7 @@ struct AgentModeChatDetailView: View {
             self.agentModeVM = agentModeVM
             _transcriptUI = ObservedObject(wrappedValue: transcriptUI)
             _runInteractionUI = ObservedObject(wrappedValue: runInteractionUI)
-            _statusPillsUI = ObservedObject(wrappedValue: statusPillsUI)
+            self.statusPillsUI = statusPillsUI
             self.openContextDrawerFiles = openContextDrawerFiles
             self.contextBuilderAgentVM = contextBuilderAgentVM
             self.isContextBuilderQuestionPresented = isContextBuilderQuestionPresented
@@ -739,8 +762,9 @@ struct AgentModeChatDetailView: View {
                         .frame(height: baseInputBarHeight)
                 }
 
-                // Floating input bar
-                AgentInputBar(
+                // Floating input bar isolated behind Equatable so transcript delta publishes
+                // do not re-evaluate AgentComposerView/ComposerChrome on every stream flush.
+                AgentIsolatedInputBar(
                     agentModeVM: agentModeVM,
                     composerUI: agentModeVM.ui.composer,
                     statusPillsUI: agentModeVM.ui.statusPills,
@@ -753,6 +777,7 @@ struct AgentModeChatDetailView: View {
                     windowID: windowID,
                     currentTabID: currentTabID,
                     resetTextFieldTrigger: $resetTextFieldTrigger,
+                    resetTextFieldValue: resetTextFieldTrigger,
                     composerBottomInset: Binding(
                         get: { composerBottomInset },
                         set: { composerBottomInset = $0 }
@@ -763,6 +788,7 @@ struct AgentModeChatDetailView: View {
                     ),
                     isFocused: _isInputFocused
                 )
+                .equatable()
             }
             .frame(maxHeight: .infinity)
             .overlay {
@@ -864,5 +890,61 @@ private struct AgentSessionRestorationRecoveryView: View {
         }
         .padding(12)
         .background(Color.orange.opacity(0.1))
+    }
+}
+
+/// Equatable firewall around `AgentInputBar` so streaming `transcriptUI` publishes in
+/// `AgentModeChatDetailView` do not re-evaluate `AgentComposerView` / `ComposerChrome`.
+@MainActor
+private struct AgentIsolatedInputBar: View, @MainActor Equatable {
+    let agentModeVM: AgentModeViewModel
+    let composerUI: AgentComposerUIStore
+    let statusPillsUI: AgentStatusPillsUIStore
+    let openContextDrawerFiles: () -> Void
+    let oracleViewModel: OracleViewModel
+    let promptManager: PromptViewModel
+    let workspaceSearchService: WorkspaceSearchService
+    let selectionCoordinator: WorkspaceSelectionCoordinator
+    let runtimeVM: AgentRuntimeSidebarViewModel
+    let windowID: Int
+    let currentTabID: UUID?
+    let resetTextFieldTrigger: Binding<Bool>
+    let resetTextFieldValue: Bool
+    let composerBottomInset: Binding<CGFloat>
+    let transcriptBottomClearance: Binding<CGFloat>
+    let isFocused: FocusState<Bool>
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.agentModeVM === rhs.agentModeVM
+            && lhs.composerUI === rhs.composerUI
+            && lhs.statusPillsUI === rhs.statusPillsUI
+            && lhs.oracleViewModel === rhs.oracleViewModel
+            && lhs.promptManager === rhs.promptManager
+            && lhs.workspaceSearchService === rhs.workspaceSearchService
+            && lhs.selectionCoordinator === rhs.selectionCoordinator
+            && lhs.runtimeVM === rhs.runtimeVM
+            && lhs.windowID == rhs.windowID
+            && lhs.currentTabID == rhs.currentTabID
+            && lhs.resetTextFieldValue == rhs.resetTextFieldValue
+    }
+
+    var body: some View {
+        AgentInputBar(
+            agentModeVM: agentModeVM,
+            composerUI: composerUI,
+            statusPillsUI: statusPillsUI,
+            openContextDrawerFiles: openContextDrawerFiles,
+            oracleViewModel: oracleViewModel,
+            promptManager: promptManager,
+            workspaceSearchService: workspaceSearchService,
+            selectionCoordinator: selectionCoordinator,
+            runtimeVM: runtimeVM,
+            windowID: windowID,
+            currentTabID: currentTabID,
+            resetTextFieldTrigger: resetTextFieldTrigger,
+            composerBottomInset: composerBottomInset,
+            transcriptBottomClearance: transcriptBottomClearance,
+            isFocused: isFocused
+        )
     }
 }

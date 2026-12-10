@@ -63,6 +63,41 @@ final class AgentCodexModelRegistryCacheTests: XCTestCase {
         XCTAssertFalse(registry.resolvedOptions(staticOptions: []).contains { $0.rawValue.hasPrefix("future-model-ultrafast") })
     }
 
+    @MainActor
+    func testCoordinatorReadsAndAdvertisesRefreshedRegistryOptions() throws {
+        let catalogue = AgentModelCatalogRuntime.shared
+        let registry = catalogue.codexRegistry
+        let originalModels = registry.currentLiveModels()
+        let persistenceKey = "CodexDynamicModelRecords"
+        let originalPersistence = UserDefaults.standard.object(forKey: persistenceKey)
+        defer {
+            registry.updateLiveModels(originalModels)
+            UserDefaults.standard.set(originalPersistence, forKey: persistenceKey)
+            catalogue.invalidate(.codexExec)
+        }
+
+        let viewModel = AgentModeViewModel(
+            testWorkspacePath: NSTemporaryDirectory(),
+            codexControllerFactory: { _, _, _, _, _, _ in fatalError("Catalog lookup must not launch Codex") }
+        )
+        let coordinator = viewModel.codexCoordinator
+        let availability = AgentModelCatalog.AvailabilityContext()
+        let earlier = remoteModel(id: "fixture-catalog-one", displayName: "First", isDefault: true)
+        let latest = remoteModel(id: "fixture-catalog-two", displayName: "Second", isDefault: true)
+        XCTAssertTrue(registry.updateLiveModels([earlier]))
+        let earlierOptions = coordinator.modelOptions(for: .codexExec, availability: availability)
+        XCTAssertTrue(earlierOptions.contains { $0.rawValue == earlier.id })
+
+        XCTAssertTrue(registry.updateLiveModels([latest]))
+        let latestOptions = coordinator.modelOptions(for: .codexExec, availability: availability)
+        XCTAssertFalse(latestOptions.contains { $0.rawValue == earlier.id })
+        XCTAssertTrue(latestOptions.contains { $0.rawValue == latest.id })
+        XCTAssertEqual(
+            try catalogue.selection("codexExec:\(latest.id)", availability: availability).storedModelRaw,
+            latest.id
+        )
+    }
+
     func testInvalidationRejectsPausedProducerWithoutOverwritingNewCatalogue() async throws {
         let registry = AgentModelCatalogRuntime.shared.codexRegistry
         let catalogue = AgentModelCatalogRuntime.shared

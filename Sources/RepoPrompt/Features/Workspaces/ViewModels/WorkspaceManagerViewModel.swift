@@ -874,87 +874,100 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        #if DEBUG
-            let indexLoadStartMS = restorePerfRecorder.timestampMSIfEnabled()
-        #endif
         let corpusLoadSpan = StartupPhaseLog.begin(
             .workspaceCorpusLoad,
             window: domainWorkspaceAuthorityClient?.windowID
         )
-        let indexEntries = loadWorkspaceIndex()
-        #if DEBUG
-            let indexLoadDurationMS = indexLoadStartMS.map { restorePerfRecorder.elapsedMS(since: $0) }
-            let decodeStartMS = restorePerfRecorder.timestampMSIfEnabled()
-            var decodedWorkspaceCount = 0
-            var workspaceDecodeCacheHitCount = 0
-            var missingWorkspaceFileCount = 0
-            var failedWorkspaceDecodeCount = 0
-            var composeTabNormalizationCount = 0
-            var normalizationSaveBackCount = 0
-        #endif
-        var loaded = [WorkspaceModel]()
-        let base = currentBaseRoot
-
-        for entry in indexEntries {
-            do {
-                let wURL: URL
-                if let customURL = entry.customStoragePath {
-                    wURL = customURL.appendingPathComponent("workspace.json")
-                } else {
-                    let folder = base.appendingPathComponent(
-                        DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+        if domainWorkspaceAuthorityClient != nil {
+            // Authority-backed windows receive their catalog asynchronously from the shared
+            // process authority via DomainWorkspacePresentationBridge; never traverse the legacy
+            // workspace index or decode every workspace.json synchronously on MainActor per window.
+            workspaces = []
+            #if DEBUG
+                if let initStartMS {
+                    restorePerfRecorder.log(
+                        "workspaceManager.init managerID=\(instanceID.uuidString.prefix(8)) authorityBacked=true skippedLegacyCorpus=true totalBeforeDefaultSwitch=\(restorePerfRecorder.formatElapsedMS(since: initStartMS))"
                     )
-                    wURL = folder.appendingPathComponent("workspace.json")
                 }
+            #endif
+            corpusLoadSpan.end(extraFields: ["entries": 0, "loaded": 0, "skipped_authority": 1])
+        } else {
+            #if DEBUG
+                let indexLoadStartMS = restorePerfRecorder.timestampMSIfEnabled()
+            #endif
+            let indexEntries = loadWorkspaceIndex()
+            #if DEBUG
+                let indexLoadDurationMS = indexLoadStartMS.map { restorePerfRecorder.elapsedMS(since: $0) }
+                let decodeStartMS = restorePerfRecorder.timestampMSIfEnabled()
+                var decodedWorkspaceCount = 0
+                var workspaceDecodeCacheHitCount = 0
+                var missingWorkspaceFileCount = 0
+                var failedWorkspaceDecodeCount = 0
+                var composeTabNormalizationCount = 0
+                var normalizationSaveBackCount = 0
+            #endif
+            var loaded = [WorkspaceModel]()
+            let base = currentBaseRoot
 
-                if FileManager.default.fileExists(atPath: wURL.path) {
-                    guard let loadResult = try Self.loadPersistedWorkspaceFromFileResult(
-                        at: wURL,
-                        scheduleNormalizationWriteback: domainWorkspaceAuthorityClient == nil,
-                        workspaceDiskWriter: workspaceDiskWriter
-                    ) else { continue }
-                    let ws = loadResult.workspace
+            for entry in indexEntries {
+                do {
+                    let wURL: URL
+                    if let customURL = entry.customStoragePath {
+                        wURL = customURL.appendingPathComponent("workspace.json")
+                    } else {
+                        let folder = base.appendingPathComponent(
+                            DomainWorkspaceStoragePath.directoryName(name: entry.name, id: entry.id)
+                        )
+                        wURL = folder.appendingPathComponent("workspace.json")
+                    }
+
+                    if FileManager.default.fileExists(atPath: wURL.path) {
+                        guard let loadResult = try Self.loadPersistedWorkspaceFromFileResult(
+                            at: wURL,
+                            scheduleNormalizationWriteback: true,
+                            workspaceDiskWriter: workspaceDiskWriter
+                        ) else { continue }
+                        let ws = loadResult.workspace
+                        #if DEBUG
+                            decodedWorkspaceCount += 1
+                            if loadResult.cacheHit {
+                                workspaceDecodeCacheHitCount += 1
+                            }
+                            if loadResult.composeTabsNormalized {
+                                composeTabNormalizationCount += 1
+                            }
+                            if loadResult.normalizationRequiresSave {
+                                normalizationSaveBackCount += 1
+                            }
+                        #endif
+                        loaded.append(ws)
+                    } else {
+                        #if DEBUG
+                            missingWorkspaceFileCount += 1
+                        #endif
+                        print("No workspace.json found for \(entry.name) at \(wURL.path)")
+                    }
+                } catch {
                     #if DEBUG
-                        decodedWorkspaceCount += 1
-                        if loadResult.cacheHit {
-                            workspaceDecodeCacheHitCount += 1
-                        }
-                        if loadResult.composeTabsNormalized {
-                            composeTabNormalizationCount += 1
-                        }
-                        if loadResult.normalizationRequiresSave {
-                            normalizationSaveBackCount += 1
-                        }
+                        failedWorkspaceDecodeCount += 1
                     #endif
-                    loaded.append(ws)
-                } else {
-                    #if DEBUG
-                        missingWorkspaceFileCount += 1
-                    #endif
-                    print("No workspace.json found for \(entry.name) at \(wURL.path)")
+                    print("Error loading workspace from new scheme: \(error)")
                 }
-            } catch {
-                #if DEBUG
-                    failedWorkspaceDecodeCount += 1
-                #endif
-                print("Error loading workspace from new scheme: \(error)")
             }
-        }
-        #if DEBUG
-            if let initStartMS {
-                let indexDuration = indexLoadDurationMS.map(restorePerfRecorder.formatMS) ?? "notMeasured"
-                let decodeDuration = decodeStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
-                restorePerfRecorder.log(
-                    "workspaceManager.init managerID=\(instanceID.uuidString.prefix(8)) indexEntries=\(indexEntries.count) decoded=\(decodedWorkspaceCount) decodeCacheHits=\(workspaceDecodeCacheHitCount) missingFiles=\(missingWorkspaceFileCount) decodeFailures=\(failedWorkspaceDecodeCount) composeTabNormalizations=\(composeTabNormalizationCount) normalizationSaveBacks=\(normalizationSaveBackCount) indexLoad=\(indexDuration) decodeAndMigration=\(decodeDuration) totalBeforeDefaultSwitch=\(restorePerfRecorder.formatElapsedMS(since: initStartMS))"
-                )
-            }
-        #endif
-        workspaces = loaded
-        if domainWorkspaceAuthorityClient == nil {
+            #if DEBUG
+                if let initStartMS {
+                    let indexDuration = indexLoadDurationMS.map(restorePerfRecorder.formatMS) ?? "notMeasured"
+                    let decodeDuration = decodeStartMS.map { restorePerfRecorder.formatElapsedMS(since: $0) } ?? "notMeasured"
+                    restorePerfRecorder.log(
+                        "workspaceManager.init managerID=\(instanceID.uuidString.prefix(8)) indexEntries=\(indexEntries.count) decoded=\(decodedWorkspaceCount) decodeCacheHits=\(workspaceDecodeCacheHitCount) missingFiles=\(missingWorkspaceFileCount) decodeFailures=\(failedWorkspaceDecodeCount) composeTabNormalizations=\(composeTabNormalizationCount) normalizationSaveBacks=\(normalizationSaveBackCount) indexLoad=\(indexDuration) decodeAndMigration=\(decodeDuration) totalBeforeDefaultSwitch=\(restorePerfRecorder.formatElapsedMS(since: initStartMS))"
+                    )
+                }
+            #endif
+            workspaces = loaded
             publishChooserRows(.init(workspaces: loaded, source: .local), refresh: .current)
+            corpusLoadSpan.end(extraFields: ["entries": indexEntries.count, "loaded": loaded.count])
+            recordRepoPathBaselines(for: loaded)
         }
-        corpusLoadSpan.end(extraFields: ["entries": indexEntries.count, "loaded": loaded.count])
-        recordRepoPathBaselines(for: loaded)
 
         startPollTimer()
 

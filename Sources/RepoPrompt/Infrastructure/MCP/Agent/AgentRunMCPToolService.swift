@@ -402,9 +402,11 @@ struct AgentRunMCPToolService {
     }
 
     static func startExpirySnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot {
-        startExpirySnapshot(
-            sessionID: sessionID, live: agentModeVM.mcpSnapshot(sessionID: sessionID),
-            ownerSession: agentModeVM.mcpRuntime.controlledWriter(sessionID: sessionID)?.session
+        let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
+        return startExpirySnapshot(
+            sessionID: sessionID,
+            live: runtime.mcpSnapshot(sessionID: sessionID),
+            ownerSession: runtime.controlledWriter(sessionID: sessionID)?.session
         )
     }
 

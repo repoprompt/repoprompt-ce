@@ -24,9 +24,9 @@ consumes at its current integration boundary.
 The bundled app-server starts with `-c features.local_thread_store_compression=true`,
 without rewriting `config.toml`. The [Codex 0.137.0 release](https://github.com/openai/codex/releases/tag/rust-v0.137.0)
 added `.jsonl.zst` reads, materialization before append, and cold-rollout compression.
-The 0.170.0 pin has this feature off by default.
+The 0.173.0 pin has this feature off by default.
 
-Codex’s [native worker](https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/rollout/src/compression.rs)
+Codex’s [native worker](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/rollout/src/compression.rs)
 processes existing and future cold rollouts in `sessions` and `archived_sessions` (at
 least seven days old). It coordinates same-home workers, skips active Codex writers,
 checks the source for changes, and verifies and syncs a same-directory temp file
@@ -43,10 +43,16 @@ compression settings are not changed.
 
 ## Version contract
 
-- The contract floor is **Codex CLI 0.170.0**.
-- Local validation accepts 0.170.0 or newer so a developer can detect drift before CI moves.
-- CI installs exactly `@openai/codex@0.170.0`, making the required check deterministic.
+- The contract floor is **Codex CLI 0.173.0**.
+- Local validation accepts 0.173.0 or newer so a developer can detect drift before CI moves.
+- CI installs exactly `@openai/codex@0.173.0`, making the required check deterministic.
 - The gate fails before generation when the installed CLI is older than the floor.
+
+Workspace Voice uses the `voice` parameter on `thread/realtime/start` for the
+preset selected on the phone. Codex 0.173.0 supports that parameter. Codex 0.174.0
+removed it and exposes voice selection as a ChatGPT account preference.
+[Codex 0.174.0 realtime protocol](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server-protocol/src/protocol/v2/realtime.rs)
+and [account voice settings](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/README.md).
 
 This schema baseline and exact CI pin are distinct from
 `CodexRuntimeAuthority.minimumExternalVersion`, the compatibility floor for an explicitly selected
@@ -88,7 +94,7 @@ hook-key → `{trusted_hash}` object shape cannot be expressed by the current ch
 After a trust write, the post-write `hooks/list` result is the semantic success authority;
 `config/batchWrite.status` alone is not.
 
-The current 0.170.0 baseline checks 48 methods, 230 parameter paths, and 143 response paths. A failure names
+The current 0.173.0 baseline checks 56 methods, 261 parameter paths, and 147 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
