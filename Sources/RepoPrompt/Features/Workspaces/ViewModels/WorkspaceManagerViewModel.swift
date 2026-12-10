@@ -972,11 +972,14 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Listen for workspace list changes from other windows
+        // Listen for workspace list changes from other windows (legacy/bridgeless fallback only:
+        // authority-backed windows with a presentation bridge receive incremental updates from
+        // DomainWorkspaceContextAuthority and WorkspaceCatalogStore without full-disk reload storms).
         NotificationCenter.default.publisher(for: .workspaceListDidChange)
             .sink { [weak self] notification in
                 guard
                     let self,
+                    domainWorkspaceAuthorityClient == nil || domainCatalogRefreshRequest == nil,
                     let senderID = notification.userInfo?["managerID"] as? UUID,
                     senderID != instanceID
                 else { return }
@@ -997,11 +1000,13 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Listen for preset changes from other windows
+        // Listen for preset changes from other windows (legacy/bridgeless fallback only:
+        // authority-backed windows already receive preset updates via the authority stream).
         NotificationCenter.default.publisher(for: .workspacePresetsDidChange)
             .sink { [weak self] notification in
                 guard
                     let self,
+                    domainWorkspaceAuthorityClient == nil || domainCatalogRefreshRequest == nil,
                     let senderID = notification.userInfo?["managerID"] as? UUID,
                     senderID != instanceID
                 else { return }

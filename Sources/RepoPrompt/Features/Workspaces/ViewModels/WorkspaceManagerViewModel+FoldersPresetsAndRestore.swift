@@ -44,9 +44,11 @@ extension WorkspaceManagerViewModel {
 
         globalCustomStorageURL = newURL
 
-        // Schedule async index save
-        Task {
-            await rebuildAndSaveIndexAsync()
+        // Schedule async index save for legacy (non-authority) managers.
+        if domainWorkspaceAuthorityClient == nil {
+            Task {
+                await rebuildAndSaveIndexAsync()
+            }
         }
     }
 
@@ -247,7 +249,7 @@ extension WorkspaceManagerViewModel {
             }
             let finalURL = try await saveWorkspaceToFileAsync(current, preserveDiskRepoPathsIfUnchangedSinceBaseline: false, source: source, rootEditContext: context)
             await workspaceDiskWriter.flush(url: finalURL)
-            if source == .rootAdd {
+            if source == .rootAdd, domainWorkspaceAuthorityClient == nil {
                 await rebuildAndSaveIndexAsync()
                 await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
             }
@@ -1438,8 +1440,10 @@ extension WorkspaceManagerViewModel {
         //    or you can union them if you want to keep older existing ones.
         replaceWorkspacesFromUnacceptedImport(newlyLoadedWorkspaces)
 
-        // Rebuild and save the index to reflect the newly loaded sets
-        await rebuildAndSaveIndexAsync()
+        // Rebuild and save the index for legacy (non-authority) managers.
+        if domainWorkspaceAuthorityClient == nil {
+            await rebuildAndSaveIndexAsync()
+        }
         print("Finished restoring and reloading workspace list from backup.")
 
         // Notify that workspace list has changed
