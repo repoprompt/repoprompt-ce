@@ -284,7 +284,7 @@ enum CommandCenterNavigation {
         guard GlobalSettingsStore.shared.experimentalCommandCenter(), !manager.isTerminating, !Task.isCancelled else { throw CancellationError() }
         let target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
         defer { target.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-        await target.workspaceManager.awaitInitialized()
+        await target.awaitWorkspaceRoutingReadiness()
         guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter(), !target.isClosing,
               manager.window(withID: target.windowID) === target,
               let workspace = target.workspaceManager.workspace(withID: workspaceID) else { throw AgentSessionLaneDestinationFailure.destinationChanged }
@@ -318,7 +318,7 @@ enum CommandCenterNavigation {
             } else {
                 target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
                 defer { target.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-                await target.workspaceManager.awaitInitialized()
+                await target.awaitWorkspaceRoutingReadiness()
                 guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
                 guard !target.isClosing, let workspace = target.workspaceManager.workspace(withID: workspaceID) else {
                     return "Workspace could not be loaded; no other workspace was selected"

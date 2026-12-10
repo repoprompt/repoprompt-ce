@@ -60,6 +60,7 @@ final class RemoteWorkspacePresentationController {
 
         let workspaceID = request.workspaceID
         await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
+        await manager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: workspaceID)
         try requireAccess()
         let windows = manager.allWindows.filter { !$0.isClosing }
         guard !windows.isEmpty else {
@@ -152,7 +153,7 @@ final class RemoteWorkspacePresentationController {
             }
             window.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: !window.isClosing)
         }
-        await window.workspaceManager.awaitInitialized()
+        await window.awaitWorkspaceRoutingReadiness()
         await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID, openedWindowID: window.windowID)
         try authorizeDispatch()
         if !Self.windows(showing: workspaceID, in: manager).isEmpty { return }

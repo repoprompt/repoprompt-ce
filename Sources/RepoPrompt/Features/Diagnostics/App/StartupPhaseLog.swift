@@ -32,7 +32,9 @@ enum StartupPhaseLog {
         case oversightDiscoveryBarrier
         case windowAttached
         case windowAppeared
+        case restoreSessionLoad
         case restoreEntryAssigned
+        case restoreCoordinatorSettle
         case restoreWorkspace
         case managerInitialized
         case initCallbackEnqueue

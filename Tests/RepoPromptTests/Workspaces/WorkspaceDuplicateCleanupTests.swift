@@ -1222,6 +1222,9 @@ import XCTest
                 domainWorkspaceAuthorityClient: staleActivationClient
             )
             await staleActivationManager.awaitInitialized()
+            staleActivationManager.reloadWorkspacesFromDisk()
+            await staleActivationManager.awaitWorkspaceReloadForTesting()
+            XCTAssertTrue(staleActivationManager.hasAcceptedDomainCatalogForRestoration)
             let staleActivationTarget = try XCTUnwrap(
                 staleActivationManager.workspace(withID: workspace.id)
             )

@@ -974,6 +974,9 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         guard let manager = windowStatesManager else {
             throw RemoteAgentControlServiceError.workspaceNotOpen
         }
+        await manager.awaitInitialCatalogForWorkspaceRoutingIfNeeded(workspaceID: workspaceID)
+        try Task.checkCancellation()
+        try authorizeDispatch()
         let window = manager.allWindows.first(where: {
             !$0.isClosing && $0.workspaceManager.workspace(withID: workspaceID) != nil
         })
@@ -1002,7 +1005,8 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             do {
                 try authorizeDispatch()
                 let newWindow = try await manager.openNewMainWindow()
-                await newWindow.workspaceManager.awaitInitialized()
+                await newWindow.awaitWorkspaceRoutingReadiness()
+                try Task.checkCancellation()
                 guard let workspace = newWindow.workspaceManager.workspace(withID: workspaceID) else {
                     throw RemoteAgentControlServiceError.workspaceNotFound
                 }

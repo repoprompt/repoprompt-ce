@@ -498,7 +498,8 @@ import XCTest
                 try f.writeLegacyIndex([system])
                 let (window, manager, _, _) = await f.makeWindowWithHeldInitialProjection()
                 let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
-                XCTAssertEqual(Set(manager.workspaces.map(\.id)), [Fixture.defaultID])
+                XCTAssertTrue(manager.workspaces.isEmpty, "authority-backed init skips synchronous legacy corpus load")
+                manager.workspaces = [system]
                 XCTAssertFalse(manager.hasAcceptedDomainCatalogForRestoration)
                 var preparations = 0
                 bridge.catalogPreparationDidFinishForTesting = { wasOnMainThread in
@@ -516,6 +517,51 @@ import XCTest
                 XCTAssertNil(manager.workspaceChooserPresentation.failure)
                 XCTAssertEqual(preparations, 1, "local witness changes must not discard immutable canonical decodes")
                 XCTAssertEqual(try f.legacyIDs(), [Fixture.defaultID], "restoration readiness must come from the authority, not an index rewrite")
+            }
+        }
+
+        func testProgrammaticWorkspaceRoutingJoinsCatalogAfterFastDefaultInitialization() async throws {
+            try await Fixture.run { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
+                let gate = f.makeGate()
+                let entered = Signal("first catalog projection held before applying")
+                bridge.catalogPreparationDidFinishForTesting = { _ in
+                    entered.fire()
+                    await gate.wait()
+                }
+                try await f.wait(entered)
+                await manager.awaitInitialized()
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.defaultID)
+                XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
+
+                let route = f.startOwned {
+                    await window.awaitWorkspaceRoutingReadiness()
+                    return manager.workspace(withID: Fixture.requestedID)
+                }
+                let cancelledRoute = f.startOwned {
+                    await window.awaitWorkspaceRoutingReadiness()
+                    return Task.isCancelled
+                }
+                try await AsyncTestWait.waitUntil("both routes join the held initial catalog") {
+                    bridge.initialProjectionWaiterCountForTesting == 2
+                }
+                cancelledRoute.cancel()
+                try await AsyncTestWait.waitUntil("cancellation releases only its route") {
+                    bridge.initialProjectionWaiterCountForTesting == 1
+                }
+                let wasCancelled = await cancelledRoute.value
+                XCTAssertTrue(wasCancelled)
+                XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
+
+                gate.release()
+                let target = await route.value
+                let workspace = try XCTUnwrap(target)
+                XCTAssertEqual(workspace.id, Fixture.requestedID)
+                let activation = await manager.requestWorkspaceSwitch(to: workspace, saveState: true)
+                XCTAssertTrue(activation.didSwitch)
+                XCTAssertEqual(manager.activeWorkspaceID, Fixture.requestedID)
             }
         }
 
@@ -1835,7 +1881,7 @@ import XCTest
                 let hold = f.holdInitialResolution(manager)
                 await window.joinDomainWorkspaceBridgeForTesting()
                 XCTAssertNil(manager.workspace(withID: Fixture.requestedID))
-                XCTAssertNotNil(manager.workspace(withID: recovery.id))
+                XCTAssertNil(manager.workspace(withID: recovery.id), "authority-backed init skips stale legacy index")
 
                 let entry = f.restoreEntry(for: Fixture.requestedID, window: window)
                 let restored = Signal("catalog-gated restore completion")
@@ -2336,6 +2382,43 @@ import XCTest
 
         // MARK: 7. Missing Default is created, then activated
 
+        func testStartupJoinsBridgeOwnedDefaultCreationBeforeFinishingInitialization() async throws {
+            try await Fixture.run(seeds: []) { f in
+                let window = f.makeWindow()
+                let manager = window.workspaceManager
+                let startup = f.holdInitialResolution(manager)
+                await window.joinDomainWorkspaceBridgeForTesting()
+                try await f.wait(startup.entered)
+
+                let publication = f.makeGate()
+                let entered = Signal("bridge has claimed Default creation")
+                manager.systemWorkspaceCreationWillPublishHandlerForTesting = { _ in
+                    await entered.fire()
+                    await publication.wait()
+                }
+                defer { manager.systemWorkspaceCreationWillPublishHandlerForTesting = nil }
+                window.restartDomainWorkspaceProjectionForTesting()
+                try await f.wait(entered)
+                let workspaceID = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace)?.id)
+                startup.gate.release()
+                try await AsyncTestWait.waitUntil("startup waits for the exact Default creation") {
+                    manager.systemWorkspaceCreationWaiters[workspaceID]?.isEmpty == false
+                }
+                XCTAssertFalse(manager.isInitialized)
+                XCTAssertNil(manager.activeWorkspaceID)
+                let provisional = await f.runtime.workspaceStore.snapshot()
+                XCTAssertTrue(provisional.workspaces.isEmpty)
+
+                publication.release()
+                await manager.awaitInitialized()
+                XCTAssertEqual(manager.activeWorkspaceID, workspaceID)
+                let published = await f.runtime.workspaceStore.snapshot()
+                XCTAssertEqual(published.workspaces.map(\.document.workspaceID), [workspaceID])
+                XCTAssertEqual(published.workspaces.first?.document.metadata.isSystemWorkspace, true)
+                XCTAssertNil(manager.systemWorkspaceCreationWaiters[workspaceID])
+            }
+        }
+
         func testMissingDefaultIsCreatedBeforeInitialActivation() async throws {
             try await Fixture.run(seeds: Fixture.userOnlySeeds) { f in
                 let window = f.makeWindow()
@@ -2676,7 +2759,8 @@ import XCTest
                 let hold = f.holdInitialResolution(manager)
                 let chooser = f.makeChooserRecorder(manager: manager)
                 let bridge = try XCTUnwrap(window.domainWorkspacePresentationBridgeForTesting)
-                XCTAssertNotNil(manager.workspace(withID: ghost.id))
+                XCTAssertNil(manager.workspace(withID: ghost.id), "authority-backed init skips legacy ghost")
+                manager.workspaces = [ghost]
                 let failure = DomainCommandOutcome(
                     operationID: UUID(), disposition: .failed, before: nil, after: nil,
                     catalogRevision: before.catalogRevision, resultingDigest: nil
@@ -2805,10 +2889,9 @@ import XCTest
                 let heldEntries = await cold.gate.entries
                 XCTAssertEqual(heldEntries, 1)
                 for (window, chooser) in zip(windows, choosers) {
-                    XCTAssertEqual(
-                        Set(window.workspaceManager.workspaces.map(\.id)),
-                        Fixture.standardIDs,
-                        "Constructor rows must really exist while authority is held"
+                    XCTAssertTrue(
+                        window.workspaceManager.workspaces.isEmpty,
+                        "Authority-backed init must not synchronously load legacy constructor rows while authority is held"
                     )
                     XCTAssertNil(f.projectionState(for: window).catalogCheckpoint)
                     XCTAssertEqual(chooser.emitted, [.loading])
@@ -2986,7 +3069,7 @@ import XCTest
                 route.evaluateInitialRouteIfNeeded()
                 let routeStart = selection.routes.count
                 let chooser = f.makeChooserRecorder(manager: manager)
-                XCTAssertNotNil(manager.workspace(withID: ghost.id), "Constructor must actually load the stale ghost")
+                XCTAssertNil(manager.workspace(withID: ghost.id), "Authority-backed constructor must not load stale legacy ghost")
                 await window.joinDomainWorkspaceBridgeForTesting()
                 for query in [WorkspaceChooserQuery.compact(maxRecent: 5), .expanded(collection: .saved, searchText: "")] {
                     let value = try chooser.consume(query)
@@ -5199,7 +5282,8 @@ import XCTest
             try await Fixture.run(seeds: seeds, unavailableSeedIDs: [Fixture.requestedID, missingCID]) { f in
                 try await f.deleteAndRestoreLegacyGhost(ghost)
                 let (window, manager, chooser, _) = await f.makeWindowWithHeldInitialProjection()
-                XCTAssertNotNil(manager.workspace(withID: ghostID), "constructor really loads the decodable ghost")
+                XCTAssertNil(manager.workspace(withID: ghostID), "authority-backed constructor skips legacy ghost")
+                manager.workspaces = [ghost]
                 let hosts = [WorkspaceLandingView.LayoutStyle.compact, .expanded].map { layout in
                     let host = NSHostingView(rootView: WorkspaceLandingView(
                         workspaceManager: manager, onOpenWorkspace: { _ in }, onManageWorkspaces: {}, onSelectFolder: {},
@@ -5340,6 +5424,7 @@ import XCTest
                 WindowStatesManager.shared.allWindows = []
                 defer { WindowStatesManager.shared.allWindows = previousWindows }
                 let snapshot = await f.runtime.workspaceStore.snapshot()
+                manager.workspaces = try f.decoded(snapshot)
                 let system = try XCTUnwrap(snapshot.workspaces.first { $0.document.workspaceID == Fixture.defaultID })
                 // A baseline-only floor above the authority makes the cleanup's own application stale.
                 manager.applyDomainAuthorityBaseline(
@@ -6031,6 +6116,7 @@ import XCTest
                 let generation = manager.domainCatalogReconciliationGeneration
                 let applications = events.catalogCheckpoints.count
                 let snapshot = await f.runtime.workspaceStore.snapshot()
+                manager.workspaces = try f.decoded(snapshot)
                 let system = try XCTUnwrap(snapshot.workspaces.first { $0.document.workspaceID == Fixture.defaultID })
                 var reads = 0
                 manager.beforeFailedSaveCatalogApplicationForTesting = { actual in
@@ -6397,7 +6483,8 @@ import XCTest
                 try await f.deleteAndRestoreLegacyGhost(ghost)
                 let manager = f.makeManager()
                 let chooser = f.makeChooserRecorder(manager: manager)
-                XCTAssertNotNil(manager.workspace(withID: ghost.id), "the constructor really loads the ghost")
+                XCTAssertNil(manager.workspace(withID: ghost.id), "authority-backed constructor skips legacy ghost")
+                manager.workspaces = [ghost]
                 let base = await f.runtime.workspaceStore.snapshot()
                 let gate = f.makeGate()
                 let prepared = Signal("pending creation stopped before authority publication")
@@ -6963,6 +7050,7 @@ import XCTest
                 for policy in [DomainCatalogRootMapPolicy.snapshotMetadata, .decodedModels] {
                     let manager = f.makeManager()
                     let chooser = f.makeChooserRecorder(manager: manager)
+                    manager.workspaces = try f.decoded(base)
                     let a = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == Fixture.aardvarkID })
                     var protectedTab = try XCTUnwrap(manager.workspaces[a].composeTabs.first)
                     protectedTab.name = "Protected local tab"

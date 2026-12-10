@@ -202,11 +202,21 @@ struct ManageWorkspacesView: View {
     }
 
     private var autoRestoreToggle: some View {
-        Toggle("Restore workspaces on launch", isOn: $windowRegistry.autoRestoreWorkspacesEnabled)
-            .toggleStyle(.checkbox)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: 8) {
+            Text("On launch:")
+                .foregroundColor(.secondary)
+            Picker("On launch", selection: $windowRegistry.startupRestorePolicy) {
+                ForEach(WindowStartupRestorePolicy.allCases, id: \.self) { policy in
+                    Text(policy.displayTitle).tag(policy)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder

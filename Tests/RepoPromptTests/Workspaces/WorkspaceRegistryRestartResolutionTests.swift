@@ -120,11 +120,8 @@ import XCTest
                 windowID: -830
             )
             let restartedManager = makeManager(windowID: -830, domainWorkspaceAuthorityClient: restartedClient)
-            XCTAssertEqual(
-                Set(restartedManager.workspaces.map(\.id)),
-                legacyIDs,
-                "Precondition: construction-time load still reads the frozen legacy index."
-            )
+            XCTAssertTrue(restartedManager.workspaces.isEmpty, "Authority-backed construction must not load the legacy corpus.")
+            XCTAssertEqual(try Set(legacyIndexEntries().map(\.id)), legacyIDs)
             await restartedManager.awaitInitialized()
 
             let restartedSnapshot = await restartedRuntime.workspaceStore.snapshot()

@@ -38,6 +38,15 @@ class WindowState: ObservableObject {
 
     let windowID: Int
 
+    /// Why this window was created (`nil` for SwiftUI's own launch/reopen window).
+    let openIntent: MainWindowOpenIntent?
+
+    /// Pending frame/tab-group restoration applied as soon as `nsWindow` (and any tab host) attaches.
+    var pendingRestorePlacement: WindowRestorePlacementPlanner.Placement?
+
+    /// Snapshot-relative tab order recorded when restoring into a native tab group.
+    var restoredTabOrderIndex: Int?
+
     @Published var kind: WindowKind = .standard
 
     // MARK: - Focus Tracking
@@ -438,13 +447,18 @@ class WindowState: ObservableObject {
         )
     }
 
-    convenience init(domainRuntime: MCPDomainRuntime, automaticProviderModelDiscoveryEnabled: Bool = true) {
+    convenience init(
+        domainRuntime: MCPDomainRuntime,
+        automaticProviderModelDiscoveryEnabled: Bool = true,
+        openRequestID: UUID? = nil
+    ) {
         self.init(
             contextBuilderProviderFactory: nil,
             loadStoredAPISettingsDataOnInit: true,
             codexModelPollingService: .shared,
             automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
-            domainRuntimeOverride: domainRuntime
+            domainRuntimeOverride: domainRuntime,
+            openRequestID: openRequestID
         )
     }
 
@@ -562,6 +576,26 @@ class WindowState: ObservableObject {
             )
         }
 
+        convenience init(
+            openRequestID: UUID? = nil,
+            openIntentOverride: MainWindowOpenIntent?? = nil,
+            windowStatesManager: WindowStatesManager,
+            domainRuntime: MCPDomainRuntime? = nil,
+            loadStoredAPISettingsDataOnInit: Bool = false,
+            automaticProviderModelDiscoveryEnabled: Bool = false
+        ) {
+            self.init(
+                contextBuilderProviderFactory: nil,
+                loadStoredAPISettingsDataOnInit: loadStoredAPISettingsDataOnInit,
+                codexModelPollingService: .shared,
+                automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
+                domainRuntimeOverride: domainRuntime,
+                openRequestID: openRequestID,
+                openIntentOverride: openIntentOverride,
+                windowStatesManagerOverride: windowStatesManager
+            )
+        }
+
     #endif
 
     private init(
@@ -577,13 +611,18 @@ class WindowState: ObservableObject {
         agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil,
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
         visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
-        mcpTransport: MCPService? = nil
+        mcpTransport: MCPService? = nil,
+        openRequestID: UUID? = nil,
+        openIntentOverride: MainWindowOpenIntent?? = nil,
+        windowStatesManagerOverride: WindowStatesManager? = nil
     ) {
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
-        let manager = WindowStatesManager.shared
+        let manager = windowStatesManagerOverride ?? WindowStatesManager.shared
+        let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)
+        openIntent = intent
 
-        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow()
+        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow(intent: intent)
         let deferredInitialAgentSystemWorkspaceRefresh = claimedInitialRefreshDeferral != nil
         claimedInitialRefreshDeferralID = claimedInitialRefreshDeferral?.id
         claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
