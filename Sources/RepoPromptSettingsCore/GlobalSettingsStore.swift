@@ -68,7 +68,19 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
     @Published package private(set) var sessionDismissedPersistenceBlockReason: GlobalSettingsPersistenceBlockReason?
 
     package var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
-    package var scalarPreferences = GlobalScalarPreferences()
+    private let automaticWakePauseSubject = PassthroughSubject<Bool, Never>()
+    package var automaticWakePauseChanges: AnyPublisher<Bool, Never> {
+        automaticWakePauseSubject.eraseToAnyPublisher()
+    }
+
+    package var scalarPreferences = GlobalScalarPreferences() {
+        didSet {
+            let paused = automaticWakesPaused()
+            if paused != (oldValue.agentMode?.automaticWakesPaused ?? false) {
+                automaticWakePauseSubject.send(paused)
+            }
+        }
+    }
 
     private static let defaultAppearanceModeRaw = "System"
     private static let defaultFilePathDisplayOptionRaw = "Full"
@@ -1417,6 +1429,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
             settings.subagentDefaultWaitSeconds = proposedValue
         }
         return true
+    }
+
+    package func automaticWakesPaused() -> Bool {
+        scalarPreferences.agentMode?.automaticWakesPaused ?? false
+    }
+
+    package func setAutomaticWakesPaused(_ paused: Bool, commit: Bool = true) {
+        guard automaticWakesPaused() != paused else { return }
+        updateAgentModeScalar(commit: commit) { $0.automaticWakesPaused = paused }
     }
 
     /// Zero disables proactive compaction. Invalid persisted values fall back to the default.

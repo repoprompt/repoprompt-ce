@@ -2,6 +2,7 @@ import Foundation
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
 import RepoPromptInstrumentation
+import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
     // MARK: - Routine wake interval
@@ -875,8 +876,15 @@ extension AgentSessionLinkExecutionRuntime {
         endpoint: DomainAgentSessionLinkEndpointIdentity,
         basis: AgentSessionLinkWakeAdmissionDecision.Basis? = nil
     ) -> AgentSessionLinkAutoWakeAdmission {
-        let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
         let isManual = basis == .manual
+        if !isManual, GlobalSettingsStore.shared.automaticWakesPaused() {
+            return AgentSessionLinkAutoWakeAdmission(
+                routineLanesBeforeInterval: [:], hasConcreteEntryBeforeInterval: false,
+                overflowAloneMayWakeBeforeInterval: false, admittingAttentionOccurrences: [],
+                routineDeferredUntil: nil, isManual: false
+            )
+        }
+        let lanesByReference = agentSessionLinkAutoWakeLanesByReference(snapshot)
         let selectedLanes = isManual
             ? lanesByReference
             : agentSessionLinkLiveSelectedAutoWakeLanes(snapshot, session: session)

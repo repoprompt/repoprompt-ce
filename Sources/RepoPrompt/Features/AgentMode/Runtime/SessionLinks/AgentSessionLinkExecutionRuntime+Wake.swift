@@ -1090,6 +1090,33 @@ extension AgentSessionLinkExecutionRuntime {
         agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
     }
 
+    /// Reconcile only live runtime members on the settings edge, never during presentation.
+    func agentSessionLinkAutomaticWakePauseDidChange(_ paused: Bool) {
+        for session in sessions.values {
+            session.oversight.invalidatePeriodicIdleSpan()
+            if paused, let attempt = session.oversight.pendingAutoWake, !attempt.isManual {
+                cancelAgentSessionLinkAutoWake(for: attempt.observerEndpoint, reason: .settingDisabled)
+            }
+            guard commands.isAvailable(), scope?.isRetiring == false,
+                  let sessionID = session.activeAgentSessionID,
+                  session.oversight.periodicIdleWakeEnabled || agentSessionLinkPassiveNoticesBySessionID[sessionID] != nil,
+                  let endpoint = agentSessionLinkObserverEndpoint(tabID: session.tabID)
+            else { continue }
+            if paused {
+                if session.oversight.snoozeDeadlineTask != nil {
+                    agentSessionLinkRearmAutoWakeSnoozeDeadlineTask(endpoint: endpoint, session: session)
+                }
+            } else {
+                if let snapshot = agentSessionLinkCurrentPassiveSnapshot(for: endpoint) {
+                    agentSessionLinkNoteAutoWakeOpportunity(snapshot, endpoint: endpoint)
+                }
+                if session.oversight.periodicIdleWakeEnabled {
+                    agentSessionLinkReconcilePeriodicWake(for: endpoint)
+                }
+            }
+        }
+    }
+
     /// Re-drives this observer's already-published passive snapshot through the ordinary Auto-wake
     /// entry point, without changing anything about the queue.
     ///
