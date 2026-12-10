@@ -1103,6 +1103,7 @@ import XCTest
                 workspaceActivityCoordinator: coordinator
             )
             await manager.awaitInitialized()
+            manager.workspaces = [target]
             let targetInManager = try XCTUnwrap(manager.workspace(withID: target.id))
             let activation = await manager.switchWorkspace(to: targetInManager, saveState: false)
             XCTAssertTrue(activation.didSwitch, "Expected the deletion target to be active")
@@ -1382,6 +1383,7 @@ import XCTest
                 workspaceActivityCoordinator: coordinator
             )
             await manager.awaitInitialized()
+            manager.workspaces = [target]
             let targetInManager = try XCTUnwrap(manager.workspace(withID: target.id))
             let activation = await manager.switchWorkspace(to: targetInManager, saveState: false)
             XCTAssertTrue(activation.didSwitch, "Expected the deletion target to be active")
@@ -1466,6 +1468,7 @@ import XCTest
                 workspaceActivityCoordinator: coordinator
             )
             await manager.awaitInitialized()
+            manager.workspaces = [previous, target]
             let previousInManager = try XCTUnwrap(manager.workspace(withID: previous.id))
             let targetInManager = try XCTUnwrap(manager.workspace(withID: target.id))
             let previousActivation = await manager.switchWorkspace(to: previousInManager, saveState: false)
@@ -1533,6 +1536,7 @@ import XCTest
                 )
             )
             await manager.awaitInitialized()
+            manager.workspaces = [target]
             let targetInManager = try XCTUnwrap(manager.workspace(withID: target.id))
             var staleRename = targetInManager
             staleRename.name = "Stale rename after deletion"

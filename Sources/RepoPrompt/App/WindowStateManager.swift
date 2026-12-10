@@ -16,12 +16,29 @@ import Foundation
 import KeyboardShortcuts
 import SwiftUI
 
-struct WindowSessionSnapshot: Codable {
+struct WindowSessionSnapshot: Codable, Equatable {
     var version: Int
     var windows: [WindowSessionEntry]
 }
 
-struct WindowSessionEntry: Codable {
+/// How the saved window session loaded. Only `.missing`, `.loaded`, and a backed-up `.unreadable`
+/// file may lead to the session file being written; a file this build cannot safely replace is
+/// never overwritten.
+enum WindowSessionLoadResult: Equatable {
+    case missing
+    case loaded(WindowSessionSnapshot)
+    /// Unreadable or undecodable. The file was moved aside to `backupURL` (restore starts empty);
+    /// when it could not be moved, `backupURL` is nil and this run never writes the session.
+    case unreadable(backupURL: URL?)
+    /// Written by a newer build. Left untouched, and this run never writes the session.
+    case unsupportedVersion(Int)
+
+    var snapshot: WindowSessionSnapshot? {
+        if case let .loaded(snapshot) = self { snapshot } else { nil }
+    }
+}
+
+struct WindowSessionEntry: Codable, Equatable {
     var windowKind: WindowKind
     var workspaceID: UUID?
     var workspaceName: String?
@@ -35,6 +52,44 @@ struct WindowSessionEntry: Codable {
     /// the new-window seeding from the global default; an explicit value is restored per window
     /// and never written back to that default (#143).
     var mcpToolsEnabled: Bool?
+    /// Serialized `NSWindow.frame` string (`NSStringFromRect`); optional for backward compatibility.
+    var frame: String?
+    /// Snapshot-local tab-group identifier for windows that were native tabs of one window.
+    var tabGroup: Int?
+    /// Durable timestamp of when the user last focused this window (survives app deactivation before quit).
+    var lastFocusedAt: Date?
+    /// Number of consecutive launches on which this entry failed to reopen.
+    var restoreFailureCount: Int?
+
+    init(
+        windowKind: WindowKind,
+        workspaceID: UUID?,
+        workspaceName: String?,
+        isSystemWorkspace: Bool,
+        isEphemeral: Bool,
+        primaryRepoPath: String?,
+        lastFocused: Bool,
+        workspaceInstanceNumber: Int? = nil,
+        mcpToolsEnabled: Bool? = nil,
+        frame: String? = nil,
+        tabGroup: Int? = nil,
+        lastFocusedAt: Date? = nil,
+        restoreFailureCount: Int? = nil
+    ) {
+        self.windowKind = windowKind
+        self.workspaceID = workspaceID
+        self.workspaceName = workspaceName
+        self.isSystemWorkspace = isSystemWorkspace
+        self.isEphemeral = isEphemeral
+        self.primaryRepoPath = primaryRepoPath
+        self.lastFocused = lastFocused
+        self.workspaceInstanceNumber = workspaceInstanceNumber
+        self.mcpToolsEnabled = mcpToolsEnabled
+        self.frame = frame
+        self.tabGroup = tabGroup
+        self.lastFocusedAt = lastFocusedAt
+        self.restoreFailureCount = restoreFailureCount
+    }
 }
 
 struct WindowSessionCaptureCandidate {
@@ -48,8 +103,42 @@ struct WindowInitialRefreshDeferral: Equatable {
 }
 
 enum WindowSessionSnapshotBuilder {
+    /// v5 adds optional `frame`, `tabGroup`, `lastFocusedAt`, and `restoreFailureCount`;
+    /// v1–v4 snapshots decode unchanged.
+    static let currentVersion = 5
+
+    /// Keeps `items` in order, except that members of one tab group are moved together to the
+    /// position of the group's first member, ordered by their tab index.
+    static func orderedByTabGroup<Item, Group: Hashable>(
+        _ items: [Item],
+        group: (Item) -> Group?,
+        tabIndex: (Item) -> Int?
+    ) -> [Item] {
+        var members: [Group: [(offset: Int, item: Item)]] = [:]
+        for (offset, item) in items.enumerated() {
+            if let key = group(item) {
+                members[key, default: []].append((offset, item))
+            }
+        }
+        var emitted = Set<Group>()
+        var result: [Item] = []
+        result.reserveCapacity(items.count)
+        for item in items {
+            guard let key = group(item) else {
+                result.append(item)
+                continue
+            }
+            guard emitted.insert(key).inserted else { continue }
+            let ordered = (members[key] ?? []).sorted {
+                (tabIndex($0.item) ?? Int.max, $0.offset) < (tabIndex($1.item) ?? Int.max, $1.offset)
+            }
+            result.append(contentsOf: ordered.map(\.item))
+        }
+        return result
+    }
+
     static func build(
-        version: Int,
+        version: Int = currentVersion,
         candidates: [WindowSessionCaptureCandidate],
         excludedWindowIDs: Set<Int>,
         unclaimedRestoreEntries: [WindowSessionEntry] = []
@@ -203,30 +292,77 @@ actor WindowSessionDiskWriter {
         }
     }
 
-    func load() -> WindowSessionSnapshot? {
+    private struct VersionProbe: Decodable {
+        let version: Int
+    }
+
+    func loadResult() -> WindowSessionLoadResult {
         #if DEBUG
             let startMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            #if DEBUG
+                if let startMS {
+                    WorkspaceRestorePerfLog.log(
+                        "restore.sessionDiskLoad status=missing duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
+                    )
+                }
+            #endif
+            return .missing
+        }
         do {
             let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
+            if let probe = try? decoder.decode(VersionProbe.self, from: data),
+               probe.version > WindowSessionSnapshotBuilder.currentVersion
+            {
+                #if DEBUG
+                    if let startMS {
+                        WorkspaceRestorePerfLog.log(
+                            "restore.sessionDiskLoad status=unsupportedVersion version=\(probe.version) maxSupported=\(WindowSessionSnapshotBuilder.currentVersion) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
+                        )
+                    }
+                #endif
+                return .unsupportedVersion(probe.version)
+            }
             let snapshot = try decoder.decode(WindowSessionSnapshot.self, from: data)
             #if DEBUG
                 if let startMS {
                     WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=success entries=\(snapshot.windows.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
+                        "restore.sessionDiskLoad status=success version=\(snapshot.version) entries=\(snapshot.windows.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path)"
                     )
                 }
             #endif
-            return snapshot
+            return .loaded(snapshot)
         } catch {
+            let backupURL = moveAsideUnreadableSessionFile()
             #if DEBUG
                 if let startMS {
                     WorkspaceRestorePerfLog.log(
-                        "restore.sessionDiskLoad status=missingOrFailed duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path) error=\(String(describing: error))"
+                        "restore.sessionDiskLoad status=unreadable backedUp=\(backupURL != nil) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: startMS)) file=\(fileURL.path) error=\(String(describing: error))"
                     )
                 }
             #endif
+            return .unreadable(backupURL: backupURL)
+        }
+    }
+
+    func load() -> WindowSessionSnapshot? {
+        loadResult().snapshot
+    }
+
+    private func moveAsideUnreadableSessionFile() -> URL? {
+        let timestamp = Int(Date().timeIntervalSince1970)
+        let directory = fileURL.deletingLastPathComponent()
+        let baseName = fileURL.deletingPathExtension().lastPathComponent
+        let ext = fileURL.pathExtension
+        let suffix = ext.isEmpty ? "" : ".\(ext)"
+        let backupURL = directory.appendingPathComponent("\(baseName).corrupt-\(timestamp)-\(UUID().uuidString.prefix(8))\(suffix)")
+        do {
+            try FileManager.default.moveItem(at: fileURL, to: backupURL)
+            return backupURL
+        } catch {
+            print("Failed to move aside unreadable window session snapshot: \(error)")
             return nil
         }
     }
@@ -273,30 +409,56 @@ class WindowStatesManager: ObservableObject {
     /// Prevent accidental secondary instances
     let agentRuntimeStore: AgentSessionRuntimeStore
 
-    private init(windowSessionFileURL: URL = WindowSessionStore.sessionFileURL(), agentRuntimeStore: AgentSessionRuntimeStore? = nil) {
+    private init(
+        windowSessionFileURL: URL = WindowSessionStore.sessionFileURL(),
+        agentRuntimeStore: AgentSessionRuntimeStore? = nil,
+        touchesProcessWideState: Bool = true,
+        startupRestorePolicyOverride: WindowStartupRestorePolicy? = nil,
+        restoreConfiguration: WindowRestoreCoordinator.Configuration = WindowRestoreCoordinator.Configuration(),
+        openMainWindow: ((MainWindowOpenIntent) throws -> Void)? = nil,
+        discardPendingIntent: ((MainWindowOpenIntent) -> Void)? = nil,
+        isOpenerAvailable: (() -> Bool)? = nil,
+        openMainWindowTimeout: Duration = AppWindowOpener.pendingIntentLifetime
+    ) {
         self.agentRuntimeStore = agentRuntimeStore ?? .shared
+        self.touchesProcessWideState = touchesProcessWideState
+        customOpenMainWindow = openMainWindow
+        customDiscardPendingIntent = discardPendingIntent
+        customIsOpenerAvailable = isOpenerAvailable
+        self.openMainWindowTimeout = openMainWindowTimeout
         windowSessionWriter = WindowSessionDiskWriter(fileURL: windowSessionFileURL)
+        restoreCoordinator = WindowRestoreCoordinator(configuration: restoreConfiguration)
         modelRouterRuntime.usageBalancer = providerQuotaRuntime.usageAdvisor
-        autoRestoreWorkspacesEnabled = UserDefaults.standard.object(forKey: WindowStatesManager.autoRestoreDefaultsKey) as? Bool ?? false
-        GlobalSettingsStore.shared.objectWillChange
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self, !self.isTerminating else { return }
-                updateKeyboardShortcutsState()
-            }
-            .store(in: &focusCancellables)
-        for name in [
-            NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
-            NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-            NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
-            UserDefaults.didChangeNotification
-        ] {
-            NotificationCenter.default.publisher(for: name)
+
+        let initialPolicy = startupRestorePolicyOverride ?? Self.loadStoredStartupRestorePolicy()
+        isSyncingRestorePreference = true
+        startupRestorePolicy = initialPolicy
+        autoRestoreWorkspacesEnabled = initialPolicy.restoresSavedWindows
+        isSyncingRestorePreference = false
+
+        configureRestoreCoordinator()
+
+        if touchesProcessWideState {
+            GlobalSettingsStore.shared.objectWillChange
                 .receive(on: RunLoop.main)
-                .sink { [weak self] _ in self?.updateKeyboardShortcutsState() }
+                .sink { [weak self] _ in
+                    guard let self, !self.isTerminating else { return }
+                    updateKeyboardShortcutsState()
+                }
                 .store(in: &focusCancellables)
+            for name in [
+                NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification,
+                UserDefaults.didChangeNotification
+            ] {
+                NotificationCenter.default.publisher(for: name)
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in self?.updateKeyboardShortcutsState() }
+                    .store(in: &focusCancellables)
+            }
+            updateKeyboardShortcutsState()
         }
-        updateKeyboardShortcutsState()
     }
 
     // ──────────────────────────────────────────────────────────────
@@ -344,23 +506,68 @@ class WindowStatesManager: ObservableObject {
 
     /// Any incoming URLs that arrived before a window was ready
     @Published var pendingURLs: [URL] = []
-    @Published var autoRestoreWorkspacesEnabled: Bool = false {
+    @Published var startupRestorePolicy: WindowStartupRestorePolicy = .workspaceChooser {
         didSet {
-            UserDefaults.standard.set(autoRestoreWorkspacesEnabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
+            guard !isSyncingRestorePreference else { return }
+            isSyncingRestorePreference = true
+            defer { isSyncingRestorePreference = false }
+            let enabled = startupRestorePolicy.restoresSavedWindows
+            if autoRestoreWorkspacesEnabled != enabled {
+                autoRestoreWorkspacesEnabled = enabled
+            }
+            if touchesProcessWideState {
+                UserDefaults.standard.set(startupRestorePolicy.rawValue, forKey: WindowStatesManager.startupRestorePolicyDefaultsKey)
+                UserDefaults.standard.set(enabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
+            }
         }
     }
+
+    @Published var autoRestoreWorkspacesEnabled: Bool = false {
+        didSet {
+            guard !isSyncingRestorePreference else { return }
+            isSyncingRestorePreference = true
+            defer { isSyncingRestorePreference = false }
+            let nextPolicy: WindowStartupRestorePolicy = if autoRestoreWorkspacesEnabled {
+                startupRestorePolicy == .lastActiveWindow ? .lastActiveWindow : .allSavedWindows
+            } else {
+                .workspaceChooser
+            }
+            if startupRestorePolicy != nextPolicy {
+                startupRestorePolicy = nextPolicy
+            }
+            if touchesProcessWideState {
+                UserDefaults.standard.set(nextPolicy.rawValue, forKey: WindowStatesManager.startupRestorePolicyDefaultsKey)
+                UserDefaults.standard.set(autoRestoreWorkspacesEnabled, forKey: WindowStatesManager.autoRestoreDefaultsKey)
+            }
+        }
+    }
+
+    private var isSyncingRestorePreference = false
 
     /// We keep references to the focus-change cancellables (if we needed direct Combine usage),
     /// but in this example we rely on a callback approach from each WindowState.
     private var focusCancellables = Set<AnyCancellable>()
 
     private static let autoRestoreDefaultsKey = "autoRestoreWorkspacesEnabled_v2"
+    private static let startupRestorePolicyDefaultsKey = "startupRestorePolicy_v1"
+
+    private static func loadStoredStartupRestorePolicy() -> WindowStartupRestorePolicy {
+        if let raw = UserDefaults.standard.string(forKey: startupRestorePolicyDefaultsKey),
+           let parsed = WindowStartupRestorePolicy(rawValue: raw)
+        {
+            return parsed
+        }
+        let legacyEnabled = UserDefaults.standard.object(forKey: autoRestoreDefaultsKey) as? Bool ?? false
+        return legacyEnabled ? .allSavedWindows : .workspaceChooser
+    }
 
     /// Promotes the Pro default for auto-restore only when the user has never
     /// explicitly picked a value for this setting.
     static func applyProAutoRestoreDefaultIfUnset() {
-        guard UserDefaults.standard.object(forKey: autoRestoreDefaultsKey) == nil else { return }
-        shared.autoRestoreWorkspacesEnabled = true
+        guard UserDefaults.standard.object(forKey: startupRestorePolicyDefaultsKey) == nil,
+              UserDefaults.standard.object(forKey: autoRestoreDefaultsKey) == nil
+        else { return }
+        shared.startupRestorePolicy = .allSavedWindows
     }
 
     /// Monotonically-increasing "next instance number" per workspace ID.
@@ -383,9 +590,11 @@ class WindowStatesManager: ObservableObject {
     /// Each waiter is waiting for a new window to be registered that wasn't in the excluded set.
     private struct WindowOpenWaiter {
         let id: UUID
+        let intentRequestID: UUID
         let excludeWindowIDs: Set<Int>
         let expectedInitialRefreshDeferralID: UUID?
         let restoreWorkspaceID: UUID?
+        let timeoutTask: Task<Void, Never>?
         let continuation: CheckedContinuation<WindowState, Error>
 
         var defersInitialAgentSystemWorkspaceRefresh: Bool {
@@ -397,6 +606,19 @@ class WindowStatesManager: ObservableObject {
     private var pendingInitialRefreshDeferrals: [WindowInitialRefreshDeferral] = []
 
     private let windowSessionWriter: WindowSessionDiskWriter
+    private let restoreCoordinator: WindowRestoreCoordinator
+    private let touchesProcessWideState: Bool
+    private let customOpenMainWindow: ((MainWindowOpenIntent) throws -> Void)?
+    private let customDiscardPendingIntent: ((MainWindowOpenIntent) -> Void)?
+    private let customIsOpenerAvailable: (() -> Bool)?
+    private let openMainWindowTimeout: Duration
+    private var placementPlanner = WindowRestorePlacementPlanner()
+    private var suppressSessionWritesForRun = false
+    private var lastUserFocusedWindowID: Int?
+    private var lastUserFocusedAtByWindowID: [Int: Date] = [:]
+    #if DEBUG
+        private var legacyTestUnclaimedRestoreEntries: [WindowSessionEntry]?
+    #endif
     private var explicitlyClosingWindowIDs: Set<Int> = []
     /// A closing window may leave `allWindows` before app termination starts. Weak retention
     /// lets termination join any still-live teardown without extending the window's lifetime.
@@ -405,9 +627,7 @@ class WindowStatesManager: ObservableObject {
     // Capture participants at the synchronous termination fence so their process owners survive
     // until Context Builder and Agent Mode teardown have both joined.
     private var terminationWindowSnapshot: [WindowState] = []
-    private var restoreQueue: [WindowSessionEntry] = []
     private var hasLoadedRestoreSession = false
-    private var restorePersistenceGate = WindowSessionRestorePersistenceGate()
     private struct WorkspaceLinkRestoreWaiter {
         let workspaceID: UUID
         let openedWindowID: Int?
@@ -417,7 +637,33 @@ class WindowStatesManager: ObservableObject {
     private var workspaceLinkRestoreWaiters: [UUID: WorkspaceLinkRestoreWaiter] = [:]
 
     var isLoadingWindowRestoreSnapshot: Bool {
-        restorePersistenceGate.isRestoreSessionLoadPending
+        restoreCoordinator.isLoadingSnapshot
+    }
+
+    private var effectiveUnclaimedRestoreEntries: [WindowSessionEntry] {
+        #if DEBUG
+            if let legacyTestUnclaimedRestoreEntries {
+                return legacyTestUnclaimedRestoreEntries
+            }
+        #endif
+        return restoreCoordinator.unclaimedEntries
+    }
+
+    func isWindowDurablyLastFocused(_ windowID: Int) -> Bool? {
+        guard let lastUserFocusedWindowID,
+              allWindows.contains(where: { $0.windowID == lastUserFocusedWindowID && !$0.isClosing })
+        else { return nil }
+        return lastUserFocusedWindowID == windowID
+    }
+
+    func lastUserFocusedAt(forWindowID windowID: Int) -> Date? {
+        lastUserFocusedAtByWindowID[windowID]
+    }
+
+    func reconcilePendingTabAttachments() {
+        for window in allWindows where !window.isClosing {
+            window.applyPendingRestorePlacementIfPossible()
+        }
     }
 
     private func isWaitingForWindowRestore(workspaceID: UUID, openedWindowID: Int?) -> Bool {
@@ -425,10 +671,10 @@ class WindowStatesManager: ObservableObject {
             return allWindows.contains { $0.windowID == openedWindowID && !$0.isClosing && $0.hasUnfinishedRestoreExecution }
         }
         // A legacy entry without a UUID can still resolve by name or path. Entries with another
-        // UUID cannot supply this workspace, so they need not hold the route through the grace.
-        return isLoadingWindowRestoreSnapshot || (
-            restorePersistenceGate.pendingRestoreEntryCount > 0 && restoreQueue.contains { $0.workspaceID == workspaceID || $0.workspaceID == nil }
-        ) || allWindows.contains { !$0.isClosing && $0.hasUnfinishedRestoreExecution }
+        // UUID cannot supply this workspace, so they need not hold the route through restore.
+        return isLoadingWindowRestoreSnapshot
+            || restoreCoordinator.hasPendingSlotPotentiallyMatching(workspaceID: workspaceID)
+            || allWindows.contains { !$0.isClosing && $0.hasUnfinishedRestoreExecution }
     }
 
     /// Waits only if startup restore can still provide a window. Uses the same grace and failure
@@ -467,8 +713,6 @@ class WindowStatesManager: ObservableObject {
     /// found is genuinely gone. "Leftovers abandoned" means windows never came back, and absence
     /// proves nothing — an oversight intent in that state must survive rather than be deleted.
     private(set) var agentSessionOversightRestoreTopologyState: AgentSessionOversightRestoreTopologyState = .pending
-    /// How many restore entries the grace valve gave up on. Non-zero makes absence uncertain.
-    private var abandonedRestoreEntryCount = 0
     private var didBootstrapAgentSessionOversightIntentStore = false
 
     /// Installs the durable oversight store for this launch.
@@ -516,10 +760,99 @@ class WindowStatesManager: ObservableObject {
         guard autoRestoreWorkspacesEnabled else { return .dormantAutoRestoreDisabled }
         guard hasLoadedRestoreSession else { return .pending }
         let restoringWindows = allWindows.filter { !$0.isClosing }
-        return restorePersistenceGate.oversightTopologyState(
+        return restoreCoordinator.oversightTopologyState(
             hasPendingWindowExecution: restoringWindows.contains { $0.hasUnfinishedRestoreExecution },
-            abandonedEntryCount: abandonedRestoreEntryCount + restoringWindows.reduce(0) { $0 + $1.abandonedRestoreCount }
+            windowAbandonedCount: restoringWindows.reduce(0) { $0 + $1.abandonedRestoreCount }
         )
+    }
+
+    private func configureRestoreCoordinator() {
+        restoreCoordinator.openWindow = { [weak self] slotID in
+            guard let self else { return }
+            try triggerMainWindowOpen(intent: .restore(slotID: slotID))
+        }
+        restoreCoordinator.discardPendingSlotIntent = { [weak self] slotID in
+            self?.discardMainWindowOpenIntent(.restore(slotID: slotID))
+        }
+        restoreCoordinator.applyEntry = { [weak self] windowID, entry, snapshotIndex, completion in
+            guard let self, let state = window(withID: windowID) else {
+                completion()
+                return
+            }
+            #if DEBUG
+                WorkspaceRestorePerfLog.log(
+                    "restore.entry assign windowID=\(state.windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID)) workspaceName=\(entry.workspaceName ?? "nil") isSystem=\(entry.isSystemWorkspace) registeredWindows=\(allWindows.count)"
+                )
+            #endif
+            let placement = placementPlanner.placement(
+                for: entry,
+                windowID: windowID,
+                tabOrderIndex: snapshotIndex,
+                isWindowOpen: { [weak self] id in self?.hasWindow(id: id) ?? false }
+            )
+            state.applyRestorePlacement(placement)
+            state.applyWindowRestoreEntry(entry, completion: completion)
+        }
+        restoreCoordinator.focusWindow = { [weak self] windowID in
+            guard let self, let state = window(withID: windowID), !state.isClosing else { return }
+            lastUserFocusedWindowID = windowID
+            if lastUserFocusedAtByWindowID[windowID] == nil {
+                lastUserFocusedAtByWindowID[windowID] = Date()
+            }
+            state.nsWindow?.makeKeyAndOrderFront(nil)
+        }
+        restoreCoordinator.isOpenerAvailable = { [weak self] in
+            guard let self else { return false }
+            if let customIsOpenerAvailable {
+                return customIsOpenerAvailable()
+            }
+            if customOpenMainWindow != nil {
+                return true
+            }
+            return AppWindowOpener.shared.isAvailable
+        }
+        restoreCoordinator.onRestoreProgress = { [weak self] in
+            guard let self else { return }
+            flushDeferredWindowSessionPersistIfRestoreIdle()
+            updateWindowRestoreConsumers()
+        }
+        restoreCoordinator.onPhaseChange = { [weak self] newPhase in
+            guard let self else { return }
+            if case let .settled(outcome) = newPhase {
+                let outcomeCode = switch outcome {
+                case .disabled: 0
+                case .nothingToRestore: 1
+                case .complete: 2
+                case .incomplete: 3
+                }
+                StartupPhaseLog.mark(
+                    .restoreCoordinatorSettle,
+                    fields: [
+                        "outcome": outcomeCode,
+                        "slots": restoreCoordinator.slots.count,
+                        "failed": restoreCoordinator.failedSlotCount
+                    ]
+                )
+                flushDeferredWindowSessionPersistIfRestoreIdle()
+            }
+            updateWindowRestoreConsumers()
+        }
+    }
+
+    private func triggerMainWindowOpen(intent: MainWindowOpenIntent) throws {
+        if let customOpenMainWindow {
+            try customOpenMainWindow(intent)
+        } else {
+            try AppWindowOpener.shared.openMainWindow(intent: intent)
+        }
+    }
+
+    private func discardMainWindowOpenIntent(_ intent: MainWindowOpenIntent) {
+        if let customDiscardPendingIntent {
+            customDiscardPendingIntent(intent)
+        } else if customOpenMainWindow == nil {
+            AppWindowOpener.shared.discardPendingIntent(intent)
+        }
     }
 
     func windowRestoreExecutionDidChange() {
@@ -569,10 +902,12 @@ class WindowStatesManager: ObservableObject {
     func loadWindowRestoreSessionIfNeeded() {
         guard !hasLoadedRestoreSession else { return }
         hasLoadedRestoreSession = true
-        guard autoRestoreWorkspacesEnabled else {
+        let policy = startupRestorePolicy
+        guard policy.restoresSavedWindows else {
             #if DEBUG
                 WorkspaceRestorePerfLog.log("restore.session skipped reason=autoRestoreDisabled registeredWindows=\(allWindows.count)")
             #endif
+            restoreCoordinator.disable()
             updateWindowRestoreConsumers()
             return
         }
@@ -580,42 +915,52 @@ class WindowStatesManager: ObservableObject {
         #if DEBUG
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
-        restorePersistenceGate.beginRestoreSessionLoad()
+        let loadSpan = StartupPhaseLog.begin(.restoreSessionLoad)
+        restoreCoordinator.beginLoading()
         Task { [weak self] in
             guard let self else { return }
-            let snapshot = await windowSessionWriter.load()
+            let loadResult = await windowSessionWriter.loadResult()
             await MainActor.run {
-                let entries = snapshot?.windows.filter { !$0.isEphemeral } ?? []
+                let snapshot: WindowSessionSnapshot?
+                let loadStatusCode: Int
+                switch loadResult {
+                case .missing:
+                    snapshot = nil
+                    loadStatusCode = 0
+                case let .loaded(loadedSnapshot):
+                    snapshot = loadedSnapshot
+                    loadStatusCode = 1
+                case let .unreadable(backupURL):
+                    snapshot = nil
+                    loadStatusCode = 2
+                    if backupURL == nil {
+                        self.suppressSessionWritesForRun = true
+                    }
+                case .unsupportedVersion:
+                    snapshot = nil
+                    loadStatusCode = 3
+                    self.suppressSessionWritesForRun = true
+                }
+
+                let entries = snapshot?.windows ?? []
                 #if DEBUG
                     if let loadStartMS {
                         WorkspaceRestorePerfLog.log(
-                            "restore.session loaded snapshotEntries=\(snapshot?.windows.count ?? 0) restoredEntries=\(entries.count) registeredWindows=\(self.allWindows.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: loadStartMS))"
+                            "restore.session loaded status=\(loadStatusCode) policy=\(policy.rawValue) snapshotEntries=\(entries.count) registeredWindows=\(self.allWindows.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: loadStartMS))"
                         )
                     }
-                    let applyStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
                 #endif
 
                 // Seed instance-number state from snapshot for deterministic restore
                 self.preseedInstanceNumberState(from: snapshot)
-
-                self.restoreQueue = entries
-                // Count every restore entry as in-progress before handing any out, so
-                // entries destined for windows that have not registered yet keep the
-                // persistence gate held (multi-window crash restore).
-                self.restorePersistenceGate.finishRestoreSessionLoad(pendingEntryCount: entries.count)
-                if !entries.isEmpty {
-                    self.applyRestoreEntriesIfPossible()
-                }
+                self.restoreCoordinator.finishLoading(entries: entries, policy: policy)
+                loadSpan.end(extraFields: [
+                    "status": loadStatusCode,
+                    "entries": entries.count,
+                    "slots": self.restoreCoordinator.slots.count
+                ])
                 self.flushDeferredWindowSessionPersistIfRestoreIdle()
-                self.scheduleLeftoverRestoreEntryGraceReleaseIfNeeded()
                 self.updateWindowRestoreConsumers()
-                #if DEBUG
-                    if let applyStartMS {
-                        WorkspaceRestorePerfLog.log(
-                            "restore.session applied restoredEntries=\(entries.count) registeredWindows=\(self.allWindows.count) remainingQueue=\(self.restoreQueue.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: applyStartMS))"
-                        )
-                    }
-                #endif
             }
         }
     }
@@ -667,6 +1012,8 @@ class WindowStatesManager: ObservableObject {
         // Capture existing window IDs to identify the new one
         let excludeWindowIDs = Set(allWindows.map(\.windowID))
         let waiterID = UUID()
+        let requestID = UUID()
+        let intent = MainWindowOpenIntent.mcp(requestID: requestID)
         let refreshDeferral = deferringInitialAgentSystemWorkspaceRefresh
             ? WindowInitialRefreshDeferral(id: UUID(), waiterID: waiterID)
             : nil
@@ -677,18 +1024,27 @@ class WindowStatesManager: ObservableObject {
         // Wait for the new window to be registered
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
+                let timeout = self.openMainWindowTimeout
+                let timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard !Task.isCancelled else { return }
+                    self?.cancelWindowOpenWaiter(id: waiterID, error: WindowOpenError.timedOut)
+                }
+
                 // Add waiter
                 windowOpenWaiters.append(WindowOpenWaiter(
                     id: waiterID,
+                    intentRequestID: requestID,
                     excludeWindowIDs: excludeWindowIDs,
                     expectedInitialRefreshDeferralID: refreshDeferral?.id,
                     restoreWorkspaceID: matchingRestoreWorkspaceID,
+                    timeoutTask: timeoutTask,
                     continuation: continuation
                 ))
 
                 // Trigger window creation via SwiftUI
                 do {
-                    try AppWindowOpener.shared.openMainWindow()
+                    try triggerMainWindowOpen(intent: intent)
                 } catch {
                     self.cancelWindowOpenWaiter(id: waiterID, error: error)
                     return
@@ -709,6 +1065,8 @@ class WindowStatesManager: ObservableObject {
             return
         }
         let waiter = windowOpenWaiters.remove(at: index)
+        waiter.timeoutTask?.cancel()
+        discardMainWindowOpenIntent(.mcp(requestID: waiter.intentRequestID))
         if waiter.defersInitialAgentSystemWorkspaceRefresh {
             cleanupInitialRefreshDeferral(waiterID: waiter.id, reason: "waiterCancelled")
         }
@@ -746,6 +1104,7 @@ class WindowStatesManager: ObservableObject {
         guard let index = windowOpenWaiterIndex(for: newState) else { return nil }
 
         let waiter = windowOpenWaiters.remove(at: index)
+        waiter.timeoutTask?.cancel()
         if waiter.defersInitialAgentSystemWorkspaceRefresh {
             verifyInitialRefreshDeferralClaim(waiter: waiter, newState: newState)
         }
@@ -754,6 +1113,29 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func windowOpenWaiterIndex(for newState: WindowState) -> Int? {
+        if case let .mcp(requestID) = newState.openIntent {
+            if let exactIndex = windowOpenWaiters.firstIndex(where: { waiter in
+                waiter.intentRequestID == requestID
+                    && !waiter.excludeWindowIDs.contains(newState.windowID)
+            }) {
+                return exactIndex
+            }
+            if newState.claimedInitialRefreshDeferralWaiterID != nil {
+                cleanupClaimedInitialRefreshDeferral(
+                    for: newState,
+                    reason: "noMatchingIntentWindowOpenWaiter"
+                )
+            }
+            return nil
+        }
+
+        if case .restore = newState.openIntent {
+            return nil
+        }
+        if case .empty = newState.openIntent {
+            return nil
+        }
+
         if let claimedWaiterID = newState.claimedInitialRefreshDeferralWaiterID,
            let claimedDeferralID = newState.claimedInitialRefreshDeferralID
         {
@@ -813,44 +1195,6 @@ class WindowStatesManager: ObservableObject {
         state.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral(refreshIfStillSystem: true)
     }
 
-    private func applyNextRestoreEntryIfAvailable(to state: WindowState, matching workspaceID: UUID? = nil) {
-        // A workspace link may open a new window after the startup grace period. It can satisfy
-        // an unclaimed entry for its own target without consuming another workspace's entry.
-        let index = if let workspaceID {
-            restoreQueue.firstIndex { $0.workspaceID == workspaceID }
-        } else {
-            restoreQueue.indices.first
-        }
-        guard let index else { return }
-        let entry = restoreQueue.remove(at: index)
-        #if DEBUG
-            WorkspaceRestorePerfLog.log(
-                "restore.entry assign windowID=\(state.windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(entry.workspaceID)) workspaceName=\(entry.workspaceName ?? "nil") isSystem=\(entry.isSystemWorkspace) remainingQueue=\(restoreQueue.count) registeredWindows=\(allWindows.count)"
-            )
-        #endif
-        let windowID = state.windowID
-        restorePersistenceGate.consumePendingRestoreEntry()
-        restorePersistenceGate.beginRestoringWindow(windowID)
-        if restoreQueue.isEmpty {
-            leftoverRestoreEntryGraceTask?.cancel()
-            leftoverRestoreEntryGraceTask = nil
-        }
-        state.applyWindowRestoreEntry(entry) { [weak self] in
-            guard let self else { return }
-            restorePersistenceGate.finishRestoringWindow(windowID)
-            flushDeferredWindowSessionPersistIfRestoreIdle()
-            updateWindowRestoreConsumers()
-        }
-    }
-
-    /// Attempt to apply restore entries to any already-registered windows.
-    private func applyRestoreEntriesIfPossible() {
-        guard !restoreQueue.isEmpty else { return }
-        for state in allWindows where !restoreQueue.isEmpty {
-            applyNextRestoreEntryIfAvailable(to: state)
-        }
-    }
-
     func registerWindowState(_ state: WindowState) {
         guard !isTerminating else {
             state.beginClose()
@@ -866,21 +1210,34 @@ class WindowStatesManager: ObservableObject {
         allWindows.append(state)
         #if DEBUG
             WorkspaceRestorePerfLog.log(
-                "restore.window registered windowID=\(state.windowID) registeredWindows=\(allWindows.count) pendingRestoreEntries=\(restoreQueue.count)"
+                "restore.window registered windowID=\(state.windowID) intent=\(String(describing: state.openIntent)) registeredWindows=\(allWindows.count) unclaimedRestoreEntries=\(effectiveUnclaimedRestoreEntries.count)"
             )
         #endif
 
-        // Notify that window count changed
-        NotificationCenter.default.post(name: .windowCountDidChange, object: nil)
+        if touchesProcessWideState {
+            // Notify that window count changed
+            NotificationCenter.default.post(name: .windowCountDidChange, object: nil)
+        }
 
         // Notify any waiters for programmatic window creation
         let restoreWorkspaceID = notifyWindowOpenWaiters(newState: state)
 
         // Listen for focus changes in the window state:
-        state.onFocusChanged = { [weak self] isFocused in
-            guard let self else { return }
-            updateKeyboardShortcutsState()
+        state.onFocusChanged = { [weak self, weak state] isFocused in
+            guard let self, let state else { return }
+            if isFocused, !restoreCoordinator.isRestoreInProgress {
+                lastUserFocusedWindowID = state.windowID
+                lastUserFocusedAtByWindowID[state.windowID] = Date()
+            }
+            if touchesProcessWideState {
+                updateKeyboardShortcutsState()
+            }
             persistWindowSession(reason: "focusChanged:\(isFocused)")
+        }
+
+        if state.isCurrentlyFocused, !restoreCoordinator.isRestoreInProgress, lastUserFocusedWindowID == nil {
+            lastUserFocusedWindowID = state.windowID
+            lastUserFocusedAtByWindowID[state.windowID] = Date()
         }
 
         // Hook into workspace switches for this window and assign a sticky instance number
@@ -918,7 +1275,11 @@ class WindowStatesManager: ObservableObject {
             persistWindowSession(reason: "settledProjectedWorkspaceSelection")
         }
 
-        applyNextRestoreEntryIfAvailable(to: state, matching: restoreWorkspaceID)
+        restoreCoordinator.windowRegistered(
+            windowID: state.windowID,
+            intent: state.openIntent,
+            matchingRestoreWorkspaceID: restoreWorkspaceID
+        )
 
         // Assign an initial instance number if the workspace is already set
         if let ws = state.workspaceManager.activeWorkspace {
@@ -941,18 +1302,20 @@ class WindowStatesManager: ObservableObject {
             }
         }
 
-        updateKeyboardShortcutsState()
-        // Idempotent: the process-wide oversight-link bridge resolves endpoints through this manager.
-        attachAgentSessionLinkBridge()
-        // Bootstrapped after the bridge has a host, so the launch load's presentation and worklist
-        // land on a manager that can already broadcast and enumerate.
-        bootstrapAgentSessionOversightIntentStoreIfNeeded()
+        if touchesProcessWideState {
+            updateKeyboardShortcutsState()
+            // Idempotent: the process-wide oversight-link bridge resolves endpoints through this manager.
+            attachAgentSessionLinkBridge()
+            // Bootstrapped after the bridge has a host, so the launch load's presentation and worklist
+            // land on a manager that can already broadcast and enumerate.
+            bootstrapAgentSessionOversightIntentStoreIfNeeded()
+        }
         updateWindowRestoreConsumers()
         persistWindowSession(reason: "registerWindow")
         #if DEBUG
             if let registerStartMS {
                 WorkspaceRestorePerfLog.log(
-                    "restore.window registerComplete windowID=\(state.windowID) registeredWindows=\(allWindows.count) remainingRestoreEntries=\(restoreQueue.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: registerStartMS))"
+                    "restore.window registerComplete windowID=\(state.windowID) registeredWindows=\(allWindows.count) unclaimedRestoreEntries=\(effectiveUnclaimedRestoreEntries.count) duration=\(WorkspaceRestorePerfLog.formatElapsedMS(since: registerStartMS))"
                 )
             }
         #endif
@@ -966,27 +1329,41 @@ class WindowStatesManager: ObservableObject {
             closingWindowReferences.removeAll { $0.value == nil || $0.value === state }
             closingWindowReferences.append(WeakWindowState(state))
         }
-        // Eager revocation for both endpoints of every link this window held. Operation-time identity
-        // revalidation still catches a missed hook, but the surviving endpoint should learn now.
-        invalidateAgentSessionLinks(forClosedWindowID: state.windowID)
-        // Retract every attention notification this window owned; its sessions are gone.
-        NotificationService.shared.agentNotifications.removeWindow(state.windowID)
+        lastUserFocusedAtByWindowID.removeValue(forKey: state.windowID)
+        if lastUserFocusedWindowID == state.windowID {
+            lastUserFocusedWindowID = allWindows
+                .filter { !$0.isClosing }
+                .compactMap { window -> (Int, Date)? in
+                    guard let date = lastUserFocusedAtByWindowID[window.windowID] else { return nil }
+                    return (window.windowID, date)
+                }
+                .max(by: { $0.1 < $1.1 })?.0
+        }
+        if touchesProcessWideState {
+            // Eager revocation for both endpoints of every link this window held. Operation-time identity
+            // revalidation still catches a missed hook, but the surviving endpoint should learn now.
+            invalidateAgentSessionLinks(forClosedWindowID: state.windowID)
+            // Retract every attention notification this window owned; its sessions are gone.
+            NotificationService.shared.agentNotifications.removeWindow(state.windowID)
+        }
         explicitlyClosingWindowIDs.remove(state.windowID)
-        // A window that closes mid-restore must not leave the persistence gate held.
-        restorePersistenceGate.finishRestoringWindow(state.windowID)
+        // A window that closes mid-restore must not leave the coordinator or persistence gate held.
+        restoreCoordinator.windowUnregistered(windowID: state.windowID)
 
         // Skip notifications and updates during termination to prevent observation crashes
         guard !isTerminating else { return }
         updateWindowRestoreConsumers()
 
-        // Notify that window count changed
-        NotificationCenter.default.post(name: .windowCountDidChange, object: nil)
+        if touchesProcessWideState {
+            // Notify that window count changed
+            NotificationCenter.default.post(name: .windowCountDidChange, object: nil)
 
-        // Inform the network manager that this window is gone
-        Task { await ServerNetworkManager.shared.clearWindowSelectionIfClosed(state.windowID) }
+            // Inform the network manager that this window is gone
+            Task { await ServerNetworkManager.shared.clearWindowSelectionIfClosed(state.windowID) }
 
-        // Then update shortcuts in case we lost a focused window
-        updateKeyboardShortcutsState()
+            // Then update shortcuts in case we lost a focused window
+            updateKeyboardShortcutsState()
+        }
 
         // Clear instance assignment for this window without reusing numbers
         clearInstanceAssignment(forWindowID: state.windowID)
@@ -1007,8 +1384,9 @@ class WindowStatesManager: ObservableObject {
     }
 
     func persistWindowSession(reason: String = "unspecified") {
+        guard !suppressSessionWritesForRun else { return }
         guard !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
-        guard restorePersistenceGate.shouldPersistNow(reason: reason) else {
+        guard restoreCoordinator.shouldPersistNow(reason: reason) else {
             #if DEBUG
                 WorkspaceRestorePerfLog.log("restore.persist deferred reason=\(reason)")
             #endif
@@ -1019,8 +1397,9 @@ class WindowStatesManager: ObservableObject {
     }
 
     func persistWindowSessionImmediately(reason: String = "unspecified") async {
+        guard !suppressSessionWritesForRun else { return }
         guard !AppLaunchConfiguration.current.suppressesWindowPersistence else { return }
-        guard restorePersistenceGate.shouldPersistNow(reason: reason) else {
+        guard restoreCoordinator.shouldPersistNow(reason: reason) else {
             // Preserve the on-disk snapshot: it is still the authoritative record of
             // the previous session while restore has not finished applying it.
             #if DEBUG
@@ -1033,54 +1412,43 @@ class WindowStatesManager: ObservableObject {
     }
 
     private func flushDeferredWindowSessionPersistIfRestoreIdle() {
-        guard let reason = restorePersistenceGate.takeFlushableDeferredReason() else { return }
+        guard !suppressSessionWritesForRun else { return }
+        guard let reason = restoreCoordinator.takeFlushableDeferredReason() else { return }
         persistWindowSession(reason: "deferredDuringRestore:\(reason)")
     }
 
-    /// How long leftover restore entries may hold the persistence gate while waiting
-    /// for their windows to re-register before the gate is released.
-    static let leftoverRestoreEntryGraceNanoseconds: UInt64 = 10_000_000_000
-
-    /// Pending release valve for restore entries whose windows never re-registered
-    /// (e.g. macOS reopened fewer windows than the snapshot recorded). Without it,
-    /// leftover entries would keep session persistence disabled for the whole run.
-    private var leftoverRestoreEntryGraceTask: Task<Void, Never>?
-
-    private func scheduleLeftoverRestoreEntryGraceReleaseIfNeeded() {
-        leftoverRestoreEntryGraceTask?.cancel()
-        leftoverRestoreEntryGraceTask = nil
-        guard !restoreQueue.isEmpty else { return }
-        leftoverRestoreEntryGraceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.leftoverRestoreEntryGraceNanoseconds)
-            guard !Task.isCancelled else { return }
-            self?.releaseLeftoverRestoreEntryGateAfterGrace()
-        }
-    }
-
-    private func releaseLeftoverRestoreEntryGateAfterGrace() {
-        leftoverRestoreEntryGraceTask = nil
-        guard restorePersistenceGate.pendingRestoreEntryCount > 0 else { return }
-        #if DEBUG
-            WorkspaceRestorePerfLog.log(
-                "restore.persist leftoverEntriesReleased pendingEntries=\(restorePersistenceGate.pendingRestoreEntryCount) remainingQueue=\(restoreQueue.count)"
-            )
-        #endif
-        abandonedRestoreEntryCount = max(abandonedRestoreEntryCount, restorePersistenceGate.pendingRestoreEntryCount)
-        restorePersistenceGate.abandonPendingRestoreEntries()
-        flushDeferredWindowSessionPersistIfRestoreIdle()
-        updateWindowRestoreConsumers()
-    }
-
-    /// Keep queued entries after the grace period releases persistence. Claiming an
-    /// entry removes it from the queue, so the restored window supplies its own capture.
+    /// Captures all live windows (keeping native tab groups contiguous in on-screen tab order)
+    /// plus any unopened/failed restore slots so a partial restore never shrinks the saved session.
     private func captureCurrentSession() -> WindowSessionSnapshot {
-        let candidates = allWindows.map { $0.sessionCaptureCandidate() }
+        var tabGroupIndices: [ObjectIdentifier: Int] = [:]
+        func tabGroupIndex(for window: WindowState) -> Int? {
+            guard let identity = window.tabGroupPosition?.group else { return nil }
+            if let existing = tabGroupIndices[identity] { return existing }
+            let next = tabGroupIndices.count
+            tabGroupIndices[identity] = next
+            return next
+        }
+
+        let orderedWindows = WindowSessionSnapshotBuilder.orderedByTabGroup(
+            allWindows,
+            group: { $0.tabGroupPosition?.group },
+            tabIndex: { $0.tabGroupPosition?.index }
+        )
+
+        let candidates = orderedWindows.map { window -> WindowSessionCaptureCandidate in
+            var candidate = window.sessionCaptureCandidate()
+            if var entry = candidate.entry {
+                entry.tabGroup = tabGroupIndex(for: window)
+                candidate = WindowSessionCaptureCandidate(windowID: candidate.windowID, entry: entry)
+            }
+            return candidate
+        }
 
         return WindowSessionSnapshotBuilder.build(
-            version: 4,
+            version: WindowSessionSnapshotBuilder.currentVersion,
             candidates: candidates,
             excludedWindowIDs: explicitlyClosingWindowIDs,
-            unclaimedRestoreEntries: restoreQueue
+            unclaimedRestoreEntries: effectiveUnclaimedRestoreEntries
         )
     }
 
@@ -1161,6 +1529,7 @@ class WindowStatesManager: ObservableObject {
                     self.closingWindowReferences.compactMap(\.value)
             )
             self.isTerminating = true
+            self.restoreCoordinator.cancelForTermination()
             self.resumeWorkspaceLinkRestoreWaitersIfReady()
             // Before any async teardown: `stopAllServers()` clears each window's MCP tools request,
             // and the final session writes must still record the user's per-window switch (#143).
@@ -1177,9 +1546,49 @@ class WindowStatesManager: ObservableObject {
 
     #if DEBUG
         /// A test-owned manager whose session snapshots go to `windowSessionFileURL`, never to the
-        /// shared Application Support session file.
-        static func makeForTesting(windowSessionFileURL: URL, agentRuntimeStore: AgentSessionRuntimeStore? = nil) -> WindowStatesManager {
-            WindowStatesManager(windowSessionFileURL: windowSessionFileURL, agentRuntimeStore: agentRuntimeStore)
+        /// shared Application Support session file. Isolated from process-wide notifications/hooks.
+        static func makeForTesting(
+            windowSessionFileURL: URL,
+            agentRuntimeStore: AgentSessionRuntimeStore? = nil,
+            startupRestorePolicy: WindowStartupRestorePolicy = .allSavedWindows,
+            restoreConfiguration: WindowRestoreCoordinator.Configuration = WindowRestoreCoordinator.Configuration(),
+            openMainWindow: ((MainWindowOpenIntent) throws -> Void)? = nil,
+            discardPendingIntent: ((MainWindowOpenIntent) -> Void)? = nil,
+            isOpenerAvailable: (() -> Bool)? = nil,
+            openMainWindowTimeout: Duration = AppWindowOpener.pendingIntentLifetime
+        ) -> WindowStatesManager {
+            WindowStatesManager(
+                windowSessionFileURL: windowSessionFileURL,
+                agentRuntimeStore: agentRuntimeStore,
+                touchesProcessWideState: false,
+                startupRestorePolicyOverride: startupRestorePolicy,
+                restoreConfiguration: restoreConfiguration,
+                openMainWindow: openMainWindow,
+                discardPendingIntent: discardPendingIntent,
+                isOpenerAvailable: isOpenerAvailable,
+                openMainWindowTimeout: openMainWindowTimeout
+            )
+        }
+
+        var restoreCoordinatorPhaseForTesting: WindowRestoreCoordinator.Phase {
+            restoreCoordinator.phase
+        }
+
+        var restoreCoordinatorSlotsForTesting: [WindowRestoreCoordinator.Slot] {
+            restoreCoordinator.slots
+        }
+
+        var isSessionWritesSuppressedForTesting: Bool {
+            suppressSessionWritesForRun
+        }
+
+        func captureCurrentSessionForTesting() -> WindowSessionSnapshot {
+            captureCurrentSession()
+        }
+
+        func recordUserFocusForTesting(windowID: Int, at date: Date = Date()) {
+            lastUserFocusedWindowID = windowID
+            lastUserFocusedAtByWindowID[windowID] = date
         }
 
         func setTerminatingForTesting(_ isTerminating: Bool) {
@@ -1206,7 +1615,7 @@ class WindowStatesManager: ObservableObject {
         }
 
         func setUnclaimedRestoreEntriesForTesting(_ entries: [WindowSessionEntry]) {
-            restoreQueue = entries
+            legacyTestUnclaimedRestoreEntries = entries.isEmpty ? nil : entries
         }
 
         /// Installs `state` (empty by default) and returns the state it replaced.
@@ -1399,7 +1808,7 @@ class WindowStatesManager: ObservableObject {
         // The snapshot still carries these identities. A live switch cannot take
         // an instance number from a saved entry waiting for a window to claim it.
         let unclaimedNumbers = Set(
-            restoreQueue.lazy.filter { $0.workspaceID == wsID }.compactMap(\.workspaceInstanceNumber)
+            effectiveUnclaimedRestoreEntries.lazy.filter { $0.workspaceID == wsID }.compactMap(\.workspaceInstanceNumber)
         )
 
         // 1) Try to reclaim a remembered number for this window and workspace if not occupied

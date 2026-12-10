@@ -1,4 +1,7 @@
+import AppKit
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 /// Regression coverage for the crash-relaunch session clobber:
@@ -230,5 +233,729 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertFalse(gate.isRestoreInProgress)
         XCTAssertEqual(gate.takeFlushableDeferredReason(), "focusChanged:true")
         XCTAssertTrue(gate.shouldPersistNow(reason: "workspaceSwitch"))
+    }
+}
+
+@MainActor
+final class WindowRestoreCoordinatorTests: XCTestCase {
+    private func makeEntry(
+        id: UUID = UUID(),
+        name: String,
+        isSystem: Bool = false,
+        isEphemeral: Bool = false,
+        lastFocused: Bool = false,
+        lastFocusedAt: Date? = nil,
+        instanceNumber: Int? = 1,
+        mcpToolsEnabled: Bool? = nil,
+        frame: String? = nil,
+        tabGroup: Int? = nil,
+        restoreFailureCount: Int? = nil
+    ) -> WindowSessionEntry {
+        WindowSessionEntry(
+            windowKind: .standard,
+            workspaceID: id,
+            workspaceName: name,
+            isSystemWorkspace: isSystem,
+            isEphemeral: isEphemeral,
+            primaryRepoPath: nil,
+            lastFocused: lastFocused,
+            workspaceInstanceNumber: instanceNumber,
+            mcpToolsEnabled: mcpToolsEnabled,
+            frame: frame,
+            tabGroup: tabGroup,
+            lastFocusedAt: lastFocusedAt,
+            restoreFailureCount: restoreFailureCount
+        )
+    }
+
+    private func fastConfig(
+        slotOpenTimeout: Duration = .milliseconds(300),
+        launchWindowGrace: Duration = .milliseconds(150),
+        settleDeadline: Duration = .seconds(3),
+        maxConcurrentApplies: Int = 2
+    ) -> WindowRestoreCoordinator.Configuration {
+        WindowRestoreCoordinator.Configuration(
+            slotOpenTimeout: slotOpenTimeout,
+            launchWindowGrace: launchWindowGrace,
+            settleDeadline: settleDeadline,
+            maxConcurrentApplies: maxConcurrentApplies,
+            pollInterval: .milliseconds(5)
+        )
+    }
+
+    private func waitUntil(
+        _ description: String,
+        timeout: Duration = .seconds(3),
+        condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = ContinuousClock().now.advanced(by: timeout)
+        while !condition() {
+            if ContinuousClock().now >= deadline {
+                XCTFail("Timed out waiting for: \(description)")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    // MARK: - Preferred entry & durable focus
+
+    func testDurableLastFocusedAtWinsOverStaleBooleanAndRegistrationOrder() {
+        let t1 = Date(timeIntervalSince1970: 1000)
+        let t2 = Date(timeIntervalSince1970: 2000)
+        let entries = [
+            makeEntry(name: "A", lastFocused: true, lastFocusedAt: t1),
+            makeEntry(name: "B", lastFocused: false, lastFocusedAt: t2),
+            makeEntry(name: "C", lastFocused: false, lastFocusedAt: nil)
+        ]
+        XCTAssertEqual(WindowRestoreCoordinator.preferredEntryIndex(in: entries), 1)
+
+        let legacyBoolEntries = [
+            makeEntry(name: "A", lastFocused: false),
+            makeEntry(name: "B", lastFocused: true),
+            makeEntry(name: "C", lastFocused: false)
+        ]
+        XCTAssertEqual(WindowRestoreCoordinator.preferredEntryIndex(in: legacyBoolEntries), 1)
+
+        let fallbackEntries = [
+            makeEntry(name: "A", lastFocused: false),
+            makeEntry(name: "B", lastFocused: false)
+        ]
+        XCTAssertEqual(WindowRestoreCoordinator.preferredEntryIndex(in: fallbackEntries), 0)
+        XCTAssertNil(WindowRestoreCoordinator.preferredEntryIndex(in: []))
+    }
+
+    // MARK: - Multi-window opening & foreground-first
+
+    func testPersistedThreeWindowsWithOneInitialRegistrationOpensMissingTwoAndFocusesLastActive() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        var openedSlotIDs: [UUID] = []
+        var appliedByWindow: [Int: UUID] = [:]
+        var focusedWindowIDs: [Int] = []
+        var nextWindowID = 100
+
+        coordinator.isOpenerAvailable = { true }
+        coordinator.openWindow = { [weak coordinator] slotID in
+            openedSlotIDs.append(slotID)
+            let newID = nextWindowID
+            nextWindowID += 1
+            coordinator?.windowRegistered(windowID: newID, intent: .restore(slotID: slotID))
+        }
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            if let wsID = entry.workspaceID {
+                appliedByWindow[windowID] = wsID
+            }
+            completion()
+        }
+        coordinator.focusWindow = { windowID in
+            focusedWindowIDs.append(windowID)
+        }
+
+        let wsA = UUID()
+        let wsB = UUID()
+        let wsC = UUID()
+        let entries = [
+            makeEntry(id: wsA, name: "A", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 100)),
+            makeEntry(id: wsB, name: "B", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 200)),
+            makeEntry(id: wsC, name: "C", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 300))
+        ]
+
+        coordinator.beginLoading()
+        // Initial SwiftUI launch window registers while load is pending.
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: entries, policy: .allSavedWindows)
+
+        try await waitUntil("coordinator settles complete") {
+            coordinator.phase == .settled(.complete)
+        }
+
+        // Launch window 1 must claim C (last active) first; coordinator opens 2 windows for A and B.
+        XCTAssertEqual(appliedByWindow[1], wsC)
+        XCTAssertEqual(openedSlotIDs.count, 2)
+        XCTAssertEqual(Set(appliedByWindow.values), [wsA, wsB, wsC])
+        XCTAssertEqual(focusedWindowIDs, [1])
+        XCTAssertEqual(
+            coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0),
+            .completeAllEntriesConsumed
+        )
+    }
+
+    func testLastActiveWindowPolicyRestoresOnlyLastActiveAndOpensNoExtraWindows() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        var openedCount = 0
+        var appliedWorkspaces: [UUID] = []
+
+        coordinator.isOpenerAvailable = { true }
+        coordinator.openWindow = { _ in openedCount += 1 }
+        coordinator.applyEntry = { _, entry, _, completion in
+            if let id = entry.workspaceID { appliedWorkspaces.append(id) }
+            completion()
+        }
+
+        let wsA = UUID()
+        let wsB = UUID()
+        let wsC = UUID()
+        let entries = [
+            makeEntry(id: wsA, name: "A", lastFocusedAt: Date(timeIntervalSince1970: 10)),
+            makeEntry(id: wsB, name: "B", lastFocusedAt: Date(timeIntervalSince1970: 50)),
+            makeEntry(id: wsC, name: "C", lastFocusedAt: Date(timeIntervalSince1970: 20))
+        ]
+
+        coordinator.beginLoading()
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: entries, policy: .lastActiveWindow)
+
+        try await waitUntil("last-active restore settles") {
+            coordinator.phase == .settled(.complete)
+        }
+
+        XCTAssertEqual(openedCount, 0)
+        XCTAssertEqual(appliedWorkspaces, [wsB])
+        XCTAssertTrue(coordinator.preservedEntries.isEmpty)
+        XCTAssertEqual(
+            coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0),
+            .completeAllEntriesConsumed
+        )
+    }
+
+    func testWorkspaceChooserPolicyDisablesRestoreWithoutOpeningWindows() {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        coordinator.disable()
+        XCTAssertEqual(coordinator.phase, .settled(.disabled))
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 1, intent: nil))
+        XCTAssertEqual(
+            coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0),
+            .dormantAutoRestoreDisabled
+        )
+    }
+
+    // MARK: - Intent isolation & deep links
+
+    func testEmptyAndMCPIntentsNeverStealRestoreSlotsBeforeOrAfterSettle() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .milliseconds(80)))
+        var appliedByWindow: [Int: UUID] = [:]
+
+        coordinator.isOpenerAvailable = { true }
+        // Opener never registers the second slot so it stays openable then fails.
+        coordinator.openWindow = { _ in }
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            if let id = entry.workspaceID { appliedByWindow[windowID] = id }
+            completion()
+        }
+
+        let wsA = UUID()
+        let wsB = UUID()
+        coordinator.beginLoading()
+        // Empty (Cmd+N) and MCP windows must not claim the launch slot while loading.
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 10, intent: .empty))
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 11, intent: .mcp(requestID: UUID())))
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: [makeEntry(id: wsA, name: "A"), makeEntry(id: wsB, name: "B")])
+
+        // Still opening: Cmd+N and MCP cannot steal slot B.
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 12, intent: .empty))
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 13, intent: .mcp(requestID: UUID())))
+
+        try await waitUntil("coordinator settles incomplete") {
+            coordinator.phase == .settled(.incomplete(unopened: 1))
+        }
+
+        // After settle: Cmd+N still cannot steal preserved slot B.
+        XCTAssertFalse(coordinator.windowRegistered(windowID: 14, intent: .empty))
+        XCTAssertEqual(appliedByWindow, [1: wsA])
+        XCTAssertEqual(coordinator.preservedEntries.map(\.workspaceID), [wsB])
+        XCTAssertEqual(coordinator.preservedEntries.first?.restoreFailureCount, 1)
+        XCTAssertEqual(coordinator.preservedEntries.first?.lastFocused, false)
+        XCTAssertNil(coordinator.preservedEntries.first?.tabGroup)
+        XCTAssertEqual(
+            coordinator.oversightTopologyState(hasPendingWindowExecution: false, windowAbandonedCount: 0),
+            .incompleteLeftoversAbandoned(count: 1)
+        )
+    }
+
+    func testScopedWorkspaceDeepLinkCanClaimOnlyExactMatchingSlot() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(slotOpenTimeout: .milliseconds(80)))
+        var appliedByWindow: [Int: UUID] = [:]
+
+        coordinator.isOpenerAvailable = { true }
+        coordinator.openWindow = { _ in }
+        coordinator.applyEntry = { windowID, entry, _, completion in
+            if let id = entry.workspaceID { appliedByWindow[windowID] = id }
+            completion()
+        }
+
+        let wsA = UUID()
+        let wsB = UUID()
+        let wsUnrelated = UUID()
+        coordinator.beginLoading()
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: [makeEntry(id: wsA, name: "A"), makeEntry(id: wsB, name: "B")])
+
+        try await waitUntil("settles incomplete with B failed") {
+            coordinator.phase == .settled(.incomplete(unopened: 1))
+        }
+
+        // Deep link for unrelated workspace does not claim B.
+        XCTAssertFalse(coordinator.windowRegistered(
+            windowID: 20,
+            intent: .mcp(requestID: UUID()),
+            matchingRestoreWorkspaceID: wsUnrelated
+        ))
+        // Deep link for B claims B's failed slot.
+        XCTAssertTrue(coordinator.windowRegistered(
+            windowID: 21,
+            intent: .mcp(requestID: UUID()),
+            matchingRestoreWorkspaceID: wsB
+        ))
+        XCTAssertEqual(appliedByWindow[21], wsB)
+        XCTAssertTrue(coordinator.preservedEntries.isEmpty)
+    }
+
+    func testConcurrentApplyLimitHoldsUntilCapacityFrees() async throws {
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig(
+            slotOpenTimeout: .seconds(2),
+            launchWindowGrace: .milliseconds(20),
+            settleDeadline: .seconds(4),
+            maxConcurrentApplies: 2
+        ))
+        var pendingCompletions: [Int: @MainActor () -> Void] = [:]
+        var openedSlots: [UUID] = []
+        var nextWindowID = 10
+
+        coordinator.isOpenerAvailable = { true }
+        coordinator.openWindow = { [weak coordinator] slotID in
+            openedSlots.append(slotID)
+            let id = nextWindowID
+            nextWindowID += 1
+            coordinator?.windowRegistered(windowID: id, intent: .restore(slotID: slotID))
+        }
+        coordinator.applyEntry = { windowID, _, _, completion in
+            pendingCompletions[windowID] = completion
+        }
+
+        let entries = [
+            makeEntry(name: "A"),
+            makeEntry(name: "B"),
+            makeEntry(name: "C")
+        ]
+        coordinator.beginLoading()
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: entries, policy: .allSavedWindows)
+
+        try await waitUntil("two applies in flight") {
+            pendingCompletions.count == 2
+        }
+        // Sleep briefly to prove slot 3 does NOT open while 2 applies are still active.
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(openedSlots.count, 1, "Only slot B should have opened while A and B are applying")
+
+        // Finish window 1 -> capacity frees -> slot C opens.
+        pendingCompletions.removeValue(forKey: 1)?()
+        try await waitUntil("slot C opens and applies") {
+            openedSlots.count == 2 && pendingCompletions.count == 2
+        }
+        for completion in pendingCompletions.values {
+            completion()
+        }
+        pendingCompletions.removeAll()
+        try await waitUntil("all three settle") {
+            coordinator.phase == .settled(.complete)
+        }
+    }
+
+    // MARK: - Placement & Tab Group Ordering
+
+    func testPlacementPlannerAssignsTabHostAndCascadesOverlappingFrames() {
+        var planner = WindowRestorePlacementPlanner()
+        let frame = NSStringFromRect(NSRect(x: 100, y: 200, width: 1000, height: 700))
+
+        let tab1 = makeEntry(name: "Tab1", frame: frame, tabGroup: 0)
+        let tab2 = makeEntry(name: "Tab2", frame: frame, tabGroup: 0)
+        let sep1 = makeEntry(name: "Sep1", frame: frame, tabGroup: nil)
+        let sep2 = makeEntry(name: "Sep2", frame: frame, tabGroup: nil)
+
+        let pTab1 = planner.placement(for: tab1, windowID: 1, tabOrderIndex: 0, isWindowOpen: { _ in true })
+        XCTAssertEqual(pTab1.frame, NSRect(x: 100, y: 200, width: 1000, height: 700))
+        XCTAssertNil(pTab1.tabHostWindowID)
+        XCTAssertEqual(pTab1.tabOrderIndex, 0)
+
+        let pTab2 = planner.placement(for: tab2, windowID: 2, tabOrderIndex: 1, isWindowOpen: { $0 == 1 })
+        XCTAssertEqual(pTab2.tabHostWindowID, 1)
+        XCTAssertEqual(pTab2.tabOrderIndex, 1)
+        XCTAssertEqual(
+            pTab2.frame,
+            NSRect(
+                x: 100 + WindowRestorePlacementPlanner.cascadeOffset,
+                y: 200 - WindowRestorePlacementPlanner.cascadeOffset,
+                width: 1000,
+                height: 700
+            )
+        )
+
+        // Separate window on the same frame cascades past tab1's claimed frame.
+        let pSep1 = planner.placement(for: sep1, windowID: 3, isWindowOpen: { _ in true })
+        XCTAssertNil(pSep1.tabHostWindowID)
+        XCTAssertEqual(
+            pSep1.frame,
+            NSRect(
+                x: 100 + WindowRestorePlacementPlanner.cascadeOffset,
+                y: 200 - WindowRestorePlacementPlanner.cascadeOffset,
+                width: 1000,
+                height: 700
+            )
+        )
+
+        let pSep2 = planner.placement(for: sep2, windowID: 4, isWindowOpen: { _ in true })
+        XCTAssertEqual(
+            pSep2.frame,
+            NSRect(
+                x: 100 + WindowRestorePlacementPlanner.cascadeOffset * 2,
+                y: 200 - WindowRestorePlacementPlanner.cascadeOffset * 2,
+                width: 1000,
+                height: 700
+            )
+        )
+    }
+
+    func testOrderedByTabGroupGroupsTabsInOnScreenTabOrder() {
+        struct Item: Equatable {
+            let name: String
+            let group: Int?
+            let tabIndex: Int?
+        }
+        let items = [
+            Item(name: "TabB", group: 1, tabIndex: 1),
+            Item(name: "Standalone", group: nil, tabIndex: nil),
+            Item(name: "TabA", group: 1, tabIndex: 0),
+            Item(name: "TabC", group: 1, tabIndex: 2)
+        ]
+        let ordered = WindowSessionSnapshotBuilder.orderedByTabGroup(
+            items,
+            group: \.group,
+            tabIndex: \.tabIndex
+        )
+        XCTAssertEqual(ordered.map(\.name), ["TabA", "TabB", "TabC", "Standalone"])
+    }
+
+    // MARK: - End-to-End Manager + Disk Safety + Policy
+
+    func testManagerOpensMissingWindowsFromPersistedSnapshotThroughRealRegistration() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowRestoreIntegration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
+        let wsA = UUID()
+        let wsB = UUID()
+        let wsC = UUID()
+        let saved = WindowSessionSnapshot(version: 5, windows: [
+            makeEntry(id: wsA, name: "Alpha", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 100)),
+            makeEntry(id: wsB, name: "Beta", lastFocused: false, lastFocusedAt: Date(timeIntervalSince1970: 200)),
+            makeEntry(id: wsC, name: "Gamma", lastFocused: true, lastFocusedAt: Date(timeIntervalSince1970: 300))
+        ])
+        try JSONEncoder().encode(saved).write(to: sessionURL, options: .atomic)
+
+        var openedIntents: [MainWindowOpenIntent] = []
+        var createdWindows: [WindowState] = []
+        weak var weakManager: WindowStatesManager?
+
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            startupRestorePolicy: .allSavedWindows,
+            restoreConfiguration: fastConfig(slotOpenTimeout: .seconds(2), launchWindowGrace: .milliseconds(50), settleDeadline: .seconds(5)),
+            openMainWindow: { intent in
+                openedIntents.append(intent)
+                Task { @MainActor in
+                    guard let manager = weakManager else { return }
+                    let child = WindowState(openIntentOverride: .some(intent), windowStatesManager: manager)
+                    createdWindows.append(child)
+                    manager.registerWindowState(child)
+                }
+            },
+            isOpenerAvailable: { true }
+        )
+        weakManager = manager
+
+        // Register ONLY the single SwiftUI launch window (intent == nil).
+        let launchWindow = WindowState(openIntentOverride: .some(nil), windowStatesManager: manager)
+        createdWindows.append(launchWindow)
+        manager.registerWindowState(launchWindow)
+
+        manager.loadWindowRestoreSessionIfNeeded()
+
+        try await waitUntil("manager restores all three windows and settles") {
+            manager.restoreCoordinatorPhaseForTesting == .settled(.complete)
+        }
+
+        XCTAssertEqual(openedIntents.count, 2, "Coordinator must request the 2 missing windows")
+        XCTAssertTrue(openedIntents.allSatisfy {
+            if case .restore = $0 { true } else { false }
+        })
+        XCTAssertEqual(manager.allWindows.count, 3)
+        XCTAssertEqual(launchWindow.protectedRestoreEntryForTesting?.workspaceID, wsC, "Launch window claims last-active workspace C first")
+
+        // A user Cmd+N (.empty) window after restore must not receive any restore entry.
+        let manualWindow = WindowState(openIntentOverride: .some(.empty), windowStatesManager: manager)
+        createdWindows.append(manualWindow)
+        manager.registerWindowState(manualWindow)
+        XCTAssertNil(manualWindow.protectedRestoreEntryForTesting)
+
+        for window in createdWindows {
+            window.beginClose()
+            await window.tearDown()
+            manager.unregisterWindowState(window)
+        }
+    }
+
+    func testUnreadableSessionFileIsMovedAsideAndPreserved() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowRestoreCorrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
+        let corruptPayload = Data("{ not valid json !!!".utf8)
+        try corruptPayload.write(to: sessionURL, options: .atomic)
+
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            startupRestorePolicy: .allSavedWindows,
+            restoreConfiguration: fastConfig()
+        )
+        manager.loadWindowRestoreSessionIfNeeded()
+
+        try await waitUntil("corrupt load settles nothingToRestore") {
+            manager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+
+        let files = try FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+        let backups = files.filter { $0.lastPathComponent.hasPrefix("windowSessions.corrupt-") }
+        XCTAssertEqual(backups.count, 1, "Unreadable session file must be moved aside into a backup")
+        if let backup = backups.first {
+            XCTAssertEqual(try Data(contentsOf: backup), corruptPayload)
+        }
+        XCTAssertFalse(manager.isSessionWritesSuppressedForTesting)
+    }
+
+    func testNewerVersionSessionFileIsNeverOverwritten() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WindowRestoreNewer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let sessionURL = tempDir.appendingPathComponent("windowSessions.json")
+        let futurePayload = Data(#"{"version": 99, "windows": [{"futureField": true}]}"#.utf8)
+        try futurePayload.write(to: sessionURL, options: .atomic)
+
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: sessionURL,
+            startupRestorePolicy: .allSavedWindows,
+            restoreConfiguration: fastConfig()
+        )
+        manager.loadWindowRestoreSessionIfNeeded()
+
+        try await waitUntil("newer version load settles") {
+            manager.restoreCoordinatorPhaseForTesting == .settled(.nothingToRestore)
+        }
+
+        XCTAssertTrue(manager.isSessionWritesSuppressedForTesting)
+        await manager.persistWindowSessionImmediately(reason: "testAttemptOverwrite")
+        XCTAssertEqual(try Data(contentsOf: sessionURL), futurePayload, "Newer-version snapshot must remain byte-identical")
+    }
+
+    func testStartupRestorePolicySyncsWithLegacyAutoRestoreBool() {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("windowSessions-policy-\(UUID().uuidString).json")
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: tempURL,
+            startupRestorePolicy: .workspaceChooser
+        )
+        XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
+        XCTAssertFalse(manager.autoRestoreWorkspacesEnabled)
+
+        manager.startupRestorePolicy = .lastActiveWindow
+        XCTAssertTrue(manager.autoRestoreWorkspacesEnabled)
+
+        manager.autoRestoreWorkspacesEnabled = false
+        XCTAssertEqual(manager.startupRestorePolicy, .workspaceChooser)
+
+        manager.autoRestoreWorkspacesEnabled = true
+        XCTAssertEqual(manager.startupRestorePolicy, .allSavedWindows)
+    }
+
+    func testAuthorityBackedWorkspaceManagerSkipsSynchronousLegacyCorpusScanOnInit() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AuthorityNoLegacyCorpus-\(UUID().uuidString)", isDirectory: true)
+        let storageDir = tempDir.appendingPathComponent("workspaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let previousStorage = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
+        UserDefaults.standard.set(storageDir.path, forKey: "GlobalCustomStorageURL")
+        defer {
+            if let previousStorage {
+                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+            }
+        }
+
+        let ws = WorkspaceModel(name: "LegacyGhost", repoPaths: [])
+        let wsDir = storageDir.appendingPathComponent(
+            DomainWorkspaceStoragePath.directoryName(name: ws.name, id: ws.id),
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: wsDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(ws).write(to: wsDir.appendingPathComponent("workspace.json"))
+        let indexEntry = WorkspaceIndexEntry(
+            id: ws.id,
+            name: ws.name,
+            customStoragePath: nil,
+            isSystemWorkspace: false,
+            isHiddenInMenus: false
+        )
+        try JSONEncoder().encode([indexEntry]).write(to: storageDir.appendingPathComponent("workspacesIndex.json"))
+
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app,
+            profileIdentifier: "no-legacy-corpus-\(UUID().uuidString)",
+            storageDirectory: tempDir.appendingPathComponent("runtime"),
+            workspaceStorageDirectory: storageDir,
+            eventDirectory: tempDir.appendingPathComponent("events"),
+            temporaryDirectory: tempDir.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        // Hold authority bootstrap so the bridge cannot project asynchronously before we assert.
+        let gate = AsyncStream<Void>.makeStream()
+        await runtime.workspaceStore.testSetBeforeBootstrapPersistence {
+            for await _ in gate.stream {
+                break
+            }
+        }
+        defer {
+            gate.continuation.finish()
+        }
+
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: tempDir.appendingPathComponent("windowSessions.json"),
+            startupRestorePolicy: .workspaceChooser
+        )
+        let window = WindowState(
+            openIntentOverride: .some(nil),
+            windowStatesManager: manager,
+            domainRuntime: runtime
+        )
+
+        XCTAssertTrue(
+            window.workspaceManager.workspaces.isEmpty,
+            "Authority-backed WorkspaceManagerViewModel.init must not synchronously load legacy workspaceIndex.json rows on MainActor"
+        )
+
+        gate.continuation.finish()
+        window.beginClose()
+        await window.tearDown()
+        _ = await runtime.shutdown()
+    }
+
+    func testAcceptedIncompleteCatalogDoesNotReleaseRestoreCompletionWhileAwaitingInit() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("IncompleteAcceptedCatalogRestore-\(UUID().uuidString)", isDirectory: true)
+        let storageDir = tempDir.appendingPathComponent("workspaces", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let previousStorage = UserDefaults.standard.object(forKey: "GlobalCustomStorageURL")
+        UserDefaults.standard.set(storageDir.path, forKey: "GlobalCustomStorageURL")
+        defer {
+            if let previousStorage {
+                UserDefaults.standard.set(previousStorage, forKey: "GlobalCustomStorageURL")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "GlobalCustomStorageURL")
+            }
+        }
+
+        var system = WorkspaceModel(name: "Default", repoPaths: [])
+        system.isSystemWorkspace = true
+        let available = WorkspaceModel(name: "Available", repoPaths: [])
+        let missingID = UUID()
+        let missing = WorkspaceModel(id: missingID, name: "Missing", repoPaths: [])
+
+        for ws in [system, available] {
+            let dir = storageDir.appendingPathComponent(
+                DomainWorkspaceStoragePath.directoryName(name: ws.name, id: ws.id),
+                isDirectory: true
+            )
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try JSONEncoder().encode(ws).write(to: dir.appendingPathComponent("workspace.json"))
+        }
+        let indexEntries = [system, available, missing].map {
+            WorkspaceIndexEntry(
+                id: $0.id,
+                name: $0.name,
+                customStoragePath: nil,
+                isSystemWorkspace: $0.isSystemWorkspace,
+                isHiddenInMenus: $0.isHiddenInMenus
+            )
+        }
+        try JSONEncoder().encode(indexEntries).write(to: storageDir.appendingPathComponent("workspacesIndex.json"))
+
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app,
+            profileIdentifier: "incomplete-accepted-\(UUID().uuidString)",
+            storageDirectory: tempDir.appendingPathComponent("runtime"),
+            workspaceStorageDirectory: storageDir,
+            eventDirectory: tempDir.appendingPathComponent("events"),
+            temporaryDirectory: tempDir.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+
+        let manager = WindowStatesManager.makeForTesting(
+            windowSessionFileURL: tempDir.appendingPathComponent("windowSessions.json"),
+            startupRestorePolicy: .workspaceChooser
+        )
+        let window = WindowState(
+            openIntentOverride: .some(nil),
+            windowStatesManager: manager,
+            domainRuntime: runtime
+        )
+        let initGate = AsyncStream<Void>.makeStream()
+        window.workspaceManager.initialDefaultResolutionHandlerForTesting = {
+            for await _ in initGate.stream {
+                break
+            }
+            return .proceed
+        }
+
+        var completedCount = 0
+        window.applyWindowRestoreEntry(makeEntry(id: available.id, name: available.name)) {
+            completedCount += 1
+        }
+
+        // Wait until the accepted incomplete catalog arrives while `isInitialized` is still held.
+        try await waitUntil("accepted incomplete catalog arrives") {
+            window.workspaceManager.hasAcceptedDomainCatalogForRestoration
+                && window.workspaceManager.workspaceChooserPresentation.failure != nil
+        }
+
+        XCTAssertFalse(window.workspaceManager.isInitialized)
+        XCTAssertEqual(
+            completedCount,
+            0,
+            "An accepted incomplete catalog must not prematurely release restore completion before initialization"
+        )
+        XCTAssertTrue(window.hasUnfinishedRestoreExecution)
+
+        // Release initialization -> restore dispatches, switches to `available`, and completes once.
+        initGate.continuation.finish()
+        try await waitUntil("restore completes after initialization") {
+            completedCount == 1
+        }
+        XCTAssertEqual(window.workspaceManager.activeWorkspaceID, available.id)
+
+        window.beginClose()
+        await window.tearDown()
+        _ = await runtime.shutdown()
     }
 }

@@ -144,8 +144,14 @@ extension WindowState {
     /// A failed catalog may never be accepted, so it must not hold the run-wide restore
     /// persistence gate. The entry stays pending and protected: session capture keeps the saved
     /// identity, and a later accepted catalog still dispatches it.
+    ///
+    /// An *accepted* incomplete catalog still carries a non-nil warning failure for unrelated
+    /// unavailable members; when `hasAcceptedDomainCatalogForRestoration` is already true, we are
+    /// only waiting on `isInitialized` and must not release the restore completion early.
     func releasePendingRestoreCompletionIfCatalogFailed() {
-        guard workspaceManager.workspaceChooserPresentation.failure != nil else { return }
+        guard !workspaceManager.hasAcceptedDomainCatalogForRestoration,
+              workspaceManager.workspaceChooserPresentation.failure != nil
+        else { return }
         let previouslyAbandoned = restoreLifetime.abandonedRestoreCount
         let completion = restoreLifetime.releasePendingCompletion()
         if restoreLifetime.abandonedRestoreCount != previouslyAbandoned {
@@ -241,16 +247,19 @@ extension WindowState {
     }
 
     func makeLiveSessionEntry(for workspace: WorkspaceModel) -> WindowSessionEntry {
-        WindowSessionEntry(
+        let manager = windowStatesManager ?? WindowStatesManager.shared
+        return WindowSessionEntry(
             windowKind: kind,
             workspaceID: workspace.id,
             workspaceName: workspace.name,
             isSystemWorkspace: workspace.isSystemWorkspace,
             isEphemeral: workspace.isEphemeral,
             primaryRepoPath: workspace.repoPaths.first.map { ($0 as NSString).expandingTildeInPath },
-            lastFocused: isCurrentlyFocused,
+            lastFocused: manager.isWindowDurablyLastFocused(windowID) ?? isCurrentlyFocused,
             workspaceInstanceNumber: workspaceInstanceNumber(for: workspace.id),
-            mcpToolsEnabled: terminationMCPToolsPreference ?? mcpServer.windowToolsAreRequested
+            mcpToolsEnabled: terminationMCPToolsPreference ?? mcpServer.windowToolsAreRequested,
+            frame: frameDescriptor,
+            lastFocusedAt: manager.lastUserFocusedAt(forWindowID: windowID)
         )
     }
 
@@ -298,7 +307,8 @@ extension WindowState {
         switch restoreLifetime.captureDisposition(for: selection) {
         case .omit:
             return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
-        case let .preserve(entry):
+        case var .preserve(entry):
+            entry.frame = frameDescriptor ?? entry.frame
             return WindowSessionCaptureCandidate(windowID: windowID, entry: entry)
         case .captureLive:
             guard let workspace else {
@@ -322,7 +332,10 @@ extension WindowState {
                     return WindowSessionCaptureCandidate(windowID: windowID, entry: nil)
                 }
                 // Only a proven switch gap retains outgoing metadata. Live MCP stays unassigned.
-                retained.lastFocused = isCurrentlyFocused
+                let manager = windowStatesManager ?? WindowStatesManager.shared
+                retained.lastFocused = manager.isWindowDurablyLastFocused(windowID) ?? isCurrentlyFocused
+                retained.lastFocusedAt = manager.lastUserFocusedAt(forWindowID: windowID) ?? retained.lastFocusedAt
+                retained.frame = frameDescriptor ?? retained.frame
                 return WindowSessionCaptureCandidate(windowID: windowID, entry: retained)
             }
             let entry = makeLiveSessionEntry(for: workspace)

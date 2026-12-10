@@ -833,18 +833,115 @@ extension WorkspaceManagerViewModel {
     }
 
     func findOrCreatePublishedDefaultWorkspace() async -> WorkspaceModel? {
-        let fallback = getOrCreateSystemWorkspace()
-        guard let domainWorkspaceAuthorityClient else { return fallback }
+        guard let domainWorkspaceAuthorityClient else {
+            return getOrCreateSystemWorkspace()
+        }
         let authorityWaitSpan = StartupPhaseLog.begin(
             .authorityBootstrapWait,
             window: domainWorkspaceAuthorityClient.windowID
         )
         defer { authorityWaitSpan.end() }
 
+        let fallback: WorkspaceModel
+        if let existing = workspaces.first(where: { $0.isSystemWorkspace }) {
+            fallback = existing
+        } else {
+            // Authority-backed windows skip synchronous legacy corpus traversal during init.
+            // Try a point-read activation for any indexed System workspace off MainActor first so
+            // cold launch activates Default without forcing whole-catalog bootstrap.
+            let indexURL = workspaceIndexFileURL
+            let baseRoot = currentBaseRoot
+            let indexedSystemEntry = await Task.detached(priority: .userInitiated) {
+                Self.loadWorkspaceIndex(from: indexURL).first(where: \.isSystemWorkspace)
+            }.value
+            guard !isPreparingForWindowClose else { return nil }
+
+            if let projected = workspaces.first(where: { $0.isSystemWorkspace }) {
+                fallback = projected
+            } else if let indexedSystemEntry {
+                let fileURL: URL = if let customURL = indexedSystemEntry.customStoragePath {
+                    customURL.appendingPathComponent("workspace.json")
+                } else {
+                    baseRoot
+                        .appendingPathComponent(
+                            DomainWorkspaceStoragePath.directoryName(
+                                name: indexedSystemEntry.name,
+                                id: indexedSystemEntry.id
+                            )
+                        )
+                        .appendingPathComponent("workspace.json")
+                }
+                let activation = await domainWorkspaceAuthorityClient.activationSnapshot(
+                    workspaceID: indexedSystemEntry.id,
+                    fileURL: fileURL
+                )
+                guard !isPreparingForWindowClose else { return nil }
+                if let authoritative = activation.workspace,
+                   authoritative.document.metadata.isSystemWorkspace
+                {
+                    return adoptAuthoritativeSystemWorkspace(
+                        authoritative,
+                        catalogRevision: activation.catalogRevision
+                    )
+                }
+                let catalog = await domainWorkspaceAuthorityClient.snapshot()
+                guard !isPreparingForWindowClose else { return nil }
+                if let projected = workspaces.first(where: { $0.isSystemWorkspace }) {
+                    fallback = projected
+                } else if let authoritative = catalog.workspaces.first(where: {
+                    $0.document.metadata.isSystemWorkspace && $0.health.acceptsMutations
+                }) {
+                    return adoptAuthoritativeSystemWorkspace(
+                        authoritative,
+                        catalogRevision: catalog.catalogRevision
+                    )
+                } else if catalog.isBootstrapped,
+                          catalog.unavailableWorkspaceIDs.isEmpty,
+                          !catalog.workspaces.contains(where: \.document.metadata.isSystemWorkspace)
+                {
+                    fallback = getOrCreateSystemWorkspace()
+                } else {
+                    return nil
+                }
+            } else {
+                let catalog = await domainWorkspaceAuthorityClient.snapshot()
+                guard !isPreparingForWindowClose else { return nil }
+                if let projected = workspaces.first(where: { $0.isSystemWorkspace }) {
+                    fallback = projected
+                } else if let authoritative = catalog.workspaces.first(where: {
+                    $0.document.metadata.isSystemWorkspace && $0.health.acceptsMutations
+                }) {
+                    return adoptAuthoritativeSystemWorkspace(
+                        authoritative,
+                        catalogRevision: catalog.catalogRevision
+                    )
+                } else if catalog.isBootstrapped,
+                          catalog.unavailableWorkspaceIDs.isEmpty,
+                          !catalog.workspaces.contains(where: \.document.metadata.isSystemWorkspace)
+                {
+                    fallback = getOrCreateSystemWorkspace()
+                } else {
+                    return nil
+                }
+            }
+        }
+
         guard let snapshot = try? await systemWorkspaceActivationSnapshot(for: fallback, using: domainWorkspaceAuthorityClient),
               let authoritative = snapshot.workspace,
               workspace(withID: fallback.id)?.isSystemWorkspace == true
         else { return nil }
+        return adoptAuthoritativeSystemWorkspace(
+            authoritative,
+            catalogRevision: snapshot.catalogRevision,
+            requireExistingIndex: true
+        )
+    }
+
+    private func adoptAuthoritativeSystemWorkspace(
+        _ authoritative: DomainWorkspaceSnapshot,
+        catalogRevision: UInt64,
+        requireExistingIndex: Bool = false
+    ) -> WorkspaceModel? {
         let canonical: WorkspaceModel
         do {
             canonical = try Self.decodeDomainWorkspaceProjection(
@@ -860,11 +957,16 @@ extension WorkspaceManagerViewModel {
             revisions: authoritative.revisions,
             digest: authoritative.document.contentDigest,
             health: authoritative.health,
-            catalogRevision: snapshot.catalogRevision
+            catalogRevision: catalogRevision
         )
-        guard let index = workspaceIndex(for: canonical.id) else { return nil }
         domainWorkspaceFileURLsByID[canonical.id] = authoritative.document.fileURL
-        workspaces[index] = canonical
+        if let index = workspaceIndex(for: canonical.id) {
+            workspaces[index] = canonical
+        } else if requireExistingIndex {
+            return nil
+        } else {
+            workspaces.append(canonical)
+        }
         invalidateFullDocumentAdoption(workspaceID: canonical.id)
         adoptFullDocumentBaseline(
             workspaceID: canonical.id,

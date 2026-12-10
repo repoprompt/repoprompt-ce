@@ -1191,7 +1191,12 @@ extension WorkspaceManagerViewModel {
             )
         #endif
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
-        await workspaceSearchService.startKeepingFresh(with: fileManager.workspaceFileContextStore)
+        // Start listening for post-switch catalog changes without enqueuing a competing zero-debounce
+        // rebuild: the explicit searchCatalogSnapshot + prepareIndex immediately below owns the initial build.
+        await workspaceSearchService.startKeepingFresh(
+            with: fileManager.workspaceFileContextStore,
+            scheduleInitialRebuild: false
+        )
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: workspace.id) else { return }
         let searchCatalogRequirement: WorkspaceSearchCatalogAccessRequirement = .recordsAndPathIndexes
         #if DEBUG

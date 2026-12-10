@@ -12,21 +12,33 @@ import SwiftUI
 
 /// Enables programmatic opening of new windows from non-SwiftUI contexts.
 ///
-/// WindowStatesManager cannot directly access `@Environment(\.openWindow)`,
-/// so this singleton stores the action captured from a SwiftUI view.
+/// Every programmatic open records a `MainWindowOpenIntent` *before* asking SwiftUI for the
+/// window. The new `WindowState` claims the oldest pending intent at construction, which is how
+/// restoration tells its own windows apart from user (`.empty`) and MCP (`.mcp`) windows. A window
+/// with no pending intent is SwiftUI's own launch/reopen window.
 ///
 /// Usage:
 /// 1. A SwiftUI view calls `install(openMainWindow:)` to register the action
-/// 2. Non-SwiftUI code calls `openMainWindow()` to trigger window creation
+/// 2. Non-SwiftUI code calls `openMainWindow(intent:)` to trigger window creation
 @MainActor
 final class AppWindowOpener: ObservableObject {
     static let shared = AppWindowOpener()
     let commandCenter = CommandCenterWindowOpener()
 
+    /// Unclaimed intents older than this are discarded so a failed open cannot tag a later window.
+    nonisolated static let pendingIntentLifetime: Duration = .seconds(20)
+
+    private struct PendingIntent {
+        let intent: MainWindowOpenIntent
+        let enqueuedAt: ContinuousClock.Instant
+    }
+
     private var openMainWindowImpl: (() -> Void)?
     @Published private(set) var pendingDockWindowRequestCount = 0
     private var queuedURLWindowInFlight = false
     @Published private(set) var pendingURLWindowRequest = false
+    private var pendingIntents: [PendingIntent] = []
+    private let clock = ContinuousClock()
 
     private init() {}
 
@@ -39,27 +51,36 @@ final class AppWindowOpener: ObservableObject {
         if pendingRequestCount > 0 { pendingDockWindowRequestCount = 0 }
         if pendingURLWindowRequest {
             pendingURLWindowRequest = false
+            enqueue(.empty)
             openMainWindow()
         }
         for _ in 0 ..< pendingRequestCount {
+            enqueue(.empty)
             openMainWindow()
         }
     }
 
-    /// Requests a new main window from the Dock menu.
+    /// Requests a new, empty main window from the Dock menu or File ▸ New Workspace Window.
     /// Queues the request until SwiftUI has installed the window-opening action.
     func requestMainWindowFromDock() {
-        guard let openMainWindowImpl else {
+        requestEmptyMainWindow()
+    }
+
+    /// File ▸ New Workspace Window and Dock ▸ New Window. The window always opens on the workspace
+    /// chooser (Default workspace) and never steals a saved window-restore entry.
+    func requestEmptyMainWindow() {
+        guard openMainWindowImpl != nil else {
             pendingDockWindowRequestCount += 1
             return
         }
-        openMainWindowImpl()
+        try? openMainWindow(intent: .empty)
     }
 
     func requestWindowForQueuedURLs(hasLiveWindows: Bool, hasPendingURLs: Bool) {
         guard !hasLiveWindows, hasPendingURLs, !queuedURLWindowInFlight else { return }
         queuedURLWindowInFlight = true
         if let openMainWindowImpl {
+            enqueue(.empty)
             openMainWindowImpl()
         } else {
             pendingURLWindowRequest = true
@@ -71,18 +92,38 @@ final class AppWindowOpener: ObservableObject {
         if pendingURLWindowRequest { pendingURLWindowRequest = false }
     }
 
-    /// Opens a new main window.
+    /// Opens a new main window tagged with `intent`.
     /// - Throws: `WindowOpenError.openerUnavailable` if no action has been installed.
-    func openMainWindow() throws {
+    func openMainWindow(intent: MainWindowOpenIntent = .empty) throws {
         guard let impl = openMainWindowImpl else {
             throw WindowOpenError.openerUnavailable
         }
+        enqueue(intent)
         impl()
+    }
+
+    /// Claimed once by each new `WindowState`. `nil` means SwiftUI created the window itself
+    /// (launch window or Dock reopen).
+    func claimPendingIntent() -> MainWindowOpenIntent? {
+        let now = clock.now
+        pendingIntents.removeAll { $0.enqueuedAt.duration(to: now) > Self.pendingIntentLifetime }
+        guard !pendingIntents.isEmpty else { return nil }
+        return pendingIntents.removeFirst().intent
+    }
+
+    /// Drops an intent whose open was abandoned (for example a cancelled or timed-out waiter).
+    func discardPendingIntent(_ intent: MainWindowOpenIntent) {
+        guard let index = pendingIntents.firstIndex(where: { $0.intent == intent }) else { return }
+        pendingIntents.remove(at: index)
     }
 
     /// Checks if the opener is ready to create windows.
     var isAvailable: Bool {
         openMainWindowImpl != nil
+    }
+
+    private func enqueue(_ intent: MainWindowOpenIntent) {
+        pendingIntents.append(PendingIntent(intent: intent, enqueuedAt: clock.now))
     }
 
     #if DEBUG
@@ -95,6 +136,11 @@ final class AppWindowOpener: ObservableObject {
             pendingDockWindowRequestCount = 0
             queuedURLWindowInFlight = false
             pendingURLWindowRequest = false
+            pendingIntents.removeAll()
+        }
+
+        var pendingIntentsForTesting: [MainWindowOpenIntent] {
+            pendingIntents.map(\.intent)
         }
     #endif
 }
@@ -102,11 +148,14 @@ final class AppWindowOpener: ObservableObject {
 /// Errors that can occur when opening windows programmatically.
 enum WindowOpenError: Error, LocalizedError {
     case openerUnavailable
+    case timedOut
 
     var errorDescription: String? {
         switch self {
         case .openerUnavailable:
             "Window opener not available. No SwiftUI view has installed the openWindow action."
+        case .timedOut:
+            "The requested window did not open in time."
         }
     }
 }

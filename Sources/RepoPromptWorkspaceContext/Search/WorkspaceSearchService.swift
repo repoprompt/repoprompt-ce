@@ -194,7 +194,8 @@ package actor WorkspaceSearchService {
     package func startKeepingFresh(
         with store: WorkspaceFileContextStore,
         rootScope: WorkspaceLookupRootScope = .visibleWorkspace,
-        debounceNanoseconds: UInt64 = 50_000_000
+        debounceNanoseconds: UInt64 = 50_000_000,
+        scheduleInitialRebuild: Bool = true
     ) async {
         freshnessListenerSerial &+= 1
         let listenerSerial = freshnessListenerSerial
@@ -242,7 +243,8 @@ package actor WorkspaceSearchService {
               isFreshnessListenerRunning
         else { return }
         latestObservedCatalogGeneration = catalogGeneration
-        if catalogGeneration != currentIndexedGeneration,
+        if scheduleInitialRebuild,
+           catalogGeneration != currentIndexedGeneration,
            catalogGeneration != pendingRebuildGeneration,
            catalogGeneration != activeRebuildGeneration
         {

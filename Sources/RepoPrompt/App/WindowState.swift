@@ -38,6 +38,15 @@ class WindowState: ObservableObject {
 
     let windowID: Int
 
+    /// Why this window was created (`nil` for SwiftUI's own launch/reopen window).
+    let openIntent: MainWindowOpenIntent?
+
+    /// Pending frame/tab-group restoration applied as soon as `nsWindow` (and any tab host) attaches.
+    var pendingRestorePlacement: WindowRestorePlacementPlanner.Placement?
+
+    /// Snapshot-relative tab order recorded when restoring into a native tab group.
+    var restoredTabOrderIndex: Int?
+
     @Published var kind: WindowKind = .standard
 
     // MARK: - Focus Tracking
@@ -562,6 +571,24 @@ class WindowState: ObservableObject {
             )
         }
 
+        convenience init(
+            openIntentOverride: MainWindowOpenIntent??,
+            windowStatesManager: WindowStatesManager,
+            domainRuntime: MCPDomainRuntime? = nil,
+            loadStoredAPISettingsDataOnInit: Bool = false,
+            automaticProviderModelDiscoveryEnabled: Bool = false
+        ) {
+            self.init(
+                contextBuilderProviderFactory: nil,
+                loadStoredAPISettingsDataOnInit: loadStoredAPISettingsDataOnInit,
+                codexModelPollingService: .shared,
+                automaticProviderModelDiscoveryEnabled: automaticProviderModelDiscoveryEnabled,
+                domainRuntimeOverride: domainRuntime,
+                openIntentOverride: openIntentOverride,
+                windowStatesManagerOverride: windowStatesManager
+            )
+        }
+
     #endif
 
     private init(
@@ -577,11 +604,14 @@ class WindowState: ObservableObject {
         agentModeViewModelFactory: WindowStateCompositionFactory.AgentModeViewModelFactory? = nil,
         visibleAgentProviderResources: AgentRunProviderComposition? = nil,
         visibleClaudeControllerFactory: ClaudeAgentModeCoordinator.ClaudeControllerFactory? = nil,
-        mcpTransport: MCPService? = nil
+        mcpTransport: MCPService? = nil,
+        openIntentOverride: MainWindowOpenIntent?? = nil,
+        windowStatesManagerOverride: WindowStatesManager? = nil
     ) {
         // Assign a unique window ID
         windowID = WindowState.allocateWindowID()
-        let manager = WindowStatesManager.shared
+        let manager = windowStatesManagerOverride ?? WindowStatesManager.shared
+        openIntent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent()
 
         let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow()
         let deferredInitialAgentSystemWorkspaceRefresh = claimedInitialRefreshDeferral != nil

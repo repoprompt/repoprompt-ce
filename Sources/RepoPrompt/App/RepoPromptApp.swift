@@ -126,6 +126,12 @@ struct RepoPromptSwiftUIApp: App {
             }
         }
 
+        // RepoPrompt's own window session is the only restoration source. Main windows are
+        // non-restorable from attach time on, but AppKit state saved by older builds (when they
+        // were restorable) would still reopen windows once; ignore it for every launch. This must
+        // be registered before AppKit finishes launching.
+        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+
         if !AppLaunchConfiguration.current.suppressesWindowRestore {
             WindowStatesManager.shared.loadWindowRestoreSessionIfNeeded()
         }
