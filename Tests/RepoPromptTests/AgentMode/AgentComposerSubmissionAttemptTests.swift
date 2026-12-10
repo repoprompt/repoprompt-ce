@@ -1376,7 +1376,7 @@ private actor ComposerRoutingBackend: DecisionService {
 private final class ComposerRoutingCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
     private let lock = NSLock()
     private var models: [String?] = []
-    private var steerTexts: [String] = []
+    private var userTexts: [String] = []
     private var active = false
     private let stream = AsyncStream<CodexNativeSessionController.Event>.makeStream()
     var hasActiveThread: Bool {
@@ -1391,8 +1391,8 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
         lock.withLock { models }
     }
 
-    var submittedSteerTexts: [String] {
-        lock.withLock { steerTexts }
+    var submittedUserTexts: [String] {
+        lock.withLock { userTexts }
     }
 
     func steerUserTurn(
@@ -1400,7 +1400,7 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
         attachments _: [AgentFileAttachment],
         expectedTurnID: String
     ) async throws -> CodexTurnSteerReceipt {
-        lock.withLock { steerTexts.append(text) }
+        lock.withLock { userTexts.append(text) }
         return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
     }
 
@@ -1416,13 +1416,16 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
     }
 
     func startUserTurn(
-        text _: String,
+        text: String,
         attachments _: [AgentFileAttachment],
         model: String?,
         reasoningEffort _: String?,
         serviceTier _: String?
     ) async throws -> CodexTurnStartReceipt {
-        lock.withLock { models.append(model) }
+        lock.withLock {
+            models.append(model)
+            userTexts.append(text)
+        }
         return CodexTurnStartReceipt(provisionalSubmissionID: "scope-preference-test")
     }
 
@@ -2870,6 +2873,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
 
         // Hold Codex's serial dispatch gate so the mid-turn submission queues behind the active turn.
         let predecessorTicket = session.codexDispatchSerialGate.issueTicket()
+        defer { session.codexDispatchSerialGate.finish(predecessorTicket) }
         let prompt = "Mid-turn Codex follow-up"
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex composer publishes submit target") {
@@ -2881,7 +2885,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: prompt
         )
         guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
-            session.codexDispatchSerialGate.finish(predecessorTicket)
             return XCTFail("Canonical Codex composer failed to claim mid-turn input")
         }
         let submission = await agent.executePresentedComposerSubmitAttempt(text: prompt, claim: claim)
@@ -3047,7 +3050,9 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         }
 
         // Hold Codex's serial dispatch gate while submitting the second input.
-        let predecessorTicket = session.codexDispatchSerialGate.issueTicket()
+        let serialGate = session.codexDispatchSerialGate
+        let predecessorTicket = serialGate.issueTicket()
+        defer { serialGate.finish(predecessorTicket) }
         let secondPrompt = "Second mid-turn input"
         var presentedTarget: AgentComposerSubmitTarget?
         try await AsyncTestWait.waitUntil("canonical Codex Row 1 publishes submit target") {
@@ -3059,7 +3064,6 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: secondPrompt
         )
         guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
-            session.codexDispatchSerialGate.finish(predecessorTicket)
             return XCTFail("Canonical Codex composer failed to claim Row 1 second input")
         }
         let submission = await agent.executePresentedComposerSubmitAttempt(text: secondPrompt, claim: claim)
@@ -3068,14 +3072,24 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
             host.scope.linkExecution?.composerSubmitClaimIsCurrent(claim) ?? true,
             "Composer claim must be released immediately after handing the queued input to the active run"
         )
-        XCTAssertEqual(controller.submittedSteerTexts.count + controller.submittedModels.count, 0)
+        XCTAssertTrue(controller.submittedUserTexts.isEmpty)
 
-        // Release the predecessor serial ticket and assert exactly one physical second-input dispatch.
-        session.codexDispatchSerialGate.finish(predecessorTicket)
-        try await AsyncTestWait.waitUntil("queued second input dispatches physically once", timeout: 5) {
-            controller.submittedSteerTexts.count + controller.submittedModels.count == 1
+        // Join the queued producer before checking the complete set of physical dispatches.
+        let drainTicket = serialGate.issueTicket()
+        var drained = false
+        let drain = Task { @MainActor in
+            guard await serialGate.awaitTurn(drainTicket) else { return }
+            serialGate.finish(drainTicket)
+            drained = true
         }
-        XCTAssertEqual(controller.submittedSteerTexts.count + controller.submittedModels.count, 1)
+        defer {
+            if !drained { serialGate.cancel(drainTicket) }
+        }
+        serialGate.finish(predecessorTicket)
+        try await AsyncTestWait.waitUntil("queued second input producer drains", timeout: 5) { drained }
+        await drain.value
+        XCTAssertEqual(controller.submittedUserTexts, [secondPrompt])
+        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == secondPrompt }), 1)
         XCTAssertFalse(
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Valid mid-turn queued input must not suffer a fictitious owner-change refusal"

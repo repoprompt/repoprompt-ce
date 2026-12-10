@@ -82,7 +82,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     private var eventPollTask: Task<Void, Never>?
     private var detachedObservationPublishTask: Task<Void, Never>?
     private var detachedSessionObservations: [ObjectIdentifier: AnyCancellable] = [:]
-    private var isPublishingLiveStateChanges = false
+    private var liveStatePublisherGeneration: UInt64?
     private var needsLiveStateRepublish = false
     private var pairingExpiryTask: Task<Void, Never>?
     private var lastPublishedSnapshot: RemoteSnapshot?
@@ -219,7 +219,7 @@ final class RemoteGatewayController: NSObject, ObservableObject {
         detachedObservationPublishTask?.cancel()
         detachedObservationPublishTask = nil
         detachedSessionObservations.removeAll()
-        isPublishingLiveStateChanges = false
+        liveStatePublisherGeneration = nil
         needsLiveStateRepublish = false
         lastPublishedSnapshot = nil
         irohGeneration &+= 1
@@ -615,16 +615,22 @@ final class RemoteGatewayController: NSObject, ObservableObject {
     /// state changes observable to a reconnecting phone.
     private func publishLiveStateChanges(bypassRunningCheck: Bool = false) async {
         guard bypassRunningCheck || isRunning else { return }
-        if isPublishingLiveStateChanges {
+        let generation = irohGeneration
+        if liveStatePublisherGeneration == generation {
             needsLiveStateRepublish = true
             return
         }
-        isPublishingLiveStateChanges = true
-        defer { isPublishingLiveStateChanges = false }
+        liveStatePublisherGeneration = generation
+        defer {
+            if liveStatePublisherGeneration == generation {
+                liveStatePublisherGeneration = nil
+            }
+        }
         repeat {
             needsLiveStateRepublish = false
             await publishLiveStateChangesPass(bypassRunningCheck: bypassRunningCheck)
-        } while needsLiveStateRepublish && (bypassRunningCheck || isRunning) && !Task.isCancelled
+        } while generation == irohGeneration && needsLiveStateRepublish
+            && (bypassRunningCheck || isRunning) && !Task.isCancelled
     }
 
     private func publishLiveStateChangesPass(bypassRunningCheck: Bool) async {
@@ -902,7 +908,6 @@ final class RemoteGatewayController: NSObject, ObservableObject {
             workspaceCatalog: WorkspaceManagerRemoteCatalogService(windows: windows),
             sessionQuery: AgentModeRemoteSessionQueryService(
                 contexts: contexts,
-                windows: windows,
                 revisionTracker: transcriptRevisionTracker
             ),
             workflowCatalog: DesktopRemoteCatalogService(agentModes: contexts.map(\.agentMode))

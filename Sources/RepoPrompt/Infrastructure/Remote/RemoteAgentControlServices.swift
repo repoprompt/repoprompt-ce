@@ -326,7 +326,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         if let voiceContext {
             context = voiceContext
         } else if let sessionID = request.sessionID {
-            if let (writer, _) = detachedCanonicalWriter(
+            if let (writer, _) = try detachedCanonicalWriter(
                 sessionID: sessionID, requestedWorkspaceID: request.workspaceID
             ) {
                 guard writer.session.selectedAgent == .codexExec else {
@@ -484,7 +484,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         let sessionID = try requiredSessionID(request.sessionID)
         let message = try requiredMessage(request.message, allowsEmpty: !files.isEmpty)
         if voiceTarget == nil,
-           let (writer, host) = detachedCanonicalWriter(
+           let (writer, host) = try detachedCanonicalWriter(
                sessionID: sessionID, requestedWorkspaceID: request.workspaceID
            )
         {
@@ -705,7 +705,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
         let interactionID = try requiredInteractionID(request.interactionID)
-        if let (writer, host) = detachedCanonicalWriter(
+        if let (writer, host) = try detachedCanonicalWriter(
             sessionID: sessionID, requestedWorkspaceID: request.workspaceID
         ) {
             return try respondToDetachedWriter(
@@ -859,7 +859,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         authorizeDispatch: RemoteDispatchAuthorization
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
-        if let (writer, host) = detachedCanonicalWriter(
+        if let (writer, host) = try detachedCanonicalWriter(
             sessionID: sessionID, requestedWorkspaceID: request.workspaceID
         ) {
             return try await cancelDetachedWriter(
@@ -1048,21 +1048,17 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     private func detachedCanonicalWriter(
         sessionID: UUID,
         requestedWorkspaceID: String?
-    ) -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
-        let expectedWorkspaceID: UUID?
-        if let requestedWorkspaceID {
-            guard let parsed = UUID(uuidString: requestedWorkspaceID) else { return nil }
-            expectedWorkspaceID = parsed
-        } else {
-            expectedWorkspaceID = nil
-        }
-        let lookup = RemoteDetachedCanonicalHostResolver.resolveWriter(
+    ) throws -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
+        let expectedWorkspaceID = try requestedWorkspaceID.map { try parseWorkspaceID($0) }
+        switch RemoteDetachedCanonicalHostResolver.resolveWriter(
             sessionID: sessionID,
             expectedWorkspaceID: expectedWorkspaceID,
             windows: windowStatesManager?.allWindows
-        )
-        guard case let .found(resolved) = lookup else { return nil }
-        return (resolved.writer, resolved.host)
+        ) {
+        case let .found(resolved): return (resolved.writer, resolved.host)
+        case .conflicting: throw RemoteAgentControlServiceError.sessionNotFound
+        case .absent: return nil
+        }
     }
 
     private func continueDetachedWriter(
@@ -1080,13 +1076,12 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         else {
             throw RemoteAgentControlServiceError.sessionNotFound
         }
-        let isCurrent: @MainActor () -> Bool = { [weak self] in
+        let stopFence = AgentRunStartStopFence(session: session)
+        let ownsTarget: @MainActor () -> Bool = { [weak self] in
             guard let self,
-                  (try? authorizeDispatch()) != nil,
                   !WindowStatesManager.shared.isTerminating,
-                  command.isCurrent,
-                  AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
-                  writer.scope.executableHost === host
+                  command.isCurrent, stopFence.permitsStart(of: session),
+                  AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
             else { return false }
             let openWindows = RemoteDetachedCanonicalHostResolver.activeWindows(
                 from: windowStatesManager?.allWindows
@@ -1100,21 +1095,23 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
             }
             return true
         }
+        let isCurrent: @MainActor () -> Bool = {
+            !Task.isCancelled && (try? authorizeDispatch()) != nil && ownsTarget()
+        }
         let revalidate: @MainActor () async throws -> Void = {
+            try Task.checkCancellation()
             try authorizeDispatch()
-            guard isCurrent() else { throw RemoteAgentControlServiceError.sessionNotFound }
+            guard ownsTarget() else { throw RemoteAgentControlServiceError.sessionNotFound }
+            let pending = writer.scope.mcp.mcpPendingInteraction(for: session)
+            if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil
+                || pending.map({ $0.kind != .instruction }) == true
+            {
+                throw RemoteAgentControlServiceError.commandRejected(
+                    "Respond to the pending request or stop the run before sending another message."
+                )
+            }
         }
         try await revalidate()
-        if let pending = writer.scope.mcp.mcpPendingInteraction(for: session), pending.kind != .instruction {
-            throw RemoteAgentControlServiceError.commandRejected(
-                "Respond to the pending request or stop the run before sending another message."
-            )
-        }
-        if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil {
-            throw RemoteAgentControlServiceError.commandRejected(
-                "Respond to the pending request or stop the run before sending another message."
-            )
-        }
         let isControlled = writer.scope.mcp.controlledWriter(sessionID: sessionID)?.session === session
         let dispatchText = isControlled ? message : AgentMCPResidentTaskEnvelope.frame(message)
         if session.runState.isActive || session.instructionContinuation != nil {
@@ -1133,24 +1130,31 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 revalidateTarget: revalidate
             )
         } else {
-            var attachments: [AgentFileAttachment] = []
-            if !files.isEmpty {
+            let attachments: [AgentFileAttachment]
+            let revalidateIdle: @MainActor () async throws -> Void
+            if files.isEmpty {
+                attachments = []
+                revalidateIdle = revalidate
+            } else {
                 guard let config = writer.scope.attachments.configuration,
                       let location = config.location(session)
                 else {
                     throw RemoteAgentControlServiceError.commandRejected("The Mac workspace cannot store attachments.")
                 }
-                guard await config.locationIsCurrent(location, session) else {
-                    throw RemoteAgentControlServiceError.sessionNotFound
+                revalidateIdle = {
+                    guard await config.locationIsCurrent(location, session) else {
+                        throw RemoteAgentControlServiceError.sessionNotFound
+                    }
+                    try await revalidate()
                 }
-                try await revalidate()
+                try await revalidateIdle()
                 attachments = try await RemoteAttachmentUploads.prepareFiles(
                     files,
                     sessionID: sessionID,
                     workspaceDirectory: location.workspaceDirectory,
                     retainedRoot: location.retainedRoot
                 )
-                try await revalidate()
+                try await revalidateIdle()
                 if session.runState.isActive || session.instructionContinuation != nil {
                     throw RemoteAgentControlServiceError.commandRejected(
                         "Wait for the current run to finish before sending attachments."
@@ -1167,7 +1171,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
                 resident: !isControlled,
                 ownsPendingStart: false,
                 isTargetCurrent: isCurrent,
-                revalidateTarget: revalidate
+                revalidateTarget: revalidateIdle
             )
         }
         return RemoteCommandResponse(

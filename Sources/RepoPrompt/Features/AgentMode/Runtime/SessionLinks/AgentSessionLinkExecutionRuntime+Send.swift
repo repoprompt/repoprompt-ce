@@ -613,6 +613,7 @@ extension AgentSessionLinkExecutionRuntime {
         directStartOptions: AgentDirectRunStartOptions? = nil,
         audit: (@MainActor (AgentChatItem) -> AgentAutomationTurnAudit)? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         guard let owner = scope, !owner.hasReleasedWriterClaims, !owner.isRetiring else {
@@ -740,7 +741,8 @@ extension AgentSessionLinkExecutionRuntime {
             acceptedAt: Date(), providerMessage: providerMessage, stopFence: stopFence, workflow: workflow,
             attachments: attachments, providerSwitchPreparation: switchPreparation,
             managedStart: managedStart, directStartOptions: directStartOptions,
-            revalidateBeforeDispatch: revalidateBeforeDispatch, dispatchIsCurrent: dispatchIsCurrent
+            revalidateBeforeDispatch: revalidateBeforeDispatch,
+            startupIsCurrent: startupIsCurrent, dispatchIsCurrent: dispatchIsCurrent
         )
     }
 
@@ -754,6 +756,7 @@ extension AgentSessionLinkExecutionRuntime {
         managedStart: LinkStartedAttempt? = nil,
         directStartOptions: AgentDirectRunStartOptions? = nil,
         revalidateBeforeDispatch: (@MainActor () async throws -> Void)? = nil,
+        startupIsCurrent: @escaping @MainActor () -> Bool = { true },
         dispatchIsCurrent: @MainActor () -> Bool
     ) async -> AgentSessionLinkSendTransactionOutcome {
         let persistedOnly = AgentSessionLinkSendDelivery(
@@ -838,7 +841,7 @@ extension AgentSessionLinkExecutionRuntime {
         // The run service's `nil` return is "not a Codex native send", not "started", so the
         // recorder is what distinguishes a Claude/ACP/headless pre-start failure from success.
         let startRecorder = AgentRunStartOutcomeRecorder(
-            allowsStartup: { managedStart?.isRevoked != true },
+            allowsStartup: { managedStart?.isRevoked != true && startupIsCurrent() },
             attemptStarted: { managedStart?.ownership = $0 }
         )
         var options = directStartOptions ?? AgentDirectRunStartOptions(ignoresPendingHandoff: true)

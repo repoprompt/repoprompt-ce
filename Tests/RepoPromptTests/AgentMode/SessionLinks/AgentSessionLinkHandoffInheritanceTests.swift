@@ -5950,44 +5950,29 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             XCTAssertTrue(links.providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID))
 
             let originalSaver = fixture.host.scope.persistence.saver
-            var saveEntered: CheckedContinuation<Void, Never>?
-            var releaseSave: CheckedContinuation<Void, Never>?
+            let clearSave = TestReleaseFence(name: "canonical clear-save")
             var interceptedFirstClearSave = false
             fixture.host.scope.persistence.saver = { payload, workspace, count in
                 if !interceptedFirstClearSave, payload.pendingHandoffProviderSwitchDelivery == nil {
                     interceptedFirstClearSave = true
-                    await withCheckedContinuation { continuation in
-                        releaseSave = continuation
-                        saveEntered?.resume()
-                        saveEntered = nil
-                    }
-                    // Write-then-throw: commit bytes to disk, then throw an error!
+                    await clearSave.enterAndWait()
+                    // Commit the bytes before reporting a failure to the caller.
                     _ = try await originalSaver(payload, workspace, count)
                     throw ExpectedWriteThenThrow.thrownAfterWrite
                 }
                 return try await originalSaver(payload, workspace, count)
             }
             defer {
-                releaseSave?.resume()
+                clearSave.release()
                 fixture.host.scope.persistence.saver = originalSaver
             }
 
-            let enteredTask = Task { @MainActor in
-                await withCheckedContinuation { continuation in
-                    if interceptedFirstClearSave {
-                        continuation.resume()
-                    } else {
-                        saveEntered = continuation
-                    }
-                }
-            }
             links.providerSwitchRecordPhysicalAcceptance(session: session, context: context)
-            await enteredTask.value
+            guard await clearSave.waitUntilEntered() else { return }
 
             // Mutate live stream while the clear-save is held (prewrite revision drift).
             session.appendItem(.assistant("stream delta during held clear-save", sequenceIndex: session.nextSequenceIndex))
-            releaseSave?.resume()
-            releaseSave = nil
+            clearSave.release()
 
             try await AsyncTestWait.waitUntil("held clear-save settles after write-then-throw") {
                 links.pendingSendEffects.isEmpty
@@ -6023,7 +6008,6 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let vm = fixture.window.agentModeViewModel
             let session = fixture.sourceSession
             let sessionID = try XCTUnwrap(session.activeAgentSessionID)
-            let links = try XCTUnwrap(fixture.host.scope.linkExecution)
 
             await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
             let preview = try XCTUnwrap(vm.providerSwitchPreview)
@@ -6063,15 +6047,24 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 return XCTFail("Row 7 fixture must persist durably before simulated relaunch: \(saved)")
             }
 
-            // Simulate relaunch hydration through the canonical host's exact loader.
-            session.items = []
-            session.worktreeBindings = []
-            session.pendingHandoff = .init()
-            session.hasLoadedPersistedState = false
+            // Retire the old writer and re-open the persisted session through a fresh canonical host.
+            try await activateCanonicalHandoffWorkspace(fixture.secondaryWorkspace, in: fixture.window)
+            let drain = fixture.host.beginFinalShutdown()
+            drain.startIfNeeded()
+            let outcome = await drain.wait(until: .now.advanced(by: .seconds(5)))
+            guard outcome == .released else { return XCTFail("Original canonical host did not release: \(outcome)") }
+            XCTAssertTrue(fixture.host.scope.hasReleasedWriterClaims)
+            try await activateCanonicalHandoffWorkspace(fixture.workspace, in: fixture.window)
+            let reopenedHost = vm.runtimeHost
+            XCTAssertFalse(reopenedHost === fixture.host)
+            let links = try XCTUnwrap(reopenedHost.scope.linkExecution)
+            try await AsyncTestWait.waitUntil("select restored canonical tab") { vm.currentTabID == fixture.sourceTabID }
             let reloaded = await vm.ensureSessionReady(
-                tabID: session.tabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
+                tabID: fixture.sourceTabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
             )
-            XCTAssertTrue(reloaded === session)
+            XCTAssertFalse(reloaded === session)
+            XCTAssertTrue(reloaded.hasLoadedPersistedState)
+            XCTAssertEqual(reloaded.activeAgentSessionID, sessionID)
             XCTAssertEqual(reloaded.pendingHandoff.providerSwitchDelivery, .sending)
             XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(reloaded))
 

@@ -2600,6 +2600,20 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         session.appendItem(.assistant("detached live output", sequenceIndex: 2))
         session.runState = .running
 
+        // A persisted compacted prefix has no raw working rows. A detached live update
+        // still needs to return those older turns on the same Remote transcript.
+        let archivedTurn = AgentTranscriptTurn(
+            retentionTier: .archived,
+            summary: .init(
+                requestText: "archived request", conclusionText: "archived detached answer",
+                compactConclusionText: nil, middleSummaryText: nil, toolCount: 0,
+                notableToolNames: [], keyPaths: [], compactedActivityCount: 1, hadWarning: false, hadError: false
+            ),
+            terminalState: .completed, startedAt: .distantPast, lastActivityAt: .distantPast, completedAt: .distantPast
+        )
+        session.transcript.turns.insert(archivedTurn, at: 0)
+        session.derivedTranscriptSyncState = nil
+
         // 1. Zero open windows: workspace catalog, session query (bootstrap + full), and catalog service all surface the detached host.
         let workspaces = await WorkspaceManagerRemoteCatalogService(windows: []).allSavedWorkspaces()
         let workspaceRecord = try XCTUnwrap(workspaces.first(where: { $0.workspaceID == fixture.workspace.id }))
@@ -2634,6 +2648,9 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertFalse(page.items.contains(where: { $0.text?.contains("sk-secret-12345") == true }))
         XCTAssertTrue(page.items.contains(where: { $0.text?.contains("detached live output") == true }))
         XCTAssertEqual(page.transcriptRevision, bootstrapRecord.transcriptRevision)
+        XCTAssertTrue(page.items.contains {
+            $0.turnID == archivedTurn.id && $0.summaryOnly && $0.text == "archived detached answer"
+        })
 
         let scopedReadService = WindowRemoteReadService(contexts: [], windows: [], workspaceScope: UUID())
         do {
@@ -2653,8 +2670,48 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         )
         XCTAssertEqual(imageChunk.bytes, pngBytes)
 
+        let savedID = UUID()
+        let savedAttachmentID = UUID()
+        let savedDirectory = retainedRoot.appendingPathComponent(savedID.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: savedDirectory, withIntermediateDirectories: true)
+        let savedImageURL = savedDirectory.appendingPathComponent("\(savedAttachmentID.uuidString).png")
+        try pngBytes.write(to: savedImageURL)
+        let savedAttachment = AgentFileAttachment(
+            id: savedAttachmentID,
+            source: .localFile(path: savedImageURL.path),
+            title: "Saved Screenshot",
+            kind: .image,
+            fileName: savedImageURL.lastPathComponent,
+            byteCount: pngBytes.count
+        )
+        let savedItem = AgentChatItem.user("unloaded saved sibling", attachments: [savedAttachment], sequenceIndex: 0)
+        _ = try await AgentSessionDataService.shared.saveAgentSession(
+            AgentSession(
+                id: savedID,
+                workspaceID: fixture.workspace.id,
+                name: "Unloaded Saved Sibling",
+                transcript: AgentTranscriptIO.buildTranscript(from: [savedItem], terminalState: .idle),
+                agentKind: AgentProviderKind.codexExec.rawValue,
+                agentModel: "gpt-5.4"
+            ),
+            for: fixture.workspace
+        )
         let historyPage = try await readService.history(RemoteHistoryRPCRequest(workspaceID: fixture.workspace.id))
         XCTAssertTrue(historyPage.entries.contains(where: { $0.id == sessionID && $0.runState == .working }))
+        XCTAssertTrue(historyPage.entries.contains(where: { $0.id == savedID }))
+        let savedPage = try await readService.transcript(
+            sessionID: savedID, paging: .recentBackward(before: nil), limit: 10, includeDetails: false
+        )
+        XCTAssertEqual(savedPage.items.first?.text, "unloaded saved sibling")
+        let savedImageRequest = RemoteImageAttachmentRequest(
+            sessionID: savedID, itemID: savedItem.id, attachmentID: savedAttachmentID, variant: .original
+        )
+        let savedImage = try await readService.imageAttachment(savedImageRequest)
+        XCTAssertEqual(savedImage.bytes, pngBytes)
+        do {
+            _ = try await scopedReadService.imageAttachment(savedImageRequest)
+            XCTFail("Foreign workspaceScope must not read a saved sibling attachment")
+        } catch RemoteImageReadError.unavailable {}
 
         // 3. RemoteGatewayController: zero-window snapshot, sleep assertion, and live-state transition events.
         let gateway = RemoteGatewayController()
@@ -2808,18 +2865,40 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         } catch RemoteAgentControlServiceError.commandRejected {}
         XCTAssertNotNil(session.instructionContinuation)
 
-        let steerReply = try await remoteService.execute(
-            RemoteCommandRequest(
-                operation: .steer,
-                workspaceID: fixture.workspace.id.uuidString,
-                sessionID: sessionID,
-                message: "steer detached host directly"
-            ),
-            authorizeDispatch: {}
-        )
+        let text = "steer detached host directly"
+        let framed = AgentMCPResidentTaskEnvelope.frame(text)
+        let gate = session.codexDispatchSerialGate.issueTicket()
+        defer { session.codexDispatchSerialGate.finish(gate) }
+        let pendingSteer = Task { @MainActor in
+            try await remoteService.execute(
+                RemoteCommandRequest(
+                    operation: .steer,
+                    workspaceID: fixture.workspace.id.uuidString,
+                    sessionID: sessionID,
+                    message: text
+                ),
+                authorizeDispatch: {}
+            )
+        }
+        defer { pendingSteer.cancel() }
+        try await AsyncTestWait.waitUntil("Remote steer published before dispatch") {
+            session.items.contains { $0.kind == .user && $0.text == framed }
+        }
+
+        let attachment = host.scope.presentation.attach(session, sink: .init(
+            activityChanged: { _, _ in }, refresh: { _, _, _ in },
+            turnComplete: { _ in }, turnFailed: { _, _ in }
+        ))
+        defer { host.scope.presentation.detach(attachment) }
+        XCTAssertTrue(command.isCurrent)
+        XCTAssertFalse(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(command.writer))
+        session.codexDispatchSerialGate.finish(gate)
+
+        let steerReply = try await pendingSteer.value
         XCTAssertTrue(steerReply.accepted)
         let delivered = try await waiterTask.value
-        XCTAssertTrue(delivered.text?.contains("steer detached host directly") == true)
+        XCTAssertTrue(delivered.text?.contains(text) == true)
+        XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == framed }), 1)
         XCTAssertEqual(
             windowB.workspaceManager.activeWorkspaceID,
             workspaceB.id,

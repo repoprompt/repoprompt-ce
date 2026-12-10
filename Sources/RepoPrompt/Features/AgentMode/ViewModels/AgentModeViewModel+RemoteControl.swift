@@ -137,16 +137,16 @@ extension AgentModeViewModel {
             codexCoordinator: codexCoordinator,
             codexDynamicModels: codexDynamicModels
         )
-        let discoveryModel = discoveryAgent.flatMap {
-            discoveryModel(matching: normalized.modelRaw, in: $0)
+        let selectedModel = discoveryAgent.flatMap {
+            Self.discoveryModel(matching: normalized.modelRaw, in: $0)
         }
         let preferredEffort = normalized.agent == .codexExec
             ? CodexAgentToolPreferences.lastUsedReasoningEffort(forModelRaw: normalized.modelRaw)?.rawValue
             : nil
         return AgentSessionResolvedConfiguration(
             agentRaw: normalized.agent.rawValue,
-            modelRaw: discoveryModel?.id ?? normalized.modelRaw,
-            reasoningEffortRaw: discoveryModel.flatMap {
+            modelRaw: selectedModel?.id ?? normalized.modelRaw,
+            reasoningEffortRaw: selectedModel.flatMap {
                 try? resolveRemoteReasoningEffort(for: $0, agent: normalized.agent, currentEffort: preferredEffort)
             }
         )
@@ -241,7 +241,7 @@ extension AgentModeViewModel {
         isMutable: Bool
     ) -> AgentSessionSelectionCapabilities? {
         guard let discoveryAgent else { return nil }
-        let discoveryModel = discoveryModel(matching: modelRaw, in: discoveryAgent)
+        let discoveryModel = Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
         let efforts = discoveryModel?.remoteReasoningEfforts(for: discoveryAgent.agent).map(\.id) ?? []
         let selectionReason = isMutable ? nil : "Model and reasoning controls are locked in the current chat state."
         return AgentSessionSelectionCapabilities(
