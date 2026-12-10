@@ -1431,6 +1431,15 @@ package class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsPr
         return true
     }
 
+    package func allowsSelfWakeConfiguration() -> Bool {
+        scalarPreferences.agentMode?.allowsSelfWakeConfiguration ?? false
+    }
+
+    package func setAllowsSelfWakeConfiguration(_ allowed: Bool) {
+        guard allowsSelfWakeConfiguration() != allowed else { return }
+        updateAgentModeScalar(commit: true) { $0.allowsSelfWakeConfiguration = allowed }
+    }
+
     package func automaticWakesPaused() -> Bool {
         scalarPreferences.agentMode?.automaticWakesPaused ?? false
     }

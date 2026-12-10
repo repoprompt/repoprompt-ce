@@ -98,6 +98,25 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         return activated.grant
     }
 
+    func testOutboundWakeRoleSampleCannotSurviveRevocationOrBorrowAnotherWindow() async throws {
+        let authority = makeAuthority()
+        let observer = makeEndpoint()
+        let twin = makeEndpoint(windowID: observer.windowID + 1, sessionID: observer.sessionID)
+        let target = makeEndpoint()
+        let grant = try await activateLink(authority, observer: observer, target: target)
+        let sampled = await authority.outboundGrantCommit(observerEndpoint: observer)
+        let foreign = await authority.outboundGrantCommit(observerEndpoint: twin)
+        let inbound = await authority.outboundGrantCommit(observerEndpoint: target)
+        XCTAssertEqual(sampled.withLiveGrant { true }, true)
+        XCTAssertNil(foreign.withLiveGrant { true })
+        XCTAssertNil(inbound.withLiveGrant { true })
+        _ = await authority.revoke(linkID: grant.id, generation: grant.generation, reason: .userRequested)
+        _ = try await activateLink(authority, observer: observer, target: target)
+        XCTAssertNil(sampled.withLiveGrant { XCTFail("The revoked grant must not enter the mutation") })
+        let fresh = await authority.outboundGrantCommit(observerEndpoint: observer)
+        XCTAssertEqual(fresh.withLiveGrant { true }, true)
+    }
+
     func testCommitAuthorizationRejectsRevocationAfterAsyncValidationAndRelink() async throws {
         let authority = makeAuthority()
         let observer = makeEndpoint()
@@ -1909,7 +1928,10 @@ final class DomainAgentSessionLinkAuthorityTests: XCTestCase {
         XCTAssertTrue(installed)
         try await activateLink(authority, observer: observer, target: target, sourceScopeID: scope.id)
         let state = try await pollState(authority, observer: observer, target: target)
+        let wakeCommit = await authority.outboundGrantCommit(observerEndpoint: observer)
+        XCTAssertEqual(wakeCommit.withLiveGrant { true }, true)
         consent.replace([])
+        XCTAssertNil(wakeCommit.withLiveGrant { XCTFail("Lost source consent must refuse before physical cleanup") })
         let activeCount = await authority.snapshot().activeLinkCount
         XCTAssertEqual(activeCount, 1, "The source-consent fence precedes physical link cleanup")
         let expired = await authority.resolveWaitCursorTargets(

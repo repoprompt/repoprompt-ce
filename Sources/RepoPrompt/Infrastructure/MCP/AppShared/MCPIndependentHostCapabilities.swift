@@ -11,6 +11,7 @@ enum MCPIndependentHostCapabilities {
         case askUser = "ask_user"
         case agentSelf = "self_compact"
         case selfNoop = "self_noop"
+        case selfConfigureWake = "self_configure_wake"
         case agentSessionLink = "agent_session_link"
         case becomeOverseer = "become_overseer"
         case agentManage = "agent_manage"

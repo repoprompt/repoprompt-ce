@@ -254,6 +254,23 @@ package enum AgentToolCardRenderSummaryBuilder {
             return codeStructureSummary(statusWord: statusWord, rawObject: rawObject, argsObject: argsObject)
         case "git":
             return gitSummary(statusWord: statusWord, rawObject: rawObject, argsObject: argsObject)
+        case "self_configure_wake":
+            guard let changed = objectValue(rawObject, keys: ["changed"]) else { return nil }
+            let fields = [
+                ("Auto-wake on updates", (changed["auto_wake_on_updates"] as? Bool).map { $0 ? "On" : "Off" }),
+                ("Routine wake delay", (changed["routine_interval_seconds"] as? Int).map {
+                    $0 == 0 ? "No delay" : ($0 < 60 ? "\($0) sec" : "\($0 / 60) min")
+                }),
+                ("Keep-alive", (changed["keep_alive_enabled"] as? Bool).map { $0 ? "On" : "Off" }),
+                ("Keep-alive interval", (changed["keep_alive_interval_seconds"] as? Int).map {
+                    $0 >= 3600 ? "\($0 / 3600)h" : "\($0 / 60) min"
+                })
+            ].compactMap { label, value in value.map { "\(label): \($0)" } }
+            return AgentToolCardRenderSummary(
+                toolName: normalizedToolName, title: normalizedToolName,
+                subtitle: fields.isEmpty ? nil : fields.joined(separator: " • "), detailText: nil,
+                status: status(from: statusWord, defaultStatus: .success), op: normalizedToolName
+            )
         default:
             return safeNativeToolSummary(normalizedToolName: normalizedToolName, statusWord: statusWord, rawObject: rawObject, argsObject: argsObject)
         }

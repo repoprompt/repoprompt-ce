@@ -130,6 +130,8 @@ extension MCPHostRouteResources {
                     return try await host.executeHostSelf(args, invocation: invocation)
                 case .selfNoop:
                     return await host.executeHostSelfNoop(args, invocation: invocation)
+                case .selfConfigureWake:
+                    return try await host.executeHostSelfConfigureWake(args, invocation: invocation)
                 case .agentSessionLink:
                     return try await host.executeHostSessionLink(args, invocation: invocation)
                 case .becomeOverseer:
@@ -276,6 +278,29 @@ extension AgentSessionRuntimeHost {
             links.acceptSelfNoopBody(origin: origin, endpoint: endpoint, invocationID: invocation.invocationID)
         }
         return AgentSelfNoopTool.acknowledgement
+    }
+
+    func executeHostSelfConfigureWake(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {
+        try await AgentSelfMCPToolService.configureWake(
+            args: args,
+            captureCallOrigin: { AgentSelfMCPCallOrigin.current },
+            captureRequestMetadata: { invocation.metadata },
+            resolveWakeRoute: { [weak self] metadata, origin in
+                guard let self, !route.isClosing, let links = scope.linkExecution,
+                      let connectionID = metadata.connectionID,
+                      let token = await ServerNetworkManager.shared.authoritativeRunCatalogRouteToken(
+                          runID: origin.runID, windowID: origin.endpoint.windowID, tabID: origin.endpoint.tabID
+                      ), token.connectionID == connectionID, token.observerEndpoint == origin.endpoint,
+                      routeID == origin.endpoint.windowID,
+                      workspaceActivation?.isCurrent == true
+                else { return nil }
+                return .init(runtime: links) { [weak self] in
+                    guard let self else { return false }
+                    return !route.isClosing && workspaceActivation?.isCurrent == true
+                        && route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: origin.endpoint.tabID)
+                }
+            }
+        )
     }
 
     func executeHostSelf(_ args: [String: Value], invocation: ToolInvocationContext) async throws -> Value {

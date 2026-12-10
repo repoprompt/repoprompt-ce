@@ -21,6 +21,28 @@ package final class DomainAgentSessionLinkRevocationFence: @unchecked Sendable {
     }
 }
 
+/// A request-local sample of exact outbound grants. The caller must supply only a bounded,
+/// synchronous local mutation, with no publication, persistence, or call back into authority.
+package struct DomainAgentSessionLinkOutboundCommit {
+    let records: [(DomainAgentSessionLinkGrant, DomainAgentSessionLinkRevocationFence)]
+    let scopeConsent: DomainDelegationScopeLinkConsent?
+    let now: @Sendable () -> Date
+
+    package func withLiveGrant<T>(_ mutate: () -> T) -> T? {
+        for (grant, fence) in records {
+            let result = try? fence.withLiveLink {
+                guard let scopeID = grant.sourceScopeID else { return mutate() }
+                return scopeConsent?.withPermittedLink(
+                    scopeID: scopeID, observer: grant.observer.sessionID,
+                    target: grant.target.sessionID, at: now(), mutate
+                )
+            }
+            if let result { return result }
+        }
+        return nil
+    }
+}
+
 /// Authority-issued proof for synchronous publication after asynchronous preparation. The owning
 /// actor alone issues it after validating the exact lease; its link-record fence is never reused
 /// for a successor grant. Consent and capability elevation remain live inputs, not cached Bools.

@@ -4,9 +4,23 @@ import MCP
 import XCTest
 
 final class AgentSelfToolCatalogPolicyTests: XCTestCase {
+    func testWakeConfigurationIsAnExactGrantOnlyStrictPatch() throws {
+        let name = "self_configure_wake"
+        let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: name))
+        let schema = try XCTUnwrap(definition.inputSchema.objectValue)
+        XCTAssertEqual(schema["minProperties"], .int(1))
+        XCTAssertEqual(schema["additionalProperties"], .bool(false))
+        XCTAssertEqual(try Set(XCTUnwrap(schema["properties"]?.objectValue).keys), [
+            "keep_alive_enabled", "keep_alive_interval_seconds", "auto_wake_on_updates", "routine_interval_seconds"
+        ])
+        for profile in MCPClientToolPolicyProfile.allCases {
+            XCTAssertFalse(MCPClientToolPolicyCatalog.resolvedToolNames(for: profile).contains(name), profile.rawValue)
+        }
+    }
+
     func testCanonicalSelfToolHasOnlyTwoOperationsAndNoTargetSelectors() throws {
         let name = "self_compact"
-        XCTAssertEqual(MCPDomainCanonicalToolDefinitions.definitions.filter { $0.name == name }.count, 1)
+        XCTAssertEqual(MCPDomainCanonicalToolDefinitions.definitions.count(where: { $0.name == name }), 1)
         XCTAssertNil(MCPDomainToolCatalog.entry(named: "agent_self"))
         let entry = try XCTUnwrap(MCPDomainToolCatalog.entry(named: name))
         XCTAssertEqual(entry.scope, .window)

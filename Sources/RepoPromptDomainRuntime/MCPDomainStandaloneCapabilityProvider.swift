@@ -328,6 +328,9 @@ package enum MCPDomainStandaloneToolInstaller {
             binding(MCPWindowToolName.becomeOverseer) { _ in
                 throw MCPError.invalidParams("become_overseer is not available for this session.")
             },
+            binding(MCPWindowToolName.selfConfigureWake) { _ in
+                throw MCPDomainCallPolicyDenial.missingAdditionalGrant(toolName: MCPWindowToolName.selfConfigureWake)
+            },
             binding(MCPWindowToolName.selfNoop) { _ in
                 // No app-owned attempt exists here; use the ordinary host policy denial.
                 throw MCPDomainCallPolicyDenial.missingAdditionalGrant(toolName: MCPWindowToolName.selfNoop)

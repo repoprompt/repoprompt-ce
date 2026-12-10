@@ -2467,6 +2467,56 @@
     {
       "annotations" : {
         "destructiveHint" : false,
+        "openWorldHint" : true,
+        "readOnlyHint" : false
+      },
+      "description" : "Set your chat's wake settings. Omitted fields stay unchanged. Auto-wake fields are for overseers only. Routine delay 0 means no delay. Keep-alive changes can increase model usage.",
+      "inputSchema" : {
+        "additionalProperties" : false,
+        "minProperties" : 1,
+        "properties" : {
+          "auto_wake_on_updates" : {
+            "type" : "boolean"
+          },
+          "keep_alive_enabled" : {
+            "type" : "boolean"
+          },
+          "keep_alive_interval_seconds" : {
+            "enum" : [
+              600,
+              1800,
+              3600,
+              7200,
+              10800,
+              21600,
+              43200,
+              86400
+            ],
+            "type" : "integer"
+          },
+          "routine_interval_seconds" : {
+            "enum" : [
+              0,
+              60,
+              180,
+              300,
+              600,
+              900,
+              1800,
+              3600,
+              10800
+            ],
+            "type" : "integer"
+          }
+        },
+        "type" : "object"
+      },
+      "isEnabledByDefault" : true,
+      "name" : "self_configure_wake"
+    },
+    {
+      "annotations" : {
+        "destructiveHint" : false,
         "openWorldHint" : false,
         "readOnlyHint" : false
       },

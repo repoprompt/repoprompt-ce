@@ -3,10 +3,128 @@ import MCP
 import RepoPromptAgentRuntime
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 import XCTest
 
 @MainActor
 final class AgentSelfMCPToolServiceTests: XCTestCase {
+    func testWakeResultCardShowsOnlyChangedFields() throws {
+        let card = try XCTUnwrap(AgentToolCardRenderSummaryBuilder.build(
+            normalizedToolName: "self_configure_wake", statusWord: "success",
+            rawObject: ["changed": ["routine_interval_seconds": 0, "keep_alive_enabled": true]],
+            argsObject: ["auto_wake_on_updates": false]
+        ))
+        XCTAssertEqual(card.title, "self_configure_wake")
+        XCTAssertEqual(card.subtitle, "Routine wake delay: No delay • Keep-alive: On")
+    }
+
+    func testWakePatchRejectsSelectorsWrappersAndUnsupportedValues() {
+        let patch: [String: Value] = ["keep_alive_enabled": .bool(true)]
+        for invalid: [String: Value] in [
+            [:], ["args": .object(patch), "extra": .bool(true)],
+            patch.merging(["_windowID": .int(1)]) { _, new in new },
+            patch.merging(["context_id": .string("elsewhere")]) { _, new in new },
+            ["keep_alive_interval_seconds": .int(601)], ["routine_interval_seconds": .double(60)],
+            ["auto_wake_on_updates": .null]
+        ] {
+            XCTAssertNil(AgentSelfMCPToolService.parseWakePatch(invalid), "\(invalid)")
+        }
+        for seconds in AgentSessionLinkPeriodicWakeInterval.optionsSeconds {
+            XCTAssertNotNil(AgentSelfMCPToolService.parseWakePatch(["keep_alive_interval_seconds": .int(seconds)]))
+        }
+        for seconds in [0] + AgentSessionLinkRoutineWakeInterval.optionsSeconds {
+            XCTAssertNotNil(AgentSelfMCPToolService.parseWakePatch(["routine_interval_seconds": .int(seconds)]))
+        }
+    }
+
+    func testTopLevelCallerCanPatchKeepAliveButNotMixInAutoWake() async throws {
+        let fixture = Fixture()
+        let vm = fixture.window.agentModeViewModel
+        let tabID = UUID()
+        let workspace = AgentSessionLinkEndpointTestSupport.installWorkspace(on: vm, tabID: tabID, name: "Self wake")
+        defer { withExtendedLifetime(workspace) {} }
+        let session = vm.session(for: tabID)
+        session.hasLoadedPersistedState = true
+        let runID = UUID()
+        session.installRunID(runID)
+        _ = try XCTUnwrap(vm.test_installPersistentSessionBinding(sessionID: UUID(), on: session, updateWorkspaceMetadata: true))
+        session.recordRestorationAuthoritative(.persistedPayloadApplied)
+        let attempt = session.beginRunAttempt(source: "test.self-wake")
+        session.runState = .running
+        let endpoint = try AgentSessionLinkEndpointTestSupport.endpoint(vm, tabID: tabID)
+        fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+        fixture.resolvedEndpoint = endpoint
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let settings = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: folder.appendingPathComponent("settings.json")))
+        let service = fixture.makeService()
+        let patch: [String: Value] = ["keep_alive_enabled": .bool(true), "keep_alive_interval_seconds": .int(7200)]
+        let off = try await service.configureWake(args: patch, settings: settings)
+        XCTAssertEqual(off.objectValue?["result"], .string("not_allowed"))
+        settings.setAutomaticWakesPaused(true)
+        settings.setAllowsSelfWakeConfiguration(true)
+        let mixed = try await service.configureWake(args: patch.merging(["routine_interval_seconds": .int(0)]) { _, new in new }, settings: settings)
+        XCTAssertEqual(mixed, off)
+        XCTAssertFalse(session.oversight.periodicIdleWakeEnabled)
+        session.parentSessionID = UUID()
+        let child = try await service.configureWake(args: patch, settings: settings)
+        XCTAssertEqual(child, off)
+        session.parentSessionID = nil
+        let allowed = try await service.configureWake(args: patch, settings: settings)
+        XCTAssertEqual(allowed.objectValue?["changed"], .object(patch))
+        XCTAssertEqual(allowed.objectValue?["persistence"], .string("requested"))
+        XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        XCTAssertTrue(session.oversight.periodicIdleWakeAllowsStandalone)
+        XCTAssertEqual(session.oversight.periodicIdleWakeIntervalSeconds, 7200)
+        XCTAssertTrue(settings.automaticWakesPaused())
+        let noop = try await service.configureWake(args: patch, settings: settings)
+        XCTAssertEqual(noop.objectValue?["changed"], .object([:]))
+        XCTAssertNil(noop.objectValue?["persistence"])
+        fixture.wakeRouteCurrent = false
+        let disconnected = try await service.configureWake(args: ["keep_alive_enabled": .bool(false)], settings: settings)
+        XCTAssertEqual(disconnected, off)
+        fixture.wakeRouteCurrent = true
+        fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: UUID())
+        let stale = try await service.configureWake(args: ["keep_alive_enabled": .bool(false)], settings: settings)
+        XCTAssertEqual(stale, off)
+        XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        #if DEBUG
+            fixture.origin = .init(endpoint: endpoint, runID: runID, runAttemptID: attempt.attemptID)
+            let authority = DomainAgentSessionLinkAuthority(identity: .init(
+                runtimeID: UUID(), lifecycleGeneration: 1, processID: 1, mode: .app, createdAt: Date()
+            ))
+            let target = DomainAgentSessionLinkEndpointIdentity(
+                windowID: endpoint.windowID, workspaceID: endpoint.workspaceID, tabID: UUID(), sessionID: UUID(),
+                persistentBindingGeneration: UUID(), bindingTransitionGeneration: 1
+            )
+            guard case let .reserved(reservation, _) = await authority.reserveLink(
+                observer: endpoint, target: target, capabilities: DomainAgentSessionLinkCapability.managed
+            ), case let .activated(activated) = await authority.activateLink(
+                reservation: reservation,
+                initialSnapshot: .init(
+                    sessionID: target.sessionID, displayName: "Target", providerDisplayName: "Fake", status: .idle,
+                    board: .empty, idleForSend: true, pendingInteractionKind: nil,
+                    latestVisibleAssistantPreview: nil, visibleRowCount: 0, lastActivityAt: Date()
+                ),
+                sourcePublicationSequence: 1
+            ) else { return XCTFail("Expected one live outbound grant") }
+            var revokingService = service
+            var reachedBoundary = false
+            revokingService.testBeforeWakeMutation = {
+                reachedBoundary = true
+                _ = await authority.revoke(linkID: activated.grant.id, generation: activated.grant.generation, reason: .userRequested)
+            }
+            let oldAutoWake = session.oversight.autoWakeOnUpdates
+            let revoked = try await revokingService.configureWake(args: [
+                "auto_wake_on_updates": .bool(!oldAutoWake), "keep_alive_enabled": .bool(false)
+            ], settings: settings, authority: authority)
+            XCTAssertTrue(reachedBoundary)
+            XCTAssertEqual(revoked, off)
+            XCTAssertEqual(session.oversight.autoWakeOnUpdates, oldAutoWake)
+            XCTAssertTrue(session.oversight.periodicIdleWakeEnabled)
+        #endif
+    }
+
     func testRenamedToolDispatchesContextToCallingSession() async throws {
         let fixture = Fixture()
         let registry = MCPDomainToolRegistry()
@@ -359,6 +477,7 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
         var schedules = 0
         var forcedAdmission: AgentSelfMCPToolService.Admission?
         var enabled = true
+        var wakeRouteCurrent = true
 
         init() {
             endpoint = .init(
@@ -369,8 +488,8 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
             resolvedEndpoint = endpoint
         }
 
-        func execute(_ args: [String: Value]) async throws -> [String: Value] {
-            let service = AgentSelfMCPToolService(
+        func makeService() -> AgentSelfMCPToolService {
+            AgentSelfMCPToolService(
                 captureRequestMetadata: {
                     .init(connectionID: UUID(), clientName: "agent-self-test", windowID: self.window.windowID)
                 },
@@ -413,9 +532,17 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                     case .invalidNote, .invalidIdempotencyKey: return .blocked(reason: "invalid")
                     }
                 },
+                resolveWakeRoute: { _, origin in
+                    guard self.resolvedEndpoint == origin.endpoint else { return nil }
+                    let vm = self.window.agentModeViewModel
+                    return .init(runtime: vm.linkExecutionRuntime, isCurrent: { self.wakeRouteCurrent })
+                },
                 isToolEnabled: { self.enabled }
             )
-            let result = try await service.execute(args: args)
+        }
+
+        func execute(_ args: [String: Value]) async throws -> [String: Value] {
+            let result = try await makeService().execute(args: args)
             return try XCTUnwrap(result.objectValue)
         }
     }

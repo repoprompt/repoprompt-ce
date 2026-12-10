@@ -972,6 +972,20 @@ extension MCPServerViewModel {
         } else {
             nil
         }
+        // Freeze the attempt before the first post-snapshot suspension; warm provider
+        // connections can reuse a run ID for a later turn.
+        let wakeOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake,
+                                                     let context = resolvedContext?.snapshot, let runID = context.runID,
+                                                     let sessionID = context.activeAgentSessionID,
+                                                     let window = WindowStatesManager.shared.modelRoutingWindow(withID: windowID),
+                                                     window.mcpServer.routeResources === routeResources,
+                                                     let session = window.agentModeViewModel.sessions[context.tabID], session.runID == runID,
+                                                     let ownership = session.activeRunOwnership,
+                                                     let endpoint = window.agentModeViewModel.linkExecutionRuntime.agentSessionLinkObserverEndpoint(tabID: context.tabID),
+                                                     endpoint.sessionID == sessionID, endpoint.workspaceID == context.workspaceID
+        {
+            .init(endpoint: endpoint, runID: runID, runAttemptID: ownership.attemptID)
+        } else { nil }
         let shouldTrackActiveTool = await shouldTrackActiveTool(for: metadata)
         let executionRunID = modelOnly ? modelRoute?.runID
             : await resolveRunIDForExecution(route: routeResources, metadata: metadata, resolvedContext: resolvedContext)
@@ -982,7 +996,9 @@ extension MCPServerViewModel {
         // request metadata nor a later live tab lookup may substitute a successor run attempt.
         // `manage_worktree` uses the same proof to defer a session's own worktree switch to the
         // terminal boundary of exactly this turn.
-        let selfCallOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.agentSelf
+        let selfCallOrigin: AgentSelfMCPCallOrigin? = if name == MCPWindowToolName.selfConfigureWake {
+            wakeOrigin?.runID == indexedRunID ? wakeOrigin : nil
+        } else if name == MCPWindowToolName.agentSelf
             || name == MCPWindowToolName.selfNoop
             || name == MCPWindowToolName.manageWorktree,
             let context = resolvedContext?.snapshot,

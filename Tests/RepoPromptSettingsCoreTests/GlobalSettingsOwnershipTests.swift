@@ -5,6 +5,23 @@ import XCTest
 
 @MainActor
 final class GlobalSettingsOwnershipTests: XCTestCase {
+    func testSelfWakeOptInPersistsIndependentlyOfPause() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("globalSettings.json")
+        let store = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        XCTAssertFalse(store.allowsSelfWakeConfiguration())
+        store.setAutomaticWakesPaused(true)
+        store.setAllowsSelfWakeConfiguration(true)
+        let reopened = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        XCTAssertTrue(reopened.allowsSelfWakeConfiguration())
+        XCTAssertTrue(reopened.automaticWakesPaused())
+        reopened.setAllowsSelfWakeConfiguration(false)
+        let disabled = GlobalSettingsStore(fileStore: GlobalSettingsFileStore(fileURL: url))
+        XCTAssertFalse(disabled.allowsSelfWakeConfiguration())
+        XCTAssertTrue(disabled.automaticWakesPaused())
+    }
+
     func testAutomaticWakePauseDefaultsOffAndPersistsAcrossStoreReopen() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

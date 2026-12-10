@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 import RepoPromptDomainRuntime
 
 extension AgentSessionLinkExecutionRuntime {
@@ -81,5 +82,58 @@ extension AgentSessionLinkExecutionRuntime {
         session.monitorObservationSignal.send(())
         owner.presentation.oversightPolicyChanged(session)
         return true
+    }
+
+    /// Assigns only durable fields. No callback or persistence may run under the grant fence.
+    static func writeWakeSettings(
+        _ session: TabSession, autoWake: Bool?, routine: (enabled: Bool, seconds: Int)?,
+        keepAlive: Bool?, keepAliveSeconds: Int?
+    ) -> [String: Value] {
+        var changed: [String: Value] = [:]
+        if let autoWake, session.oversight.autoWakeOnUpdates != autoWake {
+            session.oversight.autoWakeOnUpdates = autoWake
+            changed["auto_wake_on_updates"] = .bool(autoWake)
+        }
+        if let routine, (session.oversight.routineWakeIntervalEnabled, session.oversight.routineWakeIntervalSeconds) != routine {
+            session.oversight.routineWakeIntervalEnabled = routine.enabled
+            session.oversight.routineWakeIntervalSeconds = routine.seconds
+            changed["routine_interval_seconds"] = .int(routine.enabled ? routine.seconds : 0)
+        }
+        if let keepAlive,
+           session.oversight.periodicIdleWakeEnabled != keepAlive
+           || session.oversight.periodicIdleWakeAllowsStandalone != keepAlive
+        {
+            session.oversight.periodicIdleWakeEnabled = keepAlive
+            session.oversight.periodicIdleWakeAllowsStandalone = keepAlive
+            changed["keep_alive_enabled"] = .bool(keepAlive)
+        }
+        if let keepAliveSeconds, session.oversight.periodicIdleWakeIntervalSeconds != keepAliveSeconds {
+            session.oversight.periodicIdleWakeIntervalSeconds = keepAliveSeconds
+            changed["keep_alive_interval_seconds"] = .int(keepAliveSeconds)
+        }
+        return changed
+    }
+
+    func publishWakeSettings(
+        _ changed: [String: Value], for endpoint: DomainAgentSessionLinkEndpointIdentity, session: TabSession
+    ) {
+        guard !changed.isEmpty else { return }
+        session.isDirty = true
+        scope?.persistence.scheduleSave(for: session)
+        if changed["auto_wake_on_updates"] != nil {
+            // Re-enable clears failure suppression, not the selection/admission fence or queue.
+            if session.oversight.autoWakeOnUpdates {
+                agentSessionLinkClearAutoWakeSuppression(for: endpoint)
+            }
+            agentSessionLinkFenceAutoWakeSelectionChange(for: endpoint)
+        }
+        if changed["routine_interval_seconds"] != nil {
+            agentSessionLinkNoteRoutineWakeIntervalChanged(for: endpoint)
+        }
+        if changed["keep_alive_enabled"] != nil || changed["keep_alive_interval_seconds"] != nil {
+            agentSessionLinkReconcilePeriodicWake(for: endpoint)
+        }
+        session.monitorObservationSignal.send(())
+        scope?.presentation.oversightPolicyChanged(session)
     }
 }
