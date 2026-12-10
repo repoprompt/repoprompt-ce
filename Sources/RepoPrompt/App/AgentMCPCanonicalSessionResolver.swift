@@ -202,6 +202,7 @@ enum AgentMCPCanonicalSessionResolver {
         command: AgentSessionRuntimeStore.Command,
         text: String,
         workflow: AgentWorkflowDefinition?,
+        attachments: [AgentFileAttachment] = [],
         resident: Bool,
         ownsPendingStart: Bool,
         isTargetCurrent: @escaping @MainActor () -> Bool,
@@ -290,11 +291,13 @@ enum AgentMCPCanonicalSessionResolver {
                 workflow: workflow,
                 attribution: nil,
                 stopFence: stopFence,
+                attachments: attachments,
                 directStartOptions: .init(autoEffortSelection: effort?.selection),
                 audit: effort.map { choice in
                     { policy.auditForSubmittedTurn($0, session: session, autoEffort: choice.audit) }
                 },
                 revalidateBeforeDispatch: { try await requireAdmission() },
+                startupIsCurrent: isTargetCurrent,
                 dispatchIsCurrent: {
                     isTargetCurrent()
                         && stopFence.permitsStart(of: session)
@@ -317,12 +320,19 @@ enum AgentMCPCanonicalSessionResolver {
             }
         }
         if resident { return try await deliver() }
+        let control = session.mcpControlContext
         scope.mcp.setFollowUpRunPending(sessionID: sessionID, true)
         let openedAt = session.mcpFollowUpRunPendingUpdatedAt
         do {
             return try await scope.mcp.withEpochTransition(command: command, kind: .steering, operation: deliver)
         } catch {
-            if isTargetCurrent(), session.mcpFollowUpRunPendingUpdatedAt == openedAt, !session.runState.isActive {
+            // Revocation ends dispatch authority, but the originating writer still owns this
+            // pending indication until a successor context or operation replaces it.
+            if writer.isCurrent, let control,
+               session.mcpControlContext?.activationID == control.activationID,
+               session.mcpControlContext?.registration == control.registration,
+               session.mcpFollowUpRunPendingUpdatedAt == openedAt, !session.runState.isActive
+            {
                 scope.mcp.setFollowUpRunPending(sessionID: sessionID, false)
             }
             throw error

@@ -326,7 +326,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         if let voiceContext {
             context = voiceContext
         } else if let sessionID = request.sessionID {
-            if let (writer, _) = detachedCanonicalWriter(
+            if let (writer, _) = try detachedCanonicalWriter(
                 sessionID: sessionID, requestedWorkspaceID: request.workspaceID
             ) {
                 guard writer.session.selectedAgent == .codexExec else {
@@ -483,6 +483,21 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
         let message = try requiredMessage(request.message, allowsEmpty: !files.isEmpty)
+        if voiceTarget == nil,
+           let (writer, host) = try detachedCanonicalWriter(
+               sessionID: sessionID, requestedWorkspaceID: request.workspaceID
+           )
+        {
+            return try await continueDetachedWriter(
+                request,
+                writer: writer,
+                host: host,
+                sessionID: sessionID,
+                message: message,
+                files: files,
+                authorizeDispatch: authorizeDispatch
+            )
+        }
         let context: WindowContext
         let expectedWorkspaceID: UUID
         if let voiceTarget {
@@ -690,7 +705,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
         let interactionID = try requiredInteractionID(request.interactionID)
-        if let (writer, host) = detachedCanonicalWriter(
+        if let (writer, host) = try detachedCanonicalWriter(
             sessionID: sessionID, requestedWorkspaceID: request.workspaceID
         ) {
             return try respondToDetachedWriter(
@@ -844,7 +859,7 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
         authorizeDispatch: RemoteDispatchAuthorization
     ) async throws -> RemoteCommandResponse {
         let sessionID = try requiredSessionID(request.sessionID)
-        if let (writer, host) = detachedCanonicalWriter(
+        if let (writer, host) = try detachedCanonicalWriter(
             sessionID: sessionID, requestedWorkspaceID: request.workspaceID
         ) {
             return try await cancelDetachedWriter(
@@ -1033,24 +1048,141 @@ final class WindowRemoteAgentControlService: RemoteAgentControlService {
     private func detachedCanonicalWriter(
         sessionID: UUID,
         requestedWorkspaceID: String?
-    ) -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
-        let expectedWorkspaceID = requestedWorkspaceID.flatMap { UUID(uuidString: $0) }
-        guard case let .unique(writer) = AgentSessionRuntimeStore.shared.resolveWriter(
-            sessionID: sessionID, expectedWorkspaceID: expectedWorkspaceID
-        ),
-            AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer),
-            let host = writer.scope.executableHost
-        else { return nil }
-        if let manager = windowStatesManager {
-            let census = AgentSessionCarrierResolver.capture(
-                windows: manager.allWindows, sessionIDs: [sessionID]
-            )
-            guard !census.ambiguousSessionIDs.contains(sessionID),
-                  !census.replicatedSessionIDs.contains(sessionID),
-                  census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
-            else { return nil }
+    ) throws -> (writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost)? {
+        let expectedWorkspaceID = try requestedWorkspaceID.map { try parseWorkspaceID($0) }
+        switch RemoteDetachedCanonicalHostResolver.resolveWriter(
+            sessionID: sessionID,
+            expectedWorkspaceID: expectedWorkspaceID,
+            windows: windowStatesManager?.allWindows
+        ) {
+        case let .found(resolved): return (resolved.writer, resolved.host)
+        case .conflicting: throw RemoteAgentControlServiceError.sessionNotFound
+        case .absent: return nil
         }
-        return (writer, host)
+    }
+
+    private func continueDetachedWriter(
+        _ request: RemoteCommandRequest,
+        writer: AgentSessionRuntimeStore.Writer,
+        host: AgentSessionRuntimeHost,
+        sessionID: UUID,
+        message: String,
+        files: [RemoteAttachmentUploads.File],
+        authorizeDispatch: @escaping RemoteDispatchAuthorization
+    ) async throws -> RemoteCommandResponse {
+        let session = writer.session
+        guard let command = try? writer.admitCommand().get(),
+              command.writer.session === session
+        else {
+            throw RemoteAgentControlServiceError.sessionNotFound
+        }
+        let stopFence = AgentRunStartStopFence(session: session)
+        let ownsTarget: @MainActor () -> Bool = { [weak self] in
+            guard let self,
+                  !WindowStatesManager.shared.isTerminating,
+                  command.isCurrent, stopFence.permitsStart(of: session),
+                  AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
+            else { return false }
+            let openWindows = RemoteDetachedCanonicalHostResolver.activeWindows(
+                from: windowStatesManager?.allWindows
+            )
+            if !openWindows.isEmpty {
+                let census = AgentSessionCarrierResolver.capture(windows: openWindows, sessionIDs: [sessionID])
+                guard !census.ambiguousSessionIDs.contains(sessionID),
+                      !census.replicatedSessionIDs.contains(sessionID),
+                      census.affectedWorkspaceIDs(for: sessionID).allSatisfy({ $0 == writer.identity.workspaceID })
+                else { return false }
+            }
+            return true
+        }
+        let isCurrent: @MainActor () -> Bool = {
+            !Task.isCancelled && (try? authorizeDispatch()) != nil && ownsTarget()
+        }
+        let revalidate: @MainActor () async throws -> Void = {
+            try Task.checkCancellation()
+            try authorizeDispatch()
+            guard ownsTarget() else { throw RemoteAgentControlServiceError.sessionNotFound }
+            let pending = writer.scope.mcp.mcpPendingInteraction(for: session)
+            if session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil
+                || pending.map({ $0.kind != .instruction }) == true
+            {
+                throw RemoteAgentControlServiceError.commandRejected(
+                    "Respond to the pending request or stop the run before sending another message."
+                )
+            }
+        }
+        try await revalidate()
+        let isControlled = writer.scope.mcp.controlledWriter(sessionID: sessionID)?.session === session
+        let dispatchText = isControlled ? message : AgentMCPResidentTaskEnvelope.frame(message)
+        if session.runState.isActive || session.instructionContinuation != nil {
+            if !files.isEmpty {
+                throw RemoteAgentControlServiceError.commandRejected(
+                    "Wait for the current run to finish before sending attachments."
+                )
+            }
+            _ = try await AgentMCPCanonicalSessionResolver.submitDetachedActiveInput(
+                writer: writer,
+                host: host,
+                command: command,
+                text: dispatchText,
+                workflow: nil,
+                isTargetCurrent: isCurrent,
+                revalidateTarget: revalidate
+            )
+        } else {
+            let attachments: [AgentFileAttachment]
+            let revalidateIdle: @MainActor () async throws -> Void
+            if files.isEmpty {
+                attachments = []
+                revalidateIdle = revalidate
+            } else {
+                guard let config = writer.scope.attachments.configuration,
+                      let location = config.location(session)
+                else {
+                    throw RemoteAgentControlServiceError.commandRejected("The Mac workspace cannot store attachments.")
+                }
+                revalidateIdle = {
+                    guard await config.locationIsCurrent(location, session) else {
+                        throw RemoteAgentControlServiceError.sessionNotFound
+                    }
+                    try await revalidate()
+                }
+                try await revalidateIdle()
+                attachments = try await RemoteAttachmentUploads.prepareFiles(
+                    files,
+                    sessionID: sessionID,
+                    workspaceDirectory: location.workspaceDirectory,
+                    retainedRoot: location.retainedRoot
+                )
+                try await revalidateIdle()
+                if session.runState.isActive || session.instructionContinuation != nil {
+                    throw RemoteAgentControlServiceError.commandRejected(
+                        "Wait for the current run to finish before sending attachments."
+                    )
+                }
+            }
+            _ = try await AgentMCPCanonicalSessionResolver.submitDetachedIdleInput(
+                writer: writer,
+                host: host,
+                command: command,
+                text: dispatchText,
+                workflow: nil,
+                attachments: attachments,
+                resident: !isControlled,
+                ownsPendingStart: false,
+                isTargetCurrent: isCurrent,
+                revalidateTarget: revalidateIdle
+            )
+        }
+        return RemoteCommandResponse(
+            commandID: request.commandID,
+            accepted: true,
+            workspaceID: writer.identity.workspaceID.uuidString,
+            sessionID: sessionID,
+            runState: AgentModeRemoteSessionQueryService.mapRunState(session.runState),
+            message: "Remote command accepted.",
+            resolvedSelection: nil
+        )
     }
 
     private func respondToDetachedWriter(
