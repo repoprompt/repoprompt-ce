@@ -1420,13 +1420,6 @@ extension AgentModeChatDetailView {
             }
             if currentRevision != presentationRevision {
                 debugLog("advanceRehydrateRestoreIfNeeded reassert restore", details: "oldRevision=\(presentationRevision) currentRevision=\(currentRevision)")
-                if runInteractionSnapshot.runState.isActive,
-                   programmaticScrollGate.isInFlight || pendingBottomReveal?.restoreToken == rehydrateLayoutPassToken
-                {
-                    // Let the in-flight restore scroll settle instead of cancelling and restarting
-                    // its settle timer on every streaming flush.
-                    return true
-                }
                 retainOnlyCurrentRehydrateLayoutSample(
                     tabID: currentTabID,
                     presentationRevision: currentRevision
@@ -1436,6 +1429,12 @@ extension AgentModeChatDetailView {
                     presentationRevision: currentRevision,
                     target: target
                 )
+                if runInteractionSnapshot.runState.isActive,
+                   programmaticScrollGate.isInFlight || pendingBottomReveal?.restoreToken == rehydrateLayoutPassToken
+                {
+                    // Keep the reveal's deadline while its layout witness follows the new revision.
+                    return true
+                }
                 if case .liveBottom = target {
                     markColdRestoreBottomRequest(corrective: false)
                 }
