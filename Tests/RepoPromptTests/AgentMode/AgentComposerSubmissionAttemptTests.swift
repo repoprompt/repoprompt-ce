@@ -1376,6 +1376,7 @@ private actor ComposerRoutingBackend: DecisionService {
 private final class ComposerRoutingCodexController: CodexSessionControllerPassiveStubDefaults, @unchecked Sendable {
     private let lock = NSLock()
     private var models: [String?] = []
+    private var steerTexts: [String] = []
     private var active = false
     private let stream = AsyncStream<CodexNativeSessionController.Event>.makeStream()
     var hasActiveThread: Bool {
@@ -1388,6 +1389,19 @@ private final class ComposerRoutingCodexController: CodexSessionControllerPassiv
 
     var submittedModels: [String?] {
         lock.withLock { models }
+    }
+
+    var submittedSteerTexts: [String] {
+        lock.withLock { steerTexts }
+    }
+
+    func steerUserTurn(
+        text: String,
+        attachments _: [AgentFileAttachment],
+        expectedTurnID: String
+    ) async throws -> CodexTurnSteerReceipt {
+        lock.withLock { steerTexts.append(text) }
+        return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
     }
 
     func startOrResume(
@@ -2879,6 +2893,7 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         let revisionBeforeStreaming = session.sourceItemsRevision
         session.appendItem(.assistant("Streaming assistant delta", sequenceIndex: session.nextSequenceIndex))
         XCTAssertGreaterThan(session.sourceItemsRevision, revisionBeforeStreaming)
+        agent.storeDraftText(for: sourceTab.id, "Later unsent draft typing")
         session.stopState.invalidateScheduledStarts()
 
         session.codexDispatchSerialGate.finish(predecessorTicket)
@@ -2892,6 +2907,178 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertTrue(
             session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
             "Refused mid-turn input must surface an explicit notDispatched diagnostic"
+        )
+        XCTAssertEqual(
+            agent.draftRuntime.text(for: sourceTab.id),
+            "Later unsent draft typing",
+            "Failed rollback must never clobber later user draft typing"
+        )
+        let compactedTranscript = AgentTranscriptIO.buildTranscript(from: session.items, terminalState: .idle)
+        XCTAssertTrue(
+            compactedTranscript.turns.flatMap(\.allActivities).contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
+            "notDispatched diagnostic must be preserved in canonical transcript projection"
+        )
+    }
+
+    /// Matrix Row 1 (#1877): Active canonical Codex turn + queued second input + released composer
+    /// must dispatch the second input physically exactly once (no fictitious owner-change refusal)
+    /// while keeping the composer claim free for subsequent user input.
+    func testCanonicalMidTurnCodexQueuedInputReleasesComposerAndDispatchesExactlyOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalMidTurnCodexPositive-\(UUID().uuidString)", isDirectory: true)
+        let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-codex-row1-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("Codex Row 1 test must not launch headless provider") },
+            acp: { _, _ in preconditionFailure("Codex Row 1 test must not launch ACP provider") },
+            controller: { _, _ in preconditionFailure("Codex Row 1 test must not launch ACP controller") }
+        )
+        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        window.apiSettingsViewModel.isCodexConnected = true
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+        let agent = window.agentModeViewModel
+        let sessionID = UUID()
+        let sourceTab = ComposeTabState(name: "Codex Row 1", activeAgentSessionID: sessionID)
+        var workspace = WorkspaceModel(
+            name: "Canonical Codex Row 1 Workspace",
+            repoPaths: [repoURL.path],
+            customStoragePath: directory.appendingPathComponent("sessions", isDirectory: true)
+        )
+        workspace.composeTabs = [sourceTab]
+        workspace.activeComposeTabID = sourceTab.id
+        let persisted = AgentSession(
+            id: sessionID, workspaceID: workspace.id, composeTabID: sourceTab.id,
+            name: sourceTab.name,
+            items: [AgentChatItemPersist(from: .user("First active turn", sequenceIndex: 0))],
+            agentKind: AgentProviderKind.codexExec.rawValue
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let created = try await authority.create(
+            workspace,
+            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        )
+        XCTAssertEqual(created.disposition, .applied)
+        try await AsyncTestWait.waitUntil("project codex row 1 workspace") {
+            window.workspaceManager.workspace(withID: workspace.id) != nil
+        }
+        let switched = await window.workspaceManager.requestWorkspaceSwitch(
+            to: workspace, reason: "canonicalCodexRow1", silent: true
+        )
+        XCTAssertTrue(switched.didSwitch)
+        let adopted = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+        XCTAssertTrue(adopted)
+        let host = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !host.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+            }
+        }
+        agent.setAgentModeActive(true)
+        try await AsyncTestWait.waitUntil("select codex row 1 tab") { agent.currentTabID == sourceTab.id }
+        let session = await agent.ensureSessionReady(tabID: sourceTab.id, expectedWorkspaceID: workspace.id)
+        session.selectedAgent = .codexExec
+
+        let controller = ComposerRoutingCodexController()
+        _ = try await controller.startOrResume(existing: nil, baseInstructions: "", model: "gpt-5.4", reasoningEffort: nil, serviceTier: nil)
+        session.codexController = controller
+        session.codexConversationID = "row1-thread-1"
+        // Active Codex turns defer reconnect until idle, preserving the live controller across mid-turn steer.
+        session.codexNeedsReconnect = true
+        session.codexControllerFeatureState = .init(
+            computerUseEnabled: false,
+            goalSupportEnabled: CodexGoalSupport.isEnabled,
+            reasoningSummariesEnabled: CodexReasoningSummaries.isEnabled,
+            memoriesEnabled: CodexMemories.isEnabled,
+            capabilities: host.codexCoordinator.codexCapabilitiesForLaunch(session.isMCPRelated)
+        )
+        session.codexControllerWorkspacePaths = try host.codexCoordinator.runtimeWorkspacePathsProvider(session)
+        session.codexControllerPermissionProfile = session.permissionProfile
+        session.codexControllerTaskLabelKind = session.mcpControlContext?.taskLabelKind
+        let activeRunID = UUID()
+        session.installRunID(activeRunID)
+        let ownership = session.beginRunAttempt(source: "codex-row1-positive")
+        session.codexAuthoritativeActiveTurn = .init(
+            threadID: "row1-thread-1",
+            turnID: "row1-active-turn",
+            turnKind: .user,
+            controllerInstanceID: ObjectIdentifier(controller),
+            controllerGeneration: session.codexControllerGeneration,
+            runID: activeRunID,
+            runAttemptID: ownership.attemptID
+        )
+        session.runState = .running
+        defer {
+            session.codexController = nil
+            session.runState = .idle
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "codex-row1-positive")
+        }
+
+        // Hold Codex's serial dispatch gate while submitting the second input.
+        let predecessorTicket = session.codexDispatchSerialGate.issueTicket()
+        let secondPrompt = "Second mid-turn input"
+        var presentedTarget: AgentComposerSubmitTarget?
+        try await AsyncTestWait.waitUntil("canonical Codex Row 1 publishes submit target") {
+            presentedTarget = agent.makeComposerSubmitTarget(tabID: sourceTab.id, session: session)
+            return presentedTarget != nil
+        }
+        let target = try XCTUnwrap(presentedTarget)
+        let attempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: secondPrompt
+        )
+        guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
+            session.codexDispatchSerialGate.finish(predecessorTicket)
+            return XCTFail("Canonical Codex composer failed to claim Row 1 second input")
+        }
+        let submission = await agent.executePresentedComposerSubmitAttempt(text: secondPrompt, claim: claim)
+        XCTAssertEqual(submission, .submitted)
+        XCTAssertFalse(
+            host.scope.linkExecution?.composerSubmitClaimIsCurrent(claim) ?? true,
+            "Composer claim must be released immediately after handing the queued input to the active run"
+        )
+        XCTAssertEqual(controller.submittedSteerTexts.count + controller.submittedModels.count, 0)
+
+        // Release the predecessor serial ticket and assert exactly one physical second-input dispatch.
+        session.codexDispatchSerialGate.finish(predecessorTicket)
+        try await AsyncTestWait.waitUntil("queued second input dispatches physically once", timeout: 5) {
+            controller.submittedSteerTexts.count + controller.submittedModels.count == 1
+        }
+        XCTAssertEqual(controller.submittedSteerTexts.count + controller.submittedModels.count, 1)
+        XCTAssertFalse(
+            session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
+            "Valid mid-turn queued input must not suffer a fictitious owner-change refusal"
         )
     }
 

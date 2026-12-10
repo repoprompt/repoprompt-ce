@@ -60,6 +60,98 @@ extension AgentModeViewModel {
         return providerBindingService.topLevelSettingsControlsBinding(providerID: .codex)
     }
 
+    static func remoteSelectableDiscoveryAgent(
+        for agent: AgentProviderKind,
+        availability: AgentModelCatalog.AvailabilityContext,
+        codexCoordinator: CodexAgentModeCoordinator,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+    ) -> AgentModelCatalog.DiscoveryAgent? {
+        guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else { return nil }
+        let options = codexCoordinator.modelOptions(
+            for: agent,
+            availability: availability,
+            codexDynamicModels: codexDynamicModels,
+            includeClaudeEffortVariants: false
+        )
+        let visible = options.filter { !$0.isPlaceholderDefault }
+        let selectable = visible.isEmpty ? options : visible
+        guard !selectable.isEmpty else { return nil }
+        return AgentModelCatalog.discoveryAgent(
+            agent,
+            availability: availability,
+            modelOptions: selectable,
+            preferredModelRaw: AgentModelCatalog.defaultModelRaw(
+                for: agent,
+                availability: availability,
+                codexDynamicModels: codexDynamicModels
+            )
+        )
+    }
+
+    static func remoteDiscoveryAgents(
+        availability: AgentModelCatalog.AvailabilityContext,
+        codexCoordinator: CodexAgentModeCoordinator,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+    ) -> [AgentProviderKind: AgentModelCatalog.DiscoveryAgent] {
+        AgentModelCatalog.selectableAgents(availability: availability).reduce(into: [:]) { result, agent in
+            result[agent] = remoteSelectableDiscoveryAgent(
+                for: agent,
+                availability: availability,
+                codexCoordinator: codexCoordinator,
+                codexDynamicModels: codexDynamicModels
+            )
+        }
+    }
+
+    static func remoteSessionSelectionCapabilities(
+        for session: TabSession,
+        availability: AgentModelCatalog.AvailabilityContext,
+        discoveryAgents: [AgentProviderKind: AgentModelCatalog.DiscoveryAgent]
+    ) -> AgentSessionSelectionCapabilities? {
+        let allowedAgents = AgentModelCatalog.selectableAgents(availability: availability).filter {
+            discoveryAgents[$0] != nil && session.permitsMCPProviderSelection($0)
+        }
+        return buildRemoteSessionSelectionCapabilities(
+            discoveryAgent: discoveryAgents[session.selectedAgent],
+            allowedAgents: allowedAgents,
+            modelRaw: session.selectedModelRaw,
+            reasoningEffortRaw: session.selectedAgent.usesClaudeNativeRuntime
+                ? session.selectedClaudeEffortRaw : session.selectedReasoningEffortRaw,
+            isMutable: !session.runState.isActive && !hasBlockingInteraction(session)
+                && session.pendingHandoff.providerSwitchDelivery == nil
+        )
+    }
+
+    static func remoteDefaultSelection(
+        availability: AgentModelCatalog.AvailabilityContext,
+        codexCoordinator: CodexAgentModeCoordinator,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+    ) -> AgentSessionResolvedConfiguration {
+        let normalized = freshComposerSelection(
+            availability: availability,
+            codexDynamicModels: codexDynamicModels
+        )
+        let discoveryAgent = remoteSelectableDiscoveryAgent(
+            for: normalized.agent,
+            availability: availability,
+            codexCoordinator: codexCoordinator,
+            codexDynamicModels: codexDynamicModels
+        )
+        let discoveryModel = discoveryAgent.flatMap {
+            discoveryModel(matching: normalized.modelRaw, in: $0)
+        }
+        let preferredEffort = normalized.agent == .codexExec
+            ? CodexAgentToolPreferences.lastUsedReasoningEffort(forModelRaw: normalized.modelRaw)?.rawValue
+            : nil
+        return AgentSessionResolvedConfiguration(
+            agentRaw: normalized.agent.rawValue,
+            modelRaw: discoveryModel?.id ?? normalized.modelRaw,
+            reasoningEffortRaw: discoveryModel.flatMap {
+                try? resolveRemoteReasoningEffort(for: $0, agent: normalized.agent, currentEffort: preferredEffort)
+            }
+        )
+    }
+
     func remoteSelectableDiscoveryAgent(
         for agent: AgentProviderKind
     ) -> AgentModelCatalog.DiscoveryAgent? {
@@ -132,8 +224,24 @@ extension AgentModeViewModel {
         reasoningEffortRaw: String?,
         isMutable: Bool
     ) -> AgentSessionSelectionCapabilities? {
+        Self.buildRemoteSessionSelectionCapabilities(
+            discoveryAgent: discoveryAgent,
+            allowedAgents: allowedAgents,
+            modelRaw: modelRaw,
+            reasoningEffortRaw: reasoningEffortRaw,
+            isMutable: isMutable
+        )
+    }
+
+    static func buildRemoteSessionSelectionCapabilities(
+        discoveryAgent: AgentModelCatalog.DiscoveryAgent?,
+        allowedAgents: [AgentProviderKind],
+        modelRaw: String,
+        reasoningEffortRaw: String?,
+        isMutable: Bool
+    ) -> AgentSessionSelectionCapabilities? {
         guard let discoveryAgent else { return nil }
-        let discoveryModel = Self.discoveryModel(matching: modelRaw, in: discoveryAgent)
+        let discoveryModel = discoveryModel(matching: modelRaw, in: discoveryAgent)
         let efforts = discoveryModel?.remoteReasoningEfforts(for: discoveryAgent.agent).map(\.id) ?? []
         let selectionReason = isMutable ? nil : "Model and reasoning controls are locked in the current chat state."
         return AgentSessionSelectionCapabilities(
@@ -356,7 +464,7 @@ extension AgentModeViewModel {
         return agent.models.first(where: \.available)
     }
 
-    private static func hasBlockingInteraction(_ session: TabSession) -> Bool {
+    static func hasBlockingInteraction(_ session: TabSession) -> Bool {
         session.pendingAskUser != nil
             || session.pendingUserInputRequest != nil
             || session.pendingMCPElicitationRequest != nil

@@ -5914,6 +5914,192 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
         }
 
+        /// Matrix Row 6 (#1877): On a canonical host, provider physical acceptance while a canonical
+        /// save is held + concurrent stream mutation (prewrite revision drift) + write-then-throw
+        /// must keep acceptance monotonic, never replay, and settle cleared handover + stream delta.
+        func testCanonicalHostPhysicalAcceptanceSurvivesPrewriteRevisionDriftAndWriteThenThrow() async throws {
+            enum ExpectedWriteThenThrow: Error { case thrownAfterWrite }
+
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let links = try XCTUnwrap(fixture.host.scope.linkExecution)
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied)
+
+            let outcome = await links.providerSwitchSendAdmission(session: session, input: "row6 first send")
+            guard case let .success(maybePreparation) = outcome, let preparation = maybePreparation else {
+                return XCTFail("Expected canonical send admission: \(outcome)")
+            }
+            let prepared = await links.prepareProviderSwitchHandoverForSend(
+                preparation, session: session, stopFence: AgentRunStartStopFence(session: session)
+            )
+            XCTAssertNotNil(prepared)
+            XCTAssertEqual(session.pendingHandoff.providerSwitchDelivery, .sending)
+
+            let runID = UUID()
+            session.installRunID(runID)
+            let ownership = session.beginRunAttempt(source: "canonical-row6-drift-write-throw")
+            defer { _ = session.endRunAttempt(ifCurrent: ownership, source: "canonical-row6-drift-write-throw") }
+            let dispatchID = AgentSessionLinkPromptDispatchID.acpPromptTurn(runAttemptID: ownership.attemptID)
+            let context = AgentSessionLinkDispatchContext(dispatchID: dispatchID, isPeriodic: false)
+            XCTAssertTrue(links.providerSwitchAcquirePhysicalDispatch(session: session, dispatchID: dispatchID))
+
+            let originalSaver = fixture.host.scope.persistence.saver
+            var saveEntered: CheckedContinuation<Void, Never>?
+            var releaseSave: CheckedContinuation<Void, Never>?
+            var interceptedFirstClearSave = false
+            fixture.host.scope.persistence.saver = { payload, workspace, count in
+                if !interceptedFirstClearSave, payload.pendingHandoffProviderSwitchDelivery == nil {
+                    interceptedFirstClearSave = true
+                    await withCheckedContinuation { continuation in
+                        releaseSave = continuation
+                        saveEntered?.resume()
+                        saveEntered = nil
+                    }
+                    // Write-then-throw: commit bytes to disk, then throw an error!
+                    _ = try await originalSaver(payload, workspace, count)
+                    throw ExpectedWriteThenThrow.thrownAfterWrite
+                }
+                return try await originalSaver(payload, workspace, count)
+            }
+            defer {
+                releaseSave?.resume()
+                fixture.host.scope.persistence.saver = originalSaver
+            }
+
+            let enteredTask = Task { @MainActor in
+                await withCheckedContinuation { continuation in
+                    if interceptedFirstClearSave {
+                        continuation.resume()
+                    } else {
+                        saveEntered = continuation
+                    }
+                }
+            }
+            links.providerSwitchRecordPhysicalAcceptance(session: session, context: context)
+            await enteredTask.value
+
+            // Mutate live stream while the clear-save is held (prewrite revision drift).
+            session.appendItem(.assistant("stream delta during held clear-save", sequenceIndex: session.nextSequenceIndex))
+            releaseSave?.resume()
+            releaseSave = nil
+
+            try await AsyncTestWait.waitUntil("held clear-save settles after write-then-throw") {
+                links.pendingSendEffects.isEmpty
+            }
+
+            // Acceptance stays monotonic: handover never reverts to `.sending` and cannot replay.
+            XCTAssertNil(session.pendingHandoff.payload)
+            XCTAssertNil(session.pendingHandoff.providerSwitchDelivery)
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(session))
+            guard case .success(nil) = await links.providerSwitchSendAdmission(
+                session: session, input: "ordinary follow-up"
+            ) else {
+                return XCTFail("Accepted handover must never replay on subsequent sends")
+            }
+
+            _ = await AgentSessionHostDrainRuntime.shutdown([fixture.host.beginFinalShutdown()])
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+            let persisted = try XCTUnwrap(loaded)
+            XCTAssertNil(persisted.pendingHandoffPayload)
+            XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
+            XCTAssertTrue(
+                persisted.items.contains { $0.text.contains("stream delta during held clear-save") }
+                    || (persisted.transcript?.turns.flatMap(\.allActivities).contains { $0.text.contains("stream delta during held clear-save") } == true),
+                "Stream delta accumulated during prewrite revision drift must persist cleanly"
+            )
+        }
+
+        /// Matrix Row 7 (#1877): Relaunching a canonical host with an uncertain persisted `.sending`
+        /// handover and an explicit `notDispatched` input diagnostic must block silent replay, expose
+        /// Discard reconciliation, and preserve transcript, provider, worktree bindings, and later draft.
+        func testCanonicalHostRelaunchWithUncertainHandoverAndNotDispatchedInputPreservesStateAndBlocksReplay() async throws {
+            let fixture = try await makeCanonicalWindowHostFixture()
+            let vm = fixture.window.agentModeViewModel
+            let session = fixture.sourceSession
+            let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+            let links = try XCTUnwrap(fixture.host.scope.linkExecution)
+
+            await vm.openProviderSwitchPreview(agent: .openCode, model: "destination-model", tabID: session.tabID)
+            let preview = try XCTUnwrap(vm.providerSwitchPreview)
+            let applied = await vm.applyProviderSwitch(preview.id)
+            XCTAssertTrue(applied)
+
+            // Persist uncertain `.sending` handover + explicit `notDispatched` input diagnostic + worktree binding.
+            let sampleBinding = AgentSessionWorktreeBinding(
+                id: "primary",
+                repositoryID: "repo-row7",
+                repoKey: "repo-row7",
+                logicalRootPath: fixture.directory.path,
+                logicalRootName: "repo",
+                worktreeID: "wt-row7",
+                worktreeRootPath: fixture.directory.path,
+                commonGitDir: fixture.directory.path,
+                isMainWorktree: true,
+                source: "test"
+            )
+            session.worktreeBindings = [sampleBinding]
+            session.pendingHandoff.providerSwitchDelivery = .sending
+            session.appendItem(.user("unsent user message", sequenceIndex: session.nextSequenceIndex))
+            session.appendItem(.system(
+                "Input could not be sent.",
+                sequenceIndex: session.nextSequenceIndex,
+                recoveryDiagnostic: AgentTranscriptRecoveryDiagnostic(
+                    reason: "agentInput",
+                    outcome: "notDispatched",
+                    text: "Stopped before provider dispatch."
+                )
+            ))
+            session.isDirty = true
+            let saved = await fixture.host.scope.persistence.flushSaveRequired(
+                for: session.tabID, workspaceID: fixture.workspace.id
+            )
+            guard case .success = saved else {
+                return XCTFail("Row 7 fixture must persist durably before simulated relaunch: \(saved)")
+            }
+
+            // Simulate relaunch hydration through the canonical host's exact loader.
+            session.items = []
+            session.worktreeBindings = []
+            session.pendingHandoff = .init()
+            session.hasLoadedPersistedState = false
+            let reloaded = await vm.ensureSessionReady(
+                tabID: session.tabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
+            )
+            XCTAssertTrue(reloaded === session)
+            XCTAssertEqual(reloaded.pendingHandoff.providerSwitchDelivery, .sending)
+            XCTAssertTrue(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(reloaded))
+
+            // 1. Silent replay is blocked.
+            guard case .failure(.providerSwitchUnconfirmed) = await links.providerSwitchSendAdmission(
+                session: reloaded, input: "must not silently replay"
+            ) else {
+                return XCTFail("Uncertain persisted handover must block ordinary sends until reconciled")
+            }
+            // 2. Explicit `notDispatched` diagnostic and worktree binding survived reload.
+            XCTAssertTrue(reloaded.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+            XCTAssertEqual(reloaded.worktreeBindings, [sampleBinding])
+
+            // 3. User types a new draft, then reconciles via explicit Discard handover.
+            vm.storeDraftText(for: reloaded.tabID, "preserved post-relaunch draft")
+            let discarded = await vm.discardProviderSwitchHandover(tabID: reloaded.tabID)
+            XCTAssertTrue(discarded)
+
+            XCTAssertNil(reloaded.pendingHandoff.payload)
+            XCTAssertNil(reloaded.pendingHandoff.providerSwitchDelivery)
+            XCTAssertFalse(AgentSessionLinkExecutionRuntime.providerSwitchUnconfirmed(reloaded))
+            XCTAssertEqual(reloaded.selectedAgent, .openCode)
+            XCTAssertEqual(reloaded.worktreeBindings, [sampleBinding])
+            XCTAssertTrue(reloaded.items.contains { $0.kind == .user && $0.text == "unsent user message" })
+            XCTAssertTrue(reloaded.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
+            XCTAssertEqual(vm.draftRuntime.text(for: reloaded.tabID), "preserved post-relaunch draft")
+        }
+
         func testProviderSwitchScaleThreeHundredSavedChatsThreeWindowsTenLinks() async throws {
             let clock = ContinuousClock()
             let fixtureStarted = clock.now

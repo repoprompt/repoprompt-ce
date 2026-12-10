@@ -202,6 +202,7 @@ enum AgentMCPCanonicalSessionResolver {
         command: AgentSessionRuntimeStore.Command,
         text: String,
         workflow: AgentWorkflowDefinition?,
+        attachments: [AgentFileAttachment] = [],
         resident: Bool,
         ownsPendingStart: Bool,
         isTargetCurrent: @escaping @MainActor () -> Bool,
@@ -290,6 +291,7 @@ enum AgentMCPCanonicalSessionResolver {
                 workflow: workflow,
                 attribution: nil,
                 stopFence: stopFence,
+                attachments: attachments,
                 directStartOptions: .init(autoEffortSelection: effort?.selection),
                 audit: effort.map { choice in
                     { policy.auditForSubmittedTurn($0, session: session, autoEffort: choice.audit) }

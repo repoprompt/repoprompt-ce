@@ -92,15 +92,18 @@ protocol RemoteHistoryReadService: AnyObject {
 @MainActor
 final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryReadService {
     private let contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)]
+    private let windows: [WindowState]?
     private let revisionTracker: RemoteTranscriptRevisionTracker?
     private let workspaceScope: UUID?
 
     init(
         contexts: [(agentMode: AgentModeViewModel, workspaceManager: WorkspaceManagerViewModel)],
+        windows: [WindowState]? = nil,
         revisionTracker: RemoteTranscriptRevisionTracker? = nil,
         workspaceScope: UUID? = nil
     ) {
         self.contexts = contexts
+        self.windows = windows
         self.revisionTracker = revisionTracker
         self.workspaceScope = workspaceScope
     }
@@ -125,8 +128,9 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
 
         for context in contexts where workspaceScope == nil || context.workspaceManager.activeWorkspaceID == workspaceScope {
             if let liveSession = context.agentMode.sessions.values.first(where: { $0.activeAgentSessionID == sessionID }) {
-                transcript = liveSession.transcript
-                liveMutationRevision = liveSession.remoteTranscriptMutationRevision
+                let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: liveSession)
+                transcript = liveState.transcript
+                liveMutationRevision = liveState.mutationRevision
                 liveOwnerID = ObjectIdentifier(liveSession)
                 liveToolResults = liveSession.ephemeralToolResultPayloadByItemID
                 if includesChatConfiguration {
@@ -142,6 +146,47 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                     )
                 }
                 break
+            }
+        }
+
+        if transcript == nil {
+            switch RemoteDetachedCanonicalHostResolver.resolveWriter(
+                sessionID: sessionID,
+                expectedWorkspaceID: workspaceScope,
+                windows: windows
+            ) {
+            case .conflicting:
+                throw RemoteReadServiceError.sessionNotFound
+            case .absent:
+                break
+            case let .found(detached):
+                let liveSession = detached.session
+                let liveState = RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: liveSession)
+                transcript = liveState.transcript
+                liveMutationRevision = liveState.mutationRevision
+                liveOwnerID = ObjectIdentifier(liveSession)
+                liveToolResults = liveSession.ephemeralToolResultPayloadByItemID
+                if includesChatConfiguration {
+                    let availability = detached.host.workspaceActivation?.modelAvailability ?? .current
+                    let discoveryAgents = AgentModeViewModel.remoteDiscoveryAgents(
+                        availability: availability,
+                        codexCoordinator: detached.host.codexCoordinator
+                    )
+                    let capabilities = AgentModeViewModel.remoteSessionSelectionCapabilities(
+                        for: liveSession,
+                        availability: availability,
+                        discoveryAgents: discoveryAgents
+                    )
+                    let rawEffort = liveSession.selectedAgent.usesClaudeNativeRuntime
+                        ? liveSession.selectedClaudeEffortRaw
+                        : liveSession.selectedReasoningEffortRaw
+                    chatConfiguration = Self.chatConfiguration(
+                        agent: liveSession.selectedAgent.rawValue,
+                        model: liveSession.selectedModelRaw,
+                        reasoningEffort: rawEffort,
+                        capabilities: capabilities
+                    )
+                }
             }
         }
 
@@ -252,7 +297,10 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
             guard let live = context.agentMode.sessions.values.first(where: { $0.activeAgentSessionID == request.sessionID })
             else { continue }
 
-            if let attachment = Self.imageAttachment(in: live.transcript, request: request) {
+            if let attachment = Self.imageAttachment(
+                in: RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: live).transcript,
+                request: request
+            ) {
                 let location = context.agentMode.attachmentLocation(for: live)
                 let retainedRoot = location?.retainedRoot ?? context.workspaceManager
                     .workspace(withID: live.persistentSessionBindingIdentity?.workspaceID)
@@ -261,6 +309,32 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                     attachment: attachment,
                     sessionID: request.sessionID,
                     retainedRoot: retainedRoot,
+                    workspaceDirectory: location?.workspaceDirectory
+                ) { return url }
+            }
+            if live.hasLoadedPersistedState { throw RemoteImageReadError.unavailable }
+        }
+
+        switch RemoteDetachedCanonicalHostResolver.resolveWriter(
+            sessionID: request.sessionID,
+            expectedWorkspaceID: workspaceScope,
+            windows: windows
+        ) {
+        case .conflicting:
+            throw RemoteImageReadError.unavailable
+        case .absent:
+            break
+        case let .found(detached):
+            let live = detached.session
+            if let attachment = Self.imageAttachment(
+                in: RemoteDetachedCanonicalHostResolver.currentLiveTranscriptState(for: live).transcript,
+                request: request
+            ) {
+                let location = detached.writer.scope.attachments.configuration?.location(live)
+                if let url = Self.ownedImageURL(
+                    attachment: attachment,
+                    sessionID: request.sessionID,
+                    retainedRoot: location?.retainedRoot,
                     workspaceDirectory: location?.workspaceDirectory
                 ) { return url }
             }
@@ -390,10 +464,45 @@ final class WindowRemoteReadService: RemoteTranscriptReadService, RemoteHistoryR
                 )
             }
         }
+        let detachedWriters = RemoteDetachedCanonicalHostResolver.resolvedWriters(windows: windows)
+        let detachedLiveEntries: [RemoteHistoryEntry] = detachedWriters.compactMap { detached in
+            if let workspaceScope, detached.workspaceID != workspaceScope { return nil }
+            if let workspaceID, detached.workspaceID != workspaceID { return nil }
+            let session = detached.session
+            return RemoteHistoryEntry(
+                id: detached.sessionID,
+                workspaceID: detached.workspaceID.uuidString,
+                sessionName: RemoteDetachedCanonicalHostResolver.displayName(for: detached),
+                lastActivityAt: max(session.lastActivityAt, session.activeAgentRunStartedAt ?? .distantPast),
+                turnCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
+                runState: AgentModeRemoteSessionQueryService.mapRunState(session.runState)
+            )
+        }
+        if let workspaceID, !visited.contains(workspaceID),
+           let detachedHost = detachedWriters.first(where: { $0.workspaceID == workspaceID })?.host,
+           let snapshot = await detachedHost.workspaceActivation?.authority.canonicalWorkspaceSnapshot(workspaceID),
+           let workspace = try? JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes),
+           !workspace.isEphemeral
+        {
+            visited.insert(workspaceID)
+            let records = try await AgentSessionDataService.shared.indexedAgentSessionMetadataRecords(
+                for: workspace, verifyInventory: request.before == nil
+            )
+            entries += records.map { record in
+                RemoteHistoryEntry(
+                    id: record.id,
+                    workspaceID: (record.workspaceID ?? workspaceID).uuidString,
+                    sessionName: record.name,
+                    lastActivityAt: record.lastActivityAt ?? record.lastUserMessageAt ?? record.savedAt,
+                    turnCount: record.transcriptProjectionCounts?.canonicalVisibleRowCount ?? record.itemCount,
+                    runState: AgentModeRemoteSessionQueryService.mapPersistedRunState(record.lastRunStateRaw)
+                )
+            }
+        }
         if let workspaceID, !visited.contains(workspaceID) {
             throw RemoteReadServiceError.workspaceNotFound
         }
-        return Self.historyPage(entries: entries + liveEntries, request: request)
+        return Self.historyPage(entries: entries + liveEntries + detachedLiveEntries, request: request)
     }
 
     static func historyPage(entries: [RemoteHistoryEntry], request: RemoteHistoryRPCRequest) -> RemoteHistoryPage {
