@@ -2392,16 +2392,14 @@ import XCTest
 
                 let publication = f.makeGate()
                 let entered = Signal("bridge has claimed Default creation")
-                var proposedID: UUID?
-                manager.systemWorkspaceCreationWillPublishHandlerForTesting = { workspaceID in
-                    proposedID = workspaceID
-                    entered.fire()
+                manager.systemWorkspaceCreationWillPublishHandlerForTesting = { _ in
+                    await entered.fire()
                     await publication.wait()
                 }
                 defer { manager.systemWorkspaceCreationWillPublishHandlerForTesting = nil }
                 window.restartDomainWorkspaceProjectionForTesting()
                 try await f.wait(entered)
-                let workspaceID = try XCTUnwrap(proposedID)
+                let workspaceID = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace)?.id)
                 startup.gate.release()
                 try await AsyncTestWait.waitUntil("startup waits for the exact Default creation") {
                     manager.systemWorkspaceCreationWaiters[workspaceID]?.isEmpty == false
