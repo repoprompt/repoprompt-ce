@@ -2953,6 +2953,197 @@ private actor WorktreeTeardownNativeController: NativeAgentRuntimeControlling {
             }
         }
 
+        /// Defect #3 (#1877): A detached-retained canonical host whose logical roots are no longer
+        /// present in `.visibleWorkspace` (0 visible roots or Workspace B visible) must materialize
+        /// worktree bindings from its retained logical roots without failing or touching Workspace B.
+        func testDetachedRetainedCanonicalHostWorktreeTransitionUsesRetainedLogicalRoots() async throws {
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DetachedRetainedWorktreeTransition-\(UUID().uuidString)", isDirectory: true)
+            let logical = directory.appendingPathComponent("repo-a", isDirectory: true)
+            let workspaceBRoot = directory.appendingPathComponent("repo-b", isDirectory: true)
+            try FileManager.default.createDirectory(at: logical, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: workspaceBRoot, withIntermediateDirectories: true)
+            try Data("repo a\n".utf8).write(to: logical.appendingPathComponent("README.md"))
+            try Data("repo b\n".utf8).write(to: workspaceBRoot.appendingPathComponent("README.md"))
+            defer { try? FileManager.default.removeItem(at: directory) }
+
+            let git = try ReviewGitRepositoryFixture(parentDirectory: directory)
+            defer { git.cleanup() }
+            try git.initializeRepository(at: logical)
+            _ = try git.runGit(["add", "README.md"], at: logical)
+            try git.commit("Initial", at: logical)
+            let physical = git.sandbox.appendingPathComponent("detached-retained-wt")
+            _ = try git.runGit(["worktree", "add", "--detach", physical.path, "HEAD"], at: logical)
+            let identity = try XCTUnwrap(GitWorktreeIdentityResolver.resolve(atWorkTreeRoot: physical))
+            let targetBinding = AgentSessionWorktreeBinding(
+                id: "primary", repositoryID: identity.repository.repositoryID,
+                repoKey: identity.repository.repoKey, logicalRootPath: logical.path,
+                logicalRootName: logical.lastPathComponent, worktreeID: identity.worktreeID,
+                worktreeRootPath: physical.path, commonGitDir: identity.repository.commonGitDir,
+                isMainWorktree: false, source: "test"
+            )
+
+            let domain = MCPDomainRuntime(configuration: .init(
+                mode: .app, profileIdentifier: "detached-worktree-transition-\(UUID().uuidString)",
+                storageDirectory: directory.appendingPathComponent("domain"),
+                workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+                eventDirectory: directory.appendingPathComponent("events"),
+                temporaryDirectory: directory.appendingPathComponent("tmp"),
+                externalReloadInterval: nil
+            ))
+            try await domain.start()
+            let route = MCPHostRouteResources(identity: MCPRouteIdentityAllocator.allocateHost(), coordinator: nil)
+            let policy: AgentRunExecutionContracts.ConnectionPolicyInstaller = { _, _, _, _, _, _, _, runID, _, _, _, _, _ in
+                if let runID { await MCPRoutingWaiter.notifyRouted(runID: runID) }
+            }
+            let codex = CodexAgentModeCoordinator(
+                windowID: route.identity.routeID,
+                runtimeWorkspacePathsProvider: { _ in .uniform(nil) },
+                codexControllerFactory: { _, _, _, _, _, _, _, _, _ in preconditionFailure("Detached test must not construct Codex") },
+                connectionPolicyInstaller: policy,
+                shouldManageCodexTooling: false,
+                codexHookApprovalSettings: GlobalSettingsStore.shared
+            )
+            let host = AgentSessionRuntimeHost(
+                route: route,
+                codexCoordinator: codex,
+                claudeCoordinator: .init(windowID: route.identity.routeID, workspacePathProvider: { _ in logical.path }),
+                providerResources: .init(
+                    headless: { _, _ in preconditionFailure("Detached test must not construct headless provider") },
+                    acp: { _, _ in preconditionFailure("Detached test must not construct ACP provider") },
+                    controller: { _, _ in preconditionFailure("Detached test must not construct ACP controller") }
+                ),
+                runRoutingCleaner: { _, _, _ in },
+                runToolCanceller: { _, _ in 0 }
+            )
+
+            let sessionID = UUID()
+            var tab = ComposeTabState()
+            tab.activeAgentSessionID = sessionID
+            let workspace = WorkspaceModel(
+                name: "Detached Host A",
+                repoPaths: [logical.path],
+                customStoragePath: directory.appendingPathComponent("saved"),
+                composeTabs: [tab],
+                activeComposeTabID: tab.id
+            )
+            let authority = DomainWorkspaceAuthorityClient(store: domain.workspaceStore, windowID: host.routeID)
+            let created = try await authority.create(workspace, fileURL: directory.appendingPathComponent("workspace-a.json"))
+            XCTAssertTrue(created.disposition == .applied || created.disposition == .unchanged || created.disposition == .deduplicated)
+
+            let files = WorkspaceFileContextStore(codemapGraphIndexBuildLaunchPolicyForTesting: .disabled)
+            let loadedRootA = try await files.loadRoot(path: logical.path)
+            let keys = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keys), keyManager: keys, loadStoredDataOnInit: false
+            )
+            let settingsLease = try XCTUnwrap(APISettingsRuntimeLease.acquire(from: settings))
+            let activations = AgentWorkspaceSessionIndexStore()
+            activations.receiveWorkspaceSwitchNotification(workspace)
+            let activation = try AgentSessionHostWorkspaceActivation(
+                windowID: host.routeID,
+                authority: authority,
+                activations: activations,
+                resources: .init(files: files, contexts: domain.contextStore),
+                settings: settingsLease
+            )
+            try await host.installWorkspaceActivation(
+                activation, attachmentWorkspaceDirectory: directory, suppressesAttachmentPersistence: false
+            )
+            _ = try await activation.retainHostFileResources(rootIDs: [loadedRootA.id])
+            let links = try host.installCanonicalLinkExecution(
+                skillCatalog: AgentSkillCatalog(),
+                perfRecorder: NoopAgentModePerfRecorder(),
+                diagnostics: NoopAgentSessionLinkCatalogEventSink()
+            )
+            links.activeMCPToolProbe = { _ in false }
+
+            let session = AgentTabSession(tabID: tab.id)
+            session.installPersistentSessionBinding(.init(tabID: tab.id, sessionID: sessionID, workspaceID: workspace.id))
+            session.recordRestorationAuthoritative(.persistedPayloadApplied)
+            session.hasLoadedPersistedState = true
+            host.scope.replaceSessions([session.tabID: session])
+            host.scope.persistence.composition = AgentSessionStorageInputs(
+                workspaceID: workspace.id,
+                workspaceWithID: { $0 == workspace.id ? workspace : nil },
+                displayName: { _ in "Detached Host A" },
+                isSuppressed: { false },
+                attachmentWorkspaceDirectory: { directory }
+            ).persistenceComposition(
+                scope: host.scope,
+                canonicalStorage: .init(workspaceID: workspace.id, contexts: domain.contextStore)
+            )
+            host.scope.persistence.saver = { _, _, _ in directory.appendingPathComponent("session.json") }
+            let interactions = host.scope.interactions(routeID: host.routeID, approvalStore: ApplyEditsApprovalStore())
+            let execution = host.makeExecution(
+                dependencies: .init(
+                    windowID: host.routeID,
+                    connectionPolicyInstaller: policy,
+                    expectedPIDPolicyArmer: { _ in true },
+                    mcpServerEnabler: { true },
+                    codexCoordinator: codex,
+                    claudeCoordinator: host.claudeCoordinator,
+                    shouldManageCodexTooling: false,
+                    providerRuntimePermissionResolver: { [binding = host.providerBindingService] in
+                        binding.runtimePermission(for: $0, profile: $1)
+                    },
+                    bindPendingOracleReviewContext: { _, _ in },
+                    cancelMCPToolsForRun: { _, _ in },
+                    awaitNoActiveMCPTools: { _ in },
+                    activeAgentRunWaitQuery: { _ in false },
+                    childAgentRunWaitDrainTimeoutSeconds: 0.01
+                ),
+                inputEnvironmentForSession: { _ in host.canonicalInputEnvironment(for: session) },
+                sessionTitle: { _ in "Detached Host A" },
+                prepareLaunch: { nil },
+                perfRecorder: NoopAgentModePerfRecorder()
+            )
+            host.scope.installExecution(execution)
+            host.installWorktreeEffects(
+                execution: execution, links: links, interactions: interactions,
+                environment: { _ in host.canonicalInputEnvironment(for: session) },
+                sessionTitle: { _ in "Detached Host A" }
+            )
+
+            // 1. Detach Workspace A's root presentation so `.visibleWorkspace` has 0 roots.
+            await files.detachRootPresentations(ids: [loadedRootA.id])
+            let visibleWithZero = await files.rootRefs(scope: .visibleWorkspace)
+            XCTAssertTrue(visibleWithZero.isEmpty, "Workspace A must have no visible presentation")
+
+            let command = try host.scope.admit(session: session)
+            let bound = try await host.scope.worktrees.transition(
+                [targetBinding], command: command, intent: .externalManagement
+            )
+            XCTAssertEqual(bound, [targetBinding])
+            XCTAssertEqual(session.worktreeBindings, [targetBinding])
+
+            // 2. Load unrelated Workspace B into `.visibleWorkspace` and verify unbind + rebind
+            // on detached Host A still resolve Host A's retained roots without mutating Workspace B.
+            let loadedRootB = try await files.loadRoot(path: workspaceBRoot.path)
+            let visibleWithB = await files.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(visibleWithB.map(\.id), [loadedRootB.id])
+
+            let unbound = try await host.scope.worktrees.transition(
+                [], command: command, intent: .externalManagement
+            )
+            XCTAssertTrue(unbound.isEmpty)
+            XCTAssertTrue(session.worktreeBindings.isEmpty)
+
+            let rebound = try await host.scope.worktrees.transition(
+                [targetBinding], command: command, intent: .externalManagement
+            )
+            XCTAssertEqual(rebound, [targetBinding])
+            let visibleAfter = await files.rootRefs(scope: .visibleWorkspace)
+            XCTAssertEqual(visibleAfter.map(\.id), [loadedRootB.id], "Workspace B visible roots must remain untouched")
+
+            await WorkspaceRootBindingProjectionMaterializer(store: files).release(sessionID: sessionID)
+            await host.scope.persistence.flushSave(for: session.tabID)
+            await host.workspaceActivation?.release()
+            await route.close()
+            settingsLease.release()
+            _ = await domain.shutdown()
+        }
+
         // MARK: - Fixture
 
         private enum LegacyAdapterMode {

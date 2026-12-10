@@ -2753,6 +2753,506 @@ final class AgentComposerProjectionEquivalenceTests: XCTestCase {
         XCTAssertEqual(stored.transcript?.turns.compactMap { $0.request?.text }, [prompt])
         XCTAssertTrue(stored.toLiveItems().contains { $0.kind == .assistant && $0.text == reply })
     }
+
+    /// Defect #1 (#1877): Mid-turn Codex input submitted through `executePresentedComposerSubmitAttempt`
+    /// whose rollback becomes impossible because active-run streaming advances `sourceItemsRevision`
+    /// before a pre-dispatch refusal must record an explicit `.notDispatched` diagnostic rather than
+    /// failing silently.
+    func testCanonicalMidTurnCodexComposerInputStreamingRefusalRecordsNotDispatchedDiagnostic() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalMidTurnCodexRefusal-\(UUID().uuidString)", isDirectory: true)
+        let repoURL = directory.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-codex-midturn-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("Codex mid-turn test must not launch headless provider") },
+            acp: { _, _ in preconditionFailure("Codex mid-turn test must not launch ACP provider") },
+            controller: { _, _ in preconditionFailure("Codex mid-turn test must not launch ACP controller") }
+        )
+        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        window.apiSettingsViewModel.isCodexConnected = true
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+        let agent = window.agentModeViewModel
+        let sessionID = UUID()
+        let sourceTab = ComposeTabState(name: "Codex Mid-Turn", activeAgentSessionID: sessionID)
+        var workspace = WorkspaceModel(
+            name: "Canonical Codex Workspace",
+            repoPaths: [repoURL.path],
+            customStoragePath: directory.appendingPathComponent("sessions", isDirectory: true)
+        )
+        workspace.composeTabs = [sourceTab]
+        workspace.activeComposeTabID = sourceTab.id
+        let persisted = AgentSession(
+            id: sessionID, workspaceID: workspace.id, composeTabID: sourceTab.id,
+            name: sourceTab.name,
+            items: [AgentChatItemPersist(from: .user("Active turn prompt", sequenceIndex: 0))],
+            agentKind: AgentProviderKind.codexExec.rawValue
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(persisted, for: workspace)
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        let created = try await authority.create(
+            workspace,
+            fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+        )
+        XCTAssertEqual(created.disposition, .applied)
+        try await AsyncTestWait.waitUntil("project codex workspace") {
+            window.workspaceManager.workspace(withID: workspace.id) != nil
+        }
+        let switched = await window.workspaceManager.requestWorkspaceSwitch(
+            to: workspace, reason: "canonicalCodexMidTurn", silent: true
+        )
+        XCTAssertTrue(switched.didSwitch)
+        let adopted = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspace.id)
+        XCTAssertTrue(adopted)
+        let host = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !host.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([host.beginFinalShutdown()])
+            }
+        }
+        agent.setAgentModeActive(true)
+        try await AsyncTestWait.waitUntil("select codex canonical tab") { agent.currentTabID == sourceTab.id }
+        let session = await agent.ensureSessionReady(tabID: sourceTab.id, expectedWorkspaceID: workspace.id)
+        session.selectedAgent = .codexExec
+        let activeRunID = UUID()
+        session.installRunID(activeRunID)
+        let ownership = session.beginRunAttempt(source: "codex-midturn-streaming-test")
+        session.runState = .running
+        defer {
+            session.runState = .idle
+            _ = session.endRunAttempt(ifCurrent: ownership, source: "codex-midturn-streaming-test")
+        }
+
+        // Hold Codex's serial dispatch gate so the mid-turn submission queues behind the active turn.
+        let predecessorTicket = session.codexDispatchSerialGate.issueTicket()
+        let prompt = "Mid-turn Codex follow-up"
+        var presentedTarget: AgentComposerSubmitTarget?
+        try await AsyncTestWait.waitUntil("canonical Codex composer publishes submit target") {
+            presentedTarget = agent.makeComposerSubmitTarget(tabID: sourceTab.id, session: session)
+            return presentedTarget != nil
+        }
+        let target = try XCTUnwrap(presentedTarget)
+        let attempt = AgentComposerSubmitAttempt(
+            id: UUID(), target: target, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: prompt
+        )
+        guard case let .claimed(claim) = agent.claimComposerSubmitForImmediatePresentation(attempt) else {
+            session.codexDispatchSerialGate.finish(predecessorTicket)
+            return XCTFail("Canonical Codex composer failed to claim mid-turn input")
+        }
+        let submission = await agent.executePresentedComposerSubmitAttempt(text: prompt, claim: claim)
+        XCTAssertEqual(submission, .submitted)
+        XCTAssertTrue(session.items.contains { $0.kind == .user && $0.text == prompt })
+
+        // Simulate active-run streaming advancing `sourceItemsRevision` while the mid-turn input
+        // is queued on the serial gate, then invalidate scheduled starts to force pre-dispatch refusal.
+        let revisionBeforeStreaming = session.sourceItemsRevision
+        session.appendItem(.assistant("Streaming assistant delta", sequenceIndex: session.nextSequenceIndex))
+        XCTAssertGreaterThan(session.sourceItemsRevision, revisionBeforeStreaming)
+        session.stopState.invalidateScheduledStarts()
+
+        session.codexDispatchSerialGate.finish(predecessorTicket)
+        try await AsyncTestWait.waitUntil("mid-turn pre-dispatch refusal records notDispatched diagnostic") {
+            session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" }
+        }
+        XCTAssertTrue(
+            session.items.contains { $0.kind == .user && $0.text == prompt },
+            "User row must stay retained when streaming advanced sourceItemsRevision"
+        )
+        XCTAssertTrue(
+            session.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" },
+            "Refused mid-turn input must surface an explicit notDispatched diagnostic"
+        )
+    }
+
+    func testCanonicalMCPAutoEffortDoesNotSubmitIntoReplacementPresenterHost() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalEffortScope-\(UUID().uuidString)", isDirectory: true)
+        let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-effort-scope-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("MCP effort scope test must not launch a provider") },
+            acp: { _, _ in preconditionFailure("MCP effort scope test must not launch an ACP provider") },
+            controller: { _, _ in preconditionFailure("MCP effort scope test must not launch an ACP controller") }
+        )
+        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+
+        let sessionID = UUID()
+        let tabA = ComposeTabState(name: "MCP origin", activeAgentSessionID: sessionID)
+        let tabB = ComposeTabState(name: "Replacement presenter")
+        var workspaceA = WorkspaceModel(
+            name: "MCP origin", repoPaths: [repoA.path],
+            customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+        )
+        workspaceA.composeTabs = [tabA]
+        workspaceA.activeComposeTabID = tabA.id
+        var workspaceB = WorkspaceModel(
+            name: "Replacement presenter", repoPaths: [repoB.path],
+            customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+        )
+        workspaceB.composeTabs = [tabB]
+        workspaceB.activeComposeTabID = tabB.id
+        let model = "claude-opus-5-5"
+        let savedA = AgentSession(
+            id: sessionID, workspaceID: workspaceA.id, composeTabID: tabA.id,
+            name: tabA.name,
+            items: [AgentChatItemPersist(from: .user("Original turn", sequenceIndex: 0))],
+            agentKind: AgentProviderKind.claudeCode.rawValue, agentModel: model
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(savedA, for: workspaceA)
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        for workspace in [workspaceA, workspaceB] {
+            _ = try await authority.create(
+                workspace, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspace.id.uuidString).json")
+            )
+        }
+        try await AsyncTestWait.waitUntil("project MCP effort workspaces") {
+            window.workspaceManager.workspace(withID: workspaceA.id) != nil
+                && window.workspaceManager.workspace(withID: workspaceB.id) != nil
+        }
+
+        let agent = window.agentModeViewModel
+        let switchedA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "MCP effort origin", silent: true)
+        XCTAssertTrue(switchedA.didSwitch)
+        let adoptedA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+        XCTAssertTrue(adoptedA)
+        let hostA = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !hostA.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([hostA.beginFinalShutdown()])
+            }
+        }
+        let sessionA = await agent.ensureSessionReady(tabID: tabA.id, expectedWorkspaceID: workspaceA.id)
+        sessionA.selectedAgent = .claudeCode
+        sessionA.selectedModelRaw = model
+        sessionA.runState = .idle
+        sessionA.isMCPOriginated = true
+        let context = try await agent.mcpActivateControlContext(
+            forTabID: tabA.id, sessionID: sessionID, originatingConnectionID: nil
+        )
+        let itemsA = sessionA.items
+
+        let suite = "CanonicalMCPEffortScope-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = GlobalSettingsStore(
+            defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: directory.appendingPathComponent("settings.json"))
+        )
+        let backend = AgentRepromptDecisionBackend()
+        let gate = AgentRepromptStartGate()
+        await backend.setGate(gate)
+        settings.setAutoEffortBackendRaw(backend.id.rawValue)
+        settings.setAutoEffortEnabled(true)
+        let decisions = try AgentTaskRouterRuntime(registrations: [.init(service: backend)], demandSource: settings)
+        agent.modelRouterSettingsStore = settings
+        agent.modelRouterRuntime = decisions
+        addTeardownBlock { @MainActor in
+            await gate.release()
+            await decisions.teardown()
+            await AgentRunSessionStore.cleanup(registration: context.registration)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        await decisions.reconcileDemand()
+        try await AsyncTestWait.waitUntil("MCP effort backend ready") { decisions.isBackendReady(backend.id) }
+
+        let dispatch = Task { @MainActor in
+            try await agent.mcpDispatchInstruction(sessionID: sessionID, text: "Review the parser behavior", allowStartingRun: true)
+        }
+        defer {
+            dispatch.cancel()
+            Task { await gate.release() }
+        }
+        try await AsyncTestWait.waitUntil("MCP effort choice suspended") { await backend.requests.count == 1 }
+
+        let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "MCP effort replacement", silent: true)
+        XCTAssertTrue(switchedB.didSwitch)
+        let adoptedB = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
+        XCTAssertTrue(adoptedB)
+        let hostB = agent.runtimeHost
+        XCTAssertFalse(hostB === hostA)
+        XCTAssertTrue(hostA.scope.mcp.controlledWriter(sessionID: sessionID)?.session === sessionA)
+        XCTAssertNil(hostB.scope.sessions[tabA.id])
+
+        await gate.release()
+        guard case let .failure(error) = await dispatch.result else {
+            return XCTFail("A presenter-scoped MCP submission must be refused after the host changes")
+        }
+        XCTAssertTrue(String(describing: error).contains("session changed"), "\(error)")
+        XCTAssertNil(hostB.scope.sessions[tabA.id], "The replacement scope must not create a tab for the old MCP instruction")
+        XCTAssertEqual(sessionA.items, itemsA)
+        XCTAssertNil(sessionA.autoEffortJudgmentID)
+    }
+
+    /// Defect #2 (#1877): A waiting-instruction reply queued on canonical Host A must complete on
+    /// Host A after a presenter workspace switch A -> B, and a waiting-instruction rollback after
+    /// switching A -> B must mutate only Host A without touching Workspace B.
+    func testCanonicalHostWaitingInstructionReplyCompletesAndRollsBackAcrossWorkspaceSwitch() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CanonicalWaitingReplySwitch-\(UUID().uuidString)", isDirectory: true)
+        let repoA = directory.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = directory.appendingPathComponent("repo-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        let runtime = MCPDomainRuntime(configuration: .init(
+            mode: .app, profileIdentifier: "canonical-waiting-\(UUID().uuidString)", storageDirectory: directory,
+            workspaceStorageDirectory: directory.appendingPathComponent("workspaces"),
+            eventDirectory: directory.appendingPathComponent("events"),
+            temporaryDirectory: directory.appendingPathComponent("tmp"),
+            externalReloadInterval: nil
+        ))
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        addTeardownBlock { @MainActor in
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+        }
+        let transport = MCPService(
+            controller: ServerController(), hostBootstrapOperation: {},
+            controllerStartOperation: {}, controllerFullShutdownOperation: {}
+        )
+        addTeardownBlock { await transport.fullShutdown() }
+        let providerResources = AgentRunProviderComposition(
+            headless: { _, _ in preconditionFailure("Waiting reply test must not launch headless provider") },
+            acp: { _, _ in preconditionFailure("Waiting reply test must not launch ACP provider") },
+            controller: { _, _ in preconditionFailure("Waiting reply test must not launch ACP controller") }
+        )
+        let window = WindowState(domainRuntime: runtime, visibleAgentProviderResources: providerResources, mcpTransport: transport)
+        window.apiSettingsViewModel.isOpenCodeConnected = true
+        WindowStatesManager.shared.registerWindowState(window)
+        addTeardownBlock { @MainActor in
+            let activeHost = window.agentModeViewModel.runtimeHost
+            if WindowStatesManager.shared.allWindows.contains(where: { $0 === window }) {
+                WindowStatesManager.shared.unregisterWindowState(window)
+                await window.tearDown()
+            }
+            if activeHost.workspaceActivation != nil, !activeHost.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([activeHost.beginFinalShutdown()])
+            }
+        }
+        let agent = window.agentModeViewModel
+        let sessionAID = UUID()
+        let tabA = ComposeTabState(name: "Waiting A", activeAgentSessionID: sessionAID)
+        let tabB = ComposeTabState(name: "Target B")
+        var workspaceA = WorkspaceModel(
+            name: "Waiting Workspace A", repoPaths: [repoA.path],
+            customStoragePath: directory.appendingPathComponent("sessions-a", isDirectory: true)
+        )
+        workspaceA.composeTabs = [tabA]
+        workspaceA.activeComposeTabID = tabA.id
+        let savedA = AgentSession(
+            id: sessionAID, workspaceID: workspaceA.id, composeTabID: tabA.id,
+            name: tabA.name,
+            items: [AgentChatItemPersist(from: .user("Waiting origin", sequenceIndex: 0))],
+            agentKind: AgentProviderKind.openCode.rawValue
+        )
+        _ = try await AgentSessionDataService.shared.saveAgentSession(savedA, for: workspaceA)
+        var workspaceB = WorkspaceModel(
+            name: "Waiting Workspace B", repoPaths: [repoB.path],
+            customStoragePath: directory.appendingPathComponent("sessions-b", isDirectory: true)
+        )
+        workspaceB.composeTabs = [tabB]
+        workspaceB.activeComposeTabID = tabB.id
+
+        let authority = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: 0)
+        _ = try await authority.create(
+            workspaceA, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceA.id.uuidString).json")
+        )
+        _ = try await authority.create(
+            workspaceB, fileURL: runtime.configuration.workspaceStorageDirectory.appendingPathComponent("\(workspaceB.id.uuidString).json")
+        )
+        try await AsyncTestWait.waitUntil("project waiting workspaces A and B") {
+            window.workspaceManager.workspace(withID: workspaceA.id) != nil
+                && window.workspaceManager.workspace(withID: workspaceB.id) != nil
+        }
+
+        let switchedA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "waitingA", silent: true)
+        XCTAssertTrue(switchedA.didSwitch)
+        let adoptedA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+        XCTAssertTrue(adoptedA)
+        let hostA = agent.runtimeHost
+        addTeardownBlock { @MainActor in
+            if !hostA.scope.hasReleasedWriterClaims {
+                _ = await AgentSessionHostDrainRuntime.shutdown([hostA.beginFinalShutdown()])
+            }
+        }
+        agent.setAgentModeActive(true)
+        try await AsyncTestWait.waitUntil("select waiting tab A") { agent.currentTabID == tabA.id }
+        let sessionA = await agent.ensureSessionReady(tabID: tabA.id, expectedWorkspaceID: workspaceA.id)
+        XCTAssertEqual(sessionA.activeAgentSessionID, sessionAID)
+        sessionA.selectedAgent = .openCode
+        let commandA = try hostA.scope.admit(session: sessionA, expectedWorkspaceID: workspaceA.id)
+        let linksA = try XCTUnwrap(hostA.scope.linkExecution)
+
+        // 1. Accepted waiting-instruction reply completes on Host A after presenter switches A -> B.
+        sessionA.installRunID(UUID())
+        let waitOwnership1 = sessionA.beginRunAttempt(source: "waiting-reply-1")
+        let waitID1 = UUID()
+        let gate1 = sessionA.codexDispatchSerialGate.issueTicket()
+        let waitingTask1 = Task { @MainActor in
+            try await linksA.waitForInstruction(command: commandA, waitID: waitID1, prompt: "Next?", timeoutSeconds: nil)
+        }
+        defer {
+            AgentSessionInteractionRuntime.cancelPendingInstruction(for: sessionA)
+            waitingTask1.cancel()
+            _ = sessionA.endRunAttempt(ifCurrent: waitOwnership1, source: "waiting-reply-1")
+        }
+        try await AsyncTestWait.waitUntil("continuation 1 installed") {
+            sessionA.instructionWaitID == waitID1 && sessionA.instructionContinuation != nil
+        }
+
+        var target1: AgentComposerSubmitTarget?
+        try await AsyncTestWait.waitUntil("submit target 1 ready") {
+            target1 = agent.makeComposerSubmitTarget(tabID: tabA.id, session: sessionA)
+            return target1 != nil
+        }
+        let attempt1 = try AgentComposerSubmitAttempt(
+            id: UUID(), target: XCTUnwrap(target1), inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "reply for host A"
+        )
+        guard case let .claimed(claim1) = agent.claimComposerSubmitForImmediatePresentation(attempt1) else {
+            sessionA.codexDispatchSerialGate.finish(gate1)
+            return XCTFail("Failed to claim waiting reply 1")
+        }
+        let submit1 = await agent.executePresentedComposerSubmitAttempt(text: "reply for host A", claim: claim1)
+        XCTAssertEqual(submit1, .submitted)
+
+        // Switch presenter A -> B while reply is queued on Host A's serial gate.
+        let switchedB = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "waitingB", silent: true)
+        XCTAssertTrue(switchedB.didSwitch)
+        let adoptedB = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
+        XCTAssertTrue(adoptedB)
+        let hostB = agent.runtimeHost
+        XCTAssertFalse(hostB === hostA)
+        let sessionB = await agent.ensureSessionReady(tabID: tabB.id, expectedWorkspaceID: workspaceB.id)
+        sessionB.draftText = "Workspace B draft"
+
+        // Release Host A's serial gate: reply delivers to Host A; Workspace B stays untouched.
+        sessionA.codexDispatchSerialGate.finish(gate1)
+        let response1 = try await waitingTask1.value
+        _ = sessionA.endRunAttempt(ifCurrent: waitOwnership1, source: "waiting-reply-1")
+        XCTAssertEqual(response1.text, "reply for host A")
+        XCTAssertEqual(sessionB.draftText, "Workspace B draft")
+        XCTAssertTrue(sessionB.items.isEmpty)
+
+        // 2. Rejected waiting-instruction rollback after A -> B switch mutates only Host A.
+        let switchedBackA = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceA, reason: "waitingBackA", silent: true)
+        XCTAssertTrue(switchedBackA.didSwitch)
+        let adoptedBackA = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceA.id)
+        XCTAssertTrue(adoptedBackA)
+        XCTAssertTrue(agent.runtimeHost === hostA)
+
+        sessionA.installRunID(UUID())
+        let waitOwnership2 = sessionA.beginRunAttempt(source: "waiting-reply-2")
+        let waitID2 = UUID()
+        let gate2 = sessionA.codexDispatchSerialGate.issueTicket()
+        let waitingTask2 = Task { @MainActor in
+            try await linksA.waitForInstruction(command: commandA, waitID: waitID2, prompt: "Next 2?", timeoutSeconds: nil)
+        }
+        defer {
+            AgentSessionInteractionRuntime.cancelPendingInstruction(for: sessionA)
+            waitingTask2.cancel()
+            _ = sessionA.endRunAttempt(ifCurrent: waitOwnership2, source: "waiting-reply-2")
+        }
+        try await AsyncTestWait.waitUntil("continuation 2 installed") {
+            sessionA.instructionWaitID == waitID2 && sessionA.instructionContinuation != nil
+        }
+
+        let target2 = try XCTUnwrap(agent.makeComposerSubmitTarget(tabID: tabA.id, session: sessionA))
+        let attempt2 = AgentComposerSubmitAttempt(
+            id: UUID(), target: target2, inputRevision: 0, noticeRevision: 0, rawDraftSnapshot: "rolled back reply"
+        )
+        guard case let .claimed(claim2) = agent.claimComposerSubmitForImmediatePresentation(attempt2) else {
+            sessionA.codexDispatchSerialGate.finish(gate2)
+            return XCTFail("Failed to claim waiting reply 2")
+        }
+        let submit2 = await agent.executePresentedComposerSubmitAttempt(text: "rolled back reply", claim: claim2)
+        XCTAssertEqual(submit2, .submitted)
+        XCTAssertTrue(sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" })
+
+        // Switch presenter A -> B and invalidate continuation on Host A before releasing gate2.
+        let switchedB2 = await window.workspaceManager.requestWorkspaceSwitch(to: workspaceB, reason: "waitingB2", silent: true)
+        XCTAssertTrue(switchedB2.didSwitch)
+        let adoptedB2 = await agent.awaitWorkspaceRuntimeAdoption(expectedWorkspaceID: workspaceB.id)
+        XCTAssertTrue(adoptedB2)
+        AgentSessionInteractionRuntime.cancelPendingInstruction(for: sessionA)
+        _ = try? await waitingTask2.value
+
+        sessionA.codexDispatchSerialGate.finish(gate2)
+        try await AsyncTestWait.waitUntil("Host A rolls back rejected waiting reply") {
+            !sessionA.items.contains { $0.kind == .user && $0.text == "rolled back reply" }
+                && hostA.scope.drafts.text(for: tabA.id) == "rolled back reply"
+        }
+        XCTAssertEqual(sessionB.draftText, "Workspace B draft", "Host A rollback must never overwrite Workspace B draft")
+        XCTAssertTrue(sessionB.items.isEmpty)
+        XCTAssertTrue(agent.repromptUIStore.recoveries.isEmpty, "Workspace B presenter must not receive Host A recovery UI")
+    }
 }
 
 @MainActor

@@ -375,7 +375,7 @@ extension AgentModeChatDetailView {
                    transcriptSnapshot.panePresentation == .transcript,
                    let entry = transcriptSnapshot.renderEntries?.entries.last
                 {
-                    driver.revealBottomEntry(id: entry.id, animated: intent.isAnimated)
+                    driver.revealBottomEntry(id: bottomRevealScrollID(for: entry), animated: intent.isAnimated)
                 }
                 complete()
             }
