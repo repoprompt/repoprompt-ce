@@ -43,11 +43,11 @@ the closed app's version history.
 
 ## Bundled Codex artifact
 
-Debug and release packaging include the complete official OpenAI Codex 0.170.0
+Debug and release packaging include the complete official OpenAI Codex 0.173.0
 standalone package. The authority is the repository-owned
 [`Vendor/Codex/manifest.json`](../Vendor/Codex/manifest.json), which pins the
-official [`rust-v0.170.0` release](https://github.com/openai/codex/releases/tag/rust-v0.170.0),
-the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package_SHA256SUMS),
+official [`rust-v0.173.0` release](https://github.com/openai/codex/releases/tag/rust-v0.173.0),
+the official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.173.0/codex-package_SHA256SUMS),
 both macOS package assets, their complete extracted layouts, file hashes,
 architectures, and primary executable signing identities. The upstream release
 publishes SHA-256 sums but does not document a public GPG, minisign, or SLSA
@@ -130,10 +130,10 @@ instead of guessing when the code-mode policy is ambiguous, uses dotted or inlin
 definitions that would redefine the owned table/keys, or uses
 `non_prefixed_mcp_tool_names`.
 
-The 0.170.0 packages add `bin/codex-exec-server`. Both architectures pin the
+The 0.170.0 release added `bin/codex-exec-server`. Both architectures pin the
 helper's OpenAI signature and assign it the empty release entitlement profile.
-The voice runtime's source inventory is refreshed for PCRE2 10.48. Future
-unreviewed layout drift still fails the guarded candidate tool.
+The 0.173.0 package's voice source inventory includes PCRE2 10.48. The guarded
+candidate tool rejects unreviewed layout changes.
 
 To diagnose acquisition independently of a build, run:
 
@@ -141,7 +141,7 @@ To diagnose acquisition independently of a build, run:
 python3 Scripts/codex_runtime_artifact.py acquire --arch all
 python3 Scripts/codex_runtime_artifact.py verify \
   --arch aarch64-apple-darwin \
-  --package .build/codex-runtime/0.170.0/aarch64-apple-darwin
+  --package .build/codex-runtime/0.173.0/aarch64-apple-darwin
 python3 Scripts/codex_runtime_artifact.py stage-bundle \
   --arch all \
   --cache-root .build/codex-runtime \
@@ -230,10 +230,10 @@ inventory/architecture, normalized-payload, and OpenAI signing-identity drift.
 The official output directory contains a proposed `candidate-manifest.json`,
 `candidate-provenance.json`, sanitized `release-metadata.json`, the upstream
 checksum file, self-checksums, and a deterministic `candidate-report.md`. The live
-0.170.0 pin remains authoritative
+0.173.0 pin remains authoritative
 until a maintainer reviews and deliberately applies a complete rotation change.
 
-The previous bundle pin for the 0.170.0 rotation is Codex 0.164.0.
+The previous bundle pin for the 0.173.0 rotation is Codex 0.170.0.
 After a reviewed rotation, roll back by reverting the complete rotation change and
 rebuilding from the restored manifest rather than mixing old and new authority files.
 
