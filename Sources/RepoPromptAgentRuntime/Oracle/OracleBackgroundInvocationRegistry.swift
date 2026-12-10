@@ -490,6 +490,11 @@ package final class OracleBackgroundInvocationRegistry {
         activeSingles[chatID].flatMap { entries[$0]?.job.owner }
     }
 
+    package func hasSingleReservation(_ handle: SingleHandle) -> Bool {
+        guard let id = activeSingles[handle.chatID] else { return false }
+        return singleInvocations[handle] == id
+    }
+
     package func singleSnapshot(_ handle: SingleHandle, owner: Owner) -> Snapshot? {
         guard let id = singleInvocations[handle], let entry = entries[id], entry.job.handoff.isCommitted,
               entry.job.owner.sessionKey == owner.sessionKey,

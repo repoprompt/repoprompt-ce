@@ -30,20 +30,20 @@ struct OracleBackgroundControl {
     let projectionMatches: (OracleGroupDocument, _ provenance: OracleBackgroundExecution, _ caller: OracleBackgroundCaller) async -> Bool
     let querySnapshot: (OracleBackgroundInvocationRegistry.QueryIdentity, OracleBackgroundCaller) async -> QuerySnapshot
     let recoverStandalone: (OracleBackgroundInvocationRegistry.SingleHandle, OracleBackgroundCaller) async -> ChatDataService.StandaloneRecovery
-    let resolveStandaloneChatID: (String, OracleBackgroundCaller) async -> UUID?
+    let resolveOwnedStandaloneChatID: (String, OracleBackgroundCaller) async -> UUID?
 
     init(
         store: DomainOracleConversationStore,
         projectionMatches: @escaping (OracleGroupDocument, OracleBackgroundExecution, OracleBackgroundCaller) async -> Bool,
         querySnapshot: @escaping (OracleBackgroundInvocationRegistry.QueryIdentity, OracleBackgroundCaller) async -> QuerySnapshot,
         recoverStandalone: @escaping (OracleBackgroundInvocationRegistry.SingleHandle, OracleBackgroundCaller) async -> ChatDataService.StandaloneRecovery = { _, _ in .notFound },
-        resolveStandaloneChatID: @escaping (String, OracleBackgroundCaller) async -> UUID? = { raw, _ in UUID(uuidString: raw) }
+        resolveOwnedStandaloneChatID: @escaping (String, OracleBackgroundCaller) async -> UUID? = { _, _ in nil }
     ) {
         self.store = store
         self.projectionMatches = projectionMatches
         self.querySnapshot = querySnapshot
         self.recoverStandalone = recoverStandalone
-        self.resolveStandaloneChatID = resolveStandaloneChatID
+        self.resolveOwnedStandaloneChatID = resolveOwnedStandaloneChatID
     }
 
     let askOracleToolName = MCPWindowToolName.askOracle
@@ -71,20 +71,20 @@ struct OracleBackgroundControl {
         let registry = backgroundRegistry
         do {
             if let rawChatID = args["chat_id"]?.stringValue,
-               let chatID = await resolveStandaloneChatID(rawChatID, caller),
-               registry.singleReservation(chatID: chatID) != nil || OracleHistoryAdmission.shared.activeTurn(for: chatID) != nil
+               let busy = await standaloneBusyContinuation(rawChatID, caller: caller, includingForeground: true)
             {
-                return OracleBackgroundControl.backgroundEnvelope(.busy, reference: registry.liveSingle(chatID: chatID, owner: caller.owner), caller: caller)
+                return busy
             }
+            guard caller.admitsStart() else { return Self.backgroundEnvelope(.unsupported, reason: "session") }
             let prepared = try await prepare()
             guard caller.admitsStart() else { return OracleBackgroundControl.backgroundEnvelope(.unsupported, reason: "session") }
             if let group = prepared.existingGroup, let busy = authorizedLiveBackground(groupID: group, caller: caller) {
                 return OracleBackgroundControl.backgroundEnvelope(.busy, reference: busy.reference, caller: caller)
             }
             if let chatID = prepared.singleChatID,
-               registry.singleReservation(chatID: chatID) != nil || OracleHistoryAdmission.shared.activeTurn(for: chatID) != nil
+               let busy = standaloneBusy(chatID, caller: caller, includingForeground: true)
             {
-                return OracleBackgroundControl.backgroundEnvelope(.busy, reference: registry.liveSingle(chatID: chatID, owner: caller.owner), caller: caller)
+                return busy
             }
             let admits = { caller.admitsStart() && prepared.historyIsOpen() }
             guard admits() else { return OracleBackgroundControl.backgroundEnvelope(.busy, caller: caller) }
@@ -135,9 +135,33 @@ struct OracleBackgroundControl {
         backgroundRegistry.snapshot(for: caller.owner, includeFinished: false).invocations.first { $0.reference.groupID == groupID }
     }
 
+    private func standaloneBusyContinuation(_ rawID: String, caller: OracleBackgroundCaller, includingForeground: Bool) async -> Value? {
+        guard caller.isCurrent else { return nil }
+        let trimmedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return nil }
+        if let chatID = UUID(uuidString: trimmedID) {
+            // An exact reservation can already belong to this caller before the chat is saved.
+            let reserved = standaloneBusy(chatID, caller: caller, includingForeground: false)
+            if reserved != nil || !includingForeground { return reserved }
+        }
+        guard let chatID = await resolveOwnedStandaloneChatID(trimmedID, caller), caller.isCurrent else { return nil }
+        return standaloneBusy(chatID, caller: caller, includingForeground: includingForeground)
+    }
+
+    private func standaloneBusy(_ chatID: UUID, caller: OracleBackgroundCaller, includingForeground: Bool) -> Value? {
+        if let owner = backgroundRegistry.singleReservation(chatID: chatID) {
+            guard owner == caller.owner else { return nil }
+            return Self.backgroundEnvelope(.busy, reference: backgroundRegistry.liveSingle(chatID: chatID, owner: caller.owner), caller: caller)
+        }
+        guard includingForeground,
+              OracleHistoryAdmission.shared.activeTurn(for: chatID)?.workspaceID == caller.owner.workspaceID
+        else { return nil }
+        return Self.backgroundEnvelope(.busy, caller: caller)
+    }
+
     func backgroundBusyContinuation(chatID: String, caller: OracleBackgroundCaller) async -> Value? {
-        if let id = await resolveStandaloneChatID(chatID, caller), backgroundRegistry.singleReservation(chatID: id) != nil {
-            return Self.backgroundEnvelope(.busy, reference: backgroundRegistry.liveSingle(chatID: id, owner: caller.owner), caller: caller)
+        if let busy = await standaloneBusyContinuation(chatID, caller: caller, includingForeground: false) {
+            return busy
         }
         guard let owner = try? OracleConversationOwner.appTab(workspaceID: caller.owner.workspaceID, tabID: caller.owner.binding.tabID),
               let lookup = try? OracleMemberLookup(publicChatID: chatID),
@@ -328,12 +352,15 @@ struct OracleBackgroundControl {
             return Self.backgroundEnvelope(.cancelling, reference: item.reference, caller: caller)
         }
         if cancel { return Self.backgroundEnvelope(.notFound, caller: caller) }
-        if let owner = registry.singleReservation(chatID: handle.chatID) {
-            return Self.backgroundEnvelope(owner == caller.owner ? .unavailable : .notFound, caller: caller)
+        if let owner = registry.singleReservation(chatID: handle.chatID), owner != caller.owner {
+            return Self.backgroundEnvelope(.notFound, caller: caller)
+        }
+        if registry.hasSingleReservation(handle) {
+            return Self.backgroundEnvelope(.unavailable, caller: caller)
         }
         let saved = await recoverStandalone(handle, caller)
         guard caller.isCurrent else { return Self.backgroundEnvelope(.notFound, caller: caller) }
-        if let item = registry.singleSnapshot(handle, owner: caller.owner), !cancel {
+        if let item = registry.singleSnapshot(handle, owner: caller.owner) {
             return .object(Self.standaloneBackgroundSnapshot(item, caller: caller, includeAnswer: true))
         }
         let identity: [String: Value] = ["chat_id": .string(handle.chatID.uuidString), "oracle_turn_id": .string(handle.turnID.uuidString), "answer_ready": .bool(false)]

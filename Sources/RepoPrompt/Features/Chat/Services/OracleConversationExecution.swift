@@ -220,7 +220,7 @@ struct OracleConversationExecution {
                     turnID: OracleBackgroundContract.makeStandaloneTurnID()
                 )
                 try job.reserveSingle(handle, mode: mode.rawValue)
-                lane = try await prepareStandaloneRecoverySkeleton(lane, context: context, ticket: prepared.ticket)
+                lane = try await prepareStandaloneRecoverySkeleton(lane, turnID: handle.turnID, context: context, ticket: prepared.ticket)
                 try await job.preparedSingle()
                 try Task.checkCancellation()
                 queryID = handle.turnID
@@ -331,8 +331,9 @@ struct OracleConversationExecution {
         let saved: Bool
     }
 
-    private func prepareStandaloneRecoverySkeleton(_ lane: Lane, context: Context, ticket: OracleHistoryAdmission.Ticket) async throws -> Lane {
-        var session = lane.session
+    private func prepareStandaloneRecoverySkeleton(_ lane: Lane, turnID: UUID, context: Context, ticket: OracleHistoryAdmission.Ticket) async throws -> Lane {
+        var session = try await history.revalidateContinuation(lane.session)
+        session.pendingStandaloneOracleTurnIDs = (session.pendingStandaloneOracleTurnIDs ?? []) + [turnID]
         session.messageCount = session.messages.count
         session.selectedFilePaths = context.packaging.selection.selectedPaths
         session.preferredAIModel = lane.model.rawValue
@@ -466,6 +467,8 @@ struct OracleConversationExecution {
         session.preferredAIModel = lane.model.rawValue
         session.selectedChatPresetID = lane.configuration.chatPresetID
         session.oracleExecutionAuthority = .frozen
+        let unresolvedTurnIDs = session.pendingStandaloneOracleTurnIDs?.filter { $0 != queryID }
+        session.pendingStandaloneOracleTurnIDs = unresolvedTurnIDs?.isEmpty == false ? unresolvedTurnIDs : nil
         do {
             _ = try await history.save(session, ticket: ticket, requireCurrent: requireCurrent)
         } catch {

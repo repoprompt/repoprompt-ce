@@ -39,9 +39,11 @@ extension OracleViewModel {
     func removeMessage(_ messageId: UUID) async {
         // If removing the last AI message, skip partial parse,
         // because the user wants to discard it entirely:
-        guard let sessionID = sessionIDByMessageId[messageId] ?? currentSessionID else { return }
+        guard let sessionID = sessionIDByMessageId[messageId] ?? currentSessionID,
+              OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
         if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser {
             await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true)
+            guard OracleBackgroundInvocationRegistry.shared.singleReservation(chatID: sessionID) == nil else { return }
         }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }

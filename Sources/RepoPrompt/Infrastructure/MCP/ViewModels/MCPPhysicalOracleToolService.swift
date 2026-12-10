@@ -691,14 +691,7 @@ extension MCPPhysicalOracleToolService {
             let live = await oracleVM.backgroundOracleQuerySnapshot(query)
             // A presenter may already have hydrated the committed reply without a local finalization event.
             if live.0 != nil || live.1?.isFinalized == false { return .init(outcome: live.0, finalized: live.1?.isFinalized == true, text: live.1?.content) }
-            guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return .init(outcome: nil, finalized: false, text: nil) }
-            let history = OracleConversationHistory(
-                workspace: workspace,
-                data: oracleVM.chatData,
-                tabID: caller.owner.binding.tabID,
-                sessionID: caller.owner.binding.sessionID,
-                runID: caller.runID
-            )
+            guard let history = backgroundHistory(for: caller) else { return .init(outcome: nil, finalized: false, text: nil) }
             return await history.querySnapshot(query)
         }, recoverStandalone: { handle, caller in
             guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return .notFound }
@@ -706,10 +699,20 @@ extension MCPPhysicalOracleToolService {
                 chatID: handle.chatID, turnID: handle.turnID, workspace: workspace,
                 tabID: caller.owner.binding.tabID, agentSessionID: caller.owner.binding.sessionID
             )
-        }, resolveStandaloneChatID: { raw, caller in
-            if let id = UUID(uuidString: raw) { return id }
-            return oracleVM.sessions.first(where: { $0.shortID == raw && $0.composeTabID == caller.owner.binding.tabID })?.id
+        }, resolveOwnedStandaloneChatID: { raw, caller in
+            await backgroundHistory(for: caller)?.ownedStandaloneChatID(raw)
         })
+    }
+
+    private func backgroundHistory(for caller: OracleBackgroundCaller) -> OracleConversationHistory? {
+        guard let workspace = oracleVM.workspaceManager.workspace(withID: caller.owner.workspaceID) else { return nil }
+        return OracleConversationHistory(
+            workspace: workspace,
+            data: oracleVM.chatData,
+            tabID: caller.owner.binding.tabID,
+            sessionID: caller.owner.binding.sessionID,
+            runID: caller.runID
+        )
     }
 
     func backgroundBusyAfterClaim(args: [String: Value], caller: OracleBackgroundCaller?) async -> Value? {

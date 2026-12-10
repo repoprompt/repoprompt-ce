@@ -396,6 +396,27 @@ final class OracleGroupCancellationAdapterTests: XCTestCase {
         }
         let ageFile = { try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)], ofItemAtPath: file.path) }
         try ageFile()
+
+        let registry = OracleBackgroundInvocationRegistry.shared
+        let owner = OracleBackgroundInvocationRegistry.Owner(
+            workspaceID: workspace.id, binding: .init(tabID: context.tabID, sessionID: UUID())
+        )
+        let publication = OracleBackgroundPublicationHandoff()
+        defer { publication.abort() }
+        let seedID = seed.id
+        _ = try await registry.start(owner: owner, runID: UUID(), invocationID: UUID(), admissionIsCurrent: { true }, publicationHandoff: publication) { job in
+            try job.reserveSingle(.init(chatID: seedID, turnID: OracleBackgroundContract.makeStandaloneTurnID()), mode: "chat")
+            try await job.preparedSingle()
+            XCTFail("The reserved turn was not published")
+        }
+        XCTAssertNil(OracleHistoryAdmission.shared.activeTurn(for: seed.id))
+        let keptBeforePublication = try await oracle.chatData.listChatSessions(for: workspace)
+        XCTAssertTrue(keptBeforePublication.contains { $0.lastPathComponent == file.lastPathComponent })
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        publication.abort()
+        await registry.close(owner).value
+        try registry.remove(owner)
+
         let stream = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
         oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in (UUID(), stream.stream) }
         let execution = try oracle.agentOracleExecution(context: context, requireCurrent: {})
@@ -2273,6 +2294,13 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         guard case .interrupted = recoveryBeforePublication else {
             return XCTFail("A brand-new standalone chat must have a recovery skeleton before receipt publication")
         }
+        let unknownTurnID = OracleBackgroundContract.makeStandaloneTurnID()
+        let unknownBeforePublication = await oracle.chatData.recoverStandaloneTurn(
+            chatID: chatID, turnID: unknownTurnID, workspace: workspace, tabID: session.tabID, agentSessionID: fixture.sessionID
+        )
+        guard case .notFound = unknownBeforePublication else {
+            return XCTFail("An unknown turn ID must not recover even when another receipt is pending")
+        }
         let runningProjection = try XCTUnwrap(oracle.sessions.first { $0.id == chatID })
         let shortID = runningProjection.shortID
         for background in [false, true] {
@@ -2283,6 +2311,27 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         }
         let uiSendResult = await oracle.sendMessage("UI busy probe", sessionID: chatID)
         XCTAssertNil(uiSendResult, "A reserved standalone chat must reject UI foreground sends before turn admission")
+
+        let foreignOwner = Registry.Owner(workspaceID: workspaceID, binding: .init(tabID: session.tabID, sessionID: UUID()))
+        let currentRunID = try XCTUnwrap(session.runID)
+        let foreignCaller = OracleBackgroundCaller(
+            owner: foreignOwner, runID: currentRunID, validate: { true },
+            bindingIsCurrent: { true }, admitsStart: { true }, installStopOwner: { true }, settled: {}
+        )
+        for alias in [chatID.uuidString, shortID] {
+            let foreignBusy = await service.backgroundBusyContinuation(chatID: alias, caller: foreignCaller)
+            XCTAssertNil(foreignBusy, "A different session in the same workspace and tab cannot inspect the reservation")
+            do {
+                _ = try await service.backgroundControl.start(
+                    args: ["chat_id": .string(alias)], caller: foreignCaller, invocationID: UUID()
+                ) {
+                    throw ChatToolError.invalidParams("Foreign conversation")
+                }
+                XCTFail("A foreground or background activity probe must not bypass normal ownership validation")
+            } catch let error as ChatToolError {
+                XCTAssertEqual(error.message, "Foreign conversation")
+            }
+        }
         try await publication.publish()
         await fulfillment(of: [dispatched], timeout: 3)
         let recoveryDuringDispatch = await oracle.chatData.recoverStandaloneTurn(
@@ -2332,10 +2381,15 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         XCTAssertEqual(recovered.objectValue?["status"], .string("recovered"))
         XCTAssertEqual(recovered.objectValue?["saved_text"], .string("exact answer"))
         XCTAssertEqual(recovered.objectValue?["answer_ready"], .bool(false))
-        let missing = try await service.executeOracleChatLog(
-            args: collect.merging(["oracle_turn_id": .string(OracleBackgroundContract.makeStandaloneTurnID().uuidString)]) { _, new in new }, invocationContext: invocation()
+        let interrupted = try await service.executeOracleChatLog(
+            args: collect.merging(["oracle_turn_id": .string(nextTurn.uuidString)]) { _, new in new }, invocationContext: invocation()
         )
-        XCTAssertEqual(missing.objectValue?["status"], .string("interrupted"))
+        XCTAssertEqual(interrupted.objectValue?["status"], .string("interrupted"))
+        XCTAssertNil(interrupted.objectValue?["saved_text"])
+        let missing = try await service.executeOracleChatLog(
+            args: collect.merging(["oracle_turn_id": .string(unknownTurnID.uuidString)]) { _, new in new }, invocationContext: invocation()
+        )
+        XCTAssertEqual(missing.objectValue?["status"], .string("not_found"))
         XCTAssertNil(missing.objectValue?["saved_text"])
 
         let projection = try XCTUnwrap(oracle.sessions.first { $0.id == chatID })
@@ -2362,6 +2416,9 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
         ], invocationContext: invocation())
         let unsavedTurn = try XCTUnwrap(unsavedStart.objectValue?["oracle_turn_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
         await fulfillment(of: [unsavedDispatched], timeout: 3)
+        let olderAnswer = try await service.executeOracleChatLog(args: collect, invocationContext: invocation())
+        XCTAssertEqual(olderAnswer.objectValue?["status"], .string("recovered"))
+        XCTAssertEqual(olderAnswer.objectValue?["saved_text"], .string("exact answer"))
         try FileManager.default.removeItem(at: fileURL)
         let unsavedHandle = Registry.SingleHandle(chatID: chatID, turnID: unsavedTurn)
         let unsavedReference = try XCTUnwrap(registry.singleSnapshot(unsavedHandle, owner: owner)?.reference)
@@ -2388,16 +2445,18 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
                 eventDirectory: root.appendingPathComponent("Events"), temporaryDirectory: root.appendingPathComponent("Temporary"), externalReloadInterval: nil
             ), identity: identity
         )
+        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
         let control = OracleBackgroundControl(
             store: DomainOracleConversationStore(persistence: persistence, identity: identity),
-            projectionMatches: { _, _, _ in true }, querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) }
+            projectionMatches: { _, _, _ in true }, querySnapshot: { _, _ in .init(outcome: nil, finalized: false, text: nil) },
+            resolveOwnedStandaloneChatID: { raw, caller in caller.owner == owner ? UUID(uuidString: raw) : nil }
         )
-        let owner = Registry.Owner(workspaceID: UUID(), binding: .init(tabID: UUID(), sessionID: UUID()))
         let caller = OracleBackgroundCaller(owner: owner, runID: UUID(), validate: { true }, bindingIsCurrent: { true }, admitsStart: { true }, installStopOwner: { true }, settled: {})
         let admission = OracleHistoryAdmission.shared
         for includeChatID in [true, false] {
             let chatID = UUID()
-            let turn = try admission.beginTurn(sessionID: chatID, workspaceID: nil, workspace: nil, origin: .shared)
+            let turn = try admission.beginTurn(sessionID: chatID, workspaceID: owner.workspaceID, workspace: nil, origin: .shared)
+            defer { admission.finishTurn(turn) }
             var args: [String: Value] = ["message": .string("background")]
             if includeChatID { args["chat_id"] = .string(chatID.uuidString) }
             let result = try await control.start(args: args, caller: caller, invocationID: UUID()) {
@@ -2407,7 +2466,16 @@ final class StandaloneOracleBackgroundTests: XCTestCase {
                 }
             }
             XCTAssertEqual(result.objectValue?["status"], .string("busy"), "includeChatID=\(includeChatID)")
-            admission.finishTurn(turn)
+            let foreignOwner = Registry.Owner(workspaceID: owner.workspaceID, binding: .init(tabID: owner.binding.tabID, sessionID: UUID()))
+            let foreignCaller = OracleBackgroundCaller(owner: foreignOwner, runID: caller.runID, validate: { true }, bindingIsCurrent: { true }, admitsStart: { true }, installStopOwner: { true }, settled: {})
+            do {
+                _ = try await control.start(args: ["chat_id": .string(chatID.uuidString)], caller: foreignCaller, invocationID: UUID()) {
+                    throw ChatToolError.invalidParams("Foreign conversation")
+                }
+                XCTFail("A foreign owner must not get the foreground chat's busy state")
+            } catch let error as ChatToolError {
+                XCTAssertEqual(error.message, "Foreign conversation")
+            }
         }
     }
 
