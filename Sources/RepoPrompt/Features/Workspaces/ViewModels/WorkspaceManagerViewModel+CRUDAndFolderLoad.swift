@@ -800,9 +800,6 @@ extension WorkspaceManagerViewModel {
             )
             await workspaceDiskWriter.flush(url: finalURL)
 
-            await rebuildAndSaveIndexAsync()
-            await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
-
             if domainWorkspaceAuthorityClient != nil {
                 switch await refreshAuthorityConsolidatedRestoreClassification(
                     workspaceID: updated.id
@@ -815,6 +812,8 @@ extension WorkspaceManagerViewModel {
                     publishPendingConsolidatedRestoreIDs()
                 }
             } else {
+                await rebuildAndSaveIndexAsync()
+                await workspaceDiskWriter.flush(url: workspaceIndexFileURL)
                 authorityIncompleteConsolidatedRestoreIDs.remove(updated.id)
                 publishPendingConsolidatedRestoreIDs()
             }

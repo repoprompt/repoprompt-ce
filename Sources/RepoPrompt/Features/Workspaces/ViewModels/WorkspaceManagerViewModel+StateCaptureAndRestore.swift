@@ -1153,4 +1153,141 @@ extension WorkspaceManagerViewModel {
             )
         #endif
     }
+
+    @MainActor
+    private static var nextWorkspaceSelectionRevision: UInt64 = 1
+    @MainActor
+    private static var nextMCPSelectionPropagationRevision: UInt64 = 1
+
+    func refreshSelectionMirrorContextRevision() {
+        let context: SelectionMirrorContext? = if let activeWorkspaceID,
+                                                  let workspace = workspaces.first(where: { $0.id == activeWorkspaceID }),
+                                                  let tabID = workspace.activeComposeTabID ?? workspace.composeTabs.first?.id
+        {
+            SelectionMirrorContext(workspaceID: activeWorkspaceID, tabID: tabID)
+        } else {
+            nil
+        }
+        guard context != lastSelectionMirrorContext else { return }
+        lastSelectionMirrorContext = context
+        incrementSelectionMirrorContextRevision()
+    }
+
+    func bumpStateVersion(for id: UUID?, source: StaticString = #function) {
+        guard let id else { return }
+        stateVersionByWorkspaceID[id, default: 0] &+= 1 // wraparound-safe
+        #if DEBUG
+            lastStateVersionWriterForTesting[id] = String(describing: source)
+        #endif
+    }
+
+    func markWorkspaceDirty(workspaceID: UUID) {
+        bumpStateVersion(for: workspaceID)
+    }
+
+    func captureDeferredWorkspaceObservation<Value>(_ value: Value) -> DeferredWorkspaceObservation<Value> {
+        DeferredWorkspaceObservation(
+            value: value,
+            workspaceID: activeWorkspaceID,
+            wasSwitchingWorkspace: isSwitchingWorkspace
+        )
+    }
+
+    func acceptsDeferredWorkspaceObservation(
+        _ observation: DeferredWorkspaceObservation<some Any>
+    ) -> Bool {
+        guard let observedWorkspaceID = observation.workspaceID else { return false }
+        return !observation.wasSwitchingWorkspace
+            && !isSwitchingWorkspace
+            && observedWorkspaceID == activeWorkspaceID
+    }
+
+    private static func allocateWorkspaceSelectionRevision() -> UInt64 {
+        let revision = nextWorkspaceSelectionRevision
+        nextWorkspaceSelectionRevision &+= 1
+        return revision
+    }
+
+    func registerMCPSelectionSourceMutation(
+        for identity: WorkspaceSelectionIdentity
+    ) -> MCPSelectionPropagationRegistration {
+        let revision = Self.nextMCPSelectionPropagationRevision
+        Self.nextMCPSelectionPropagationRevision &+= 1
+
+        let key = WorkspaceTabSelectionKey(workspaceID: identity.workspaceID, tabID: identity.tabID)
+        latestMCPSelectionRevisionByWorkspaceTab[key] = revision
+
+        let peerHostIDs = Set((resolvedWindowRegistry?.workspaceWindowHosts ?? []).compactMap { window -> UUID? in
+            guard !window.isClosing else { return nil }
+            let peer = window.workspaceManager
+            guard peer !== self,
+                  peer.composeTab(for: identity) != nil
+            else { return nil }
+            return peer.mcpSelectionPropagationHostID
+        })
+        return MCPSelectionPropagationRegistration(
+            sourceRevision: revision,
+            peerHostIDs: peerHostIDs
+        )
+    }
+
+    func acceptMCPPeerSelectionRevision(_ revision: UInt64, for identity: WorkspaceSelectionIdentity) -> Bool {
+        let key = WorkspaceTabSelectionKey(workspaceID: identity.workspaceID, tabID: identity.tabID)
+        guard revision > latestMCPSelectionRevisionByWorkspaceTab[key, default: 0] else { return false }
+        latestMCPSelectionRevisionByWorkspaceTab[key] = revision
+        return true
+    }
+
+    func canCommitMCPSelectionPeerMutation(_ fence: MCPSelectionPeerMutationFence) -> Bool {
+        guard fence.hostID == mcpSelectionPropagationHostID else { return false }
+        return (resolvedWindowRegistry?.workspaceWindowHosts ?? []).contains { window in
+            !window.isClosing && window.workspaceManager === self
+        }
+    }
+
+    func debugActiveSelectionRevisionForCurrentTab() -> UInt64 {
+        let tabID = activeWorkspace?.activeComposeTabID ?? activeWorkspace?.composeTabs.first?.id
+        guard let workspaceID = activeWorkspace?.id else { return 0 }
+        return selectionRevision(workspaceID: workspaceID, tabID: tabID)
+    }
+
+    func selectionRevisionForMCP(workspaceID: UUID, tabID: UUID) -> UInt64 {
+        selectionRevision(workspaceID: workspaceID, tabID: tabID)
+    }
+
+    func selectionRevision(workspaceID: UUID, tabID: UUID?) -> UInt64 {
+        guard let tabID else { return 0 }
+        return selectionRevisionByWorkspaceTab[WorkspaceTabSelectionKey(workspaceID: workspaceID, tabID: tabID), default: 0]
+    }
+
+    func recordSelectionRevisionIfChanged(
+        workspaceIndex: Int,
+        tabIndex: Int,
+        oldSelection: StoredSelection,
+        newSelection: StoredSelection,
+        reason: String
+    ) {
+        guard oldSelection != newSelection,
+              workspaces.indices.contains(workspaceIndex),
+              workspaces[workspaceIndex].composeTabs.indices.contains(tabIndex)
+        else { return }
+        let workspace = workspaces[workspaceIndex]
+        let tabID = workspaces[workspaceIndex].composeTabs[tabIndex].id
+        let key = WorkspaceTabSelectionKey(workspaceID: workspace.id, tabID: tabID)
+        let revision = Self.allocateWorkspaceSelectionRevision()
+        selectionRevisionByWorkspaceTab[key] = revision
+        revisedSelectionByWorkspaceTab[key] = newSelection
+        #if DEBUG
+            var fields: [String: String] = [
+                "workspaceID": restorePerfRecorder.shortID(workspace.id),
+                "workspaceName": workspace.name,
+                "tabID": restorePerfRecorder.shortID(tabID),
+                "revision": "\(revision)",
+                "reason": reason
+            ]
+            fields.merge(WorkspaceSaveSelectionSummary(tabID: tabID, selection: oldSelection).fields(prefix: "old")) { current, _ in current }
+            fields.merge(WorkspaceSaveSelectionSummary(tabID: tabID, selection: newSelection).fields(prefix: "new")) { current, _ in current }
+            restorePerfRecorder.event("workspaceSave.selectionRevision.recorded", fields: fields)
+        #endif
+    }
 }

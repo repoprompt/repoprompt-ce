@@ -364,6 +364,7 @@ private extension DomainCommandOutcome {
 final class DomainWorkspacePresentationBridge {
     private weak var workspaceManager: WorkspaceManagerViewModel?
     private let client: DomainWorkspaceAuthorityClient
+    private weak var catalogStore: WorkspaceCatalogStore?
     private let publishAcceptedMetadata: ([DomainWorkspaceSnapshot]) -> Void
     private var subscriptionTask: Task<Void, Never>?
     private var initialProjectionIsPending = false
@@ -388,11 +389,13 @@ final class DomainWorkspacePresentationBridge {
     init(
         workspaceManager: WorkspaceManagerViewModel,
         client: DomainWorkspaceAuthorityClient,
+        catalogStore: WorkspaceCatalogStore? = nil,
         publishAcceptedMetadata: @escaping ([DomainWorkspaceSnapshot]) -> Void = { _ in }
     ) {
         self.publishAcceptedMetadata = publishAcceptedMetadata
         self.workspaceManager = workspaceManager
         self.client = client
+        self.catalogStore = catalogStore ?? workspaceManager.workspaceCatalogStore
     }
 
     deinit {
@@ -906,6 +909,10 @@ final class DomainWorkspacePresentationBridge {
         var reusableIDs: Set<UUID> = []
         var failedIDs: Set<UUID> = []
         var nextModels: [UUID: WorkspaceModel] = [:]
+        #if DEBUG
+            var usedSharedDecodeCache = false
+            var didInvokePreparationHook = false
+        #endif
         while true {
             guard isCurrentRun(runID) else { return .cancelled }
             if let rejection = manager.catalogReadRejection(snapshot, attempt: attempt) {
@@ -940,18 +947,42 @@ final class DomainWorkspacePresentationBridge {
                     preparedIDs.insert(workspaceID)
                     do {
                         try manager.checkDomainWorkspaceCatalogRecordDecoding(record)
-                        recordsToDecode.append(record)
+                        if !manager.requiresFullCatalogReconciliation,
+                           let shared = catalogStore?.cachedDecodedModel(
+                               workspaceID: workspaceID,
+                               contentDigest: record.document.contentDigest,
+                               fileURL: record.document.fileURL
+                           )
+                        {
+                            nextModels[workspaceID] = shared
+                            #if DEBUG
+                                usedSharedDecodeCache = true
+                            #endif
+                        } else {
+                            recordsToDecode.append(record)
+                        }
                     } catch {
                         failedIDs.insert(workspaceID)
                     }
                 }
             }
             if recordsToDecode.isEmpty {
+                #if DEBUG
+                    if usedSharedDecodeCache, !didInvokePreparationHook, let hook = catalogPreparationDidFinishForTesting {
+                        didInvokePreparationHook = true
+                        await hook(false)
+                        guard isCurrentRun(runID) else { return .cancelled }
+                        if let rejection = manager.catalogReadRejection(snapshot, attempt: attempt) {
+                            return rejection
+                        }
+                    }
+                #endif
                 break
             }
             do {
                 let prepared = try await WorkspaceFileDecodeCache.shared.documentPreparation.decode(recordsToDecode)
                 #if DEBUG
+                    didInvokePreparationHook = true
                     await catalogPreparationDidFinishForTesting?(prepared.wasOnMainThread)
                 #endif
                 guard isCurrentRun(runID) else { return .cancelled }
@@ -963,6 +994,7 @@ final class DomainWorkspacePresentationBridge {
                         AgentModePerfDiagnostics.increment("workspace.prepare.projectionReplanned")
                     }
                 #endif
+                catalogStore?.storeDecodedModels(prepared.models, for: recordsToDecode)
                 nextModels.merge(prepared.models) { _, prepared in prepared }
                 failedIDs.formUnion(prepared.failedIDs)
             } catch {

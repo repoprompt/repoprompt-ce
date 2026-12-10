@@ -1002,4 +1002,256 @@ extension WorkspaceManagerViewModel {
             try fm.createDirectory(at: baseRoot, withIntermediateDirectories: true)
         }
     }
+
+    #if DEBUG
+        /// Joins scheduled saves before an isolated fixture tears down its authority/storage.
+        func debugDrainScheduledSaves() async {
+            while !scheduledWorkspaceSaveTasks.isEmpty {
+                let tasks = scheduledWorkspaceSaveTasks.values.flatMap(\.values)
+                for task in tasks {
+                    await task.value
+                }
+            }
+        }
+
+        /// Cancels a workspace's scheduled saves the way window close and recovery drains do,
+        /// leaving any already-published working document without a successor save. With
+        /// `join: false` the tasks stay tracked so `debugDrainScheduledSaves` can join them after a
+        /// test releases a gate the cancelled save is suspended on.
+        @discardableResult
+        func debugCancelScheduledSaves(workspaceID: UUID, join: Bool = true) async -> Int {
+            guard let scheduled = scheduledWorkspaceSaveTasks[workspaceID] else { return 0 }
+            scheduled.values.forEach { $0.cancel() }
+            guard join else { return scheduled.count }
+            scheduledWorkspaceSaveTasks.removeValue(forKey: workspaceID)
+            for task in scheduled.values {
+                await task.value
+            }
+            return scheduled.count
+        }
+
+        func debugPerformPollTimerSave() async {
+            await performPollTimerSave()
+        }
+
+        func debugOwnWorkingCommitRevision(_ workspaceID: UUID) -> UInt64? {
+            ownWorkingCommitProvenanceByWorkspaceID[workspaceID]?.workingRevision
+        }
+
+        func setWorkspaceSaveConflictHandlerForTesting(_ handler: (([String: String]) -> Void)?) {
+            workspaceSaveConflictHandlerForTesting = handler
+        }
+
+        struct ApplyEditsRebaseProbeSelectionSnapshot: Equatable {
+            let workspaceID: UUID
+            let tabID: UUID
+            let selectionRevision: UInt64
+            let ranges: [LineRange]
+        }
+
+        func debugStateVersionForWorkspace(_ workspaceID: UUID) -> Int {
+            stateVersionByWorkspaceID[workspaceID, default: 0]
+        }
+
+        func debugLastSavedVersionForWorkspace(_ workspaceID: UUID) -> Int? {
+            lastSavedVersionByWorkspaceID[workspaceID]
+        }
+
+        /// True while an own capture or own working commit is not known to be covered by a save.
+        func debugHasUnsavedWorkingPublication(_ workspaceID: UUID) -> Bool {
+            needsOwnWorkingPublicationResolution(workspaceID: workspaceID)
+        }
+
+        /// Reproduces a save capture whose save never completes (cancelled scheduled save or an
+        /// early-returning refresh): capture/publish the working document, settle it, no save.
+        func debugCaptureActiveWorkspaceWithoutSave(_ workspaceID: UUID) async {
+            guard let index = workspaceIndex(for: workspaceID) else { return }
+            captureActiveTabSnapshotForWorkspaceIndex(index)
+            await debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspaceID)
+        }
+
+        func debugRepoPathBaselineForWorkspace(_ workspaceID: UUID) -> [String]? {
+            lastSyncedRepoPathsByWorkspaceID[workspaceID]
+        }
+
+        func debugDomainAuthorityBaseline(
+            for workspaceID: UUID
+        ) -> (revisions: DomainRevisionState?, digest: String?, health: DomainAuthorityHealth?) {
+            (
+                domainWorkspaceRevisionsByID[workspaceID],
+                domainWorkspaceDigestsByID[workspaceID],
+                domainWorkspaceHealthByID[workspaceID]
+            )
+        }
+
+        func debugAgentAdmissionRecoveryOwns(
+            _ identity: AgentProvisionalAdmissionIdentity
+        ) -> Bool {
+            agentAdmissionRecoveryOwners.contains(identity)
+        }
+
+        func debugPublishWorkingDocumentToDomainAuthority(_ workspace: WorkspaceModel) async {
+            publishWorkingDocumentToDomainAuthority(workspace)
+            await debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
+        }
+
+        func debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: UUID) async {
+            await domainWorkingCommitTasks[workspaceID]?.value
+        }
+
+        func cancelNextWorkingCommitAfterAuthorityOutcomeForTesting(workspaceID: UUID) {
+            cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting.insert(workspaceID)
+        }
+
+        func setWorkspaceSavePreparationDidFinishHandlerForTesting(
+            _ handler: (@Sendable (UUID, URL, Int) async -> Void)?
+        ) {
+            workspaceSavePreparationDidFinishHandlerForTesting = handler
+        }
+
+        func setComposeTabFastStateDidApplyHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> Void)?
+        ) {
+            composeTabFastStateDidApplyHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryWorkingCommitHandlerForTesting(
+            _ handler: (@MainActor (UUID, AgentAdmissionRecoveryWorkingCommit) async -> Bool)?
+        ) {
+            agentAdmissionRecoveryWorkingCommitHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoverySaveResponseHandlerForTesting(
+            _ handler: (@MainActor (UUID, DomainCommandOutcome) async -> Bool)?
+        ) {
+            agentAdmissionRecoverySaveResponseHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryDidCoalesceHandlerForTesting(
+            _ handler: (@MainActor (AgentProvisionalAdmissionIdentity) async -> Void)?
+        ) {
+            agentAdmissionRecoveryDidCoalesceHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryReplacementPreparationHandlerForTesting(
+            _ handler: (@MainActor (UUID) -> Bool)?
+        ) {
+            agentAdmissionRecoveryReplacementPreparationHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryReplacementResponseHandlerForTesting(
+            _ handler: (@MainActor (UUID, DomainCommandOutcome) async -> Bool)?
+        ) {
+            agentAdmissionRecoveryReplacementResponseHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryReplacementDispatchHandlerForTesting(
+            _ handler: (@MainActor (UUID, UInt64) async -> DomainCommandOutcome?)?
+        ) {
+            agentAdmissionRecoveryReplacementDispatchHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> Bool)?
+        ) {
+            agentAdmissionRecoveryPostReplacementCanonicalReadHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionRecoveryFailureCategoryHandlerForTesting(
+            _ handler: (@MainActor (UUID) -> WorkspacePersistenceFailureCategory?)?
+        ) {
+            agentAdmissionRecoveryFailureCategoryHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionPersistenceVerificationHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> Bool)?
+        ) {
+            agentAdmissionPersistenceVerificationHandlerForTesting = handler
+        }
+
+        func setAgentAdmissionCanonicalSnapshotHandlerForTesting(
+            _ handler: (@MainActor (UUID) async -> DomainWorkspaceSnapshot?)?
+        ) {
+            agentAdmissionCanonicalSnapshotHandlerForTesting = handler
+        }
+
+        static func replacingWorkspaceProjectionForTesting(
+            _ workspace: WorkspaceModel,
+            in snapshot: DomainWorkspaceSnapshot
+        ) throws -> DomainWorkspaceSnapshot {
+            let documentBytes = try JSONEncoder().encode(workspace)
+            let replacement = try DomainWorkspaceSnapshotEncoding(
+                document: DomainWorkspaceDocument.decode(
+                    documentBytes: documentBytes,
+                    fileURL: snapshot.document.fileURL
+                ),
+                revisions: snapshot.revisions,
+                health: snapshot.health,
+                contexts: snapshot.contexts
+            )
+            return try JSONDecoder().decode(
+                DomainWorkspaceSnapshot.self,
+                from: JSONEncoder().encode(replacement)
+            )
+        }
+
+        func setWorkspaceSaveAfterAuthoritySnapshotHandlerForTesting(
+            _ handler: (@Sendable (UUID) async -> Void)?
+        ) {
+            workspaceSaveAfterAuthoritySnapshotHandlerForTesting = handler
+        }
+
+        func resetWorkspaceSaveDiagnosticsForTesting() {
+            workspaceSaveAttemptCountByWorkspaceIDForTesting.removeAll()
+            workspaceSaveCapturePublicationCountByWorkspaceIDForTesting.removeAll()
+            savePathComposeTabReloadCountForTesting = 0
+        }
+
+        func hasPendingWorkspaceRenameIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceRenameIntentByID[workspaceID] != nil
+        }
+
+        func hasPendingWorkspaceHiddenIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceHiddenIntentByID[workspaceID] != nil
+        }
+
+        func hasPendingWorkspaceColorIntentForTesting(workspaceID: UUID) -> Bool {
+            workspaceColorIntentByID[workspaceID] != nil
+        }
+
+        func workspaceSaveDiagnosticsForTesting(workspaceID: UUID) -> (
+            attemptCount: Int,
+            capturePublicationCount: Int,
+            composeTabReloadCount: Int
+        ) {
+            (
+                attemptCount: workspaceSaveAttemptCountByWorkspaceIDForTesting[workspaceID, default: 0],
+                capturePublicationCount: workspaceSaveCapturePublicationCountByWorkspaceIDForTesting[
+                    workspaceID,
+                    default: 0
+                ],
+                composeTabReloadCount: savePathComposeTabReloadCountForTesting
+            )
+        }
+
+        @MainActor
+        func debugApplyEditsRebaseProbeSelectionSnapshot(
+            workspaceID: UUID?,
+            tabID: UUID,
+            candidatePaths: [String]
+        ) -> ApplyEditsRebaseProbeSelectionSnapshot? {
+            guard let workspaceID,
+                  let tab = composeTab(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
+            else { return nil }
+            let slices = StoredSelectionPathNormalization.standardizedSlices(tab.selection.slices)
+            let candidates = candidatePaths.compactMap(StoredSelectionPathNormalization.standardizedPath)
+            let ranges = candidates.lazy.compactMap { slices[$0] }.first ?? []
+            return ApplyEditsRebaseProbeSelectionSnapshot(
+                workspaceID: workspaceID,
+                tabID: tabID,
+                selectionRevision: selectionRevisionForMCP(workspaceID: workspaceID, tabID: tabID),
+                ranges: ranges
+            )
+        }
+    #endif
 }

@@ -336,7 +336,11 @@ enum WindowStateCompositionFactory {
             workspaceManager: workspaceManager
         )
         let domainWorkspacePresentationBridge = domainWorkspaceClient.map {
-            DomainWorkspacePresentationBridge(workspaceManager: workspaceManager, client: $0) { records in
+            DomainWorkspacePresentationBridge(
+                workspaceManager: workspaceManager,
+                client: $0,
+                catalogStore: workspaceCatalogStore
+            ) { records in
                 WindowStatesManager.shared.publishCanonicalOversightMetadata(records)
             }
         }

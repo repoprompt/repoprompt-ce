@@ -21,11 +21,31 @@ final class WorkspaceCatalogStore: ObservableObject {
     @Published private(set) var isLoaded = false
     @Published private(set) var isBootstrapped = false
 
+    private struct CachedDecodedWorkspace {
+        let contentDigest: String
+        let fileURL: URL
+        let model: WorkspaceModel
+    }
+
     private let store: DomainWorkspaceStore
     private var subscriptionTask: Task<Void, Never>?
     private var loadedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var lastAppliedSequence: UInt64 = 0
     private var activeRunID: UUID?
+    /// Process-wide canonical `WorkspaceModel` decode cache keyed by workspace ID + exact
+    /// `(contentDigest, fileURL)`. Shared across all windows bound to this runtime so opening
+    /// additional windows never re-decodes unchanged `workspace.json` documents.
+    private var decodedModelsByID: [UUID: CachedDecodedWorkspace] = [:]
+
+    #if DEBUG
+        private(set) var decodedCacheHitsForTesting: Int = 0
+        private(set) var decodedCacheMissesForTesting: Int = 0
+
+        func resetDecodedCacheMetricsForTesting() {
+            decodedCacheHitsForTesting = 0
+            decodedCacheMissesForTesting = 0
+        }
+    #endif
 
     init(store: DomainWorkspaceStore) {
         self.store = store
@@ -120,6 +140,49 @@ final class WorkspaceCatalogStore: ObservableObject {
                     )
             }
         }
+    }
+
+    // MARK: - Shared Canonical Decode Cache
+
+    /// Returns a process-shared canonical `WorkspaceModel` only when both `contentDigest` and
+    /// `fileURL` match exactly. Local per-window drafts are never stored here.
+    func cachedDecodedModel(
+        workspaceID: UUID,
+        contentDigest: String,
+        fileURL: URL
+    ) -> WorkspaceModel? {
+        guard let cached = decodedModelsByID[workspaceID],
+              cached.contentDigest == contentDigest,
+              cached.fileURL == fileURL
+        else {
+            #if DEBUG
+                decodedCacheMissesForTesting += 1
+            #endif
+            return nil
+        }
+        #if DEBUG
+            decodedCacheHitsForTesting += 1
+        #endif
+        return cached.model
+    }
+
+    func storeDecodedModels(
+        _ models: [UUID: WorkspaceModel],
+        for records: [DomainWorkspaceSnapshot]
+    ) {
+        for record in records {
+            let id = record.document.workspaceID
+            guard let model = models[id] else { continue }
+            decodedModelsByID[id] = CachedDecodedWorkspace(
+                contentDigest: record.document.contentDigest,
+                fileURL: record.document.fileURL,
+                model: model
+            )
+        }
+    }
+
+    func pruneDecodedModels(keeping validWorkspaceIDs: Set<UUID>) {
+        decodedModelsByID = decodedModelsByID.filter { validWorkspaceIDs.contains($0.key) }
     }
 
     // MARK: - Atomic Metadata Mutations
@@ -271,6 +334,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         unavailableWorkspaceIDs = summary.unavailableWorkspaceIDs
         entries = summary.entries
         entriesByID = Dictionary(summary.entries.map { ($0.workspaceID, $0) }, uniquingKeysWith: { _, latest in latest })
+        pruneDecodedModels(keeping: Set(entriesByID.keys))
         isBootstrapped = isBootstrapped || summary.isBootstrapped
         isLoaded = true
     }
@@ -301,6 +365,7 @@ final class WorkspaceCatalogStore: ObservableObject {
         self.catalogRevision = max(self.catalogRevision, catalogRevision)
         unavailableWorkspaceIDs.remove(workspaceID)
         entriesByID.removeValue(forKey: workspaceID)
+        decodedModelsByID.removeValue(forKey: workspaceID)
         entries = Self.sortedEntries(Array(entriesByID.values))
     }
 
