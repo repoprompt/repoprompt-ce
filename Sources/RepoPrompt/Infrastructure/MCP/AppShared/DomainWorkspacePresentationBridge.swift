@@ -494,23 +494,6 @@ final class DomainWorkspacePresentationBridge {
         /// Holds the real preparation/apply boundary, never substitutes decoded models.
         var catalogPreparationDidFinishForTesting: (@MainActor (_ wasOnMainThread: Bool) async -> Void)?
 
-        private var initialDefaultCreateOverride: (outcome: DomainCommandOutcome, observeCandidate: (WorkspaceModel) -> Void)?
-
-        /// Only unsuccessful initial Default outcomes may bypass the command; never simulates a mutation.
-        @discardableResult
-        func setInitialDefaultCreateOutcomeForTesting(
-            _ outcome: DomainCommandOutcome?,
-            observeCandidate: @escaping (WorkspaceModel) -> Void = { _ in }
-        ) -> Bool {
-            guard let outcome else {
-                initialDefaultCreateOverride = nil
-                return true
-            }
-            guard !outcome.isSuccessfulDomainMutation else { return false }
-            initialDefaultCreateOverride = (outcome, observeCandidate)
-            return true
-        }
-
         /// A completed manager application by one subscription incarnation.
         struct ProjectionCheckpoint: Equatable {
             typealias Application = ProjectionApplication
@@ -679,53 +662,8 @@ final class DomainWorkspacePresentationBridge {
     ) async {
         let projectionSpan = StartupPhaseLog.begin(.bridgeInitialProjection, window: client.windowID)
         defer { projectionSpan.end() }
-        var initial = snapshot
-        if initial.isBootstrapped, initial.workspaces.isEmpty, let manager = workspaceManager,
-           let candidate = manager.runtimeOwnedDefaultWorkspaceCandidate()
-        {
-            if manager.systemWorkspaceCreationWaiters[candidate.id] != nil {
-                // Startup has already started publishing this exact provisional Default.
-                do {
-                    try await manager.waitForSystemWorkspaceCreation(workspaceID: candidate.id)
-                } catch {
-                    return
-                }
-            } else {
-                // A startup point read must wait for the Bridge's provisional Default to be published.
-                manager.systemWorkspaceCreationWaiters[candidate.id] = [:]
-                defer { manager.finishSystemWorkspaceCreation(workspaceID: candidate.id) }
-                let fileURL = manager.workspaceFileURL(for: candidate)
-                do {
-                    let outcome: DomainCommandOutcome
-                    #if DEBUG
-                        await manager.systemWorkspaceCreationWillPublishHandlerForTesting?(candidate.id)
-                        guard isCurrentRun(runID) else { return }
-                        if let override = initialDefaultCreateOverride {
-                            override.observeCandidate(candidate)
-                            outcome = override.outcome
-                        } else {
-                            outcome = try await client.create(candidate, fileURL: fileURL)
-                        }
-                    #else
-                        outcome = try await client.create(candidate, fileURL: fileURL)
-                    #endif
-                    guard isCurrentRun(runID) else { return }
-                    if !outcome.isSuccessfulDomainMutation {
-                        manager.reportDomainAuthorityIssue(outcome, operation: "create_default")
-                    }
-                } catch {
-                    guard isCurrentRun(runID) else { return }
-                    manager.reportDomainAuthorityFailure(
-                        error,
-                        workspaceID: candidate.id,
-                        operation: "create_default"
-                    )
-                }
-            }
-            initial = await client.snapshot()
-        }
         guard isCurrentRun(runID) else { return }
-        await projectResolvingStaleness(initial, attempt: attempt, runID: runID)
+        await projectResolvingStaleness(snapshot, attempt: attempt, runID: runID)
     }
 
     private func consume(_ event: DomainWorkspaceEvent, runID: UUID) async {

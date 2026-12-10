@@ -407,7 +407,7 @@ extension WindowState {
 
     /// Starts a new Agent session tab (mirrors the titlebar "New Session" control).
     func startNewAgentSessionFromGlobalShortcut() {
-        guard workspaceManager.activeWorkspace?.isSystemWorkspace == false else { return }
+        guard workspaceManager.activeWorkspace != nil else { return }
 
         Task {
             let activeTabID = await MainActor.run { agentModeViewModel.currentTabID }
@@ -444,7 +444,7 @@ extension WindowState {
 
     /// Restores the most recently stashed session, like reopening the last closed tab.
     func reopenLastStashedAgentSessionFromShortcut() {
-        guard let workspace = workspaceManager.activeWorkspace, !workspace.isSystemWorkspace,
+        guard let workspace = workspaceManager.activeWorkspace,
               agentModeViewModel.canPerformDirectSidebarCommand(workspaceID: workspace.id),
               let stashed = workspace.stashedTabs.max(by: { $0.stashedAt < $1.stashedAt })
         else { return }
@@ -453,7 +453,7 @@ extension WindowState {
 
     /// Switches to the next session in sidebar order with an unseen attention badge.
     func focusNextAttentionAgentSessionFromShortcut() {
-        guard workspaceManager.activeWorkspace?.isSystemWorkspace == false,
+        guard workspaceManager.activeWorkspace != nil,
               let tabID = agentModeViewModel.nextAttentionSidebarSessionTabID(
                   from: promptManager.activeComposeTabID,
                   in: promptManager.currentComposeTabs
@@ -667,11 +667,10 @@ extension WindowState {
         }
     }
 
-    /// The workspace the installed title shows, when it can be coloured (not System).
+    /// The workspace the installed title shows, when it can be coloured.
     func titleColorableWorkspace() -> WorkspaceModel? {
         guard let workspaceID = coherentTitlePresentation.workspaceID,
-              let workspace = workspaceManager.workspace(withID: workspaceID),
-              !workspace.isSystemWorkspace
+              let workspace = workspaceManager.workspace(withID: workspaceID)
         else { return nil }
         return workspace
     }

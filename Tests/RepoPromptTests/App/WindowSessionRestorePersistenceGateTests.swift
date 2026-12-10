@@ -325,6 +325,54 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
         XCTAssertNil(WindowRestoreCoordinator.preferredEntryIndex(in: []))
     }
 
+    func testLegacySystemEntriesAreDecodedAndFilteredFromRestore() async throws {
+        let legacySystemID = UUID()
+        let persistentID = UUID()
+        let legacyJSON = """
+        {
+          "version": 4,
+          "windows": [
+            {
+              "windowKind": "standard",
+              "workspaceID": "\(legacySystemID.uuidString)",
+              "workspaceName": "Default",
+              "isSystemWorkspace": true,
+              "isEphemeral": false,
+              "lastFocused": true
+            },
+            {
+              "windowKind": "standard",
+              "workspaceID": "\(persistentID.uuidString)",
+              "workspaceName": "Real Workspace",
+              "isSystemWorkspace": false,
+              "isEphemeral": false,
+              "lastFocused": false
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(WindowSessionSnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.windows.count, 2)
+        XCTAssertTrue(decoded.windows[0].isSystemWorkspace)
+
+        let coordinator = WindowRestoreCoordinator(configuration: fastConfig())
+        var appliedWorkspaceIDs: [UUID] = []
+        coordinator.applyEntry = { _, entry, _, completion in
+            if let id = entry.workspaceID {
+                appliedWorkspaceIDs.append(id)
+            }
+            completion()
+        }
+        coordinator.beginLoading()
+        XCTAssertTrue(coordinator.windowRegistered(windowID: 1, intent: nil))
+        coordinator.finishLoading(entries: decoded.windows, policy: .allSavedWindows)
+
+        try await waitUntil("coordinator settles complete") {
+            coordinator.phase == .settled(.complete)
+        }
+        XCTAssertEqual(appliedWorkspaceIDs, [persistentID], "Legacy system entries must be skipped while persistent entries restore")
+    }
+
     // MARK: - Multi-window opening & foreground-first
 
     func testPersistedThreeWindowsWithOneInitialRegistrationOpensMissingTwoAndFocusesLastActive() async throws {
@@ -974,38 +1022,20 @@ final class WindowRestoreCoordinatorTests: XCTestCase {
             windowStatesManager: manager,
             domainRuntime: runtime
         )
-        let initGate = AsyncStream<Void>.makeStream()
-        window.workspaceManager.initialDefaultResolutionHandlerForTesting = {
-            for await _ in initGate.stream {
-                break
-            }
-            return .proceed
-        }
+        XCTAssertTrue(window.workspaceManager.isInitialized)
+        XCTAssertNil(window.workspaceManager.activeWorkspaceID)
 
         var completedCount = 0
         window.applyWindowRestoreEntry(makeEntry(id: available.id, name: available.name)) {
             completedCount += 1
         }
 
-        // Wait until the accepted incomplete catalog arrives while `isInitialized` is still held.
-        try await waitUntil("accepted incomplete catalog arrives") {
-            window.workspaceManager.hasAcceptedDomainCatalogForRestoration
-                && window.workspaceManager.workspaceChooserPresentation.failure != nil
-        }
-
-        XCTAssertFalse(window.workspaceManager.isInitialized)
-        XCTAssertEqual(
-            completedCount,
-            0,
-            "An accepted incomplete catalog must not prematurely release restore completion before initialization"
-        )
-        XCTAssertTrue(window.hasUnfinishedRestoreExecution)
-
-        // Release initialization -> restore dispatches, switches to `available`, and completes once.
-        initGate.continuation.finish()
-        try await waitUntil("restore completes after initialization") {
+        // Wait until the accepted incomplete catalog arrives and restore dispatches directly to `available`.
+        try await waitUntil("restore completes with accepted incomplete catalog") {
             completedCount == 1
         }
+        XCTAssertTrue(window.workspaceManager.hasAcceptedDomainCatalogForRestoration)
+        XCTAssertNotNil(window.workspaceManager.workspaceChooserPresentation.failure)
         XCTAssertEqual(window.workspaceManager.activeWorkspaceID, available.id)
 
         window.beginClose()

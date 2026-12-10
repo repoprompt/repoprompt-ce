@@ -189,19 +189,6 @@ final class AgentWorkspaceSessionIndexStoreNotificationCoalescingTests: XCTestCa
         XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.restoreProjection])
     }
 
-    func testDeferredSystemLaunchAbandonedAsSkipReleasesWithEmptyReadyBase() {
-        let fixture = makeInstalledStore()
-        let store = fixture.store
-        store.beginSidebarRestoreIndex(generation: 1, owner: fixture.owner)
-        store.deferSidebarRestoreIndex(.initialSystemDeferral, owner: fixture.owner)
-        store.recordSidebarRestoreSelected(.settled(.restoration(.unbound)), owner: fixture.owner)
-        XCTAssertNotNil(store.ownerValidatedSidebarRestoreBaseline, "deferral is not a terminal skip")
-        fixture.delegate.notifications.removeAll()
-        store.recordSidebarRestoreIndexTerminal(generation: nil, owner: fixture.owner, outcome: .skipped, entries: [:], ready: true)
-        XCTAssertEqual(fixture.delegate.notifications.map(\.reason), [.restoreProjection])
-        XCTAssertTrue(store.ownerValidatedSessionListCacheReady)
-    }
-
     func testOwnerSupersessionDiscardsOldJoinAndOldOwnerCannotPublishIntoSuccessor() {
         let fixture = makeInstalledStore()
         let store = fixture.store

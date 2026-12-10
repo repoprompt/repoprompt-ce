@@ -22,10 +22,10 @@ extension WorkspaceManagerViewModel {
             || (domainCatalogReconciliationGeneration > 0 && !requiresFullCatalogReconciliation)
     }
 
-    /// Retained unavailable rows and consolidated recovery copies are not restore targets.
-    /// Authority-backed System workspaces need the same accepted membership as other saved IDs.
+    /// Retained unavailable rows, legacy system workspaces, and consolidated recovery copies are not restore targets.
     func isWorkspaceAvailableForWindowRestoration(_ workspaceID: UUID) -> Bool {
         guard let workspace = workspace(withID: workspaceID), !workspace.isEphemeral,
+              !workspace.isSystemWorkspace,
               workspace.consolidatedIntoWorkspaceID == nil,
               !pendingConsolidatedRestoreIDs.contains(workspaceID)
         else { return false }
@@ -82,10 +82,6 @@ extension WorkspaceManagerViewModel {
             applied = applyDomainAuthorityMetadataProjection(
                 revisionsByWorkspaceID: revisions, digestsByWorkspaceID: digests, healthByWorkspaceID: health,
                 catalogRevision: snapshot.catalogRevision, publicationSequence: snapshot.publicationSequence,
-                canonicalSystemWorkspaceIDs: Set(records.compactMap { record in
-                    record.document.metadata.isSystemWorkspace && !record.document.metadata.isEphemeral
-                        ? record.document.workspaceID : nil
-                }),
                 unavailableWorkspaceIDs: snapshot.unavailableWorkspaceIDs
             )
         }
@@ -598,9 +594,6 @@ extension WorkspaceManagerViewModel {
         }
         let retainedWorkspaceIDs = Set(retainedWorkspaces.map(\.id))
         let persistedWorkspaceIDs = decodedWorkspaceIDs.union(retainedWorkspaceIDs)
-        // Canonical System evidence comes from the incoming persisted projection, before any
-        // local ephemeral/creation/session reconciliation can append records.
-        let canonicalSystemWorkspaceIDs = Set(persistedProjection.filter(\.isSystemWorkspace).map(\.id))
         let previousCanonicalManifests = canonicalRootStateByWorkspaceID.mapValues(\.manifest)
         let staleWorkspaceIDs = Set(revisionsByWorkspaceID.compactMap { id, revision in
             isOlderDomainRevision(revision, workspaceID: id) ? id : nil
@@ -616,8 +609,7 @@ extension WorkspaceManagerViewModel {
             if !unavailableWorkspaceIDs.contains(workspace.id),
                revisionsByWorkspaceID[workspace.id] == nil, digestsByWorkspaceID[workspace.id] == nil,
                workspaceCreationTasksByID[workspace.id] == nil,
-               pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil,
-               systemWorkspaceCreationWaiters[workspace.id] == nil
+               pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] == nil
             {
                 repairBaselines[workspace.id] = .absent
             }
@@ -652,7 +644,6 @@ extension WorkspaceManagerViewModel {
                 && (
                     workspaceCreationTasksByID[workspace.id] != nil
                         || pendingPersistentWorkspaceCreationsByWorkspaceID[workspace.id] != nil
-                        || systemWorkspaceCreationWaiters[workspace.id] != nil
                 )
         })
         if domainWorkspaceAuthorityClient != nil {
@@ -724,8 +715,7 @@ extension WorkspaceManagerViewModel {
             removeRootReconciliationTarget(workspaceID: workspaceID)
         }
         reconcileProjectedWorkspaceSelection(
-            preferredActiveWorkspaceID: preferredActiveWorkspaceID,
-            canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
+            preferredActiveWorkspaceID: preferredActiveWorkspaceID
         )
         if let protectedWorkspaceIDs = lifecycleProjection?.newlyRequiredRepairWorkspaceIDs {
             for workspaceID in protectedWorkspaceIDs {
@@ -880,21 +870,17 @@ extension WorkspaceManagerViewModel {
     /// Selection-only reconciliation shared by full and metadata-only projection. Owns the
     /// "selection changed to non-nil → request root reconciliation" side effect.
     private func reconcileProjectedWorkspaceSelection(
-        preferredActiveWorkspaceID: UUID?,
-        canonicalSystemWorkspaceIDs: Set<UUID>
+        preferredActiveWorkspaceID: UUID?
     ) {
-        // Also fences a late Bridge application after startup ownership was cleared by close.
+        // Also fences a late Bridge application after close begins.
         guard !isPreparingForWindowClose else { return }
         let previousActiveWorkspaceID = activeWorkspaceID
         if hasEstablishedWorkspaceSelection {
             reconcileEstablishedProjectedWorkspaceSelection(
-                preferredActiveWorkspaceID: preferredActiveWorkspaceID,
-                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
+                preferredActiveWorkspaceID: preferredActiveWorkspaceID
             )
         } else {
-            reconcileFirstProjectedWorkspaceSelection(
-                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
-            )
+            reconcileFirstProjectedWorkspaceSelection()
         }
         if previousActiveWorkspaceID != activeWorkspaceID,
            !isPreparingForWindowClose, !isSwitchingWorkspace, activeWorkspaceSwitch == nil
@@ -907,12 +893,12 @@ extension WorkspaceManagerViewModel {
     }
 
     private func reconcileEstablishedProjectedWorkspaceSelection(
-        preferredActiveWorkspaceID: UUID?, canonicalSystemWorkspaceIDs: Set<UUID>
+        preferredActiveWorkspaceID: UUID?
     ) {
         func isEligible(_ workspace: WorkspaceModel) -> Bool {
-            workspace.consolidatedIntoWorkspaceID == nil
+            !workspace.isSystemWorkspace
+                && workspace.consolidatedIntoWorkspaceID == nil
                 && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && (systemWorkspaceCreationWaiters[workspace.id] == nil || canonicalSystemWorkspaceIDs.contains(workspace.id))
         }
 
         if let preferred = workspace(withID: preferredActiveWorkspaceID), isEligible(preferred),
@@ -922,28 +908,14 @@ extension WorkspaceManagerViewModel {
             return
         }
         if let activeWorkspace, isEligible(activeWorkspace) { return }
-        let fallback = workspaces.first { workspace in
-            isEligible(workspace) && (workspace.isEphemeral || domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil)
-        }
-        adoptProjectedActiveWorkspaceID(fallback?.id)
+        adoptProjectedActiveWorkspaceID(nil)
     }
 
-    /// A never-established window never gets a first selection invented from catalog order:
-    /// the initial Default attempt or any admitted switch owns activation, and otherwise only an
-    /// eligible canonical System workspace may be adopted. No workspace is created here.
-    private func reconcileFirstProjectedWorkspaceSelection(canonicalSystemWorkspaceIDs: Set<UUID>) {
-        guard initialDefaultActivationAttempt == nil, activeWorkspaceSwitch == nil else { return }
-        let systemCandidate = workspaces.first { workspace in
-            canonicalSystemWorkspaceIDs.contains(workspace.id)
-                && workspace.isSystemWorkspace
-                && !workspace.isEphemeral
-                && workspace.consolidatedIntoWorkspaceID == nil
-                && !pendingConsolidatedRestoreIDs.contains(workspace.id)
-                && domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision == nil
-        }
-        if let systemCandidate {
-            adoptProjectedActiveWorkspaceID(systemCandidate.id)
-        } else if activeWorkspaceID != nil {
+    /// A never-established window stays at `activeWorkspaceID == nil` (workspace chooser)
+    /// until explicit activation or window restoration selects a workspace.
+    private func reconcileFirstProjectedWorkspaceSelection() {
+        guard activeWorkspaceSwitch == nil else { return }
+        if activeWorkspaceID != nil {
             // Never-established means any stored ID is dangling or ineligible.
             setActiveWorkspaceID(nil)
         }
@@ -955,6 +927,7 @@ extension WorkspaceManagerViewModel {
             return
         }
         guard let workspace = workspace(withID: workspaceID),
+              !workspace.isSystemWorkspace,
               workspace.consolidatedIntoWorkspaceID == nil,
               !pendingConsolidatedRestoreIDs.contains(workspaceID)
         else {
@@ -977,7 +950,6 @@ extension WorkspaceManagerViewModel {
         healthByWorkspaceID: [UUID: DomainAuthorityHealth],
         catalogRevision: UInt64,
         publicationSequence: UInt64,
-        canonicalSystemWorkspaceIDs: Set<UUID>,
         unavailableWorkspaceIDs: Set<UUID> = []
     ) -> Bool {
         guard admitsDomainProjection(publicationSequence: publicationSequence, catalogRevision: catalogRevision) else {
@@ -999,13 +971,8 @@ extension WorkspaceManagerViewModel {
             publicationSequence: publicationSequence,
             unavailableWorkspaceIDs: unavailableWorkspaceIDs
         )
-        // A later no-digest publication must still let a failed-startup window converge on
-        // System. Established metadata-only behavior is unchanged. Empty evidence fails closed.
         if !hasEstablishedWorkspaceSelection {
-            reconcileProjectedWorkspaceSelection(
-                preferredActiveWorkspaceID: nil,
-                canonicalSystemWorkspaceIDs: canonicalSystemWorkspaceIDs
-            )
+            reconcileProjectedWorkspaceSelection(preferredActiveWorkspaceID: nil)
         }
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_health_projection")
         return true

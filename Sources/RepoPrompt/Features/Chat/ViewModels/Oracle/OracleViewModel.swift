@@ -64,8 +64,6 @@ class OracleViewModel: ObservableObject {
 
     /// An ephemeral dictionary to remember typed drafts across tab changes / onDisappear
     var ephemeralDrafts: [UUID: String] = [:]
-    /// The original Chat record created by a presentation callback, never a restored record.
-    var implicitDefaultChat: ChatSession?
 
     /// Add a flag to signal focusing the input field
     @Published var focusInputField: Bool = false

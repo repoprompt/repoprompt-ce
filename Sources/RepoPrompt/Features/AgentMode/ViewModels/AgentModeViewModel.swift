@@ -1145,8 +1145,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     var provisionalRuntimeTargetIdentityByRecoveryID: [UUID: ProvisionalRuntimeTargetIdentity] = [:]
 
     let sidebarAutoArchivePolicy = AgentModeSidebarAutoArchivePolicy()
-    var initialSystemWorkspaceSessionListRefreshDeferralReason: String?
-    var initialSystemWorkspaceSessionListRefreshDeferralFallbackTask: Task<Void, Never>?
     /// Last-published sidebar content fingerprint. Used by
     /// `syncSidebarUIState(refresh:reason:)` to skip duplicate forced refresh
     /// revisions when sidebar-visible content has not changed. Nil before the
@@ -1677,7 +1675,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         cursorModelsSubscriptionTask?.cancel()
         skillCatalogDeltaObservationTask?.cancel()
         skillCatalogRefreshDebounceTask?.cancel()
-        initialSystemWorkspaceSessionListRefreshDeferralFallbackTask?.cancel()
         sessionListCacheTask?.cancel()
         sessionListCacheGeneration &+= 1
     }

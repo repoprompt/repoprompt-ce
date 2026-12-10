@@ -394,12 +394,6 @@ extension WorkspaceManagerViewModel {
             workspaceSaveAfterAuthoritySnapshotHandlerForTesting = handler
         }
 
-        func setSystemWorkspaceCreationWillPublishHandlerForTesting(
-            _ handler: (@Sendable (UUID) async -> Void)?
-        ) {
-            systemWorkspaceCreationWillPublishHandlerForTesting = handler
-        }
-
         func resetWorkspaceSaveDiagnosticsForTesting() {
             workspaceSaveAttemptCountByWorkspaceIDForTesting.removeAll()
             workspaceSaveCapturePublicationCountByWorkspaceIDForTesting.removeAll()

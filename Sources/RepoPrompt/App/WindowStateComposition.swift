@@ -237,7 +237,6 @@ enum WindowStateCompositionFactory {
 
     static func make(
         windowID: Int,
-        deferredInitialAgentSystemWorkspaceRefresh: Bool,
         sharedMCPService: MCPService,
         settingsStore: GlobalSettingsStore = .shared,
         domainRuntime: MCPDomainRuntime? = nil,
@@ -499,9 +498,6 @@ enum WindowStateCompositionFactory {
         }
         workspaceFilesViewModel.setSessionWorktreeBindingStatesProvider { [weak agentModeViewModel] sessionIDs in
             agentModeViewModel?.worktreeBindingStates(forAgentSessionIDs: sessionIDs) ?? [:]
-        }
-        if deferredInitialAgentSystemWorkspaceRefresh {
-            agentModeViewModel.deferInitialSystemWorkspaceSessionListRefresh(reason: "programmaticNewWindowWorkspaceSwitch")
         }
 
         #if DEBUG

@@ -621,7 +621,7 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
 
     private func resnapshotWorkspaceMetadata() {
         let nextWorkspaceLabel = Self.workspaceLabel(for: workspaceManager.activeWorkspace)
-        let nextIsExitDisabled = workspaceManager.activeWorkspace?.isSystemWorkspace ?? true
+        let nextIsExitDisabled = workspaceManager.activeWorkspace == nil
 
         if workspaceLabel != nextWorkspaceLabel {
             workspaceLabel = nextWorkspaceLabel
@@ -636,7 +636,7 @@ final class AgentWorkspaceRootsSidebarStore: ObservableObject {
     }
 
     private static func workspaceLabel(for workspace: WorkspaceModel?) -> String {
-        guard let workspace, !workspace.isSystemWorkspace else { return "No Workspace" }
+        guard let workspace else { return "No Workspace" }
         let name = workspace.name
         return name.count > 16 ? String(name.prefix(16)) + "…" : name
     }

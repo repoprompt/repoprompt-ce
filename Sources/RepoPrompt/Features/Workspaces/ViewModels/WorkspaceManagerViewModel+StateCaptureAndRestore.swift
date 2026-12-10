@@ -17,41 +17,6 @@ extension WorkspaceManagerViewModel {
     // ─────────────────────────────────────────────────────────────
     // MARK: - State helpers
 
-    /// Only normalize the fields that the initial Default/Chat initialization can supply.
-    /// Any other difference, including a live draft not yet in the workspace model, requires saving.
-    private func departureHasOnlyStartupState(workspaceID: UUID) -> Bool {
-        guard let (startup, digest) = startupDefaultDeparture, startup.id == workspaceID,
-              activeWorkspaceID == workspaceID, domainWorkspaceDigestsByID[workspaceID] == digest,
-              let revisions = domainWorkspaceRevisionsByID[workspaceID], revisions.dirtyRevision == nil,
-              !hasUnsavedWorkingPublication(workspaceID: workspaceID),
-              var current = workspace(withID: workspaceID), current.composeTabs.count == 1,
-              !current.normalizationRequiresSave, !current.composeTabsDecodeWasLossy,
-              let tab = startup.composeTabs.first, promptViewModel.activeComposeTabID == tab.id,
-              !isSnapshotCommitSuspended(forTabID: tab.id),
-              promptViewModel.selectedCopyPresetID == (startup.copyPresetId ?? BuiltInCopyPresets.standard.id),
-              promptViewModel.selectedChatPresetID == (startup.chatPresetId ?? ChatPreset.BuiltIn.chat.id),
-              promptViewModel.workingCopyCustomizations == (startup.copyCustomizations ?? .init())
-        else { return false }
-        if let chatID = current.composeTabs[0].activeChatSessionID {
-            guard isUnusedAutomaticChat?(chatID) == true else { return false }
-        }
-        let (name, _) = activeComposeTabContext()
-        var live = collectComposeTabSnapshot(name: name, base: current.composeTabs[0])
-        if let canonical = selectionCoordinator?.activeSelectionSnapshot(flushPendingUI: false),
-           canonical.tabID == tab.id, canonical.selection != tab.selection
-        {
-            return false
-        }
-        live.activeChatSessionID = nil
-        live.lastModified = tab.lastModified
-        guard live == tab else { return false }
-        current.composeTabs[0].lastModified = tab.lastModified
-        current.composeTabs[0].activeChatSessionID = nil
-        current.dateModified = startup.dateModified
-        if current.currentPromptText == tab.promptText { current.currentPromptText = startup.currentPromptText }
-        return current == startup
-    }
-
     /// ─────────────────────────────────────────────────────────────
     private func updateWorkspaceState(
         _ workspace: inout WorkspaceModel,
@@ -528,7 +493,6 @@ extension WorkspaceManagerViewModel {
         workspaceID requestedWorkspaceID: UUID? = nil,
         source: WorkspaceSaveSource = .pollAndSaveStateAsync,
         allowRetainedAgentAdmissionRecoveryRetry: Bool = true,
-        skippingUnusedStartupDefault: Bool = false,
         publishWorkingCapture: Bool = true,
         requiringAgentAdmission: AgentProvisionalAdmissionIdentity? = nil
     ) async -> WorkspacePersistenceOutcome {
@@ -588,7 +552,6 @@ extension WorkspaceManagerViewModel {
                 source: source,
                 allowRetainedAgentAdmissionRecoveryRetry: false,
                 ownSaveFence: fence,
-                skippingUnusedStartupDefault: skippingUnusedStartupDefault,
                 publishWorkingCapture: publishWorkingCapture,
                 requiringAgentAdmission: requiringAgentAdmission
             )
@@ -602,7 +565,6 @@ extension WorkspaceManagerViewModel {
         source: WorkspaceSaveSource,
         allowRetainedAgentAdmissionRecoveryRetry: Bool,
         ownSaveFence: OwnSaveFence?,
-        skippingUnusedStartupDefault: Bool = false,
         publishWorkingCapture: Bool = true,
         requiringAgentAdmission: AgentProvisionalAdmissionIdentity? = nil
     ) async -> WorkspacePersistenceOutcome {
@@ -689,14 +651,6 @@ extension WorkspaceManagerViewModel {
 
         guard let index = workspaceIndex(for: wsID) else {
             return .rejected(reason: "workspace_changed_before_capture")
-        }
-        // Test the proof after save notifications/listeners flush live edits and after joining
-        // save predecessors. The capture or refusal follows without an actor suspension.
-        if skippingUnusedStartupDefault, !Task.isCancelled, !isPreparingForWindowClose,
-           isOwnSaveFenceCurrent(ownSaveFence, workspaceID: wsID),
-           departureHasOnlyStartupState(workspaceID: wsID)
-        {
-            return .notRequired(workspaceID: wsID)
         }
         // A provisional Agent identity belongs to its leased durable save. Publishing
         // this capture separately can resurrect it after that save refuses and rolls back.

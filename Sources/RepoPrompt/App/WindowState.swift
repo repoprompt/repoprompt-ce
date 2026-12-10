@@ -223,19 +223,15 @@ class WindowState: ObservableObject {
             return coherentTitlePresentation
         }
 
-        let label = if workspace.isSystemWorkspace {
-            WindowTitleFormatter.defaultTitle
-        } else if let number, number >= 2 {
+        let label = if let number, number >= 2 {
             "\(workspace.name) (\(number))"
         } else {
             workspace.name
         }
         let baseTitle = WindowTitleFormatter.compose(
             workspaceTitle: label,
-            agentSessionTitle: workspace.isSystemWorkspace
-                ? nil
-                : selectedTab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) },
-            duplicateWorkspaceTitle: workspace.isSystemWorkspace ? WindowTitleFormatter.defaultTitle : workspace.name
+            agentSessionTitle: selectedTab.map { AgentSessionRestoreSupport.normalizedSessionTitle($0.name) },
+            duplicateWorkspaceTitle: workspace.name
         )
         // Role facts count only from the runtime currently owning this workspace.
         let isOverseer = selectedTab.map { tab in
@@ -248,7 +244,7 @@ class WindowState: ObservableObject {
             tabID: selectedTab?.id,
             workspaceDisplayName: label,
             renderedTitle: WindowTitleFormatter.applyingOverseerPrefix(to: baseTitle, isOverseer: isOverseer),
-            workspaceColor: workspace.isSystemWorkspace ? nil : workspace.workspaceColor
+            workspaceColor: workspace.workspaceColor
         )
     }
 
@@ -431,9 +427,6 @@ class WindowState: ObservableObject {
     var abandonedRestoreCount: Int {
         restoreLifetime.abandonedRestoreCount
     }
-
-    private(set) var claimedInitialRefreshDeferralID: UUID?
-    private(set) var claimedInitialRefreshDeferralWaiterID: UUID?
 
     // MARK: - Initialization
 
@@ -622,18 +615,12 @@ class WindowState: ObservableObject {
         let intent = openIntentOverride ?? AppWindowOpener.shared.claimPendingIntent(for: openRequestID)
         openIntent = intent
 
-        let claimedInitialRefreshDeferral = manager.claimInitialRefreshDeferralForNewWindow(intent: intent)
-        let deferredInitialAgentSystemWorkspaceRefresh = claimedInitialRefreshDeferral != nil
-        claimedInitialRefreshDeferralID = claimedInitialRefreshDeferral?.id
-        claimedInitialRefreshDeferralWaiterID = claimedInitialRefreshDeferral?.waiterID
-
         // ️⃣ Connect to the global WindowStatesManager singleton
         windowStatesManager = manager
 
         let compositionSpan = StartupPhaseLog.begin(.windowComposition, window: windowID)
         let composition = WindowStateCompositionFactory.make(
             windowID: windowID,
-            deferredInitialAgentSystemWorkspaceRefresh: deferredInitialAgentSystemWorkspaceRefresh,
             sharedMCPService: mcpTransport ?? Self.sharedMCPService,
             domainRuntime: domainRuntimeOverride,
             contextBuilderProviderFactory: contextBuilderProviderFactory,
@@ -675,9 +662,6 @@ class WindowState: ObservableObject {
 
         workspaceSticker.onSelectColor = { [weak self] workspaceID, color in
             self?.setTitleWorkspaceColor(color, expectedWorkspaceID: workspaceID)
-        }
-        workspaceManager.isUnusedAutomaticChat = { [weak oracleViewModel] id in
-            oracleViewModel?.isUnusedImplicitDefaultChat(id) == true
         }
         contextBuilderAgentViewModel.onRevealPendingQuestion = { [weak self] tabID in
             guard let self,
@@ -735,10 +719,15 @@ class WindowState: ObservableObject {
         workspaceManager.onceInitialized { [weak self] in
             guard let self else { return }
             StartupPhaseLog.mark(.initCallbackEnqueue, window: windowID)
+            guard !isClosing else { return }
+            StartupPhaseLog.mark(.initCallbackStart, window: windowID)
+            applyPendingRestoreEntryIfPossible()
+            guard !commandQueue.isEmpty else { return }
+            #if DEBUG
+                guard automaticallyProcessesEnqueuedCommands else { return }
+            #endif
             Task {
                 guard !self.isClosing else { return }
-                StartupPhaseLog.mark(.initCallbackStart, window: self.windowID)
-                self.applyPendingRestoreEntryIfPossible()
                 await self.processCommands()
             }
         }
@@ -754,9 +743,9 @@ class WindowState: ObservableObject {
 
         // Once this window lands on any real workspace, a protected restore entry no longer
         // describes it. This covers a successful restore, a user switch, and a restore whose
-        // switch was refused after resolution succeeded -- and it lets a later deliberate switch
-        // back to Default persist normally. The witness is taken at publication, before the
-        // deferred hop, so a selection published before a newer acceptance cannot release it.
+        // switch was refused after resolution succeeded -- and it lets a later deliberate exit
+        // back to the empty chooser persist normally. The witness is taken at publication, before
+        // the deferred hop, so a selection published before a newer acceptance cannot release it.
         workspaceManager.$activeWorkspaceID
             .map { [weak self] newWorkspaceID in
                 (newWorkspaceID, self?.restoreLifetime.selectionWitness)
@@ -766,8 +755,7 @@ class WindowState: ObservableObject {
                 guard let self,
                       let newWorkspaceID,
                       let witness,
-                      let workspace = workspaceManager.workspaces.first(where: { $0.id == newWorkspaceID }),
-                      !workspace.isSystemWorkspace
+                      workspaceManager.workspaces.contains(where: { $0.id == newWorkspaceID })
                 else { return }
                 restoreLifetime.noteRealSelectionPublished(witness)
             }
@@ -931,8 +919,6 @@ class WindowState: ObservableObject {
         {
             await agentModeViewModel.joinOracleBackgroundWindowDrain()
         }
-        // Join cancelled startup before saves/root drains so it cannot publish or hydrate late.
-        await workspaceManager.awaitInitialWorkspaceActivationCompletion()
         await workspaceManager.awaitPostSwitchGitDataLoadShutdown()
         await promptManager.awaitInitialModelRefreshCompletion()
         // Finish this window's own saves (including the final `onDisappear` capture) before any

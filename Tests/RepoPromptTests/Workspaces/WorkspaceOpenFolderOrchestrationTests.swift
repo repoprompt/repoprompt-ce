@@ -1196,7 +1196,6 @@ import XCTest
             let manager = makeManager(domainRuntime: runtime)
             let bridge = try XCTUnwrap(domainBridges.last)
             await manager.awaitInitialized()
-            await manager.awaitInitialWorkspaceActivationCompletion()
             let folder = try makeFolder(named: "KeepSelectedTab")
             let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1919)
             let older = ComposeTabState(name: "Saved selection", promptText: "Older prompt")
@@ -2097,21 +2096,13 @@ import XCTest
             XCTAssertNil(manager.pendingWorkspaceSwitchBlockedNotice)
         }
 
-        func testLastRootRemovalPublishesMissingDefaultBeforeActivation() async throws {
-            try await assertLastRootRemovalWhileDefaultPublishes(addRootWhilePublishing: false)
-        }
-
-        func testLastRootRemovalRechecksRootsAfterDefaultPublication() async throws {
-            try await assertLastRootRemovalWhileDefaultPublishes(addRootWhilePublishing: true)
-        }
-
-        private func assertLastRootRemovalWhileDefaultPublishes(addRootWhilePublishing: Bool) async throws {
+        func testLastRootRemovalExitsToEmptyWindowWithoutCreatingDefaultWorkspace() async throws {
             let runtime = try await makeDomainRuntime()
             let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1322)
             let manager = makeManager(domainRuntime: runtime)
             await manager.awaitInitialized()
-            let initialDefault = try XCTUnwrap(manager.workspaces.first(where: { $0.isSystemWorkspace }))
-            let folder = try makeFolder(named: "LastRootMissingDefault")
+            XCTAssertNil(manager.activeWorkspaceID)
+            let folder = try makeFolder(named: "LastRootEmptyExit")
             let workspace = WorkspaceModel(
                 name: "Last Root Workspace",
                 repoPaths: [folder.path]
@@ -2124,71 +2115,16 @@ import XCTest
             let initialSwitch = await manager.switchWorkspace(
                 to: projectedWorkspace,
                 saveState: false,
-                reason: "lastRootMissingDefaultFixture"
+                reason: "lastRootEmptyExitFixture"
             )
             XCTAssertEqual(initialSwitch, .switched)
 
-            let beforeDelete = await client.snapshot()
-            let authoritativeDefault = try XCTUnwrap(beforeDelete.workspaces.first(where: {
-                $0.document.workspaceID == initialDefault.id
-            }))
-            let deleteOutcome = await client.delete(
-                workspaceID: initialDefault.id,
-                expectedCatalogRevision: beforeDelete.catalogRevision,
-                expectedWorkspaceRevision: authoritativeDefault.revisions.workingRevision
-            )
-            XCTAssertEqual(deleteOutcome.disposition, .applied)
-            try await waitUntil {
-                manager.workspace(withID: initialDefault.id) == nil
-            }
+            await manager.removeFolder(folder.path, from: projectedWorkspace)
 
-            let publicationGate = WorkspaceRootMutationTestGate()
-            manager.setSystemWorkspaceCreationWillPublishHandlerForTesting { _ in
-                await publicationGate.pauseUntilReleased()
-            }
-            defer {
-                manager.setSystemWorkspaceCreationWillPublishHandlerForTesting(nil)
-            }
-            let removal = Task {
-                await manager.removeFolder(folder.path, from: projectedWorkspace)
-            }
-            await publicationGate.waitUntilPaused()
-            XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
-
-            let addedFolder: URL?
-            do {
-                if addRootWhilePublishing {
-                    let additionalRoot = try makeFolder(named: "AddedDuringDefaultPublication")
-                    try await manager.addFolder(additionalRoot, to: projectedWorkspace)
-                    addedFolder = additionalRoot
-                } else {
-                    addedFolder = nil
-                }
-            } catch {
-                await publicationGate.release()
-                await removal.value
-                throw error
-            }
-            await publicationGate.release()
-            await removal.value
-
-            if let addedFolder {
-                XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
-                XCTAssertEqual(manager.activeWorkspace?.repoPaths, [addedFolder.path])
-                let canonicalSnapshot = await client.canonicalWorkspaceSnapshot(workspace.id)
-                let canonical = try XCTUnwrap(canonicalSnapshot)
-                let persisted = try JSONDecoder().decode(WorkspaceModel.self, from: canonical.document.documentBytes)
-                XCTAssertEqual(persisted.repoPaths, [addedFolder.path])
-                return
-            }
-
-            let activatedDefault = try XCTUnwrap(manager.activeWorkspace)
-            XCTAssertTrue(activatedDefault.isSystemWorkspace)
-            XCTAssertEqual(activatedDefault.name, "Default")
-            XCTAssertTrue(activatedDefault.repoPaths.isEmpty)
-            XCTAssertNotEqual(activatedDefault.id, initialDefault.id)
-            let authoritativeCreatedDefault = await client.canonicalWorkspaceSnapshot(activatedDefault.id)
-            XCTAssertNotNil(authoritativeCreatedDefault)
+            XCTAssertNil(manager.activeWorkspaceID)
+            XCTAssertNil(manager.activeWorkspace)
+            let snapshot = await client.snapshot()
+            XCTAssertFalse(snapshot.workspaces.contains(where: \.document.metadata.isSystemWorkspace))
         }
 
         func testBlockedMatchedSwitchDoesNotCreateReplacement() async throws {
@@ -2470,7 +2406,6 @@ import XCTest
         private func makeManager(domainRuntime: MCPDomainRuntime? = nil) -> WorkspaceManagerViewModel {
             let composition = WindowStateCompositionFactory.make(
                 windowID: -1300 - Int.random(in: 1 ... 99),
-                deferredInitialAgentSystemWorkspaceRefresh: true,
                 sharedMCPService: MCPService(),
                 domainRuntime: domainRuntime
             )

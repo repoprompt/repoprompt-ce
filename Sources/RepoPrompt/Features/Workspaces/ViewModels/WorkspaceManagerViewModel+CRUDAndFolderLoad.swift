@@ -831,20 +831,6 @@ extension WorkspaceManagerViewModel {
         return workspace.repoPaths
     }
 
-    nonisolated static func isSyntheticFallbackWorkspace(_ workspace: WorkspaceModel) -> Bool {
-        workspace.isSystemWorkspace && workspace.repoPaths.isEmpty
-    }
-
-    nonisolated static func effectiveRestoreSaveState(
-        requestedSaveState: Bool,
-        reason: String,
-        previousWorkspace: WorkspaceModel?
-    ) -> Bool {
-        guard requestedSaveState else { return false }
-        guard reason == "restore", let previousWorkspace else { return true }
-        return !isSyntheticFallbackWorkspace(previousWorkspace)
-    }
-
     struct WorkspaceRootLoadRequest {
         let rootIndex: Int
         let canonicalPath: String
@@ -887,7 +873,7 @@ extension WorkspaceManagerViewModel {
     }
 
     func isHydrationGenerationCurrent(_ generation: UInt64, workspaceID: UUID?) -> Bool {
-        workspaceHydrationGeneration == generation && activeWorkspaceID == workspaceID && returnToSystemAfterSwitchCancellationOperationID == nil
+        workspaceHydrationGeneration == generation && activeWorkspaceID == workspaceID && returnToEmptyAfterSwitchCancellationOperationID == nil
     }
 
     private func cancelPostCatalogRootWorkTasks(generation: UInt64? = nil) {

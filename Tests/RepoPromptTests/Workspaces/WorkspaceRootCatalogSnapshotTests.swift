@@ -143,7 +143,7 @@ import XCTest
             await Task.yield()
             await Task.yield()
 
-            await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+            await manager.cancelCurrentWorkspaceSwitchAndReturnToEmpty()
             do {
                 _ = try await waitTask.value
                 XCTFail("Invalidating the hydration generation must supersede the pending snapshot")

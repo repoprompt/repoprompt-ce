@@ -296,7 +296,6 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
 
         let composition = WindowStateCompositionFactory.make(
             windowID: -2890,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService(),
             loadStoredAPISettingsDataOnInit: false,
             automaticProviderModelDiscoveryEnabled: false
@@ -2258,6 +2257,7 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
             visibleAgentProviderResources: .live(),
             mcpTransport: fixture.mcpService
         )
+        await windowB.joinDomainWorkspaceBridgeForTesting()
         WindowStatesManager.shared.registerWindowState(windowB)
         addTeardownBlock { @MainActor in
             await windowB.tearDown()

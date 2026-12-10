@@ -483,7 +483,6 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
 
         let composition = WindowStateCompositionFactory.make(
             windowID: -602,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService(),
             settingsStore: store
         )

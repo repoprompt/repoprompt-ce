@@ -400,16 +400,15 @@ final class AppDeepLinkRouter {
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id)
         }, open: { (workspace: WorkspaceModel) -> WindowState? in
             guard !windowStatesManager.isTerminating, let opened = try? await windowStatesManager.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: id
+                matchingRestoreWorkspaceID: id
             ) else { return nil }
-            defer { opened.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
             await opened.awaitWorkspaceRoutingReadiness()
             await windowStatesManager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: id, openedWindowID: opened.windowID)
             guard !windowStatesManager.isTerminating, !Task.isCancelled, !opened.isClosing,
                   windowStatesManager.allWindows.contains(where: { $0 === opened }) else { return nil }
             if let existing = matchingWindow() { return existing }
             if !isShowing(opened) {
-                if let current = opened.workspaceManager.activeWorkspace, !current.isSystemWorkspace || !current.repoPaths.isEmpty {
+                if opened.workspaceManager.activeWorkspace != nil {
                     return nil
                 }
                 guard await (opened.workspaceManager.requestWorkspaceSwitch(

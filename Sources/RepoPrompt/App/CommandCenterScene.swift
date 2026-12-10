@@ -282,8 +282,7 @@ enum CommandCenterNavigation {
     static func openNewDestination(workspaceID: UUID) async throws -> WindowState {
         let manager = WindowStatesManager.shared
         guard GlobalSettingsStore.shared.experimentalCommandCenter(), !manager.isTerminating, !Task.isCancelled else { throw CancellationError() }
-        let target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-        defer { target.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+        let target = try await manager.openNewMainWindow()
         await target.awaitWorkspaceRoutingReadiness()
         guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter(), !target.isClosing,
               manager.window(withID: target.windowID) === target,
@@ -316,8 +315,7 @@ enum CommandCenterNavigation {
             } else if destinations.count > 1 {
                 return "More than one window has this project open. Open the desired workspace window explicitly; no window was selected."
             } else {
-                target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-                defer { target.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+                target = try await manager.openNewMainWindow()
                 await target.awaitWorkspaceRoutingReadiness()
                 guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
                 guard !target.isClosing, let workspace = target.workspaceManager.workspace(withID: workspaceID) else {

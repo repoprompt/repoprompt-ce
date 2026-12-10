@@ -363,9 +363,7 @@ enum AgentNavigationHUDSnapshotBuilder {
 
     @MainActor
     private static func currentWorkspaceArchivedItems(windowState: WindowState) -> [AgentNavigationHUDItem] {
-        guard let workspace = windowState.workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace
-        else { return [] }
+        guard let workspace = windowState.workspaceManager.activeWorkspace else { return [] }
 
         let agentModeVM = windowState.agentModeViewModel
         return agentModeVM.archivedHUDSessionDescriptors(workspace.stashedTabs).map { descriptor in
@@ -443,9 +441,7 @@ enum AgentNavigationHUDSnapshotBuilder {
 
     @MainActor
     private static func currentWindowItems(windowState: WindowState) -> [AgentNavigationHUDItem] {
-        guard let workspace = windowState.workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace
-        else {
+        guard let workspace = windowState.workspaceManager.activeWorkspace else {
             return []
         }
         let agentModeVM = windowState.agentModeViewModel

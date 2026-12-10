@@ -260,7 +260,6 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
     func testUIOriginGroupIgnoresMCPExposureAndSharesCapturedPromptAcrossLanes() async throws {
         let composition = WindowStateCompositionFactory.make(
             windowID: -883,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()
@@ -397,7 +396,6 @@ final class ContextBuilderOracleGroupStateTests: XCTestCase {
 
         let composition = WindowStateCompositionFactory.make(
             windowID: -884,
-            deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService()
         )
         await composition.workspaceManager.awaitInitialized()

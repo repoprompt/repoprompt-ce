@@ -26,28 +26,72 @@ extension WorkspaceManagerViewModel {
             to: newWorkspace,
             saveState: saveState,
             reason: reason,
-            deletionToken: deletionToken,
-            initialDefaultAttempt: nil
+            deletionToken: deletionToken
         )
     }
 
-    /// Shared direct-switch body. Only the constructor's startup runner passes an attempt;
-    /// every other caller is ordinary explicit activation that already superseded startup.
+    @discardableResult
+    func exitToEmptyWorkspace(
+        saveState: Bool = false,
+        reason: String = "exitToEmpty",
+        deletionToken: WorkspaceDeletionCancellationToken? = nil
+    ) async -> WorkspaceSwitchResult {
+        noteNonStartupWorkspaceActivationRequested()
+        guard deletionToken?.isActive ?? true else {
+            return .cancelled("Workspace exit was cancelled because deletion teardown timed out.")
+        }
+        if let cancellation = explicitActivationCancellation(targetName: Self.emptyWorkspaceDisplayName) {
+            return cancellation
+        }
+        if let concurrentResult = concurrentWorkspaceSwitchResult(
+            requestedTargetID: nil,
+            requestedTargetName: Self.emptyWorkspaceDisplayName
+        ) {
+            return concurrentResult
+        }
+        if activeWorkspaceID == nil {
+            return .switched
+        }
+        if isRefreshing {
+            return .blocked("Cannot exit workspace while refresh is in progress.")
+        }
+        guard let operationID = beginWorkspaceSwitchOperation(
+            to: nil,
+            reason: reason,
+            deletionToken: deletionToken
+        ) else {
+            return concurrentWorkspaceSwitchResult(
+                requestedTargetID: nil,
+                requestedTargetName: Self.emptyWorkspaceDisplayName
+            ) ?? .blocked("Workspace switch already in progress.")
+        }
+        let operationResult = await performExitToEmptyWorkspace(
+            saveState: saveState,
+            reason: reason,
+            operationID: operationID,
+            deletionToken: deletionToken
+        )
+        return await completeWorkspaceSwitchOperation(
+            operationID,
+            originalResult: operationResult
+        )
+    }
+
+    /// Shared direct-switch body.
     func performDirectWorkspaceSwitch(
         to newWorkspace: WorkspaceModel,
         saveState: Bool,
         reason: String,
-        deletionToken: WorkspaceDeletionCancellationToken?,
-        initialDefaultAttempt: InitialDefaultActivationAttempt?
+        deletionToken: WorkspaceDeletionCancellationToken?
     ) async -> WorkspaceSwitchResult {
-        if initialDefaultAttempt == nil {
-            await joinAdmittedInitialDefaultActivationIfNeeded()
-        }
         guard deletionToken?.isActive ?? true else {
             return .cancelled("Workspace switch to \"\(newWorkspace.name)\" was cancelled because deletion teardown timed out.")
         }
-        if let interruption = preAdmissionInterruption(for: newWorkspace, initialDefaultAttempt: initialDefaultAttempt) {
+        if let interruption = explicitActivationCancellation(for: newWorkspace) {
             return interruption
+        }
+        if newWorkspace.isSystemWorkspace {
+            return .blocked("Legacy system workspace \"\(newWorkspace.name)\" cannot be opened.")
         }
         if let creationResult = await workspaceCreationBarrierResult(workspaceID: newWorkspace.id) {
             return creationResult
@@ -55,7 +99,7 @@ extension WorkspaceManagerViewModel {
         guard deletionToken?.isActive ?? true else {
             return .cancelled("Workspace switch to \"\(newWorkspace.name)\" was cancelled because deletion teardown timed out.")
         }
-        if let interruption = preAdmissionInterruption(for: newWorkspace, initialDefaultAttempt: initialDefaultAttempt) {
+        if let interruption = explicitActivationCancellation(for: newWorkspace) {
             return interruption
         }
         if let concurrentResult = concurrentWorkspaceSwitchResult(requestedWorkspace: newWorkspace) {
@@ -74,7 +118,7 @@ extension WorkspaceManagerViewModel {
         #if DEBUG
             await workspaceActivationLeaseDidAcquireHandlerForTesting?(newWorkspace.id)
         #endif
-        if let interruption = preAdmissionInterruption(for: newWorkspace, initialDefaultAttempt: initialDefaultAttempt) {
+        if let interruption = explicitActivationCancellation(for: newWorkspace) {
             return interruption
         }
         guard let operationID = beginWorkspaceSwitchOperation(
@@ -85,8 +129,6 @@ extension WorkspaceManagerViewModel {
             return concurrentWorkspaceSwitchResult(requestedWorkspace: newWorkspace)
                 ?? .blocked("Workspace switch already in progress.")
         }
-        // Link startup ownership immediately on admission, before any suspension.
-        initialDefaultAttempt?.switchOperationID = operationID
         let operationResult = await performWorkspaceSwitch(
             to: newWorkspace,
             saveState: saveState,
@@ -107,20 +149,8 @@ extension WorkspaceManagerViewModel {
         operationID: UUID,
         deletionToken: WorkspaceDeletionCancellationToken? = nil
     ) async -> WorkspaceSwitchResult {
-        if newWorkspace.isSystemWorkspace {
-            do {
-                try await waitForSystemWorkspaceCreation(workspaceID: newWorkspace.id)
-            } catch {
-                return .cancelled("Workspace switch to Default was cancelled during creation.")
-            }
-            if let cancellation = cancellationResult(operationID: operationID, targetWorkspace: newWorkspace, boundary: "waiting for Default creation") {
-                return cancellation
-            }
-            guard workspace(withID: newWorkspace.id) != nil
-                || FileManager.default.fileExists(atPath: workspaceFileURL(for: newWorkspace).path)
-            else {
-                return .blocked("Default workspace creation failed. Try again to return to Default.")
-            }
+        guard !newWorkspace.isSystemWorkspace else {
+            return .blocked("Legacy system workspace \"\(newWorkspace.name)\" cannot be opened.")
         }
         guard ownsWorkspaceSwitchOperation(operationID) else {
             return .cancelled("Workspace switch to \"\(newWorkspace.name)\" was superseded before preparation.")
@@ -149,11 +179,7 @@ extension WorkspaceManagerViewModel {
         var shouldSchedulePostSwitchGitDataLoad = false
         var rootsUnloadedBeforeFolderLoad = false
         let previousActiveWorkspace = activeWorkspace
-        let effectiveSaveState = Self.effectiveRestoreSaveState(
-            requestedSaveState: saveState,
-            reason: reason,
-            previousWorkspace: previousActiveWorkspace
-        )
+        let effectiveSaveState = saveState && previousActiveWorkspace != nil
         #if DEBUG
             let restorePerfStartMS = restorePerfRecorder.timestampMSIfEnabled()
             let previousWorkspaceID = activeWorkspaceID
@@ -195,14 +221,14 @@ extension WorkspaceManagerViewModel {
         }
         defer {
             if ownsWorkspaceSwitchOperation(operationID) {
-                let shouldReturnToSystem = returnToSystemAfterSwitchCancellationOperationID == operationID
+                let shouldReturnToEmpty = returnToEmptyAfterSwitchCancellationOperationID == operationID
                 hideWorkspaceSwitchOverlay(reason: "switch defer cleanup")
                 if !isPreparingForWindowClose {
                     promptViewModel.startTokenCountUpdateTimer()
                     startPollTimer()
                 }
                 let totalDuration = switchTimingPolicy.now().timeIntervalSince(totalStart)
-                logWorkspaceSwitch("END switch to \"\(newWorkspace.name)\" total=\(String(format: "%.3f", totalDuration))s shouldReturnToSystem=\(shouldReturnToSystem)")
+                logWorkspaceSwitch("END switch to \"\(newWorkspace.name)\" total=\(String(format: "%.3f", totalDuration))s shouldReturnToEmpty=\(shouldReturnToEmpty)")
                 #if DEBUG
                     if let restorePerfStartMS {
                         let counts = fileManager.restorePerfLoadedTreeCounts()
@@ -217,7 +243,7 @@ extension WorkspaceManagerViewModel {
                                 "loadedRoots": "\(counts.rootCount)",
                                 "loadedFolders": "\(counts.folderCount)",
                                 "loadedFiles": "\(counts.fileCount)",
-                                "shouldReturnToSystem": "\(shouldReturnToSystem)",
+                                "shouldReturnToEmpty": "\(shouldReturnToEmpty)",
                                 "total": restorePerfRecorder.formatElapsedMS(since: restorePerfStartMS)
                             ], uniquingKeysWith: { current, _ in current })
                         )
@@ -228,8 +254,7 @@ extension WorkspaceManagerViewModel {
                    !isPreparingForWindowClose,
                    let switchedWorkspace = activeWorkspace,
                    switchedWorkspace.id == newWorkspace.id,
-                   !switchedWorkspace.isSystemWorkspace,
-                   !shouldReturnToSystem
+                   !shouldReturnToEmpty
                 {
                     schedulePostSwitchGitDataLoad(for: switchedWorkspace, reason: "postSwitch")
                 }
@@ -268,8 +293,7 @@ extension WorkspaceManagerViewModel {
                 workspaces[index].selectedMetaPromptIDs = savedPromptIDs
             }
             _ = await pollAndSaveStateWithOutcomeAsync(
-                source: .workspaceSwitchSaveState,
-                skippingUnusedStartupDefault: reason == Self.agentDeepLinkSwitchReason
+                source: .workspaceSwitchSaveState
             )
             if let cancellation = cancellationResult(
                 operationID: operationID,
@@ -369,12 +393,6 @@ extension WorkspaceManagerViewModel {
             ) {
                 return cancellation
             }
-            if let rejection = initialDefaultPublicationRejection(
-                operationID: operationID,
-                workspaceID: loadedWorkspace.id
-            ) {
-                return rejection
-            }
             setActiveWorkspaceID(loadedWorkspace.id) // Set the active ID
         } else {
             let diskURL = workspaceFileURL(for: newWorkspace)
@@ -417,12 +435,6 @@ extension WorkspaceManagerViewModel {
                     boundary: "publishing active workspace"
                 ) {
                     return cancellation
-                }
-                if let rejection = initialDefaultPublicationRejection(
-                    operationID: operationID,
-                    workspaceID: upgraded.id
-                ) {
-                    return rejection
                 }
                 setActiveWorkspaceID(upgraded.id)
             } catch {
@@ -497,9 +509,7 @@ extension WorkspaceManagerViewModel {
             #if DEBUG
                 await workspaceRootHydrationWillSpawnHandlerForTesting?(activeWS.id)
             #endif
-            // Releasing a gate after close must not launch fresh startup-owned hydration.
-            // Scoped to startup/close so ordinary switch behavior is unchanged.
-            if isPreparingForWindowClose || initialDefaultAttempt(owning: operationID) != nil,
+            if isPreparingForWindowClose,
                let cancellation = cancellationResult(
                    operationID: operationID,
                    targetWorkspace: newWorkspace,
@@ -712,8 +722,149 @@ extension WorkspaceManagerViewModel {
         return .switched
     }
 
+    func performExitToEmptyWorkspace(
+        saveState: Bool,
+        reason: String,
+        operationID: UUID,
+        deletionToken: WorkspaceDeletionCancellationToken? = nil
+    ) async -> WorkspaceSwitchResult {
+        guard ownsWorkspaceSwitchOperation(operationID) else {
+            return .cancelled("Workspace exit was superseded before preparation.")
+        }
+        guard deletionToken?.isActive ?? true else {
+            return .cancelled("Workspace exit was cancelled because deletion teardown timed out.")
+        }
+        guard !isRefreshing else {
+            return .blocked("Cannot exit workspace while refresh is in progress.")
+        }
+        guard !isChatBusy else {
+            return .blocked("Cannot exit workspace while chat is busy.")
+        }
+
+        let reconciliationJoinSpan = StartupPhaseLog.begin(.rootReconciliationJoin, window: promptViewModel.windowID)
+        cancelRootReconciliationForLifecycleTransition()
+        await awaitRootReconciliationShutdown()
+        reconciliationJoinSpan.end()
+        if let cancellation = cancellationResult(
+            operationID: operationID,
+            targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+            boundary: "joining root reconciliation"
+        ) {
+            return cancellation
+        }
+
+        let totalStart = switchTimingPolicy.now()
+        let effectiveSaveState = saveState && activeWorkspace != nil
+        logWorkspaceSwitch("BEGIN exit to empty workspace saveState=\(saveState) effectiveSaveState=\(effectiveSaveState) reason=\(reason)")
+
+        let signpost = WorkspaceManagerExitPerf.begin("exitToEmptyWorkspace")
+        defer { WorkspaceManagerExitPerf.end("exitToEmptyWorkspace", signpost) }
+
+        postSwitchGitDataLoadTasks.values.forEach { $0.cancel() }
+        stopPollTimer()
+        defer {
+            if ownsWorkspaceSwitchOperation(operationID) {
+                hideWorkspaceSwitchOverlay(reason: "exit defer cleanup")
+                if !isPreparingForWindowClose {
+                    promptViewModel.startTokenCountUpdateTimer()
+                    startPollTimer()
+                }
+                let totalDuration = switchTimingPolicy.now().timeIntervalSince(totalStart)
+                logWorkspaceSwitch("END exit to empty workspace total=\(String(format: "%.3f", totalDuration))s")
+            }
+        }
+
+        invalidateWorkspaceSearchReadiness()
+        #if DEBUG
+            if let workspaceSwitchReadinessDidInvalidateHandlerForTesting {
+                await workspaceSwitchReadinessDidInvalidateHandlerForTesting()
+            }
+        #endif
+        let schedulerStopSpan = StartupPhaseLog.begin(.tokenSchedulerStop, window: promptViewModel.windowID)
+        await promptViewModel.stopTokenCountUpdateTimer()
+        schedulerStopSpan.end()
+        await workspaceSearchService.reset()
+        if let cancellation = cancellationResult(
+            operationID: operationID,
+            targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+            boundary: "preparation"
+        ) {
+            return cancellation
+        }
+
+        if effectiveSaveState, let oldActive = activeWorkspace {
+            advanceWorkspaceSwitchOperation(operationID, to: .savingCurrentWorkspace)
+            if let index = workspaces.firstIndex(where: { $0.id == oldActive.id }) {
+                let savedPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
+                workspaces[index].selectedMetaPromptIDs = savedPromptIDs
+            }
+            _ = await pollAndSaveStateWithOutcomeAsync(source: .workspaceSwitchSaveState)
+            if let cancellation = cancellationResult(
+                operationID: operationID,
+                targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+                boundary: "saving current workspace"
+            ) {
+                return cancellation
+            }
+        }
+
+        advanceWorkspaceSwitchOperation(operationID, to: .unloadingRoots)
+        await fileManager.detachAllRootFolderPresentations()
+        markWorkspaceSwitchRootsUnloaded(operationID)
+        if let cancellation = cancellationResult(
+            operationID: operationID,
+            targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+            boundary: "unloading roots"
+        ) {
+            return cancellation
+        }
+
+        promptViewModel.clearComposeTabsForEmptyWorkspace()
+        activePresetIsDirty = false
+        setActiveWorkspaceID(nil)
+
+        advanceWorkspaceSwitchOperation(operationID, to: .notifyingListeners)
+        await Task.yield()
+        if let cancellation = cancellationResult(
+            operationID: operationID,
+            targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+            boundary: "notifying listeners"
+        ) {
+            return cancellation
+        }
+
+        markWorkspaceSwitchCommitted(operationID)
+        let listenerNotifySpan = StartupPhaseLog.begin(.switchListenerNotify, window: promptViewModel.windowID)
+        notifyWorkspaceDidSwitch(nil)
+        listenerNotifySpan.end()
+        logWorkspaceSwitch("notifyWorkspaceDidSwitch fired workspace=nil")
+
+        await Task.yield()
+        if let cancellation = cancellationResult(
+            operationID: operationID,
+            targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+            boundary: "notifying listeners"
+        ) {
+            return cancellation
+        }
+        hideWorkspaceSwitchOverlay(reason: "exited to empty workspace")
+
+        advanceWorkspaceSwitchOperation(operationID, to: .finalizing)
+        await Task.yield()
+        if let cancellation = cancellationResult(
+            operationID: operationID,
+            targetWorkspaceName: Self.emptyWorkspaceDisplayName,
+            boundary: "finalizing"
+        ) {
+            return cancellation
+        }
+
+        completeInitialization()
+        return .switched
+    }
+
     @MainActor
-    func cancelCurrentWorkspaceSwitchAndReturnToSystem() async {
+    func cancelCurrentWorkspaceSwitchAndReturnToEmpty() async {
         if isSwitchingWorkspace {
             hideWorkspaceSwitchOverlay(reason: "user cancel requested")
             let operationID = activeWorkspaceSwitch?.operationID
@@ -722,7 +873,7 @@ extension WorkspaceManagerViewModel {
             {
                 return
             }
-            returnToSystemAfterSwitchCancellationOperationID = operationID
+            returnToEmptyAfterSwitchCancellationOperationID = operationID
             if let operationID,
                let pending = pendingSwitchConfirmationRequest,
                pending.operationID == operationID
@@ -737,19 +888,18 @@ extension WorkspaceManagerViewModel {
             fileManager.cancelAllLoadingTasks()
             return
         }
-        await exitToSystemWorkspaceAfterCancellation()
+        await exitToEmptyWorkspaceAfterCancellation()
     }
 
     @MainActor
-    private func exitToSystemWorkspaceAfterCancellation() async {
+    private func exitToEmptyWorkspaceAfterCancellation() async {
         #if DEBUG
             if let workspaceSwitchRecoveryWillBeginHandlerForTesting {
                 await workspaceSwitchRecoveryWillBeginHandlerForTesting()
             }
         #endif
-        let fallback = getOrCreateSystemWorkspace()
-        guard activeWorkspaceID != fallback.id else { return }
-        _ = await switchWorkspace(to: fallback, saveState: false)
+        guard activeWorkspaceID != nil else { return }
+        _ = await exitToEmptyWorkspace(saveState: false, reason: "exitAfterCancellation")
     }
 
     /// Called only after the user confirms deletion, while the coordinator owns its lease.
@@ -759,9 +909,6 @@ extension WorkspaceManagerViewModel {
     ) async -> String? {
         guard deletionToken?.isActive ?? true else { return nil }
         guard activeWorkspaceID == workspaceID else { return nil }
-        guard activeWorkspace?.isSystemWorkspace != true else {
-            return "The welcome workspace is not a saved workspace."
-        }
         guard !isSwitchingWorkspace else {
             return "Workspace switch is in progress. Wait for it to finish and try deleting this workspace again."
         }
@@ -780,10 +927,7 @@ extension WorkspaceManagerViewModel {
         }
         guard deletionToken?.isActive ?? true else { return nil }
         guard activeWorkspaceID == workspaceID else { return nil }
-        let fallback = getOrCreateSystemWorkspace()
-        guard deletionToken?.isActive ?? true else { return nil }
-        let result = await switchWorkspace(
-            to: fallback,
+        let result = await exitToEmptyWorkspace(
             saveState: false,
             reason: "confirmedWorkspaceDeletion",
             deletionToken: deletionToken
@@ -903,10 +1047,6 @@ extension WorkspaceManagerViewModel {
             activeWorkspaceIDString = restorePerfRecorder.shortID(workspace.id)
             activeWorkspaceName = workspace.name
         #endif
-        guard workspace.isSystemWorkspace == false else {
-            outcome = "systemWorkspace"
-            return
-        }
         if let expectedWorkspaceID, workspace.id != expectedWorkspaceID {
             outcome = "staleWorkspace"
             return

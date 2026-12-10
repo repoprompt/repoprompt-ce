@@ -69,7 +69,7 @@ extension AgentModeViewModel {
     /// remains deferred until first send; committed bindings remain visible afterward.
     func executionLocationProps(tabID: UUID?) -> AgentExecutionLocationProps? {
         guard let tabID,
-              workspaceManager?.activeWorkspace?.isSystemWorkspace != true
+              workspaceManager == nil || workspaceManager?.activeWorkspace != nil
         else {
             return nil
         }
@@ -136,7 +136,7 @@ extension AgentModeViewModel {
     }
 
     func isEligibleForInitialStartLocation(tabID: UUID, session: TabSession?) -> Bool {
-        guard workspaceManager?.activeWorkspace?.isSystemWorkspace != true else {
+        guard workspaceManager == nil || workspaceManager?.activeWorkspace != nil else {
             return false
         }
         guard let session else { return !hasLinkedAgentSession(for: tabID) }

@@ -619,7 +619,6 @@ extension AgentModeViewModel {
         guard let sessionID = session.activeAgentSessionID,
               let workspaceManager,
               let workspace = workspaceManager.activeWorkspace,
-              !workspace.isSystemWorkspace,
               workspace.repoPaths.first != nil,
               promptManager != nil
         else {

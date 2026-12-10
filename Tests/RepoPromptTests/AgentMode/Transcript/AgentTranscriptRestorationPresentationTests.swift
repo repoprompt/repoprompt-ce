@@ -3712,63 +3712,6 @@ final class AgentSidebarRestoreStabilityTests: XCTestCase {
     /// being cancelled and recovered to System without any switch notification (the System owner survives),
     /// must not leave the join waiting on a deferral nothing will ever start. (Cancelling after the
     /// incoming ID publishes instead re-notifies and installs a fresh owner, discarding the old join.)
-    func testDeclinedSystemDeferralDuringAbortedSwitchDoesNotStrandJoin() async throws {
-        try await withRealObserverSavedTab { fixture in
-            let viewModel = fixture.viewModel
-            let systemTabID = UUID()
-            let system = WorkspaceModel(
-                name: "System",
-                repoPaths: [],
-                isSystemWorkspace: true,
-                ephemeralFlag: true,
-                composeTabs: [ComposeTabState(id: systemTabID, name: "System tab")],
-                activeComposeTabID: systemTabID
-            )
-            fixture.manager.workspaces.append(system)
-            fixture.manager.activeWorkspace = system
-            viewModel.deferInitialSystemWorkspaceSessionListRefresh(reason: "sidebarAbortTest")
-            viewModel.setAgentModeActive(true)
-            await viewModel.handleWorkspaceSwitch(system)
-            await viewModel.test_waitForSessionListCacheRefresh()
-            XCTAssertEqual(viewModel.test_ownerValidatedSidebarRestoreJoin?.index, .deferred(.initialSystemDeferral), "precondition")
-
-            let incomingTabID = UUID()
-            let incoming = WorkspaceModel(
-                name: "Incoming",
-                repoPaths: [],
-                ephemeralFlag: true,
-                composeTabs: [ComposeTabState(id: incomingTabID, name: "Incoming")],
-                activeComposeTabID: incomingTabID
-            )
-            fixture.manager.workspaces.append(incoming)
-            let switchGate = PrepareGate()
-            fixture.manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { workspaceID in
-                guard workspaceID == incoming.id else { return }
-                try? await switchGate.hold()
-            }
-            let systemOwner = try XCTUnwrap(viewModel.sessionIndexOwner)
-            let switchTask = Task { await fixture.manager.switchWorkspace(to: incoming, saveState: false, reason: "sidebarAbort") }
-            await switchGate.waitUntilEntered()
-            XCTAssertTrue(fixture.manager.isSwitchingWorkspace, "precondition: switch in flight")
-            // The deferral is cleared while the switch is in flight, so it declines to refresh.
-            viewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
-
-            await fixture.manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
-            await switchGate.open()
-            _ = await switchTask.value
-            fixture.manager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
-            await viewModel.test_waitForSessionListCacheRefresh()
-
-            XCTAssertEqual(fixture.manager.activeWorkspace?.isSystemWorkspace, true, "precondition: returned to System")
-            XCTAssertEqual(viewModel.sessionIndexOwner, systemOwner, "precondition: recovery without a switch notification")
-            XCTAssertNotEqual(
-                viewModel.test_ownerValidatedSidebarRestoreJoin?.index,
-                .deferred(.initialSystemDeferral),
-                "no join may wait on a cleared deferral"
-            )
-        }
-    }
-
     func testOwnerPendingSidebarProjectionShowsNoOutgoingRowsOrTargetHeadings() async throws {
         try await withRealObserverSavedTab { fixture in
             fixture.viewModel.setAgentModeActive(true)

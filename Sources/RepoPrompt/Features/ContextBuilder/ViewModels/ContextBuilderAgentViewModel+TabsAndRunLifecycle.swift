@@ -969,8 +969,8 @@ extension ContextBuilderAgentViewModel {
             return
         }
 
-        guard workspaceManager?.activeWorkspace?.isSystemWorkspace == false else {
-            debugLog("Run blocked: no workspace or system workspace active")
+        guard workspaceManager?.activeWorkspace != nil else {
+            debugLog("Run blocked: no active workspace")
             session.appendLogEntry(
                 AgentLogEntry(
                     timestamp: Date(),

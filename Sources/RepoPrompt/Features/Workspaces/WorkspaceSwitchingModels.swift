@@ -66,7 +66,7 @@ struct WorkspaceSwitchActivity: Equatable {
     let operationID: UUID
     let previousWorkspaceID: UUID?
     let previousWorkspaceName: String?
-    let targetWorkspaceID: UUID
+    let targetWorkspaceID: UUID?
     let targetWorkspaceName: String
     let reason: String
     let phase: WorkspaceSwitchPhase
@@ -75,7 +75,7 @@ struct WorkspaceSwitchActivity: Equatable {
 }
 
 struct WorkspaceSwitchBlockageReport: Equatable {
-    let requestedTargetWorkspaceID: UUID
+    let requestedTargetWorkspaceID: UUID?
     let requestedTargetWorkspaceName: String
     let activeSwitch: WorkspaceSwitchActivity
     let totalAge: TimeInterval
