@@ -108,20 +108,11 @@ extension WorkspaceManagerViewModel {
             let (merged, data, indexFieldsChanged, preservedDiskRepoPaths) = try await Task.detached(priority: .utility) {
                 try AppProfileLocations.current.validateMetadataFile(fileURL)
                 let workspaceDir = fileURL.deletingLastPathComponent()
-                let chatsDir = workspaceDir.appendingPathComponent("Chats", isDirectory: true)
                 let fm = FileManager.default
 
                 if !fm.fileExists(atPath: workspaceDir.path) {
                     do {
                         try fm.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
-                    } catch CocoaError.fileWriteFileExists {
-                        // Directory was created concurrently; safe to ignore
-                    }
-                }
-
-                if !fm.fileExists(atPath: chatsDir.path) {
-                    do {
-                        try fm.createDirectory(at: chatsDir, withIntermediateDirectories: true)
                     } catch CocoaError.fileWriteFileExists {
                         // Directory was created concurrently; safe to ignore
                     }
