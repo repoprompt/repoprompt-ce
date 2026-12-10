@@ -2,6 +2,7 @@ import Foundation
 import MCP
 import RepoPromptAgentRuntime
 import RepoPromptDomainRuntime
+import RepoPromptSettingsCore
 
 extension AgentSessionLinkExecutionRuntime {
     enum PeriodicIdleWakeChange {
@@ -139,5 +140,46 @@ extension AgentSessionLinkExecutionRuntime {
         }
         session.monitorObservationSignal.send(())
         owner.presentation.oversightPolicyChanged(session)
+    }
+
+    func agentSelfConfigureWake(
+        patch: AgentSelfMCPToolService.WakePatch,
+        origin: AgentSelfMCPCallOrigin,
+        settings: GlobalSettingsStore,
+        outbound: DomainAgentSessionLinkOutboundCommit?,
+        isRouteCurrent: @MainActor () -> Bool
+    ) async -> [String: Value]? {
+        let endpoint = origin.endpoint
+        let bridge = AgentSessionLinkRuntimeBridge.shared
+        guard !Task.isCancelled, !bridge.isFrozenForShutdown, isRouteCurrent(),
+              let session = origin.matchingSession(endpoint: endpoint, lookup: { sessions[$0] }, observerEndpoint: {
+                  agentSessionLinkObserverEndpoint(tabID: $0)
+              }), session.parentSessionID == nil, session.runState == .running, !session.terminalCommitInProgress,
+              session.hasLoadedPersistedState,
+              let command = admit(endpoint: endpoint), command.writer.session === session, command.isCurrent,
+              settings.allowsSelfWakeConfiguration(),
+              ToolAvailabilityStore.shared.isEnabled(MCPWindowToolName.selfConfigureWake)
+        else { return nil }
+        let routineSelection = patch.routineSeconds.map {
+            AgentSessionLinkRoutineWakeInterval.pickerSelection($0, retaining: session.oversight.routineWakeIntervalSeconds)
+        }
+        func mutate() -> [String: Value] {
+            Self.writeWakeSettings(
+                session, autoWake: patch.autoWake, routine: routineSelection,
+                keepAlive: patch.keepAlive, keepAliveSeconds: patch.keepAliveSeconds
+            )
+        }
+        let changed: [String: Value]
+        if patch.changesAutoWake, bridge.overseerBootstrapState(for: endpoint)?.activation == nil {
+            guard let committed = outbound?.withLiveGrant(mutate) else { return nil }
+            changed = committed
+        } else {
+            changed = mutate()
+        }
+        publishWakeSettings(changed, for: endpoint, session: session, owner: command.writer.scope)
+        if changed["auto_wake_on_updates"] != nil {
+            await bridge.refreshWakeSettingsProjection(for: endpoint)
+        }
+        return changed
     }
 }

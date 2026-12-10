@@ -294,12 +294,17 @@ extension AgentSessionRuntimeHost {
                       routeID == origin.endpoint.windowID,
                       workspaceActivation?.isCurrent == true
                 else { return nil }
-                return .init(runtime: links) { [weak self] in
-                    guard let self else { return false }
-                    return !route.isClosing && workspaceActivation?.isCurrent == true
-                        && route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: origin.endpoint.tabID)
+                return .init { [weak self] patch, origin, settings, outbound in
+                    await links.agentSelfConfigureWake(
+                        patch: patch, origin: origin, settings: settings, outbound: outbound
+                    ) { [weak self] in
+                        guard let self else { return false }
+                        return !route.isClosing && workspaceActivation?.isCurrent == true
+                            && route.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: origin.endpoint.tabID)
+                    }
                 }
-            }
+            },
+            authority: AgentSessionLinkRuntimeBridge.sharedLinkAuthority
         )
     }
 

@@ -759,8 +759,14 @@ final class AgentSelfMCPToolServiceTests: XCTestCase {
                 resolveWakeRoute: { _, origin in
                     guard self.resolvedEndpoint == origin.endpoint else { return nil }
                     let vm = self.window.agentModeViewModel
-                    return .init(runtime: vm.linkExecutionRuntime, isCurrent: { self.wakeRouteCurrent })
+                    return .init { patch, origin, settings, outbound in
+                        await vm.linkExecutionRuntime.agentSelfConfigureWake(
+                            patch: patch, origin: origin, settings: settings, outbound: outbound,
+                            isRouteCurrent: { self.wakeRouteCurrent }
+                        )
+                    }
                 },
+                resolveLinkAuthority: { AgentSessionLinkRuntimeBridge.sharedLinkAuthority },
                 isToolEnabled: { self.enabled }
             )
         }

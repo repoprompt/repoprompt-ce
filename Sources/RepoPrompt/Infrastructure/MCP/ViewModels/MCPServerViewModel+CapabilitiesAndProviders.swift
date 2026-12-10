@@ -624,11 +624,16 @@ extension MCPServerViewModel {
                 else { return nil }
                 guard let window = WindowStatesManager.shared.modelRoutingWindow(withID: endpoint.windowID),
                       window.mcpServer.routeResources === routeResources else { return nil }
-                return .init(runtime: window.agentModeViewModel.linkExecutionRuntime) {
-                    !routeResources.isClosing && !window.isClosing
-                        && routeResources.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
+                return .init { patch, origin, settings, outbound in
+                    await window.agentModeViewModel.linkExecutionRuntime.agentSelfConfigureWakeMCPAdmission(
+                        patch: patch, origin: origin, settings: settings, outbound: outbound
+                    ) {
+                        !routeResources.isClosing && !window.isClosing
+                            && routeResources.runRouteBindings.hasCurrentCatalogRouteToken(token, expectedTabID: endpoint.tabID)
+                    }
                 }
-            }
+            },
+            resolveLinkAuthority: { AgentSessionLinkExecutionRuntime.selfWakeLinkAuthority }
         )
     }
 
