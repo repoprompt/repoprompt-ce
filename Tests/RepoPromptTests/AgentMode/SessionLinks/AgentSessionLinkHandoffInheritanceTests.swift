@@ -6044,7 +6044,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
                 for: session.tabID, workspaceID: fixture.workspace.id
             )
             guard case .success = saved else {
-                return XCTFail("Row 7 fixture must persist durably before simulated relaunch: \(saved)")
+                return XCTFail("Row 7 fixture must persist durably before retiring the host: \(saved)")
             }
 
             // Retire the old writer and re-open the persisted session through a fresh canonical host.
@@ -6058,6 +6058,7 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             let reopenedHost = vm.runtimeHost
             XCTAssertFalse(reopenedHost === fixture.host)
             let links = try XCTUnwrap(reopenedHost.scope.linkExecution)
+            if !vm.isAgentModeActive { vm.setAgentModeActive(true) }
             try await AsyncTestWait.waitUntil("select restored canonical tab") { vm.currentTabID == fixture.sourceTabID }
             let reloaded = await vm.ensureSessionReady(
                 tabID: fixture.sourceTabID, reconnectActiveProviders: false, expectedWorkspaceID: fixture.workspace.id
@@ -6080,8 +6081,15 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
 
             // 3. User types a new draft, then reconciles via explicit Discard handover.
             vm.storeDraftText(for: reloaded.tabID, "preserved post-relaunch draft")
-            let discarded = await vm.discardProviderSwitchHandover(tabID: reloaded.tabID)
-            XCTAssertTrue(discarded)
+            // Disk hydration can finish before the separate tab activation publishes its composer.
+            try await AsyncTestWait.waitUntil("publish restored canonical composer", timeout: 10) {
+                vm.providerSwitchExactOwnerProbe?(reloaded) == true
+                    && vm.makeComposerSubmitTarget(tabID: reloaded.tabID, session: reloaded) != nil
+            }
+            XCTAssertNil(vm.providerSwitchDiscardBlocker(reloaded))
+            let discard = try XCTUnwrap(vm.requestProviderSwitchBannerAction(for: reloaded, discard: true))
+            let discarded = await discard.value
+            XCTAssertTrue(discarded, vm.providerSwitchDiscardBlocker(reloaded) ?? "Discard did not settle its required save")
 
             XCTAssertNil(reloaded.pendingHandoff.payload)
             XCTAssertNil(reloaded.pendingHandoff.providerSwitchDelivery)
@@ -6091,6 +6099,10 @@ final class AgentSessionLinkHandoffInheritanceTests: XCTestCase {
             XCTAssertTrue(reloaded.items.contains { $0.kind == .user && $0.text == "unsent user message" })
             XCTAssertTrue(reloaded.items.contains { $0.recoveryDiagnostic?.outcome == "notDispatched" })
             XCTAssertEqual(vm.draftRuntime.text(for: reloaded.tabID), "preserved post-relaunch draft")
+            let storedAfterDiscard = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+            let persisted = try XCTUnwrap(storedAfterDiscard)
+            XCTAssertNil(persisted.pendingHandoffPayload)
+            XCTAssertNil(persisted.pendingHandoffProviderSwitchDelivery)
         }
 
         func testProviderSwitchScaleThreeHundredSavedChatsThreeWindowsTenLinks() async throws {
