@@ -38,17 +38,22 @@ enum AgentMCPCanonicalSessionResolver {
     }
 
     static func isDetachedCanonicalHost(_ writer: AgentSessionRuntimeStore.Writer) -> Bool {
-        guard writer.isCurrent,
-              !writer.scope.isRetiring,
-              let host = writer.scope.executableHost,
-              host.route.identity.kind == .independent,
-              !host.route.isClosing,
-              let activation = host.workspaceActivation,
-              activation.isCurrent,
-              activation.owns(scope: writer.scope, route: host.route),
-              !writer.scope.sessions.values.contains(where: { writer.scope.presentation.hasPresenter(for: $0) })
+        guard let host = writer.scope.executableHost,
+              isCurrentCanonicalHost(writer, host: host) else { return false }
+        return !writer.scope.sessions.values.contains { writer.scope.presentation.hasPresenter(for: $0) }
+    }
+
+    /// Presentation determines initial physical-window routing. Once admitted, a command
+    /// retains the exact execution host even when the same writer acquires a presenter.
+    static func isCurrentCanonicalHost(
+        _ writer: AgentSessionRuntimeStore.Writer, host: AgentSessionRuntimeHost
+    ) -> Bool {
+        guard writer.isCurrent, !writer.scope.isRetiring,
+              writer.scope.executableHost === host,
+              host.route.identity.kind == .independent, !host.route.isClosing,
+              let activation = host.workspaceActivation, activation.isCurrent
         else { return false }
-        return true
+        return activation.owns(scope: writer.scope, route: host.route)
     }
 
     static func detachedCanonicalWriter(
@@ -76,14 +81,21 @@ enum AgentMCPCanonicalSessionResolver {
         }
     }
 
-    static func displayName(for writer: AgentSessionRuntimeStore.Writer) -> String {
-        if let composition = writer.scope.persistence.composition {
-            if let workspace = composition.workspace() {
-                return composition.displayName(for: writer.session.tabID, in: workspace)
-            }
-            return composition.displayName(writer.session.tabID)
+    static func displayName(for writer: AgentSessionRuntimeStore.Writer, fallback: String = "Agent Session") -> String {
+        let tabID = writer.session.tabID
+        if let host = writer.scope.executableHost, isCurrentCanonicalHost(writer, host: host),
+           let endpoint = writer.scope.linkExecution?.agentSessionLinkObserverEndpoint(tabID: tabID),
+           let title = host.workspaceActivation?.executionSessionTitle(for: endpoint), !title.isEmpty
+        {
+            return title
         }
-        return "Agent Session"
+        guard let composition = writer.scope.persistence.composition else { return fallback }
+        let title: String = if let workspace = composition.workspace() {
+            composition.displayName(for: tabID, in: workspace)
+        } else {
+            composition.displayName(tabID)
+        }
+        return title.isEmpty ? fallback : title
     }
 
     static func submitDetachedActiveInput(
@@ -370,8 +382,7 @@ extension AgentRunMCPToolService {
         host: AgentSessionRuntimeHost,
         interactionID: UUID,
         payload: AgentModeViewModel.MCPInteractionResponsePayload,
-        workflow: AgentWorkflowDefinition?,
-        agentModeVM: AgentModeViewModel
+        workflow: AgentWorkflowDefinition?
     ) async throws -> Value {
         let sessionID = writer.identity.sessionID
         let command = try writer.admitCommand().get()
@@ -381,14 +392,15 @@ extension AgentRunMCPToolService {
         let isCurrent: @MainActor () -> Bool = {
             !WindowStatesManager.shared.isTerminating
                 && command.isCurrent
-                && AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
-                && writer.scope.executableHost === host
+                && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
         let revalidate: @MainActor () async throws -> Void = {
             guard isCurrent() else {
                 throw AgentSessionTargetOperationGuard.denialError(sessionID: sessionID)
             }
         }
+        try await revalidate()
+        let read = capturedCanonicalRunReadAccess(writer: writer)
         let dispatch = try await interactions.resolveMCPResponse(
             command: command,
             interactionID: interactionID,
@@ -407,7 +419,7 @@ extension AgentRunMCPToolService {
         }
         await Task.yield()
         return await decoratedRunValue(
-            snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM),
+            snapshot: read.snapshot(sessionID),
             workflow: workflow,
             delivery: dispatch
         )
@@ -419,7 +431,6 @@ extension AgentRunMCPToolService {
         host: AgentSessionRuntimeHost,
         text: String,
         workflow: AgentWorkflowDefinition?,
-        agentModeVM: AgentModeViewModel,
         metadata: RequestMetadata
     ) async throws -> Value {
         let sessionID = writer.identity.sessionID
@@ -434,8 +445,7 @@ extension AgentRunMCPToolService {
         let isCurrent: @MainActor () -> Bool = {
             !WindowStatesManager.shared.isTerminating
                 && command.isCurrent
-                && AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(writer)
-                && writer.scope.executableHost === host
+                && AgentMCPCanonicalSessionResolver.isCurrentCanonicalHost(writer, host: host)
         }
         let revalidate: @MainActor () async throws -> Void = {
             guard isCurrent() else {
@@ -513,6 +523,7 @@ extension AgentRunMCPToolService {
             installed = context
         }
 
+        let read = capturedCanonicalRunReadAccess(writer: writer)
         let delivery: AgentMCPInstructionDispatch
         do {
             if session.runState.isActive || session.instructionContinuation != nil {
@@ -556,14 +567,40 @@ extension AgentRunMCPToolService {
             throw error
         }
         await Task.yield()
-        let snapshot = await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
+        let snapshot = await read.snapshot(sessionID)
         return try await completeSteer(
             args,
             metadata: metadata,
             snapshot: snapshot,
             workflow: workflow,
             delivery: delivery,
-            read: windowReadAccess(agentModeVM)
+            read: read
+        )
+    }
+
+    private func capturedCanonicalRunReadAccess(writer: AgentSessionRuntimeStore.Writer) -> RunReadAccess {
+        let sessionID = writer.identity.sessionID
+        let runtime = writer.scope.mcp
+        let registration = runtime.registration(sessionID: sessionID)
+        return RunReadAccess(
+            waitCursor: { targetID in
+                guard targetID == sessionID, let registration,
+                      let cursor = runtime.waitCursor(sessionID: sessionID),
+                      cursor.registration == registration else { return nil }
+                return cursor
+            },
+            snapshot: { targetID in
+                guard targetID == sessionID, let registration else {
+                    return Self.agentRunExpiredSnapshot(sessionID: targetID)
+                }
+                return await currentSnapshot(
+                    sessionID: sessionID, registration: registration, runtime: runtime
+                )
+            },
+            unavailable: { targetID in
+                guard targetID == sessionID else { return nil }
+                return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime, registration: registration)
+            }
         )
     }
 }

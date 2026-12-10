@@ -89,6 +89,7 @@ enum CommandCenterSubmissionHost {
             && actual.tabID == expected.tabID
             && actual.sessionID == expected.sessionID
             && actual.persistentBindingGeneration == expected.persistentBindingGeneration
+            && actual.bindingTransitionGeneration == expected.bindingTransitionGeneration
     }
 
     static func endpoint(_ owner: AgentSessionCarrierResolver.RuntimeOwner) -> CommandCenterSendCoordinator.Endpoint {

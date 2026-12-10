@@ -2300,6 +2300,54 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertNil(session.pendingApproval)
         XCTAssertNotEqual(respondValue.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.expired.rawValue)
 
+        do {
+            let links = try XCTUnwrap(host.scope.linkExecution)
+            let waitID = UUID()
+            let attempt = session.beginRunAttempt(source: "detached reply followed by presentation")
+            let gate = session.codexDispatchSerialGate.issueTicket()
+            let waiter = Task { @MainActor in
+                try await links.waitForInstruction(command: command, waitID: waitID, prompt: "Next?", timeoutSeconds: nil)
+            }
+            defer {
+                session.codexDispatchSerialGate.finish(gate)
+                AgentSessionInteractionRuntime.cancelPendingInstruction(for: session)
+                waiter.cancel()
+                _ = session.endRunAttempt(ifCurrent: attempt, source: "detached reply followed by presentation")
+            }
+            try await AsyncTestWait.waitUntil("detached instruction wait installed") {
+                session.instructionWaitID == waitID && session.instructionContinuation != nil
+            }
+            let text = "reply queued before attaching a presenter"
+            let pendingReply = Task { @MainActor in
+                try await runService.executeRespond(args: [
+                    "session_id": .string(sessionID.uuidString),
+                    "interaction_id": .string(waitID.uuidString),
+                    "response": .string(text)
+                ])
+            }
+            defer { pendingReply.cancel() }
+            try await AsyncTestWait.waitUntil("detached reply published before dispatch") {
+                session.items.contains { $0.kind == .user && $0.text == text }
+            }
+
+            let attachment = host.scope.presentation.attach(session, sink: .init(
+                activityChanged: { _, _ in }, refresh: { _, _, _ in },
+                turnComplete: { _ in }, turnFailed: { _, _ in }
+            ))
+            defer { host.scope.presentation.detach(attachment) }
+            XCTAssertTrue(command.isCurrent)
+            XCTAssertFalse(AgentMCPCanonicalSessionResolver.isDetachedCanonicalHost(command.writer))
+            XCTAssertFalse(windowB.agentModeViewModel.presentsRuntimeScope(host.scope))
+            session.codexDispatchSerialGate.finish(gate)
+
+            let receipt = try await pendingReply.value
+            let delivered = try await waiter.value
+            XCTAssertEqual(delivered.text, text)
+            XCTAssertEqual(receipt.objectValue?["session_id"]?.stringValue, sessionID.uuidString)
+            XCTAssertEqual(receipt.objectValue?["status"]?.stringValue, AgentRunMCPSnapshot.Status.running.rawValue)
+            XCTAssertEqual(session.items.count(where: { $0.kind == .user && $0.text == text }), 1)
+        }
+
         // 3. agent_manage get_log, extract_handoff, and stop_session resolve the live detached host.
         let manageService = AgentManageMCPToolService(
             toolName: MCPWindowToolName.agentManage,
@@ -2386,6 +2434,23 @@ final class AppDomainRuntimeCompositionTests: XCTestCase {
         XCTAssertNil(snapshot.windowID)
         XCTAssertEqual(snapshot.runState, AgentSessionRunState.running.rawValue)
         XCTAssertTrue(snapshot.rows.contains(where: { $0.text.contains("detached cc live output") }))
+
+        let presenter = host.scope.presentation.attach(session, sink: .init(
+            activityChanged: { _, _ in }, refresh: { _, _, _ in },
+            turnComplete: { _ in }, turnFailed: { _, _ in },
+            canPublishActiveTranscriptBindings: { _ in false }
+        ))
+        defer { host.scope.presentation.detach(presenter) }
+        let invocationID = UUID()
+        let update = host.codexCoordinator.applyLiveBashRunningUpdate(
+            .init(invocationID: invocationID, processID: nil, appendedOutput: "canonical running output", sealsAssistantBoundary: false),
+            session: session,
+            observedAt: Date()
+        )
+        XCTAssertEqual(update, .materializedTranscript)
+        XCTAssertTrue(session.items.contains {
+            $0.toolInvocationID == invocationID && $0.toolResultJSON?.contains("canonical running output") == true
+        })
     }
 
     @MainActor

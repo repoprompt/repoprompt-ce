@@ -417,7 +417,6 @@ extension AgentRunMCPToolService {
                 host: host,
                 text: text,
                 workflow: workflow,
-                agentModeVM: agentModeVM,
                 metadata: metadata
             )
         }
@@ -756,8 +755,7 @@ extension AgentRunMCPToolService {
                 host: host,
                 interactionID: interactionID,
                 payload: payload,
-                workflow: workflow,
-                agentModeVM: agentModeVM
+                workflow: workflow
             )
         }
         let dispatch = try await agentModeVM.mcpResolvePendingInteraction(
@@ -779,7 +777,13 @@ extension AgentRunMCPToolService {
     /// waiter against an arbitrary registration.
     func unavailableControlReadSnapshot(sessionID: UUID, agentModeVM: AgentModeViewModel) -> AgentRunMCPSnapshot? {
         let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
-        guard case .unavailable = runtime.controlRead(sessionID: sessionID) else { return nil }
+        return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime)
+    }
+
+    func unavailableControlReadSnapshot(
+        sessionID: UUID, runtime: AgentSessionMCPRuntime, registration: AgentRunSessionStore.Registration? = nil
+    ) -> AgentRunMCPSnapshot? {
+        guard case .unavailable = runtime.controlRead(sessionID: sessionID, registration: registration) else { return nil }
         return AgentRunMCPSnapshot(
             sessionID: sessionID, tabID: nil, sessionName: nil, agentRaw: nil,
             agentDisplayName: nil, modelRaw: nil, reasoningEffortRaw: nil,

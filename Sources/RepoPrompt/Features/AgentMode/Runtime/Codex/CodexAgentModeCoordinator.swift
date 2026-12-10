@@ -21,7 +21,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         _ tabID: UUID,
         _ windowID: Int,
         _ workspacePaths: CodexRuntimeWorkspacePaths,
-        _ permissionProfile: AgentModeViewModel.AgentPermissionProfile,
+        _ permissionProfile: AgentProviderPermissionProfile,
         _ taskLabelKind: AgentModelCatalog.TaskLabelKind?,
         _ computerUseEnabled: Bool,
         _ capabilities: CodexCapabilitySettings,
@@ -35,10 +35,10 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
         _ windowID: Int,
         _ tabID: UUID
     ) async -> Bool
-    typealias ActiveToolQuery = AgentModeViewModel.CodexActiveToolQuery
-    typealias ActiveAgentRunWaitQuery = AgentModeViewModel.CodexAgentRunWaitQuery
-    typealias ActiveAgentRunWaitDrain = AgentModeViewModel.CodexAgentRunWaitDrain
-    typealias NativeToolLivenessState = AgentModeViewModel.CodexNativeToolLivenessState
+    typealias ActiveToolQuery = (_ runID: UUID) -> Bool
+    typealias ActiveAgentRunWaitQuery = (_ runID: UUID) -> Bool
+    typealias ActiveAgentRunWaitDrain = AgentSessionRuntimeHost.CodexAgentRunWaitDrain
+    typealias NativeToolLivenessState = AgentCodexNativeToolLivenessState
 
     typealias NativeSlashCommand = CodexNativeSlashCommand
     typealias NativeSlashCommandBehavior = CodexNativeSlashCommandBehavior
@@ -224,7 +224,7 @@ final class CodexAgentModeCoordinator: AgentRunInteractionStateObserving {
     struct CodexNativeSessionStartResult {
         let sessionRef: CodexNativeSessionController.SessionRef?
         let fallbackReason: CodexNativeSessionFallbackReason?
-        let disposition: AgentModeViewModel.CodexNativeStartupDisposition?
+        let disposition: AgentCodexNativeStartupDisposition?
     }
 
     /// A provider response is not a published session identity until this exact run's

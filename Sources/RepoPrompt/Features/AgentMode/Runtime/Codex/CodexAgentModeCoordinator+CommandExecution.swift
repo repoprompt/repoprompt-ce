@@ -174,7 +174,7 @@ extension CodexAgentModeCoordinator {
         processID: String?,
         fallbackSignature: String?,
         session: AgentTabSession
-    ) -> (key: String, state: AgentModeViewModel.BashLiveExecutionState)? {
+    ) -> (key: String, state: AgentBashLiveExecutionState)? {
         if let invocationID,
            let key = Self.bashExecutionKey(invocationID: invocationID, fallbackSignature: nil),
            let state = session.bashLiveExecutionByKey[key]
@@ -257,7 +257,9 @@ extension CodexAgentModeCoordinator {
     }
 
     func canMaterializeRunningBashOutput(for session: AgentTabSession) -> Bool {
-        presentationRuntime.canPublishActiveTranscriptBindings(for: session)
+        // An independent host owns the transcript regardless of where it is presented.
+        routingOwner?.identity.kind == .independent
+            || presentationRuntime.canPublishActiveTranscriptBindings(for: session)
     }
 
     private static func isTerminalBashTranscriptItem(
@@ -372,7 +374,7 @@ extension CodexAgentModeCoordinator {
         session: AgentTabSession,
         observedAt: Date,
         createAnchorIfNeeded: Bool = true
-    ) -> AgentModeViewModel.BashLiveExecutionState? {
+    ) -> AgentBashLiveExecutionState? {
         let fallbackSignature = Self.canonicalNativeToolFallbackSignature(toolName: toolName, argsJSON: argsJSON)
         let desiredKey = Self.bashExecutionKey(
             invocationID: invocationID,
@@ -386,7 +388,7 @@ extension CodexAgentModeCoordinator {
             session: session
         ) {
             if existing.key != desiredKey, let desiredKey {
-                let migrated = AgentModeViewModel.BashLiveExecutionState(
+                let migrated = AgentBashLiveExecutionState(
                     executionKey: desiredKey,
                     transcriptItemID: existing.state.transcriptItemID,
                     toolName: existing.state.toolName,
@@ -451,7 +453,7 @@ extension CodexAgentModeCoordinator {
         guard let executionKey = desiredKey ?? Self.bashExecutionKey(invocationID: item.toolInvocationID, fallbackSignature: fallbackSignature, processID: livenessMetadata.processID) else {
             return nil
         }
-        let state = AgentModeViewModel.BashLiveExecutionState(
+        let state = AgentBashLiveExecutionState(
             executionKey: executionKey,
             transcriptItemID: item.id,
             toolName: toolName,
@@ -610,7 +612,7 @@ extension CodexAgentModeCoordinator {
 
     @discardableResult
     func materializeRunningBashExecution(
-        _ state: AgentModeViewModel.BashLiveExecutionState,
+        _ state: AgentBashLiveExecutionState,
         session: AgentTabSession
     ) -> Bool {
         guard let index = session.items.firstIndex(where: { $0.id == state.transcriptItemID }) else {
@@ -734,7 +736,7 @@ extension CodexAgentModeCoordinator {
         var applyResult: LiveBashRunningApplyResult = .noChange
         for update in updates {
             applyResult.merge(applyLiveBashRunningUpdate(update, session: session, observedAt: observedAt))
-            AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] commandExecutionRunning pre-finalize invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
+            logCodex("[AgentModeVM][CodexUI] commandExecutionRunning pre-finalize invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
         }
         #if DEBUG
             if perfRecorder.isEnabled {
@@ -1084,7 +1086,7 @@ extension CodexAgentModeCoordinator {
         var applyResult: LiveBashRunningApplyResult = .noChange
         for update in updates {
             applyResult.merge(applyLiveBashRunningUpdate(update, session: session, observedAt: observedAt))
-            AgentModeViewModel.logCodexDebug("[AgentModeVM][CodexUI] commandExecutionRunning invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
+            logCodex("[AgentModeVM][CodexUI] commandExecutionRunning invocationID=\(update.invocationID?.uuidString ?? "nil") processID=\(update.processID ?? "nil") outputChars=\(update.appendedOutput?.count ?? 0)")
         }
         guard applyResult.didChange else {
             #if DEBUG

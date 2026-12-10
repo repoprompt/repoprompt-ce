@@ -863,6 +863,7 @@ extension WindowStatesManager: AgentSessionLinkEndpointHost, PreparedAgentSessio
                endpoint.sessionID == candidate.sessionID,
                endpoint.workspaceID == candidate.workspaceID,
                endpoint.persistentBindingGeneration == candidate.persistentBindingGeneration,
+               endpoint.bindingTransitionGeneration == candidate.bindingTransitionGeneration,
                independentLinkRuntime(for: endpoint) != nil,
                let session = vm.sessions[candidate.tabID],
                session.activeAgentSessionID == candidate.sessionID

@@ -558,6 +558,17 @@ extension AgentRunMCPToolService {
         agentModeVM: AgentModeViewModel
     ) async -> AgentRunMCPSnapshot {
         let runtime = AgentMCPCanonicalSessionResolver.readMCPRuntime(sessionID: sessionID, agentModeVM: agentModeVM)
+        return await currentSnapshot(sessionID: sessionID, registration: suppliedRegistration, runtime: runtime) {
+            await currentSnapshotProvider?(sessionID, agentModeVM)
+        }
+    }
+
+    func currentSnapshot(
+        sessionID: UUID,
+        registration suppliedRegistration: AgentRunSessionStore.Registration? = nil,
+        runtime: AgentSessionMCPRuntime,
+        providedSnapshot: (@MainActor () async -> AgentRunMCPSnapshot?)? = nil
+    ) async -> AgentRunMCPSnapshot {
         let registration = suppliedRegistration ?? runtime.registration(sessionID: sessionID)
         let storedSnapshot: AgentRunMCPSnapshot? = if let registration {
             await AgentRunSessionStore.snapshot(for: registration)
@@ -567,11 +578,11 @@ extension AgentRunMCPToolService {
         if let storedSnapshot, storedSnapshot.status.isTerminal {
             return storedSnapshot
         }
-        if let providedSnapshot = await currentSnapshotProvider?(sessionID, agentModeVM) {
+        if let providedSnapshot = await providedSnapshot?() {
             return providedSnapshot
         }
         guard let registration else {
-            return unavailableControlReadSnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
+            return unavailableControlReadSnapshot(sessionID: sessionID, runtime: runtime)
                 ?? Self.agentRunExpiredSnapshot(sessionID: sessionID)
         }
         if let liveSnapshot = runtime.mcpSnapshot(registration: registration) {

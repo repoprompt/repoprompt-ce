@@ -141,14 +141,14 @@ extension CodexAgentModeCoordinator {
     private static func normalizedCodexResumeTimeoutTarget(
         conversationID: String?,
         rolloutPath: String?
-    ) -> AgentModeViewModel.CodexResumeTimeoutState? {
+    ) -> AgentCodexResumeTimeoutState? {
         let normalizedConversationID = conversationID?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedConversationID = normalizedConversationID?.isEmpty == false ? normalizedConversationID : nil
         guard resolvedConversationID != nil || rolloutPath != nil else {
             return nil
         }
-        return AgentModeViewModel.CodexResumeTimeoutState(
+        return AgentCodexResumeTimeoutState(
             conversationID: resolvedConversationID,
             rolloutPath: rolloutPath,
             consecutiveTimeouts: 0
@@ -205,14 +205,14 @@ extension CodexAgentModeCoordinator {
     }
 
     static func codexNativeSessionFailurePrefix(
-        disposition: AgentModeViewModel.CodexNativeStartupDisposition
+        disposition: AgentCodexNativeStartupDisposition
     ) -> String {
         disposition == .resumed || disposition == .resumeTimedOut ? "Codex native resume failed:" : "Codex native start failed:"
     }
 
     static func isCodexNativeSessionFailureText(
         _ text: String,
-        disposition: AgentModeViewModel.CodexNativeStartupDisposition? = nil
+        disposition: AgentCodexNativeStartupDisposition? = nil
     ) -> Bool {
         let matchesDisposition = disposition.map {
             text.hasPrefix(codexNativeSessionFailurePrefix(disposition: $0))
@@ -225,7 +225,7 @@ extension CodexAgentModeCoordinator {
     #if DEBUG
         static func debugIsCodexNativeSessionFailureText(
             _ text: String,
-            disposition: AgentModeViewModel.CodexNativeStartupDisposition?
+            disposition: AgentCodexNativeStartupDisposition?
         ) -> Bool {
             isCodexNativeSessionFailureText(text, disposition: disposition)
         }
@@ -253,7 +253,7 @@ extension CodexAgentModeCoordinator {
         {
             session.codexResumeTimeoutState.consecutiveTimeouts += 1
         } else {
-            session.codexResumeTimeoutState = AgentModeViewModel.CodexResumeTimeoutState(
+            session.codexResumeTimeoutState = AgentCodexResumeTimeoutState(
                 conversationID: target.conversationID,
                 rolloutPath: target.rolloutPath,
                 consecutiveTimeouts: 1
@@ -335,7 +335,7 @@ extension CodexAgentModeCoordinator {
         "Codex native resume failed: the previous thread's history was too large to load. No new thread was started; the previous conversation is unchanged. Use Handoff to New Chat on an assistant message to carry this task's context into a new chat."
     }
 
-    static func oversizedResumeTarget(for session: AgentTabSession) -> AgentModeViewModel.CodexOversizedResumeTarget {
+    static func oversizedResumeTarget(for session: AgentTabSession) -> AgentCodexOversizedResumeTarget {
         .init(
             conversationID: session.codexConversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
             rolloutPath: session.codexRolloutPath
@@ -476,10 +476,10 @@ extension CodexAgentModeCoordinator {
         source: String
     ) {
         guard session.selectedAgent == .codexExec,
-              let controller = session.codexController
+              let controller = session.codexController,
+              let rawName, !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
-        let validatedName = AgentSession.validatedName(rawName ?? "")
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let validatedName = AgentSession.validatedName(rawName)
         let trimmedThreadID = rawThreadID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitThreadID = trimmedThreadID?.isEmpty == false ? trimmedThreadID : nil
         let tabID = session.tabID
@@ -730,12 +730,7 @@ extension CodexAgentModeCoordinator {
             session.isDirty = true
             persistenceRuntime?.scheduleSave(for: session)
             let displayName = presentationRuntime.sessionDisplayName(for: session)
-                ?? persistenceRuntime?.composition.map { composition in
-                    if let workspace = composition.workspace() {
-                        return composition.displayName(for: session.tabID, in: workspace)
-                    }
-                    return composition.displayName(session.tabID)
-                }
+                ?? retainedCodexThreadDisplayName(for: session)
             scheduleCodexThreadNameSyncIfPossible(
                 for: session,
                 name: displayName,
@@ -745,6 +740,16 @@ extension CodexAgentModeCoordinator {
         }
         resetCodexResumeTimeoutState(for: session)
         session.codexOversizedResumeTarget = nil
+    }
+
+    private func retainedCodexThreadDisplayName(for session: AgentTabSession) -> String? {
+        guard let execution = linkExecutionRuntime, let scope = execution.scope,
+              scope.sessions[session.tabID] === session,
+              let endpoint = execution.agentSessionLinkObserverEndpoint(tabID: session.tabID),
+              let host = scope.executableHost, let activation = host.workspaceActivation,
+              activation.isCurrent, activation.owns(scope: scope, route: host.route)
+        else { return nil }
+        return activation.executionSessionTitle(for: endpoint)
     }
 
     private func recoveryFailureMessage(

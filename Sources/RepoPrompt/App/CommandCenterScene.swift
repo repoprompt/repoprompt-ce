@@ -257,13 +257,7 @@ enum CommandCenterConversationHost {
                     transcript: session.transcript, working: session.items,
                     hiddenIDs: session.quietLedger.hiddenSourceIDs, limit: limit
                 )
-                let resolvedTitle = writer.scope.persistence.composition.map { composition in
-                    if let workspace = composition.workspace() {
-                        return composition.displayName(for: session.tabID, in: workspace)
-                    }
-                    return composition.displayName(session.tabID)
-                }
-                let title = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? fallbackTitle
+                let title = AgentMCPCanonicalSessionResolver.displayName(for: writer, fallback: fallbackTitle)
                 return .init(
                     windowID: nil, workspaceID: workspaceID,
                     tabID: session.tabID, title: title,
