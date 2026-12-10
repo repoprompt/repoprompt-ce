@@ -27,6 +27,7 @@ final class WorkspaceActivityCoordinator {
 
     private var workspaceManagersByOwnerID: [UUID: WeakWorkspaceManager] = [:]
     private var activationWorkspaceIDByLeaseID: [UUID: UUID] = [:]
+    private var activationOwnerIDByLeaseID: [UUID: UUID] = [:]
     private var deletionLeaseIDByWorkspaceID: [UUID: UUID] = [:]
     private struct LaneRetirementClaim {
         let id: UUID
@@ -85,6 +86,27 @@ final class WorkspaceActivityCoordinator {
         deletionLeaseIDByWorkspaceID[workspaceID] != nil
     }
 
+    func isOwnedByAnotherWindow(workspaceID: UUID, ownerID: UUID) -> Bool {
+        if workspaceManagersByOwnerID.contains(where: { id, manager in
+            id != ownerID && manager.value?.activeWorkspaceID == workspaceID
+        }) {
+            return true
+        }
+        return activationOwnerIDByLeaseID.contains { leaseID, otherOwnerID in
+            otherOwnerID != ownerID && activationWorkspaceIDByLeaseID[leaseID] == workspaceID
+                && workspaceManagersByOwnerID[otherOwnerID]?.value != nil
+        }
+    }
+
+    func beginWindowActivation(workspaceID: UUID, ownerID: UUID, isSystemWorkspace: Bool) -> ActivationLease? {
+        guard isSystemWorkspace || !isOwnedByAnotherWindow(workspaceID: workspaceID, ownerID: ownerID),
+              let lease = beginActivation(workspaceID: workspaceID)
+        else { return nil }
+        if !isSystemWorkspace { activationOwnerIDByLeaseID[lease.id] = ownerID }
+        return lease
+    }
+
+    /// Non-presentation work (such as Oracle calls) only excludes deletion.
     func beginActivation(workspaceID: UUID) -> ActivationLease? {
         guard deletionLeaseIDByWorkspaceID[workspaceID] == nil,
               laneRetirementClaims[workspaceID] == nil
@@ -97,6 +119,7 @@ final class WorkspaceActivityCoordinator {
     func endActivation(_ lease: ActivationLease) {
         guard activationWorkspaceIDByLeaseID[lease.id] == lease.workspaceID else { return }
         activationWorkspaceIDByLeaseID.removeValue(forKey: lease.id)
+        activationOwnerIDByLeaseID.removeValue(forKey: lease.id)
     }
 
     func claimLaneRetirement(workspaceID: UUID) -> UUID? {

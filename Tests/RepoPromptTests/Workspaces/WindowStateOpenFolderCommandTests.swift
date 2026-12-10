@@ -860,7 +860,7 @@ import XCTest
             XCTAssertNotEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
         }
 
-        func testRouterUsesCatalogSnapshotAndPreservesSelectionsAcrossDivergentWindows() async throws {
+        func testRouterRefusesUnverifiableForwardAndPreservesSelectionsAcrossDivergentWindows() async throws {
             let staleWindow = await makeWindow()
             let receivingWindow = await makeWindow()
             let staleFolder = try makeFolder(named: "StaleRoot")
@@ -909,8 +909,8 @@ import XCTest
             await receivingWindow.processCommands()
             await staleWindow.processCommands()
 
-            XCTAssertEqual(receivingWindow.workspaceManager.activeWorkspaceID, workspaceID)
-            XCTAssertEqual(receivingWindow.workspaceManager.activeWorkspace?.repoPaths, [requestedFolder.path])
+            XCTAssertNotEqual(receivingWindow.workspaceManager.activeWorkspaceID, workspaceID)
+            XCTAssertEqual(staleWindow.workspaceManager.activeWorkspaceID, workspaceID)
             XCTAssertEqual(receivingWindow.workspaceManager.workspaces.count, receivingCountBeforeRoute)
             XCTAssertEqual(
                 receivingWindow.workspaceManager.workspaces.count {
@@ -921,8 +921,8 @@ import XCTest
                 },
                 1
             )
-            XCTAssertEqual(receivingWindow.promptManager.promptText, "after")
-            XCTAssertTrue(receivingWindow.workspaceFilesViewModel.selectedFiles.contains {
+            XCTAssertEqual(receivingWindow.promptManager.promptText, "receiving-before")
+            XCTAssertFalse(receivingWindow.workspaceFilesViewModel.selectedFiles.contains {
                 $0.fullPath == requestedFile.path
             })
             XCTAssertEqual(staleWindow.workspaceManager.activeWorkspace?.repoPaths, [staleFolder.path])
@@ -974,8 +974,8 @@ import XCTest
             await receivingWindow.processCommands()
             await staleWindow.processCommands()
 
-            XCTAssertEqual(receivingWindow.workspaceManager.activeWorkspaceID, workspaceID)
-            XCTAssertEqual(receivingWindow.workspaceManager.activeWorkspace?.repoPaths, [requestedFolder.path])
+            XCTAssertNotEqual(receivingWindow.workspaceManager.activeWorkspaceID, workspaceID)
+            XCTAssertEqual(staleWindow.workspaceManager.activeWorkspaceID, workspaceID)
             XCTAssertEqual(receivingWindow.workspaceManager.workspaces.count, receivingCountBeforeRoute)
             XCTAssertEqual(
                 receivingWindow.workspaceManager.workspaces.count {
@@ -986,7 +986,7 @@ import XCTest
                 },
                 1
             )
-            XCTAssertEqual(receivingWindow.promptManager.promptText, "after")
+            XCTAssertEqual(receivingWindow.promptManager.promptText, "receiving-before")
             XCTAssertEqual(staleWindow.workspaceManager.activeWorkspace?.repoPaths, [staleFolder.path])
             XCTAssertEqual(staleWindow.promptManager.promptText, "stale-before")
         }
@@ -2468,7 +2468,7 @@ import XCTest
             XCTAssertTrue(attachedWindow.isVisible)
         }
 
-        func testNonFocusedPersistentRouteUsesReceivingWindow() async throws {
+        func testNonFocusedPersistentRouteReusesAlreadyActiveWindow() async throws {
             let activeWindow = await makeWindow()
             let receivingWindow = await makeWindow()
             let folder = try makeFolder(named: "NonFocusedPersistent")
@@ -2489,12 +2489,176 @@ import XCTest
             ))
 
             await AppDeepLinkRouter(windowStatesManager: .shared).route(url: url)
-            await activeWindow.processCommands()
             await receivingWindow.processCommands()
+            await activeWindow.processCommands()
 
-            XCTAssertEqual(activeWindow.promptManager.promptText, "active-before")
-            XCTAssertEqual(receivingWindow.workspaceManager.activeWorkspaceID, workspaceID)
-            XCTAssertEqual(receivingWindow.promptManager.promptText, "after")
+            XCTAssertEqual(activeWindow.workspaceManager.activeWorkspaceID, workspaceID)
+            XCTAssertEqual(activeWindow.promptManager.promptText, "after")
+            XCTAssertNotEqual(receivingWindow.workspaceManager.activeWorkspaceID, workspaceID)
+            XCTAssertEqual(receivingWindow.promptManager.promptText, "receiving-before")
+        }
+
+        func testNamedAppCommandTransfersPayloadExactlyOnceToExistingWorkspace() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let folder = try makeFolder(named: "NamedCommand")
+            let file = folder.appendingPathComponent("Payload.swift")
+            try Data("let payload = 1\n".utf8).write(to: file)
+            let workspace = WorkspaceModel(name: "Named Workspace", repoPaths: [folder.path])
+            owner.workspaceManager.workspaces.append(workspace)
+            receiver.workspaceManager.workspaces.append(workspace)
+            let opened = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+            XCTAssertTrue(opened.didSwitch)
+            let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+            owner.attachWindow(native)
+            native.orderOut(nil)
+            defer {
+                native.orderOut(nil)
+                owner.attachWindow(nil)
+            }
+            receiver.promptManager.promptText = "untouched"
+            var completions: [AppCommandExecutionResult] = []
+            receiver.enqueueCommand(AppCommand(
+                workspaceName: workspace.name, fileList: [file.path], promptText: "forwarded",
+                folderPath: nil, newPrompt: nil, focus: false, ephemeral: nil, persist: nil
+            )) { completions.append($0) }
+            await receiver.processCommands()
+            await owner.processCommands()
+            XCTAssertEqual(completions, [.completed(workspaceID: workspace.id)])
+            XCTAssertEqual(owner.promptManager.promptText, "forwarded")
+            XCTAssertTrue(native.isVisible)
+            XCTAssertTrue(owner.workspaceFilesViewModel.selectedFiles.contains { $0.fullPath == file.path })
+            XCTAssertEqual(receiver.promptManager.promptText, "untouched")
+            XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
+        }
+
+        func testLibraryAndInteractiveFolderOpenRevealExistingWindow() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let folder = try makeFolder(named: "InteractiveOpen")
+            let workspace = WorkspaceModel(name: "Interactive Workspace", repoPaths: [folder.path])
+            owner.workspaceManager.workspaces.append(workspace)
+            receiver.workspaceManager.workspaces.append(workspace)
+            let opened = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+            XCTAssertTrue(opened.didSwitch)
+            let native = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+            owner.attachWindow(native)
+            defer {
+                native.orderOut(nil)
+                owner.attachWindow(nil)
+            }
+            native.orderOut(nil)
+            let libraryOpen = await receiver.workspaceManager.openWorkspaceFromLibrary(workspace)
+            XCTAssertTrue(libraryOpen.didSwitch)
+            XCTAssertTrue(native.isVisible)
+            XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
+            native.orderOut(nil)
+            try await receiver.workspaceManager.openWorkspace(fromFolderURL: folder, behavior: .createNewWorkspace)
+            XCTAssertTrue(native.isVisible)
+            XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, workspace.id)
+            XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, workspace.id)
+        }
+
+        func testLibraryDoesNotReportSuccessForAWindowDepartingWorkspace() async throws {
+            let owner = await makeWindow()
+            let receiver = await makeWindow()
+            let first = try WorkspaceModel(name: "Departing", repoPaths: [makeFolder(named: "Departing").path])
+            let second = try WorkspaceModel(name: "Destination", repoPaths: [makeFolder(named: "Destination").path])
+            owner.workspaceManager.workspaces.append(contentsOf: [first, second])
+            receiver.workspaceManager.workspaces.append(first)
+            let opened = await owner.workspaceManager.switchWorkspace(to: first, saveState: false)
+            XCTAssertTrue(opened.didSwitch)
+            let entered = expectation(description: "departing workspace switch before publication")
+            let gate = WindowFolderOpenCreationGate()
+            owner.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting { id in
+                guard id == second.id else { return }
+                entered.fulfill()
+                await gate.pauseUntilReleased()
+            }
+            let departure = Task { await owner.workspaceManager.switchWorkspace(to: second, saveState: false) }
+            await fulfillment(of: [entered], timeout: 5)
+            let attemptedOpen = await receiver.workspaceManager.openWorkspaceFromLibrary(first)
+            XCTAssertFalse(attemptedOpen.didSwitch)
+            await gate.release()
+            let result = await departure.value
+            owner.workspaceManager.setWorkspaceSwitchBeforeActiveWorkspacePublicationHandlerForTesting(nil)
+            XCTAssertTrue(result.didSwitch)
+            XCTAssertEqual(owner.workspaceManager.activeWorkspaceID, second.id)
+            XCTAssertNotEqual(receiver.workspaceManager.activeWorkspaceID, first.id)
+        }
+
+        func testCommandCenterOpenDestinationReusesExistingWindow() async throws {
+            let owner = await makeWindow()
+            let workspace = try WorkspaceModel(name: "Command Center Destination", repoPaths: [makeFolder(named: "CommandCenter").path])
+            owner.workspaceManager.workspaces.append(workspace)
+            let switched = await owner.workspaceManager.switchWorkspace(to: workspace, saveState: false)
+            XCTAssertTrue(switched.didSwitch)
+            let before = WindowStatesManager.shared.allWindows.map(\.windowID)
+            let destination = try await CommandCenterNavigation.openNewDestination(workspaceID: workspace.id, isEnabled: { true })
+            XCTAssertTrue(destination === owner)
+            XCTAssertEqual(WindowStatesManager.shared.allWindows.map(\.windowID), before)
+        }
+
+        func testConcurrentWorkspaceSwitchRejectsSecondWindowAndLibraryReusesFirst() async throws {
+            let first = await makeWindow()
+            let second = await makeWindow()
+            let folder = try makeFolder(named: "UniqueWorkspace")
+            let firstAdditionalFolder = try makeFolder(named: "FirstAdditionalRoot")
+            let shared = WorkspaceModel(name: "Unique Workspace", repoPaths: [folder.path, firstAdditionalFolder.path])
+            first.workspaceManager.workspaces.append(shared)
+            second.workspaceManager.workspaces.append(shared)
+            var competingResult: WorkspaceSwitchResult?
+            first.workspaceManager.setWorkspaceActivationLeaseDidAcquireHandlerForTesting { id in
+                guard id == shared.id else { return }
+                competingResult = await second.workspaceManager.requestWorkspaceSwitch(to: shared, saveState: false, silent: true)
+            }
+            let result = await first.workspaceManager.requestWorkspaceSwitch(to: shared, saveState: false)
+            first.workspaceManager.setWorkspaceActivationLeaseDidAcquireHandlerForTesting(nil)
+            XCTAssertEqual(result, .switched)
+            XCTAssertEqual(competingResult, .blocked("Workspace \"Unique Workspace\" is already open or opening in another window."))
+            XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, shared.id)
+            let libraryOpen = await second.workspaceManager.openWorkspaceFromLibrary(shared)
+            XCTAssertEqual(libraryOpen, .switched)
+            XCTAssertEqual(first.workspaceManager.activeWorkspaceID, shared.id)
+            XCTAssertNotEqual(second.workspaceManager.activeWorkspaceID, shared.id)
+
+            let additionalFolder = try makeFolder(named: "AdditionalRoot")
+            let distinct = WorkspaceModel(name: "Distinct", repoPaths: [folder.path, additionalFolder.path])
+            second.workspaceManager.workspaces.append(distinct)
+            let distinctResult = await second.workspaceManager.requestWorkspaceSwitch(to: distinct, saveState: false)
+            XCTAssertEqual(distinctResult, .switched)
+            XCTAssertEqual(second.workspaceManager.activeWorkspaceID, distinct.id)
+            XCTAssertEqual(first.workspaceManager.activeWorkspaceID, shared.id)
+        }
+
+        func testCancelledSwitchRecoveryCannotReclaimWorkspaceOpenedByAnotherWindow() async throws {
+            let first = await makeWindow()
+            let second = await makeWindow()
+            let prior = try WorkspaceModel(name: "Prior", repoPaths: [makeFolder(named: "RecoveryPrior").path])
+            let incoming = try WorkspaceModel(name: "Incoming", repoPaths: [makeFolder(named: "RecoveryIncoming").path])
+            first.workspaceManager.workspaces.append(contentsOf: [prior, incoming])
+            second.workspaceManager.workspaces.append(prior)
+            let initial = await first.workspaceManager.switchWorkspace(to: prior, saveState: false)
+            XCTAssertTrue(initial.didSwitch)
+            let published = expectation(description: "incoming workspace published before commit")
+            let gate = WindowFolderOpenCreationGate()
+            first.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
+                guard id == incoming.id else { return }
+                published.fulfill()
+                await gate.pauseUntilReleased()
+            }
+            let switching = Task { await first.workspaceManager.requestWorkspaceSwitch(to: incoming, saveState: false, silent: true) }
+            await fulfillment(of: [published], timeout: 5)
+            XCTAssertEqual(first.workspaceManager.activeWorkspaceID, incoming.id)
+            let claimed = await second.workspaceManager.requestWorkspaceSwitch(to: prior, saveState: false, silent: true)
+            XCTAssertTrue(claimed.didSwitch)
+            switching.cancel()
+            await gate.release()
+            let result = await switching.value
+            first.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting(nil)
+            XCTAssertFalse(result.didSwitch)
+            XCTAssertNotEqual(first.workspaceManager.activeWorkspaceID, prior.id)
+            XCTAssertEqual(second.workspaceManager.activeWorkspaceID, prior.id)
         }
 
         func testFocusedPersistentRouteAvoidsBlockedReceivingWindowSwitch() async throws {

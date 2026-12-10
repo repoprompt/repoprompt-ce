@@ -277,19 +277,50 @@ enum CommandCenterConversationHost {
 
 @MainActor
 enum CommandCenterNavigation {
-    /// Explicit Open & Send only. This creates a NEW visible window; it never switches an
-    /// existing window, follows a first-window fallback, or allocates a hidden runtime owner.
-    static func openNewDestination(workspaceID: UUID) async throws -> WindowState {
+    /// Explicit Open & Send only. Reuse the destination or create a visible window;
+    /// never switch an unrelated existing window or allocate a hidden runtime owner.
+    static func openNewDestination(
+        workspaceID: UUID,
+        isEnabled: @MainActor () -> Bool = { GlobalSettingsStore.shared.experimentalCommandCenter() }
+    ) async throws -> WindowState {
         let manager = WindowStatesManager.shared
-        guard GlobalSettingsStore.shared.experimentalCommandCenter(), !manager.isTerminating, !Task.isCancelled else { throw CancellationError() }
-        let target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
+        guard isEnabled(), !manager.isTerminating, !Task.isCancelled else { throw CancellationError() }
+        await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID)
+        guard isEnabled(), !manager.isTerminating, !Task.isCancelled else { throw CancellationError() }
+        if let existing = manager.findWindowState(showing: workspaceID), existing.workspaceManager.activeWorkspace?.isSystemWorkspace == false {
+            guard existing.isSettledShowingWorkspace(workspaceID) else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+            existing.focusWindowIfPossible()
+            return existing
+        }
+        let target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true, matchingRestoreWorkspaceID: workspaceID)
         defer { target.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
         await target.workspaceManager.awaitInitialized()
-        guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter(), !target.isClosing,
-              manager.window(withID: target.windowID) === target,
-              let workspace = target.workspaceManager.workspace(withID: workspaceID) else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        await manager.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspaceID, openedWindowID: target.windowID)
+        guard !Task.isCancelled, isEnabled(), !manager.isTerminating else {
+            target.closeUnusedNavigationWindow()
+            throw CancellationError()
+        }
+        if let existing = manager.findWindowState(showing: workspaceID), existing !== target,
+           existing.workspaceManager.activeWorkspace?.isSystemWorkspace == false
+        {
+            target.closeUnusedNavigationWindow()
+            guard existing.isSettledShowingWorkspace(workspaceID) else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+            existing.focusWindowIfPossible()
+            return existing
+        }
+        guard !target.isClosing, manager.window(withID: target.windowID) === target else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        if target.isSettledShowingWorkspace(workspaceID) { return target }
+        guard target.workspaceManager.activeWorkspace.map({ $0.isSystemWorkspace && $0.repoPaths.isEmpty }) ?? true,
+              let workspace = target.workspaceManager.workspace(withID: workspaceID)
+        else {
+            target.closeUnusedNavigationWindow()
+            throw AgentSessionLaneDestinationFailure.destinationChanged
+        }
         let result = await target.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
-        guard result.didSwitch, !Task.isCancelled, !target.isClosing, target.workspaceManager.activeWorkspaceID == workspaceID else { throw AgentSessionLaneDestinationFailure.destinationChanged }
+        guard result.didSwitch, !Task.isCancelled, target.isSettledShowingWorkspace(workspaceID) else {
+            target.closeUnusedNavigationWindow()
+            throw AgentSessionLaneDestinationFailure.destinationChanged
+        }
         return target
     }
 
@@ -316,18 +347,11 @@ enum CommandCenterNavigation {
             } else if destinations.count > 1 {
                 return "More than one window has this project open. Open the desired workspace window explicitly; no window was selected."
             } else {
-                target = try await manager.openNewMainWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-                defer { target.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
-                await target.workspaceManager.awaitInitialized()
-                guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
-                guard !target.isClosing, let workspace = target.workspaceManager.workspace(withID: workspaceID) else {
-                    return "Workspace could not be loaded; no other workspace was selected"
-                }
-                let result = await target.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
-                guard result.didSwitch else { return result.message ?? "Workspace switch refused" }
+                target = try await openNewDestination(workspaceID: workspaceID)
             }
             guard !Task.isCancelled, GlobalSettingsStore.shared.experimentalCommandCenter() else { return "Command Center is disabled" }
             guard !target.isClosing else { return "Workspace window closed" }
+            guard target.isSettledShowingWorkspace(workspaceID) else { return "Workspace switch refused" }
             if let session {
                 guard let tabID = session.tabID else { return "Session has no saved context; open it from workspace history" }
                 let result = await AppDeepLinkRouter.shared.route(agentSession: AgentSessionDeepLinkRoute(
@@ -338,6 +362,8 @@ enum CommandCenterNavigation {
             target.focusWindowIfPossible()
             NSApp?.activate(ignoringOtherApps: true)
             return nil
+        } catch AgentSessionLaneDestinationFailure.destinationChanged {
+            return "Workspace switch refused"
         } catch {
             return "Could not open workspace: \(error.localizedDescription)"
         }

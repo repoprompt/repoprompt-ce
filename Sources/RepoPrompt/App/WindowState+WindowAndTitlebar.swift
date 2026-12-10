@@ -17,6 +17,7 @@ extension WindowState {
     /// (REPOPROMPT-1K4 fix).
     func attachWindow(_ window: NSWindow?) {
         performWindowAttachment(window, update: updateAttachedWindow)
+        attemptUnusedNavigationWindowClose()
     }
 
     /// The admission boundary is window-independent so a deferred attach can be tested without

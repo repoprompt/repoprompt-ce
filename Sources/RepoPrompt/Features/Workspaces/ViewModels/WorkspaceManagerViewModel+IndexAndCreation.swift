@@ -135,6 +135,7 @@ extension WorkspaceManagerViewModel {
                 workspaces = loaded
                 recordRepoPathBaselines(for: loaded)
                 if let currentActiveID,
+                   activeWorkspaceID == currentActiveID,
                    loaded.contains(where: { $0.id == currentActiveID })
                 {
                     setActiveWorkspaceID(currentActiveID)

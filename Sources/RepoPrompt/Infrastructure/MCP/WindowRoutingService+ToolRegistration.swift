@@ -573,33 +573,20 @@ extension WindowRoutingService {
                         // First, resolve the workspace model from disk (don't require an existing window)
                         let targetWorkspace = try await routingService.resolveWorkspaceForSwitch(rawWorkspaceParam: rawWorkspaceParam, includeHidden: includeHidden)
 
-                        // Open a new window
-                        let newWindow: WindowState
-                        do {
-                            newWindow = try await routingService.openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-                        } catch let error as WindowOpenError {
-                            throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
-                        } catch {
-                            throw MCPError.internalError("Failed to open new window: \(error)")
+                        guard let connectionID = invocationContext.connectionID else {
+                            throw MCPError.internalError("No active connection context")
                         }
+                        let newWindow = try await routingService.openNewWindowShowingWorkspace(targetWorkspace)
 
-                        defer {
-                            Task { @MainActor [newWindow] in
-                                newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
+                        // Revalidate inside the existing serialized binding transaction.
+                        _ = try await routingService.networkMgr.withValidatedWindowBinding(
+                            windowID: newWindow.windowID, connectionID: connectionID
+                        ) {
+                            guard newWindow.isSettledShowingWorkspace(targetWorkspace.id) else {
+                                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
                             }
+                            return false
                         }
-
-                        // Wait for initial workspace setup before switching
-                        await newWindow.workspaceManager.awaitInitialized()
-
-                        // Switch the new window to the target workspace
-                        let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: targetWorkspace, saveState: true)
-                        if !switchResult.didSwitch {
-                            throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
-                        }
-
-                        // Bind this MCP connection to the new window
-                        try await routingService.networkMgr.setActiveWindowForCurrentConnection(newWindow.windowID)
 
                         // Return success with the new window ID
                         return ManageWorkspacesResponse(

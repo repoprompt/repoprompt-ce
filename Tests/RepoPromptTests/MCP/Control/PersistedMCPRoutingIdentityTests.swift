@@ -671,12 +671,12 @@ import RepoPromptSettingsCore
         }
 
         @MainActor
-        func testSettledAuthorityAdoptionKeepsIncumbentTokenAcrossOrderedRestore() async throws {
+        func testSettledAuthorityAdoptionRefusesOccupiedFallbackAndKeepsIncumbentToken() async throws {
             try await assertSettledAuthorityAdoption(clearsSelection: false, incumbentToken: true)
         }
 
-        /// Authority reconciliation adopts without didSwitch. Capture and ordered restoration
-        /// must preserve the adopted identity and any incumbent window's persisted MCP token.
+        /// Authority reconciliation adopts without didSwitch only when the fallback is unoccupied.
+        /// The incumbent window's persisted MCP token must survive the refused adoption.
         @MainActor
         private func assertSettledAuthorityAdoption(clearsSelection: Bool, incumbentToken: Bool) async throws {
             _ = try WorkspaceTestProcessSandbox.validate()
@@ -762,28 +762,33 @@ import RepoPromptSettingsCore
                 digestsByWorkspaceID: [:], healthByWorkspaceID: [:], catalogRevision: 2,
                 preferredActiveWorkspaceID: nil, publicationSequence: UInt64.max
             )
-            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, fallback.id)
+            if incumbentToken {
+                XCTAssertNil(window.workspaceManager.activeWorkspaceID)
+                XCTAssertNil(window.sessionCaptureCandidate().entry)
+            } else {
+                XCTAssertEqual(window.workspaceManager.activeWorkspaceID, fallback.id)
+            }
             XCTAssertFalse(window.workspaceManager.isSwitchingWorkspace)
             XCTAssertNil(window.workspaceManager.activeWorkspaceSwitch)
             XCTAssertEqual(switchNotifications, 0)
-            let expectedNumber = incumbentToken ? 2 : 1
-            let entry = try XCTUnwrap(window.sessionCaptureCandidate().entry)
-            print("AUTHORITY_ADOPTION live=\(window.workspaceManager.activeWorkspace?.name ?? "nil") durable=\(entry.workspaceName ?? "nil") number=\(entry.workspaceInstanceNumber.map(String.init) ?? "nil")")
-            XCTAssertEqual(entry.workspaceID, fallback.id)
-            XCTAssertEqual(entry.workspaceName, fallback.name)
-            XCTAssertEqual(entry.primaryRepoPath, fallback.repoPaths.first)
-            XCTAssertEqual(entry.workspaceInstanceNumber, expectedNumber)
-            XCTAssertEqual(window.workspaceInstanceNumber(for: fallback.id), expectedNumber)
+            if !incumbentToken {
+                let entry = try XCTUnwrap(window.sessionCaptureCandidate().entry)
+                XCTAssertEqual(entry.workspaceID, fallback.id)
+                XCTAssertEqual(entry.workspaceName, fallback.name)
+                XCTAssertEqual(entry.primaryRepoPath, fallback.repoPaths.first)
+                XCTAssertEqual(entry.workspaceInstanceNumber, 1)
+                XCTAssertEqual(window.workspaceInstanceNumber(for: fallback.id), 1)
+            }
             if let incumbent {
                 XCTAssertEqual(incumbent.workspaceInstanceNumber(for: fallback.id), 1)
                 let preferred = await network.debugPreferredWindowIDForTesting(clientName: clientName, sessionKey: token)
                 XCTAssertEqual(preferred, incumbent.windowID)
                 XCTAssertNotEqual(preferred, window.windowID)
             }
-            // Save adopter first, incumbent second: numbers [2, 1], not numeric sort order.
+            // Only the incumbent or the successful adopter is captured.
             let snapshot = WindowSessionSnapshot(version: 1, windows: windows.allWindows.compactMap { $0.sessionCaptureCandidate().entry })
             let saved = try JSONDecoder().decode(WindowSessionSnapshot.self, from: JSONEncoder().encode(snapshot))
-            XCTAssertEqual(saved.windows.map(\.workspaceInstanceNumber), incumbentToken ? [2, 1] : [1])
+            XCTAssertEqual(saved.windows.map(\.workspaceInstanceNumber), [1])
             for connection in lifetime.connections {
                 await connection.cleanup()
             }
@@ -826,9 +831,9 @@ import RepoPromptSettingsCore
                 _ = try await reconnect.client.listTools()
                 let preferred = await network.debugPreferredWindowIDForTesting(clientName: clientName, sessionKey: token)
                 let selected = await network.selectedWindow(for: reconnect.connectionID)
-                XCTAssertNotEqual(preferred, restored[0].windowID, "the adopter must never take the incumbent's token")
-                XCTAssertEqual(preferred, restored[1].windowID)
-                XCTAssertEqual(selected, restored[1].windowID, "real pre-call binding must reconnect to the incumbent")
+                XCTAssertEqual(restored.count, 1)
+                XCTAssertEqual(preferred, restored[0].windowID)
+                XCTAssertEqual(selected, restored[0].windowID, "real pre-call binding must reconnect to the incumbent")
             }
         }
 
@@ -855,8 +860,8 @@ import RepoPromptSettingsCore
             XCTAssertEqual(windows.recordWorkspaceSwitch(forWindowID: WindowState.reserveWindowIDForTesting(), to: fallback), 2)
         }
 
-        /// Real quit/relaunch sequence: W1 previously owned S2, is now T2, and returns to S
-        /// while W2 still owns S3. A durable gap entry must never transfer W2's token to W1.
+        /// Real quit/relaunch sequence: W1 previously owned S2 and is now T2. Returning to S
+        /// is refused while W2 owns S3. A later switch to U must not transfer W2's token.
         @MainActor
         func testQuitInWorkspaceAssignmentGapRetainsStableClientWindowAcrossOrderedRestore() async throws {
             _ = try WorkspaceTestProcessSandbox.validate()
@@ -868,11 +873,12 @@ import RepoPromptSettingsCore
             let previousTerminating = windows.isTerminating
             let previousAllocator = windows.replaceInstanceAllocatorStateForTesting()
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("quit-gap-\(UUID())", isDirectory: true)
-            for name in ["S", "T"] {
+            for name in ["S", "T", "U"] {
                 try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true)
             }
             let sharedWorkspace = workspace(name: "S", root: root.appendingPathComponent("S").path)
             let outgoingWorkspace = workspace(name: "T", root: root.appendingPathComponent("T").path)
+            let newWorkspace = workspace(name: "U", root: root.appendingPathComponent("U").path)
             let clientName = "quit-gap-routing-tests"
             let token = "quit-gap-\(UUID())"
             let gap = QuitGapGate()
@@ -935,16 +941,20 @@ import RepoPromptSettingsCore
             XCTAssertEqual(record.lastWorkspaceID, sharedWorkspace.id)
             XCTAssertEqual(record.lastWorkspaceInstanceNumber, 3)
             XCTAssertEqual(record.lastWindowID, w2.windowID)
+            let duplicate = await w1.workspaceManager.switchWorkspace(to: sharedWorkspace, saveState: false, reason: "quitGapReturn")
+            XCTAssertFalse(duplicate.didSwitch)
+            XCTAssertEqual(w1.workspaceManager.activeWorkspaceID, outgoingWorkspace.id)
+            w1.workspaceManager.workspaces.append(newWorkspace)
             let reachedGap = expectation(description: "target published before assignment listener")
             w1.workspaceManager.setWorkspaceRootHydrationWillSpawnHandlerForTesting { id in
-                guard id == sharedWorkspace.id else { return }
+                guard id == newWorkspace.id else { return }
                 reachedGap.fulfill()
                 await gap.hold()
             }
-            lifetime.switchTask = Task { await w1.workspaceManager.switchWorkspace(to: sharedWorkspace, saveState: false, reason: "quitGapReturn") }
+            lifetime.switchTask = Task { await w1.workspaceManager.switchWorkspace(to: newWorkspace, saveState: false, reason: "quitGapNewWorkspace") }
             await fulfillment(of: [reachedGap], timeout: 5)
-            XCTAssertEqual(w1.workspaceManager.activeWorkspaceID, sharedWorkspace.id)
-            XCTAssertNil(w1.workspaceInstanceNumber(for: sharedWorkspace.id), "live identity remains fail-closed")
+            XCTAssertEqual(w1.workspaceManager.activeWorkspaceID, newWorkspace.id)
+            XCTAssertNil(w1.workspaceInstanceNumber(for: newWorkspace.id), "live identity remains fail-closed")
             let livePreferred = await network.debugPreferredWindowIDForTesting(clientName: clientName, sessionKey: token)
             XCTAssertEqual(livePreferred, w2.windowID)
             // Same order as applicationShouldTerminate: fence first, then the final immediate write.
@@ -963,7 +973,7 @@ import RepoPromptSettingsCore
             await gap.open()
             _ = await lifetime.switchTask?.value
             lifetime.switchTask = nil
-            XCTAssertNil(w1.workspaceInstanceNumber(for: sharedWorkspace.id))
+            XCTAssertNil(w1.workspaceInstanceNumber(for: newWorkspace.id))
             await original.cleanup()
             lifetime.connections.removeAll()
             for window in [w1, w2] {
@@ -1186,6 +1196,53 @@ import RepoPromptSettingsCore
             let retainedRecord = await (manager.debugRoutingRecordsForTesting(clientName: clientName)).first
             XCTAssertEqual(retainedRecord?.lastWorkspaceID, workspaceA)
             XCTAssertEqual(retainedRecord?.lastWorkspaceInstanceNumber, 1)
+        }
+
+        @MainActor
+        func testManageWorkspacesNewWindowSwitchReusesAndBindsExistingWindow() async throws {
+            _ = try WorkspaceTestProcessSandbox.validate()
+            let registry = WindowStatesManager.shared
+            let network = ServerNetworkManager.shared
+            let previousWindows = registry.allWindows
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("mcp-reuse-\(UUID())", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let owner = WindowState()
+            GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
+            registry.allWindows = []
+            registry.registerWindowState(owner)
+            await owner.workspaceManager.awaitInitialized()
+            addTeardownBlock { @MainActor in
+                _ = await owner.mcpServer.setWindowToolsEnabled(false)
+                owner.beginClose()
+                await owner.tearDown()
+                registry.unregisterWindowState(owner)
+                registry.clearInstanceAssignment(forWindowID: owner.windowID)
+                registry.allWindows = previousWindows
+                try FileManager.default.removeItem(at: root)
+            }
+            try await owner.workspaceManager.openWorkspace(fromFolderURL: root, behavior: .createNewWorkspace)
+            let destination = try XCTUnwrap(owner.workspaceManager.activeWorkspace)
+            await owner.workspaceManager.pollAndSaveStateAsync()
+            await owner.workspaceManager.awaitOwnSavesForWindowClose()
+            let inventory = await owner.workspaceManager.loadWorkspaceSnapshotFromDisk()
+            XCTAssertTrue(inventory.contains { $0.id == destination.id })
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let enabled = await owner.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(enabled)
+            let connection = try await makeProductionMCPConnection(networkManager: network, clientName: "manage-workspaces-reuse", sessionToken: UUID().uuidString)
+            addTeardownBlock { await connection.cleanup() }
+            let result = try await connection.client.callTool(name: "manage_workspaces", arguments: [
+                "action": .string("switch"), "workspace": .string(destination.id.uuidString),
+                "open_in_new_window": .bool(true), "_rawJSON": .bool(true)
+            ])
+            XCTAssertNotEqual(result.isError, true, toolText(result))
+            let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(toolText(result).utf8)) as? [String: Any])
+            XCTAssertEqual(response["window_id"] as? Int, owner.windowID)
+            let selected = await network.selectedWindow(for: connection.connectionID)
+            XCTAssertEqual(selected, owner.windowID)
+            XCTAssertEqual(registry.allWindows.map(\.windowID), [owner.windowID])
         }
 
         @MainActor

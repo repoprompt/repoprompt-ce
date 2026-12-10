@@ -1086,10 +1086,14 @@ final class WindowRoutingService: Service {
         )
     }
 
-    func openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: Bool = false) async throws -> WindowState {
+    func openRoutingWindow(
+        deferringInitialAgentSystemWorkspaceRefresh: Bool = false,
+        matchingRestoreWorkspaceID: UUID? = nil
+    ) async throws -> WindowState {
         do {
             return try await windowStates.openNewMainWindow(
-                deferringInitialAgentSystemWorkspaceRefresh: deferringInitialAgentSystemWorkspaceRefresh
+                deferringInitialAgentSystemWorkspaceRefresh: deferringInitialAgentSystemWorkspaceRefresh,
+                matchingRestoreWorkspaceID: matchingRestoreWorkspaceID
             )
         } catch let error as WindowOpenError {
             throw MCPError.internalError("Failed to open new window: \(error.localizedDescription)")
@@ -1106,14 +1110,48 @@ final class WindowRoutingService: Service {
         return newWindow
     }
 
-    private func openNewWindowShowingWorkspace(_ workspace: WorkspaceModel) async throws -> WindowState {
-        let newWindow = try await openRoutingWindow(deferringInitialAgentSystemWorkspaceRefresh: true)
-        defer { newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral() }
+    func openNewWindowShowingWorkspace(_ workspace: WorkspaceModel) async throws -> WindowState {
+        await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspace.id)
+        try Task.checkCancellation()
+        if !workspace.isSystemWorkspace,
+           let existing = windowStates.findWindowState(showing: workspace.id)
+        {
+            guard existing.isSettledShowingWorkspace(workspace.id) else {
+                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
+            }
+            return existing
+        }
+        let newWindow = try await openRoutingWindow(
+            deferringInitialAgentSystemWorkspaceRefresh: true,
+            matchingRestoreWorkspaceID: workspace.id
+        )
+        var keepNewWindow = false
+        defer {
+            newWindow.agentModeViewModel.finishInitialSystemWorkspaceSessionListRefreshDeferral()
+            if !keepNewWindow { newWindow.closeUnusedNavigationWindow() }
+        }
         await newWindow.workspaceManager.awaitInitialized()
+        await windowStates.waitForWindowRestoreBeforeWorkspaceLink(workspaceID: workspace.id, openedWindowID: newWindow.windowID)
+        try Task.checkCancellation()
+        if !workspace.isSystemWorkspace, let existing = windowStates.findWindowState(showing: workspace.id), existing !== newWindow {
+            guard existing.isSettledShowingWorkspace(workspace.id) else {
+                throw MCPError.invalidRequest("Workspace switch was not confirmed.")
+            }
+            return existing
+        }
+        if newWindow.isSettledShowingWorkspace(workspace.id) {
+            keepNewWindow = true
+            return newWindow
+        }
+        guard newWindow.workspaceManager.activeWorkspaceID == workspace.id
+            || newWindow.workspaceManager.activeWorkspaceID == nil
+            || newWindow.workspaceManager.activeWorkspace.map({ $0.isSystemWorkspace && $0.repoPaths.isEmpty }) == true
+        else { throw MCPError.invalidRequest("Workspace switch was not confirmed.") }
         let switchResult = await newWindow.workspaceManager.requestWorkspaceSwitch(to: workspace, saveState: true)
         if !switchResult.didSwitch {
             throw MCPError.invalidRequest(switchResult.message ?? "Workspace switch was cancelled.")
         }
+        keepNewWindow = true
         return newWindow
     }
 

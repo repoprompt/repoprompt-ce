@@ -505,9 +505,25 @@ extension WorkspaceManagerViewModel {
         return WorkspaceMenuPolicy.items(in: catalog.selectableWorkspaces, query: query)
     }
 
+    private func revealOtherWindow(showing workspace: WorkspaceModel) -> WindowState? {
+        guard !workspace.isSystemWorkspace,
+              let window = WindowStatesManager.shared.findWindowState(showing: workspace.id),
+              window.workspaceManager !== self,
+              !window.workspaceManager.isSwitchingWorkspace || window.workspaceManager.activeWorkspaceSwitch?.targetWorkspaceID == workspace.id
+        else { return nil }
+        window.focusWindowIfPossible()
+        return window
+    }
+
     /// Only explicit UI opens advance library recency; autosave and MCP activity do not.
     @discardableResult
     func openWorkspaceFromLibrary(_ workspace: WorkspaceModel) async -> WorkspaceSwitchResult {
+        if let owner = revealOtherWindow(showing: workspace) {
+            if owner.isSettledShowingWorkspace(workspace.id) {
+                await owner.workspaceManager.recordLibraryOpen(workspaceID: workspace.id)
+            }
+            return .switched
+        }
         let unavailable = WorkspaceOpeningAvailability.documentUnavailable
         func refuse(_ reason: WorkspaceOpeningAvailability) -> WorkspaceSwitchResult {
             refreshWorkspaceOpeningAvailability()
@@ -534,12 +550,15 @@ extension WorkspaceManagerViewModel {
               !isPreparingForWindowClose else { return refuse(unavailable) }
 
         let result = await requestWorkspaceSwitch(to: latest, reason: "user")
-        if result.didSwitch, let index = workspaceIndex(for: workspace.id) {
-            workspaces[index].lastUsed = Date()
-            bumpStateVersion(for: workspace.id)
-            await saveWorkspaceAsync(workspaceID: workspace.id, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
-        }
+        if result.didSwitch { await recordLibraryOpen(workspaceID: latest.id) }
         return result
+    }
+
+    private func recordLibraryOpen(workspaceID: UUID) async {
+        guard let index = workspaceIndex(for: workspaceID) else { return }
+        workspaces[index].lastUsed = Date()
+        bumpStateVersion(for: workspaceID)
+        await saveWorkspaceAsync(workspaceID: workspaceID, fileURL: workspaceFileURL(for: workspaces[index]), source: "libraryOpen")
     }
 
     func setWorkspaceLibraryMembership(_ workspace: WorkspaceModel, saved: Bool) async {
@@ -728,6 +747,7 @@ extension WorkspaceManagerViewModel {
         guard !Task.isCancelled else {
             return .cancelled("Folder workspace activation was cancelled.")
         }
+        if policy != .appCommand, revealOtherWindow(showing: workspace) != nil { return .switched }
         let currentState = captureFolderOpenActivationState()
         if currentState.workspaceID == workspace.id {
             // Canonical publication must not erase evidence of stale active roots.

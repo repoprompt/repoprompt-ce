@@ -17,6 +17,60 @@ final class WindowSessionRestorePersistenceGateTests: XCTestCase {
         XCTAssertFalse(settled.provesAbsence)
     }
 
+    @MainActor
+    func testDuplicateRestoreEntriesPreferMCPThenFocusThenPrimaryAndReleaseGate() {
+        let ids = (0 ..< 10).map { _ in UUID() }
+        let savedSessions = Dictionary(uniqueKeysWithValues: ids.map { id in
+            (id, (0 ..< 30).map { _ in UUID() })
+        })
+        let entries = (0 ..< 50).map { index in
+            WindowSessionEntry(
+                windowKind: .standard,
+                workspaceID: ids[index % 10],
+                workspaceName: "Workspace \(index % 10)",
+                isSystemWorkspace: false,
+                isEphemeral: false,
+                primaryRepoPath: nil,
+                lastFocused: index / 10 == 3,
+                workspaceInstanceNumber: index / 10 + 1,
+                mcpToolsEnabled: index / 10 == 2 || index / 10 == 3
+            )
+        }
+        var system = entries[0]
+        system.isSystemWorkspace = true
+        system.workspaceID = UUID()
+        var ephemeral = entries[0]
+        ephemeral.isEphemeral = true
+        ephemeral.workspaceID = UUID()
+        let survivors = WindowStatesManager.uniqueRestoreEntries(entries + [system, system, ephemeral])
+        XCTAssertEqual(survivors.map(\.workspaceID), ids.map(Optional.some) + [system.workspaceID, system.workspaceID])
+        XCTAssertEqual(survivors.prefix(10).map(\.workspaceInstanceNumber), Array(repeating: 4, count: 10))
+        var primary = entries[0]
+        primary.mcpToolsEnabled = true
+        var secondary = primary
+        secondary.workspaceInstanceNumber = 2
+        XCTAssertEqual(WindowStatesManager.uniqueRestoreEntries([secondary, primary]).first?.workspaceInstanceNumber, 1)
+        var tie = primary
+        tie.workspaceName = "Later duplicate"
+        XCTAssertEqual(WindowStatesManager.uniqueRestoreEntries([primary, tie]).first?.workspaceName, primary.workspaceName)
+        var gate = WindowSessionRestorePersistenceGate()
+        gate.beginRestoreSessionLoad()
+        gate.finishRestoreSessionLoad(pendingEntryCount: survivors.count)
+        var restoredSessions: [UUID] = []
+        for (index, entry) in survivors.enumerated() {
+            gate.consumePendingRestoreEntry()
+            gate.beginRestoringWindow(index)
+            // Fake one hydration per accepted workspace entry; duplicate entries would
+            // multiply 300 saved sessions into 1,500 restoration requests.
+            if let id = entry.workspaceID { restoredSessions.append(contentsOf: savedSessions[id] ?? []) }
+            gate.finishRestoringWindow(index)
+        }
+        XCTAssertEqual(restoredSessions.count, 300)
+        XCTAssertEqual(Set(restoredSessions).count, 300)
+        XCTAssertEqual(gate.pendingRestoreEntryCount, 0)
+        XCTAssertFalse(gate.isRestoreInProgress)
+    }
+
     func testIdleGateAllowsImmediatePersistAndHasNothingToFlush() {
         var gate = WindowSessionRestorePersistenceGate()
 
